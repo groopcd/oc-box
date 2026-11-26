@@ -4247,8 +4247,13 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         report.phase = "source inventory"
     detailed = not lifecycle_output.concise()
     phase = time.monotonic() if detailed else None
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
     if first_overlap is None:
-        state = refresh_sessions(path, data)
+        state = (
+            guarded_purge.inventory(path, data)
+            if guarded_purge is not None
+            else refresh_sessions(path, data)
+        )
         ahead = routes = None
     else:
         if __package__:
@@ -4354,6 +4359,10 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
                 exported
             ) != container_project(data):
                 raise history_overlap_order.OverlapRefusal("source-binding")
+        if guarded_purge is not None and opencode_v2_io.INTERRUPTED in exported:
+            raise BoxError(
+                "Guarded purge cannot discard history omitted by native export."
+            )
         counts["interrupted"] += bool(exported.get(opencode_v2_io.INTERRUPTED))
         if report is not None:
             report.phase = "private archive"
@@ -4364,6 +4373,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         del exported
         target = archives / (archived["info"]["id"] + ".json")
         checkpoint = state.setdefault("synced", {}).get(ident)
+        if guarded_purge is not None:
+            guarded_purge.check_archive(ident, archived, target, checkpoint, state)
         if ahead is not None:
             route = routes[ident]
             if (
@@ -4410,6 +4421,11 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             archive_seconds += now - phase
             phase = now
         if checkpoint == digest:
+            if guarded_purge is not None:
+                # The checkpoint is only a write optimization, not authority
+                # to remove the source when the native host copy is gone/stale.
+                verify_host_archive(path, data, archived)
+                guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
             counts["unchanged"] += 1
             continue
         if report is not None:
@@ -4428,6 +4444,7 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
                 capture=True,
                 check=False,
                 timeout=60,
+                **({"private": True} if guarded_purge is not None else {}),
             )
         run(
             host_command(data, "--pure", "import", str(target)),
@@ -4435,6 +4452,7 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             cwd=path.parent / "controller",
             capture=True,
             timeout=60,
+            **({"private": True} if guarded_purge is not None else {}),
         )
         if opencode_compat.native(archived):
             if report is not None:
@@ -4445,6 +4463,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         state["synced"][ident] = digest
         state.setdefault("host_sessions", {})[ident] = archived["info"]["id"]
         atomic_json(session_file(path), state)
+        if guarded_purge is not None:
+            guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
         counts["updated"] += 1
         if detailed:
             destination_seconds += time.monotonic() - phase

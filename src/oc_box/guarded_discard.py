@@ -855,9 +855,11 @@ class Engine:
         """
         if __package__:
             from . import history_reader, history_recovery
+            from .web_named_native_profile import named_native_worker_source
         else:
             import history_reader
             import history_recovery
+            from web_named_native_profile import named_native_worker_source
 
         _require_plain_history_runtime(guard)
         home, directory = data["home"], box.container_project(data)
@@ -948,7 +950,9 @@ class Engine:
             [
                 *runtime_safeguard.SYSTEM_HELPER,
                 "-c",
-                (box.PACKAGE / "opencode_v2_io.py").read_text(),
+                named_native_worker_source(
+                    (box.PACKAGE / "opencode_v2_io.py").read_text()
+                ),
                 "guarded-purge-history",
                 box.CONTAINER_OPENCODE,
             ],

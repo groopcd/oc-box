@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -55,6 +56,126 @@ SCHEMAS_24 = (
     "time_compacting INTEGER, time_busy INTEGER, time_idle INTEGER, "
     "resume_attempts INTEGER NOT NULL DEFAULT 0)",
 )
+
+
+class GuardedPurgeInventoryTests(unittest.TestCase):
+    def test_native_unfiltered_pages_require_exact_sql_coverage_and_terminal_cursor(
+        self,
+    ):
+        project = "/synthetic/project"
+        root = {
+            "id": "ses_parent",
+            "location": {"directory": project},
+            "time": {"updated": 1, "archived": 2},
+        }
+        child = {
+            "id": "ses_child",
+            "location": {"directory": project},
+            "time": {"updated": 2},
+            "parentID": root["id"],
+        }
+        page = {"data": [root], "cursor": {"next": "next/one", "previous": "prev"}}
+        subsequent = {
+            "data": [child],
+            "cursor": {"next": "next/two", "previous": "prev"},
+        }
+        done = {"data": [], "cursor": {"next": None, "previous": None}}
+        ids = {root["id"], child["id"]}
+        request = Mock(side_effect=[page, subsequent, done])
+        deadline = time.monotonic() + 5
+        self.assertEqual(
+            bridge._purge_session_inventory(request, project, ids, deadline),
+            {"scope": bridge.PURGE_INVENTORY_SCOPE, "sessions": [root, child]},
+        )
+        self.assertEqual(
+            [call.args for call in request.call_args_list],
+            [
+                ("GET", "/api/session?order=asc&limit=100"),
+                ("GET", "/api/session?order=asc&limit=100&cursor=next%2Fone"),
+                ("GET", "/api/session?order=asc&limit=100&cursor=next%2Ftwo"),
+            ],
+        )
+        self.assertTrue(
+            all(call.kwargs["deadline"] == deadline for call in request.call_args_list)
+        )
+        empty = Mock(return_value=done)
+        self.assertEqual(
+            bridge._purge_session_inventory(empty, project, set(), deadline)[
+                "sessions"
+            ],
+            [],
+        )
+        for reason, values, expected in (
+            ("missing SQL ID", [page, done], ids),
+            ("foreign SQL ID", [page], {child["id"]}),
+            ("early terminator", [{"data": [root], "cursor": done["cursor"]}], ids),
+            ("wrong empty cursor", [{"data": [], "cursor": {}}], set()),
+            ("duplicate", [page, {**subsequent, "data": [root]}], ids),
+            ("cursor cycle", [page, {**subsequent, "cursor": page["cursor"]}], ids),
+        ):
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(
+                    bridge.FixedError, "complete native history inventory"
+                ):
+                    bridge._purge_session_inventory(
+                        Mock(side_effect=values), project, expected, deadline
+                    )
+
+    def test_sql_corroboration_refuses_legacy_or_outside_native_rows(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as database:
+            project = "/synthetic/project"
+            database.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT)"
+            )
+            database.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
+            self.assertEqual(bridge._purge_store_ids(database, project), set())
+            database.execute(
+                "INSERT INTO session_v2 VALUES (?, ?)", ("ses_saved", project)
+            )
+            self.assertEqual(bridge._purge_store_ids(database, project), {"ses_saved"})
+            database.execute(
+                "INSERT INTO session_v2 VALUES ('ses_other', '/synthetic/other')"
+            )
+            with self.assertRaisesRegex(bridge.FixedError, "outside the workspace"):
+                bridge._purge_store_ids(database, project)
+            database.execute("DELETE FROM session_v2 WHERE id = 'ses_other'")
+            database.execute("INSERT INTO session VALUES ('ses_legacy')")
+            with self.assertRaisesRegex(
+                bridge.FixedError, "exactly one verified native history store"
+            ):
+                bridge._purge_store_ids(database, project)
+
+    def test_whole_home_refuses_unknown_named_and_extensionless_stores_without_opening_them(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            canonical = home / ".local/share/opencode/oc-box-v2.db"
+            canonical.parent.mkdir(parents=True)
+            canonical.write_bytes(b"SQLite format 3\0")
+            ordinary = home / "nested"
+            ordinary.mkdir()
+            (ordinary / "example").write_text("ordinary synthetic contents")
+            bridge._purge_home_scope(home, time.monotonic() + 5)
+            for name, signature in (
+                (".local/share/opencode/opencode.db", b"legacy"),
+                ("nested/custom-native-db-name", b"SQLite format 3\0"),
+                ("nested/orphaned-custom-name", b"\x37\x7f\x06\x82" + b"\0" * 12),
+                ("nested/other.sqlite-journal", b"unverifiable"),
+            ):
+                with self.subTest(name=name):
+                    alternative = home / name
+                    alternative.write_bytes(signature)
+                    with self.assertRaisesRegex(
+                        bridge.FixedError, "exactly one verified native history store"
+                    ):
+                        bridge._purge_home_scope(home, time.monotonic() + 5)
+                    alternative.unlink()
+            (ordinary / "storage/session").mkdir(parents=True)
+            with self.assertRaisesRegex(
+                bridge.FixedError, "exactly one verified native history store"
+            ):
+                bridge._purge_home_scope(home, time.monotonic() + 5)
 
 
 class DatabaseTests(unittest.TestCase):
@@ -1848,7 +1969,10 @@ class GuardedPurgeSourceTests(unittest.TestCase):
 
                 def guard(*args, **kwargs):
                     events.append("metadata")
-                    return "queued-work" if mode == "queued" else None
+                    if mode == "queued":
+                        return "queued-work"
+                    kwargs["purge_inventory"](None)
+                    return None
 
                 def guards(code, namespace):
                     self.assertEqual(code, "PINNED_GUARDS")
@@ -1872,11 +1996,15 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                         events.append("service-reaped")
                         exit_info.update(code=0, forced=mode == "cleanup")
 
-                def read_inventory(selected, directory):
+                def read_inventory(selected, directory, expected, deadline):
                     self.assertIs(selected, request)
                     self.assertEqual(directory, settings["directory"])
+                    self.assertEqual(expected, {"sessynthetic"})
                     events.append("inventory")
-                    return [{"id": "sessynthetic"}]
+                    return {
+                        "scope": bridge.PURGE_INVENTORY_SCOPE,
+                        "sessions": [{"id": "sessynthetic"}],
+                    }
 
                 with (
                     patch.dict(os.environ, {}, clear=True),
@@ -1898,6 +2026,14 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                         side_effect=AssertionError("no endpoint"),
                     ),
                     patch.object(bridge, "history_source_database", side_effect=guard),
+                    patch.object(
+                        bridge,
+                        "_purge_home_scope",
+                        side_effect=lambda *args: events.append("home-scope"),
+                    ),
+                    patch.object(
+                        bridge, "_purge_store_ids", return_value={"sessynthetic"}
+                    ),
                     patch.object(
                         bridge,
                         "_pinned_history_source_binary",
@@ -1928,7 +2064,7 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                     ),
                     patch.object(bridge, "server", side_effect=server),
                     patch.object(
-                        bridge, "session_inventory", side_effect=read_inventory
+                        bridge, "_purge_session_inventory", side_effect=read_inventory
                     ),
                 ):
                     if reason is None:
@@ -1945,6 +2081,7 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                     self.assertEqual(
                         events,
                         [
+                            "home-scope",
                             "service",
                             "metadata",
                             "metadata",
@@ -1958,14 +2095,16 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                             "metadata",
                             "service-reaped",
                         ]
-                        + (["metadata"] if mode == "success" else []),
+                        + (["metadata", "home-scope"] if mode == "success" else []),
                     )
                     self.assertEqual(
                         pin.call_args.args[:2], (binary, settings["digest"])
                     )
                 self.assertEqual(
                     output.getvalue(),
-                    '[{"id":"sessynthetic"}]\n' if mode == "success" else "",
+                    '{"scope":"oc-box.private-home-v2/1","sessions":[{"id":"sessynthetic"}]}\n'
+                    if mode == "success"
+                    else "",
                 )
 
 

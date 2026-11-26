@@ -33,6 +33,16 @@ STARTED = "2026-02-01T00:00:00Z"
 FINISHED = "2026-03-01T00:00:00Z"
 RESTARTED = "2026-04-01T00:00:00Z"
 ENGINE_CLASS = discard.Engine
+SYNC_SESSIONS = box.sync_sessions
+
+
+def whole_inventory(values):
+    return subprocess.CompletedProcess(
+        (),
+        0,
+        json.dumps({"scope": opencode_v2_io.PURGE_INVENTORY_SCOPE, "sessions": values}),
+        "",
+    )
 
 
 class FixtureEngine:
@@ -905,6 +915,7 @@ class GuardedDiscardTests(unittest.TestCase):
 
     def test_guarded_one_engine_pass_does_not_remove_on_sync_or_stop_failure(self):
         guard = self.passive_history_fixture()
+        (self.archived / "fixture.json").unlink()
         for fail in (None, "sync", "stop-ack", "stop-readback", "intent"):
             with self.subTest(fail=fail):
                 events = []
@@ -952,7 +963,7 @@ class GuardedDiscardTests(unittest.TestCase):
                         return subprocess.CompletedProcess(
                             (), 1, "", opencode_v2_io.MARKER + opencode_v2_io.UNSETTLED
                         )
-                    return subprocess.CompletedProcess((), 0, "[]\n", "")
+                    return whole_inventory([])
 
                 self.engine.history_read = history
 
@@ -960,8 +971,7 @@ class GuardedDiscardTests(unittest.TestCase):
                     # The whole history pass does not occupy admission.
                     with workspace_control.disposal_admission(path, timeout=0):
                         pass
-                    result = box.run_v2_history(data, "sessions")
-                    self.assertEqual(result.stdout, "[]\n")
+                    SYNC_SESSIONS(path, data, announce=announce)
 
                 with patch.object(box, "sync_sessions", side_effect=sync):
                     action = lambda: guarded_purge.sync_and_stop(
@@ -982,8 +992,13 @@ class GuardedDiscardTests(unittest.TestCase):
                         self.assertEqual(stopped.plan.container[:2], (OLD, "exited"))
                         self.assertEqual(stopped.generation.started_at, STARTED)
                         self.assertEqual(stopped.plan.volume[0], self.name)
+                        self.assertEqual(stopped.history.inventory, ())
+                        self.assertEqual(stopped.history.links, ())
                 self.assertEqual(
-                    events, ["start", "mount", "digest", "history", "stop"]
+                    events,
+                    ["start", "mount", "digest", "history"]
+                    + ([] if fail in ("sync", "intent") else ["history"])
+                    + ["stop"],
                 )
                 self.assertEqual(self.engine.removals, [])
                 self.assertEqual(native_runtime_guard.load(self.path), guard)
@@ -1052,7 +1067,7 @@ class GuardedDiscardTests(unittest.TestCase):
                         output_limits=(32, 32),
                     )
 
-    def plain_purge_fixture(self):
+    def plain_purge_fixture(self, *, exports=()):
         guard = self.passive_history_fixture()
         (self.archived / "fixture.json").unlink()
         namespace = hashlib.sha256(self.ident.encode()).hexdigest()[:12]
@@ -1066,6 +1081,12 @@ class GuardedDiscardTests(unittest.TestCase):
             },
         )
         events = []
+        transitions = 0
+
+        def transition_time():
+            nonlocal transitions
+            transitions += 1
+            return f"2026-06-01T00:{transitions // 60:02d}:{transitions % 60:02d}Z"
 
         def call(*argv, spawn_gate=None):
             if argv == ("volume", "inspect", "--", self.name):
@@ -1073,12 +1094,12 @@ class GuardedDiscardTests(unittest.TestCase):
             elif argv == ("start", "--", OLD):
                 with spawn_gate():
                     events.append("start")
-                self.running_fixture_row()
+                self.running_fixture_row(started=transition_time())
                 result = OLD + "\n"
             elif argv == ("stop", "--time", "10", "--", OLD):
                 with spawn_gate():
                     events.append("stop")
-                self.stopped_fixture_row()
+                self.stopped_fixture_row(finished=transition_time())
                 result = OLD + "\n"
             elif argv[0] == "exec":
                 events.append("mount" if "--user" in argv else "digest")
@@ -1087,20 +1108,34 @@ class GuardedDiscardTests(unittest.TestCase):
                 self.fail(f"unexpected engine request: {argv[:2]}")
             return subprocess.CompletedProcess(argv, 0, result)
 
-        def history(box_arg, data, record, reviewed, action, *, admission, generation):
+        sessions = {entry["info"]["id"]: entry for entry in exports}
+
+        def history(
+            box_arg,
+            data,
+            record,
+            reviewed,
+            action,
+            *,
+            admission,
+            generation,
+            session=None,
+        ):
             self.assertIs(box_arg, box)
             self.assertEqual(record, guard)
-            self.assertEqual(action, "sessions")
             self.assertEqual(generation, discard._running_generation(self.old))
             with admission():
-                events.append("history")
-            return subprocess.CompletedProcess((), 0, "[]\n", "")
-
-        def sync(path, data, *, announce):
-            self.assertEqual(box.run_v2_history(data, "sessions").stdout, "[]\n")
+                events.append("history" if action == "sessions" else "export")
+            if action == "sessions":
+                self.assertIsNone(session)
+                return whole_inventory([item["info"] for item in exports])
+            self.assertEqual(action, "export")
+            return subprocess.CompletedProcess((), 0, json.dumps(sessions[session]), "")
 
         self.engine.call, self.engine.history_read = call, history
-        self.stack.enter_context(patch.object(box, "sync_sessions", side_effect=sync))
+        self.stack.enter_context(
+            patch.object(box, "sync_sessions", wraps=SYNC_SESSIONS)
+        )
         self.stack.enter_context(patch.object(box.dependencies, "require"))
         self.stack.enter_context(
             patch.object(
@@ -1227,7 +1262,7 @@ class GuardedDiscardTests(unittest.TestCase):
 
     def test_same_id_restart_after_last_archive_read_cannot_supply_removal_proof(self):
         guard, events, archive = self.plain_purge_fixture()
-        sync = box.sync_sessions
+        finish = guarded_purge._History.finish
         call = self.engine.call
         baseline = deepcopy(self.old["State"])
 
@@ -1236,10 +1271,11 @@ class GuardedDiscardTests(unittest.TestCase):
                 self.old["State"] = deepcopy(baseline)
                 events.clear()
 
-                def replace_after_read(*args, **kwargs):
-                    sync(*args, **kwargs)
+                def replace_after_read(history):
+                    proof = finish(history)
                     if case == "before-stop":
                         self.running_fixture_row(started=RESTARTED)
+                    return proof
 
                 def replace_during_stop(*argv, spawn_gate=None):
                     if argv != ("stop", "--time", "10", "--", OLD):
@@ -1253,7 +1289,7 @@ class GuardedDiscardTests(unittest.TestCase):
                     return result
 
                 with (
-                    patch.object(box, "sync_sessions", side_effect=replace_after_read),
+                    patch.object(guarded_purge._History, "finish", replace_after_read),
                     patch.object(self.engine, "call", side_effect=replace_during_stop),
                     patch.object(guarded_purge, "_dispose_verified") as dispose,
                     self.assertRaisesRegex(
@@ -1264,7 +1300,7 @@ class GuardedDiscardTests(unittest.TestCase):
                 dispose.assert_not_called()
                 self.assertEqual(
                     events,
-                    ["start", "mount", "digest", "history"]
+                    ["start", "mount", "digest", "history", "history"]
                     + (["stop"] if case == "at-stop-readback" else []),
                 )
                 self.assertEqual(self.engine.removals, [])
@@ -1317,10 +1353,222 @@ class GuardedDiscardTests(unittest.TestCase):
             ),
         ):
             self.run_plain_purge()
-        self.assertEqual(events, ["start", "mount", "digest", "history", "stop"])
+        self.assertEqual(
+            events, ["start", "mount", "digest", "history", "history", "stop"]
+        )
         self.assertEqual(self.engine.removals, [])
         self.assertEqual(native_runtime_guard.load(self.path), guard)
         self.assertTrue(archive.is_file())
+        self.assert_original_evidence()
+
+    def native_purge_fixture(self):
+        project = str(self.project)
+        controller = self.path.parent / "controller"
+        controller.mkdir(mode=0o700, exist_ok=True)
+        exports = (
+            {
+                "info": {
+                    "id": "ses_parent",
+                    "location": {"directory": project},
+                    "time": {"created": 1, "updated": 2, "archived": 3},
+                },
+                "messages": [{"id": "msg_parent", "type": "user", "text": "synthetic"}],
+            },
+            {
+                "info": {
+                    "id": "ses_child",
+                    "parentID": "ses_parent",
+                    "location": {"directory": project},
+                    "time": {"created": 1, "updated": 4},
+                },
+                "messages": [],
+            },
+        )
+        self.plain_purge_fixture(exports=exports)
+        imports, readbacks, native = [], [], {}
+
+        def host_run(args, **options):
+            operation, target = args[-2:]
+            self.assertEqual(options["cwd"], controller)
+            if operation == "import":
+                value = json.loads(Path(target).read_bytes())
+                archive = value["info"]["id"]
+                value["info"]["location"] = {"directory": str(controller)}
+                native[archive] = value
+                imports.append(archive)
+                return subprocess.CompletedProcess(args, 0, "")
+            self.assertEqual(operation, "export")
+            readbacks.append(target)
+            return subprocess.CompletedProcess(args, 0, json.dumps(native.get(target)))
+
+        self.stack.enter_context(patch.object(box, "run", side_effect=host_run))
+        self.stack.enter_context(
+            patch.object(box, "host_command", side_effect=lambda _, *args: args)
+        )
+        self.stack.enter_context(
+            patch.object(history_reader, "assert_host_safe", return_value={})
+        )
+        return (imports, readbacks, native)
+
+    def checked_history(self):
+        return guarded_purge.sync_and_stop(
+            box, self.path, self.ident, self.engine, lambda: None
+        ).history
+
+    def test_exact_plain_purge_proves_new_and_unchanged_root_and_child_archives(self):
+        imports, readbacks, _ = self.native_purge_fixture()
+        history = self.checked_history()
+        routes = {
+            sid: box.archive_id(self.ident + "-v2", sid, "ses")
+            for sid in ("ses_parent", "ses_child")
+        }
+        self.assertEqual(history.inventory, tuple(routes))
+        self.assertEqual({link.source: link.archive for link in history.links}, routes)
+        self.assertEqual(imports, list(routes.values()))
+        self.assertEqual(readbacks, imports)
+        checkpoints = {}
+        for link in history.links:
+            path = self.archived / (link.archive + ".json")
+            checkpoints[path.name] = (path.stat().st_ino, path.read_bytes())
+            self.assertEqual(link.digest, hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(self.run_plain_purge(), 0)
+        self.assertEqual(imports, list(routes.values()))
+        self.assertEqual(readbacks, list(routes.values()) * 2)
+        for name, old in checkpoints.items():
+            path = self.retired / "history" / name
+            self.assertEqual((path.stat().st_ino, path.read_bytes()), old)
+
+    def test_exact_plain_purge_refuses_unchanged_archive_without_current_host_proof(
+        self,
+    ):
+        imports, readbacks, native = self.native_purge_fixture()
+        self.checked_history()
+        del native[imports[0]]
+        with self.assertRaises(box.BoxError):
+            self.run_plain_purge()
+        self.assertEqual(len(imports), 2)
+        self.assertEqual(readbacks, imports + imports[:1])
+        self.assertEqual(self.engine.removals, [])
+        self.assert_original_evidence()
+
+    def test_exact_plain_purge_refuses_unbound_or_substituted_recovery_archive(self):
+        self.native_purge_fixture()
+        sync_and_stop = guarded_purge.sync_and_stop
+        for change in (
+            "missing",
+            "new-bytes",
+            "same-bytes-new-inode",
+            "unmatched",
+            "no-proof",
+        ):
+            with self.subTest(change=change):
+
+                def changed(*args):
+                    proof = sync_and_stop(*args)
+                    link = proof.history.links[0]
+                    archive = self.archived / (link.archive + ".json")
+                    if change == "missing":
+                        archive.unlink()
+                    elif change == "new-bytes":
+                        value = json.loads(archive.read_bytes())
+                        value["info"]["title"] = "substitute"
+                        box.atomic_json(archive, value)
+                    elif change == "same-bytes-new-inode":
+                        box.atomic_json(archive, json.loads(archive.read_bytes()))
+                    elif change == "unmatched":
+                        return replace(proof, history=replace(proof.history, links=()))
+                    else:
+                        return replace(proof, history=None)
+                    return proof
+
+                with patch.object(guarded_purge, "sync_and_stop", side_effect=changed):
+                    with self.assertRaisesRegex(
+                        box.BoxError, "archive|verified native history"
+                    ):
+                        self.run_plain_purge()
+                self.assertEqual(self.engine.removals, [])
+                self.assertFalse(self.retired.exists())
+                self.assert_original_evidence()
+
+    def test_exact_plain_purge_refuses_directory_only_or_changed_inventory(self):
+        _, _, archive = self.plain_purge_fixture()
+        for change in ("directory-only", "changed"):
+            with self.subTest(change=change):
+                tail = {
+                    "id": "ses_later",
+                    "location": {"directory": str(self.project)},
+                    "time": {"updated": 9},
+                }
+                replies = (
+                    [subprocess.CompletedProcess((), 0, "[]\n", "")]
+                    if change == "directory-only"
+                    else [whole_inventory([]), whole_inventory([tail])]
+                )
+                with patch.object(self.engine, "history_read", side_effect=replies):
+                    with self.assertRaisesRegex(box.BoxError, "inventory"):
+                        self.run_plain_purge()
+                self.assertEqual(self.engine.removals, [])
+                self.assertTrue(archive.is_file())
+                self.assert_original_evidence()
+
+    def test_exact_plain_purge_refuses_namespaced_archive_collisions_before_export(
+        self,
+    ):
+        project = str(self.project)
+        exports = tuple(
+            {
+                "info": {
+                    "id": source,
+                    "location": {"directory": project},
+                    "time": {"updated": 1},
+                },
+                "messages": [],
+            }
+            for source in ("ses_collision", "sesOther_collision")
+        )
+        _, events, _ = self.plain_purge_fixture(exports=exports)
+        with self.assertRaisesRegex(box.BoxError, "unique recovery archive"):
+            self.run_plain_purge()
+        self.assertNotIn("export", events)
+        self.assertEqual(self.engine.removals, [])
+
+    def test_exact_plain_purge_requires_durable_archive_file_before_removal(self):
+        self.native_purge_fixture()
+        archive = self.archived / (
+            box.archive_id(self.ident + "-v2", "ses_parent", "ses") + ".json"
+        )
+        fsync = os.fsync
+
+        def fail_archive_sync(fd):
+            if os.readlink(f"/proc/self/fd/{fd}") == str(archive):
+                raise OSError("synthetic archive sync failure")
+            return fsync(fd)
+
+        with patch.object(
+            guarded_purge.os, "fsync", side_effect=fail_archive_sync
+        ) as sync:
+            with self.assertRaises(box.BoxError):
+                self.run_plain_purge()
+        self.assertTrue(sync.called)
+        self.assertTrue(archive.is_file())
+        self.assertEqual(self.engine.removals, [])
+        self.assert_original_evidence()
+
+    def test_exact_plain_purge_rechecks_archives_at_remove_process_admission(self):
+        self.native_purge_fixture()
+        archive = self.archived / (
+            box.archive_id(self.ident + "-v2", "ses_parent", "ses") + ".json"
+        )
+        remove = self.engine.remove
+
+        def substitute(kind, target, **kwargs):
+            box.atomic_json(archive, json.loads(archive.read_bytes()))
+            return remove(kind, target, **kwargs)
+
+        with patch.object(self.engine, "remove", side_effect=substitute):
+            with self.assertRaisesRegex(box.BoxError, "recovery archives changed"):
+                self.run_plain_purge()
+        self.assertEqual(self.engine.removals, [])
         self.assert_original_evidence()
 
     def test_exact_plain_purge_syncs_stops_verifies_both_absences_and_retires(self):
@@ -1344,7 +1592,16 @@ class GuardedDiscardTests(unittest.TestCase):
             self.assertEqual(self.run_plain_purge(), 0)
         self.assertEqual(
             events,
-            ["start", "mount", "digest", "history", "stop", "container", "volume"],
+            [
+                "start",
+                "mount",
+                "digest",
+                "history",
+                "history",
+                "stop",
+                "container",
+                "volume",
+            ],
         )
         self.assertEqual(
             self.engine.removals, [("container", OLD), ("volume", self.name)]
@@ -1377,7 +1634,9 @@ class GuardedDiscardTests(unittest.TestCase):
                 box.BoxError, "exact stopped guarded purge container changed"
             ):
                 self.run_plain_purge()
-        self.assertEqual(events, ["start", "mount", "digest", "history", "stop"])
+        self.assertEqual(
+            events, ["start", "mount", "digest", "history", "history", "stop"]
+        )
         self.assertEqual(self.engine.removals, [])
         self.assertEqual(native_runtime_guard.load(self.path), guard)
         self.assertTrue(archive.is_file())
@@ -1555,7 +1814,9 @@ class GuardedDiscardTests(unittest.TestCase):
         box.atomic_json(archive, invalid)
         with self.assertRaisesRegex(box.BoxError, "unexpected provenance"):
             self.run_plain_purge()
-        self.assertEqual(events, ["start", "mount", "digest", "history", "stop"])
+        self.assertEqual(
+            events, ["start", "mount", "digest", "history", "history", "stop"]
+        )
         self.assertEqual(self.engine.removals, [])
         self.assertEqual(native_runtime_guard.load(self.path), guard)
         self.assertEqual(json.loads(archive.read_bytes()), invalid)

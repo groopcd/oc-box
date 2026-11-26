@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -48,6 +49,58 @@ class _StoppedPass:
     plan: disposal.Plan
     immutable: tuple
     generation: disposal._RunningGeneration
+    history: "_ArchiveProof"
+
+
+@dataclass(frozen=True)
+class _ArchiveLink:
+    source: str
+    archive: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class _ArchiveProof:
+    inventory: tuple
+    links: tuple
+    snapshot: tuple
+
+
+def _archive_routes(box, data, sources):
+    _require(
+        type(sources) is tuple
+        and len(sources) <= _MAX_ARCHIVES
+        and all(
+            type(sid) is str and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", sid)
+            for sid in sources
+        )
+        and len(set(sources)) == len(sources),
+        "Guarded purge could not verify a unique native source inventory.",
+    )
+    routes = {sid: box.archive_id(data["id"] + "-v2", sid, "ses") for sid in sources}
+    _require(
+        len(set(routes.values())) == len(routes),
+        "Guarded purge could not verify unique recovery archive identities.",
+    )
+    return routes
+
+
+def _archive_digests(box, data, inventory, links):
+    routes = _archive_routes(box, data, inventory)
+    _require(
+        type(links) is tuple
+        and len(links) == len(routes)
+        and all(
+            type(link) is _ArchiveLink
+            and routes.get(link.source) == link.archive
+            and type(link.digest) is str
+            and re.fullmatch(r"[a-f0-9]{64}", link.digest)
+            for link in links
+        )
+        and {link.source for link in links} == routes.keys(),
+        "Guarded purge recovery archives do not exactly cover the native inventory.",
+    )
+    return {link.archive + ".json": link.digest for link in links}
 
 
 class _PassiveBox:
@@ -201,14 +254,24 @@ class _History:
         self.guard, self.engine, self.reviewed = guard, engine, reviewed
         self.admission = admission
         self.generation = generation
+        self.rows = None
+        self.routes = {}
+        self.links = {}
 
     def __call__(self, data, action, settings):
         _require(
             data == self.data
-            and set(settings) == ({"session"} if action == "export" else set()),
+            and (
+                action == "sessions"
+                and not settings
+                or action == "export"
+                and set(settings) == {"session"}
+                and settings["session"] in self.routes
+                and settings["session"] not in self.links
+            ),
             "The guarded purge history request changed.",
         )
-        return self.engine.history_read(
+        result = self.engine.history_read(
             self.box,
             data,
             self.guard,
@@ -218,6 +281,111 @@ class _History:
             generation=self.generation,
             **settings,
         )
+        if result.returncode:
+            bridge = self.box.opencode_v2_io
+            message = bridge.fixed_message(result.stderr)
+            if message in (
+                bridge.PURGE_HOME_SCOPE,
+                bridge.PURGE_PROJECT_SCOPE,
+                bridge.PURGE_INVENTORY,
+            ):
+                raise disposal.Refused(message)
+            if action == "sessions" and message not in bridge.PENDING_MESSAGES:
+                raise disposal.Refused(bridge.PURGE_INVENTORY)
+        return result
+
+    def _read_inventory(self):
+        bridge = self.box.opencode_v2_io
+        reply = self.box.run_v2_history(self.data, "sessions")
+        try:
+            proof = bridge.named_native_json(reply.stdout.encode("utf-8"))
+        except ValueError:
+            raise disposal.Refused(bridge.PURGE_INVENTORY) from None
+        _require(
+            type(proof) is dict
+            and set(proof) == {"scope", "sessions"}
+            and proof["scope"] == bridge.PURGE_INVENTORY_SCOPE
+            and type(proof["sessions"]) is list
+            and len(proof["sessions"]) <= _MAX_ARCHIVES,
+            bridge.PURGE_INVENTORY,
+        )
+        values = self.box._validated_v2_inventory(proof["sessions"], self.data)
+        for item in values:
+            bridge.web_session_info(item)
+        return values
+
+    def inventory(self, path, data):
+        _require(
+            path == self.path and data == self.data and self.rows is None,
+            "The guarded purge history inventory is not bound to this sync.",
+        )
+        self.rows = self._read_inventory()
+        self.routes = _archive_routes(
+            self.box, data, tuple(row["id"] for row in self.rows)
+        )
+        # Reject historical bindings that would cause the serial writer to
+        # overwrite a different archive, including a dormant colliding source.
+        prior = self.box.session_state(path)
+        hosts, checkpoints = prior.get("host_sessions", {}), prior.get("synced", {})
+        owners = {archive: source for source, archive in self.routes.items()}
+        _require(
+            type(hosts) is dict
+            and type(checkpoints) is dict
+            and all(type(sid) is str and type(aid) is str for sid, aid in hosts.items())
+            and all(owners.get(aid, sid) == sid for sid, aid in hosts.items())
+            and all(
+                (sid not in hosts and sid not in checkpoints)
+                or (
+                    hosts.get(sid) == aid
+                    and type(checkpoints.get(sid)) is str
+                    and re.fullmatch(r"[a-f0-9]{64}", checkpoints[sid])
+                )
+                for sid, aid in self.routes.items()
+            ),
+            "Guarded purge found an unmatched recovery archive checkpoint.",
+        )
+        return self.box.refresh_sessions(path, data, inventory=self.rows)
+
+    def check_archive(self, source, archived, target, checkpoint, state):
+        archive = archived["info"]["id"]
+        _require(
+            self.routes.get(source) == archive
+            and source not in self.links
+            and self.box.opencode_compat.native(archived)
+            and (
+                checkpoint is None
+                and source not in state.get("host_sessions", {})
+                and not os.path.lexists(target)
+                or type(checkpoint) is str
+                and re.fullmatch(r"[a-f0-9]{64}", checkpoint)
+                and state.get("host_sessions", {}).get(source) == archive
+            ),
+            "Guarded purge found an unmatched native recovery archive.",
+        )
+
+    def verified_archive(self, source, archive, digest):
+        _require(
+            source not in self.links and self.routes.get(source) == archive,
+            "The guarded purge archive acknowledgement did not match its source.",
+        )
+        self.links[source] = _ArchiveLink(source, archive, digest)
+
+    def finish(self):
+        _require(
+            self.rows is not None and self._read_inventory() == self.rows,
+            "Guarded purge native inventory changed or was not verified.",
+        )
+        inventory, links = tuple(self.routes), tuple(self.links.values())
+        digests = _archive_digests(self.box, self.data, inventory, links)
+        snapshot = _archive_snapshot(
+            self.box,
+            self.path,
+            self.data,
+            validate=True,
+            required=True,
+            digests=digests,
+        )
+        return _ArchiveProof(inventory, links, snapshot)
 
     def host_environment(self, path, data, environment):
         _require(
@@ -452,6 +620,7 @@ def sync_and_stop(box, path, ident, engine, check_lock):
                 history = box._GUARDED_PURGE_HISTORY.set(reader)
                 try:
                     box.sync_sessions(path, data, announce=False)
+                    proof = reader.finish()
                 finally:
                     box._GUARDED_PURGE_HISTORY.reset(history)
             except BaseException:
@@ -460,7 +629,7 @@ def sync_and_stop(box, path, ident, engine, check_lock):
                 if passive.start_dispatched and passive.generation is not None:
                     stop(passive.generation)
                 raise
-            return _StoppedPass(engine, stop(generation), immutable, generation)
+            return _StoppedPass(engine, stop(generation), immutable, generation, proof)
         finally:
             runtime._ACTIVE.reset(marker)
 
@@ -538,7 +707,7 @@ def _project_marker(box, registration, data):
         yield verify, remove
 
 
-def _archive_snapshot(box, path, data, *, validate=False, required=False):
+def _archive_snapshot(box, path, data, *, validate=False, required=False, digests=None):
     """Pin archive names and stamps; validate/fsync recovery copies before rm."""
     with control._workspace_directory(path) as workspace:
         mount = registry._mount_id(workspace)
@@ -562,6 +731,10 @@ def _archive_snapshot(box, path, data, *, validate=False, required=False):
                         "The guarded purge recovery archive exceeds the review limit.",
                     )
                     names.append(entry.name)
+            _require(
+                digests is None or digests.keys() <= set(names),
+                "A guarded purge recovery archive for the native inventory is missing.",
+            )
             snapshot = []
             for name in sorted(names):
                 item = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -575,49 +748,77 @@ def _archive_snapshot(box, path, data, *, validate=False, required=False):
                     and name.endswith(".json"),
                     "The guarded purge recovery archive contains an unsafe entry.",
                 )
-                if validate:
-                    fd = os.open(
+                digest = digests.get(name) if digests is not None else None
+                if validate or digest is not None:
+                    pinned = os.open(
                         name,
-                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                        os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
                         dir_fd=directory,
                     )
-                    with os.fdopen(fd, "rb") as stream:
+                    try:
                         _require(
-                            registry._file_stamp(os.fstat(fd)) == expected
-                            and registry._mount_id(fd) == mount,
+                            registry._file_stamp(os.fstat(pinned)) == expected
+                            and registry._mount_id(pinned) == mount,
                             "A guarded purge recovery archive changed.",
                         )
-                        raw = stream.read(_MAX_ARCHIVE_BYTES + 1)
-                        _require(
-                            len(raw) == item.st_size,
-                            "A guarded purge recovery archive size changed.",
-                        )
-                        archive = json.loads(raw)
-                        ident = name[:-5]
-                        box.validate_session_export(archive, ident)
-                        namespace = data["id"] + (
-                            "-v2" if box.opencode_compat.native(archive) else ""
-                        )
-                        prefix = (
-                            "ses_"
-                            + hashlib.sha256(namespace.encode()).hexdigest()[:12]
-                            + "_"
-                        )
-                        _require(
-                            ident.startswith(prefix)
-                            and box.opencode_compat.directory(archive)
-                            == data["project"],
-                            "The guarded purge recovery archive has unexpected provenance.",
-                        )
-                        _require(
-                            registry._file_stamp(os.fstat(fd))
-                            == expected
-                            == registry._file_stamp(
-                                os.stat(name, dir_fd=directory, follow_symlinks=False)
-                            ),
-                            "A guarded purge recovery archive changed during verification.",
-                        )
-                        os.fsync(fd)
+                        with open(f"/proc/self/fd/{pinned}", "rb") as stream:
+                            if validate:
+                                raw = stream.read(item.st_size + 1)
+                                _require(
+                                    len(raw) == item.st_size,
+                                    "A guarded purge recovery archive size changed.",
+                                )
+                                if digest is not None:
+                                    _require(
+                                        hashlib.sha256(raw).hexdigest() == digest,
+                                        "Guarded purge recovery archive bytes do not match the verified sync.",
+                                    )
+                                archive = json.loads(raw)
+                                ident = name[:-5]
+                                box.validate_session_export(archive, ident)
+                                native = box.opencode_compat.native(archive)
+                                namespace = data["id"] + ("-v2" if native else "")
+                                prefix = (
+                                    "ses_"
+                                    + hashlib.sha256(namespace.encode()).hexdigest()[
+                                        :12
+                                    ]
+                                    + "_"
+                                )
+                                _require(
+                                    ident.startswith(prefix)
+                                    and (digest is None or native)
+                                    and box.opencode_compat.directory(archive)
+                                    == data["project"],
+                                    "The guarded purge recovery archive has unexpected provenance.",
+                                )
+                                os.fsync(stream.fileno())
+                            else:
+                                actual, remaining = hashlib.sha256(), item.st_size
+                                while remaining:
+                                    chunk = stream.read(min(remaining, 65536))
+                                    _require(
+                                        chunk,
+                                        "A guarded purge recovery archive size changed.",
+                                    )
+                                    actual.update(chunk)
+                                    remaining -= len(chunk)
+                                _require(
+                                    not stream.read(1) and actual.hexdigest() == digest,
+                                    "Guarded purge recovery archive bytes do not match the verified sync.",
+                                )
+                            _require(
+                                registry._file_stamp(os.fstat(pinned))
+                                == expected
+                                == registry._file_stamp(
+                                    os.stat(
+                                        name, dir_fd=directory, follow_symlinks=False
+                                    )
+                                ),
+                                "A guarded purge recovery archive changed during verification.",
+                            )
+                    finally:
+                        os.close(pinned)
                 snapshot.append((name, expected))
             _require(
                 sorted(os.listdir(directory)) == sorted(names),
@@ -626,6 +827,14 @@ def _archive_snapshot(box, path, data, *, validate=False, required=False):
             if validate:
                 os.fsync(directory)
                 os.fsync(workspace)
+            with registry._child_directory(workspace, "history", mount, owned=True) as (
+                _,
+                current_stamp,
+            ):
+                _require(
+                    current_stamp == stamp,
+                    "Guarded purge recovery archive directory changed.",
+                )
             return stamp, tuple(snapshot)
 
 
@@ -648,7 +857,16 @@ def _dispose_verified(
     ident = registration.workspace_id
     check_marker, remove_marker = marker
     check_retirement, retire = retirement
-    evidence = _archive_snapshot(box, path, data, validate=True, required=True)
+    _require(
+        type(proof.history) is _ArchiveProof,
+        "Guarded purge requires verified native history before disposal.",
+    )
+    digests = _archive_digests(box, data, proof.history.inventory, proof.history.links)
+    evidence = proof.history.snapshot
+    _require(
+        _archive_snapshot(box, path, data, required=True, digests=digests) == evidence,
+        "Guarded purge recovery archives changed after synchronization.",
+    )
 
     with control.disposal_admission(path) as observe:
 
@@ -674,12 +892,14 @@ def _dispose_verified(
                 "The exact stopped guarded purge container changed.",
             )
 
-        def check(expected):
-            check_local()
+        def check_archives():
             _require(
                 _archive_snapshot(box, path, data, required=True) == evidence,
                 "Guarded purge recovery archives changed.",
             )
+
+        def check(expected):
+            check_local()
             resources = disposal._review_resources(
                 box,
                 registration,
@@ -703,6 +923,7 @@ def _dispose_verified(
             if expected.container is not None:
                 check_stopped(expected)
             check_local()
+            check_archives()
 
         expected = reviewed
         for kind, target in (("container", guard.container), ("volume", guard.volume)):
@@ -713,6 +934,7 @@ def _dispose_verified(
                 def spawn():
                     if kind == "container":
                         check_stopped(expected)
+                    check_archives()
                     # Publish stop intent independently of rm completion.
                     # The gate orders only this checked process creation.
                     with control.retirement_gate(path, timeout=0):

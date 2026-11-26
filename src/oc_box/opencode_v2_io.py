@@ -84,6 +84,12 @@ INVENTORY = "Invalid OpenCode 2.x session inventory."
 INVENTORY_ENTRY = "Invalid OpenCode 2.x session inventory entry."
 INVENTORY_INCONSISTENT = "Inconsistent OpenCode 2.x session inventory."
 INVENTORY_CURSOR = "Invalid OpenCode 2.x session inventory cursor."
+PURGE_HOME_SCOPE = (
+    "Guarded purge requires exactly one verified native history store in the private home; "
+    "preserve any other or unverified history separately."
+)
+PURGE_PROJECT_SCOPE = "Guarded purge found native history outside the workspace project; preserve it separately."
+PURGE_INVENTORY = "Guarded purge could not verify a complete native history inventory."
 HISTORY = "Invalid OpenCode 2.x projected history."
 HISTORY_MESSAGE = "Invalid OpenCode 2.x projected message."
 HISTORY_INCONSISTENT = "Inconsistent OpenCode 2.x projected history."
@@ -109,6 +115,9 @@ FIXED_MESSAGES = frozenset(
         INVENTORY_ENTRY,
         INVENTORY_INCONSISTENT,
         INVENTORY_CURSOR,
+        PURGE_HOME_SCOPE,
+        PURGE_PROJECT_SCOPE,
+        PURGE_INVENTORY,
         HISTORY,
         HISTORY_MESSAGE,
         HISTORY_INCONSISTENT,
@@ -769,6 +778,9 @@ def refresh_credentials(binary, entries):
 
 
 HISTORY_SOURCE_24 = frozenset(("2.4.0", "2.4.1"))
+PURGE_INVENTORY_SCOPE = "oc-box.private-home-v2/1"
+PURGE_INVENTORY_LIMIT = 10000
+_PURGE_HOME_ENTRY_LIMIT = 100000
 HISTORY_SOURCE_SUPPORTED = HISTORY_SOURCE_24 | {"2.3.0"}
 HISTORY_SOURCE_MAX_PAYLOAD = 131072
 HISTORY_SOURCE_MARKER = "oc-box-history-source: "
@@ -834,6 +846,213 @@ def _source_stat_identity(info):
     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink)
 
 
+def _purge_home_scope(home, deadline):
+    """Prove scope for stock on-disk native stores, not arbitrary backup files."""
+    canonical = (".local", "share", "opencode", "oc-box-v2.db")
+    allowed = {
+        canonical,
+        canonical[:-1] + ("oc-box-v2.db-wal",),
+        canonical[:-1] + ("oc-box-v2.db-shm",),
+    }
+    legacy = {("storage", kind) for kind in ("session", "message", "part")}
+    count = 0
+
+    def mount_id(fd):
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+            for line in info:
+                if line.startswith("mnt_id:\t"):
+                    return int(line.partition("\t")[2])
+        raise FixedError(PURGE_HOME_SCOPE)
+
+    def stamp(info):
+        return _source_stat_identity(info), info.st_size, info.st_ctime_ns
+
+    flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+
+    def walk(fd, parts, mount):
+        nonlocal count
+        before = stamp(os.fstat(fd))
+        if len(parts) > 64 or mount_id(fd) != mount:
+            raise FixedError(PURGE_HOME_SCOPE)
+        with os.scandir(fd) as children:
+            for entry in children:
+                count += 1
+                _deadline_timeout(deadline)
+                if count > _PURGE_HOME_ENTRY_LIMIT:
+                    raise FixedError(PURGE_HOME_SCOPE)
+                name = entry.name
+                location = (*parts, name)
+                # V1 also used per-session JSON under storage/. A separately
+                # named SQLite store is possible via OPENCODE_DB or XDG. Never
+                # open it as a database or follow aliases to look for history.
+                if location[-2:] in legacy or (
+                    location not in allowed
+                    and re.search(
+                        r"\.(?:db|sqlite3?)(?:-(?:wal|shm|journal))?$", name, re.I
+                    )
+                ):
+                    raise FixedError(PURGE_HOME_SCOPE)
+                child = os.open(name, flags, dir_fd=fd)
+                try:
+                    info = os.fstat(child)
+                    if location == canonical[: len(location)] and (
+                        not stat.S_ISDIR(info.st_mode)
+                        if len(location) < len(canonical)
+                        else not stat.S_ISREG(info.st_mode)
+                    ):
+                        raise FixedError(PURGE_HOME_SCOPE)
+                    if stat.S_ISDIR(info.st_mode):
+                        readable = os.open(".", directory, dir_fd=child)
+                        try:
+                            walk(readable, location, mount)
+                        finally:
+                            os.close(readable)
+                    elif stat.S_ISREG(info.st_mode) and location not in allowed:
+                        # The filename is not authority: SQLite accepts
+                        # extensionless paths. Inspect only signature bytes,
+                        # never read another store or follow a symlink.
+                        if info.st_size >= 8:
+                            if mount_id(child) != mount:
+                                raise FixedError(PURGE_HOME_SCOPE)
+                            with open(
+                                f"/proc/self/fd/{child}", "rb", buffering=0
+                            ) as stream:
+                                header = stream.read(16)
+                            if (
+                                header.startswith(b"SQLite format 3\x00")
+                                or header[:4]
+                                in (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
+                                or header[:8] == b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+                            ):
+                                raise FixedError(PURGE_HOME_SCOPE)
+                    if stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) != stamp(
+                        info
+                    ):
+                        raise FixedError(PURGE_HOME_SCOPE)
+                finally:
+                    os.close(child)
+        if stamp(os.fstat(fd)) != before:
+            raise FixedError(PURGE_HOME_SCOPE)
+
+    try:
+        fd = os.open(home, directory | os.O_NOFOLLOW)
+        try:
+            original = stamp(os.fstat(fd))
+            walk(fd, (), mount_id(fd))
+            if stamp(os.stat(home, follow_symlinks=False)) != original:
+                raise FixedError(PURGE_HOME_SCOPE)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise FixedError(PURGE_HOME_SCOPE) from None
+
+
+def _purge_store_ids(connection, directory):
+    """Metadata-only corroboration against the whole quiet, pinned SQLite store."""
+    for name in ("session", "message", "part"):
+        kind = connection.execute(
+            "SELECT type FROM sqlite_master WHERE name = ?", (name,)
+        ).fetchall()
+        if kind and (
+            kind != [("table",)]
+            or connection.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone()
+        ):
+            raise FixedError(PURGE_HOME_SCOPE)
+    if connection.execute(
+        "SELECT 1 FROM session_v2 WHERE typeof(directory) != 'text' "
+        "OR directory != ? COLLATE BINARY LIMIT 1",
+        (directory,),
+    ).fetchone():
+        raise FixedError(PURGE_PROJECT_SCOPE)
+    if connection.execute(
+        "SELECT 1 FROM session_v2 WHERE typeof(id) != 'text' "
+        "OR length(CAST(id AS BLOB)) NOT BETWEEN 4 AND 128 LIMIT 1"
+    ).fetchone():
+        raise FixedError(PURGE_INVENTORY)
+    rows = connection.execute(
+        "SELECT id FROM session_v2 LIMIT ?", (PURGE_INVENTORY_LIMIT + 1,)
+    ).fetchall()
+    ids = frozenset(row[0] for row in rows)
+    if len(rows) > PURGE_INVENTORY_LIMIT or len(ids) != len(rows):
+        raise FixedError(PURGE_INVENTORY)
+    return ids
+
+
+def _purge_session_inventory(request, directory, expected, deadline):
+    """Authenticated, unfiltered native listing. Only audited for 2.4.0/2.4.1.
+
+    session.list forwards optional filters to SessionStore.list; no directory,
+    project, parent, or archive filter is implicit in these releases. Cursors
+    carry filters, and every nonempty page has a next cursor, even a short
+    page. Require its empty terminator and independently match every store ID.
+
+    Audited upstream v2.4.0 (44aed4fd1446) and v2.4.1 (6f0514052a3c):
+    packages/server/src/handlers/session.ts, packages/core/src/session.ts and
+    packages/core/src/session/store.ts. A service's view covers only its DB.
+    """
+    route = "/api/session?order=asc&limit=100"
+    cursor, last = None, None
+    values, seen, cursors = [], set(), set()
+    while True:
+        page = request(
+            "GET",
+            route + ("&cursor=" + quote(cursor, safe="") if cursor else ""),
+            deadline=deadline,
+            max_body=4 * 1024 * 1024,
+        )
+        if (
+            type(page) is not dict
+            or set(page) != {"data", "cursor"}
+            or type(page["data"]) is not list
+            or len(page["data"]) > 100
+            or type(page["cursor"]) is not dict
+        ):
+            raise FixedError(PURGE_INVENTORY)
+        if not page["data"]:
+            if page["cursor"] != {"previous": None, "next": None} or seen != expected:
+                raise FixedError(PURGE_INVENTORY)
+            break
+        if (
+            set(page["cursor"]) != {"next", "previous"}
+            or any(
+                type(value) is not str or not 1 <= len(value) <= 4096
+                for value in page["cursor"].values()
+            )
+            or page["cursor"]["next"] in cursors
+        ):
+            raise FixedError(PURGE_INVENTORY)
+        for info in page["data"]:
+            web_session_info(info)
+            if info["location"]["directory"] != directory:
+                raise FixedError(PURGE_PROJECT_SCOPE)
+            ident, updated = info["id"], info["time"]["updated"]
+            order = (updated, ident)
+            if (
+                ident in seen
+                or ident not in expected
+                or (last is not None and order <= last)
+            ):
+                raise FixedError(PURGE_INVENTORY)
+            last = order
+            seen.add(ident)
+            values.append(
+                {
+                    "id": ident,
+                    "location": {"directory": directory},
+                    "time": {
+                        key: info["time"][key]
+                        for key in ("updated", "archived")
+                        if key in info["time"]
+                    },
+                    **({"parentID": info["parentID"]} if "parentID" in info else {}),
+                }
+            )
+        cursor = page["cursor"]["next"]
+        cursors.add(cursor)
+    return {"scope": PURGE_INVENTORY_SCOPE, "sessions": values}
+
+
 def _history_source_24_paths(guards, database, deadline):
     """Check the audited blob root before following any SQLite sidecar path."""
     guards["_check_24_blobs"](database.parent, deadline)
@@ -883,7 +1102,14 @@ def _history_source_24_queue_known(connection):
 
 
 def history_source_database(
-    guards, database, *, deadline=None, version="2.3.0", expected=None, preflight=False
+    guards,
+    database,
+    *,
+    deadline=None,
+    version="2.3.0",
+    expected=None,
+    preflight=False,
+    purge_inventory=None,
 ):
     """Read execution metadata only; never initialize, migrate or edit a store.
 
@@ -1040,6 +1266,7 @@ def history_source_database(
                     "time_busy": "INTEGER",
                     "time_idle": "INTEGER",
                     **({"resume_attempts": "INTEGER"} if exact else {}),
+                    **({"directory": "TEXT"} if purge_inventory is not None else {}),
                 },
                 "id",
             )
@@ -1108,6 +1335,8 @@ def history_source_database(
                     raise HistorySourceError(fallback)
             elif connection.execute("SELECT 1 FROM schedule LIMIT 1").fetchone():
                 fallback = "schedule-present"
+            if fallback is None and purge_inventory is not None:
+                purge_inventory(connection)
             bound()
         verify(database.lstat())
         if deadline is not None:
@@ -1365,7 +1594,19 @@ def history_source_lease(binary, *, purge_read=False):
     database = Path(settings["home"]) / ".local/share/opencode/oc-box-v2.db"
     release = settings["version"]
     exact = release in HISTORY_SOURCE_24
+    inspect_scope = purge_read and settings["action"] == "sessions"
+    store_ids = None
+
+    def capture_inventory(connection):
+        nonlocal store_ids
+        ids = _purge_store_ids(connection, settings["directory"])
+        if store_ids is not None and ids != store_ids:
+            raise FixedError(PURGE_INVENTORY)
+        store_ids = ids
+
     database_options = {}
+    if inspect_scope:
+        _purge_home_scope(settings["home"], startup_deadline)
     if exact:
         # A stale or active native registration is not permission to start a
         # second service on the source. Never discover it or read credentials.
@@ -1378,6 +1619,8 @@ def history_source_lease(binary, *, purge_read=False):
             except FileNotFoundError:
                 expected = _SOURCE_ABSENT
             database_options = {"version": release, "expected": expected}
+            if inspect_scope:
+                database_options["purge_inventory"] = capture_inventory
         except guards["Refusal"] as error:
             raise HistorySourceError(error.category) from None
         except OSError:
@@ -1385,6 +1628,8 @@ def history_source_lease(binary, *, purge_read=False):
     fallback = history_source_database(
         guards, database, deadline=startup_deadline, preflight=exact, **database_options
     )
+    if inspect_scope and fallback == "database-missing":
+        raise FixedError(PURGE_HOME_SCOPE)
     if fallback and not exact:
         write_control_record(descriptor, {"fallback": fallback})
         return
@@ -1486,10 +1731,16 @@ def history_source_lease(binary, *, purge_read=False):
                 # The caller requests one checked read, never an endpoint or
                 # control token. No fallback from this fenced native source.
                 value = (
-                    session_inventory(request, settings["directory"])
-                    if settings["action"] == "sessions"
+                    _purge_session_inventory(
+                        request, settings["directory"], store_ids, startup_deadline
+                    )
+                    if inspect_scope
                     else checked_export(request, settings["session"])
                 )
+                if not inspect_scope and INTERRUPTED in value:
+                    # Preserve the source if native is known to omit any of
+                    # its persisted history. Ordinary sync still reports it.
+                    raise FixedError(PURGE_INVENTORY)
             else:
                 ready = {"endpoint": request.endpoint}
                 if "scratch_binding" in settings:
@@ -1529,6 +1780,8 @@ def history_source_lease(binary, *, purge_read=False):
             history_source_database(
                 guards, database, deadline=final_deadline, **database_options
             )
+        if inspect_scope:
+            _purge_home_scope(settings["home"], time.monotonic() + 15)
         if purge_read:
             print(json.dumps(value, separators=(",", ":")), flush=True)
 
