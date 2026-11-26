@@ -256,6 +256,8 @@ class _History:
         self.generation = generation
         self.rows = None
         self.routes = {}
+        self.metadata = {}
+        self.checked_exports = set()
         self.links = {}
         self.replacement = None
 
@@ -290,6 +292,10 @@ class _History:
                 bridge.PURGE_PROJECT_SCOPE,
                 bridge.PURGE_INVENTORY,
                 bridge.PURGE_REVERT,
+                bridge.PURGE_METADATA_SCHEMA,
+                bridge.PURGE_METADATA_LIMIT,
+                bridge.PURGE_METADATA_PROJECTION,
+                bridge.PURGE_METADATA_CHANGED,
             ):
                 raise disposal.Refused(message)
             if action == "sessions" and message not in bridge.PENDING_MESSAGES:
@@ -314,6 +320,12 @@ class _History:
         values = self.box._validated_v2_inventory(proof["sessions"], self.data)
         for item in values:
             bridge.web_session_info(item)
+            _require(
+                item.keys() <= {"id", "location", "time", "parentID", "metadataDigest"}
+                and type(item.get("metadataDigest")) is str
+                and re.fullmatch(r"[a-f0-9]{64}", item["metadataDigest"]),
+                bridge.PURGE_METADATA_SCHEMA,
+            )
         return values
 
     def inventory(self, path, data):
@@ -322,6 +334,7 @@ class _History:
             "The guarded purge history inventory is not bound to this sync.",
         )
         self.rows = self._read_inventory()
+        self.metadata = {row["id"]: row["metadataDigest"] for row in self.rows}
         self.routes = _archive_routes(
             self.box, data, tuple(row["id"] for row in self.rows)
         )
@@ -348,10 +361,24 @@ class _History:
         )
         return self.box.refresh_sessions(path, data, inventory=self.rows)
 
+    def verify_source_projection(self, source, info):
+        bridge = self.box.opencode_v2_io
+        _require(
+            source in self.metadata and source not in self.checked_exports,
+            bridge.PURGE_INVENTORY,
+        )
+        try:
+            digest = bridge._purge_native_metadata(info)[0]
+        except bridge.FixedError as error:
+            raise disposal.Refused(str(error)) from None
+        _require(digest == self.metadata[source], bridge.PURGE_METADATA_CHANGED)
+        self.checked_exports.add(source)
+
     def check_archive(self, source, archived, target, checkpoint, state):
         archive = archived["info"]["id"]
         _require(
             self.routes.get(source) == archive
+            and source in self.checked_exports
             and source not in self.links
             and self.box.opencode_compat.native(archived)
             and (
@@ -464,7 +491,17 @@ class _History:
 
     def finish(self):
         _require(
-            self.rows is not None and self._read_inventory() == self.rows,
+            self.rows is not None and self.checked_exports == self.routes.keys(),
+            "Guarded purge native inventory changed or was not verified.",
+        )
+        final = self._read_inventory()
+        metadata = {row["id"]: row["metadataDigest"] for row in final}
+        _require(
+            metadata.keys() != self.metadata.keys() or metadata == self.metadata,
+            self.box.opencode_v2_io.PURGE_METADATA_CHANGED,
+        )
+        _require(
+            final == self.rows,
             "Guarded purge native inventory changed or was not verified.",
         )
         inventory, links = tuple(self.routes), tuple(self.links.values())

@@ -58,6 +58,10 @@ SCHEMAS_24 = (
 )
 
 
+EMPTY_METADATA = bridge._purge_metadata_signature(None)[0]
+PURGE_SESSION_SCHEMA = "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT, metadata TEXT)"
+
+
 class GuardedPurgeInventoryTests(unittest.TestCase):
     def test_native_unfiltered_pages_require_exact_sql_coverage_and_terminal_cursor(
         self,
@@ -80,12 +84,18 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
             "cursor": {"next": "next/two", "previous": "prev"},
         }
         done = {"data": [], "cursor": {"next": None, "previous": None}}
-        ids = {root["id"], child["id"]}
+        ids = dict.fromkeys((root["id"], child["id"]), EMPTY_METADATA)
         request = Mock(side_effect=[page, subsequent, done])
         deadline = time.monotonic() + 5
         self.assertEqual(
             bridge._purge_session_inventory(request, project, ids, deadline),
-            {"scope": bridge.PURGE_INVENTORY_SCOPE, "sessions": [root, child]},
+            {
+                "scope": bridge.PURGE_INVENTORY_SCOPE,
+                "sessions": [
+                    {**value, "metadataDigest": EMPTY_METADATA}
+                    for value in (root, child)
+                ],
+            },
         )
         self.assertEqual(
             [call.args for call in request.call_args_list],
@@ -100,16 +110,14 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
         )
         empty = Mock(return_value=done)
         self.assertEqual(
-            bridge._purge_session_inventory(empty, project, set(), deadline)[
-                "sessions"
-            ],
+            bridge._purge_session_inventory(empty, project, {}, deadline)["sessions"],
             [],
         )
         for reason, values, expected in (
             ("missing SQL ID", [page, done], ids),
-            ("foreign SQL ID", [page], {child["id"]}),
+            ("foreign SQL ID", [page], {child["id"]: EMPTY_METADATA}),
             ("early terminator", [{"data": [root], "cursor": done["cursor"]}], ids),
-            ("wrong empty cursor", [{"data": [], "cursor": {}}], set()),
+            ("wrong empty cursor", [{"data": [], "cursor": {}}], {}),
             ("duplicate", [page, {**subsequent, "data": [root]}], ids),
             ("cursor cycle", [page, {**subsequent, "cursor": page["cursor"]}], ids),
         ):
@@ -124,26 +132,28 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
     def test_sql_corroboration_refuses_legacy_or_outside_native_rows(self):
         with contextlib.closing(sqlite3.connect(":memory:")) as database:
             project = "/synthetic/project"
-            database.execute(
-                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT)"
-            )
+            database.execute(PURGE_SESSION_SCHEMA)
             database.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
-            self.assertEqual(bridge._purge_store_ids(database, project), set())
+            self.assertEqual(bridge._purge_store_inventory(database, project), {})
             database.execute(
-                "INSERT INTO session_v2 VALUES (?, ?, NULL)", ("ses_saved", project)
+                "INSERT INTO session_v2 VALUES (?, ?, NULL, NULL)",
+                ("ses_saved", project),
             )
-            self.assertEqual(bridge._purge_store_ids(database, project), {"ses_saved"})
+            self.assertEqual(
+                bridge._purge_store_inventory(database, project),
+                {"ses_saved": EMPTY_METADATA},
+            )
             database.execute(
-                "INSERT INTO session_v2 VALUES ('ses_other', '/synthetic/other', NULL)"
+                "INSERT INTO session_v2 VALUES ('ses_other', '/synthetic/other', NULL, NULL)"
             )
             with self.assertRaisesRegex(bridge.FixedError, "outside the workspace"):
-                bridge._purge_store_ids(database, project)
+                bridge._purge_store_inventory(database, project)
             database.execute("DELETE FROM session_v2 WHERE id = 'ses_other'")
             database.execute("INSERT INTO session VALUES ('ses_legacy')")
             with self.assertRaisesRegex(
                 bridge.FixedError, "exactly one verified native history store"
             ):
-                bridge._purge_store_ids(database, project)
+                bridge._purge_store_inventory(database, project)
 
     def test_staged_revert_is_refused_in_sql_inventory_and_raw_native_export(self):
         project, sid = "/synthetic/project", "ses_saved"
@@ -162,18 +172,18 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
             ],
         }
         with contextlib.closing(sqlite3.connect(":memory:")) as database:
+            database.execute(PURGE_SESSION_SCHEMA)
             database.execute(
-                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT)"
+                "INSERT INTO session_v2 VALUES (?, ?, NULL, NULL)", (sid, project)
             )
-            database.execute(
-                "INSERT INTO session_v2 VALUES (?, ?, NULL)", (sid, project)
+            self.assertEqual(
+                bridge._purge_store_inventory(database, project), {sid: EMPTY_METADATA}
             )
-            self.assertEqual(bridge._purge_store_ids(database, project), {sid})
             for value in (json.dumps(staged), "null", "malformed-private-value"):
                 with self.subTest(value=value):
                     database.execute("UPDATE session_v2 SET revert = ?", (value,))
                     with self.assertRaises(bridge.FixedError) as error:
-                        bridge._purge_store_ids(database, project)
+                        bridge._purge_store_inventory(database, project)
                     self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
 
         info = {
@@ -190,7 +200,7 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
         )
         with self.assertRaises(bridge.FixedError) as error:
             bridge._purge_session_inventory(
-                listing, project, {sid}, time.monotonic() + 5
+                listing, project, {sid: EMPTY_METADATA}, time.monotonic() + 5
             )
         self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
         request = Mock(
@@ -200,8 +210,182 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
             ]
         )
         with self.assertRaises(bridge.FixedError) as error:
-            bridge._purge_checked_export(request, sid)
+            bridge._purge_checked_export(
+                request, sid, EMPTY_METADATA, time.monotonic() + 5
+            )
         self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
+
+    def test_persisted_metadata_must_match_native_list_and_the_exact_export_identity(
+        self,
+    ):
+        project, sid = "/synthetic/project", "ses_saved"
+        public = {
+            "list": [True, 1, None, {"number": 0.125}],
+            "text": "synthetic \u0394",
+        }
+        stored = {**public, "synthetic_hidden": {"state": "not for diagnostics"}}
+        info = {"id": sid, "location": {"directory": project}, "time": {"updated": 1}}
+        end = {"data": [], "cursor": {"next": None, "previous": None}}
+        deadline = time.monotonic() + 5
+
+        def listing(metadata):
+            return Mock(
+                side_effect=[
+                    {
+                        "data": [{**info, **metadata}],
+                        "cursor": {"next": "n", "previous": "p"},
+                    },
+                    end,
+                ]
+            )
+
+        def exporting(metadata, *, ident=sid):
+            return Mock(
+                side_effect=[
+                    end,
+                    {
+                        "data": {
+                            "info": {**info, **metadata, "id": ident},
+                            "messages": [],
+                        }
+                    },
+                ]
+            )
+
+        with contextlib.closing(sqlite3.connect(":memory:")) as database:
+            database.execute(PURGE_SESSION_SCHEMA)
+            database.execute(
+                "INSERT INTO session_v2 VALUES (?, ?, NULL, ?)",
+                (sid, project, json.dumps(stored)),
+            )
+            hidden = bridge._purge_store_inventory(database, project)
+            for native in ({"metadata": public}, {}):
+                with self.subTest(missing="metadata" not in native):
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_session_inventory(
+                            listing(native), project, hidden, deadline
+                        )
+                    self.assertEqual(
+                        str(error.exception), bridge.PURGE_METADATA_PROJECTION
+                    )
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_checked_export(
+                            exporting(native), sid, hidden[sid], deadline
+                        )
+                    self.assertEqual(
+                        str(error.exception), bridge.PURGE_METADATA_PROJECTION
+                    )
+            database.execute(
+                "UPDATE session_v2 SET metadata=?",
+                (json.dumps(public, sort_keys=True),),
+            )
+            preserved = bridge._purge_store_inventory(database, project)
+        wire = bridge._purge_session_inventory(
+            listing({"metadata": public}), project, preserved, deadline
+        )
+        self.assertEqual(wire["sessions"], [{**info, "metadataDigest": preserved[sid]}])
+        self.assertNotIn("synthetic_hidden", json.dumps(wire))
+        self.assertNotIn("synthetic \\u0394", json.dumps(wire))
+        export = bridge._purge_checked_export(
+            exporting({"metadata": public}), sid, preserved[sid], deadline
+        )
+        self.assertEqual(
+            export["info"]["metadata"], public
+        )  # Only the private archive carries values.
+        with self.assertRaisesRegex(
+            bridge.FixedError, "complete native history inventory"
+        ):
+            bridge._purge_checked_export(
+                exporting({"metadata": public}, ident="ses_other"),
+                sid,
+                preserved[sid],
+                deadline,
+            )
+        with self.assertRaises(bridge.FixedError) as error:
+            bridge._purge_session_inventory(
+                listing({"metadata": None}), project, preserved, deadline
+            )
+        self.assertEqual(str(error.exception), bridge.PURGE_METADATA_SCHEMA)
+
+    def test_metadata_preflight_refuses_invalid_or_unrepresentable_sql_before_projection(
+        self,
+    ):
+        project = "/synthetic/project"
+        for definition in (
+            "",
+            ", metadata BLOB",
+            ", metadata TEXT GENERATED ALWAYS AS ('{}')",
+        ):
+            with (
+                self.subTest(definition=definition),
+                contextlib.closing(sqlite3.connect(":memory:")) as db,
+            ):
+                db.execute(
+                    f"CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT{definition})"
+                )
+                with self.assertRaises(bridge.FixedError) as error:
+                    bridge._purge_store_inventory(db, project)
+                self.assertEqual(str(error.exception), bridge.PURGE_METADATA_SCHEMA)
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute(PURGE_SESSION_SCHEMA)
+            db.execute(
+                "INSERT INTO session_v2 VALUES ('ses_saved', ?, NULL, NULL)", (project,)
+            )
+            for raw in (
+                "null",
+                "[]",
+                "not-json",
+                b"\xff",
+                '{"duplicate":1,"duplicate":2}',
+                '{"value":NaN}',
+                '{"value":1.00000000000000000000001}',
+                '{"value":-0}',
+                '{"value":9007199254740992}',
+                '{"value":"\\ud800"}',
+            ):
+                with self.subTest(raw=raw):
+                    db.execute("UPDATE session_v2 SET metadata=?", (raw,))
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_store_inventory(db, project)
+                    self.assertEqual(str(error.exception), bridge.PURGE_METADATA_SCHEMA)
+        with self.assertRaises(bridge.FixedError) as error:
+            bridge._purge_decode_json(b'{"metadata":{"x":1,"x":2}}')
+        self.assertEqual(str(error.exception), bridge.PURGE_METADATA_SCHEMA)
+        sign = bridge._purge_metadata_signature
+        self.assertNotEqual(sign({"value": True}), sign({"value": 1}))
+        self.assertNotEqual(sign(None), sign({}))
+        self.assertEqual(
+            sign(bridge._purge_decode_json(b'{"value":1.00}')), sign({"value": 1})
+        )
+
+    def test_metadata_has_independent_row_aggregate_and_decode_bounds(self):
+        project = "/synthetic/project"
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute(PURGE_SESSION_SCHEMA)
+            db.executemany(
+                "INSERT INTO session_v2 VALUES (?, ?, NULL, ?)",
+                [
+                    (sid, project, '{"value": "synthetic"}')
+                    for sid in ("ses_one", "ses_two")
+                ],
+            )
+            for name, limit in (
+                ("_PURGE_METADATA_ROW_BYTES", 16),
+                ("_PURGE_METADATA_TOTAL_BYTES", 30),
+            ):
+                with self.subTest(name=name), patch.object(bridge, name, limit):
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_store_inventory(db, project)
+                    self.assertEqual(str(error.exception), bridge.PURGE_METADATA_LIMIT)
+        for name, limit, value in (
+            ("_PURGE_METADATA_DEPTH", 2, {"nested": [[True]]}),
+            ("_PURGE_METADATA_NODES", 3, {"a": [1, 2, 3]}),
+            ("_PURGE_METADATA_ROW_BYTES", 11, {"a": "\u0394\u0394\u0394"}),
+        ):
+            with self.subTest(name=name), patch.object(bridge, name, limit):
+                with self.assertRaises(bridge.FixedError) as error:
+                    bridge._purge_metadata_signature(value)
+                self.assertEqual(str(error.exception), bridge.PURGE_METADATA_LIMIT)
 
     def test_whole_home_refuses_unknown_named_and_extensionless_stores_without_opening_them(
         self,
@@ -2117,6 +2301,8 @@ class GuardedPurgeSourceTests(unittest.TestCase):
             ("cleanup", "cleanup-failed"),
             ("late-revert", bridge.PURGE_REVERT),
             ("reaped-revert", bridge.PURGE_REVERT),
+            ("invalid-metadata", bridge.PURGE_METADATA_SCHEMA),
+            ("late-metadata", bridge.PURGE_METADATA_CHANGED),
         ):
             with self.subTest(mode=mode):
                 payload = {
@@ -2166,13 +2352,20 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                 def read_inventory(selected, directory, expected, deadline):
                     self.assertIs(selected, request)
                     self.assertEqual(directory, settings["directory"])
-                    self.assertEqual(expected, {"sessynthetic"})
+                    self.assertEqual(expected, {"sessynthetic": EMPTY_METADATA})
                     events.append("inventory")
                     if mode == "late-revert":
                         stage()
+                    if mode == "late-metadata":
+                        database.execute(
+                            "UPDATE session_v2 SET metadata=?",
+                            (json.dumps({"new": 1}),),
+                        )
                     return {
                         "scope": bridge.PURGE_INVENTORY_SCOPE,
-                        "sessions": [{"id": "sessynthetic"}],
+                        "sessions": [
+                            {"id": "sessynthetic", "metadataDigest": EMPTY_METADATA}
+                        ],
                     }
 
                 with (
@@ -2234,16 +2427,21 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                         bridge, "_purge_session_inventory", side_effect=read_inventory
                     ),
                 ):
+                    database.execute(PURGE_SESSION_SCHEMA)
                     database.execute(
-                        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT)"
-                    )
-                    database.execute(
-                        "INSERT INTO session_v2 VALUES ('sessynthetic', ?, NULL)",
-                        (settings["directory"],),
+                        "INSERT INTO session_v2 VALUES ('sessynthetic', ?, NULL, ?)",
+                        (
+                            settings["directory"],
+                            "[]" if mode == "invalid-metadata" else None,
+                        ),
                     )
                     if reason is None:
                         bridge.history_source_lease(binary, purge_read=True)
-                    elif reason == bridge.PURGE_REVERT:
+                    elif reason in (
+                        bridge.PURGE_REVERT,
+                        bridge.PURGE_METADATA_SCHEMA,
+                        bridge.PURGE_METADATA_CHANGED,
+                    ):
                         with self.assertRaises(bridge.FixedError) as error:
                             bridge.history_source_lease(binary, purge_read=True)
                         self.assertEqual(str(error.exception), reason)
@@ -2255,6 +2453,9 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                     pin.assert_not_called()
                 elif mode == "queued":
                     self.assertNotIn("service-start", events)
+                elif mode == "invalid-metadata":
+                    self.assertEqual(events, ["home-scope", "service", "metadata"])
+                    pin.assert_not_called()
                 else:
                     self.assertEqual(
                         events,
@@ -2281,7 +2482,16 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                     )
                 self.assertEqual(
                     output.getvalue(),
-                    '{"scope":"oc-box.private-home-v2/1","sessions":[{"id":"sessynthetic"}]}\n'
+                    json.dumps(
+                        {
+                            "scope": bridge.PURGE_INVENTORY_SCOPE,
+                            "sessions": [
+                                {"id": "sessynthetic", "metadataDigest": EMPTY_METADATA}
+                            ],
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
                     if mode == "success"
                     else "",
                 )

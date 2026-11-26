@@ -3607,6 +3607,9 @@ def export_container_session(data, ident):
             raise BoxError(
                 "OpenCode 2.x session moved outside this workspace directory."
             )
+        guarded_purge = _GUARDED_PURGE_HISTORY.get()
+        if guarded_purge is not None:
+            guarded_purge.verify_source_projection(ident, exported["info"])
         return exported
     # Podman gives the child a pipe even when host output is a regular file.
     # Spool in-container too to avoid mainline's large-stdout truncation.

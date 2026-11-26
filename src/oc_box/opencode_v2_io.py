@@ -6,6 +6,7 @@ memory/pipes; a fresh --stdio server never elects or modifies a shared service.
 
 import base64
 import contextlib
+from decimal import Decimal
 import hashlib
 from http.client import HTTPConnection
 import json
@@ -93,6 +94,10 @@ PURGE_INVENTORY = "Guarded purge could not verify a complete native history inve
 PURGE_REVERT = (
     "Guarded purge found a staged native revert; resolve it in OpenCode before purging."
 )
+PURGE_METADATA_SCHEMA = "Guarded purge found unsupported session metadata."
+PURGE_METADATA_LIMIT = "Guarded purge session metadata exceeds the verification limits."
+PURGE_METADATA_PROJECTION = "Guarded purge found persisted session metadata missing or different in the native projection."
+PURGE_METADATA_CHANGED = "Guarded purge session metadata changed during verification."
 HISTORY = "Invalid OpenCode 2.x projected history."
 HISTORY_MESSAGE = "Invalid OpenCode 2.x projected message."
 HISTORY_INCONSISTENT = "Inconsistent OpenCode 2.x projected history."
@@ -122,6 +127,10 @@ FIXED_MESSAGES = frozenset(
         PURGE_PROJECT_SCOPE,
         PURGE_INVENTORY,
         PURGE_REVERT,
+        PURGE_METADATA_SCHEMA,
+        PURGE_METADATA_LIMIT,
+        PURGE_METADATA_PROJECTION,
+        PURGE_METADATA_CHANGED,
         HISTORY,
         HISTORY_MESSAGE,
         HISTORY_INCONSISTENT,
@@ -163,7 +172,9 @@ def _deadline_timeout(deadline, maximum=60):
     return min(maximum, remaining)
 
 
-def _deadline_http(parsed, method, path, data, headers, deadline, *, max_body=None):
+def _deadline_http(
+    parsed, method, path, data, headers, deadline, *, max_body=None, decode=None
+):
     """Public HTTPConnection socket access keeps every I/O within one budget."""
     connection = HTTPConnection(
         parsed.hostname, parsed.port, timeout=_deadline_timeout(deadline)
@@ -215,7 +226,7 @@ def _deadline_http(parsed, method, path, data, headers, deadline, *, max_body=No
             if max_body is not None:
                 if headers.get_all("Content-Length") != [str(len(body))]:
                     raise FixedError(READINESS)
-                value = named_native_json(body)
+                value = (decode or named_native_json)(body)
             else:
                 value = json.loads(body) if body else None
             _deadline_timeout(deadline)
@@ -289,15 +300,29 @@ def endpoint_request(endpoint, *, no_redirect=False):
         handlers.append(_NoHistoryRedirect())
     opener = build_opener(*handlers)
 
-    def request(method, path, data=None, *, deadline=None, max_body=None, raw=False):
+    def request(
+        method, path, data=None, *, deadline=None, max_body=None, raw=False, decode=None
+    ):
         headers = {"Authorization": auth, "Content-Type": "application/json"}
         encoded = json.dumps(data).encode() if data is not None else None
-        if raw and (deadline is not None or max_body is not None):
+        if (
+            raw
+            and (deadline is not None or max_body is not None)
+            or decode is not None
+            and (deadline is None or max_body is None)
+        ):
             raise FixedError(READINESS)
         if deadline is not None:
             if max_body is not None:
                 return _deadline_http(
-                    parsed, method, path, encoded, headers, deadline, max_body=max_body
+                    parsed,
+                    method,
+                    path,
+                    encoded,
+                    headers,
+                    deadline,
+                    max_body=max_body,
+                    **({"decode": decode} if decode is not None else {}),
                 )
             return _deadline_http(parsed, method, path, encoded, headers, deadline)
         if max_body is not None:
@@ -782,8 +807,14 @@ def refresh_credentials(binary, entries):
 
 
 HISTORY_SOURCE_24 = frozenset(("2.4.0", "2.4.1"))
-PURGE_INVENTORY_SCOPE = "oc-box.private-home-v2/1"
+PURGE_INVENTORY_SCOPE = "oc-box.private-home-v2/2"
 PURGE_INVENTORY_LIMIT = 10000
+_PURGE_METADATA_ROW_BYTES = 64 * 1024
+_PURGE_METADATA_TOTAL_BYTES = 8 * 1024 * 1024
+_PURGE_METADATA_NODES = 8192
+_PURGE_METADATA_DEPTH = 32
+_PURGE_SAFE_INTEGER = (1 << 53) - 1
+_PURGE_EXPORT_BODY_BYTES = 64 * 1024 * 1024
 _PURGE_HOME_ENTRY_LIMIT = 100000
 _PURGE_HOME_LINK_BYTES = 16 * 1024 * 1024
 HISTORY_SOURCE_SUPPORTED = HISTORY_SOURCE_24 | {"2.3.0"}
@@ -1040,8 +1071,136 @@ def _purge_home_scope(home, deadline):
         raise FixedError(PURGE_HOME_SCOPE) from None
 
 
-def _purge_store_ids(connection, directory):
-    """Metadata-only corroboration against the whole quiet, pinned SQLite store."""
+def _purge_decode_json(raw):
+    """Keep ambiguous/rounded JSON from masquerading as faithful metadata."""
+
+    def unique(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise FixedError(PURGE_METADATA_SCHEMA)
+        return value
+
+    def integer(token):
+        if len(token) > 128:
+            raise FixedError(PURGE_METADATA_LIMIT)
+        if token == "-0":
+            raise FixedError(PURGE_METADATA_SCHEMA)
+        return int(token)
+
+    def fraction(token):
+        if len(token) > 128:
+            raise FixedError(PURGE_METADATA_LIMIT)
+        value = float(token)
+        # Compare the decoded decimal spelling before ordinary float equality
+        # can hide precision loss (including underflow or signed zero).
+        if (
+            not math.isfinite(value)
+            or value == 0
+            and token.startswith("-")
+            or Decimal(token) != Decimal(repr(value))
+        ):
+            raise FixedError(PURGE_METADATA_SCHEMA)
+        return value
+
+    def invalid(_):
+        raise FixedError(PURGE_METADATA_SCHEMA)
+
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique,
+            parse_int=integer,
+            parse_float=fraction,
+            parse_constant=invalid,
+        )
+    except FixedError:
+        raise
+    except RecursionError:
+        raise FixedError(PURGE_METADATA_LIMIT) from None
+    except (ValueError, ArithmeticError):
+        raise FixedError(PURGE_METADATA_SCHEMA) from None
+
+
+def _purge_metadata_signature(value):
+    """Hash bounded canonical object data (None is the absent metadata tag)."""
+    if value is not None and type(value) is not dict:
+        raise FixedError(PURGE_METADATA_SCHEMA)
+    remaining = _PURGE_METADATA_NODES
+
+    def normalize(item, depth):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > _PURGE_METADATA_DEPTH:
+            raise FixedError(PURGE_METADATA_LIMIT)
+        kind = type(item)
+        if item is None or kind is bool:
+            return item
+        if kind is str:
+            if len(item) > _PURGE_METADATA_ROW_BYTES:
+                raise FixedError(PURGE_METADATA_LIMIT)
+            return item
+        if kind is float:
+            if not math.isfinite(item) or item == 0 and math.copysign(1, item) < 0:
+                raise FixedError(PURGE_METADATA_SCHEMA)
+            # JSON has one number type. Do not equate booleans with numbers.
+            if not item.is_integer():
+                return item
+            if abs(item) > _PURGE_SAFE_INTEGER:
+                raise FixedError(PURGE_METADATA_SCHEMA)
+            return int(item)
+        if kind is int and abs(item) <= _PURGE_SAFE_INTEGER:
+            return item
+        if kind is list:
+            return [normalize(child, depth + 1) for child in item]
+        if kind is dict:
+            if any(type(key) is not str for key in item):
+                raise FixedError(PURGE_METADATA_SCHEMA)
+            return {
+                normalize(key, depth + 1): normalize(child, depth + 1)
+                for key, child in item.items()
+            }
+        raise FixedError(PURGE_METADATA_SCHEMA)
+
+    digest, size = hashlib.sha256(), 0
+    encoder = json.JSONEncoder(
+        ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    try:
+        for segment in encoder.iterencode(normalize(value, 0)):
+            encoded = segment.encode("utf-8")
+            size += len(encoded)
+            if size > _PURGE_METADATA_ROW_BYTES:
+                raise FixedError(PURGE_METADATA_LIMIT)
+            digest.update(encoded)
+    except UnicodeError:
+        raise FixedError(PURGE_METADATA_SCHEMA) from None
+    return digest.hexdigest(), size
+
+
+def _purge_native_metadata(info):
+    if (
+        type(info) is not dict
+        or "metadata" in info
+        and type(info["metadata"]) is not dict
+    ):
+        raise FixedError(PURGE_METADATA_SCHEMA)
+    return _purge_metadata_signature(info.get("metadata"))
+
+
+def _purge_store_inventory(connection, directory):
+    """Corroborate every source ID and its persisted metadata in one snapshot."""
+    column = [
+        row
+        for row in connection.execute("PRAGMA table_xinfo('session_v2')")
+        if row[1] == "metadata"
+    ]
+    if (
+        len(column) != 1
+        or column[0][2].upper() != "TEXT"
+        or (column[0][3], column[0][5], column[0][6]) != (0, 0, 0)
+        or connection.execute("PRAGMA encoding").fetchone() != ("UTF-8",)
+    ):
+        raise FixedError(PURGE_METADATA_SCHEMA)
     # In both pinned releases RevertEvent.Staged writes session_v2.revert
     # (nullable JSON TEXT); Cleared/Committed reset it to SQL NULL. Refuse even
     # malformed non-NULL state without decoding or returning files/patches.
@@ -1069,13 +1228,37 @@ def _purge_store_ids(connection, directory):
         "OR length(CAST(id AS BLOB)) NOT BETWEEN 4 AND 128 LIMIT 1"
     ).fetchone():
         raise FixedError(PURGE_INVENTORY)
+    if connection.execute(
+        "SELECT 1 FROM session_v2 WHERE typeof(metadata) NOT IN ('null','text') LIMIT 1"
+    ).fetchone():
+        raise FixedError(PURGE_METADATA_SCHEMA)
+    if connection.execute(
+        "SELECT 1 FROM session_v2 WHERE length(CAST(metadata AS BLOB)) > ? LIMIT 1",
+        (_PURGE_METADATA_ROW_BYTES,),
+    ).fetchone():
+        raise FixedError(PURGE_METADATA_LIMIT)
     rows = connection.execute(
-        "SELECT id FROM session_v2 LIMIT ?", (PURGE_INVENTORY_LIMIT + 1,)
-    ).fetchall()
-    ids = frozenset(row[0] for row in rows)
-    if len(rows) > PURGE_INVENTORY_LIMIT or len(ids) != len(rows):
-        raise FixedError(PURGE_INVENTORY)
-    return ids
+        "SELECT id, CAST(metadata AS BLOB) FROM session_v2 LIMIT ?",
+        (PURGE_INVENTORY_LIMIT + 1,),
+    )
+    inventory, input_size, canonical_size = {}, 0, 0
+    for ident, raw in rows:
+        if ident in inventory or len(inventory) == PURGE_INVENTORY_LIMIT:
+            raise FixedError(PURGE_INVENTORY)
+        metadata = None
+        if raw is not None:
+            input_size += len(raw)
+            if input_size > _PURGE_METADATA_TOTAL_BYTES:
+                raise FixedError(PURGE_METADATA_LIMIT)
+            metadata = _purge_decode_json(raw)
+            if type(metadata) is not dict:
+                raise FixedError(PURGE_METADATA_SCHEMA)
+        digest, size = _purge_metadata_signature(metadata)
+        canonical_size += size
+        if canonical_size > _PURGE_METADATA_TOTAL_BYTES:
+            raise FixedError(PURGE_METADATA_LIMIT)
+        inventory[ident] = digest
+    return inventory
 
 
 def _purge_no_native_revert(info):
@@ -1100,12 +1283,14 @@ def _purge_session_inventory(request, directory, expected, deadline):
     route = "/api/session?order=asc&limit=100"
     cursor, last = None, None
     values, seen, cursors = [], set(), set()
+    metadata_size = 0
     while True:
         page = request(
             "GET",
             route + ("&cursor=" + quote(cursor, safe="") if cursor else ""),
             deadline=deadline,
             max_body=4 * 1024 * 1024,
+            decode=_purge_decode_json,
         )
         if (
             type(page) is not dict
@@ -1116,7 +1301,10 @@ def _purge_session_inventory(request, directory, expected, deadline):
         ):
             raise FixedError(PURGE_INVENTORY)
         if not page["data"]:
-            if page["cursor"] != {"previous": None, "next": None} or seen != expected:
+            if (
+                page["cursor"] != {"previous": None, "next": None}
+                or seen != expected.keys()
+            ):
                 raise FixedError(PURGE_INVENTORY)
             break
         if (
@@ -1141,11 +1329,18 @@ def _purge_session_inventory(request, directory, expected, deadline):
                 or (last is not None and order <= last)
             ):
                 raise FixedError(PURGE_INVENTORY)
+            digest, size = _purge_native_metadata(info)
+            metadata_size += size
+            if metadata_size > _PURGE_METADATA_TOTAL_BYTES:
+                raise FixedError(PURGE_METADATA_LIMIT)
+            if digest != expected[ident]:
+                raise FixedError(PURGE_METADATA_PROJECTION)
             last = order
             seen.add(ident)
             values.append(
                 {
                     "id": ident,
+                    "metadataDigest": digest,
                     "location": {"directory": directory},
                     "time": {
                         key: info["time"][key]
@@ -1160,11 +1355,25 @@ def _purge_session_inventory(request, directory, expected, deadline):
     return {"scope": PURGE_INVENTORY_SCOPE, "sessions": values}
 
 
-def _purge_checked_export(request, ident):
-    exported = checked_export(request, ident)
+def _purge_checked_export(request, ident, expected, deadline):
+    def read(method, route):
+        return request(
+            method,
+            route,
+            deadline=deadline,
+            max_body=_PURGE_EXPORT_BODY_BYTES,
+            decode=_purge_decode_json,
+        )
+
+    exported = checked_export(read, ident)
     # The stock export contains Session.get info. Check it before the
     # namespaced host archive drops revert state from the projection.
-    _purge_no_native_revert(exported.get("info"))
+    info = exported.get("info")
+    _purge_no_native_revert(info)
+    if info.get("id") != ident:
+        raise FixedError(PURGE_INVENTORY)
+    if _purge_native_metadata(info)[0] != expected:
+        raise FixedError(PURGE_METADATA_PROJECTION)
     if INTERRUPTED in exported:
         # Preserve the source if native is known to omit persisted history.
         # Ordinary sync still reports its allowed omissions.
@@ -1718,19 +1927,21 @@ def history_source_lease(binary, *, purge_read=False):
     release = settings["version"]
     exact = release in HISTORY_SOURCE_24
     inspect_scope = purge_read and settings["action"] == "sessions"
-    store_ids = None
+    store_inventory = None
 
     def capture_inventory(connection):
-        nonlocal store_ids
-        ids = _purge_store_ids(connection, settings["directory"])
+        nonlocal store_inventory
+        inventory = _purge_store_inventory(connection, settings["directory"])
         if (
-            store_ids is not None
-            and ids != store_ids
+            store_inventory is not None
+            and inventory.keys() != store_inventory.keys()
             or not inspect_scope
-            and settings["session"] not in ids
+            and settings["session"] not in inventory
         ):
             raise FixedError(PURGE_INVENTORY)
-        store_ids = ids
+        if store_inventory is not None and inventory != store_inventory:
+            raise FixedError(PURGE_METADATA_CHANGED)
+        store_inventory = inventory
 
     database_options = {}
     if inspect_scope:
@@ -1860,10 +2071,18 @@ def history_source_lease(binary, *, purge_read=False):
                 # control token. No fallback from this fenced native source.
                 value = (
                     _purge_session_inventory(
-                        request, settings["directory"], store_ids, startup_deadline
+                        request,
+                        settings["directory"],
+                        store_inventory,
+                        startup_deadline,
                     )
                     if inspect_scope
-                    else _purge_checked_export(request, settings["session"])
+                    else _purge_checked_export(
+                        request,
+                        settings["session"],
+                        store_inventory[settings["session"]],
+                        time.monotonic() + 120,
+                    )
                 )
             else:
                 ready = {"endpoint": request.endpoint}
