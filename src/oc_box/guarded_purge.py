@@ -257,6 +257,7 @@ class _History:
         self.rows = None
         self.routes = {}
         self.metadata = {}
+        self.transcripts = {}
         self.checked_exports = set()
         self.links = {}
         self.replacement = None
@@ -296,6 +297,10 @@ class _History:
                 bridge.PURGE_METADATA_LIMIT,
                 bridge.PURGE_METADATA_PROJECTION,
                 bridge.PURGE_METADATA_CHANGED,
+                bridge.PURGE_TRANSCRIPT_SCHEMA,
+                bridge.PURGE_TRANSCRIPT_LIMIT,
+                bridge.PURGE_TRANSCRIPT_PROJECTION,
+                bridge.PURGE_TRANSCRIPT_CHANGED,
             ):
                 raise disposal.Refused(message)
             if action == "sessions" and message not in bridge.PENDING_MESSAGES:
@@ -321,10 +326,23 @@ class _History:
         for item in values:
             bridge.web_session_info(item)
             _require(
-                item.keys() <= {"id", "location", "time", "parentID", "metadataDigest"}
+                item.keys()
+                <= {
+                    "id",
+                    "location",
+                    "time",
+                    "parentID",
+                    "metadataDigest",
+                    "transcriptDigest",
+                }
                 and type(item.get("metadataDigest")) is str
                 and re.fullmatch(r"[a-f0-9]{64}", item["metadataDigest"]),
                 bridge.PURGE_METADATA_SCHEMA,
+            )
+            _require(
+                type(item.get("transcriptDigest")) is str
+                and re.fullmatch(r"[a-f0-9]{64}", item["transcriptDigest"]),
+                bridge.PURGE_TRANSCRIPT_SCHEMA,
             )
         return values
 
@@ -335,6 +353,7 @@ class _History:
         )
         self.rows = self._read_inventory()
         self.metadata = {row["id"]: row["metadataDigest"] for row in self.rows}
+        self.transcripts = {row["id"]: row["transcriptDigest"] for row in self.rows}
         self.routes = _archive_routes(
             self.box, data, tuple(row["id"] for row in self.rows)
         )
@@ -361,17 +380,23 @@ class _History:
         )
         return self.box.refresh_sessions(path, data, inventory=self.rows)
 
-    def verify_source_projection(self, source, info):
+    def verify_source_projection(self, source, exported):
         bridge = self.box.opencode_v2_io
         _require(
             source in self.metadata and source not in self.checked_exports,
             bridge.PURGE_INVENTORY,
         )
         try:
-            digest = bridge._purge_native_metadata(info)[0]
+            digest = bridge._purge_native_metadata(exported["info"])[0]
+            transcript = bridge._purge_transcript_signature(
+                source, exported["messages"]
+            )
         except bridge.FixedError as error:
             raise disposal.Refused(str(error)) from None
         _require(digest == self.metadata[source], bridge.PURGE_METADATA_CHANGED)
+        _require(
+            transcript == self.transcripts[source], bridge.PURGE_TRANSCRIPT_CHANGED
+        )
         self.checked_exports.add(source)
 
     def check_archive(self, source, archived, target, checkpoint, state):
@@ -499,6 +524,12 @@ class _History:
         _require(
             metadata.keys() != self.metadata.keys() or metadata == self.metadata,
             self.box.opencode_v2_io.PURGE_METADATA_CHANGED,
+        )
+        transcripts = {row["id"]: row["transcriptDigest"] for row in final}
+        _require(
+            transcripts.keys() != self.transcripts.keys()
+            or transcripts == self.transcripts,
+            self.box.opencode_v2_io.PURGE_TRANSCRIPT_CHANGED,
         )
         _require(
             final == self.rows,

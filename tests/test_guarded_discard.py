@@ -36,7 +36,8 @@ ENGINE_CLASS = discard.Engine
 SYNC_SESSIONS = box.sync_sessions
 
 
-def whole_inventory(values):
+def whole_inventory(values, *, messages=None):
+    messages = {} if messages is None else messages
     rows = [
         {
             **{
@@ -45,6 +46,9 @@ def whole_inventory(values):
                 if key in info
             },
             "metadataDigest": opencode_v2_io._purge_native_metadata(info)[0],
+            "transcriptDigest": opencode_v2_io._purge_transcript_signature(
+                info["id"], messages.get(info["id"], [])
+            ),
         }
         for info in values
     ]
@@ -1139,7 +1143,10 @@ class GuardedDiscardTests(unittest.TestCase):
                 events.append("history" if action == "sessions" else "export")
             if action == "sessions":
                 self.assertIsNone(session)
-                return whole_inventory([item["info"] for item in exports])
+                return whole_inventory(
+                    [item["info"] for item in exports],
+                    messages={item["info"]["id"]: item["messages"] for item in exports},
+                )
             self.assertEqual(action, "export")
             return subprocess.CompletedProcess((), 0, json.dumps(sessions[session]), "")
 
@@ -1386,7 +1393,14 @@ class GuardedDiscardTests(unittest.TestCase):
                         "fixture": [True, 1, {"nested": "synthetic metadata"}]
                     },
                 },
-                "messages": [{"id": "msg_parent", "type": "user", "text": "synthetic"}],
+                "messages": [
+                    {
+                        "id": "msg_parent",
+                        "type": "user",
+                        "text": "synthetic",
+                        "time": {"created": 1},
+                    }
+                ],
             },
             {
                 "info": {
@@ -1439,18 +1453,34 @@ class GuardedDiscardTests(unittest.TestCase):
 
     def changed_source_projection(self):
         original = self.engine.history_read
+        prior = {
+            "id": "msg_parent",
+            "type": "user",
+            "text": "synthetic",
+            "time": {"created": 1},
+        }
+        added = {
+            "id": "msg_later",
+            "type": "user",
+            "text": "later synthetic source",
+            "time": {"created": 2},
+        }
 
         def changed(box_arg, data, record, reviewed, action, **opts):
             result = original(box_arg, data, record, reviewed, action, **opts)
             if action == "export" and opts.get("session") == "ses_parent":
                 value = json.loads(result.stdout)
-                value["messages"].append(
-                    {
-                        "id": "msg_later",
-                        "type": "user",
-                        "text": "later synthetic source",
-                    }
-                )
+                value["messages"].append(added)
+                return subprocess.CompletedProcess((), 0, json.dumps(value), "")
+            if action == "sessions":
+                value = json.loads(result.stdout)
+                for item in value["sessions"]:
+                    if item["id"] == "ses_parent":
+                        item["transcriptDigest"] = (
+                            opencode_v2_io._purge_transcript_signature(
+                                "ses_parent", [prior, added]
+                            )
+                        )
                 return subprocess.CompletedProcess((), 0, json.dumps(value), "")
             return result
 
@@ -1536,14 +1566,20 @@ class GuardedDiscardTests(unittest.TestCase):
             {"fixture": [True, 1, {"nested": "synthetic metadata"}]},
         )
 
-    def test_exact_purge_binds_metadata_across_list_export_and_final_list_at_fixed_times(
+    def test_exact_purge_binds_metadata_and_transcript_across_reads_at_fixed_times(
         self,
     ):
         imports, _, _ = self.native_purge_fixture()
         original = self.engine.history_read
-        for phase in ("export", "final-list"):
-            with self.subTest(phase=phase):
+        for field, phase in (
+            ("metadata", "export"),
+            ("transcript", "export"),
+            ("metadata", "final-list"),
+            ("transcript", "final-list"),
+        ):
+            with self.subTest(field=field, phase=phase):
                 reads = 0
+                before = len(imports)
 
                 def change(*args, **kwargs):
                     nonlocal reads
@@ -1557,27 +1593,38 @@ class GuardedDiscardTests(unittest.TestCase):
                         and kwargs["session"] == "ses_parent"
                     ):
                         exported = json.loads(result.stdout)
-                        # Same ID, time and transcript; metadata changes only.
-                        exported["info"]["metadata"]["fixture"][0] = 1
+                        # Same session identity and updated time.
+                        if field == "metadata":
+                            exported["info"]["metadata"]["fixture"][0] = 1
+                        else:
+                            exported["messages"][0]["text"] = "changed synthetic input"
                         return subprocess.CompletedProcess(
                             (), 0, json.dumps(exported), ""
                         )
                     if phase == "final-list" and action == "sessions" and reads == 2:
                         value = json.loads(result.stdout)
-                        value["sessions"][0]["metadataDigest"] = (
-                            opencode_v2_io._purge_metadata_signature({})[0]
-                        )
+                        row = value["sessions"][0]
+                        if field == "metadata":
+                            row["metadataDigest"] = (
+                                opencode_v2_io._purge_metadata_signature({})[0]
+                            )
+                        else:
+                            row["transcriptDigest"] = (
+                                opencode_v2_io._purge_transcript_signature(
+                                    row["id"], []
+                                )
+                            )
                         return subprocess.CompletedProcess((), 0, json.dumps(value), "")
                     return result
 
                 with patch.object(self.engine, "history_read", side_effect=change):
                     with self.assertRaisesRegex(
-                        box.BoxError, "metadata changed during verification"
+                        box.BoxError, field + " changed during verification"
                     ):
                         self.run_plain_purge()
                 self.assertEqual(self.engine.removals, [])
                 if phase == "export":
-                    self.assertEqual(imports, [])
+                    self.assertEqual(len(imports), before)
                 self.assert_original_evidence()
 
     def test_exact_plain_purge_refuses_unchanged_archive_without_current_host_proof(

@@ -1,6 +1,7 @@
 """Metadata/pipe safety matrices for ordinary pass-local source reuse."""
 
 import contextlib
+from copy import deepcopy
 import io
 import json
 import os
@@ -60,6 +61,38 @@ SCHEMAS_24 = (
 
 EMPTY_METADATA = bridge._purge_metadata_signature(None)[0]
 PURGE_SESSION_SCHEMA = "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT, metadata TEXT)"
+PURGE_TRANSCRIPT_SCHEMAS = (
+    "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+    "type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, "
+    "time_updated INTEGER NOT NULL, data TEXT NOT NULL)",
+    "CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, "
+    "ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, "
+    "time_updated INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(message_id, ordinal))",
+)
+
+
+def empty_transcript(sid):
+    return bridge._purge_transcript_signature(sid, [])
+
+
+def list_empty_transcripts(request, project, ids, deadline):
+    return bridge._purge_session_inventory(
+        request,
+        project,
+        ids,
+        deadline,
+        transcripts={sid: empty_transcript(sid) for sid in ids},
+    )
+
+
+def export_empty_transcript(request, sid, expected, deadline):
+    return bridge._purge_checked_export(
+        request,
+        sid,
+        expected,
+        deadline,
+        transcript=empty_transcript(sid),
+    )
 
 
 class GuardedPurgeInventoryTests(unittest.TestCase):
@@ -88,11 +121,15 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
         request = Mock(side_effect=[page, subsequent, done])
         deadline = time.monotonic() + 5
         self.assertEqual(
-            bridge._purge_session_inventory(request, project, ids, deadline),
+            list_empty_transcripts(request, project, ids, deadline),
             {
                 "scope": bridge.PURGE_INVENTORY_SCOPE,
                 "sessions": [
-                    {**value, "metadataDigest": EMPTY_METADATA}
+                    {
+                        **value,
+                        "metadataDigest": EMPTY_METADATA,
+                        "transcriptDigest": empty_transcript(value["id"]),
+                    }
                     for value in (root, child)
                 ],
             },
@@ -110,7 +147,7 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
         )
         empty = Mock(return_value=done)
         self.assertEqual(
-            bridge._purge_session_inventory(empty, project, {}, deadline)["sessions"],
+            list_empty_transcripts(empty, project, {}, deadline)["sessions"],
             [],
         )
         for reason, values, expected in (
@@ -125,7 +162,7 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     bridge.FixedError, "complete native history inventory"
                 ):
-                    bridge._purge_session_inventory(
+                    list_empty_transcripts(
                         Mock(side_effect=values), project, expected, deadline
                     )
 
@@ -199,7 +236,7 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
             }
         )
         with self.assertRaises(bridge.FixedError) as error:
-            bridge._purge_session_inventory(
+            list_empty_transcripts(
                 listing, project, {sid: EMPTY_METADATA}, time.monotonic() + 5
             )
         self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
@@ -210,9 +247,7 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
             ]
         )
         with self.assertRaises(bridge.FixedError) as error:
-            bridge._purge_checked_export(
-                request, sid, EMPTY_METADATA, time.monotonic() + 5
-            )
+            export_empty_transcript(request, sid, EMPTY_METADATA, time.monotonic() + 5)
         self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
 
     def test_persisted_metadata_must_match_native_list_and_the_exact_export_identity(
@@ -262,14 +297,14 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
             for native in ({"metadata": public}, {}):
                 with self.subTest(missing="metadata" not in native):
                     with self.assertRaises(bridge.FixedError) as error:
-                        bridge._purge_session_inventory(
+                        list_empty_transcripts(
                             listing(native), project, hidden, deadline
                         )
                     self.assertEqual(
                         str(error.exception), bridge.PURGE_METADATA_PROJECTION
                     )
                     with self.assertRaises(bridge.FixedError) as error:
-                        bridge._purge_checked_export(
+                        export_empty_transcript(
                             exporting(native), sid, hidden[sid], deadline
                         )
                     self.assertEqual(
@@ -280,13 +315,22 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
                 (json.dumps(public, sort_keys=True),),
             )
             preserved = bridge._purge_store_inventory(database, project)
-        wire = bridge._purge_session_inventory(
+        wire = list_empty_transcripts(
             listing({"metadata": public}), project, preserved, deadline
         )
-        self.assertEqual(wire["sessions"], [{**info, "metadataDigest": preserved[sid]}])
+        self.assertEqual(
+            wire["sessions"],
+            [
+                {
+                    **info,
+                    "metadataDigest": preserved[sid],
+                    "transcriptDigest": empty_transcript(sid),
+                }
+            ],
+        )
         self.assertNotIn("synthetic_hidden", json.dumps(wire))
         self.assertNotIn("synthetic \\u0394", json.dumps(wire))
-        export = bridge._purge_checked_export(
+        export = export_empty_transcript(
             exporting({"metadata": public}), sid, preserved[sid], deadline
         )
         self.assertEqual(
@@ -295,14 +339,14 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(
             bridge.FixedError, "complete native history inventory"
         ):
-            bridge._purge_checked_export(
+            export_empty_transcript(
                 exporting({"metadata": public}, ident="ses_other"),
                 sid,
                 preserved[sid],
                 deadline,
             )
         with self.assertRaises(bridge.FixedError) as error:
-            bridge._purge_session_inventory(
+            list_empty_transcripts(
                 listing({"metadata": None}), project, preserved, deadline
             )
         self.assertEqual(str(error.exception), bridge.PURGE_METADATA_SCHEMA)
@@ -517,6 +561,238 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
             with patch.object(bridge.os, "readlink", side_effect=retarget):
                 with self.assertRaisesRegex(bridge.FixedError, "exactly one verified"):
                     bridge._purge_home_scope(home, time.monotonic() + 5)
+
+
+class GuardedPurgeTranscriptTests(unittest.TestCase):
+    sid = "ses_transcript"
+    other = "ses_other"
+    user = "msg_z_user"
+    assistant = "msg_a_assistant"
+    text = {"type": "text", "text": "synthetic content"}
+    tool = {
+        "type": "tool",
+        "id": "call_fixture",
+        "name": "synthetic",
+        "time": {"created": 3, "completed": 4},
+        "state": {
+            "status": "completed",
+            "input": {"value": True},
+            "content": [{"type": "text", "text": "synthetic tool output"}],
+        },
+    }
+
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        for schema in PURGE_TRANSCRIPT_SCHEMAS:
+            self.db.execute(schema)
+        self.user_data = {"time": {"created": 2}, "text": "synthetic input"}
+        self.assistant_data = {
+            "time": {"created": 3, "completed": 4},
+            "agent": "build",
+            "model": {"providerID": "fixture", "id": "fake"},
+            "content": [{"type": "reasoning", "text": "synthetic tail"}],
+        }
+        self.db.executemany(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (self.user, self.sid, "user", 3, 2, 2, json.dumps(self.user_data)),
+                (
+                    self.assistant,
+                    self.sid,
+                    "assistant",
+                    7,
+                    3,
+                    4,
+                    json.dumps(self.assistant_data),
+                ),
+            ],
+        )
+        self.db.executemany(
+            "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    self.assistant,
+                    self.sid,
+                    2,
+                    "text",
+                    None,
+                    3,
+                    4,
+                    json.dumps(self.text),
+                ),
+                (
+                    self.assistant,
+                    self.sid,
+                    6,
+                    "tool",
+                    self.tool["id"],
+                    3,
+                    4,
+                    json.dumps(self.tool),
+                ),
+            ],
+        )
+        self.expected = [
+            {**self.user_data, "id": self.user, "type": "user"},
+            {
+                **self.assistant_data,
+                "id": self.assistant,
+                "type": "assistant",
+                "content": [self.text, self.tool, *self.assistant_data["content"]],
+            },
+        ]
+        self.ids = {self.sid, self.other}
+
+    def transcript(self):
+        return bridge._purge_store_transcripts(self.db, self.ids)[self.sid]
+
+    def test_seq_order_and_split_prefix_inline_tail_project_to_same_typed_payload(self):
+        result = bridge._purge_store_transcripts(self.db, self.ids)
+        sig = bridge._purge_transcript_signature
+        self.assertEqual(
+            result,
+            {self.sid: sig(self.sid, self.expected), self.other: sig(self.other, [])},
+        )
+        self.assertEqual(
+            bridge._purge_store_transcripts(self.db, self.ids, selected=self.sid),
+            {self.sid: result[self.sid]},
+        )
+        self.assertNotEqual(sig(self.sid, self.expected[::-1]), result[self.sid])
+        self.assertNotEqual(sig(self.other, self.expected), result[self.sid])
+
+    def test_independent_sql_proof_rejects_shared_omissions_and_export_only_changes(
+        self,
+    ):
+        digest = self.transcript()
+        finish = {"data": [], "cursor": {"next": None, "previous": None}}
+        no_part = deepcopy(self.expected)
+        del no_part[1]["content"][0]
+        changed = deepcopy(self.expected)
+        changed[1]["content"][1]["state"]["input"]["value"] = 1
+
+        def verify(listed, exported):
+            page = {"data": listed, "cursor": {"next": "n", "previous": "p"}}
+            export = {"data": {"info": {"id": self.sid}, "messages": exported}}
+            return bridge._purge_checked_export(
+                Mock(side_effect=[page, finish, export]),
+                self.sid,
+                EMPTY_METADATA,
+                time.monotonic() + 5,
+                transcript=digest,
+            )
+
+        self.assertEqual(
+            verify(self.expected, self.expected)["messages"], self.expected
+        )
+        for case, listed, exported in (
+            ("shared missing message", self.expected[:1], self.expected[:1]),
+            ("shared missing part", no_part, no_part),
+            ("shared reordered IDs", self.expected[::-1], self.expected[::-1]),
+            ("export missing part", self.expected, no_part),
+            ("export changes boolean to number", self.expected, changed),
+        ):
+            with self.subTest(case=case):
+                with self.assertRaises(bridge.FixedError) as error:
+                    verify(listed, exported)
+                self.assertEqual(
+                    str(error.exception), bridge.PURGE_TRANSCRIPT_PROJECTION
+                )
+
+    def test_sql_refuses_ambiguous_malformed_or_unsupported_rows(self):
+        for name, sql, args in (
+            (
+                "orphan",
+                "UPDATE session_part SET message_id='msg_missing' WHERE ordinal=2",
+                (),
+            ),
+            (
+                "wrong scope",
+                "UPDATE session_part SET session_id=? WHERE ordinal=2",
+                (self.other,),
+            ),
+            (
+                "user owns part",
+                "UPDATE session_part SET message_id=? WHERE ordinal=2",
+                (self.user,),
+            ),
+            (
+                "mismatched type",
+                "UPDATE session_part SET type='reasoning' WHERE ordinal=2",
+                (),
+            ),
+            (
+                "mismatched call",
+                "UPDATE session_part SET call_id='different' WHERE ordinal=6",
+                (),
+            ),
+            (
+                "ambiguous call",
+                "UPDATE session_message SET data=? WHERE id=?",
+                (
+                    json.dumps({**self.assistant_data, "content": [self.tool]}),
+                    self.assistant,
+                ),
+            ),
+            (
+                "duplicate sequence",
+                "UPDATE session_message SET seq=3 WHERE id=?",
+                (self.assistant,),
+            ),
+            (
+                "broken JSON",
+                "UPDATE session_part SET data='not-json-private' WHERE ordinal=2",
+                (),
+            ),
+            (
+                "duplicate JSON key",
+                "UPDATE session_part SET data=? WHERE ordinal=2",
+                ('{"type":"text","text":"one","text":"two"}',),
+            ),
+            (
+                "unfinished assistant",
+                "UPDATE session_message SET data=? WHERE id=?",
+                (
+                    json.dumps({**self.assistant_data, "time": {"created": 3}}),
+                    self.assistant,
+                ),
+            ),
+            (
+                "unproved snapshot",
+                "UPDATE session_message SET data=? WHERE id=?",
+                (json.dumps({**self.assistant_data, "snapshot": {}}), self.assistant),
+            ),
+            (
+                "unproved media",
+                "UPDATE session_message SET data=? WHERE id=?",
+                (json.dumps({**self.user_data, "files": [{}]}), self.user),
+            ),
+            ("unknown schema", "ALTER TABLE session_part ADD extra TEXT", ()),
+        ):
+            with self.subTest(name=name):
+                self.db.execute("SAVEPOINT change")
+                try:
+                    self.db.execute(sql, args)
+                    with self.assertRaises(bridge.FixedError) as error:
+                        self.transcript()
+                    self.assertEqual(
+                        str(error.exception), bridge.PURGE_TRANSCRIPT_SCHEMA
+                    )
+                finally:
+                    self.db.execute("ROLLBACK TO change")
+                    self.db.execute("RELEASE change")
+
+    def test_transcript_row_count_and_payload_bounds(self):
+        for name, limit in (
+            ("_PURGE_TRANSCRIPT_ROW_BYTES", 8),
+            ("_PURGE_TRANSCRIPT_BYTES", 128),
+            ("_PURGE_TRANSCRIPT_MESSAGES", 1),
+            ("_PURGE_TRANSCRIPT_PARTS", 2),
+        ):
+            with self.subTest(name=name), patch.object(bridge, name, limit):
+                with self.assertRaises(bridge.FixedError) as error:
+                    self.transcript()
+                self.assertEqual(str(error.exception), bridge.PURGE_TRANSCRIPT_LIMIT)
 
 
 class DatabaseTests(unittest.TestCase):
@@ -2303,6 +2579,7 @@ class GuardedPurgeSourceTests(unittest.TestCase):
             ("reaped-revert", bridge.PURGE_REVERT),
             ("invalid-metadata", bridge.PURGE_METADATA_SCHEMA),
             ("late-metadata", bridge.PURGE_METADATA_CHANGED),
+            ("late-transcript", bridge.PURGE_TRANSCRIPT_CHANGED),
         ):
             with self.subTest(mode=mode):
                 payload = {
@@ -2349,10 +2626,15 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                         if mode == "reaped-revert":
                             stage()
 
-                def read_inventory(selected, directory, expected, deadline):
+                def read_inventory(
+                    selected, directory, expected, deadline, *, transcripts
+                ):
                     self.assertIs(selected, request)
                     self.assertEqual(directory, settings["directory"])
                     self.assertEqual(expected, {"sessynthetic": EMPTY_METADATA})
+                    self.assertEqual(
+                        transcripts, {"sessynthetic": empty_transcript("sessynthetic")}
+                    )
                     events.append("inventory")
                     if mode == "late-revert":
                         stage()
@@ -2361,10 +2643,24 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                             "UPDATE session_v2 SET metadata=?",
                             (json.dumps({"new": 1}),),
                         )
+                    if mode == "late-transcript":
+                        database.execute(
+                            "INSERT INTO session_message VALUES "
+                            "('msg_late','sessynthetic','user',1,1,1,?)",
+                            (
+                                json.dumps(
+                                    {"time": {"created": 1}, "text": "synthetic input"}
+                                ),
+                            ),
+                        )
                     return {
                         "scope": bridge.PURGE_INVENTORY_SCOPE,
                         "sessions": [
-                            {"id": "sessynthetic", "metadataDigest": EMPTY_METADATA}
+                            {
+                                "id": "sessynthetic",
+                                "metadataDigest": EMPTY_METADATA,
+                                "transcriptDigest": empty_transcript("sessynthetic"),
+                            }
                         ],
                     }
 
@@ -2428,6 +2724,8 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                     ),
                 ):
                     database.execute(PURGE_SESSION_SCHEMA)
+                    for schema in PURGE_TRANSCRIPT_SCHEMAS:
+                        database.execute(schema)
                     database.execute(
                         "INSERT INTO session_v2 VALUES ('sessynthetic', ?, NULL, ?)",
                         (
@@ -2441,6 +2739,7 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                         bridge.PURGE_REVERT,
                         bridge.PURGE_METADATA_SCHEMA,
                         bridge.PURGE_METADATA_CHANGED,
+                        bridge.PURGE_TRANSCRIPT_CHANGED,
                     ):
                         with self.assertRaises(bridge.FixedError) as error:
                             bridge.history_source_lease(binary, purge_read=True)
@@ -2486,7 +2785,13 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                         {
                             "scope": bridge.PURGE_INVENTORY_SCOPE,
                             "sessions": [
-                                {"id": "sessynthetic", "metadataDigest": EMPTY_METADATA}
+                                {
+                                    "id": "sessynthetic",
+                                    "metadataDigest": EMPTY_METADATA,
+                                    "transcriptDigest": empty_transcript(
+                                        "sessynthetic"
+                                    ),
+                                }
                             ],
                         },
                         separators=(",", ":"),

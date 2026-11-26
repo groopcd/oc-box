@@ -86,6 +86,20 @@ def _require(condition, message):
         raise Refused(message)
 
 
+def _history_worker_source(package):
+    if __package__:
+        from .web_named_native_profile import named_native_worker_source
+    else:
+        from web_named_native_profile import named_native_worker_source
+
+    projection = (package / "purge_projection.py").read_text(encoding="utf-8")
+    bridge = (package / "opencode_v2_io.py").read_text(encoding="utf-8")
+    # This source is shipped with the launcher, not taken from input.
+    return named_native_worker_source(
+        f"_guarded_purge_projection_source = {projection!r}\n" + bridge
+    )
+
+
 def _require_plain_history_runtime(guard):
     if __package__:
         from . import opencode_v2_io
@@ -855,11 +869,9 @@ class Engine:
         """
         if __package__:
             from . import history_reader, history_recovery
-            from .web_named_native_profile import named_native_worker_source
         else:
             import history_reader
             import history_recovery
-            from web_named_native_profile import named_native_worker_source
 
         _require_plain_history_runtime(guard)
         home, directory = data["home"], box.container_project(data)
@@ -950,9 +962,7 @@ class Engine:
             [
                 *runtime_safeguard.SYSTEM_HELPER,
                 "-c",
-                named_native_worker_source(
-                    (box.PACKAGE / "opencode_v2_io.py").read_text()
-                ),
+                _history_worker_source(box.PACKAGE),
                 "guarded-purge-history",
                 box.CONTAINER_OPENCODE,
             ],

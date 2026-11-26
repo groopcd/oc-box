@@ -29,6 +29,7 @@ RUNTIME_FILES = (
     "entrypoint_migration.py",
     "guarded_discard.py",
     "guarded_purge.py",
+    "purge_projection.py",
     "podman_config_layers.py",
     "stale_cleanup.py",
     "guarded_devices.py",

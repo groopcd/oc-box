@@ -10,7 +10,13 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from oc_box import installation, oc_box, web_named_account_assets
+from oc_box import (
+    guarded_discard,
+    installation,
+    native_preflight,
+    oc_box,
+    web_named_account_assets,
+)
 from tools import check_package
 from tools.check_release import source_identity
 
@@ -18,6 +24,15 @@ APP = Path(__file__).resolve().parents[1]
 
 
 class PackagingTests(unittest.TestCase):
+    def test_purge_supplement_is_private_to_its_worker_and_argument_sizes_fit(self):
+        _, startup, _ = native_preflight._scripts(oc_box, "2.4.1")
+        guarded = guarded_discard._history_worker_source(oc_box.PACKAGE)
+        # Linux with 4 KiB pages has a 128 KiB per-argument limit, including NUL.
+        self.assertLess(len(startup.encode("utf-8")), 128 * 1024)
+        self.assertLess(len(guarded.encode("utf-8")), 128 * 1024)
+        self.assertNotIn("_guarded_purge_projection_source = ", startup)
+        self.assertIn("_guarded_purge_projection_source = ", guarded)
+
     def test_guarded_discard_imports_from_actual_flat_install_inventory(self):
         with tempfile.TemporaryDirectory() as root:
             target = Path(root)
@@ -77,14 +92,16 @@ class PackagingTests(unittest.TestCase):
             flat = (home / ".local/share/oc-box/current").resolve(strict=True)
             self.assertTrue((flat / "guarded_devices.py").is_file())
             self.assertTrue((flat / "guarded_purge.py").is_file())
+            self.assertTrue((flat / "purge_projection.py").is_file())
             fatal = subprocess.run(
                 [
                     sys.executable,
                     "-B",
                     "-c",
-                    "import oc_box, history_overlap_pass, guarded_purge; "
+                    "import oc_box, history_overlap_pass, guarded_purge, opencode_v2_io; "
                     "assert callable(oc_box._bind_first_history_sync); "
-                    "assert callable(guarded_purge.purge)",
+                    "assert callable(guarded_purge.purge); "
+                    "assert len(opencode_v2_io._purge_transcript_signature('ses_test', [])) == 64",
                 ],
                 cwd=flat,
                 env={"HOME": name, "PATH": "/usr/bin:/bin"},
@@ -167,6 +184,7 @@ class PackagingTests(unittest.TestCase):
                     "opencode_compat.py",
                     "opencode_v2_io.py",
                     "guarded_purge.py",
+                    "purge_projection.py",
                     "workspace_service.py",
                     "web_attachments.py",
                     "web_attachments.js",

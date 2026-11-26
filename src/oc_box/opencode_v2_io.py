@@ -5,6 +5,7 @@ memory/pipes; a fresh --stdio server never elects or modifies a shared service.
 """
 
 import base64
+import builtins
 import contextlib
 from decimal import Decimal
 import hashlib
@@ -98,6 +99,12 @@ PURGE_METADATA_SCHEMA = "Guarded purge found unsupported session metadata."
 PURGE_METADATA_LIMIT = "Guarded purge session metadata exceeds the verification limits."
 PURGE_METADATA_PROJECTION = "Guarded purge found persisted session metadata missing or different in the native projection."
 PURGE_METADATA_CHANGED = "Guarded purge session metadata changed during verification."
+PURGE_TRANSCRIPT_SCHEMA = (
+    "Guarded purge found an unsupported stored transcript or part layout."
+)
+PURGE_TRANSCRIPT_LIMIT = "Guarded purge transcript exceeds the verification limits."
+PURGE_TRANSCRIPT_PROJECTION = "Guarded purge found persisted transcript data missing or different in the native projection."
+PURGE_TRANSCRIPT_CHANGED = "Guarded purge transcript changed during verification."
 HISTORY = "Invalid OpenCode 2.x projected history."
 HISTORY_MESSAGE = "Invalid OpenCode 2.x projected message."
 HISTORY_INCONSISTENT = "Inconsistent OpenCode 2.x projected history."
@@ -131,6 +138,10 @@ FIXED_MESSAGES = frozenset(
         PURGE_METADATA_LIMIT,
         PURGE_METADATA_PROJECTION,
         PURGE_METADATA_CHANGED,
+        PURGE_TRANSCRIPT_SCHEMA,
+        PURGE_TRANSCRIPT_LIMIT,
+        PURGE_TRANSCRIPT_PROJECTION,
+        PURGE_TRANSCRIPT_CHANGED,
         HISTORY,
         HISTORY_MESSAGE,
         HISTORY_INCONSISTENT,
@@ -807,7 +818,7 @@ def refresh_credentials(binary, entries):
 
 
 HISTORY_SOURCE_24 = frozenset(("2.4.0", "2.4.1"))
-PURGE_INVENTORY_SCOPE = "oc-box.private-home-v2/2"
+PURGE_INVENTORY_SCOPE = "oc-box.private-home-v2/3"
 PURGE_INVENTORY_LIMIT = 10000
 _PURGE_METADATA_ROW_BYTES = 64 * 1024
 _PURGE_METADATA_TOTAL_BYTES = 8 * 1024 * 1024
@@ -815,6 +826,10 @@ _PURGE_METADATA_NODES = 8192
 _PURGE_METADATA_DEPTH = 32
 _PURGE_SAFE_INTEGER = (1 << 53) - 1
 _PURGE_EXPORT_BODY_BYTES = 64 * 1024 * 1024
+_PURGE_TRANSCRIPT_ROW_BYTES = 64 * 1024
+_PURGE_TRANSCRIPT_BYTES = 16 * 1024 * 1024
+_PURGE_TRANSCRIPT_MESSAGES = 10000
+_PURGE_TRANSCRIPT_PARTS = 20000
 _PURGE_HOME_ENTRY_LIMIT = 100000
 _PURGE_HOME_LINK_BYTES = 16 * 1024 * 1024
 HISTORY_SOURCE_SUPPORTED = HISTORY_SOURCE_24 | {"2.3.0"}
@@ -1187,6 +1202,29 @@ def _purge_native_metadata(info):
     return _purge_metadata_signature(info.get("metadata"))
 
 
+def _purge_projection():
+    # Only the guarded invocation supplies this shipped source. An imported
+    # host bridge can read the same installed resource; no input-frame code.
+    source = globals().get("_guarded_purge_projection_source")
+    if source is None:
+        source = (
+            Path(__file__).with_name("purge_projection.py").read_text(encoding="utf-8")
+        )
+    scope = dict(globals())
+    builtins.exec(compile(source, "<oc-box purge projection>", "exec"), scope)
+    return scope
+
+
+def _purge_transcript_signature(session, messages):
+    return _purge_projection()["transcript_signature"](session, messages)
+
+
+def _purge_store_transcripts(connection, inventory, *, selected=None):
+    return _purge_projection()["store_transcripts"](
+        connection, inventory, selected=selected
+    )
+
+
 def _purge_store_inventory(connection, directory):
     """Corroborate every source ID and its persisted metadata in one snapshot."""
     column = [
@@ -1268,117 +1306,16 @@ def _purge_no_native_revert(info):
         raise FixedError(PURGE_REVERT)
 
 
-def _purge_session_inventory(request, directory, expected, deadline):
-    """Authenticated, unfiltered native listing. Only audited for 2.4.0/2.4.1.
-
-    session.list forwards optional filters to SessionStore.list; no directory,
-    project, parent, or archive filter is implicit in these releases. Cursors
-    carry filters, and every nonempty page has a next cursor, even a short
-    page. Require its empty terminator and independently match every store ID.
-
-    Audited upstream v2.4.0 (44aed4fd1446) and v2.4.1 (6f0514052a3c):
-    packages/server/src/handlers/session.ts, packages/core/src/session.ts and
-    packages/core/src/session/store.ts. A service's view covers only its DB.
-    """
-    route = "/api/session?order=asc&limit=100"
-    cursor, last = None, None
-    values, seen, cursors = [], set(), set()
-    metadata_size = 0
-    while True:
-        page = request(
-            "GET",
-            route + ("&cursor=" + quote(cursor, safe="") if cursor else ""),
-            deadline=deadline,
-            max_body=4 * 1024 * 1024,
-            decode=_purge_decode_json,
-        )
-        if (
-            type(page) is not dict
-            or set(page) != {"data", "cursor"}
-            or type(page["data"]) is not list
-            or len(page["data"]) > 100
-            or type(page["cursor"]) is not dict
-        ):
-            raise FixedError(PURGE_INVENTORY)
-        if not page["data"]:
-            if (
-                page["cursor"] != {"previous": None, "next": None}
-                or seen != expected.keys()
-            ):
-                raise FixedError(PURGE_INVENTORY)
-            break
-        if (
-            set(page["cursor"]) != {"next", "previous"}
-            or any(
-                type(value) is not str or not 1 <= len(value) <= 4096
-                for value in page["cursor"].values()
-            )
-            or page["cursor"]["next"] in cursors
-        ):
-            raise FixedError(PURGE_INVENTORY)
-        for info in page["data"]:
-            web_session_info(info)
-            _purge_no_native_revert(info)
-            if info["location"]["directory"] != directory:
-                raise FixedError(PURGE_PROJECT_SCOPE)
-            ident, updated = info["id"], info["time"]["updated"]
-            order = (updated, ident)
-            if (
-                ident in seen
-                or ident not in expected
-                or (last is not None and order <= last)
-            ):
-                raise FixedError(PURGE_INVENTORY)
-            digest, size = _purge_native_metadata(info)
-            metadata_size += size
-            if metadata_size > _PURGE_METADATA_TOTAL_BYTES:
-                raise FixedError(PURGE_METADATA_LIMIT)
-            if digest != expected[ident]:
-                raise FixedError(PURGE_METADATA_PROJECTION)
-            last = order
-            seen.add(ident)
-            values.append(
-                {
-                    "id": ident,
-                    "metadataDigest": digest,
-                    "location": {"directory": directory},
-                    "time": {
-                        key: info["time"][key]
-                        for key in ("updated", "archived")
-                        if key in info["time"]
-                    },
-                    **({"parentID": info["parentID"]} if "parentID" in info else {}),
-                }
-            )
-        cursor = page["cursor"]["next"]
-        cursors.add(cursor)
-    return {"scope": PURGE_INVENTORY_SCOPE, "sessions": values}
+def _purge_session_inventory(request, directory, expected, deadline, *, transcripts):
+    return _purge_projection()["session_inventory"](
+        request, directory, expected, deadline, transcripts=transcripts
+    )
 
 
-def _purge_checked_export(request, ident, expected, deadline):
-    def read(method, route):
-        return request(
-            method,
-            route,
-            deadline=deadline,
-            max_body=_PURGE_EXPORT_BODY_BYTES,
-            decode=_purge_decode_json,
-        )
-
-    exported = checked_export(read, ident)
-    # The stock export contains Session.get info. Check it before the
-    # namespaced host archive drops revert state from the projection.
-    info = exported.get("info")
-    _purge_no_native_revert(info)
-    if info.get("id") != ident:
-        raise FixedError(PURGE_INVENTORY)
-    if _purge_native_metadata(info)[0] != expected:
-        raise FixedError(PURGE_METADATA_PROJECTION)
-    if INTERRUPTED in exported:
-        # Preserve the source if native is known to omit persisted history.
-        # Ordinary sync still reports its allowed omissions.
-        raise FixedError(PURGE_INVENTORY)
-    return exported
+def _purge_checked_export(request, ident, expected, deadline, *, transcript):
+    return _purge_projection()["checked_export"](
+        request, ident, expected, deadline, transcript=transcript
+    )
 
 
 def _history_source_24_paths(guards, database, deadline):
@@ -1928,9 +1865,10 @@ def history_source_lease(binary, *, purge_read=False):
     exact = release in HISTORY_SOURCE_24
     inspect_scope = purge_read and settings["action"] == "sessions"
     store_inventory = None
+    store_transcripts = None
 
     def capture_inventory(connection):
-        nonlocal store_inventory
+        nonlocal store_inventory, store_transcripts
         inventory = _purge_store_inventory(connection, settings["directory"])
         if (
             store_inventory is not None
@@ -1941,7 +1879,15 @@ def history_source_lease(binary, *, purge_read=False):
             raise FixedError(PURGE_INVENTORY)
         if store_inventory is not None and inventory != store_inventory:
             raise FixedError(PURGE_METADATA_CHANGED)
+        transcripts = _purge_store_transcripts(
+            connection,
+            inventory,
+            selected=None if inspect_scope else settings["session"],
+        )
+        if store_transcripts is not None and transcripts != store_transcripts:
+            raise FixedError(PURGE_TRANSCRIPT_CHANGED)
         store_inventory = inventory
+        store_transcripts = transcripts
 
     database_options = {}
     if inspect_scope:
@@ -2075,6 +2021,7 @@ def history_source_lease(binary, *, purge_read=False):
                         settings["directory"],
                         store_inventory,
                         startup_deadline,
+                        transcripts=store_transcripts,
                     )
                     if inspect_scope
                     else _purge_checked_export(
@@ -2082,6 +2029,7 @@ def history_source_lease(binary, *, purge_read=False):
                         settings["session"],
                         store_inventory[settings["session"]],
                         time.monotonic() + 120,
+                        transcript=store_transcripts[settings["session"]],
                     )
                 )
             else:
