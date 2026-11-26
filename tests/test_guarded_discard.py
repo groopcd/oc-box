@@ -1,5 +1,6 @@
 import contextlib
 from copy import deepcopy
+from dataclasses import replace
 import io
 import json
 import os
@@ -13,8 +14,11 @@ from unittest.mock import patch
 from oc_box import (
     entrypoint_migration as migration,
     guarded_discard as discard,
+    history_reader,
+    history_recovery,
     native_runtime_guard,
     oc_box as box,
+    opencode_v2_io,
     workspace_control,
 )
 
@@ -553,3 +557,261 @@ class GuardedDiscardTests(unittest.TestCase):
                         box.main(arguments)
             execute.assert_not_called()
             backend.assert_not_called()
+
+    def history_binding(self):
+        registration, _ = discard.workspace_uninstall.read_discard_registration(
+            box.state_root(), self.ident
+        )
+        reviewed = discard._review_resources(
+            box, registration, self.data, self.engine, OLD
+        )
+        engine = object.__new__(ENGINE_CLASS)
+        engine.bound = reviewed.scope
+        engine.config_fd = discard._sealed_config(self.stack, b"")
+        info = os.fstat(engine.config_fd)
+        engine.config_stamp = info.st_dev, info.st_ino
+        engine.flags = ("--remote=false", "--root=/synthetic/graph")
+        engine.environment = {
+            "PATH": "/usr/bin",
+            "CONTAINERS_CONF": "/proc/self/fd/0",
+            "CONTAINERS_STORAGE_CONF": "/proc/self/fd/0",
+        }
+        engine.executable = discard.SimpleNamespace(fd=99, path="/usr/bin/podman")
+        engine.inspect = self.engine.inspect
+        engine.scope = self.engine.scope
+        self.stack.enter_context(patch.object(engine, "_check_binding"))
+        row = self.engine.containers[OLD]
+        row["State"].update(Status="running", Running=True, Pid=42)
+        row["HostConfig"]["PidMode"] = "private"
+        row["Config"].update(
+            Entrypoint=[history_recovery.PASSIVE_ENTRYPOINT],
+            Cmd=["-c", history_recovery.PASSIVE_COMMAND],
+            Env=["PATH=" + history_reader.PATH],
+        )
+        self.data["opencode_version"] = self.guard.version
+        return engine, replace(self.guard, ready=True), reviewed
+
+    def test_exact_history_exec_inherits_config_separately_and_never_forwards_values(
+        self,
+    ):
+        engine, guard, reviewed = self.history_binding()
+        events = []
+
+        @contextlib.contextmanager
+        def admission():
+            events.append("admitted")
+            yield
+            events.append("released")
+
+        def invoke(argv, gate, **opts):
+            with gate():
+                events.append("spawn")
+                self.assertEqual(
+                    argv[:10],
+                    (
+                        "/usr/bin/podman",
+                        *engine.flags,
+                        "exec",
+                        "-i",
+                        "--workdir",
+                        str(self.project),
+                        "--",
+                        OLD,
+                        "/usr/bin/env",
+                    ),
+                )
+                self.assertEqual(argv[10], "-i")
+                self.assertNotIn("--preserve-fd", argv)
+                self.assertNotIn("CONTAINERS_CONF=", " ".join(argv))
+                self.assertNotIn("synthetic-secret", " ".join(argv))
+                self.assertNotIn("sessynthetic", argv)
+                self.assertEqual(opts["executable"], "/proc/self/fd/99")
+                self.assertEqual(opts["pass_fds"], (99, engine.config_fd))
+                self.assertEqual(
+                    opts["env"],
+                    {
+                        "PATH": "/usr/bin",
+                        "CONTAINERS_CONF": f"/proc/self/fd/{engine.config_fd}",
+                        "CONTAINERS_STORAGE_CONF": f"/proc/self/fd/{engine.config_fd}",
+                    },
+                )
+                self.assertEqual(
+                    json.loads(opts["input"]),
+                    {
+                        "directory": str(self.project),
+                        "endpoint": None,
+                        "session": "sessynthetic",
+                    },
+                )
+            os.write(opts["stdout"].fileno(), b"[]\n")
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (
+            patch.dict(os.environ, {"PROVIDER_API_KEY": "synthetic-secret"}),
+            patch.object(history_recovery, "run_admitted", side_effect=invoke),
+        ):
+            result = engine.history_read(
+                box,
+                self.data,
+                guard,
+                reviewed,
+                "export",
+                admission=admission,
+                session="sessynthetic",
+            )
+        self.assertEqual(
+            events, ["admitted", "spawn", "released", "admitted", "released"]
+        )
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr), (0, "[]\n", "")
+        )
+        self.assertFalse(os.get_inheritable(engine.config_fd))
+        self.assertEqual(engine.environment["CONTAINERS_CONF"], "/proc/self/fd/0")
+        self.assertEqual(self.engine.removals, [])
+
+    def test_guarded_history_refuses_wrong_action_and_detects_changed_source_on_return(
+        self,
+    ):
+        engine, guard, reviewed = self.history_binding()
+
+        def invoke(argv, gate, **opts):
+            with gate():
+                os.write(opts["stdout"].fileno(), b"[]\n")
+            self.volume["CreatedAt"] = "2026-02-01T00:00:00Z"
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(
+            history_recovery, "run_admitted", side_effect=invoke
+        ) as child:
+            with self.assertRaisesRegex(discard.Refused, "not admitted"):
+                engine.history_read(
+                    box,
+                    self.data,
+                    guard,
+                    reviewed,
+                    "auth",
+                    admission=contextlib.nullcontext,
+                )
+            child.assert_not_called()
+            with self.assertRaisesRegex(discard.Refused, "private home changed"):
+                engine.history_read(
+                    box,
+                    self.data,
+                    guard,
+                    reviewed,
+                    "sessions",
+                    admission=contextlib.nullcontext,
+                )
+            child.assert_called_once()
+
+    def test_guarded_history_no_native_fallback_on_stop_intent_or_native_refusal(self):
+        engine, guard, reviewed = self.history_binding()
+
+        @contextlib.contextmanager
+        def stopped():
+            raise discard.Refused("Stop intent changed.")
+            yield
+
+        def invoke(argv, gate, **opts):
+            with gate():
+                os.write(opts["stdout"].fileno(), b"synthetic stdout not for reporting")
+                os.write(
+                    opts["stderr"].fileno(),
+                    (
+                        "synthetic config path\n"
+                        + opencode_v2_io.MARKER
+                        + opencode_v2_io.UNSETTLED
+                        + "\n"
+                    ).encode(),
+                )
+                return subprocess.CompletedProcess(argv, 125)
+
+        with patch.object(
+            history_recovery, "run_admitted", side_effect=invoke
+        ) as child:
+            with self.assertRaisesRegex(discard.Refused, "Stop intent changed"):
+                engine.history_read(
+                    box, self.data, guard, reviewed, "sessions", admission=stopped
+                )
+            child.assert_called_once()
+            result = engine.history_read(
+                box,
+                self.data,
+                guard,
+                reviewed,
+                "sessions",
+                admission=contextlib.nullcontext,
+            )
+            self.assertEqual(child.call_count, 2)
+        self.assertEqual(result.returncode, 125)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(
+            result.stderr, opencode_v2_io.MARKER + opencode_v2_io.UNSETTLED
+        )
+        self.assertEqual(self.engine.removals, [])
+
+    def test_guarded_history_rechecks_stop_intent_and_running_generation_after_spawn(
+        self,
+    ):
+        engine, guard, reviewed = self.history_binding()
+        for change in ("stop", "restart"):
+            with self.subTest(change=change):
+                admitted = True
+
+                @contextlib.contextmanager
+                def admission():
+                    if not admitted:
+                        raise discard.Refused("Stop intent changed.")
+                    yield
+
+                def invoke(argv, gate, **opts):
+                    nonlocal admitted
+                    with gate():
+                        os.write(opts["stdout"].fileno(), b"[]\n")
+                    if change == "stop":
+                        admitted = False
+                    else:
+                        self.old["State"]["Pid"] += 1
+                    return subprocess.CompletedProcess(argv, 0)
+
+                with patch.object(history_recovery, "run_admitted", side_effect=invoke):
+                    with self.assertRaisesRegex(
+                        discard.Refused, "Stop intent changed|source restarted"
+                    ):
+                        engine.history_read(
+                            box,
+                            self.data,
+                            guard,
+                            reviewed,
+                            "sessions",
+                            admission=admission,
+                        )
+
+    def test_plain_guarded_purge_does_not_use_legacy_removal_or_discard(self):
+        before = self.path.read_bytes()
+        with (
+            patch.object(box, "check_backend") as backend,
+            patch.object(box.runtime_safeguard, "admit") as admit,
+            patch.object(box, "remove_resources") as legacy_remove,
+            patch.object(discard, "discard") as explicit,
+        ):
+            for operation in (
+                lambda: box.main(["purge", "--workspace", self.ident, "--yes"]),
+                lambda: box.purge(
+                    self.path, self.data, box.parser().parse_args(["purge", "--yes"])
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    box.BoxError, "Plain purge cannot yet verify"
+                ):
+                    operation()
+            admit.assert_not_called()
+            backend.assert_not_called()
+            legacy_remove.assert_not_called()
+            explicit.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(native_runtime_guard.load(self.path), self.guard)
+        self.assertEqual(
+            workspace_control.disposal_observation(self.path), self.control
+        )
+        self.assert_original_evidence()

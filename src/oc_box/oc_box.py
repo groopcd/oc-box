@@ -5716,7 +5716,23 @@ def retain_archive_provenance(path, data):
         print(f"Private archive recovery provenance retained at {retired}.")
 
 
+_GUARDED_PURGE_NOT_BOUND = (
+    "Plain purge cannot yet verify a guarded workspace's final history sync, "
+    "stop, and exact removal on one local Podman store. No resources were "
+    "removed. Keep the workspace and preserve its history with 'oc-box sync' "
+    "or a full backup."
+)
+
+
 def purge(path, data, args):
+    # This legacy removal path is only for unguarded workspaces. In particular
+    # a caller must never use it after a successful guarded history read.
+    if (
+        runtime_safeguard.current() is not None
+        or runtime_safeguard.load(sys.modules[__name__], path) is not None
+        or runtime_safeguard.entrypoint_migration.durable_registry(data)
+    ):
+        raise BoxError(_GUARDED_PURGE_NOT_BOUND)
     if not data.get("restore_incomplete") or args.all or args.delete_sessions:
         try:
             dependencies.require("history")
@@ -5741,9 +5757,8 @@ def purge(path, data, args):
             + data["id"]
             + "' to retain project files and host history."
         )
-    guarded = runtime_safeguard.current()
     if not data.get("restore_incomplete") or args.all or args.delete_sessions:
-        release = guarded.record.version if guarded else detect_opencode_release()
+        release = detect_opencode_release()
         if opencode_compat.major(release) != opencode_compat.major(
             data.get("opencode_version", "1.0.0")
         ):
@@ -5762,12 +5777,7 @@ def purge(path, data, args):
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
     try:
-        if guarded:
-            guarded.begin(sys.modules[__name__], data)
-            guarded.start(sys.modules[__name__], data)
-            runtime_safeguard.verify_container(sys.modules[__name__], data)
-            sync_sessions(path, data)
-        elif (
+        if (
             not (args.delete_sessions or args.all)
             and not data.get("restore_incomplete")
             and inspect_owned(data)
@@ -7086,6 +7096,14 @@ def _main_command(args, argv):
     web_attach_only = False
     stop_selection = None
     stop_v2 = False
+    purge_selection = None
+    if args.command == "purge":
+        purge_selection = find_workspace(args.project, args.workspace)
+        purge_path, selected = purge_selection
+        if selected and runtime_safeguard.load(sys.modules[__name__], purge_path):
+            # Do not even query an ambient Podman store on the disabled path.
+            # The locked dispatch also refuses a concurrently enrolled guard.
+            raise BoxError(_GUARDED_PURGE_NOT_BOUND)
     if args.command == "stop":
         stop_selection = find_workspace(args.project, args.workspace)
         _, selected = stop_selection
@@ -7126,6 +7144,8 @@ def _main_command(args, argv):
         if web_selection is not None
         else stop_selection
         if stop_selection is not None
+        else purge_selection
+        if purge_selection is not None
         else find_workspace(
             args.project, args.workspace, allow_identity_change=args.command == "repair"
         )
@@ -7391,6 +7411,8 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         credentials_open = True
 
     if guard:
+        if args.command == "purge":
+            raise BoxError(_GUARDED_PURGE_NOT_BOUND)
         launch_context.enter_context(
             runtime_safeguard.admit(
                 sys.modules[__name__],

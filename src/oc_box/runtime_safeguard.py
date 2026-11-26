@@ -1018,7 +1018,7 @@ def admit(
         raise box.BoxError(
             "The replacement OS needs baseline setup. Use owning 'oc-box start'."
         )
-    if command not in ("start", "web", "sync", "purge"):
+    if command not in ("start", "web", "sync"):
         raise box.BoxError(
             "This operation is unavailable on a runtime-guarded workspace. "
             "Use guarded start or sync with the admitted version, or back up the workspace."
@@ -1062,7 +1062,7 @@ def admit(
     try:
         saved = guarded_devices.paths(data)
         if saved:
-            if command == "purge" or getattr(args, "persisted", False):
+            if getattr(args, "persisted", False):
                 raise box.BoxError(
                     "This guarded operation requires a workspace without device mappings. "
                     "Keep the mappings; ordinary guarded startup and live history sync are separate."
@@ -1080,12 +1080,6 @@ def admit(
         )
     if previous is None and command != "start":
         raise box.BoxError("Use owning 'oc-box start --runtime-guard' to enroll.")
-    if command == "purge" and (not previous.ready or args.all or args.delete_sessions):
-        raise box.BoxError(
-            "Only plain history-preserving purge with the verified runtime is supported "
-            "by this path. To discard a stopped workspace without starting it, use "
-            "'oc-box purge --workspace WORKSPACE_ID --discard-guarded' and confirm."
-        )
     if retirement_env is None:
         retirement_env = (
             engine_env
@@ -1157,12 +1151,6 @@ def admit(
             raise box.BoxError(
                 "The prior container transition is uncertain. No native launch was admitted. "
                 "Inspect the stopped resources and preserve a backup; do not reset or downgrade to bypass the fence."
-                + (
-                    " To discard without startup, use 'oc-box purge --workspace "
-                    "WORKSPACE_ID --discard-guarded' and confirm."
-                    if command == "purge"
-                    else ""
-                )
             ) from None
         raise box.BoxError(str(exc)) from None
     if converting:
