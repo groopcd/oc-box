@@ -571,6 +571,8 @@ The guarded path uses one verified Podman store throughout the final history syn
 .PP
 Before replacing a host archive, the guarded sync checks that the current native copy still matches its last verified private archive. An edited, moved or unverified copy is not authorized for replacement. Guarded purge also refuses a destination where opening OpenCode could import legacy credentials. Do not edit the selected host archive or its native store during the operation.
 .PP
+The whole\-home check refuses alternate or unaccounted native stores, out\-of\-project sessions, and staged native reverts. Ordinary in\-home symlinks are accepted only when their targets are covered by the same verified inventory; a link outside the audited home is not followed.
+.PP
 Do not change the workspace or its storage with direct Podman or filesystem commands during guarded purge. Launcher locks serialize oc\-box operations; Podman does not offer an atomic compare\-and\-remove for a volume's filesystem identity.
 .PP
 \fB\-\-delete\-sessions\fR additionally deletes the recorded host archive copies, not an original host conversation imported into oc\-box. \fB\-\-all\fR additionally deletes the entire project directory. Project deletion requires the original directory identity and matching marker; if either belongs to another workspace, \fB\-\-all\fR is rejected before deleting any history or resources. Extra externally supplied mounts/volumes are not owned resources unless they bear this workspace's ownership label.

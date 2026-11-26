@@ -2030,6 +2030,11 @@ Guarded purge also refuses a destination where opening OpenCode could
 import legacy credentials.  Do not edit the selected host archive or its
 native store during the operation.
 
+The whole-home check refuses alternate or unaccounted native stores,
+out-of-project sessions, and staged native reverts.  Ordinary in-home
+symlinks are accepted only when their targets are covered by the same
+verified inventory; a link outside the audited home is not followed.
+
 Do not change the workspace or its storage with direct Podman or
 filesystem commands during guarded purge.  Launcher locks serialize
 oc-box operations; Podman does not offer an atomic compare-and-remove
@@ -5714,20 +5719,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5350
 Node: Commands11170
-Node: Options170520
-Node: Lifecycle and persistence238034
-Node: Distribution images240334
-Node: Sessions and recovery245411
-Node: Devices and host permissions251996
-Node: Resource reports254342
-Node: Configuration and environment256453
-Node: Files267834
-Node: Exit status278744
-Node: Examples280152
-Node: Troubleshooting282291
-Node: Installation and manuals294783
-Node: Authors and license304973
-Node: See also305580
+Node: Options170799
+Node: Lifecycle and persistence238313
+Node: Distribution images240613
+Node: Sessions and recovery245690
+Node: Devices and host permissions252275
+Node: Resource reports254621
+Node: Configuration and environment256732
+Node: Files268113
+Node: Exit status279023
+Node: Examples280431
+Node: Troubleshooting282570
+Node: Installation and manuals295062
+Node: Authors and license305252
+Node: See also305859
 
 End Tag Table
 

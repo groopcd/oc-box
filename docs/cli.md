@@ -1811,6 +1811,11 @@ or unverified copy is not authorized for replacement. Guarded purge also
 refuses a destination where opening OpenCode could import legacy credentials.
 Do not edit the selected host archive or its native store during the operation.
 
+The whole-home check refuses alternate or unaccounted native stores,
+out-of-project sessions, and staged native reverts. Ordinary in-home
+symlinks are accepted only when their targets are covered by the same
+verified inventory; a link outside the audited home is not followed.
+
 Do not change the workspace or its storage with direct Podman or filesystem
 commands during guarded purge. Launcher locks serialize oc-box operations;
 Podman does not offer an atomic compare-and-remove for a volume's filesystem
