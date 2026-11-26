@@ -5741,11 +5741,9 @@ def retain_archive_provenance(path, data):
         print(f"Private archive recovery provenance retained at {retired}.")
 
 
-_GUARDED_PURGE_NOT_BOUND = (
-    "Plain purge cannot yet verify a guarded workspace's final history sync, "
-    "stop, and exact removal on one local Podman store. No resources were "
-    "removed. Keep the workspace and preserve its history with 'oc-box sync' "
-    "or a full backup."
+_GUARDED_PURGE_RESELECT = (
+    "This workspace requires the exact guarded purge path. No resources were "
+    "removed. Reselect it with 'oc-box purge --workspace WORKSPACE_ID'."
 )
 
 
@@ -5757,7 +5755,7 @@ def purge(path, data, args):
         or runtime_safeguard.load(sys.modules[__name__], path) is not None
         or runtime_safeguard.entrypoint_migration.durable_registry(data)
     ):
-        raise BoxError(_GUARDED_PURGE_NOT_BOUND)
+        raise BoxError(_GUARDED_PURGE_RESELECT)
     if not data.get("restore_incomplete") or args.all or args.delete_sessions:
         try:
             dependencies.require("history")
@@ -7126,9 +7124,16 @@ def _main_command(args, argv):
         purge_selection = find_workspace(args.project, args.workspace)
         purge_path, selected = purge_selection
         if selected and runtime_safeguard.load(sys.modules[__name__], purge_path):
-            # Do not even query an ambient Podman store on the disabled path.
-            # The locked dispatch also refuses a concurrently enrolled guard.
-            raise BoxError(_GUARDED_PURGE_NOT_BOUND)
+            # The separately locked route never queries an ambient engine or
+            # reuses the ordinary label-wide purge.
+            if __package__:
+                from . import guarded_purge
+            else:
+                import guarded_purge
+
+            return guarded_purge.purge(
+                sys.modules[__name__], purge_path, selected, args
+            )
     if args.command == "stop":
         stop_selection = find_workspace(args.project, args.workspace)
         _, selected = stop_selection
@@ -7437,7 +7442,7 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
 
     if guard:
         if args.command == "purge":
-            raise BoxError(_GUARDED_PURGE_NOT_BOUND)
+            raise BoxError(_GUARDED_PURGE_RESELECT)
         launch_context.enter_context(
             runtime_safeguard.admit(
                 sys.modules[__name__],

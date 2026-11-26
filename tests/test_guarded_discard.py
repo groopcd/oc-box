@@ -1,6 +1,7 @@
 import contextlib
 from copy import deepcopy
 from dataclasses import replace
+import hashlib
 import io
 import json
 import os
@@ -75,8 +76,12 @@ class FixtureEngine:
     def check_namespace(self, targets):
         pass
 
-    def remove(self, kind, selector):
-        self.removals.append((kind, selector))
+    def labeled_networks(self, ident):
+        return ()
+
+    def remove(self, kind, selector, *, spawn_gate=None):
+        with spawn_gate() if spawn_gate is not None else contextlib.nullcontext():
+            self.removals.append((kind, selector))
         if self.unverified_absence != kind:
             row = self.items(kind).pop(selector)
             path = Path(
@@ -434,6 +439,12 @@ class GuardedDiscardTests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 0, "another-volume\n")
             with self.assertRaisesRegex(discard.Refused, "not confirmed"):
                 engine.remove("volume", self.name)
+            run.reset_mock()
+            run.return_value = subprocess.CompletedProcess([], 0, self.name + "\n")
+            engine.remove("volume", self.name, spawn_gate=contextlib.nullcontext)
+            run.assert_called_once_with(
+                "volume", "rm", "--", self.name, spawn_gate=contextlib.nullcontext
+            )
 
     def test_existing_volume_prefix_neighbor_blocks_even_when_exact_home_exists(self):
         neighbor = self.name + "-backup"
@@ -800,24 +811,23 @@ class GuardedDiscardTests(unittest.TestCase):
                             admission=admission,
                         )
 
-    def test_plain_guarded_purge_does_not_use_legacy_removal_or_discard(self):
+    def test_plain_guarded_purge_routes_to_the_exact_locked_path(self):
         before = self.path.read_bytes()
         with (
             patch.object(box, "check_backend") as backend,
             patch.object(box.runtime_safeguard, "admit") as admit,
             patch.object(box, "remove_resources") as legacy_remove,
             patch.object(discard, "discard") as explicit,
+            patch.object(guarded_purge, "purge", return_value=0) as guarded,
         ):
-            for operation in (
-                lambda: box.main(["purge", "--workspace", self.ident, "--yes"]),
-                lambda: box.purge(
-                    self.path, self.data, box.parser().parse_args(["purge", "--yes"])
-                ),
+            self.assertEqual(box.main(["purge", "--workspace", self.ident, "--yes"]), 0)
+            self.assertEqual(guarded.call_args.args[:3], (box, self.path, self.data))
+            with self.assertRaisesRegex(
+                box.BoxError, "requires the exact guarded purge"
             ):
-                with self.assertRaisesRegex(
-                    box.BoxError, "Plain purge cannot yet verify"
-                ):
-                    operation()
+                box.purge(
+                    self.path, self.data, box.parser().parse_args(["purge", "--yes"])
+                )
             admit.assert_not_called()
             backend.assert_not_called()
             legacy_remove.assert_not_called()
@@ -935,8 +945,9 @@ class GuardedDiscardTests(unittest.TestCase):
                             action()
                     else:
                         stopped = action()
-                        self.assertEqual(stopped.container[:2], (OLD, "exited"))
-                        self.assertEqual(stopped.volume[0], self.name)
+                        self.assertIs(stopped.engine, self.engine)
+                        self.assertEqual(stopped.plan.container[:2], (OLD, "exited"))
+                        self.assertEqual(stopped.plan.volume[0], self.name)
                 self.assertEqual(
                     events, ["start", "mount", "digest", "history", "stop"]
                 )
@@ -1005,3 +1016,260 @@ class GuardedDiscardTests(unittest.TestCase):
                         timeout=5,
                         output_limits=(32, 32),
                     )
+
+    def plain_purge_fixture(self):
+        guard = self.passive_history_fixture()
+        (self.archived / "fixture.json").unlink()
+        namespace = hashlib.sha256(self.ident.encode()).hexdigest()[:12]
+        archive_id = f"ses_{namespace}_synthetic"
+        archive = self.archived / f"{archive_id}.json"
+        box.atomic_json(
+            archive,
+            {
+                "info": {"id": archive_id, "directory": str(self.project)},
+                "messages": [],
+            },
+        )
+        events = []
+
+        def call(*argv):
+            if argv == ("volume", "inspect", "--", self.name):
+                result = json.dumps([self.volume])
+            elif argv == ("start", "--", OLD):
+                events.append("start")
+                self.old["State"].update(
+                    Status="running", Running=True, Pid=42, StartedAt=CREATED
+                )
+                result = OLD + "\n"
+            elif argv == ("stop", "--time", "10", "--", OLD):
+                events.append("stop")
+                self.old["State"].update(
+                    Status="exited",
+                    Running=False,
+                    Pid=0,
+                    FinishedAt="2026-03-01T00:00:00Z",
+                )
+                result = OLD + "\n"
+            elif argv[0] == "exec":
+                events.append("mount" if "--user" in argv else "digest")
+                result = "" if "--user" in argv else guard.digest + "\n"
+            else:
+                self.fail(f"unexpected engine request: {argv[:2]}")
+            return subprocess.CompletedProcess(argv, 0, result)
+
+        def history(box_arg, data, record, reviewed, action, *, admission):
+            self.assertIs(box_arg, box)
+            self.assertEqual(record, guard)
+            self.assertEqual(action, "sessions")
+            with admission():
+                events.append("history")
+            return subprocess.CompletedProcess((), 0, "[]\n", "")
+
+        def sync(path, data, *, announce):
+            self.assertEqual(box.run_v2_history(data, "sessions").stdout, "[]\n")
+
+        self.engine.call, self.engine.history_read = call, history
+        self.stack.enter_context(patch.object(box, "sync_sessions", side_effect=sync))
+        self.stack.enter_context(patch.object(box.dependencies, "require"))
+        self.stack.enter_context(
+            patch.object(
+                box, "check_backend", side_effect=AssertionError("ambient backend")
+            )
+        )
+        self.stack.enter_context(
+            patch.object(
+                box, "remove_resources", side_effect=AssertionError("legacy removal")
+            )
+        )
+        self.stack.enter_context(
+            patch.object(
+                discard, "discard", side_effect=AssertionError("discard fallback")
+            )
+        )
+        return guard, events, archive
+
+    def run_plain_purge(self, *args):
+        return box.main(["purge", "--workspace", self.ident, "--yes", *args])
+
+    def test_exact_plain_purge_syncs_stops_verifies_both_absences_and_retires(self):
+        guard, events, archive = self.plain_purge_fixture()
+        raw, manifest = archive.read_bytes(), self.path.read_bytes()
+        intent = workspace_control.disposal_observation(self.path)
+        remove = self.engine.remove
+
+        def ordered(kind, target, **kwargs):
+            events.append(kind)
+            self.assertTrue(self.path.is_file())
+            self.assertTrue((self.project / box.MARKER).is_file())
+            if kind == "volume":
+                self.assertNotIn(OLD, self.engine.containers)
+                self.assertFalse(
+                    Path(self.old["GraphDriver"]["Data"]["UpperDir"]).exists()
+                )
+            return remove(kind, target, **kwargs)
+
+        with patch.object(self.engine, "remove", side_effect=ordered):
+            self.assertEqual(self.run_plain_purge(), 0)
+        self.assertEqual(
+            events,
+            ["start", "mount", "digest", "history", "stop", "container", "volume"],
+        )
+        self.assertEqual(
+            self.engine.removals, [("container", OLD), ("volume", self.name)]
+        )
+        self.assertEqual(self.engine.containers, {})
+        self.assertEqual(self.engine.volumes, {})
+        self.assertFalse(self.path.parent.exists())
+        self.assertFalse((self.project / box.MARKER).exists())
+        self.assertEqual(self.source.read_text(), "synthetic original user data")
+        retired_path = self.retired / "workspace.json"
+        self.assertEqual(retired_path.read_bytes(), manifest)
+        self.assertEqual(native_runtime_guard.load(retired_path), guard)
+        self.assertEqual(workspace_control.disposal_observation(retired_path), intent)
+        self.assertEqual((self.retired / "history" / archive.name).read_bytes(), raw)
+        host_copy = json.loads(raw)
+        host_copy["info"]["directory"] = str(self.path.parent / "controller")
+        self.assertTrue(box.restore_archive_directory(host_copy, self.project))
+
+    def test_exact_plain_purge_refuses_changed_binding_before_removal(self):
+        guard, events, archive = self.plain_purge_fixture()
+        plan = guarded_purge.sync_and_stop
+
+        def changed(*args):
+            result = plan(*args)
+            self.old["Mounts"][0]["RW"] = False
+            return result
+
+        with patch.object(guarded_purge, "sync_and_stop", side_effect=changed):
+            with self.assertRaisesRegex(
+                box.BoxError, "exact stopped guarded purge container changed"
+            ):
+                self.run_plain_purge()
+        self.assertEqual(events, ["start", "mount", "digest", "history", "stop"])
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assertTrue(archive.is_file())
+        self.assertFalse(self.retired.exists())
+        self.assert_original_evidence()
+
+    def test_exact_plain_purge_keeps_active_evidence_on_partial_or_unverified_removal(
+        self,
+    ):
+        guard, _, archive = self.plain_purge_fixture()
+        manifest, raw = self.path.read_bytes(), archive.read_bytes()
+        remove = self.engine.remove
+        for case, expected_commands in (
+            ("no-container-readback", [("container", OLD)]),
+            ("new-consumer", [("container", OLD)]),
+            ("stop-intent", [("container", OLD)]),
+            ("volume-lost-ack", [("container", OLD), ("volume", self.name)]),
+        ):
+            with self.subTest(case=case):
+                Path(self.old["GraphDriver"]["Data"]["UpperDir"]).mkdir(
+                    parents=True, exist_ok=True
+                )
+                self.home.mkdir(parents=True, exist_ok=True)
+                self.engine.containers = {OLD: self.old}
+                self.engine.volumes = {self.name: self.volume}
+                self.engine.removals.clear()
+                self.engine.unverified_absence = (
+                    "container" if case == "no-container-readback" else None
+                )
+                self.engine.lost_ack = "volume" if case == "volume-lost-ack" else None
+
+                def changed(kind, target, **kwargs):
+                    remove(kind, target, **kwargs)
+                    if kind == "container" and case == "stop-intent":
+                        workspace_control.request_stop(self.path)
+                    elif kind == "container" and case == "new-consumer":
+                        upper = self.home.parents[2] / "overlay" / OTHER / "diff"
+                        upper.mkdir(parents=True)
+                        self.engine.containers[OTHER] = {
+                            **self.old,
+                            "Id": OTHER,
+                            "Name": "synthetic-consumer",
+                            "Config": {"Labels": {}},
+                            "GraphDriver": {
+                                "Name": "overlay",
+                                "Data": {"UpperDir": str(upper)},
+                            },
+                            "Mounts": [
+                                {
+                                    "Type": "volume",
+                                    "Name": self.name,
+                                    "Source": str(self.home),
+                                    "Destination": "/synthetic/home",
+                                }
+                            ],
+                        }
+
+                with patch.object(self.engine, "remove", side_effect=changed):
+                    with self.assertRaisesRegex(
+                        box.BoxError, "No further removal was attempted"
+                    ):
+                        self.run_plain_purge()
+                self.assertEqual(self.engine.removals, expected_commands)
+                self.assertEqual(self.path.read_bytes(), manifest)
+                self.assertEqual(native_runtime_guard.load(self.path), guard)
+                self.assertEqual(archive.read_bytes(), raw)
+                self.assertFalse(self.retired.exists())
+                self.assert_original_evidence()
+
+    def test_exact_plain_purge_does_not_replace_existing_retired_evidence(self):
+        guard, events, archive = self.plain_purge_fixture()
+        self.retired.mkdir(parents=True, mode=0o700)
+        old = self.retired / "fixture"
+        old.write_bytes(b"previous recovery evidence")
+        with self.assertRaisesRegex(box.BoxError, "Retired evidence .* already exists"):
+            self.run_plain_purge()
+        self.assertEqual(events, [])
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(old.read_bytes(), b"previous recovery evidence")
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assertTrue(archive.is_file())
+        self.assert_original_evidence()
+
+    def test_exact_plain_purge_keeps_active_registry_if_retirement_ack_is_lost(self):
+        guard, _, archive = self.plain_purge_fixture()
+        manifest, raw = self.path.read_bytes(), archive.read_bytes()
+        retirement = guarded_purge.stale_cleanup.backups
+        activate = retirement.activate_project
+        renames = []
+
+        def lose_first_ack(source, target, **kwargs):
+            activate(source, target, **kwargs)
+            renames.append((source, target))
+            if len(renames) == 1:
+                raise OSError("synthetic retirement acknowledgement failure")
+
+        with patch.object(retirement, "activate_project", side_effect=lose_first_ack):
+            with self.assertRaisesRegex(
+                box.BoxError, "metadata retirement was not confirmed"
+            ):
+                self.run_plain_purge()
+        self.assertEqual(
+            self.engine.removals, [("container", OLD), ("volume", self.name)]
+        )
+        self.assertEqual(
+            renames,
+            [(self.path.parent, self.retired), (self.retired, self.path.parent)],
+        )
+        self.assertFalse(self.retired.exists())
+        self.assertEqual(self.path.read_bytes(), manifest)
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assertEqual(archive.read_bytes(), raw)
+        self.assertEqual(self.source.read_text(), "synthetic original user data")
+
+    def test_exact_plain_purge_never_removes_on_unverified_archive_provenance(self):
+        guard, events, archive = self.plain_purge_fixture()
+        invalid = json.loads(archive.read_bytes())
+        invalid["info"]["directory"] = "/synthetic/unrelated-project"
+        box.atomic_json(archive, invalid)
+        with self.assertRaisesRegex(box.BoxError, "unexpected provenance"):
+            self.run_plain_purge()
+        self.assertEqual(events, ["start", "mount", "digest", "history", "stop"])
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assertEqual(json.loads(archive.read_bytes()), invalid)
+        self.assertFalse(self.retired.exists())
+        self.assert_original_evidence()

@@ -702,7 +702,7 @@ class Engine:
             "The reviewed Podman store paths changed.",
         )
 
-    def call(self, *arguments):
+    def call(self, *arguments, spawn_gate=None):
         self._check_binding()
         timeout = (
             _MUTATION_SECONDS
@@ -723,6 +723,7 @@ class Engine:
             _BYTES,
             command_seconds=timeout,
             stdin=self.config_fd,
+            **({"spawn_gate": spawn_gate} if spawn_gate is not None else {}),
         )
         self.executable.recheck()
         self.check_database()
@@ -1103,7 +1104,7 @@ class Engine:
             _VOLUME,
         )
 
-    def remove(self, kind, target):
+    def remove(self, kind, target, *, spawn_gate=None):
         # Both selectors are taken from the rechecked in-memory plan, never
         # raw user argv. Do not retry an uncertain acknowledgement.
         _require(
@@ -1116,7 +1117,13 @@ class Engine:
             ),
             "The reviewed removal selector is invalid.",
         )
-        result = self.call(kind, "rm", "--", target)
+        result = self.call(
+            kind,
+            "rm",
+            "--",
+            target,
+            **({"spawn_gate": spawn_gate} if spawn_gate is not None else {}),
+        )
         _require(
             result.returncode == 0 and result.stdout == target + "\n",
             "Podman removal was not confirmed. Inspect what remains; no further removal was attempted.",
@@ -1400,6 +1407,7 @@ def _review_resources(
     reviewed=None,
     stale=False,
     missing_bind=None,
+    exact_pair=False,
 ):
     """Review canonical objects using the bound local engine, without mutations."""
     scope = engine.scope()
@@ -1421,7 +1429,7 @@ def _review_resources(
     )
     volume_rows = engine.inspect("volume", volumes)
     volume = next((row for row in volume_rows if row["Name"] == name), None)
-    if stale:
+    if stale or exact_pair:
         _require(
             not any(
                 row["Name"] != name
