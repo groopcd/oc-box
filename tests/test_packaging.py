@@ -69,20 +69,22 @@ class PackagingTests(unittest.TestCase):
                     installation.source_file(APP, name), APP / "src/oc_box" / name
                 )
 
-    def test_flat_install_can_import_the_private_overlap_pass(self):
+    def test_flat_install_imports_private_history_and_guarded_purge(self):
         with tempfile.TemporaryDirectory() as name:
             home = Path(name)
             with contextlib.redirect_stdout(io.StringIO()):
                 installation.install(APP, home=home)
             flat = (home / ".local/share/oc-box/current").resolve(strict=True)
             self.assertTrue((flat / "guarded_devices.py").is_file())
+            self.assertTrue((flat / "guarded_purge.py").is_file())
             fatal = subprocess.run(
                 [
                     sys.executable,
                     "-B",
                     "-c",
-                    "import oc_box, history_overlap_pass; "
-                    "assert callable(oc_box._bind_first_history_sync)",
+                    "import oc_box, history_overlap_pass, guarded_purge; "
+                    "assert callable(oc_box._bind_first_history_sync); "
+                    "assert callable(guarded_purge.purge)",
                 ],
                 cwd=flat,
                 env={"HOME": name, "PATH": "/usr/bin:/bin"},
@@ -164,6 +166,7 @@ class PackagingTests(unittest.TestCase):
                     "private_memory.py",
                     "opencode_compat.py",
                     "opencode_v2_io.py",
+                    "guarded_purge.py",
                     "workspace_service.py",
                     "web_attachments.py",
                     "web_attachments.js",

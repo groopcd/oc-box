@@ -1787,6 +1787,23 @@ that still names the old controller directory to be imported later. They may
 contain private conversation content, just like host archives. The explicit
 `--delete-sessions` and `--all` variants do not create this recovery copy.
 
+For a runtime-guarded workspace, plain purge is history-preserving only. It
+requires the original stopped container and private home on the verified
+local rootless Podman 6.2.0 overlay/SQLite profile. The native runtime must
+be ready, use the canonical CLI layout, and satisfy the audited OpenCode
+2.4.0/2.4.1 quiet-history contract. Device mappings, extra Podman options,
+and uncertain transitions are not admitted. No runtime is installed and no
+vault or provider credentials are refreshed.
+
+The guarded path uses one verified Podman store throughout the final history
+sync and stopped-state check. Only then can it remove the exact container
+and private home, one at a time, without force. It verifies both absences
+before removing the matching marker and retiring the registration intact,
+including its runtime fence and recovery archives. A refused sync or stop
+does not authorize removal; an unverified removal stops the sequence and
+leaves the active registration and private evidence for inspection. There
+is no automatic fallback to `--discard-guarded`.
+
 `--delete-sessions` additionally deletes the recorded host archive copies, not
 an original host conversation imported into oc-box. `--all` additionally deletes
 the entire project directory. Project deletion requires the original directory
