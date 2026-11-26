@@ -761,7 +761,7 @@ class Admission:
         box.atomic_json(self.path, updated, durable=True)
         data.update(updated)
 
-    def start(self, box, data):
+    def start(self, box, data, *, verify_transition=None):
         try:
             staged = entrypoint_migration.RETIRE in data
             saved = guarded_devices.paths(data)
@@ -824,6 +824,8 @@ class Admission:
                     raise box.BoxError(
                         "Could not verify the staged replacement running; the original is retained."
                     )
+                if verify_transition is not None:
+                    verify_transition()
                 workspace_control.finish_transition(self.path)
                 self._unchanged(box)
             # A restored base image may not have Python before bootstrap.

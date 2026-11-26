@@ -29,6 +29,9 @@ OLD = "a" * 64
 OTHER = "b" * 64
 LAYER = "c" * 64
 CREATED = "2026-01-01T00:00:00Z"
+STARTED = "2026-02-01T00:00:00Z"
+FINISHED = "2026-03-01T00:00:00Z"
+RESTARTED = "2026-04-01T00:00:00Z"
 ENGINE_CLASS = discard.Engine
 
 
@@ -211,6 +214,16 @@ class GuardedDiscardTests(unittest.TestCase):
     def assert_original_evidence(self):
         self.assertEqual(self.source.read_text(), "synthetic original user data")
         self.assertEqual((self.project / box.MARKER).read_text(), self.ident + "\n")
+
+    def running_fixture_row(self, *, started=STARTED, pid=42, conmon=43):
+        self.old["State"].update(
+            Status="running", Running=True, Pid=pid, ConmonPid=conmon, StartedAt=started
+        )
+
+    def stopped_fixture_row(self, *, finished=FINISHED):
+        self.old["State"].update(
+            Status="exited", Running=False, Pid=0, ConmonPid=0, FinishedAt=finished
+        )
 
     def test_exact_confirmed_cleanup_keeps_full_evidence_and_does_not_reuse_fence(self):
         manifest = self.path.read_bytes()
@@ -593,7 +606,7 @@ class GuardedDiscardTests(unittest.TestCase):
         engine.scope = self.engine.scope
         self.stack.enter_context(patch.object(engine, "_check_binding"))
         row = self.engine.containers[OLD]
-        row["State"].update(Status="running", Running=True, Pid=42)
+        self.running_fixture_row()
         row["HostConfig"]["PidMode"] = "private"
         row["Config"].update(
             Entrypoint=[history_recovery.PASSIVE_ENTRYPOINT],
@@ -601,12 +614,17 @@ class GuardedDiscardTests(unittest.TestCase):
             Env=["PATH=" + history_reader.PATH],
         )
         self.data["opencode_version"] = self.guard.version
-        return engine, replace(self.guard, ready=True), reviewed
+        return (
+            engine,
+            replace(self.guard, ready=True),
+            reviewed,
+            discard._running_generation(row),
+        )
 
     def test_exact_history_exec_inherits_config_separately_and_never_forwards_values(
         self,
     ):
-        engine, guard, reviewed = self.history_binding()
+        engine, guard, reviewed, generation = self.history_binding()
         events = []
 
         @contextlib.contextmanager
@@ -681,6 +699,7 @@ class GuardedDiscardTests(unittest.TestCase):
                 reviewed,
                 "export",
                 admission=admission,
+                generation=generation,
                 session="sessynthetic",
             )
         self.assertEqual(
@@ -696,7 +715,7 @@ class GuardedDiscardTests(unittest.TestCase):
     def test_guarded_history_refuses_wrong_action_and_detects_changed_source_on_return(
         self,
     ):
-        engine, guard, reviewed = self.history_binding()
+        engine, guard, reviewed, generation = self.history_binding()
 
         def invoke(argv, gate, **opts):
             with gate():
@@ -715,6 +734,7 @@ class GuardedDiscardTests(unittest.TestCase):
                     reviewed,
                     "auth",
                     admission=contextlib.nullcontext,
+                    generation=generation,
                 )
             child.assert_not_called()
             with self.assertRaisesRegex(discard.Refused, "private home changed"):
@@ -725,11 +745,12 @@ class GuardedDiscardTests(unittest.TestCase):
                     reviewed,
                     "sessions",
                     admission=contextlib.nullcontext,
+                    generation=generation,
                 )
             child.assert_called_once()
 
     def test_guarded_history_no_native_fallback_on_stop_intent_or_native_refusal(self):
-        engine, guard, reviewed = self.history_binding()
+        engine, guard, reviewed, generation = self.history_binding()
 
         @contextlib.contextmanager
         def stopped():
@@ -755,7 +776,13 @@ class GuardedDiscardTests(unittest.TestCase):
         ) as child:
             with self.assertRaisesRegex(discard.Refused, "Stop intent changed"):
                 engine.history_read(
-                    box, self.data, guard, reviewed, "sessions", admission=stopped
+                    box,
+                    self.data,
+                    guard,
+                    reviewed,
+                    "sessions",
+                    admission=stopped,
+                    generation=generation,
                 )
             child.assert_called_once()
             result = engine.history_read(
@@ -765,6 +792,7 @@ class GuardedDiscardTests(unittest.TestCase):
                 reviewed,
                 "sessions",
                 admission=contextlib.nullcontext,
+                generation=generation,
             )
             self.assertEqual(child.call_count, 2)
         self.assertEqual(result.returncode, 125)
@@ -777,8 +805,8 @@ class GuardedDiscardTests(unittest.TestCase):
     def test_guarded_history_rechecks_stop_intent_and_running_generation_after_spawn(
         self,
     ):
-        engine, guard, reviewed = self.history_binding()
-        for change in ("stop", "restart"):
+        engine, guard, reviewed, generation = self.history_binding()
+        for change in ("stop", "restart", "already-restarted"):
             with self.subTest(change=change):
                 admitted = True
 
@@ -794,10 +822,12 @@ class GuardedDiscardTests(unittest.TestCase):
                         pass
                     if change == "stop":
                         admitted = False
-                    else:
+                    elif change == "restart":
                         self.old["State"]["Pid"] += 1
                     return subprocess.CompletedProcess(argv, 0, b"[]\n", b"")
 
+                if change == "already-restarted":
+                    self.running_fixture_row(started=RESTARTED)
                 with patch.object(history_recovery, "run_admitted", side_effect=invoke):
                     with self.assertRaisesRegex(
                         discard.Refused, "Stop intent changed|source restarted"
@@ -809,6 +839,7 @@ class GuardedDiscardTests(unittest.TestCase):
                             reviewed,
                             "sessions",
                             admission=admission,
+                            generation=generation,
                         )
 
     def test_plain_guarded_purge_routes_to_the_exact_locked_path(self):
@@ -877,25 +908,24 @@ class GuardedDiscardTests(unittest.TestCase):
         for fail in (None, "sync", "stop-ack", "stop-readback", "intent"):
             with self.subTest(fail=fail):
                 events = []
-                self.old["State"].update(Status="exited", Running=False, Pid=0)
+                self.old["State"]["StartedAt"] = CREATED
+                self.stopped_fixture_row(finished=CREATED)
 
-                def call(*argv):
+                def call(*argv, spawn_gate=None):
                     if argv == ("volume", "inspect", "--", self.name):
                         out = json.dumps([self.volume])
                     elif argv == ("start", "--", OLD):
-                        events.append("start")
-                        self.old["State"].update(
-                            Status="running", Running=True, Pid=42, StartedAt=CREATED
-                        )
+                        with spawn_gate():
+                            events.append("start")
+                        self.running_fixture_row()
                         out = OLD + "\n"
                     elif argv == ("stop", "--time", "10", "--", OLD):
-                        events.append("stop")
+                        with spawn_gate():
+                            events.append("stop")
                         if fail == "stop-ack":
                             return subprocess.CompletedProcess(argv, 1, "")
                         if fail != "stop-readback":
-                            self.old["State"].update(
-                                Status="exited", Running=False, Pid=0
-                            )
+                            self.stopped_fixture_row()
                         out = OLD + "\n"
                     elif argv[0] == "exec":
                         events.append("mount" if "--user" in argv else "digest")
@@ -906,11 +936,14 @@ class GuardedDiscardTests(unittest.TestCase):
 
                 self.engine.call = call
 
-                def history(box_arg, data, record, reviewed, action, *, admission):
+                def history(
+                    box_arg, data, record, reviewed, action, *, admission, generation
+                ):
                     self.assertIs(box_arg, box)
                     self.assertEqual(record, guard)
                     self.assertEqual(reviewed.container[0], OLD)
                     self.assertEqual(action, "sessions")
+                    self.assertEqual(generation, discard._running_generation(self.old))
                     with admission():
                         events.append("history")
                     if fail == "intent":
@@ -940,13 +973,14 @@ class GuardedDiscardTests(unittest.TestCase):
                     elif fail:
                         with self.assertRaisesRegex(
                             discard.Refused,
-                            "stop was not confirmed|not verified stopped|same stopped resources and intent",
+                            "stop was not confirmed|not verified stopped|same stopped generation",
                         ):
                             action()
                     else:
                         stopped = action()
                         self.assertIs(stopped.engine, self.engine)
                         self.assertEqual(stopped.plan.container[:2], (OLD, "exited"))
+                        self.assertEqual(stopped.generation.started_at, STARTED)
                         self.assertEqual(stopped.plan.volume[0], self.name)
                 self.assertEqual(
                     events, ["start", "mount", "digest", "history", "stop"]
@@ -959,7 +993,7 @@ class GuardedDiscardTests(unittest.TestCase):
                 self.assertIsNone(box.runtime_safeguard.current())
 
     def test_history_refuses_unverified_profile_or_layout_before_native_read(self):
-        engine, guard, reviewed = self.history_binding()
+        engine, guard, reviewed, generation = self.history_binding()
         foreign = discard.SimpleNamespace(
             container=guard.container,
             volume=guard.volume,
@@ -982,6 +1016,7 @@ class GuardedDiscardTests(unittest.TestCase):
                             reviewed,
                             "sessions",
                             admission=contextlib.nullcontext,
+                            generation=generation,
                         )
             child.assert_not_called()
 
@@ -1032,23 +1067,18 @@ class GuardedDiscardTests(unittest.TestCase):
         )
         events = []
 
-        def call(*argv):
+        def call(*argv, spawn_gate=None):
             if argv == ("volume", "inspect", "--", self.name):
                 result = json.dumps([self.volume])
             elif argv == ("start", "--", OLD):
-                events.append("start")
-                self.old["State"].update(
-                    Status="running", Running=True, Pid=42, StartedAt=CREATED
-                )
+                with spawn_gate():
+                    events.append("start")
+                self.running_fixture_row()
                 result = OLD + "\n"
             elif argv == ("stop", "--time", "10", "--", OLD):
-                events.append("stop")
-                self.old["State"].update(
-                    Status="exited",
-                    Running=False,
-                    Pid=0,
-                    FinishedAt="2026-03-01T00:00:00Z",
-                )
+                with spawn_gate():
+                    events.append("stop")
+                self.stopped_fixture_row()
                 result = OLD + "\n"
             elif argv[0] == "exec":
                 events.append("mount" if "--user" in argv else "digest")
@@ -1057,10 +1087,11 @@ class GuardedDiscardTests(unittest.TestCase):
                 self.fail(f"unexpected engine request: {argv[:2]}")
             return subprocess.CompletedProcess(argv, 0, result)
 
-        def history(box_arg, data, record, reviewed, action, *, admission):
+        def history(box_arg, data, record, reviewed, action, *, admission, generation):
             self.assertIs(box_arg, box)
             self.assertEqual(record, guard)
             self.assertEqual(action, "sessions")
+            self.assertEqual(generation, discard._running_generation(self.old))
             with admission():
                 events.append("history")
             return subprocess.CompletedProcess((), 0, "[]\n", "")
@@ -1090,6 +1121,207 @@ class GuardedDiscardTests(unittest.TestCase):
 
     def run_plain_purge(self, *args):
         return box.main(["purge", "--workspace", self.ident, "--yes", *args])
+
+    def test_guarded_start_dispatch_orders_stop_publication_without_waiting(self):
+        guard, events, _ = self.plain_purge_fixture()
+        call = self.engine.call
+        token, _ = workspace_control.disposal_observation(self.path)
+
+        def race(*argv, spawn_gate=None):
+            if argv != ("start", "--", OLD):
+                return call(*argv, spawn_gate=spawn_gate)
+            with spawn_gate():
+                # The production transport creates the process in this window.
+                with (
+                    self.assertRaises(workspace_control.ControlError),
+                    workspace_control.retirement_gate(self.path, timeout=0),
+                ):
+                    self.fail("Stop publication gate was not held during dispatch")
+                events.append("start")
+            # The acknowledgement has not arrived, but stop can publish now.
+            workspace_control.request_stop(self.path)
+            self.running_fixture_row()
+            return subprocess.CompletedProcess(argv, 0, OLD + "\n")
+
+        with (
+            patch.object(self.engine, "call", side_effect=race),
+            patch.object(guarded_purge, "_dispose_verified") as dispose,
+            self.assertRaisesRegex(box.BoxError, "same stopped generation"),
+        ):
+            self.run_plain_purge()
+        dispose.assert_not_called()
+        self.assertEqual(events, ["start", "stop"])
+        self.assertEqual(self.engine.removals, [])
+        self.assertNotEqual(workspace_control.disposal_observation(self.path)[0], token)
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assert_original_evidence()
+
+    def test_stop_published_immediately_before_start_gate_prevents_dispatch(self):
+        guard, events, _ = self.plain_purge_fixture()
+        call = self.engine.call
+        token, _ = workspace_control.disposal_observation(self.path)
+
+        def publish(*argv, spawn_gate=None):
+            if argv == ("start", "--", OLD):
+                workspace_control.request_stop(self.path)
+            return call(*argv, spawn_gate=spawn_gate)
+
+        with (
+            patch.object(self.engine, "call", side_effect=publish),
+            patch.object(guarded_purge, "_dispose_verified") as dispose,
+            self.assertRaisesRegex(
+                box.BoxError, "Stop intent changed before.*dispatch"
+            ),
+        ):
+            self.run_plain_purge()
+        dispose.assert_not_called()
+        self.assertEqual(events, [])
+        self.assertEqual(self.engine.removals, [])
+        after, uncertain = workspace_control.disposal_observation(self.path)
+        self.assertNotEqual(after, token)
+        self.assertTrue(uncertain)
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assert_original_evidence()
+
+    def test_failed_or_unverified_start_never_stops_a_running_same_id(self):
+        guard, events, _ = self.plain_purge_fixture()
+        call = self.engine.call
+        baseline = deepcopy(self.old["State"])
+
+        for case in ("before-dispatch", "no-ack", "no-generation"):
+            with self.subTest(case=case):
+                self.old["State"] = deepcopy(baseline)
+                events.clear()
+                with workspace_control.admission(self.path):
+                    workspace_control.finish_transition(self.path)
+
+                def fail(*argv, spawn_gate=None):
+                    if argv != ("start", "--", OLD):
+                        return call(*argv, spawn_gate=spawn_gate)
+                    if case == "before-dispatch":
+                        with spawn_gate():
+                            self.running_fixture_row(started=RESTARTED)
+                            raise OSError("synthetic process creation failure")
+                    with spawn_gate():
+                        events.append("start")
+                    if case == "no-ack":
+                        self.running_fixture_row()
+                        return subprocess.CompletedProcess(argv, 1, "")
+                    # The exact ID ack alone does not establish a generation.
+                    self.running_fixture_row(started=baseline["StartedAt"])
+                    return subprocess.CompletedProcess(argv, 0, OLD + "\n")
+
+                with (
+                    patch.object(self.engine, "call", side_effect=fail),
+                    patch.object(guarded_purge, "_dispose_verified") as dispose,
+                    self.assertRaises(box.BoxError),
+                ):
+                    self.run_plain_purge()
+                dispose.assert_not_called()
+                self.assertEqual(events, [] if case == "before-dispatch" else ["start"])
+                self.assertEqual(self.engine.removals, [])
+                self.assertTrue(self.old["State"]["Running"])
+                self.assertTrue(workspace_control.disposal_observation(self.path)[1])
+                self.assertEqual(native_runtime_guard.load(self.path), guard)
+                self.assert_original_evidence()
+
+    def test_same_id_restart_after_last_archive_read_cannot_supply_removal_proof(self):
+        guard, events, archive = self.plain_purge_fixture()
+        sync = box.sync_sessions
+        call = self.engine.call
+        baseline = deepcopy(self.old["State"])
+
+        for case in ("before-stop", "at-stop-spawn", "at-stop-readback"):
+            with self.subTest(case=case):
+                self.old["State"] = deepcopy(baseline)
+                events.clear()
+
+                def replace_after_read(*args, **kwargs):
+                    sync(*args, **kwargs)
+                    if case == "before-stop":
+                        self.running_fixture_row(started=RESTARTED)
+
+                def replace_during_stop(*argv, spawn_gate=None):
+                    if argv != ("stop", "--time", "10", "--", OLD):
+                        return call(*argv, spawn_gate=spawn_gate)
+                    if case == "at-stop-spawn":
+                        self.running_fixture_row(started=RESTARTED, pid=44)
+                    result = call(*argv, spawn_gate=spawn_gate)
+                    if case == "at-stop-readback":
+                        self.running_fixture_row(started=RESTARTED)
+                        self.stopped_fixture_row(finished=RESTARTED)
+                    return result
+
+                with (
+                    patch.object(box, "sync_sessions", side_effect=replace_after_read),
+                    patch.object(self.engine, "call", side_effect=replace_during_stop),
+                    patch.object(guarded_purge, "_dispose_verified") as dispose,
+                    self.assertRaisesRegex(
+                        box.BoxError, "shutdown generation|stopped generation"
+                    ),
+                ):
+                    self.run_plain_purge()
+                dispose.assert_not_called()
+                self.assertEqual(
+                    events,
+                    ["start", "mount", "digest", "history"]
+                    + (["stop"] if case == "at-stop-readback" else []),
+                )
+                self.assertEqual(self.engine.removals, [])
+                self.assertEqual(self.old["State"]["StartedAt"], RESTARTED)
+                self.assertEqual(native_runtime_guard.load(self.path), guard)
+                self.assertTrue(archive.is_file())
+                self.assert_original_evidence()
+
+    def test_running_generation_change_during_start_verification_keeps_uncertainty(
+        self,
+    ):
+        guard, events, _ = self.plain_purge_fixture()
+        call = self.engine.call
+
+        def restart(*argv, spawn_gate=None):
+            if argv == ("volume", "inspect", "--", self.name) and events == ["start"]:
+                # The start acknowledgement and initial running inspection
+                # succeeded, but the complete runtime review is not yet done.
+                self.running_fixture_row(started=RESTARTED)
+            return call(*argv, spawn_gate=spawn_gate)
+
+        with (
+            patch.object(self.engine, "call", side_effect=restart),
+            patch.object(guarded_purge, "_dispose_verified") as dispose,
+            self.assertRaisesRegex(box.BoxError, "shutdown generation"),
+        ):
+            self.run_plain_purge()
+        dispose.assert_not_called()
+        self.assertEqual(events, ["start"])
+        self.assertEqual(self.engine.removals, [])
+        self.assertTrue(self.old["State"]["Running"])
+        self.assertTrue(workspace_control.disposal_observation(self.path)[1])
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assert_original_evidence()
+
+    def test_restart_after_stop_readback_refuses_at_container_removal_spawn(self):
+        guard, events, archive = self.plain_purge_fixture()
+        remove = self.engine.remove
+
+        def restart(kind, target, **kwargs):
+            self.assertEqual((kind, target), ("container", OLD))
+            self.running_fixture_row(started=RESTARTED)
+            self.stopped_fixture_row(finished=RESTARTED)
+            return remove(kind, target, **kwargs)
+
+        with (
+            patch.object(self.engine, "remove", side_effect=restart),
+            self.assertRaisesRegex(
+                box.BoxError, "exact stopped guarded purge container changed"
+            ),
+        ):
+            self.run_plain_purge()
+        self.assertEqual(events, ["start", "mount", "digest", "history", "stop"])
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assertTrue(archive.is_file())
+        self.assert_original_evidence()
 
     def test_exact_plain_purge_syncs_stops_verifies_both_absences_and_retires(self):
         guard, events, archive = self.plain_purge_fixture()
@@ -1158,6 +1390,7 @@ class GuardedDiscardTests(unittest.TestCase):
         guard, _, archive = self.plain_purge_fixture()
         manifest, raw = self.path.read_bytes(), archive.read_bytes()
         remove = self.engine.remove
+        baseline = deepcopy(self.old["State"])
         for case, expected_commands in (
             ("no-container-readback", [("container", OLD)]),
             ("new-consumer", [("container", OLD)]),
@@ -1165,6 +1398,7 @@ class GuardedDiscardTests(unittest.TestCase):
             ("volume-lost-ack", [("container", OLD), ("volume", self.name)]),
         ):
             with self.subTest(case=case):
+                self.old["State"] = deepcopy(baseline)
                 Path(self.old["GraphDriver"]["Data"]["UpperDir"]).mkdir(
                     parents=True, exist_ok=True
                 )

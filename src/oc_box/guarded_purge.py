@@ -47,6 +47,7 @@ class _StoppedPass:
     engine: object
     plan: disposal.Plan
     immutable: tuple
+    generation: disposal._RunningGeneration
 
 
 class _PassiveBox:
@@ -62,6 +63,10 @@ class _PassiveBox:
         self.validate_project = box.validate_project
         self.find_workspace = box.find_workspace
         self.before_start = None
+        self.start_gate = None
+        self.verify_started = None
+        self.start_dispatched = False
+        self.generation = None
 
     def _row(self):
         (row,) = self.engine.inspect("container", (self.guard.container,))
@@ -81,7 +86,13 @@ class _PassiveBox:
             and data["container"] in (self.data["container"], self.guard.container),
             "The guarded purge inspection target changed.",
         )
-        return self._row()
+        row = self._row()
+        if self.generation is not None:
+            _require(
+                disposal._running_generation(row) == self.generation,
+                "The guarded purge running generation changed.",
+            )
+        return row
 
     def podman(self, *args, **options):
         argv = args[1:] if args[:1] == ("--remote=false",) else args
@@ -89,14 +100,25 @@ class _PassiveBox:
             return self.engine.call("volume", "inspect", "--", self.guard.volume)
         if argv == ("start", self.guard.container):
             _require(
-                self.before_start is not None, "No guarded purge start was admitted."
+                self.before_start is not None
+                and self.start_gate is not None
+                and self.verify_started is not None
+                and not self.start_dispatched,
+                "No guarded purge start was admitted.",
             )
             self.before_start()
-            result = self.engine.call("start", "--", self.guard.container)
+            result = self.engine.call(
+                "start", "--", self.guard.container, spawn_gate=self.start_gate
+            )
             _require(
-                result.returncode == 0 and result.stdout == self.guard.container + "\n",
+                self.start_dispatched
+                and result.returncode == 0
+                and result.stdout == self.guard.container + "\n",
                 "The guarded purge start was not confirmed.",
             )
+            # Establish the only eligible generation before the normal
+            # admission checks can acknowledge the uncertain start transition.
+            self.generation = self.verify_started()
             return result
         if argv == (
             "exec",
@@ -138,11 +160,13 @@ class _PassiveBox:
                 observe() == (self.token, False),
                 "Stop intent changed before the guarded mount probe.",
             )
+            self.inspect_owned(self.data)
             result = self.engine.call(*argv[2:])
             _require(
                 result.returncode == 0,
                 "The guarded purge mounts could not be accessed.",
             )
+            self.inspect_owned(self.data)
         return result
 
     def check_resource_controllers(self, data, **options):
@@ -160,11 +184,6 @@ def _immutable(row, engine):
     )
 
 
-def _generation(row):
-    state = row["State"]
-    return state["Pid"], state.get("ConmonPid"), state.get("StartedAt")
-
-
 def _matches_stopped(row, plan):
     state = row["State"]
     return (
@@ -177,10 +196,11 @@ def _matches_stopped(row, plan):
 
 
 class _History:
-    def __init__(self, box, path, data, guard, engine, reviewed, admission):
+    def __init__(self, box, path, data, guard, engine, reviewed, admission, generation):
         self.box, self.path, self.data = box, path, data
         self.guard, self.engine, self.reviewed = guard, engine, reviewed
         self.admission = admission
+        self.generation = generation
 
     def __call__(self, data, action, settings):
         _require(
@@ -195,6 +215,7 @@ class _History:
             self.reviewed,
             action,
             admission=self.admission,
+            generation=self.generation,
             **settings,
         )
 
@@ -287,10 +308,11 @@ def sync_and_stop(box, path, ident, engine, check_lock):
 
     def current_row():
         check_registration()
+        _require(engine.scope() == initial.scope, "The guarded purge store changed.")
         row = passive._row()
         _require(
-            _immutable(row, engine) == immutable and engine.scope() == initial.scope,
-            "The guarded purge store or exact resource changed.",
+            _immutable(row, engine) == immutable,
+            "The guarded purge exact resource changed.",
         )
         return row
 
@@ -306,33 +328,73 @@ def sync_and_stop(box, path, ident, engine, check_lock):
             "The guarded purge start scope or intent changed.",
         )
 
-    passive.before_start = before_start
+    @contextlib.contextmanager
+    def start_gate():
+        # Stop intent and process creation are ordered on the same short gate.
+        # The full stopped review and the native start wait stay outside it.
+        with control.retirement_gate(path, timeout=0):
+            check_lock()
+            _require(
+                control.disposal_observation(path) == (baseline, True),
+                "Stop intent changed before guarded purge start dispatch.",
+            )
+            yield
+            passive.start_dispatched = True
 
-    def stop():
+    def verify_started():
+        generation = disposal._running_generation(current_row())
+        _require(
+            generation is not None and generation.started_at != initial.container[2],
+            "The guarded purge start did not establish a new running generation.",
+        )
+        return generation
+
+    def verify_transition():
+        _require(
+            passive.generation is not None
+            and disposal._running_generation(current_row()) == passive.generation,
+            "The guarded purge running generation changed during startup verification.",
+        )
+
+    passive.before_start = before_start
+    passive.start_gate = start_gate
+    passive.verify_started = verify_started
+
+    def stop(generation):
         with control.disposal_admission(path) as observe:
-            row = current_row()
-            if not runtime.entrypoint_migration._stopped(
-                row, ("created", "configured", "exited", "stopped")
-            ):
-                _require(
-                    history_recovery.verified_container_state(row, running=True),
-                    "The guarded purge shutdown target state is unverified.",
-                )
-                with control.live_limit_gate(path, timeout=0) as check_limit:
+            with control.live_limit_gate(path, timeout=0) as check_limit:
+                dispatched = False
+
+                @contextlib.contextmanager
+                def stop_gate():
+                    nonlocal dispatched
                     check_limit()
-                    result = engine.call("stop", "--time", "10", "--", guard.container)
                     _require(
-                        result.returncode == 0
-                        and result.stdout == guard.container + "\n",
-                        "The guarded purge stop was not confirmed.",
+                        disposal._running_generation(current_row()) == generation,
+                        "The guarded purge shutdown generation changed; no substitute was stopped.",
                     )
+                    yield
+                    dispatched = True
+
+                result = engine.call(
+                    "stop", "--time", "10", "--", guard.container, spawn_gate=stop_gate
+                )
+                _require(
+                    dispatched
+                    and result.returncode == 0
+                    and result.stdout == guard.container + "\n",
+                    "The guarded purge stop was not confirmed.",
+                )
             # Reuse the full stopped review (including home use, namespace,
             # writable layer and exact existence), not just Running == false.
             stopped = review(observe, prior=initial)
             _require(
                 _matches_stopped(current_row(), stopped)
+                and stopped.container[2] == generation.started_at
+                and workspace_podman._creation_time(stopped.container[3])
+                and stopped.container[3] != initial.container[3]
                 and replace(stopped, container=initial.container) == initial,
-                "Guarded purge could not verify the same stopped resources and intent.",
+                "Guarded purge could not verify the same stopped generation, resources and intent.",
             )
             _require(
                 observe() == initial.control,
@@ -365,30 +427,40 @@ def sync_and_stop(box, path, ident, engine, check_lock):
                 "Stop intent changed before guarded purge startup.",
             )
             try:
-                scope.start(passive, data)
-                running = _generation(current_row())
+                scope.start(passive, data, verify_transition=verify_transition)
+                generation = passive.generation
+                _require(
+                    passive.start_dispatched and generation is not None,
+                    "The guarded purge running generation was not established.",
+                )
 
                 @contextlib.contextmanager
                 def admission():
                     with control.disposal_admission(path) as observe:
                         _require(
-                            observe() == initial.control
-                            and _generation(current_row()) == running,
+                            disposal._running_generation(current_row()) == generation
+                            and observe() == initial.control,
                             "Stop intent or the guarded purge running generation changed.",
                         )
                         yield
 
                 with admission():
                     runtime.verify_container(passive, data)
-                reader = _History(box, path, data, guard, engine, initial, admission)
+                reader = _History(
+                    box, path, data, guard, engine, initial, admission, generation
+                )
                 history = box._GUARDED_PURGE_HISTORY.set(reader)
                 try:
                     box.sync_sessions(path, data, announce=False)
                 finally:
                     box._GUARDED_PURGE_HISTORY.reset(history)
-            finally:
-                final = stop()
-            return _StoppedPass(engine, final, immutable)
+            except BaseException:
+                # Neither a pre-spawn refusal nor an ambiguous start return
+                # grants authority to stop a running container with this ID.
+                if passive.start_dispatched and passive.generation is not None:
+                    stop(passive.generation)
+                raise
+            return _StoppedPass(engine, stop(generation), immutable, generation)
         finally:
             runtime._ACTIVE.reset(marker)
 
@@ -566,6 +638,8 @@ def _dispose_verified(
         proof.engine is engine
         and reviewed.scope == engine.bound
         and reviewed.container is not None
+        and type(proof.generation) is disposal._RunningGeneration
+        and reviewed.container[2] == proof.generation.started_at
         and reviewed.volume is not None
         and reviewed.control[1] is False,
         "The guarded purge stopped proof is not bound to this engine.",
@@ -589,6 +663,15 @@ def _dispose_verified(
                     box, data, create_runtime=False
                 ),
                 "The guarded purge registration, controller, or stop intent changed.",
+            )
+
+        def check_stopped(expected):
+            (row,) = engine.inspect("container", (guard.container,))
+            _require(
+                _immutable(row, engine) == proof.immutable
+                and _matches_stopped(row, expected)
+                and row["State"]["StartedAt"] == proof.generation.started_at,
+                "The exact stopped guarded purge container changed.",
             )
 
         def check(expected):
@@ -618,12 +701,7 @@ def _dispose_verified(
                 "The exact guarded purge resources changed or their absence was not verified.",
             )
             if expected.container is not None:
-                (row,) = engine.inspect("container", (guard.container,))
-                _require(
-                    _immutable(row, engine) == proof.immutable
-                    and _matches_stopped(row, expected),
-                    "The exact stopped guarded purge container changed.",
-                )
+                check_stopped(expected)
             check_local()
 
         expected = reviewed
@@ -633,6 +711,8 @@ def _dispose_verified(
 
                 @contextlib.contextmanager
                 def spawn():
+                    if kind == "container":
+                        check_stopped(expected)
                     # Publish stop intent independently of rm completion.
                     # The gate orders only this checked process creation.
                     with control.retirement_gate(path, timeout=0):

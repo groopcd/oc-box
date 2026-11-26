@@ -118,6 +118,35 @@ def _require_plain_history_runtime(guard):
     )
 
 
+@dataclass(frozen=True)
+class _RunningGeneration:
+    pid: int
+    conmon_pid: int
+    started_at: str
+
+
+def _running_generation(row):
+    """Positive process and start-time evidence for the plain-purge source."""
+    state = row["State"]
+    pid, conmon, started = (
+        state.get("Pid"),
+        state.get("ConmonPid"),
+        state.get("StartedAt"),
+    )
+    if (
+        state.get("Status") == "running"
+        and all(state.get(key) is False for key in ("Paused", "Restarting", "Dead"))
+        and state.get("Running") is True
+        and workspace_podman._uint(pid)
+        and pid > 0
+        and workspace_podman._uint(conmon)
+        and conmon > 0
+        and workspace_podman._creation_time(started)
+    ):
+        return _RunningGeneration(pid, conmon, started)
+    return None
+
+
 def _absolute(path):
     return (
         isinstance(path, str)
@@ -816,7 +845,7 @@ class Engine:
         return subprocess.CompletedProcess((), 0, result.stdout.decode("utf-8"), "")
 
     def history_read(
-        self, box, data, guard, reviewed, action, *, admission, session=None
+        self, box, data, guard, reviewed, action, *, admission, generation, session=None
     ):
         """Read one native frame from the reviewed object, under caller admission.
 
@@ -848,6 +877,8 @@ class Engine:
             and workspace_service.quiet_history_source() is None
             and reviewed.container is not None
             and reviewed.container[0] == guard.container
+            and type(generation) is _RunningGeneration
+            and generation.started_at != reviewed.container[2]
             and reviewed.volume is not None
             and reviewed.volume[0] == guard.volume == data["home_volume"]
             and _absolute(directory)
@@ -866,16 +897,19 @@ class Engine:
         mount = home_directory / "_data"
 
         def verify_running():
-            (row,) = self.inspect("container", (guard.container,))
+            scope_now = self.scope()
             (volume,) = self.inspect("volume", (guard.volume,))
+            (row,) = self.inspect("container", (guard.container,))
             _require(
-                self.scope() == scope
+                _running_generation(row) == generation,
+                "The guarded history source restarted or is no longer verified running.",
+            )
+            _require(
+                scope_now == scope
                 and row["Id"] == guard.container
                 and row["Name"] == data["container"]
                 and row["Config"]["Labels"].get("io.oc-box.managed") == "true"
                 and len(row["Mounts"]) == 2
-                and row["State"].get("Dead", False) is False
-                and history_recovery.verified_container_state(row, running=True)
                 and history_recovery.passive_workspace_mounts(box, data, row)
                 == (data["project"], directory, str(mount), home)
                 and _writable(scope, row) == reviewed.container[4]
@@ -892,24 +926,21 @@ class Engine:
                 == expected_home,
                 "The guarded history source or private home changed.",
             )
-            state = row["State"]
-            return state["Pid"], state.get("ConmonPid"), state.get("StartedAt")
 
-        process = None
+        dispatched = False
 
         @contextlib.contextmanager
         def gate():
-            nonlocal process
+            nonlocal dispatched
             with admission():
-                process = verify_running()
+                verify_running()
                 yield
+                dispatched = True
 
         def verify_result():
             with admission():
-                _require(
-                    process is not None and verify_running() == process,
-                    "The guarded history source restarted during the request.",
-                )
+                _require(dispatched, "The guarded history read was not dispatched.")
+                verify_running()
 
         # Do not call exec_command/container_env: those accept host/provider
         # forwarding. Env clearing here applies only to this private helper.
