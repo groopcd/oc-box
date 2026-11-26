@@ -92,13 +92,22 @@ def _require_plain_history_runtime(guard):
     else:
         import opencode_v2_io
 
-    # This transport currently uses the canonical binary path. Do not silently
-    # accept a future extended/slot-bearing guard record, even if its version
-    # and digest would otherwise look compatible.
+    # Older launchers decode schema 1 without a layout field; slot-capable
+    # launchers decode the same record as the explicit canonical layout.
+    # Do not let an actual slot use the old package path.
+    legacy = ("container", "volume", "version", "digest", "ready")
+    keys = (
+        tuple(field.name for field in fields(guard))
+        if type(guard) is native_runtime_guard.Record
+        else ()
+    )
     _require(
-        type(guard) is native_runtime_guard.Record
-        and tuple(field.name for field in fields(guard))
-        == ("container", "volume", "version", "digest", "ready"),
+        keys == legacy
+        or (
+            keys == (*legacy, "layout")
+            and guard.layout == "npm-global"
+            and getattr(native_runtime_guard, "LEGACY_LAYOUT", None) == "npm-global"
+        ),
         "Guarded purge history does not support this runtime layout.",
     )
     _require(

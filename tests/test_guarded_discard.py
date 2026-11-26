@@ -1,6 +1,6 @@
 import contextlib
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import make_dataclass, replace
 import hashlib
 import io
 import json
@@ -1258,7 +1258,61 @@ class GuardedDiscardTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), manifest)
         self.assertEqual(native_runtime_guard.load(self.path), guard)
         self.assertEqual(archive.read_bytes(), raw)
-        self.assertEqual(self.source.read_text(), "synthetic original user data")
+        self.assert_original_evidence()
+
+    def test_marker_failure_after_verified_retirement_keeps_retired_evidence(self):
+        guard, _, archive = self.plain_purge_fixture()
+        raw = archive.read_bytes()
+        real_marker = guarded_purge._project_marker
+
+        @contextlib.contextmanager
+        def marker(*args):
+            with real_marker(*args) as (verify, _):
+
+                def refused():
+                    self.assertFalse(self.path.exists())
+                    self.assertTrue(self.retired.is_dir())
+                    raise OSError("synthetic marker refusal")
+
+                yield verify, refused
+
+        with (
+            patch.object(guarded_purge, "_project_marker", side_effect=marker),
+            self.assertRaisesRegex(
+                box.BoxError, "removal of the old project marker was not confirmed"
+            ),
+        ):
+            self.run_plain_purge()
+        self.assertEqual(
+            self.engine.removals, [("container", OLD), ("volume", self.name)]
+        )
+        self.assertEqual(
+            native_runtime_guard.load(self.retired / "workspace.json"), guard
+        )
+        self.assertEqual((self.retired / "history" / archive.name).read_bytes(), raw)
+        self.assert_original_evidence()
+
+    def test_plain_purge_recognizes_explicit_legacy_layout_but_not_slots(self):
+        slotted_record = make_dataclass(
+            "FixtureRecord",
+            ("container", "volume", "version", "digest", "ready", "layout"),
+        )
+        with (
+            patch.object(native_runtime_guard, "Record", slotted_record),
+            patch.object(
+                native_runtime_guard, "LEGACY_LAYOUT", "npm-global", create=True
+            ),
+        ):
+            legacy = slotted_record(
+                OLD, self.name, "2.4.1", "d" * 64, True, "npm-global"
+            )
+            discard._require_plain_history_runtime(legacy)
+            with self.assertRaisesRegex(
+                discard.Refused, "does not support this runtime layout"
+            ):
+                discard._require_plain_history_runtime(
+                    replace(legacy, layout="digest-slot")
+                )
 
     def test_exact_plain_purge_never_removes_on_unverified_archive_provenance(self):
         guard, events, archive = self.plain_purge_fixture()

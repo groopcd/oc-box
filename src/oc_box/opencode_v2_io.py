@@ -606,7 +606,10 @@ def server(
                     raise HistorySourceError("identity") from None
             else:
                 address = json.loads(line)["url"]
-            request = endpoint_request({"url": address, "password": password})
+            request = endpoint_request(
+                {"url": address, "password": password},
+                **({"no_redirect": True} if exact_history_source else {}),
+            )
             request.alive = lambda: child.poll() is None
             # Private within this worker; never trust a requested or
             # independently discovered process as the child just launched.

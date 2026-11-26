@@ -1798,11 +1798,17 @@ vault or provider credentials are refreshed.
 The guarded path uses one verified Podman store throughout the final history
 sync and stopped-state check. Only then can it remove the exact container
 and private home, one at a time, without force. It verifies both absences
-before removing the matching marker and retiring the registration intact,
-including its runtime fence and recovery archives. A refused sync or stop
+before retiring the registration intact, including its runtime fence and
+recovery archives. It removes the matching project marker only after
+retirement succeeds. A refused sync or stop
 does not authorize removal; an unverified removal stops the sequence and
 leaves the active registration and private evidence for inspection. There
 is no automatic fallback to `--discard-guarded`.
+
+Do not change the workspace or its storage with direct Podman or filesystem
+commands during guarded purge. Launcher locks serialize oc-box operations;
+Podman does not offer an atomic compare-and-remove for a volume's filesystem
+identity.
 
 `--delete-sessions` additionally deletes the recorded host archive copies, not
 an original host conversation imported into oc-box. `--all` additionally deletes

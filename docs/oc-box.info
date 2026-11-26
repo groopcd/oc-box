@@ -2016,12 +2016,17 @@ runtime is installed and no vault or provider credentials are refreshed.
 The guarded path uses one verified Podman store throughout the final
 history sync and stopped-state check.  Only then can it remove the exact
 container and private home, one at a time, without force.  It verifies
-both absences before removing the matching marker and retiring the
-registration intact, including its runtime fence and recovery archives.
-A refused sync or stop does not authorize removal; an unverified removal
-stops the sequence and leaves the active registration and private
-evidence for inspection.  There is no automatic fallback to
-‘--discard-guarded’.
+both absences before retiring the registration intact, including its
+runtime fence and recovery archives.  It removes the matching project
+marker only after retirement succeeds.  A refused sync or stop does not
+authorize removal; an unverified removal stops the sequence and leaves
+the active registration and private evidence for inspection.  There is
+no automatic fallback to ‘--discard-guarded’.
+
+Do not change the workspace or its storage with direct Podman or
+filesystem commands during guarded purge.  Launcher locks serialize
+oc-box operations; Podman does not offer an atomic compare-and-remove
+for a volume's filesystem identity.
 
 ‘--delete-sessions’ additionally deletes the recorded host archive
 copies, not an original host conversation imported into oc-box.  ‘--all’
@@ -5702,20 +5707,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5350
 Node: Commands11170
-Node: Options169854
-Node: Lifecycle and persistence237368
-Node: Distribution images239668
-Node: Sessions and recovery244745
-Node: Devices and host permissions251330
-Node: Resource reports253676
-Node: Configuration and environment255787
-Node: Files267168
-Node: Exit status278078
-Node: Examples279486
-Node: Troubleshooting281625
-Node: Installation and manuals294117
-Node: Authors and license304307
-Node: See also304914
+Node: Options170134
+Node: Lifecycle and persistence237648
+Node: Distribution images239948
+Node: Sessions and recovery245025
+Node: Devices and host permissions251610
+Node: Resource reports253956
+Node: Configuration and environment256067
+Node: Files267448
+Node: Exit status278358
+Node: Examples279766
+Node: Troubleshooting281905
+Node: Installation and manuals294397
+Node: Authors and license304587
+Node: See also305194
 
 End Tag Table
 

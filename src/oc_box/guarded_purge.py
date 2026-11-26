@@ -653,10 +653,11 @@ def _dispose_verified(
             with control.retirement_gate(path, timeout=0):
                 check_local()
                 record("retirement")
-                # The marker is removed first. If that cannot be confirmed
-                # the active registration and all recovery evidence stay put.
-                remove_marker()
+                # Keep the project discoverable from its active marker if
+                # registry retirement is refused, uncertain, or rolled back.
                 retire(restore_active_on_failure=True)
+                record("marker")
+                remove_marker()
 
 
 def purge(box, path, selected, args):
@@ -781,4 +782,10 @@ def purge(box, path, selected, args):
             detail += " No further removal was attempted. The active registration and recovery evidence were retained; inspect what remains."
         elif stage == "retirement":
             detail += " Exact resource absence was verified, but metadata retirement was not confirmed. Inspect the active and retired recovery records."
+        elif stage == "marker":
+            detail += (
+                " Exact resource absence and registration retirement were verified, "
+                "but removal of the old project marker was not confirmed. "
+                "Inspect the marker and retired recovery record before starting."
+            )
         raise box.BoxError(detail) from None

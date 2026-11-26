@@ -1522,6 +1522,36 @@ print("flat-history-source-ok")
 
 
 class DeadlineTests(unittest.TestCase):
+    def test_exact_native_source_disables_redirects_for_all_requests(self):
+        class Native(FakeChild):
+            @property
+            def returncode(self):
+                return self.status
+
+        child = Native(json.dumps({"url": ENDPOINT["url"]}).encode() + b"\n")
+        self.addCleanup(child.dispose)
+        request = Mock(return_value={"data": {"status": "completed"}})
+        exit_info = {}
+        with (
+            patch.object(bridge.subprocess, "Popen", return_value=child),
+            patch.object(bridge, "endpoint_request", return_value=request) as endpoint,
+            patch.object(
+                bridge,
+                "_wait_exact_child",
+                side_effect=lambda proc, timeout: proc.wait(timeout=timeout),
+            ),
+            bridge.server(
+                "synthetic-native",
+                exact_history_source=True,
+                exit_info=exit_info,
+            ) as source,
+        ):
+            self.assertIs(source, request)
+            self.assertTrue(source.alive())
+        self.assertEqual(endpoint.call_args.args[0]["url"], ENDPOINT["url"])
+        self.assertEqual(endpoint.call_args.kwargs, {"no_redirect": True})
+        self.assertEqual(exit_info, {"code": 0, "forced": False})
+
     def test_near_deadline_migration_or_prepublication_failure_gets_full_reap_budget(
         self,
     ):
