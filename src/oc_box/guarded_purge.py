@@ -257,6 +257,7 @@ class _History:
         self.rows = None
         self.routes = {}
         self.links = {}
+        self.replacement = None
 
     def __call__(self, data, action, settings):
         _require(
@@ -370,6 +371,96 @@ class _History:
         )
         self.links[source] = _ArchiveLink(source, archive, digest)
 
+    def attest_replacement(self, source, target, checkpoint):
+        """Check the old private and native copies before writing either one."""
+        archive = self.routes[source]
+        _require(
+            self.replacement is None
+            and target == self.path.parent / "history" / (archive + ".json"),
+            "The guarded purge archive replacement binding changed.",
+        )
+        try:
+            with contextlib.ExitStack() as stack:
+                root = stack.enter_context(control._workspace_directory(self.path))
+                mount = registry._mount_id(root)
+                directory, stamp = stack.enter_context(
+                    registry._child_directory(root, "history", mount, owned=True)
+                )
+                _require(
+                    not stamp[4] & 0o077,
+                    "The prior guarded purge recovery archive is not private.",
+                )
+                fd = os.open(
+                    target.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                    dir_fd=directory,
+                )
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(fd)
+                    original = registry._file_stamp(info)
+                    _require(
+                        stat.S_ISREG(info.st_mode)
+                        and info.st_uid == os.geteuid()
+                        and stat.S_IMODE(info.st_mode) == 0o600
+                        and info.st_nlink == 1
+                        and registry._mount_id(fd) == mount
+                        and 0 < info.st_size <= _MAX_ARCHIVE_BYTES,
+                        "The prior guarded purge recovery archive is unsafe.",
+                    )
+                    raw = stream.read(_MAX_ARCHIVE_BYTES + 1)
+                    _require(
+                        len(raw) == info.st_size
+                        and hashlib.sha256(raw).hexdigest() == checkpoint,
+                        "The prior guarded purge recovery archive does not match its verified checkpoint.",
+                    )
+                    prior = json.loads(raw)
+                    self.box.validate_session_export(prior, archive)
+                    _require(
+                        self.box.opencode_compat.native(prior)
+                        and self.box.opencode_compat.directory(prior)
+                        == self.data["project"],
+                        "The prior guarded purge recovery archive has unexpected provenance.",
+                    )
+                    self._attest_native_archive(archive, prior)
+                    _require(
+                        registry._file_stamp(os.fstat(fd))
+                        == registry._file_stamp(
+                            os.stat(
+                                target.name, dir_fd=directory, follow_symlinks=False
+                            )
+                        )
+                        == registry._file_stamp(target.lstat())
+                        == original,
+                        "The prior guarded purge recovery archive changed during verification.",
+                    )
+        except disposal.Refused:
+            raise
+        except (OSError, ValueError, self.box.BoxError):
+            raise disposal.Refused(
+                "The prior guarded purge recovery archive could not be verified."
+            ) from None
+        self.replacement = (source, archive, prior)
+
+    def _attest_native_archive(self, archive, prior):
+        try:
+            self.box.guard_host_archive_children(self.path, self.data, archive)
+            self.box.verify_host_archive(self.path, self.data, prior)
+        except disposal.Refused:
+            raise
+        except (ValueError, self.box.BoxError):
+            raise disposal.Refused(
+                "The host archive no longer matches the prior verified projection. "
+                "No archive replacement was authorized; preserve both copies."
+            ) from None
+
+    def attest_delete(self, source, archive):
+        _require(
+            self.replacement is not None and self.replacement[:2] == (source, archive),
+            "No guarded purge archive replacement was authorized.",
+        )
+        self._attest_native_archive(archive, self.replacement[2])
+        self.replacement = None
+
     def finish(self):
         _require(
             self.rows is not None and self._read_inventory() == self.rows,
@@ -391,9 +482,24 @@ class _History:
         _require(
             path == self.path and data == self.data, "The history destination changed."
         )
-        return history_reader.assert_host_safe(
-            self.box, path, data, environment, lambda: 60, admission=runtime.current()
-        )
+        try:
+            return history_reader.assert_host_safe(
+                self.box,
+                path,
+                data,
+                environment,
+                lambda: 60,
+                admission=runtime.current(),
+                purge_destination=True,
+            )
+        except self.box.BoxError as failure:
+            if getattr(failure, "history_reader_category", None) == "host-legacy-auth":
+                raise disposal.Refused(
+                    "Guarded purge cannot verify that the host's legacy credentials "
+                    "would stay untouched. Complete native OpenCode initialization "
+                    "separately before retrying."
+                ) from None
+            raise
 
 
 def sync_and_stop(box, path, ident, engine, check_lock):

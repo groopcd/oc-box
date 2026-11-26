@@ -4093,7 +4093,7 @@ def _archive_matches_checkpoint(path, checkpoint, size):
 _HISTORY_ARCHIVE_BUFFER = 4 * 1024 * 1024
 
 
-def _write_history_archive(path, archived, checkpoint):
+def _write_history_archive(path, archived, checkpoint, *, before_replace=None):
     """Return the digest without replacing a verified unchanged private copy."""
     if not isinstance(checkpoint, str):
         return atomic_json(path, archived, checksum=True)
@@ -4109,6 +4109,8 @@ def _write_history_archive(path, archived, checkpoint):
     verified = digest.hexdigest()
     if verified == checkpoint and _archive_matches_checkpoint(path, verified, size):
         return verified
+    if before_replace is not None:
+        before_replace()
     if buffered is None:
         # Bound extra memory even for very large transcripts. Only a changed
         # or damaged oversized archive needs the second encoder pass.
@@ -4415,7 +4417,20 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             if detailed:
                 destination_seconds += time.monotonic() - phase
             continue
-        digest = _write_history_archive(target, archived, checkpoint)
+        digest = _write_history_archive(
+            target,
+            archived,
+            checkpoint,
+            **(
+                {
+                    "before_replace": lambda: guarded_purge.attest_replacement(
+                        ident, target, checkpoint
+                    )
+                }
+                if guarded_purge is not None and checkpoint is not None
+                else {}
+            ),
+        )
         if detailed:
             now = time.monotonic()
             archive_seconds += now - phase
@@ -4431,7 +4446,9 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         if report is not None:
             report.phase = "host archive replacement"
         if ident in state.get("host_sessions", {}):
-            if opencode_compat.native(archived):
+            if guarded_purge is not None:
+                guarded_purge.attest_delete(ident, archived["info"]["id"])
+            elif opencode_compat.native(archived):
                 guard_host_archive_children(path, data, archived["info"]["id"])
             # Mainline import appends new messages but does not update existing
             # parts or metadata. Replace only this namespaced archive copy.

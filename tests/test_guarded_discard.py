@@ -1361,7 +1361,7 @@ class GuardedDiscardTests(unittest.TestCase):
         self.assertTrue(archive.is_file())
         self.assert_original_evidence()
 
-    def native_purge_fixture(self):
+    def native_purge_fixture(self, *, deletions=None):
         project = str(self.project)
         controller = self.path.parent / "controller"
         controller.mkdir(mode=0o700, exist_ok=True)
@@ -1397,6 +1397,14 @@ class GuardedDiscardTests(unittest.TestCase):
                 native[archive] = value
                 imports.append(archive)
                 return subprocess.CompletedProcess(args, 0, "")
+            if deletions is not None and operation == "delete":
+                del native[target]
+                deletions.append(target)
+                return subprocess.CompletedProcess(args, 0, "")
+            if deletions is not None and operation == "get":
+                return subprocess.CompletedProcess(
+                    args, 0, json.dumps({"data": [], "cursor": {"next": None}})
+                )
             self.assertEqual(operation, "export")
             readbacks.append(target)
             return subprocess.CompletedProcess(args, 0, json.dumps(native.get(target)))
@@ -1414,6 +1422,77 @@ class GuardedDiscardTests(unittest.TestCase):
         return guarded_purge.sync_and_stop(
             box, self.path, self.ident, self.engine, lambda: None
         ).history
+
+    def changed_source_projection(self):
+        original = self.engine.history_read
+
+        def changed(box_arg, data, record, reviewed, action, **opts):
+            result = original(box_arg, data, record, reviewed, action, **opts)
+            if action == "export" and opts.get("session") == "ses_parent":
+                value = json.loads(result.stdout)
+                value["messages"].append(
+                    {
+                        "id": "msg_later",
+                        "type": "user",
+                        "text": "later synthetic source",
+                    }
+                )
+                return subprocess.CompletedProcess((), 0, json.dumps(value), "")
+            return result
+
+        return patch.object(self.engine, "history_read", side_effect=changed)
+
+    def test_exact_purge_never_replaces_a_diverged_or_moved_host_archive(self):
+        deletions = []
+        imports, _, native = self.native_purge_fixture(deletions=deletions)
+        self.checked_history()
+        original = deepcopy(native[imports[0]])
+        previous = self.archived / (imports[0] + ".json")
+        proof = (previous.stat().st_ino, previous.read_bytes())
+        for change in ("host-only-turn", "moved"):
+            with self.subTest(change=change):
+                current = deepcopy(original)
+                if change == "host-only-turn":
+                    current["messages"].append(
+                        {
+                            "id": "msg_host_only",
+                            "type": "user",
+                            "text": "private fixture",
+                        }
+                    )
+                else:
+                    current["info"]["location"]["directory"] = "/synthetic/moved"
+                native[imports[0]] = current
+                with (
+                    self.changed_source_projection(),
+                    self.assertRaisesRegex(
+                        box.BoxError, "No archive replacement was authorized"
+                    ),
+                ):
+                    self.run_plain_purge()
+                self.assertEqual(native[imports[0]], current)
+                self.assertEqual((previous.stat().st_ino, previous.read_bytes()), proof)
+                self.assertEqual(deletions, [])
+                self.assertEqual(len(imports), 2)
+                self.assertEqual(self.engine.removals, [])
+                self.assert_original_evidence()
+
+    def test_exact_purge_can_replace_an_unchanged_verified_host_projection(self):
+        deletions = []
+        imports, readbacks, native = self.native_purge_fixture(deletions=deletions)
+        self.checked_history()
+        original = list(imports)
+        with self.changed_source_projection():
+            self.assertEqual(self.run_plain_purge(), 0)
+        self.assertEqual(deletions, original[:1])
+        self.assertEqual(imports, original + original[:1])
+        self.assertEqual(readbacks, original + original[:1] * 3 + original[1:])
+        self.assertEqual(
+            native[original[0]]["messages"][-1]["text"], "later synthetic source"
+        )
+        self.assertEqual(
+            self.engine.removals, [("container", OLD), ("volume", self.name)]
+        )
 
     def test_exact_plain_purge_proves_new_and_unchanged_root_and_child_archives(self):
         imports, readbacks, _ = self.native_purge_fixture()

@@ -2023,6 +2023,13 @@ authorize removal; an unverified removal stops the sequence and leaves
 the active registration and private evidence for inspection.  There is
 no automatic fallback to ‘--discard-guarded’.
 
+Before replacing a host archive, the guarded sync checks that the
+current native copy still matches its last verified private archive.  An
+edited, moved or unverified copy is not authorized for replacement.
+Guarded purge also refuses a destination where opening OpenCode could
+import legacy credentials.  Do not edit the selected host archive or its
+native store during the operation.
+
 Do not change the workspace or its storage with direct Podman or
 filesystem commands during guarded purge.  Launcher locks serialize
 oc-box operations; Podman does not offer an atomic compare-and-remove
@@ -5707,20 +5714,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5350
 Node: Commands11170
-Node: Options170134
-Node: Lifecycle and persistence237648
-Node: Distribution images239948
-Node: Sessions and recovery245025
-Node: Devices and host permissions251610
-Node: Resource reports253956
-Node: Configuration and environment256067
-Node: Files267448
-Node: Exit status278358
-Node: Examples279766
-Node: Troubleshooting281905
-Node: Installation and manuals294397
-Node: Authors and license304587
-Node: See also305194
+Node: Options170520
+Node: Lifecycle and persistence238034
+Node: Distribution images240334
+Node: Sessions and recovery245411
+Node: Devices and host permissions251996
+Node: Resource reports254342
+Node: Configuration and environment256453
+Node: Files267834
+Node: Exit status278744
+Node: Examples280152
+Node: Troubleshooting282291
+Node: Installation and manuals294783
+Node: Authors and license304973
+Node: See also305580
 
 End Tag Table
 
