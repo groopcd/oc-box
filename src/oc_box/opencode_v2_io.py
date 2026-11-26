@@ -90,6 +90,9 @@ PURGE_HOME_SCOPE = (
 )
 PURGE_PROJECT_SCOPE = "Guarded purge found native history outside the workspace project; preserve it separately."
 PURGE_INVENTORY = "Guarded purge could not verify a complete native history inventory."
+PURGE_REVERT = (
+    "Guarded purge found a staged native revert; resolve it in OpenCode before purging."
+)
 HISTORY = "Invalid OpenCode 2.x projected history."
 HISTORY_MESSAGE = "Invalid OpenCode 2.x projected message."
 HISTORY_INCONSISTENT = "Inconsistent OpenCode 2.x projected history."
@@ -118,6 +121,7 @@ FIXED_MESSAGES = frozenset(
         PURGE_HOME_SCOPE,
         PURGE_PROJECT_SCOPE,
         PURGE_INVENTORY,
+        PURGE_REVERT,
         HISTORY,
         HISTORY_MESSAGE,
         HISTORY_INCONSISTENT,
@@ -781,6 +785,7 @@ HISTORY_SOURCE_24 = frozenset(("2.4.0", "2.4.1"))
 PURGE_INVENTORY_SCOPE = "oc-box.private-home-v2/1"
 PURGE_INVENTORY_LIMIT = 10000
 _PURGE_HOME_ENTRY_LIMIT = 100000
+_PURGE_HOME_LINK_BYTES = 16 * 1024 * 1024
 HISTORY_SOURCE_SUPPORTED = HISTORY_SOURCE_24 | {"2.3.0"}
 HISTORY_SOURCE_MAX_PAYLOAD = 131072
 HISTORY_SOURCE_MARKER = "oc-box-history-source: "
@@ -848,14 +853,24 @@ def _source_stat_identity(info):
 
 def _purge_home_scope(home, deadline):
     """Prove scope for stock on-disk native stores, not arbitrary backup files."""
+    home = os.fspath(home)
+    if (
+        not home.startswith("/")
+        or home == "/"
+        or home.startswith("//")
+        or os.path.normpath(home) != home
+    ):
+        raise FixedError(PURGE_HOME_SCOPE)
     canonical = (".local", "share", "opencode", "oc-box-v2.db")
     allowed = {
         canonical,
         canonical[:-1] + ("oc-box-v2.db-wal",),
         canonical[:-1] + ("oc-box-v2.db-shm",),
     }
-    legacy = {("storage", kind) for kind in ("session", "message", "part")}
-    count = 0
+    legacy_kinds = ("session", "message", "part")
+    legacy = {("storage", kind) for kind in legacy_kinds}
+    entries, links = {(): (True, None)}, []
+    count = link_bytes = 0
 
     def mount_id(fd):
         with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
@@ -870,8 +885,20 @@ def _purge_home_scope(home, deadline):
     flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
 
+    def open_home():
+        # O_NOFOLLOW on the final leaf alone would still follow an ancestor.
+        fd = os.open("/", flags | os.O_DIRECTORY)
+        try:
+            for name in home.strip("/").split("/"):
+                next_fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+            return os.open(".", directory, dir_fd=fd)
+        finally:
+            os.close(fd)
+
     def walk(fd, parts, mount):
-        nonlocal count
+        nonlocal count, link_bytes
         before = stamp(os.fstat(fd))
         if len(parts) > 64 or mount_id(fd) != mount:
             raise FixedError(PURGE_HOME_SCOPE)
@@ -896,25 +923,38 @@ def _purge_home_scope(home, deadline):
                 child = os.open(name, flags, dir_fd=fd)
                 try:
                     info = os.fstat(child)
-                    if location == canonical[: len(location)] and (
-                        not stat.S_ISDIR(info.st_mode)
-                        if len(location) < len(canonical)
-                        else not stat.S_ISREG(info.st_mode)
+                    if (
+                        mount_id(child) != mount
+                        or (location in allowed and not stat.S_ISREG(info.st_mode))
+                        or (
+                            len(location) < len(canonical)
+                            and location == canonical[: len(location)]
+                            and not stat.S_ISDIR(info.st_mode)
+                        )
                     ):
                         raise FixedError(PURGE_HOME_SCOPE)
                     if stat.S_ISDIR(info.st_mode):
+                        entries[location] = (True, None)
                         readable = os.open(".", directory, dir_fd=child)
                         try:
                             walk(readable, location, mount)
                         finally:
                             os.close(readable)
-                    elif stat.S_ISREG(info.st_mode) and location not in allowed:
+                    elif stat.S_ISLNK(info.st_mode):
+                        # Linux readlinkat with an empty name reads this pinned
+                        # symlink, not its target or a substituted directory entry.
+                        target = os.readlink("", dir_fd=child)
+                        size = len(os.fsencode(target))
+                        link_bytes += size
+                        if not 0 < size <= 4096 or link_bytes > _PURGE_HOME_LINK_BYTES:
+                            raise FixedError(PURGE_HOME_SCOPE)
+                        entries[location] = (False, target)
+                        links.append(location)
+                    elif stat.S_ISREG(info.st_mode):
+                        entries[location] = (False, None)
                         # The filename is not authority: SQLite accepts
-                        # extensionless paths. Inspect only signature bytes,
-                        # never read another store or follow a symlink.
-                        if info.st_size >= 8:
-                            if mount_id(child) != mount:
-                                raise FixedError(PURGE_HOME_SCOPE)
+                        # extensionless paths. Inspect only signature bytes.
+                        if location not in allowed and info.st_size >= 8:
                             with open(
                                 f"/proc/self/fd/{child}", "rb", buffering=0
                             ) as stream:
@@ -935,13 +975,65 @@ def _purge_home_scope(home, deadline):
         if stamp(os.fstat(fd)) != before:
             raise FixedError(PURGE_HOME_SCOPE)
 
-    try:
-        fd = os.open(home, directory | os.O_NOFOLLOW)
-        try:
-            original = stamp(os.fstat(fd))
-            walk(fd, (), mount_id(fd))
-            if stamp(os.stat(home, follow_symlinks=False)) != original:
+    def resolve(location):
+        # Resolve against the audited physical tree, not the live filesystem.
+        # No pathname selected by a symlink is ever opened or stat'ed.
+        parent, pending, hops, steps = location[:-1], [location[-1]], 0, 0
+        while pending:
+            _deadline_timeout(deadline)
+            steps += 1
+            if steps > 4096:
                 raise FixedError(PURGE_HOME_SCOPE)
+            name = pending.pop()
+            if name in ("", "."):
+                continue
+            if name == "..":
+                if not parent:
+                    raise FixedError(PURGE_HOME_SCOPE)
+                parent = parent[:-1]
+                continue
+            candidate = parent + (name,)
+            entry = entries.get(candidate)
+            if entry is None:
+                raise FixedError(PURGE_HOME_SCOPE)
+            is_directory, target = entry
+            if target is None:
+                if pending and not is_directory:
+                    raise FixedError(PURGE_HOME_SCOPE)
+                parent = candidate
+                continue
+            hops += 1
+            if hops > 40:
+                raise FixedError(PURGE_HOME_SCOPE)
+            if target.startswith("/"):
+                if target != home and not target.startswith(home + "/"):
+                    raise FixedError(PURGE_HOME_SCOPE)
+                parent, target = (), target[len(home) :]
+            pending.extend(reversed(target.split("/")))
+        return parent
+
+    try:
+        fd = open_home()
+        try:
+            original, mount = stamp(os.fstat(fd)), mount_id(fd)
+            walk(fd, (), mount)
+            for location in links:
+                target = resolve(location)
+                # A physically innocent directory can be a legacy V1 store
+                # via an in-home alias named storage.
+                if location[-1] == "storage" and any(
+                    target + (kind,) in entries for kind in legacy_kinds
+                ):
+                    raise FixedError(PURGE_HOME_SCOPE)
+            current = open_home()
+            try:
+                if stamp(os.fstat(fd)) != original or (
+                    stamp(os.fstat(current)),
+                    mount_id(current),
+                ) != (original, mount):
+                    raise FixedError(PURGE_HOME_SCOPE)
+            finally:
+                os.close(current)
         finally:
             os.close(fd)
     except (OSError, ValueError):
@@ -950,6 +1042,13 @@ def _purge_home_scope(home, deadline):
 
 def _purge_store_ids(connection, directory):
     """Metadata-only corroboration against the whole quiet, pinned SQLite store."""
+    # In both pinned releases RevertEvent.Staged writes session_v2.revert
+    # (nullable JSON TEXT); Cleared/Committed reset it to SQL NULL. Refuse even
+    # malformed non-NULL state without decoding or returning files/patches.
+    if connection.execute(
+        "SELECT 1 FROM session_v2 WHERE revert IS NOT NULL LIMIT 1"
+    ).fetchone():
+        raise FixedError(PURGE_REVERT)
     for name in ("session", "message", "part"):
         kind = connection.execute(
             "SELECT type FROM sqlite_master WHERE name = ?", (name,)
@@ -977,6 +1076,13 @@ def _purge_store_ids(connection, directory):
     if len(rows) > PURGE_INVENTORY_LIMIT or len(ids) != len(rows):
         raise FixedError(PURGE_INVENTORY)
     return ids
+
+
+def _purge_no_native_revert(info):
+    if type(info) is not dict:
+        raise FixedError(PURGE_INVENTORY)
+    if info.get("revert") is not None:
+        raise FixedError(PURGE_REVERT)
 
 
 def _purge_session_inventory(request, directory, expected, deadline):
@@ -1024,6 +1130,7 @@ def _purge_session_inventory(request, directory, expected, deadline):
             raise FixedError(PURGE_INVENTORY)
         for info in page["data"]:
             web_session_info(info)
+            _purge_no_native_revert(info)
             if info["location"]["directory"] != directory:
                 raise FixedError(PURGE_PROJECT_SCOPE)
             ident, updated = info["id"], info["time"]["updated"]
@@ -1051,6 +1158,18 @@ def _purge_session_inventory(request, directory, expected, deadline):
         cursor = page["cursor"]["next"]
         cursors.add(cursor)
     return {"scope": PURGE_INVENTORY_SCOPE, "sessions": values}
+
+
+def _purge_checked_export(request, ident):
+    exported = checked_export(request, ident)
+    # The stock export contains Session.get info. Check it before the
+    # namespaced host archive drops revert state from the projection.
+    _purge_no_native_revert(exported.get("info"))
+    if INTERRUPTED in exported:
+        # Preserve the source if native is known to omit persisted history.
+        # Ordinary sync still reports its allowed omissions.
+        raise FixedError(PURGE_INVENTORY)
+    return exported
 
 
 def _history_source_24_paths(guards, database, deadline):
@@ -1266,7 +1385,11 @@ def history_source_database(
                     "time_busy": "INTEGER",
                     "time_idle": "INTEGER",
                     **({"resume_attempts": "INTEGER"} if exact else {}),
-                    **({"directory": "TEXT"} if purge_inventory is not None else {}),
+                    **(
+                        {"directory": "TEXT", "revert": "TEXT"}
+                        if purge_inventory is not None
+                        else {}
+                    ),
                 },
                 "id",
             )
@@ -1600,7 +1723,12 @@ def history_source_lease(binary, *, purge_read=False):
     def capture_inventory(connection):
         nonlocal store_ids
         ids = _purge_store_ids(connection, settings["directory"])
-        if store_ids is not None and ids != store_ids:
+        if (
+            store_ids is not None
+            and ids != store_ids
+            or not inspect_scope
+            and settings["session"] not in ids
+        ):
             raise FixedError(PURGE_INVENTORY)
         store_ids = ids
 
@@ -1619,7 +1747,7 @@ def history_source_lease(binary, *, purge_read=False):
             except FileNotFoundError:
                 expected = _SOURCE_ABSENT
             database_options = {"version": release, "expected": expected}
-            if inspect_scope:
+            if purge_read:
                 database_options["purge_inventory"] = capture_inventory
         except guards["Refusal"] as error:
             raise HistorySourceError(error.category) from None
@@ -1735,12 +1863,8 @@ def history_source_lease(binary, *, purge_read=False):
                         request, settings["directory"], store_ids, startup_deadline
                     )
                     if inspect_scope
-                    else checked_export(request, settings["session"])
+                    else _purge_checked_export(request, settings["session"])
                 )
-                if not inspect_scope and INTERRUPTED in value:
-                    # Preserve the source if native is known to omit any of
-                    # its persisted history. Ordinary sync still reports it.
-                    raise FixedError(PURGE_INVENTORY)
             else:
                 ready = {"endpoint": request.endpoint}
                 if "scratch_binding" in settings:

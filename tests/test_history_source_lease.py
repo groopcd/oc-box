@@ -125,16 +125,16 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(":memory:")) as database:
             project = "/synthetic/project"
             database.execute(
-                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT)"
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT)"
             )
             database.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
             self.assertEqual(bridge._purge_store_ids(database, project), set())
             database.execute(
-                "INSERT INTO session_v2 VALUES (?, ?)", ("ses_saved", project)
+                "INSERT INTO session_v2 VALUES (?, ?, NULL)", ("ses_saved", project)
             )
             self.assertEqual(bridge._purge_store_ids(database, project), {"ses_saved"})
             database.execute(
-                "INSERT INTO session_v2 VALUES ('ses_other', '/synthetic/other')"
+                "INSERT INTO session_v2 VALUES ('ses_other', '/synthetic/other', NULL)"
             )
             with self.assertRaisesRegex(bridge.FixedError, "outside the workspace"):
                 bridge._purge_store_ids(database, project)
@@ -144,6 +144,64 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
                 bridge.FixedError, "exactly one verified native history store"
             ):
                 bridge._purge_store_ids(database, project)
+
+    def test_staged_revert_is_refused_in_sql_inventory_and_raw_native_export(self):
+        project, sid = "/synthetic/project", "ses_saved"
+        # Stock Session.Info carries the revert object, including its boundary
+        # and optionally files/patches. Those values must not enter a diagnostic.
+        staged = {
+            "messageID": "msg_boundary",
+            "files": [
+                {
+                    "file": "synthetic-private-name",
+                    "status": "modified",
+                    "patch": "synthetic-private-patch",
+                    "additions": 1,
+                    "deletions": 0,
+                }
+            ],
+        }
+        with contextlib.closing(sqlite3.connect(":memory:")) as database:
+            database.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT)"
+            )
+            database.execute(
+                "INSERT INTO session_v2 VALUES (?, ?, NULL)", (sid, project)
+            )
+            self.assertEqual(bridge._purge_store_ids(database, project), {sid})
+            for value in (json.dumps(staged), "null", "malformed-private-value"):
+                with self.subTest(value=value):
+                    database.execute("UPDATE session_v2 SET revert = ?", (value,))
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_store_ids(database, project)
+                    self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
+
+        info = {
+            "id": sid,
+            "location": {"directory": project},
+            "time": {"updated": 1},
+            "revert": staged,
+        }
+        listing = Mock(
+            return_value={
+                "data": [info],
+                "cursor": {"next": "next", "previous": "prev"},
+            }
+        )
+        with self.assertRaises(bridge.FixedError) as error:
+            bridge._purge_session_inventory(
+                listing, project, {sid}, time.monotonic() + 5
+            )
+        self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
+        request = Mock(
+            side_effect=[
+                {"data": [], "cursor": {"next": None, "previous": None}},
+                {"data": {"info": info, "messages": []}},
+            ]
+        )
+        with self.assertRaises(bridge.FixedError) as error:
+            bridge._purge_checked_export(request, sid)
+        self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
 
     def test_whole_home_refuses_unknown_named_and_extensionless_stores_without_opening_them(
         self,
@@ -176,6 +234,105 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
                 bridge.FixedError, "exactly one verified native history store"
             ):
                 bridge._purge_home_scope(home, time.monotonic() + 5)
+
+    def test_home_scope_accepts_accounted_npm_and_other_in_home_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            node = home / "node_modules"
+            program = node / ".store" / "tool" / "cli"
+            program.parent.mkdir(parents=True)
+            program.write_text("synthetic tool contents")
+            (node / ".bin").mkdir()
+            (node / "tool").symlink_to(".store/tool")
+            (node / ".bin/tool").symlink_to("../tool/cli")
+            (home / "absolute").symlink_to(program)
+            (home / "nested").mkdir()
+            (home / "nested" / "root").symlink_to("..")
+            bridge._purge_home_scope(home, time.monotonic() + 5)
+
+            # A second native store cannot be concealed by an otherwise valid
+            # alias to its in-home directory.
+            (program.parent / "custom-store").write_bytes(b"SQLite format 3\0")
+            with self.assertRaisesRegex(bridge.FixedError, "exactly one verified"):
+                bridge._purge_home_scope(home, time.monotonic() + 5)
+
+    def test_home_scope_refuses_unaccounted_links_without_opening_targets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home, outside = root / "home", root / "home-layer"
+            home.mkdir()
+            outside.mkdir()
+            hidden = outside / "secret-native-store"
+            hidden.write_bytes(b"synthetic-private-prefix")
+            (home / "ordinary").write_text("ordinary synthetic contents")
+            alias = home / "alias"
+
+            real_open = open
+
+            def watched_open(path, *args, **kwargs):
+                name = os.fspath(path)
+                target = (
+                    os.readlink(name) if name.startswith("/proc/self/fd/") else name
+                )
+                self.assertFalse(
+                    target.startswith(str(outside)), "outside contents opened"
+                )
+                return real_open(path, *args, **kwargs)
+
+            for target in (
+                hidden,
+                "../home-layer/secret-native-store",
+                outside,
+                "missing",
+                "alias",
+                "ordinary/subpath",
+                "../home/ordinary",
+            ):
+                with (
+                    self.subTest(target=target),
+                    patch("builtins.open", side_effect=watched_open),
+                ):
+                    alias.symlink_to(target)
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_home_scope(home, time.monotonic() + 5)
+                    self.assertEqual(str(error.exception), bridge.PURGE_HOME_SCOPE)
+                    alias.unlink()
+
+            # Refuse even a home path whose final leaf is ordinary if an
+            # ancestor would traverse a symlink.
+            (outside / "pretend-home").mkdir()
+            alias.symlink_to(outside)
+            with patch("builtins.open", side_effect=watched_open):
+                with self.assertRaises(bridge.FixedError):
+                    bridge._purge_home_scope(
+                        alias / "pretend-home", time.monotonic() + 5
+                    )
+
+    def test_home_scope_refuses_legacy_storage_alias_and_retargeted_link(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            data = home / "ordinary"
+            data.mkdir()
+            storage = home / "storage"
+            storage.symlink_to("ordinary")
+            bridge._purge_home_scope(home, time.monotonic() + 5)
+            (data / "session").mkdir()
+            with self.assertRaisesRegex(bridge.FixedError, "exactly one verified"):
+                bridge._purge_home_scope(home, time.monotonic() + 5)
+            (data / "session").rmdir()
+
+            readlink = os.readlink
+
+            def retarget(name, **kwargs):
+                original = readlink(name, **kwargs)
+                self.assertEqual(name, "")
+                storage.unlink()
+                storage.symlink_to("/synthetic/outside")
+                return original
+
+            with patch.object(bridge.os, "readlink", side_effect=retarget):
+                with self.assertRaisesRegex(bridge.FixedError, "exactly one verified"):
+                    bridge._purge_home_scope(home, time.monotonic() + 5)
 
 
 class DatabaseTests(unittest.TestCase):
@@ -1958,6 +2115,8 @@ class GuardedPurgeSourceTests(unittest.TestCase):
             ("unknown", "payload"),
             ("queued", "queued-work"),
             ("cleanup", "cleanup-failed"),
+            ("late-revert", bridge.PURGE_REVERT),
+            ("reaped-revert", bridge.PURGE_REVERT),
         ):
             with self.subTest(mode=mode):
                 payload = {
@@ -1971,8 +2130,14 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                     events.append("metadata")
                     if mode == "queued":
                         return "queued-work"
-                    kwargs["purge_inventory"](None)
+                    kwargs["purge_inventory"](database)
                     return None
+
+                def stage():
+                    database.execute(
+                        "UPDATE session_v2 SET revert = ?",
+                        (json.dumps({"messageID": "msg_synthetic", "files": []}),),
+                    )
 
                 def guards(code, namespace):
                     self.assertEqual(code, "PINNED_GUARDS")
@@ -1995,18 +2160,23 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                         self.assertEqual(output.getvalue(), "")
                         events.append("service-reaped")
                         exit_info.update(code=0, forced=mode == "cleanup")
+                        if mode == "reaped-revert":
+                            stage()
 
                 def read_inventory(selected, directory, expected, deadline):
                     self.assertIs(selected, request)
                     self.assertEqual(directory, settings["directory"])
                     self.assertEqual(expected, {"sessynthetic"})
                     events.append("inventory")
+                    if mode == "late-revert":
+                        stage()
                     return {
                         "scope": bridge.PURGE_INVENTORY_SCOPE,
                         "sessions": [{"id": "sessynthetic"}],
                     }
 
                 with (
+                    contextlib.closing(sqlite3.connect(":memory:")) as database,
                     patch.dict(os.environ, {}, clear=True),
                     patch.object(bridge.sys, "stdout", output),
                     patch.object(
@@ -2030,9 +2200,6 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                         bridge,
                         "_purge_home_scope",
                         side_effect=lambda *args: events.append("home-scope"),
-                    ),
-                    patch.object(
-                        bridge, "_purge_store_ids", return_value={"sessynthetic"}
                     ),
                     patch.object(
                         bridge,
@@ -2067,8 +2234,19 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                         bridge, "_purge_session_inventory", side_effect=read_inventory
                     ),
                 ):
+                    database.execute(
+                        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT)"
+                    )
+                    database.execute(
+                        "INSERT INTO session_v2 VALUES ('sessynthetic', ?, NULL)",
+                        (settings["directory"],),
+                    )
                     if reason is None:
                         bridge.history_source_lease(binary, purge_read=True)
+                    elif reason == bridge.PURGE_REVERT:
+                        with self.assertRaises(bridge.FixedError) as error:
+                            bridge.history_source_lease(binary, purge_read=True)
+                        self.assertEqual(str(error.exception), reason)
                     else:
                         with self.assertRaisesRegex(bridge.HistorySourceError, reason):
                             bridge.history_source_lease(binary, purge_read=True)
@@ -2095,7 +2273,8 @@ class GuardedPurgeSourceTests(unittest.TestCase):
                             "metadata",
                             "service-reaped",
                         ]
-                        + (["metadata", "home-scope"] if mode == "success" else []),
+                        + (["metadata"] if mode in ("success", "reaped-revert") else [])
+                        + (["home-scope"] if mode == "success" else []),
                     )
                     self.assertEqual(
                         pin.call_args.args[:2], (binary, settings["digest"])

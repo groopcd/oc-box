@@ -289,6 +289,7 @@ class _History:
                 bridge.PURGE_HOME_SCOPE,
                 bridge.PURGE_PROJECT_SCOPE,
                 bridge.PURGE_INVENTORY,
+                bridge.PURGE_REVERT,
             ):
                 raise disposal.Refused(message)
             if action == "sessions" and message not in bridge.PENDING_MESSAGES:
