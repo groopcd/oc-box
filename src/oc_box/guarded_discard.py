@@ -1,7 +1,7 @@
 """Confirmed disposal of an exact old guarded workspace, without startup."""
 
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import fcntl
 import json
 import os
@@ -15,6 +15,7 @@ import time
 if __package__:
     from . import (
         entrypoint_migration,
+        native_runtime_guard,
         podman_config_layers,
         private_memory,
         runtime_safeguard,
@@ -27,6 +28,7 @@ if __package__:
     )
 else:
     import entrypoint_migration
+    import native_runtime_guard
     import podman_config_layers
     import private_memory
     import runtime_safeguard
@@ -82,6 +84,29 @@ class Refused(ValueError):
 def _require(condition, message):
     if not condition:
         raise Refused(message)
+
+
+def _require_plain_history_runtime(guard):
+    if __package__:
+        from . import opencode_v2_io
+    else:
+        import opencode_v2_io
+
+    # This transport currently uses the canonical binary path. Do not silently
+    # accept a future extended/slot-bearing guard record, even if its version
+    # and digest would otherwise look compatible.
+    _require(
+        type(guard) is native_runtime_guard.Record
+        and tuple(field.name for field in fields(guard))
+        == ("container", "volume", "version", "digest", "ready"),
+        "Guarded purge history does not support this runtime layout.",
+    )
+    _require(
+        guard.ready is True and guard.version in opencode_v2_io.HISTORY_SOURCE_24,
+        "Guarded purge history requires a ready native runtime with verified quiet-source behavior ("
+        + ", ".join(sorted(opencode_v2_io.HISTORY_SOURCE_24))
+        + ").",
+    )
 
 
 def _absolute(path):
@@ -686,6 +711,8 @@ class Engine:
                 ("container", "rm"),
                 ("volume", "rm"),
             )
+            else 30
+            if arguments[:1] in (("start",), ("stop",), ("exec",))
             else workspace_podman._COMMAND_SECONDS
         )
         code, output = workspace_podman._capture_pinned(
@@ -721,7 +748,7 @@ class Engine:
             and arguments[:2] == ("exec", "-i")
             and all(not item.startswith("--preserve-fd") for item in arguments)
             and type(payload) is bytes
-            and 0 < len(payload) <= 8192,
+            and 0 < len(payload) <= opencode_v2_io.HISTORY_SOURCE_MAX_PAYLOAD,
             "The guarded history transport is not available.",
         )
 
@@ -752,50 +779,31 @@ class Engine:
             **self.environment,
             **dict.fromkeys(_CONFIG_FILES, f"/proc/self/fd/{fd}"),
         }
-        with contextlib.ExitStack() as stack:
-            output, errors = (
-                stack.enter_context(os.fdopen(private_memory.create(label), "w+b"))
-                for label in (
-                    "oc-box-guarded-history-out",
-                    "oc-box-guarded-history-errors",
-                )
+        result = history_recovery.run_admitted(
+            (self.executable.path, *self.flags, *arguments),
+            spawn,
+            executable=f"/proc/self/fd/{self.executable.fd}",
+            pass_fds=(self.executable.fd, fd),
+            env=local,
+            cwd="/",
+            input=payload,
+            output_limits=(_HISTORY_OUTPUT_BYTES, _HISTORY_ERROR_BYTES),
+            timeout=180,
+        )
+        self._check_binding()
+        verify_config()
+        verify_result()
+        if result.returncode:
+            fixed = opencode_v2_io.fixed_message(
+                result.stderr.decode("utf-8", errors="replace")
             )
-            result = history_recovery.run_admitted(
-                (self.executable.path, *self.flags, *arguments),
-                spawn,
-                executable=f"/proc/self/fd/{self.executable.fd}",
-                pass_fds=(self.executable.fd, fd),
-                env=local,
-                cwd="/",
-                input=payload,
-                stdout=output,
-                stderr=errors,
-                timeout=180,
+            return subprocess.CompletedProcess(
+                (),
+                result.returncode,
+                "",
+                opencode_v2_io.MARKER + fixed if fixed else "",
             )
-            self._check_binding()
-            verify_config()
-            verify_result()
-            if result.returncode:
-                errors.seek(0)
-                raw = errors.read(_HISTORY_ERROR_BYTES + 1)
-                fixed = (
-                    opencode_v2_io.fixed_message(raw.decode("utf-8", errors="replace"))
-                    if len(raw) <= _HISTORY_ERROR_BYTES
-                    else None
-                )
-                return subprocess.CompletedProcess(
-                    (),
-                    result.returncode,
-                    "",
-                    opencode_v2_io.MARKER + fixed if fixed else "",
-                )
-            output.seek(0)
-            raw = output.read(_HISTORY_OUTPUT_BYTES + 1)
-            _require(
-                len(raw) <= _HISTORY_OUTPUT_BYTES,
-                "The guarded history reply exceeds the transport limit.",
-            )
-            return subprocess.CompletedProcess((), 0, raw.decode("utf-8"), "")
+        return subprocess.CompletedProcess((), 0, result.stdout.decode("utf-8"), "")
 
     def history_read(
         self, box, data, guard, reviewed, action, *, admission, session=None
@@ -812,15 +820,14 @@ class Engine:
             import history_reader
             import history_recovery
 
+        _require_plain_history_runtime(guard)
         home, directory = data["home"], box.container_project(data)
         _require(
             self.bound is not None
             and reviewed.scope == self.bound
-            and guard.ready is True
             and _ID.fullmatch(guard.container)
             and _ID.fullmatch(guard.digest)
             and guard.version == data.get("opencode_version")
-            and runtime_safeguard.release_key(guard.version) is not None
             and not data.get("devices")
             and not data.get("podman_args")
             and not data.get("restore_incomplete")
@@ -896,22 +903,12 @@ class Engine:
 
         # Do not call exec_command/container_env: those accept host/provider
         # forwarding. Env clearing here applies only to this private helper.
-        isolated = history_reader.fence_environment(
-            {
-                "HOME": home,
-                "PATH": history_reader.PATH,
-                "LANG": "C.UTF-8",
-                "XDG_DATA_HOME": home + "/.local/share",
-                "OPENCODE_DB": "oc-box-v2.db",
-            },
-            version=guard.version,
-        )
         helper = runtime_safeguard.bound_command(
             [
                 *runtime_safeguard.SYSTEM_HELPER,
                 "-c",
                 (box.PACKAGE / "opencode_v2_io.py").read_text(),
-                action,
+                "guarded-purge-history",
                 box.CONTAINER_OPENCODE,
             ],
             guard.digest,
@@ -925,14 +922,22 @@ class Engine:
             guard.container,
             "/usr/bin/env",
             "-i",
-            *(f"{name}={value}" for name, value in isolated.items()),
+            f"HOME={home}",
+            f"PATH={history_reader.PATH}",
+            "LANG=C.UTF-8",
             *helper,
         )
-        request = {"directory": directory, "endpoint": None}
-        if session is not None:
-            request["session"] = session
+        request = {
+            "directory": directory,
+            "home": home,
+            "version": guard.version,
+            "digest": guard.digest,
+            "guards": (box.PACKAGE / "history_reader.py").read_text(),
+            "action": action,
+            "session": session,
+        }
         return self._history_transport(
-            arguments, json.dumps(request).encode("utf-8"), gate, verify_result
+            arguments, (json.dumps(request) + "\n").encode("utf-8"), gate, verify_result
         )
 
     @staticmethod

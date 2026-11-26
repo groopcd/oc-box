@@ -14,6 +14,7 @@ from unittest.mock import patch
 from oc_box import (
     entrypoint_migration as migration,
     guarded_discard as discard,
+    guarded_purge,
     history_reader,
     history_recovery,
     native_runtime_guard,
@@ -635,16 +636,28 @@ class GuardedDiscardTests(unittest.TestCase):
                         "CONTAINERS_STORAGE_CONF": f"/proc/self/fd/{engine.config_fd}",
                     },
                 )
+                payload = json.loads(opts["input"])
                 self.assertEqual(
-                    json.loads(opts["input"]),
+                    payload.pop("guards"),
+                    (box.PACKAGE / "history_reader.py").read_text(),
+                )
+                self.assertEqual(
+                    payload,
                     {
                         "directory": str(self.project),
-                        "endpoint": None,
+                        "home": self.data["home"],
+                        "digest": guard.digest,
+                        "version": guard.version,
+                        "action": "export",
                         "session": "sessynthetic",
                     },
                 )
-            os.write(opts["stdout"].fileno(), b"[]\n")
-            return subprocess.CompletedProcess(argv, 0)
+                self.assertTrue(opts["input"].endswith(b"\n"))
+                self.assertEqual(
+                    opts["output_limits"],
+                    (discard._HISTORY_OUTPUT_BYTES, discard._HISTORY_ERROR_BYTES),
+                )
+            return subprocess.CompletedProcess(argv, 0, b"[]\n", b"")
 
         with (
             patch.dict(os.environ, {"PROVIDER_API_KEY": "synthetic-secret"}),
@@ -676,9 +689,9 @@ class GuardedDiscardTests(unittest.TestCase):
 
         def invoke(argv, gate, **opts):
             with gate():
-                os.write(opts["stdout"].fileno(), b"[]\n")
+                pass
             self.volume["CreatedAt"] = "2026-02-01T00:00:00Z"
-            return subprocess.CompletedProcess(argv, 0)
+            return subprocess.CompletedProcess(argv, 0, b"[]\n", b"")
 
         with patch.object(
             history_recovery, "run_admitted", side_effect=invoke
@@ -714,9 +727,10 @@ class GuardedDiscardTests(unittest.TestCase):
 
         def invoke(argv, gate, **opts):
             with gate():
-                os.write(opts["stdout"].fileno(), b"synthetic stdout not for reporting")
-                os.write(
-                    opts["stderr"].fileno(),
+                return subprocess.CompletedProcess(
+                    argv,
+                    125,
+                    b"synthetic stdout not for reporting",
                     (
                         "synthetic config path\n"
                         + opencode_v2_io.MARKER
@@ -724,7 +738,6 @@ class GuardedDiscardTests(unittest.TestCase):
                         + "\n"
                     ).encode(),
                 )
-                return subprocess.CompletedProcess(argv, 125)
 
         with patch.object(
             history_recovery, "run_admitted", side_effect=invoke
@@ -767,12 +780,12 @@ class GuardedDiscardTests(unittest.TestCase):
                 def invoke(argv, gate, **opts):
                     nonlocal admitted
                     with gate():
-                        os.write(opts["stdout"].fileno(), b"[]\n")
+                        pass
                     if change == "stop":
                         admitted = False
                     else:
                         self.old["State"]["Pid"] += 1
-                    return subprocess.CompletedProcess(argv, 0)
+                    return subprocess.CompletedProcess(argv, 0, b"[]\n", b"")
 
                 with patch.object(history_recovery, "run_admitted", side_effect=invoke):
                     with self.assertRaisesRegex(
@@ -815,3 +828,180 @@ class GuardedDiscardTests(unittest.TestCase):
             workspace_control.disposal_observation(self.path), self.control
         )
         self.assert_original_evidence()
+
+    def passive_history_fixture(self):
+        guard = replace(self.guard, ready=True)
+        native_runtime_guard.publish(self.path, self.guard, guard)
+        self.data.update(ready=True, opencode_version=guard.version)
+        box.atomic_json(self.path, self.data)
+        with workspace_control.admission(self.path):
+            workspace_control.finish_transition(self.path)
+        row = self.old
+        row["State"].update(Status="exited", FinishedAt=CREATED)
+        row["HostConfig"]["PidMode"] = "private"
+        row["Config"].update(
+            Entrypoint=[history_recovery.PASSIVE_ENTRYPOINT],
+            Cmd=["-c", history_recovery.PASSIVE_COMMAND],
+            Env=["PATH=" + history_reader.PATH],
+        )
+        self.engine.bound = self.engine.binding
+        self.engine.read = lambda *argv: "[]"
+        host = discard.SimpleNamespace(digest=guard.digest)
+        self.stack.enter_context(
+            patch.object(
+                box.runtime_safeguard,
+                "pinned_host",
+                return_value=contextlib.nullcontext(host),
+            )
+        )
+        self.stack.enter_context(
+            patch.object(
+                box.runtime_safeguard, "_host_release", return_value=guard.version
+            )
+        )
+        self.stack.enter_context(patch.object(box, "check_resource_controllers"))
+        return guard
+
+    def test_guarded_one_engine_pass_does_not_remove_on_sync_or_stop_failure(self):
+        guard = self.passive_history_fixture()
+        for fail in (None, "sync", "stop-ack", "stop-readback", "intent"):
+            with self.subTest(fail=fail):
+                events = []
+                self.old["State"].update(Status="exited", Running=False, Pid=0)
+
+                def call(*argv):
+                    if argv == ("volume", "inspect", "--", self.name):
+                        out = json.dumps([self.volume])
+                    elif argv == ("start", "--", OLD):
+                        events.append("start")
+                        self.old["State"].update(
+                            Status="running", Running=True, Pid=42, StartedAt=CREATED
+                        )
+                        out = OLD + "\n"
+                    elif argv == ("stop", "--time", "10", "--", OLD):
+                        events.append("stop")
+                        if fail == "stop-ack":
+                            return subprocess.CompletedProcess(argv, 1, "")
+                        if fail != "stop-readback":
+                            self.old["State"].update(
+                                Status="exited", Running=False, Pid=0
+                            )
+                        out = OLD + "\n"
+                    elif argv[0] == "exec":
+                        events.append("mount" if "--user" in argv else "digest")
+                        out = "" if "--user" in argv else guard.digest + "\n"
+                    else:
+                        self.fail(f"unexpected synthetic engine args: {argv[:2]}")
+                    return subprocess.CompletedProcess(argv, 0, out)
+
+                self.engine.call = call
+
+                def history(box_arg, data, record, reviewed, action, *, admission):
+                    self.assertIs(box_arg, box)
+                    self.assertEqual(record, guard)
+                    self.assertEqual(reviewed.container[0], OLD)
+                    self.assertEqual(action, "sessions")
+                    with admission():
+                        events.append("history")
+                    if fail == "intent":
+                        workspace_control.request_stop(self.path)
+                    if fail == "sync":
+                        return subprocess.CompletedProcess(
+                            (), 1, "", opencode_v2_io.MARKER + opencode_v2_io.UNSETTLED
+                        )
+                    return subprocess.CompletedProcess((), 0, "[]\n", "")
+
+                self.engine.history_read = history
+
+                def sync(path, data, *, announce):
+                    # The whole history pass does not occupy admission.
+                    with workspace_control.disposal_admission(path, timeout=0):
+                        pass
+                    result = box.run_v2_history(data, "sessions")
+                    self.assertEqual(result.stdout, "[]\n")
+
+                with patch.object(box, "sync_sessions", side_effect=sync):
+                    action = lambda: guarded_purge.sync_and_stop(
+                        box, self.path, self.ident, self.engine, lambda: None
+                    )
+                    if fail == "sync":
+                        with self.assertRaises(box.HistoryPending):
+                            action()
+                    elif fail:
+                        with self.assertRaisesRegex(
+                            discard.Refused,
+                            "stop was not confirmed|not verified stopped|same stopped resources and intent",
+                        ):
+                            action()
+                    else:
+                        stopped = action()
+                        self.assertEqual(stopped.container[:2], (OLD, "exited"))
+                        self.assertEqual(stopped.volume[0], self.name)
+                self.assertEqual(
+                    events, ["start", "mount", "digest", "history", "stop"]
+                )
+                self.assertEqual(self.engine.removals, [])
+                self.assertEqual(native_runtime_guard.load(self.path), guard)
+                self.assertTrue(self.archived.is_dir())
+                self.assert_original_evidence()
+                self.assertIsNone(box._GUARDED_PURGE_HISTORY.get())
+                self.assertIsNone(box.runtime_safeguard.current())
+
+    def test_history_refuses_unverified_profile_or_layout_before_native_read(self):
+        engine, guard, reviewed = self.history_binding()
+        foreign = discard.SimpleNamespace(
+            container=guard.container,
+            volume=guard.volume,
+            version=guard.version,
+            digest=guard.digest,
+            ready=True,
+            layout="synthetic-slot",
+        )
+        with patch.object(history_recovery, "run_admitted") as child:
+            for record, reason in (
+                (replace(guard, version="2.4.2"), "quiet-source"),
+                (foreign, "runtime layout"),
+            ):
+                with self.subTest(reason=reason):
+                    with self.assertRaisesRegex(discard.Refused, reason):
+                        engine.history_read(
+                            box,
+                            self.data,
+                            record,
+                            reviewed,
+                            "sessions",
+                            admission=contextlib.nullcontext,
+                        )
+            child.assert_not_called()
+
+    def test_guarded_history_pipe_caps_output_while_draining(self):
+        echo = [
+            sys.executable,
+            "-IB",
+            "-c",
+            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+        ]
+        response = history_recovery.run_admitted(
+            echo,
+            contextlib.nullcontext,
+            input=b"x" * 100000,
+            timeout=5,
+            output_limits=(100000, 32),
+        )
+        self.assertEqual(response.stdout, b"x" * 100000)
+        self.assertEqual(response.stderr, b"")
+        for code in (
+            "import sys; sys.stdout.buffer.write(b'x'*100000)",
+            "import sys; sys.stderr.buffer.write(b'x'*100000)",
+        ):
+            with self.subTest(stream=code):
+                with self.assertRaisesRegex(
+                    history_recovery.RecoveryError, "output-limit"
+                ):
+                    history_recovery.run_admitted(
+                        [sys.executable, "-IB", "-c", code],
+                        contextlib.nullcontext,
+                        input=b"x",
+                        timeout=5,
+                        output_limits=(32, 32),
+                    )

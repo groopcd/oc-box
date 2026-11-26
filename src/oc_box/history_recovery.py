@@ -13,6 +13,7 @@ import json
 import math
 import re
 import os
+import selectors
 import signal
 import subprocess
 import sys
@@ -226,7 +227,62 @@ def admit():
             ADMITTED.reset(token)
 
 
-def run_admitted(command, gate, **options):
+def _bounded_exchange(child, data, timeout, limits):
+    """Drain private output within hard byte limits, also bounding inherited EOF."""
+    deadline = time.monotonic() + timeout
+    buffers = [bytearray(), bytearray()]
+    sent = 0
+
+    def left():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RecoveryError("deadline")
+        return remaining
+
+    with selectors.DefaultSelector() as channels:
+        for stream, event, channel in (
+            (child.stdin, selectors.EVENT_WRITE, -1),
+            (child.stdout, selectors.EVENT_READ, 0),
+            (child.stderr, selectors.EVENT_READ, 1),
+        ):
+            os.set_blocking(stream.fileno(), False)
+            channels.register(stream, event, channel)
+
+        def finish(stream):
+            channels.unregister(stream)
+            stream.close()
+
+        while channels.get_map():
+            for key, _ in channels.select(left()):
+                index = key.data
+                try:
+                    if index < 0:
+                        if sent < len(data):
+                            sent += os.write(key.fd, data[sent : sent + 65536])
+                        if sent == len(data):
+                            finish(key.fileobj)
+                    else:
+                        output = buffers[index]
+                        room = limits[index] - len(output)
+                        chunk = os.read(key.fd, min(65536, room + 1))
+                        if len(chunk) > room:
+                            raise RecoveryError("output-limit")
+                        if chunk:
+                            output.extend(chunk)
+                        else:
+                            finish(key.fileobj)
+                except BlockingIOError:
+                    continue
+                except BrokenPipeError:
+                    if index >= 0:
+                        raise
+                    finish(key.fileobj)
+    if child.wait(timeout=left()) == 0 and sent != len(data):
+        raise RecoveryError("input-incomplete")
+    return tuple(bytes(value) for value in buffers)
+
+
+def run_admitted(command, gate, *, output_limits=None, **options):
     """Admit only process creation; an already admitted command may finish.
 
     Stop intent is published before its caller waits for admission. Holding the
@@ -301,6 +357,21 @@ def run_admitted(command, gate, **options):
 
     data = options.pop("input", None)
     timeout = options.pop("timeout", None)
+    if output_limits is not None:
+        if (
+            type(output_limits) is not tuple
+            or len(output_limits) != 2
+            or not all(type(value) is int and value > 0 for value in output_limits)
+            or type(data) is not bytes
+            or type(timeout) not in (int, float)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+            or set(options).intersection(
+                ("stdout", "stderr", "encoding", "errors", "text", "universal_newlines")
+            )
+        ):
+            raise RecoveryError("invalid-output-limits")
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if data is not None:
         if options.get("stdin") is not None:
             raise ValueError("stdin and input cannot be combined")
@@ -315,7 +386,10 @@ def run_admitted(command, gate, **options):
                 child = subprocess.Popen(command, **options)
                 spawning = False
             pending()
-        output, errors = child.communicate(input=data, timeout=timeout)
+        if output_limits is None:
+            output, errors = child.communicate(input=data, timeout=timeout)
+        else:
+            output, errors = _bounded_exchange(child, data, timeout, output_limits)
     except BaseException as original:
         if (child is not None and not retire_local(child)) or (
             spawning and isinstance(original, (KeyboardInterrupt, SystemExit))

@@ -28,6 +28,7 @@ RUNTIME_FILES = (
     "runtime_safeguard.py",
     "entrypoint_migration.py",
     "guarded_discard.py",
+    "guarded_purge.py",
     "podman_config_layers.py",
     "stale_cleanup.py",
     "guarded_devices.py",

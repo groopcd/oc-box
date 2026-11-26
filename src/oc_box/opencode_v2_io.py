@@ -1294,7 +1294,7 @@ def _pinned_history_source_binary(binary, digest, deadline):
         os.close(fd)
 
 
-def history_source_lease(binary):
+def history_source_lease(binary, *, purge_read=False):
     """Container-only optional quiet source; never a recovery Reader or owner.
 
     The caller holds its normal workspace lifecycle lock. There is no shared
@@ -1311,11 +1311,16 @@ def history_source_lease(binary):
         raise HistorySourceError("payload")
     settings = json.loads(payload)
     fields = {"guards", "version", "home"}
+    purge_fields = fields | {"digest", "directory", "action", "session"}
     if (
         not isinstance(settings, dict)
+        or (purge_read and set(settings) != purge_fields)
         or (
-            set(settings) != fields
-            and set(settings) != fields | {"scratch_binding", "scratch_source"}
+            not purge_read
+            and (
+                set(settings) != fields
+                and set(settings) != fields | {"scratch_binding", "scratch_source"}
+            )
         )
         or type(settings["version"]) is not str
         or settings["version"] not in HISTORY_SOURCE_SUPPORTED
@@ -1326,6 +1331,23 @@ def history_source_lease(binary):
         or "\0" in settings["home"]
     ):
         raise HistorySourceError("payload")
+    if purge_read and (
+        settings["version"] not in HISTORY_SOURCE_24
+        or type(settings["digest"]) is not str
+        or not re.fullmatch(r"[a-f0-9]{64}", settings["digest"])
+        or type(settings["directory"]) is not str
+        or not settings["directory"].startswith("/")
+        or "\0" in settings["directory"]
+        or os.path.normpath(settings["directory"]) != settings["directory"]
+        or not (
+            settings["action"] == "sessions"
+            and settings["session"] is None
+            or settings["action"] == "export"
+            and type(settings["session"]) is str
+            and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", settings["session"])
+        )
+    ):
+        raise HistorySourceError("payload")
     if "scratch_binding" in settings and (
         settings["version"] not in HISTORY_SOURCE_24
         or type(settings["scratch_binding"]) is not dict
@@ -1334,7 +1356,7 @@ def history_source_lease(binary):
         or type(settings["scratch_source"]) is not str
     ):
         raise HistorySourceError("scratch-unverified")
-    descriptor = require_control_pipe()
+    descriptor = None if purge_read else require_control_pipe()
     guards = {"__name__": "oc_box_source_guards"}
     exec(settings["guards"], guards)
     database = Path(settings["home"]) / ".local/share/opencode/oc-box-v2.db"
@@ -1374,7 +1396,9 @@ def history_source_lease(binary):
         raise HistorySourceError("identity")
     with (
         _pinned_history_source_binary(
-            binary, binding.get("stock_digest"), startup_deadline
+            binary,
+            settings["digest"] if purge_read else binding.get("stock_digest"),
+            startup_deadline,
         ) as (binary, recheck_binary),
         _history_source_environment(settings, guards, exact, retirement) as (
             root,
@@ -1427,7 +1451,7 @@ def history_source_lease(binary):
             if revalidated != fallback:
                 raise HistorySourceError("activity")
             if fallback:
-                if fallback not in HISTORY_SOURCE_24_FALLBACKS:
+                if purge_read or fallback not in HISTORY_SOURCE_24_FALLBACKS:
                     raise HistorySourceError(fallback)
                 write_control_record(descriptor, {"fallback": fallback})
                 return
@@ -1455,25 +1479,34 @@ def history_source_lease(binary):
             ):
                 raise HistorySourceError("activity")
             _deadline_timeout(startup_deadline)
-            ready = {"endpoint": request.endpoint}
-            if "scratch_binding" in settings:
-                ready["source"] = {"pid": request.child_pid, "cwd": str(root)}
-            write_control_record(descriptor, ready)
-            lease_deadline = time.monotonic() + 600
-            while request.alive():
-                if time.monotonic() >= lease_deadline:
-                    raise HistorySourceError("lease-timeout")
-                if select.select(
-                    [sys.stdin],
-                    [],
-                    [],
-                    min(0.1, max(0, lease_deadline - time.monotonic())),
-                )[0]:
-                    if os.read(0, 1):
-                        raise HistorySourceError("control")
-                    break
+            if purge_read:
+                # The caller requests one checked read, never an endpoint or
+                # control token. No fallback from this fenced native source.
+                value = (
+                    session_inventory(request, settings["directory"])
+                    if settings["action"] == "sessions"
+                    else checked_export(request, settings["session"])
+                )
             else:
-                raise HistorySourceError("lease-ended")
+                ready = {"endpoint": request.endpoint}
+                if "scratch_binding" in settings:
+                    ready["source"] = {"pid": request.child_pid, "cwd": str(root)}
+                write_control_record(descriptor, ready)
+                lease_deadline = time.monotonic() + 600
+                while request.alive():
+                    if time.monotonic() >= lease_deadline:
+                        raise HistorySourceError("lease-timeout")
+                    if select.select(
+                        [sys.stdin],
+                        [],
+                        [],
+                        min(0.1, max(0, lease_deadline - time.monotonic())),
+                    )[0]:
+                        if os.read(0, 1):
+                            raise HistorySourceError("control")
+                        break
+                else:
+                    raise HistorySourceError("lease-ended")
             final_deadline = time.monotonic() + 5
             if exact:
                 _history_source_24_identity(
@@ -1493,6 +1526,8 @@ def history_source_lease(binary):
             history_source_database(
                 guards, database, deadline=final_deadline, **database_options
             )
+        if purge_read:
+            print(json.dumps(value, separators=(",", ":")), flush=True)
 
 
 def history_worker():
@@ -1792,6 +1827,8 @@ def main(argv):
             raise FixedError(READINESS)
     elif action == "history-source":
         history_source_lease(binary)
+    elif action == "guarded-purge-history":
+        history_source_lease(binary, purge_read=True)
     elif action == "history-worker":
         history_worker()
     elif action == "plugins":

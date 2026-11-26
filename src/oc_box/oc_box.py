@@ -152,6 +152,7 @@ class HistoryWaitTimeout(BoxError):
 
 _TTY_PROGRESS = ContextVar("oc_box_tty_progress", default=())
 _QUIET_SYNC_BINDING = ContextVar("oc_box_quiet_sync_binding", default=None)
+_GUARDED_PURGE_HISTORY = ContextVar("oc_box_guarded_purge_history", default=None)
 
 
 class _QuietSyncBinding:
@@ -1047,6 +1048,14 @@ def run(argv, *, capture=False, check=True, private=False, preparation=None, **k
                 "The bound history source cannot share another runtime engine."
             )
         if (
+            _GUARDED_PURGE_HISTORY.get() is not None
+            and command
+            and Path(command[0]).name == "podman"
+        ):
+            raise BoxError(
+                "Ambient Podman is not available during guarded purge history."
+            )
+        if (
             guarded
             and guarded.engine_env is not None
             and command
@@ -1261,7 +1270,12 @@ def check_backend(*, env=None, feature="maintenance", local_only=False):
 
 
 def check_resource_controllers(
-    data, *, cgroup_root=Path("/sys/fs/cgroup"), uid=None, engine_env=None
+    data,
+    *,
+    cgroup_root=Path("/sys/fs/cgroup"),
+    uid=None,
+    engine_env=None,
+    bound_info=None,
 ):
     """Check the user manager, not kernel-global controller availability.
 
@@ -1278,15 +1292,17 @@ def check_resource_controllers(
         available = set(service.read_text().split())
     except FileNotFoundError:
         # Non-systemd layouts: ask Podman about its effective controllers.
-        result = podman(
-            *(("--remote=false",) if engine_env is not None else ()),
-            "info",
-            "--format",
-            "{{json .Host.CgroupControllers}}",
-            capture=True,
-            **({"env": engine_env} if engine_env is not None else {}),
-        )
-        controllers = json.loads(result.stdout)
+        query = ("info", "--format", "{{json .Host.CgroupControllers}}")
+        if bound_info is not None:
+            controllers = json.loads(bound_info(*query))
+        else:
+            result = podman(
+                *(("--remote=false",) if engine_env is not None else ()),
+                *query,
+                capture=True,
+                **({"env": engine_env} if engine_env is not None else {}),
+            )
+            controllers = json.loads(result.stdout)
         if not isinstance(controllers, list) or not all(
             isinstance(item, str) for item in controllers
         ):
@@ -2131,6 +2147,9 @@ def private_host_env(path, data):
                 ],
             }
         )
+    purge_history = _GUARDED_PURGE_HISTORY.get()
+    if purge_history is not None:
+        return purge_history.host_environment(path, data, env)
     reader = history_reader.current()
     if reader is not None:
         env = history_reader.assert_host_safe(
@@ -3280,6 +3299,12 @@ def run_v2_history(data, action, **settings):
             error.history_source_read_failed = True
         raise error
 
+    purge_read = _GUARDED_PURGE_HISTORY.get()
+    if purge_read is not None:
+        result = purge_read(data, action, settings)
+        if result.returncode:
+            failed(result, "The sealed guarded history request was refused.")
+        return result
     stream = history_reader.EXPORTS.get()
     if stream is not None:
         result = stream.run(data, action, settings)

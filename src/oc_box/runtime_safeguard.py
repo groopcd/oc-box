@@ -45,6 +45,11 @@ _RELEASE = re.compile(r"2\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\Z")
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 PREFIX = "/opt/oc-box/runtime"
 SYSTEM_HELPER = ("/usr/bin/python3", "-I", "-S", "-B")
+_PASSIVE_MOUNT_PROBE = (
+    'for directory; do test -d "$directory" && test -r "$directory" '
+    '&& test -w "$directory" && /bin/ls -A "$directory" >/dev/null '
+    "|| exit 1; done"
+)
 _HOST_PROBE_PATH = "/usr/local/bin:/usr/bin:/bin"
 _MAX_BINARY = 512 * 1024 * 1024
 _ISSUE_URL = "https://github.com/groopcd/oc-box/issues/new"
@@ -657,6 +662,7 @@ class Admission:
     transition: bool
     launching: bool = True
     engine_env: dict | None = None
+    require_current_start_token: bool = False
 
     def _engine_options(self):
         return {"env": self.engine_env} if self.engine_env is not None else {}
@@ -788,7 +794,14 @@ class Admission:
                     ),
                 )
                 self._unchanged(box)
-                workspace_control.mark_uncertain(self.path)
+                if self.require_current_start_token:
+                    if not workspace_control.mark_uncertain_if_current(
+                        self.path, self.stop_token
+                    ):
+                        self._unchanged(box)
+                        raise box.BoxError("The guarded start token changed.")
+                else:
+                    workspace_control.mark_uncertain(self.path)
                 box.podman(
                     *prefix,
                     "start",
@@ -827,9 +840,7 @@ class Admission:
                     self.record.container,
                     "/bin/sh",
                     "-c",
-                    'for directory; do test -d "$directory" && test -r "$directory" '
-                    '&& test -w "$directory" && /bin/ls -A "$directory" >/dev/null '
-                    "|| exit 1; done",
+                    _PASSIVE_MOUNT_PROBE,
                     "oc-box",
                     box.container_project(data),
                     data["home"],

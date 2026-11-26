@@ -1789,5 +1789,155 @@ class RemoteTests(unittest.TestCase):
                 native.assert_not_called()
 
 
+class GuardedPurgeSourceTests(unittest.TestCase):
+    def test_one_shot_never_publishes_endpoints_or_replies_before_verified_cleanup(
+        self,
+    ):
+        settings = {
+            "guards": "PINNED_GUARDS",
+            "version": "2.4.1",
+            "home": DATA["home"],
+            "digest": "a" * 64,
+            "directory": "/synthetic/project",
+            "action": "sessions",
+            "session": None,
+        }
+        for mode, reason in (
+            ("success", None),
+            ("unknown", "payload"),
+            ("queued", "queued-work"),
+            ("cleanup", "cleanup-failed"),
+        ):
+            with self.subTest(mode=mode):
+                payload = {
+                    **settings,
+                    "version": "2.4.2" if mode == "unknown" else settings["version"],
+                }
+                events, output, request = [], io.StringIO(), Mock()
+                binary = sys.executable
+
+                def guard(*args, **kwargs):
+                    events.append("metadata")
+                    return "queued-work" if mode == "queued" else None
+
+                def guards(code, namespace):
+                    self.assertEqual(code, "PINNED_GUARDS")
+                    namespace.update(
+                        _check_version=history_reader._check_version,
+                        _check_24_host_service=lambda *args: events.append("service"),
+                        Refusal=history_reader.Refusal,
+                    )
+
+                @contextlib.contextmanager
+                def server(
+                    selected, *, exit_info, startup_deadline, exact_history_source
+                ):
+                    self.assertTrue(exact_history_source)
+                    self.assertEqual(selected, binary)
+                    events.append("service-start")
+                    try:
+                        yield request
+                    finally:
+                        self.assertEqual(output.getvalue(), "")
+                        events.append("service-reaped")
+                        exit_info.update(code=0, forced=mode == "cleanup")
+
+                def read_inventory(selected, directory):
+                    self.assertIs(selected, request)
+                    self.assertEqual(directory, settings["directory"])
+                    events.append("inventory")
+                    return [{"id": "sessynthetic"}]
+
+                with (
+                    patch.dict(os.environ, {}, clear=True),
+                    patch.object(bridge.sys, "stdout", output),
+                    patch.object(
+                        bridge,
+                        "_history_source_payload",
+                        return_value=json.dumps(payload).encode() + b"\n",
+                    ),
+                    patch.object(bridge, "exec", side_effect=guards, create=True),
+                    patch.object(
+                        bridge,
+                        "require_control_pipe",
+                        side_effect=AssertionError("not a lease"),
+                    ),
+                    patch.object(
+                        bridge,
+                        "write_control_record",
+                        side_effect=AssertionError("no endpoint"),
+                    ),
+                    patch.object(bridge, "history_source_database", side_effect=guard),
+                    patch.object(
+                        bridge,
+                        "_pinned_history_source_binary",
+                        return_value=contextlib.nullcontext((binary, lambda: None)),
+                    ) as pin,
+                    patch.object(
+                        bridge,
+                        "_history_source_environment",
+                        return_value=contextlib.nullcontext(
+                            ("/", {}, "/synthetic/scratch")
+                        ),
+                    ),
+                    patch.object(bridge.os, "chdir"),
+                    patch.object(
+                        bridge.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=0, stdout="2.4.1"),
+                    ),
+                    patch.object(
+                        bridge,
+                        "_history_source_24_identity",
+                        side_effect=lambda *args: events.append("identity"),
+                    ),
+                    patch.object(
+                        bridge,
+                        "history_source_quiet",
+                        side_effect=lambda *args, **kwargs: events.append("quiet"),
+                    ),
+                    patch.object(bridge, "server", side_effect=server),
+                    patch.object(
+                        bridge, "session_inventory", side_effect=read_inventory
+                    ),
+                ):
+                    if reason is None:
+                        bridge.history_source_lease(binary, purge_read=True)
+                    else:
+                        with self.assertRaisesRegex(bridge.HistorySourceError, reason):
+                            bridge.history_source_lease(binary, purge_read=True)
+                if mode == "unknown":
+                    self.assertEqual(events, [])
+                    pin.assert_not_called()
+                elif mode == "queued":
+                    self.assertNotIn("service-start", events)
+                else:
+                    self.assertEqual(
+                        events,
+                        [
+                            "service",
+                            "metadata",
+                            "metadata",
+                            "service-start",
+                            "identity",
+                            "quiet",
+                            "metadata",
+                            "inventory",
+                            "identity",
+                            "quiet",
+                            "metadata",
+                            "service-reaped",
+                        ]
+                        + (["metadata"] if mode == "success" else []),
+                    )
+                    self.assertEqual(
+                        pin.call_args.args[:2], (binary, settings["digest"])
+                    )
+                self.assertEqual(
+                    output.getvalue(),
+                    '[{"id":"sessynthetic"}]\n' if mode == "success" else "",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
