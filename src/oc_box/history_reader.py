@@ -75,6 +75,7 @@ CATEGORIES = GUARD_CATEGORIES | frozenset(
         "unsupported-version",
         "host-database-path",
         "host-database-probe",
+        "host-legacy-auth",
         "startup-payload",
         "startup-timeout",
         "startup-failed",
@@ -600,7 +601,34 @@ def _check_24_host_service(deadline):
             raise Refusal(category)
 
 
-def _check_database(path, *, allow_missing=False, timeout=1, version=None):
+def _require_completed_legacy_auth_import(connection):
+    """Check only the native migration journal; do not read credentials."""
+    tables = dict(
+        connection.execute(
+            "SELECT name, type FROM sqlite_master WHERE name IN ('session_v2', 'migration')"
+        )
+    )
+    if tables != {"session_v2": "table", "migration": "table"}:
+        raise Refusal("host-legacy-auth")
+    try:
+        rows = connection.execute(
+            "SELECT time_completed FROM migration WHERE id = ? COLLATE BINARY LIMIT 2",
+            ("20260805200742_import_legacy_credentials",),
+        ).fetchall()
+    except sqlite3.Error:
+        raise Refusal("host-legacy-auth") from None
+    if len(rows) != 1 or type(rows[0][0]) is not int or rows[0][0] <= 0:
+        raise Refusal("host-legacy-auth")
+
+
+def _check_database(
+    path,
+    *,
+    allow_missing=False,
+    timeout=1,
+    version=None,
+    require_completed_legacy_auth=False,
+):
     """Inspect scheduler and explicitly selected job metadata without mutation.
 
     Disabled schedules/automations flags do NOT disable native startup rewake. All rows,
@@ -618,6 +646,8 @@ def _check_database(path, *, allow_missing=False, timeout=1, version=None):
     try:
         before = path.lstat()
     except FileNotFoundError:
+        if require_completed_legacy_auth:
+            raise Refusal("host-legacy-auth") from None
         if allow_missing:
             return
         raise Refusal("database-missing") from None
@@ -665,6 +695,8 @@ def _check_database(path, *, allow_missing=False, timeout=1, version=None):
                 _check_jobs(connection, deadline)
             if profile == SNAPSHOT_24:
                 _check_24_state(connection)
+            if require_completed_legacy_auth:
+                _require_completed_legacy_auth_import(connection)
             after = path.lstat()
             if strict and any(
                 getattr(after, key) != getattr(before, key)
@@ -777,7 +809,9 @@ def _probe_host_version(box, executable, release, env, remaining):
     _check_version(version.stdout, release)
 
 
-def assert_host_safe(box, path, data, env, remaining, *, admission=None):
+def assert_host_safe(
+    box, path, data, env, remaining, *, admission=None, purge_destination=False
+):
     """Fence a destination before native projection; never query a host service.
 
     ``debug paths db`` in supported native versions uses Global/databasePath
@@ -790,6 +824,7 @@ def assert_host_safe(box, path, data, env, remaining, *, admission=None):
         _check_system_config()
         release = data["opencode_version"]
         result_env = fence_environment(env, version=release)
+        legacy_auth_input = False
         if snapshot_profile(release) == SNAPSHOT_24:
             _check_24_host_service(time.monotonic() + _budget(remaining, 1))
             data_home = result_env.get("XDG_DATA_HOME")
@@ -798,6 +833,17 @@ def assert_host_safe(box, path, data, env, remaining, *, admission=None):
             _check_24_blobs(
                 Path(data_home) / "opencode", time.monotonic() + _budget(remaining, 1)
             )
+            if purge_destination:
+                # The native bootstrap can import auth.json even with provider
+                # actions denied. Observe existence only, including symlinks.
+                try:
+                    (Path(data_home) / "opencode" / "auth.json").lstat()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    raise Refusal("host-legacy-auth") from None
+                else:
+                    legacy_auth_input = True
         command = box.host_command(data, "debug", "paths", "db")
         stream = EXPORTS.get()
         if stream is None:
@@ -825,9 +871,10 @@ def assert_host_safe(box, path, data, env, remaining, *, admission=None):
             raise Refusal("host-database-path")
         _check_database(
             candidate,
-            allow_missing=True,
+            allow_missing=not legacy_auth_input,
             timeout=_budget(remaining, 1),
             version=data["opencode_version"],
+            **({"require_completed_legacy_auth": True} if legacy_auth_input else {}),
         )
         return result_env
     except Refusal as error:
