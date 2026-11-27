@@ -1550,16 +1550,37 @@ def _history_source_environment(settings, guards, exact, retirement):
 
 
 @contextlib.contextmanager
-def _pinned_history_source_binary(binary, digest, deadline):
+def _pinned_history_source_binary(binary, digest, deadline, *, inherited=False):
     """For the guarded pass, verify stock bytes before any native execution."""
-    if digest is None:
+    if digest is None and not inherited:
         yield binary, lambda: None
         return
     fd = None
     try:
         if type(digest) is not str or re.fullmatch(r"[a-f0-9]{64}", digest) is None:
             raise HistorySourceError("identity")
-        fd = os.open(binary, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        if inherited:
+            import fcntl
+
+            # The sealed purge wrapper has already opened the canonical CLI
+            # and exec'd this worker in the same process. Own that descriptor
+            # directly; its proc name is only for executing the pinned file.
+            match = re.fullmatch(rf"/proc/{os.getpid()}/fd/([1-9][0-9]{{0,9}})", binary)
+            if match is None:
+                raise HistorySourceError("identity")
+            candidate = int(match[1])
+            if not 3 <= candidate < 2**31 or not os.get_inheritable(candidate):
+                raise HistorySourceError("identity")
+            fd = candidate
+            os.set_inheritable(fd, False)
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            expected = os.O_NONBLOCK | os.O_NOFOLLOW
+            if flags & (os.O_ACCMODE | os.O_PATH | expected) != expected:
+                raise HistorySourceError("identity")
+        else:
+            fd = os.open(
+                binary, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
         info = os.fstat(fd)
         before = (
             _source_stat_identity(info),
@@ -1754,6 +1775,7 @@ def history_source_lease(binary, *, purge_read=False):
             binary,
             settings["digest"] if purge_read else binding.get("stock_digest"),
             startup_deadline,
+            inherited=purge_read,
         ) as (binary, recheck_binary),
         _history_source_environment(settings, guards, exact, retirement) as (
             root,

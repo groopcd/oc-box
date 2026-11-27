@@ -2,6 +2,7 @@
 
 import contextlib
 from copy import deepcopy
+import hashlib
 import io
 import json
 import os
@@ -17,8 +18,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_box import history_reader, history_recovery, oc_box
+from oc_box import guarded_discard, history_reader, history_recovery, oc_box
 from oc_box import opencode_v2_io as bridge, workspace_service as service
+from oc_box import runtime_safeguard
 from test_history_reader import (
     AUTOMATION_SCHEMA,
     BoxError,
@@ -2703,6 +2705,120 @@ class RemoteTests(unittest.TestCase):
 
 
 class GuardedPurgeSourceTests(unittest.TestCase):
+    def test_sealed_wrapper_hands_its_verified_descriptor_to_purge_worker(self):
+        # Enter the real worker and stop at its version check. Only the
+        # unrelated database and discovery environment are synthetic.
+        driver = """
+import errno, os, runpy, sys
+
+main = runpy.run_path(sys.argv[1])["main"]
+worker = main.__globals__
+worker["history_source_database"] = lambda *args, **kwargs: None
+binary = sys.argv[3]
+inherited = None
+if binary.startswith(f"/proc/{os.getpid()}/fd/"):
+    inherited = int(binary.rsplit("/", 1)[1])
+    assert os.get_inheritable(inherited)
+try:
+    main(sys.argv[2:])
+except worker["HistorySourceError"] as error:
+    if inherited is not None:
+        try:
+            os.fstat(inherited)
+        except OSError as closed:
+            assert closed.errno == errno.EBADF
+        else:
+            raise AssertionError(f"{error.category}: wrapper descriptor not closed")
+    print(error.category)
+else:
+    raise AssertionError("The inert version probe must not start a native service")
+"""
+        guards = """
+import contextlib, os, sys
+
+class Refusal(Exception):
+    pass
+
+def _check_24_host_service(deadline):
+    pass
+
+def _remote_environment(home, *, version):
+    return contextlib.nullcontext((home, {"HOME": home, "PATH": "/usr/bin:/bin"}))
+
+def _check_version(output, version):
+    assert output.strip() != version  # The inert ELF is not OpenCode.
+    prefix = f"/proc/{os.getpid()}/fd/"
+    assert sys.argv[3].startswith(prefix)
+    fd = int(sys.argv[3][len(prefix):])
+    assert not os.get_inheritable(fd)  # The same descriptor is still pinned.
+    raise Refusal()
+"""
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            prefix = root / "runtime"
+            target = prefix / "lib/node_modules/@opencode/cli/bin/opencode.exe"
+            target.parent.mkdir(parents=True)
+            elf = Path("/usr/bin/true").read_bytes()
+            target.write_bytes(elf)
+            target.chmod(0o700)
+            alias = prefix / "bin/opencode"
+            alias.parent.mkdir()
+            alias.symlink_to("../lib/node_modules/@opencode/cli/bin/opencode.exe")
+            digest = hashlib.sha256(elf).hexdigest()
+            worker = root / "worker.py"
+            worker.write_text(
+                guarded_discard._history_worker_source(oc_box.PACKAGE), encoding="utf-8"
+            )
+            arguments = [
+                *runtime_safeguard.SYSTEM_HELPER,
+                "-c",
+                driver,
+                str(worker),
+                "guarded-purge-history",
+                str(alias),
+            ]
+            wrong = "0" * 64
+            with patch.object(runtime_safeguard, "PREFIX", str(prefix)):
+                bound = runtime_safeguard.bound_command(arguments, digest)
+                wrong_wrapper = runtime_safeguard.bound_command(arguments, wrong)
+
+            with target.open("rb") as foreign:
+                foreign_path = f"/proc/{os.getpid()}/fd/{foreign.fileno()}"
+                for label, command, expected_digest, outcome in (
+                    ("verified", bound, digest, (0, "unsupported-version\n")),
+                    ("wrong worker digest", bound, wrong, (0, "identity\n")),
+                    ("wrong wrapper digest", wrong_wrapper, digest, (126, "")),
+                    (
+                        "another process",
+                        [*arguments[:-1], foreign_path],
+                        digest,
+                        (0, "identity\n"),
+                    ),
+                ):
+                    with self.subTest(case=label):
+                        request = {
+                            "guards": guards,
+                            "version": "2.4.1",
+                            "home": str(root),
+                            "digest": expected_digest,
+                            "directory": str(root),
+                            "action": "export",
+                            "session": "ses_synthetic",
+                        }
+                        result = subprocess.run(
+                            command,
+                            input=json.dumps(request) + "\n",
+                            env={"HOME": str(root), "PATH": "/usr/bin:/bin"},
+                            cwd=root,
+                            text=True,
+                            capture_output=True,
+                            timeout=15,
+                        )
+                        self.assertEqual(
+                            (result.returncode, result.stdout), outcome, result.stderr
+                        )
+                        self.assertEqual(result.stderr, "")
+
     def test_one_shot_never_publishes_endpoints_or_replies_before_verified_cleanup(
         self,
     ):
