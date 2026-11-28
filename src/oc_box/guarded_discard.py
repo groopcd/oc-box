@@ -1,7 +1,7 @@
 """Confirmed disposal of an exact old guarded workspace, without startup."""
 
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import fcntl
 import json
 import os
@@ -15,6 +15,7 @@ import time
 if __package__:
     from . import (
         entrypoint_migration,
+        native_runtime_guard,
         podman_config_layers,
         private_memory,
         runtime_safeguard,
@@ -27,6 +28,7 @@ if __package__:
     )
 else:
     import entrypoint_migration
+    import native_runtime_guard
     import podman_config_layers
     import private_memory
     import runtime_safeguard
@@ -42,6 +44,8 @@ _ID = re.compile(r"[a-f0-9]{64}")
 _VOLUME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _LIMIT = 128
 _BYTES = workspace_podman._INSPECT
+_HISTORY_OUTPUT_BYTES = 64 * 1024 * 1024
+_HISTORY_ERROR_BYTES = 8192
 _MOUNTINFO_BYTES = 1024 * 1024
 _MOUNT_ESCAPE = re.compile(rb"\\(040|011|012|134)")
 _NET_NAMESPACE = re.compile(rb"net:\[[0-9]{1,20}\]")
@@ -80,6 +84,81 @@ class Refused(ValueError):
 def _require(condition, message):
     if not condition:
         raise Refused(message)
+
+
+def _history_worker_source(package):
+    if __package__:
+        from .web_named_native_profile import named_native_worker_source
+    else:
+        from web_named_native_profile import named_native_worker_source
+
+    projection = (package / "purge_projection.py").read_text(encoding="utf-8")
+    bridge = (package / "opencode_v2_io.py").read_text(encoding="utf-8")
+    # This source is shipped with the launcher, not taken from input.
+    return named_native_worker_source(
+        f"_guarded_purge_projection_source = {projection!r}\n" + bridge
+    )
+
+
+def _require_plain_history_runtime(guard):
+    if __package__:
+        from . import opencode_v2_io
+    else:
+        import opencode_v2_io
+
+    # Older launchers decode schema 1 without a layout field; slot-capable
+    # launchers decode the same record as the explicit canonical layout.
+    # Do not let an actual slot use the old package path.
+    legacy = ("container", "volume", "version", "digest", "ready")
+    keys = (
+        tuple(field.name for field in fields(guard))
+        if type(guard) is native_runtime_guard.Record
+        else ()
+    )
+    _require(
+        keys == legacy
+        or (
+            keys == (*legacy, "layout")
+            and guard.layout == "npm-global"
+            and getattr(native_runtime_guard, "LEGACY_LAYOUT", None) == "npm-global"
+        ),
+        "Guarded purge history does not support this runtime layout.",
+    )
+    _require(
+        guard.ready is True and guard.version in opencode_v2_io.HISTORY_SOURCE_24,
+        "Guarded purge history requires a ready native runtime with verified quiet-source behavior ("
+        + ", ".join(sorted(opencode_v2_io.HISTORY_SOURCE_24))
+        + ").",
+    )
+
+
+@dataclass(frozen=True)
+class _RunningGeneration:
+    pid: int
+    conmon_pid: int
+    started_at: str
+
+
+def _running_generation(row):
+    """Positive process and start-time evidence for the plain-purge source."""
+    state = row["State"]
+    pid, conmon, started = (
+        state.get("Pid"),
+        state.get("ConmonPid"),
+        state.get("StartedAt"),
+    )
+    if (
+        state.get("Status") == "running"
+        and all(state.get(key) is False for key in ("Paused", "Restarting", "Dead"))
+        and state.get("Running") is True
+        and workspace_podman._uint(pid)
+        and pid > 0
+        and workspace_podman._uint(conmon)
+        and conmon > 0
+        and workspace_podman._creation_time(started)
+    ):
+        return _RunningGeneration(pid, conmon, started)
+    return None
 
 
 def _absolute(path):
@@ -561,6 +640,8 @@ class Engine:
             self.environment, static_dir, self.config_fd, settings = _engine_config(
                 stack, self.environment
             )
+            config = os.fstat(self.config_fd)
+            self.config_stamp = config.st_dev, config.st_ino
             graph, runtime, volume, static, temp, self.database_path, options = (
                 _store_layout(self.environment, static_dir, settings)
             )
@@ -663,7 +744,7 @@ class Engine:
             "Guarded disposal requires the verified Podman 6.2.0 executable.",
         )
 
-    def call(self, *arguments):
+    def _check_binding(self):
         self._check_preexec()
         self.executable.recheck()
         self.check_database()
@@ -672,6 +753,9 @@ class Engine:
             all(_identity(path) == stamp for path, stamp in self.roots),
             "The reviewed Podman store paths changed.",
         )
+
+    def call(self, *arguments, spawn_gate=None):
+        self._check_binding()
         timeout = (
             _MUTATION_SECONDS
             if arguments[:2]
@@ -679,6 +763,8 @@ class Engine:
                 ("container", "rm"),
                 ("volume", "rm"),
             )
+            else 30
+            if arguments[:1] in (("start",), ("stop",), ("exec",))
             else workspace_podman._COMMAND_SECONDS
         )
         code, output = workspace_podman._capture_pinned(
@@ -689,12 +775,239 @@ class Engine:
             _BYTES,
             command_seconds=timeout,
             stdin=self.config_fd,
+            **({"spawn_gate": spawn_gate} if spawn_gate is not None else {}),
         )
         self.executable.recheck()
         self.check_database()
         self.alive.recheck()
         return subprocess.CompletedProcess(
             arguments, code, output.decode("utf-8", errors="strict")
+        )
+
+    def _history_transport(self, arguments, payload, admission, verify_result):
+        """Only for the guarded history bridge, not an alternative Engine.call."""
+        if __package__:
+            from . import history_recovery, opencode_v2_io
+        else:
+            import history_recovery
+            import opencode_v2_io
+
+        fd = self.config_fd
+        _require(
+            self.bound is not None
+            and fd > 2
+            and self.executable.fd > 2
+            and self.executable.fd != fd
+            and arguments[:2] == ("exec", "-i")
+            and all(not item.startswith("--preserve-fd") for item in arguments)
+            and type(payload) is bytes
+            and 0 < len(payload) <= opencode_v2_io.HISTORY_SOURCE_MAX_PAYLOAD,
+            "The guarded history transport is not available.",
+        )
+
+        def verify_config():
+            info = os.fstat(fd)
+            _require(
+                stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 0
+                and not os.get_inheritable(fd)
+                and private_memory.is_sealed(fd)
+                and (info.st_dev, info.st_ino) == self.config_stamp,
+                "The sealed Podman configuration changed.",
+            )
+
+        @contextlib.contextmanager
+        def spawn():
+            # Stop intent remains publishable during the transfer. Admission
+            # covers rechecking and creating the exact process, not its wait.
+            with admission():
+                self._check_binding()
+                verify_config()
+                yield
+
+        # Override only these two snapshotted values, in the Podman child.
+        # Neither the engine's normal environment nor the container's
+        # command environment is ever augmented with these selectors.
+        local = {
+            **self.environment,
+            **dict.fromkeys(_CONFIG_FILES, f"/proc/self/fd/{fd}"),
+        }
+        result = history_recovery.run_admitted(
+            (self.executable.path, *self.flags, *arguments),
+            spawn,
+            executable=f"/proc/self/fd/{self.executable.fd}",
+            pass_fds=(self.executable.fd, fd),
+            env=local,
+            cwd="/",
+            input=payload,
+            output_limits=(_HISTORY_OUTPUT_BYTES, _HISTORY_ERROR_BYTES),
+            timeout=180,
+        )
+        self._check_binding()
+        verify_config()
+        verify_result()
+        if result.returncode:
+            fixed = opencode_v2_io.fixed_message(
+                result.stderr.decode("utf-8", errors="replace")
+            )
+            return subprocess.CompletedProcess(
+                (),
+                result.returncode,
+                "",
+                opencode_v2_io.MARKER + fixed if fixed else "",
+            )
+        return subprocess.CompletedProcess((), 0, result.stdout.decode("utf-8"), "")
+
+    def history_read(
+        self,
+        box,
+        data,
+        guard,
+        reviewed,
+        action,
+        *,
+        admission,
+        generation,
+        session=None,
+        cover=None,
+    ):
+        """Read one native frame from the reviewed object, under caller admission.
+
+        This adapter cannot start a container or authorize its deletion. The
+        caller must own the workspace and hold the unchanged stop-intent and
+        lifecycle bindings for this history pass.
+        """
+        if __package__:
+            from . import history_reader, history_recovery
+        else:
+            import history_reader
+            import history_recovery
+
+        _require_plain_history_runtime(guard)
+        home, directory = data["home"], box.container_project(data)
+        _require(
+            self.bound is not None
+            and reviewed.scope == self.bound
+            and _ID.fullmatch(guard.container)
+            and _ID.fullmatch(guard.digest)
+            and guard.version == data.get("opencode_version")
+            and not data.get("devices")
+            and not data.get("podman_args")
+            and not data.get("restore_incomplete")
+            and not entrypoint_migration.in_progress(data)
+            and history_reader.current() is None
+            and history_recovery.FENCE.get() is None
+            and workspace_service.live_connection() is None
+            and workspace_service.quiet_history_source() is None
+            and reviewed.container is not None
+            and reviewed.container[0] == guard.container
+            and type(generation) is _RunningGeneration
+            and generation.started_at != reviewed.container[2]
+            and reviewed.volume is not None
+            and reviewed.volume[0] == guard.volume == data["home_volume"]
+            and _absolute(directory)
+            and _absolute(home)
+            and _project_cover_matches(cover, self, data, directory, reviewed.volume)
+            and (
+                action == "sessions"
+                and session is None
+                or action == "export"
+                and type(session) is str
+                and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", session)
+            ),
+            "The guarded native history request was not admitted.",
+        )
+        scope, expected_home = reviewed.scope, reviewed.volume
+        home_directory = Path(scope[2][0]) / guard.volume
+        mount = home_directory / "_data"
+
+        def verify_running():
+            scope_now = self.scope()
+            (volume,) = self.inspect("volume", (guard.volume,))
+            (row,) = self.inspect("container", (guard.container,))
+            _require(
+                _running_generation(row) == generation,
+                "The guarded history source restarted or is no longer verified running.",
+            )
+            _require(
+                scope_now == scope
+                and row["Id"] == guard.container
+                and row["Name"] == data["container"]
+                and row["Config"]["Labels"].get("io.oc-box.managed") == "true"
+                and len(row["Mounts"]) == 2
+                and history_recovery.passive_workspace_mounts(box, data, row)
+                == (data["project"], directory, str(mount), home)
+                and _writable(scope, row) == reviewed.container[4]
+                and _local_volume(volume, scope[2][0]) == (home_directory, mount)
+                and volume["Name"] == guard.volume
+                and volume.get("Anonymous", False) is False
+                and volume["Labels"].get("io.oc-box.workspace") == data["id"]
+                and (
+                    guard.volume,
+                    _identity(mount),
+                    volume["CreatedAt"],
+                    _identity(home_directory),
+                )
+                == expected_home,
+                "The guarded history source or private home changed.",
+            )
+            if action == "sessions" and cover is not None:
+                cover.recheck()
+
+        dispatched = False
+
+        @contextlib.contextmanager
+        def gate():
+            nonlocal dispatched
+            with admission():
+                verify_running()
+                yield
+                dispatched = True
+
+        def verify_result():
+            with admission():
+                _require(dispatched, "The guarded history read was not dispatched.")
+                verify_running()
+
+        # Do not call exec_command/container_env: those accept host/provider
+        # forwarding. Env clearing here applies only to this private helper.
+        helper = runtime_safeguard.bound_command(
+            [
+                *runtime_safeguard.SYSTEM_HELPER,
+                "-c",
+                _history_worker_source(box.PACKAGE),
+                "guarded-purge-history",
+                box.CONTAINER_OPENCODE,
+            ],
+            guard.digest,
+        )
+        arguments = (
+            "exec",
+            "-i",
+            "--workdir",
+            directory,
+            "--",
+            guard.container,
+            "/usr/bin/env",
+            "-i",
+            f"HOME={home}",
+            f"PATH={history_reader.PATH}",
+            "LANG=C.UTF-8",
+            *helper,
+        )
+        request = {
+            "directory": directory,
+            "home": home,
+            "version": guard.version,
+            "digest": guard.digest,
+            "guards": (box.PACKAGE / "history_reader.py").read_text(),
+            "action": action,
+            "session": session,
+        }
+        if action == "sessions" and cover is not None:
+            request["retained_project"] = cover.binding
+        return self._history_transport(
+            arguments, (json.dumps(request) + "\n").encode("utf-8"), gate, verify_result
         )
 
     @staticmethod
@@ -860,7 +1173,7 @@ class Engine:
             _VOLUME,
         )
 
-    def remove(self, kind, target):
+    def remove(self, kind, target, *, spawn_gate=None):
         # Both selectors are taken from the rechecked in-memory plan, never
         # raw user argv. Do not retry an uncertain acknowledgement.
         _require(
@@ -873,7 +1186,13 @@ class Engine:
             ),
             "The reviewed removal selector is invalid.",
         )
-        result = self.call(kind, "rm", "--", target)
+        result = self.call(
+            kind,
+            "rm",
+            "--",
+            target,
+            **({"spawn_gate": spawn_gate} if spawn_gate is not None else {}),
+        )
         _require(
             result.returncode == 0 and result.stdout == target + "\n",
             "Podman removal was not confirmed. Inspect what remains; no further removal was attempted.",
@@ -998,6 +1317,136 @@ def _local_volume(volume, base):
         "A named volume uses unverified backing storage.",
     )
     return directory, mount
+
+
+def _project_cover(engine, box, data, reviewed):
+    """Pin the bare private home only for an exact retained bind below it."""
+    directory = box.container_project(data)
+    home = data["home"]
+    if not directory.startswith(home + "/"):
+        return None
+    if __package__:
+        from .purge_projection import retained_project_parts
+    else:
+        from purge_projection import retained_project_parts
+
+    _require(_absolute(home) and _absolute(directory), _ProjectCover._REFUSAL)
+    try:
+        parts = retained_project_parts(home, directory)
+    except ValueError:
+        raise Refused(_ProjectCover._REFUSAL) from None
+    cover = _ProjectCover(
+        engine,
+        data["project"],
+        reviewed,
+        parts,
+    )
+    _require(
+        workspace_identity.matches(
+            data, *workspace_identity.snapshot_fd(cover.project.fd)
+        ),
+        _ProjectCover._REFUSAL,
+    )
+    return cover
+
+
+def _project_cover_matches(cover, engine, data, directory, volume):
+    prefix = data["home"] + "/"
+    if not directory.startswith(prefix):
+        return cover is None
+    return (
+        type(cover) is _ProjectCover
+        and cover.engine is engine
+        and cover.volume == volume
+        and cover.project.path == data["project"]
+        and directory == prefix + "/".join(cover.parts)
+    )
+
+
+class _ProjectCover:
+    _REFUSAL = "The bare private home underneath the retained project could not be verified empty."
+
+    def __init__(self, engine, project, reviewed, parts):
+        self.engine, self.parts = engine, parts
+        self.volume = reviewed.volume
+        name, home, _, self.parent = self.volume
+        self.parent_path = Path(reviewed.scope[2][0]) / name
+        uid = os.geteuid()
+        self.home = workspace_podman._pin(
+            engine.stack,
+            str(self.parent_path / "_data"),
+            uid,
+            owner=uid,
+            directory=True,
+        )
+        self.project = workspace_podman._pin(
+            engine.stack, project, uid, owner=uid, directory=True
+        )
+        _require(parts and self.home.stamp[:3] == home, self._REFUSAL)
+        self.binding = (*self.home.stamp[:2], *self.project.stamp[:2])
+        self.baseline = self._snapshot(namespace=True)
+
+    def _snapshot(self, *, namespace):
+        try:
+            self.home.recheck()
+            self.project.recheck()
+            _exclusive_storage(_mounts(), self.parent_path, self.parent)
+            if namespace:
+                self.engine.check_namespace(
+                    (
+                        (str(self.parent_path), self.parent),
+                        (self.home.path, self.home.stamp),
+                    )
+                )
+            with contextlib.ExitStack() as stack:
+                fd = self.home.fd
+                chain = []
+                missing = None
+                flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                for part in self.parts:
+                    try:
+                        child = os.open(part, os.O_PATH | flags, dir_fd=fd)
+                    except FileNotFoundError:
+                        missing = fd, part
+                        break
+                    stack.callback(os.close, child)
+                    stamp = workspace_uninstall._file_stamp(os.fstat(child))
+                    _require(
+                        stamp[0] == self.home.stamp[0]
+                        and workspace_uninstall._mount_id(child) == self.home.stamp[2],
+                        self._REFUSAL,
+                    )
+                    chain.append((fd, part, child, stamp))
+                    fd = child
+                if missing is None:
+                    readable = os.open(".", os.O_RDONLY | flags, dir_fd=fd)
+                    stack.callback(os.close, readable)
+                    with os.scandir(readable) as listing:
+                        _require(next(listing, None) is None, self._REFUSAL)
+                else:
+                    parent, name = missing
+                    try:
+                        os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise Refused(self._REFUSAL)
+                for parent, name, child, stamp in chain:
+                    _require(
+                        workspace_uninstall._file_stamp(os.fstat(child))
+                        == workspace_uninstall._file_stamp(
+                            os.stat(name, dir_fd=parent, follow_symlinks=False)
+                        )
+                        == stamp,
+                        self._REFUSAL,
+                    )
+                self.home.recheck()
+                return tuple(item[3] for item in chain), missing is not None
+        except OSError:
+            raise Refused(self._REFUSAL) from None
+
+    def recheck(self, *, namespace=True):
+        _require(self._snapshot(namespace=namespace) == self.baseline, self._REFUSAL)
 
 
 def _volume(data, scope, volume, selected, known, *, stale=False):
@@ -1157,6 +1606,7 @@ def _review_resources(
     reviewed=None,
     stale=False,
     missing_bind=None,
+    exact_pair=False,
 ):
     """Review canonical objects using the bound local engine, without mutations."""
     scope = engine.scope()
@@ -1178,7 +1628,7 @@ def _review_resources(
     )
     volume_rows = engine.inspect("volume", volumes)
     volume = next((row for row in volume_rows if row["Name"] == name), None)
-    if stale:
+    if stale or exact_pair:
         _require(
             not any(
                 row["Name"] != name

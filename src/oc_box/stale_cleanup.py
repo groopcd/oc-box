@@ -163,7 +163,7 @@ def _retirement(root, registration, *, create=False):
                 return
             raise
 
-        def check():
+        def check_parents():
             with workspace_podman._path_fd(str(root), os.geteuid(), directory=True) as (
                 now,
                 info,
@@ -192,6 +192,9 @@ def _retirement(root, registration, *, create=False):
                 or not registration.directory_stamp[4] & 0o077,
                 "The retired registry would expose non-private workspace data.",
             )
+
+        def check():
+            check_parents()
             try:
                 os.stat(ident, dir_fd=retired, follow_symlinks=False)
             except FileNotFoundError:
@@ -200,29 +203,63 @@ def _retirement(root, registration, *, create=False):
                 "Retired evidence for this workspace already exists."
             )
 
-        def retire():
+        def retire(*, restore_active_on_failure=False):
             check()
             source = root / "workspaces" / ident
             target = root / "retired" / ident
-            backups.activate_project(
-                source, target, parent_fd=active, destination_fd=retired
-            )
-            _require(
-                registry._read_record(retired, ident, mount, str(root)) == registration,
-                "The archived registration could not be verified.",
-            )
-            _require(
-                disposal._absent(source),
-                "The old active registration did not disappear.",
-            )
-            os.fsync(active)
-            os.fsync(retired)
-            # The retired/ directory may have just been created.
-            with registry._child_directory(state, ".", mount, owned=True) as (
-                directory,
-                _,
-            ):
-                os.fsync(directory)
+            try:
+                backups.activate_project(
+                    source, target, parent_fd=active, destination_fd=retired
+                )
+                _require(
+                    registry._read_record(retired, ident, mount, str(root))
+                    == registration,
+                    "The archived registration could not be verified.",
+                )
+                _require(
+                    disposal._absent(source),
+                    "The old active registration did not disappear.",
+                )
+                os.fsync(active)
+                os.fsync(retired)
+                # The retired/ directory may have just been created.
+                with registry._child_directory(state, ".", mount, owned=True) as (
+                    directory,
+                    _,
+                ):
+                    os.fsync(directory)
+            except BaseException:
+                if restore_active_on_failure:
+                    # Only the guarded path requests this recovery. If the
+                    # rename happened but verification failed, move only the
+                    # exact original back, never replace either pathname or
+                    # guess at which directory holds the evidence.
+                    with contextlib.suppress(OSError, ValueError, backups.BackupError):
+                        check_parents()
+                        try:
+                            os.stat(ident, dir_fd=active, follow_symlinks=False)
+                        except FileNotFoundError:
+                            if (
+                                registry._read_record(retired, ident, mount, str(root))
+                                == registration
+                            ):
+                                backups.activate_project(
+                                    target,
+                                    source,
+                                    parent_fd=retired,
+                                    destination_fd=active,
+                                )
+                                _require(
+                                    registry._read_record(
+                                        active, ident, mount, str(root)
+                                    )
+                                    == registration
+                                    and disposal._absent(target),
+                                    "The active recovery registration could not be verified.",
+                                )
+                                os.fsync(active)
+                                os.fsync(retired)
+                raise
 
         check()
         yield check, retire

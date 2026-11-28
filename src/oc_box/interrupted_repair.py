@@ -68,6 +68,12 @@ class OwnerLost(Unverified):
     """End the guide instead of waiting with an invalid lease."""
 
 
+def _probe_worker_source(package):
+    probe = (package / "interrupted_repair_probe.py").read_text(encoding="utf-8")
+    bridge = (package / "opencode_v2_io.py").read_text(encoding="utf-8")
+    return named_native_worker_source(probe + "\n" + bridge)
+
+
 def _matches(pattern, value):
     return type(value) is str and pattern.fullmatch(value) is not None
 
@@ -292,9 +298,10 @@ class Owner:
 
     def worker(self, source, settings, *arguments):
         try:
-            script = (self.box.PACKAGE / source).read_text(encoding="utf-8")
             if source == "opencode_v2_io.py":
-                script = named_native_worker_source(script)
+                script = _probe_worker_source(self.box.PACKAGE)
+            else:
+                script = (self.box.PACKAGE / source).read_text(encoding="utf-8")
             command = [
                 "podman",
                 "--remote=false",

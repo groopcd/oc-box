@@ -10,7 +10,14 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from oc_box import installation, oc_box, web_named_account_assets
+from oc_box import (
+    guarded_discard,
+    installation,
+    interrupted_repair,
+    native_preflight,
+    oc_box,
+    web_named_account_assets,
+)
 from tools import check_package
 from tools.check_release import source_identity
 
@@ -18,6 +25,59 @@ APP = Path(__file__).resolve().parents[1]
 
 
 class PackagingTests(unittest.TestCase):
+    def test_supplements_are_private_to_their_workers_and_argument_sizes_fit(self):
+        stage, startup, _ = native_preflight._scripts(oc_box, "2.4.1")
+        guarded = guarded_discard._history_worker_source(oc_box.PACKAGE)
+        repair = interrupted_repair._probe_worker_source(oc_box.PACKAGE)
+        # Reserve a page below Linux's 128 KiB per-argument limit, including NUL.
+        for source in (stage, startup, guarded, repair):
+            self.assertLessEqual(len(source.encode("utf-8")) + 1, 124 * 1024)
+        self.assertNotIn("_guarded_purge_projection_source = ", startup)
+        self.assertIn("_guarded_purge_projection_source = ", guarded)
+        self.assertNotIn("_guarded_purge_projection_source = ", repair)
+        for source in (stage, startup, guarded):
+            self.assertNotIn("def interrupted_repair_probe(", source)
+        self.assertIn("def interrupted_repair_probe(", repair)
+        self.assertIn("interrupted_repair_probe.py", installation.RUNTIME_FILES)
+
+        ordinary = {"__name__": "_offline_startup", "__package__": None}
+        purge = {"__name__": "_offline_guarded", "__package__": None}
+        probe = {"__name__": "_offline_repair", "__package__": None}
+        action = ["interrupted-repair-probe", "/synthetic/opencode"]
+        with (
+            patch.object(
+                Path,
+                "read_text",
+                side_effect=AssertionError("embedded worker read a file"),
+            ),
+            patch.dict(
+                sys.modules, {"purge_projection": None, "oc_box.purge_projection": None}
+            ),
+        ):
+            exec(startup, ordinary)
+            self.assertEqual(
+                ordinary["bridge"]["session_inventory"](
+                    lambda *_: {"data": [], "cursor": {"next": None}},
+                    "/synthetic/project",
+                ),
+                [],
+            )
+            exec(guarded, purge)
+            self.assertEqual(
+                purge["_purge_decode_json"](b'{"value": true}'), {"value": True}
+            )
+            for scope in (ordinary["bridge"], purge):
+                with self.assertRaisesRegex(
+                    ValueError, "Unknown private OpenCode operation"
+                ):
+                    scope["main"](action)
+            exec(repair, probe)
+            with (
+                patch.object(sys, "stdin", io.StringIO("{}")),
+                self.assertRaisesRegex(probe["FixedError"], probe["HISTORY"]),
+            ):
+                probe["main"](action)
+
     def test_guarded_discard_imports_from_actual_flat_install_inventory(self):
         with tempfile.TemporaryDirectory() as root:
             target = Path(root)
@@ -69,20 +129,24 @@ class PackagingTests(unittest.TestCase):
                     installation.source_file(APP, name), APP / "src/oc_box" / name
                 )
 
-    def test_flat_install_can_import_the_private_overlap_pass(self):
+    def test_flat_install_imports_private_history_and_guarded_purge(self):
         with tempfile.TemporaryDirectory() as name:
             home = Path(name)
             with contextlib.redirect_stdout(io.StringIO()):
                 installation.install(APP, home=home)
             flat = (home / ".local/share/oc-box/current").resolve(strict=True)
             self.assertTrue((flat / "guarded_devices.py").is_file())
+            self.assertTrue((flat / "guarded_purge.py").is_file())
+            self.assertTrue((flat / "purge_projection.py").is_file())
             fatal = subprocess.run(
                 [
                     sys.executable,
                     "-B",
                     "-c",
-                    "import oc_box, history_overlap_pass; "
-                    "assert callable(oc_box._bind_first_history_sync)",
+                    "import oc_box, history_overlap_pass, guarded_purge, opencode_v2_io; "
+                    "assert callable(oc_box._bind_first_history_sync); "
+                    "assert callable(guarded_purge.purge); "
+                    "assert len(opencode_v2_io._purge_transcript_signature('ses_test', [])) == 64",
                 ],
                 cwd=flat,
                 env={"HOME": name, "PATH": "/usr/bin:/bin"},
@@ -164,6 +228,8 @@ class PackagingTests(unittest.TestCase):
                     "private_memory.py",
                     "opencode_compat.py",
                     "opencode_v2_io.py",
+                    "guarded_purge.py",
+                    "purge_projection.py",
                     "workspace_service.py",
                     "web_attachments.py",
                     "web_attachments.js",

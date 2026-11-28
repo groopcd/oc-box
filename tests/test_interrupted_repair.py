@@ -11,8 +11,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_box import interrupted_repair as repair, oc_box as box, opencode_v2_io as bridge
-from oc_box.web_named_native_profile import named_native_worker_source
+from oc_box import interrupted_repair as repair, oc_box as box
 from oc_box import interrupted_repair_observer as observer
 
 
@@ -261,9 +260,7 @@ class GuidedRepairTest(unittest.TestCase):
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    source = named_native_worker_source(
-                        Path(bridge.__file__).read_text(encoding="utf-8")
-                    )
+                    source = repair._probe_worker_source(box.PACKAGE)
                     for expect in ("tail", "settled"):
                         if expect == "settled":
                             message["time"]["completed"] = 2
@@ -440,13 +437,17 @@ class GuidedRepairTest(unittest.TestCase):
         mocked_request = Mock(
             side_effect=[info, {"data": {row["parent"]: {"type": "running"}}}]
         )
+        scope = {"__name__": "_offline_repair", "__package__": None}
+        exec(repair._probe_worker_source(box.PACKAGE), scope)
+        output = StringIO()
         with (
-            patch.object(bridge.os, "getcwd", return_value="/demo"),
-            patch.object(bridge, "endpoint_request", return_value=mocked_request),
+            patch.object(scope["os"], "getcwd", return_value="/demo"),
+            patch.dict(scope, endpoint_request=Mock(return_value=mocked_request)),
+            patch.object(sys, "stdin", StringIO(json.dumps(settings))),
+            contextlib.redirect_stdout(output),
         ):
-            self.assertEqual(
-                bridge.interrupted_repair_probe(settings)["check"], "active"
-            )
+            scope["main"](["interrupted-repair-probe", "/synthetic/opencode"])
+        self.assertEqual(json.loads(output.getvalue())["check"], "active")
         self.assertEqual(
             [call.args for call in mocked_request.call_args_list],
             [
