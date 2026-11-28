@@ -2943,6 +2943,12 @@ def _check_version(output, version):
     def test_one_shot_never_publishes_endpoints_or_replies_before_verified_cleanup(
         self,
     ):
+        # Pinning and execution are mocked, but the worker still stats the
+        # path. Use a private file instead of the CI interpreter's permissions.
+        source = tempfile.TemporaryDirectory()
+        self.addCleanup(source.cleanup)
+        binary = str(Path(source.name) / "opencode")
+        Path(binary).touch(mode=0o700, exist_ok=False)
         settings = {
             "guards": "PINNED_GUARDS",
             "version": "2.4.1",
@@ -2969,7 +2975,6 @@ def _check_version(output, version):
                     "version": "2.4.2" if mode == "unknown" else settings["version"],
                 }
                 events, output, request = [], io.StringIO(), Mock()
-                binary = sys.executable
 
                 def guard(*args, **kwargs):
                     events.append("metadata")
