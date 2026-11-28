@@ -7,8 +7,83 @@ from decimal import Decimal
 import hashlib
 import json
 import math
+import os
+from pathlib import PurePosixPath
 import re
 from urllib.parse import quote
+
+
+def retained_project_parts(home, directory):
+    root, target = PurePosixPath(home), PurePosixPath(directory)
+    if not target.is_relative_to(root) or target == root:
+        return ()
+    parts = target.relative_to(root).parts
+    # Do not exempt any dot/config/data directory or legacy storage path.
+    if (
+        str(target) != directory
+        or not 1 <= len(parts) <= 64
+        or any(name.startswith(".") or name == "storage" for name in parts)
+    ):
+        raise ValueError("unverified retained project path")
+    return parts
+
+
+def _retained_project(home, directory, binding):
+    """Verify the two exact live mountpoints before exempting the project."""
+    parts = retained_project_parts(home, directory)
+    if (
+        not parts
+        or type(binding) is not list
+        or len(binding) != 4
+        or any(type(item) is not int or not 0 < item < 2**64 for item in binding)
+    ):
+        raise FixedError(PURGE_HOME_SCOPE)
+    home_pair, project_pair = tuple(binding[:2]), tuple(binding[2:])
+    if home_pair == project_pair:
+        raise FixedError(PURGE_HOME_SCOPE)
+
+    def kernel_path(path):
+        return (
+            os.fsencode(path)
+            .replace(b"\\", b"\\134")
+            .replace(b" ", b"\\040")
+            .replace(b"\t", b"\\011")
+            .replace(b"\n", b"\\012")
+        )
+
+    home_name, project_name = map(kernel_path, (home, directory))
+
+    def check(info, home_mount):
+        namespace = os.stat("/proc/self/ns/mnt")
+        with open("/proc/self/mountinfo", "rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if (
+            (info.st_dev, info.st_ino) != home_pair
+            or len(raw) > 1024 * 1024
+            or not raw.endswith(b"\n")
+        ):
+            raise FixedError(PURGE_HOME_SCOPE)
+        rows = {}
+        for line in raw.split(b"\n")[:-1]:
+            fields = line.split(b" ", 5)
+            if len(fields) != 6:
+                raise FixedError(PURGE_HOME_SCOPE)
+            name = fields[4]
+            if name == home_name or name.startswith(home_name + b"/"):
+                if name not in (home_name, project_name) or name in rows:
+                    raise FixedError(PURGE_HOME_SCOPE)
+                rows[name] = (int(fields[0]), int(fields[1]))
+        project_mount, parent = rows.get(project_name, (0, 0))
+        if (
+            rows.get(home_name, (0, 0))[0] != home_mount
+            or parent != home_mount
+            or project_mount <= 0
+            or project_mount == home_mount
+        ):
+            raise FixedError(PURGE_HOME_SCOPE)
+        return (namespace.st_dev, namespace.st_ino), (project_mount, *project_pair)
+
+    return parts, check
 
 
 def _purge_decode_json(raw):

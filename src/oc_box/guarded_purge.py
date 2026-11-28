@@ -50,6 +50,7 @@ class _StoppedPass:
     immutable: tuple
     generation: disposal._RunningGeneration
     history: "_ArchiveProof"
+    cover: disposal._ProjectCover | None = None
 
 
 @dataclass(frozen=True)
@@ -249,11 +250,23 @@ def _matches_stopped(row, plan):
 
 
 class _History:
-    def __init__(self, box, path, data, guard, engine, reviewed, admission, generation):
+    def __init__(
+        self,
+        box,
+        path,
+        data,
+        guard,
+        engine,
+        reviewed,
+        admission,
+        generation,
+        cover=None,
+    ):
         self.box, self.path, self.data = box, path, data
         self.guard, self.engine, self.reviewed = guard, engine, reviewed
         self.admission = admission
         self.generation = generation
+        self.cover = cover
         self.rows = None
         self.routes = {}
         self.metadata = {}
@@ -283,6 +296,7 @@ class _History:
             action,
             admission=self.admission,
             generation=self.generation,
+            **({"cover": self.cover} if self.cover is not None else {}),
             **settings,
         )
         if result.returncode:
@@ -641,6 +655,7 @@ def sync_and_stop(box, path, ident, engine, check_lock):
         initial = review(observe)
         baseline, uncertain = initial.control
         _require(not uncertain, "The guarded purge start state is uncertain.")
+        cover = disposal._project_cover(engine, box, data, initial)
         passive = _PassiveBox(box, engine, data, guard, path, baseline)
         immutable = _immutable(passive._row(), engine)
         accepted = runtime._inspect(passive, path, data, running=False, engine_env={})
@@ -664,6 +679,8 @@ def sync_and_stop(box, path, ident, engine, check_lock):
         # uncertain and still holds admission. Revalidate the original
         # stopped plan (including all consumers) before touching the engine.
         observed = review(lambda: control.disposal_observation(path), prior=initial)
+        if cover is not None:
+            cover.recheck()
         _require(
             observed == replace(initial, control=(baseline, True))
             and _matches_stopped(current_row(), initial)
@@ -675,6 +692,8 @@ def sync_and_stop(box, path, ident, engine, check_lock):
     def start_gate():
         # Stop intent and process creation are ordered on the same short gate.
         # The full stopped review and the native start wait stay outside it.
+        if cover is not None:
+            cover.recheck(namespace=False)
         with control.retirement_gate(path, timeout=0):
             check_lock()
             _require(
@@ -698,6 +717,8 @@ def sync_and_stop(box, path, ident, engine, check_lock):
             and disposal._running_generation(current_row()) == passive.generation,
             "The guarded purge running generation changed during startup verification.",
         )
+        if cover is not None:
+            cover.recheck()
 
     passive.before_start = before_start
     passive.start_gate = start_gate
@@ -790,7 +811,15 @@ def sync_and_stop(box, path, ident, engine, check_lock):
                 with admission():
                     runtime.verify_container(passive, data)
                 reader = _History(
-                    box, path, data, guard, engine, initial, admission, generation
+                    box,
+                    path,
+                    data,
+                    guard,
+                    engine,
+                    initial,
+                    admission,
+                    generation,
+                    cover,
                 )
                 history = box._GUARDED_PURGE_HISTORY.set(reader)
                 try:
@@ -804,7 +833,10 @@ def sync_and_stop(box, path, ident, engine, check_lock):
                 if passive.start_dispatched and passive.generation is not None:
                     stop(passive.generation)
                 raise
-            return _StoppedPass(engine, stop(generation), immutable, generation, proof)
+            stopped = stop(generation)
+            if cover is not None:
+                cover.recheck(namespace=False)
+            return _StoppedPass(engine, stopped, immutable, generation, proof, cover)
         finally:
             runtime._ACTIVE.reset(marker)
 
@@ -1025,6 +1057,9 @@ def _dispose_verified(
         and type(proof.generation) is disposal._RunningGeneration
         and reviewed.container[2] == proof.generation.started_at
         and reviewed.volume is not None
+        and disposal._project_cover_matches(
+            proof.cover, engine, data, box.container_project(data), reviewed.volume
+        )
         and reviewed.control[1] is False,
         "The guarded purge stopped proof is not bound to this engine.",
     )
@@ -1097,6 +1132,8 @@ def _dispose_verified(
             )
             if expected.container is not None:
                 check_stopped(expected)
+            if expected.volume is not None and proof.cover is not None:
+                proof.cover.recheck(namespace=False)
             check_local()
             check_archives()
 
@@ -1109,6 +1146,8 @@ def _dispose_verified(
                 def spawn():
                     if kind == "container":
                         check_stopped(expected)
+                    if proof.cover is not None:
+                        proof.cover.recheck(namespace=False)
                     check_archives()
                     # Publish stop intent independently of rm completion.
                     # The gate orders only this checked process creation.

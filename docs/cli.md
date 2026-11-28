@@ -1891,6 +1891,11 @@ The whole-home check refuses alternate or unaccounted native stores,
 out-of-project sessions, and staged native reverts. Ordinary in-home
 symlinks are accepted only when their targets are covered by the same
 verified inventory; a link outside the audited home is not followed.
+If the retained project is mounted inside the private home, purge checks the
+exact project bind without opening its contents. It separately verifies that
+the covered location on the original bare home volume stays absent or empty
+through startup, inventory, and removal. Links into the retained bind and
+mounts over native data, configuration, or state are refused.
 
 Do not change the workspace or its storage with direct Podman or filesystem
 commands during guarded purge. Launcher locks serialize oc-box operations;

@@ -514,6 +514,127 @@ class GuardedPurgeInventoryTests(unittest.TestCase):
                     bridge._purge_metadata_signature(value)
                 self.assertEqual(str(error.exception), bridge.PURGE_METADATA_LIMIT)
 
+    def test_project_cover_proves_the_bare_subtree_independently_of_the_project(self):
+        with tempfile.TemporaryDirectory() as name, contextlib.ExitStack() as stack:
+            root = Path(name)
+            parent = root / "volume"
+            bare = parent / "_data"
+            bare.mkdir(parents=True)
+            project = root / "retained"
+            project.mkdir()
+            (project / "retained.sqlite").touch()
+            engine = SimpleNamespace(stack=stack, check_namespace=Mock())
+            reviewed = SimpleNamespace(
+                scope=(None, None, (str(root),)),
+                volume=(
+                    "volume",
+                    guarded_discard._identity(bare),
+                    None,
+                    guarded_discard._identity(parent),
+                ),
+            )
+            parts = ("area", "project")
+
+            def proof():
+                return guarded_discard._ProjectCover(
+                    engine, str(project), reviewed, parts
+                )
+
+            absent = proof()
+            absent.recheck()
+            hidden = bare.joinpath(*parts)
+            hidden.mkdir(parents=True)
+            with self.assertRaises(guarded_discard.Refused):
+                absent.recheck()
+            empty = proof()
+            empty.recheck()
+            data = {"home": "/home/example", "project": str(project)}
+            for directory, expected in (
+                ("/home/example/area/project", True),
+                ("/home/example/area/other", False),
+            ):
+                self.assertEqual(
+                    guarded_discard._project_cover_matches(
+                        empty, engine, data, directory, reviewed.volume
+                    ),
+                    expected,
+                )
+            self.assertEqual(
+                empty.binding,
+                (
+                    *guarded_discard._identity(bare)[:2],
+                    *guarded_discard._identity(project)[:2],
+                ),
+            )
+            engine.check_namespace.assert_called_with(
+                ((str(parent), reviewed.volume[3]), (str(bare), empty.home.stamp))
+            )
+            hidden_store = hidden / "undisclosed"
+            hidden_store.touch()
+            with self.assertRaises(guarded_discard.Refused):
+                empty.recheck()
+            with self.assertRaises(guarded_discard.Refused):
+                proof()
+            hidden_store.unlink()
+            hidden.rmdir()
+            hidden.symlink_to(project, target_is_directory=True)
+            with self.assertRaises(guarded_discard.Refused):
+                proof()
+
+    def test_home_scope_exempts_only_the_verified_retained_project_mount(self):
+        with tempfile.TemporaryDirectory() as name:
+            home = Path(name)
+            project = home / "src" / "project with space"
+            project.mkdir(parents=True)
+            (project / "retain.sqlite").write_bytes(b"SQLite format 3\0")
+            home_info, project_info = home.stat(), project.stat()
+            home_pair = (home_info.st_dev, home_info.st_ino)
+            project_pair = (project_info.st_dev, project_info.st_ino)
+            home_mount = guarded_discard._identity(home)[2]
+            project_mount = home_mount + 1000000
+            project_name = str(project).replace(" ", r"\040")
+            home_line = f"{home_mount} 1 1:1 / {home} rw - ext4 /dev/test rw\n"
+            project_line = (
+                f"{project_mount} {home_mount} 1:1 / {project_name} rw "
+                "- ext4 /dev/test rw\n"
+            )
+            extra = ""
+            real_open = open
+
+            def kernel(path, *args, **kwargs):
+                if path == "/proc/self/mountinfo":
+                    return io.BytesIO((home_line + project_line + extra).encode())
+                if isinstance(path, str) and path.startswith("/proc/self/fdinfo/"):
+                    info = os.fstat(int(path.rsplit("/", 1)[1]))
+                    if (info.st_dev, info.st_ino) == project_pair:
+                        return io.StringIO(f"mnt_id:\t{project_mount}\n")
+                return real_open(path, *args, **kwargs)
+
+            def walk(target=project, binding=(*home_pair, *project_pair)):
+                bridge._purge_home_scope(
+                    home, time.monotonic() + 5, retained=(str(target), list(binding))
+                )
+
+            with patch("builtins.open", side_effect=kernel):
+                with self.assertRaises(bridge.FixedError):
+                    bridge._purge_home_scope(home, time.monotonic() + 5)
+                walk()
+                with self.assertRaises(bridge.FixedError):
+                    walk(binding=(*home_pair, project_pair[0], project_pair[1] + 1))
+                with self.assertRaises(bridge.FixedError):
+                    walk(target=home / ".local" / "share")
+                alias = home / "alias"
+                alias.symlink_to("src/project with space")
+                with self.assertRaises(bridge.FixedError):
+                    walk()
+                alias.unlink()
+                extra = (
+                    f"{project_mount + 1} {project_mount} 1:1 / {project_name}/extra "
+                    "rw - ext4 /dev/test rw\n"
+                )
+                with self.assertRaises(bridge.FixedError):
+                    walk()
+
     def test_whole_home_refuses_unknown_named_and_extensionless_stores_without_opening_them(
         self,
     ):

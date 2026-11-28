@@ -2113,7 +2113,13 @@ omitted stored data, and over-limit histories refuse before removal.
 The whole-home check refuses alternate or unaccounted native stores,
 out-of-project sessions, and staged native reverts.  Ordinary in-home
 symlinks are accepted only when their targets are covered by the same
-verified inventory; a link outside the audited home is not followed.
+verified inventory; a link outside the audited home is not followed.  If
+the retained project is mounted inside the private home, purge checks
+the exact project bind without opening its contents.  It separately
+verifies that the covered location on the original bare home volume
+stays absent or empty through startup, inventory, and removal.  Links
+into the retained bind and mounts over native data, configuration, or
+state are refused.
 
 Do not change the workspace or its storage with direct Podman or
 filesystem commands during guarded purge.  Launcher locks serialize
@@ -5847,20 +5853,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5671
 Node: Commands11651
-Node: Options176487
-Node: Lifecycle and persistence245372
-Node: Distribution images247672
-Node: Sessions and recovery252749
-Node: Devices and host permissions259435
-Node: Resource reports261781
-Node: Configuration and environment263892
-Node: Files275273
-Node: Exit status286183
-Node: Examples287591
-Node: Troubleshooting289730
-Node: Installation and manuals302397
-Node: Authors and license312587
-Node: See also313194
+Node: Options176856
+Node: Lifecycle and persistence245741
+Node: Distribution images248041
+Node: Sessions and recovery253118
+Node: Devices and host permissions259804
+Node: Resource reports262150
+Node: Configuration and environment264261
+Node: Files275642
+Node: Exit status286552
+Node: Examples287960
+Node: Troubleshooting290099
+Node: Installation and manuals302766
+Node: Authors and license312956
+Node: See also313563
 
 End Tag Table
 

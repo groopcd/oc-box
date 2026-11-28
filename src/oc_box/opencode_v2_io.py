@@ -936,7 +936,7 @@ def _source_stat_identity(info):
     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink)
 
 
-def _purge_home_scope(home, deadline):
+def _purge_home_scope(home, deadline, *, retained=None):
     """Prove scope for stock on-disk native stores, not arbitrary backup files."""
     home = os.fspath(home)
     if (
@@ -956,6 +956,8 @@ def _purge_home_scope(home, deadline):
     legacy = {("storage", kind) for kind in legacy_kinds}
     entries, links = {(): (True, None)}, []
     count = link_bytes = 0
+    observation = None
+    project_seen = False
 
     def mount_id(fd):
         with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
@@ -983,7 +985,7 @@ def _purge_home_scope(home, deadline):
             os.close(fd)
 
     def walk(fd, parts, mount):
-        nonlocal count, link_bytes
+        nonlocal count, link_bytes, project_seen
         before = stamp(os.fstat(fd))
         if len(parts) > 64 or mount_id(fd) != mount:
             raise FixedError(PURGE_HOME_SCOPE)
@@ -1008,6 +1010,16 @@ def _purge_home_scope(home, deadline):
                 child = os.open(name, flags, dir_fd=fd)
                 try:
                     info = os.fstat(child)
+                    if location == project:
+                        if (
+                            project_seen
+                            or not stat.S_ISDIR(info.st_mode)
+                            or (mount_id(child), info.st_dev, info.st_ino)
+                            != observation[1]
+                        ):
+                            raise FixedError(PURGE_HOME_SCOPE)
+                        project_seen = True
+                        continue
                     if (
                         mount_id(child) != mount
                         or (location in allowed and not stat.S_ISREG(info.st_mode))
@@ -1098,10 +1110,21 @@ def _purge_home_scope(home, deadline):
         return parent
 
     try:
+        project, check = (
+            _purge_projection()["_retained_project"](home, *retained)
+            if retained is not None
+            else (None, None)
+        )
         fd = open_home()
         try:
             original, mount = stamp(os.fstat(fd)), mount_id(fd)
+            if check is not None:
+                observation = check(os.fstat(fd), mount)
             walk(fd, (), mount)
+            if check is not None and (
+                not project_seen or check(os.fstat(fd), mount) != observation
+            ):
+                raise FixedError(PURGE_HOME_SCOPE)
             for location in links:
                 target = resolve(location)
                 # A physically innocent directory can be a legacy V1 store
@@ -1698,7 +1721,7 @@ def history_source_lease(binary, *, purge_read=False):
     purge_fields = fields | {"digest", "directory", "action", "session"}
     if (
         not isinstance(settings, dict)
-        or (purge_read and set(settings) != purge_fields)
+        or (purge_read and set(settings) - {"retained_project"} != purge_fields)
         or (
             not purge_read
             and (
@@ -1747,6 +1770,14 @@ def history_source_lease(binary, *, purge_read=False):
     release = settings["version"]
     exact = release in HISTORY_SOURCE_24
     inspect_scope = purge_read and settings["action"] == "sessions"
+    scope_options = {}
+    if "retained_project" in settings:
+        if not inspect_scope:
+            raise HistorySourceError("payload")
+        scope_options["retained"] = (
+            settings["directory"],
+            settings["retained_project"],
+        )
     store_inventory = None
     store_transcripts = None
 
@@ -1774,7 +1805,7 @@ def history_source_lease(binary, *, purge_read=False):
 
     database_options = {}
     if inspect_scope:
-        _purge_home_scope(settings["home"], startup_deadline)
+        _purge_home_scope(settings["home"], startup_deadline, **scope_options)
     if exact:
         # A stale or active native registration is not permission to start a
         # second service on the source. Never discover it or read credentials.
@@ -1956,7 +1987,7 @@ def history_source_lease(binary, *, purge_read=False):
                 guards, database, deadline=final_deadline, **database_options
             )
         if inspect_scope:
-            _purge_home_scope(settings["home"], time.monotonic() + 15)
+            _purge_home_scope(settings["home"], time.monotonic() + 15, **scope_options)
         if purge_read:
             print(json.dumps(value, separators=(",", ":")), flush=True)
 

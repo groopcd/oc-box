@@ -859,7 +859,17 @@ class Engine:
         return subprocess.CompletedProcess((), 0, result.stdout.decode("utf-8"), "")
 
     def history_read(
-        self, box, data, guard, reviewed, action, *, admission, generation, session=None
+        self,
+        box,
+        data,
+        guard,
+        reviewed,
+        action,
+        *,
+        admission,
+        generation,
+        session=None,
+        cover=None,
     ):
         """Read one native frame from the reviewed object, under caller admission.
 
@@ -897,6 +907,7 @@ class Engine:
             and reviewed.volume[0] == guard.volume == data["home_volume"]
             and _absolute(directory)
             and _absolute(home)
+            and _project_cover_matches(cover, self, data, directory, reviewed.volume)
             and (
                 action == "sessions"
                 and session is None
@@ -940,6 +951,8 @@ class Engine:
                 == expected_home,
                 "The guarded history source or private home changed.",
             )
+            if action == "sessions" and cover is not None:
+                cover.recheck()
 
         dispatched = False
 
@@ -991,6 +1004,8 @@ class Engine:
             "action": action,
             "session": session,
         }
+        if action == "sessions" and cover is not None:
+            request["retained_project"] = cover.binding
         return self._history_transport(
             arguments, (json.dumps(request) + "\n").encode("utf-8"), gate, verify_result
         )
@@ -1302,6 +1317,136 @@ def _local_volume(volume, base):
         "A named volume uses unverified backing storage.",
     )
     return directory, mount
+
+
+def _project_cover(engine, box, data, reviewed):
+    """Pin the bare private home only for an exact retained bind below it."""
+    directory = box.container_project(data)
+    home = data["home"]
+    if not directory.startswith(home + "/"):
+        return None
+    if __package__:
+        from .purge_projection import retained_project_parts
+    else:
+        from purge_projection import retained_project_parts
+
+    _require(_absolute(home) and _absolute(directory), _ProjectCover._REFUSAL)
+    try:
+        parts = retained_project_parts(home, directory)
+    except ValueError:
+        raise Refused(_ProjectCover._REFUSAL) from None
+    cover = _ProjectCover(
+        engine,
+        data["project"],
+        reviewed,
+        parts,
+    )
+    _require(
+        workspace_identity.matches(
+            data, *workspace_identity.snapshot_fd(cover.project.fd)
+        ),
+        _ProjectCover._REFUSAL,
+    )
+    return cover
+
+
+def _project_cover_matches(cover, engine, data, directory, volume):
+    prefix = data["home"] + "/"
+    if not directory.startswith(prefix):
+        return cover is None
+    return (
+        type(cover) is _ProjectCover
+        and cover.engine is engine
+        and cover.volume == volume
+        and cover.project.path == data["project"]
+        and directory == prefix + "/".join(cover.parts)
+    )
+
+
+class _ProjectCover:
+    _REFUSAL = "The bare private home underneath the retained project could not be verified empty."
+
+    def __init__(self, engine, project, reviewed, parts):
+        self.engine, self.parts = engine, parts
+        self.volume = reviewed.volume
+        name, home, _, self.parent = self.volume
+        self.parent_path = Path(reviewed.scope[2][0]) / name
+        uid = os.geteuid()
+        self.home = workspace_podman._pin(
+            engine.stack,
+            str(self.parent_path / "_data"),
+            uid,
+            owner=uid,
+            directory=True,
+        )
+        self.project = workspace_podman._pin(
+            engine.stack, project, uid, owner=uid, directory=True
+        )
+        _require(parts and self.home.stamp[:3] == home, self._REFUSAL)
+        self.binding = (*self.home.stamp[:2], *self.project.stamp[:2])
+        self.baseline = self._snapshot(namespace=True)
+
+    def _snapshot(self, *, namespace):
+        try:
+            self.home.recheck()
+            self.project.recheck()
+            _exclusive_storage(_mounts(), self.parent_path, self.parent)
+            if namespace:
+                self.engine.check_namespace(
+                    (
+                        (str(self.parent_path), self.parent),
+                        (self.home.path, self.home.stamp),
+                    )
+                )
+            with contextlib.ExitStack() as stack:
+                fd = self.home.fd
+                chain = []
+                missing = None
+                flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                for part in self.parts:
+                    try:
+                        child = os.open(part, os.O_PATH | flags, dir_fd=fd)
+                    except FileNotFoundError:
+                        missing = fd, part
+                        break
+                    stack.callback(os.close, child)
+                    stamp = workspace_uninstall._file_stamp(os.fstat(child))
+                    _require(
+                        stamp[0] == self.home.stamp[0]
+                        and workspace_uninstall._mount_id(child) == self.home.stamp[2],
+                        self._REFUSAL,
+                    )
+                    chain.append((fd, part, child, stamp))
+                    fd = child
+                if missing is None:
+                    readable = os.open(".", os.O_RDONLY | flags, dir_fd=fd)
+                    stack.callback(os.close, readable)
+                    with os.scandir(readable) as listing:
+                        _require(next(listing, None) is None, self._REFUSAL)
+                else:
+                    parent, name = missing
+                    try:
+                        os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise Refused(self._REFUSAL)
+                for parent, name, child, stamp in chain:
+                    _require(
+                        workspace_uninstall._file_stamp(os.fstat(child))
+                        == workspace_uninstall._file_stamp(
+                            os.stat(name, dir_fd=parent, follow_symlinks=False)
+                        )
+                        == stamp,
+                        self._REFUSAL,
+                    )
+                self.home.recheck()
+                return tuple(item[3] for item in chain), missing is not None
+        except OSError:
+            raise Refused(self._REFUSAL) from None
+
+    def recheck(self, *, namespace=True):
+        _require(self._snapshot(namespace=namespace) == self.baseline, self._REFUSAL)
 
 
 def _volume(data, scope, volume, selected, known, *, stale=False):
