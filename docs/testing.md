@@ -140,6 +140,32 @@ bytes. `tests/test_uninstall_tty.py` covers the shared
 controlling-terminal reader and rejection of queued confirmation. Neither
 suite exercises the native removal and re-exec transport.
 
+For history-preserving **plain guarded purge**, the transcript projection
+audit used official stock OpenCode 2.4.0, 2.4.1 and 2.4.2 (upstream
+`44aed4fd1446`, `6f0514052a3c`, `fc31a4853179`) in disposable process-only
+stores. Native import provided the inline rows; a synthetic SQL fixture
+seeded the audited split-prefix/inline-tail layout without running a model
+or tool. Authenticated message list, per-ID GET and export agreed with SQL
+sequence order and ordered assistant content. Both native projections
+stripped the same extra stored part field; the independent guard refused.
+The 2.4.2 guarded path was test-only; the production version gate was not
+changed. No Podman, real workspace or host acceptance is implied.
+
+The bounded proof covers logical text user messages and settled assistant
+text, reasoning and completed text-only tool parts. It does not preserve
+physical split-row timestamps or ordinal numbers. Media, snapshots, other
+message/part forms, unsettled data and ambiguous ownership are refusals.
+The offline regressions include shared omission from both routes, changed
+payload at fixed session identity, and malformed or oversized transcripts.
+
+The independent SQLite inventory and transcript reads use exact `main`
+base-table scans, including the selected-session ownership subquery.
+Healthy covering indices are available in the query-plan fixtures: the
+ordinary plan can use them, while the guarded plan scans the base rows and
+produces the same inline/split transcript digests. The proof requires
+ordinary rowid tables; `NOT INDEXED` alone does not exclude secondary
+indices on `WITHOUT ROWID` layouts. This is not a database integrity check.
+
 A separate disposable rootless Podman 6.2.0/runc VM with signed packages
 verified that a never-started, synthetically fenced container survives an
 incorrect phrase, and that exact approval removes only its stopped container

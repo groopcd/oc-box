@@ -616,6 +616,18 @@ Default purge retains project files and host archive conversations. It attempts 
 
 Before removing the active registry, plain purge also retains its verified archive JSON files and minimal workspace/project provenance privately under @code{~/.local/state/oc-box/retired/ID/} (or the configured state root). These are not active workspaces and do not appear in list/status. They allow a host archive that still names the old controller directory to be imported later. They may contain private conversation content, just like host archives. The explicit @code{--delete-sessions} and @code{--all} variants do not create this recovery copy.
 
+For a runtime-guarded workspace, plain purge is history-preserving only. It requires the original stopped container and private home on the verified local rootless Podman 6.2.0 overlay/SQLite profile. The native runtime must be ready, use the canonical CLI layout, and satisfy the audited OpenCode 2.4.0/2.4.1 quiet-history contract. Device mappings, extra Podman options, and uncertain transitions are not admitted. No runtime is installed and no vault or provider credentials are refreshed.
+
+The guarded path uses one verified Podman store throughout the final history sync and stopped-state check. Only then can it remove the exact container and private home, one at a time, without force. It verifies both absences before retiring the registration intact, including its runtime fence and recovery archives. It removes the matching project marker only after retirement succeeds. A refused sync or stop does not authorize removal; an unverified removal stops the sequence and leaves the active registration and private evidence for inspection. There is no automatic fallback to @code{--discard-guarded}.
+
+Before replacing a host archive, the guarded sync checks that the current native copy still matches its last verified private archive. An edited, moved or unverified copy is not authorized for replacement. JSON booleans and numbers are distinct in that comparison and in native readback after import. Guarded purge also refuses a destination where opening OpenCode could import legacy credentials. Do not edit the selected host archive or its native store during the operation.
+
+The guarded history check compares native session metadata and ordered transcripts against the stored SQLite rows. It verifies text-only user messages, settled assistant text and reasoning, and completed tool calls with text-only output. Attachments, unsettled or unsupported entries, omitted stored data, and over-limit histories refuse before removal.
+
+The whole-home check refuses alternate or unaccounted native stores, out-of-project sessions, and staged native reverts. Ordinary in-home symlinks are accepted only when their targets are covered by the same verified inventory; a link outside the audited home is not followed.
+
+Do not change the workspace or its storage with direct Podman or filesystem commands during guarded purge. Launcher locks serialize oc-box operations; Podman does not offer an atomic compare-and-remove for a volume's filesystem identity.
+
 @code{--delete-sessions} additionally deletes the recorded host archive copies, not an original host conversation imported into oc-box. @code{--all} additionally deletes the entire project directory. Project deletion requires the original directory identity and matching marker; if either belongs to another workspace, @code{--all} is rejected before deleting any history or resources. Extra externally supplied mounts/volumes are not owned resources unless they bear this workspace's ownership label.
 
 For a host-wide review of stale registrations, use:

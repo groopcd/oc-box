@@ -5,7 +5,7 @@ mounted-container, dependency or source-alias proofs must not be filled in
 from Config.Mounts, a container status string, or a lexical source path.
 """
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import json
 import os
@@ -389,6 +389,7 @@ def _capture_pinned(
     command_seconds=_COMMAND_SECONDS,
     stdin=subprocess.DEVNULL,
     detach_terminal=False,
+    spawn_gate=None,
 ):
     """Private transport only; operation allowlists belong to the caller."""
     if type(limit) is not int or not 0 < limit <= _INSPECT:
@@ -397,17 +398,19 @@ def _capture_pinned(
     _remaining(deadline)
     process = None
     try:
-        process = subprocess.Popen(
-            (executable.path, *argv),
-            executable=f"/proc/self/fd/{executable.fd}",
-            pass_fds=(executable.fd,),
-            env=environment,
-            cwd="/",
-            stdin=stdin,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            **({"start_new_session": True} if detach_terminal else {}),
-        )
+        with spawn_gate() if spawn_gate is not None else nullcontext():
+            _remaining(deadline)
+            process = subprocess.Popen(
+                (executable.path, *argv),
+                executable=f"/proc/self/fd/{executable.fd}",
+                pass_fds=(executable.fd,),
+                env=environment,
+                cwd="/",
+                stdin=stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                **({"start_new_session": True} if detach_terminal else {}),
+            )
         output = bytearray()
         fd = process.stdout.fileno()
         os.set_blocking(fd, False)

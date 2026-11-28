@@ -152,6 +152,7 @@ class HistoryWaitTimeout(BoxError):
 
 _TTY_PROGRESS = ContextVar("oc_box_tty_progress", default=())
 _QUIET_SYNC_BINDING = ContextVar("oc_box_quiet_sync_binding", default=None)
+_GUARDED_PURGE_HISTORY = ContextVar("oc_box_guarded_purge_history", default=None)
 
 
 class _QuietSyncBinding:
@@ -1112,6 +1113,14 @@ def run(
                 "The bound history source cannot share another runtime engine."
             )
         if (
+            _GUARDED_PURGE_HISTORY.get() is not None
+            and command
+            and Path(command[0]).name == "podman"
+        ):
+            raise BoxError(
+                "Ambient Podman is not available during guarded purge history."
+            )
+        if (
             guarded
             and guarded.engine_env is not None
             and command
@@ -1336,7 +1345,12 @@ def check_backend(*, env=None, feature="maintenance", local_only=False):
 
 
 def check_resource_controllers(
-    data, *, cgroup_root=Path("/sys/fs/cgroup"), uid=None, engine_env=None
+    data,
+    *,
+    cgroup_root=Path("/sys/fs/cgroup"),
+    uid=None,
+    engine_env=None,
+    bound_info=None,
 ):
     """Check the user manager, not kernel-global controller availability.
 
@@ -1353,15 +1367,17 @@ def check_resource_controllers(
         available = set(service.read_text().split())
     except FileNotFoundError:
         # Non-systemd layouts: ask Podman about its effective controllers.
-        result = podman(
-            *(("--remote=false",) if engine_env is not None else ()),
-            "info",
-            "--format",
-            "{{json .Host.CgroupControllers}}",
-            capture=True,
-            **({"env": engine_env} if engine_env is not None else {}),
-        )
-        controllers = json.loads(result.stdout)
+        query = ("info", "--format", "{{json .Host.CgroupControllers}}")
+        if bound_info is not None:
+            controllers = json.loads(bound_info(*query))
+        else:
+            result = podman(
+                *(("--remote=false",) if engine_env is not None else ()),
+                *query,
+                capture=True,
+                **({"env": engine_env} if engine_env is not None else {}),
+            )
+            controllers = json.loads(result.stdout)
         if not isinstance(controllers, list) or not all(
             isinstance(item, str) for item in controllers
         ):
@@ -2208,6 +2224,9 @@ def private_host_env(path, data):
                 ],
             }
         )
+    purge_history = _GUARDED_PURGE_HISTORY.get()
+    if purge_history is not None:
+        return purge_history.host_environment(path, data, env)
     reader = history_reader.current()
     if reader is not None:
         env = history_reader.assert_host_safe(
@@ -3410,6 +3429,12 @@ def run_v2_history(data, action, **settings):
             error.history_source_read_failed = True
         raise error
 
+    purge_read = _GUARDED_PURGE_HISTORY.get()
+    if purge_read is not None:
+        result = purge_read(data, action, settings)
+        if result.returncode:
+            failed(result, "The sealed guarded history request was refused.")
+        return result
     stream = history_reader.EXPORTS.get()
     if stream is not None:
         result = stream.run(data, action, settings)
@@ -3712,6 +3737,9 @@ def export_container_session(data, ident):
             raise BoxError(
                 "OpenCode 2.x session moved outside this workspace directory."
             )
+        guarded_purge = _GUARDED_PURGE_HISTORY.get()
+        if guarded_purge is not None:
+            guarded_purge.verify_source_projection(ident, exported)
         return exported
     # Podman gives the child a pipe even when host output is a regular file.
     # Spool in-container too to avoid mainline's large-stdout truncation.
@@ -4000,14 +4028,29 @@ def verify_host_archive(path, data, archived):
         private=True,
         timeout=60,
     )
-    _verify_host_projection(path, archived, json.loads(result.stdout))
+    if _GUARDED_PURGE_HISTORY.get() is None:
+        _verify_host_projection(path, archived, json.loads(result.stdout))
+        return
+    # All guarded purge readbacks use the same stricter projection: unchanged
+    # checkpoints, the old copy before replacement, and post-import verification.
+    bridge = opencode_v2_io
+    limit = bridge._PURGE_EXPORT_BODY_BYTES
+    if len(result.stdout) > limit:
+        raise bridge.FixedError(bridge.PURGE_TRANSCRIPT_LIMIT)
+    raw = result.stdout.encode("utf-8")
+    if len(raw) > limit:
+        raise bridge.FixedError(bridge.PURGE_TRANSCRIPT_LIMIT)
+    _verify_host_projection(
+        path, archived, bridge._purge_decode_json(raw), guarded_purge=True
+    )
 
 
-def _verify_host_projection(path, archived, imported):
+def _verify_host_projection(path, archived, imported, *, guarded_purge=False):
     """Compare independent native readback without issuing a writer operation."""
     ident = archived["info"]["id"]
     validate_session_export(imported, ident)
-    source_time = archived["info"].get("time", {})
+    expected, actual = archived["info"], imported["info"]
+    source_time = expected.get("time", {})
     idle = source_time.get("idle")
     # Native import preserves creation/archive/idle times, clips busy/viewed to
     # the idle boundary, and assigns a new updated time. Verify those semantics
@@ -4023,24 +4066,59 @@ def _verify_host_projection(path, archived, imported):
             for key in ("busy", "viewed")
         },
     }
+
+    def fields(info, time, outcome):
+        return {
+            **{
+                key: info.get(key)
+                for key in ("title", "agent", "model", "cost", "tokens")
+            },
+            "time": time,
+            "outcome": outcome,
+        }
+
+    def matches():
+        expected_fields = fields(
+            expected,
+            expected_time,
+            expected.get("outcome") if idle is not None else None,
+        )
+        actual_fields = fields(
+            actual,
+            {key: actual.get("time", {}).get(key) for key in expected_time},
+            actual.get("outcome"),
+        )
+        expected_metadata, actual_metadata = (
+            expected.get("metadata", {}),
+            actual.get("metadata", {}),
+        )
+        if not guarded_purge:
+            return (
+                imported["messages"] == archived["messages"]
+                and actual_metadata == expected_metadata
+                and actual_fields == expected_fields
+            )
+        # Python's recursive equality accepts true == 1 and false == 0.
+        # Commit to bounded, canonical JSON values instead, while still
+        # allowing the native rebinding and timestamp normalization above.
+        bridge = opencode_v2_io
+        try:
+            return (
+                opencode_compat.native(imported)
+                and bridge._purge_transcript_signature(ident, imported["messages"])
+                == bridge._purge_transcript_signature(ident, archived["messages"])
+                and bridge._purge_native_metadata({"metadata": actual_metadata})
+                == bridge._purge_native_metadata({"metadata": expected_metadata})
+                and bridge._purge_metadata_signature(actual_fields)
+                == bridge._purge_metadata_signature(expected_fields)
+            )
+        except bridge.FixedError:
+            return False
+
     if (
-        imported["messages"] != archived["messages"]
-        or imported["info"].get("metadata", {}) != archived["info"].get("metadata", {})
-        or any(
-            imported["info"].get(key) != archived["info"].get(key)
-            for key in ("title", "agent", "model", "cost", "tokens")
-        )
-        or opencode_compat.directory(imported) != str(path.parent / "controller")
-        or any(
-            key in imported["info"]
-            for key in ("parentID", "permissions", "fork", "revert")
-        )
-        or any(
-            imported["info"].get("time", {}).get(key) != value
-            for key, value in expected_time.items()
-        )
-        or imported["info"].get("outcome")
-        != (archived["info"].get("outcome") if idle is not None else None)
+        opencode_compat.directory(imported) != str(path.parent / "controller")
+        or any(key in actual for key in ("parentID", "permissions", "fork", "revert"))
+        or not matches()
     ):
         raise BoxError(
             "Host archive verification failed; history sync remains pending."
@@ -4198,7 +4276,7 @@ def _archive_matches_checkpoint(path, checkpoint, size):
 _HISTORY_ARCHIVE_BUFFER = 4 * 1024 * 1024
 
 
-def _write_history_archive(path, archived, checkpoint):
+def _write_history_archive(path, archived, checkpoint, *, before_replace=None):
     """Return the digest without replacing a verified unchanged private copy."""
     if not isinstance(checkpoint, str):
         return atomic_json(path, archived, checksum=True)
@@ -4214,6 +4292,8 @@ def _write_history_archive(path, archived, checkpoint):
     verified = digest.hexdigest()
     if verified == checkpoint and _archive_matches_checkpoint(path, verified, size):
         return verified
+    if before_replace is not None:
+        before_replace()
     if buffered is None:
         # Bound extra memory even for very large transcripts. Only a changed
         # or damaged oversized archive needs the second encoder pass.
@@ -4352,8 +4432,13 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         report.phase = "source inventory"
     detailed = not lifecycle_output.concise()
     phase = time.monotonic() if detailed else None
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
     if first_overlap is None:
-        state = refresh_sessions(path, data)
+        state = (
+            guarded_purge.inventory(path, data)
+            if guarded_purge is not None
+            else refresh_sessions(path, data)
+        )
         ahead = routes = None
     else:
         if __package__:
@@ -4459,6 +4544,10 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
                 exported
             ) != container_project(data):
                 raise history_overlap_order.OverlapRefusal("source-binding")
+        if guarded_purge is not None and opencode_v2_io.INTERRUPTED in exported:
+            raise BoxError(
+                "Guarded purge cannot discard history omitted by native export."
+            )
         counts["interrupted"] += bool(exported.get(opencode_v2_io.INTERRUPTED))
         if report is not None:
             report.phase = "private archive"
@@ -4469,6 +4558,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         del exported
         target = archives / (archived["info"]["id"] + ".json")
         checkpoint = state.setdefault("synced", {}).get(ident)
+        if guarded_purge is not None:
+            guarded_purge.check_archive(ident, archived, target, checkpoint, state)
         if ahead is not None:
             route = routes[ident]
             if (
@@ -4509,18 +4600,38 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             if detailed:
                 destination_seconds += time.monotonic() - phase
             continue
-        digest = _write_history_archive(target, archived, checkpoint)
+        digest = _write_history_archive(
+            target,
+            archived,
+            checkpoint,
+            **(
+                {
+                    "before_replace": lambda: guarded_purge.attest_replacement(
+                        ident, target, checkpoint
+                    )
+                }
+                if guarded_purge is not None and checkpoint is not None
+                else {}
+            ),
+        )
         if detailed:
             now = time.monotonic()
             archive_seconds += now - phase
             phase = now
         if checkpoint == digest:
+            if guarded_purge is not None:
+                # The checkpoint is only a write optimization, not authority
+                # to remove the source when the native host copy is gone/stale.
+                verify_host_archive(path, data, archived)
+                guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
             counts["unchanged"] += 1
             continue
         if report is not None:
             report.phase = "host archive replacement"
         if ident in state.get("host_sessions", {}):
-            if opencode_compat.native(archived):
+            if guarded_purge is not None:
+                guarded_purge.attest_delete(ident, archived["info"]["id"])
+            elif opencode_compat.native(archived):
                 guard_host_archive_children(path, data, archived["info"]["id"])
             # Mainline import appends new messages but does not update existing
             # parts or metadata. Replace only this namespaced archive copy.
@@ -4533,6 +4644,7 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
                 capture=True,
                 check=False,
                 timeout=60,
+                **({"private": True} if guarded_purge is not None else {}),
             )
         run(
             host_command(data, "--pure", "import", str(target)),
@@ -4540,6 +4652,7 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             cwd=path.parent / "controller",
             capture=True,
             timeout=60,
+            **({"private": True} if guarded_purge is not None else {}),
         )
         if opencode_compat.native(archived):
             if report is not None:
@@ -4550,6 +4663,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         state["synced"][ident] = digest
         state.setdefault("host_sessions", {})[ident] = archived["info"]["id"]
         atomic_json(session_file(path), state)
+        if guarded_purge is not None:
+            guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
         counts["updated"] += 1
         if detailed:
             destination_seconds += time.monotonic() - phase
@@ -5873,7 +5988,21 @@ def retain_archive_provenance(path, data):
         print(f"Private archive recovery provenance retained at {retired}.")
 
 
+_GUARDED_PURGE_RESELECT = (
+    "This workspace requires the exact guarded purge path. No resources were "
+    "removed. Reselect it with 'oc-box purge --workspace WORKSPACE_ID'."
+)
+
+
 def purge(path, data, args):
+    # This legacy removal path is only for unguarded workspaces. In particular
+    # a caller must never use it after a successful guarded history read.
+    if (
+        runtime_safeguard.current() is not None
+        or runtime_safeguard.load(sys.modules[__name__], path) is not None
+        or runtime_safeguard.entrypoint_migration.durable_registry(data)
+    ):
+        raise BoxError(_GUARDED_PURGE_RESELECT)
     if not data.get("restore_incomplete") or args.all or args.delete_sessions:
         try:
             dependencies.require("history")
@@ -5898,11 +6027,8 @@ def purge(path, data, args):
             + data["id"]
             + "' to retain project files and host history."
         )
-    guarded = runtime_safeguard.current()
-    if guarded:
-        check_guarded_exec_environment(data, guarded.engine_env)
     if not data.get("restore_incomplete") or args.all or args.delete_sessions:
-        release = guarded.record.version if guarded else detect_opencode_release()
+        release = detect_opencode_release()
         if opencode_compat.major(release) != opencode_compat.major(
             data.get("opencode_version", "1.0.0")
         ):
@@ -5921,12 +6047,7 @@ def purge(path, data, args):
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
     try:
-        if guarded:
-            guarded.begin(sys.modules[__name__], data)
-            guarded.start(sys.modules[__name__], data)
-            runtime_safeguard.verify_container(sys.modules[__name__], data)
-            sync_sessions(path, data)
-        elif (
+        if (
             not (args.delete_sessions or args.all)
             and not data.get("restore_incomplete")
             and inspect_owned(data)
@@ -7313,6 +7434,21 @@ def _main_command(args, argv):
     web_attach_only = False
     stop_selection = None
     stop_v2 = False
+    purge_selection = None
+    if args.command == "purge":
+        purge_selection = find_workspace(args.project, args.workspace)
+        purge_path, selected = purge_selection
+        if selected and runtime_safeguard.load(sys.modules[__name__], purge_path):
+            # The separately locked route never queries an ambient engine or
+            # reuses the ordinary label-wide purge.
+            if __package__:
+                from . import guarded_purge
+            else:
+                import guarded_purge
+
+            return guarded_purge.purge(
+                sys.modules[__name__], purge_path, selected, args
+            )
     if args.command == "stop":
         stop_selection = find_workspace(args.project, args.workspace)
         _, selected = stop_selection
@@ -7353,6 +7489,8 @@ def _main_command(args, argv):
         if web_selection is not None
         else stop_selection
         if stop_selection is not None
+        else purge_selection
+        if purge_selection is not None
         else find_workspace(
             args.project, args.workspace, allow_identity_change=args.command == "repair"
         )
@@ -7628,6 +7766,8 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         credentials_open = True
 
     if guard:
+        if args.command == "purge":
+            raise BoxError(_GUARDED_PURGE_RESELECT)
         launch_context.enter_context(
             runtime_safeguard.admit(
                 sys.modules[__name__],
