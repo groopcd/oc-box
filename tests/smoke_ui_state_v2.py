@@ -422,14 +422,19 @@ class Client(PreferencesClient):
             return
         self._closed = True
         try:
-            if self.process.poll() is None:
+            result = self.process.poll()
+            if result is None:
                 self.control(self.native, "exit")
-                self.wait(
-                    lambda: self.process.poll() is not None,
-                    "native public app.exit",
-                    timeout=8,
-                )
-            require(self.process.wait(timeout=5) == 0, "native-client-clean-exit")
+                deadline = time.monotonic() + 8
+                # The child exit is the result; a readiness check would race
+                # a separate liveness poll.
+                while result is None:
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0, "native-client-exit-timeout")
+                    result = self.process.poll()
+                    if result is None:
+                        self.drain(min(0.05, remaining))
+            require(result == 0, "native-client-clean-exit")
         finally:
             try:
                 if self.process.poll() is None:
