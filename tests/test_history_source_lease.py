@@ -60,6 +60,17 @@ SCHEMAS_24 = (
     "time_compacting INTEGER, time_busy INTEGER, time_idle INTEGER, "
     "resume_attempts INTEGER NOT NULL DEFAULT 0)",
 )
+SCHEMAS_242 = (
+    "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)",
+    "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, "
+    "name TEXT, icon_url TEXT, icon_url_override TEXT, icon_color TEXT, "
+    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, "
+    "time_initialized INTEGER, time_active INTEGER NOT NULL DEFAULT 0, "
+    "time_archived INTEGER, sandboxes TEXT NOT NULL, commands TEXT)",
+    "CREATE TABLE worktree (project_id TEXT NOT NULL, directory TEXT NOT NULL, "
+    "strategy TEXT, time_created INTEGER NOT NULL, PRIMARY KEY (project_id,directory))",
+)
+SYNTHETIC_MIGRATIONS = tuple(f"00000000000000_synthetic_{i:02}" for i in range(64))
 
 
 EMPTY_METADATA = bridge._purge_metadata_signature(None)[0]
@@ -1315,28 +1326,48 @@ class Database24Tests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="history-source-24-")
         self.addCleanup(temporary.cleanup)
         self.database = Path(temporary.name) / "source.db"
+        self.project = Path(temporary.name) / "project"
+        self.project.mkdir()
         self.guards = {**vars(history_reader), "_check_system_config": Mock()}
+        digest = hashlib.sha256(
+            "".join(ident + "\n" for ident in SYNTHETIC_MIGRATIONS).encode()
+        )
+        scope = patch.object(
+            bridge, "_HISTORY_SOURCE_242_MIGRATIONS", digest.hexdigest()
+        )
+        scope.start()
+        self.addCleanup(scope.stop)
 
     def create(self):
         self.database.unlink(missing_ok=True)
         with contextlib.closing(sqlite3.connect(self.database)) as connection:
-            for schema in SCHEMAS_24:
+            for schema in SCHEMAS_24 + SCHEMAS_242:
                 connection.execute(schema)
+            connection.executemany(
+                "INSERT INTO migration VALUES (?,1)",
+                ((ident,) for ident in SYNTHETIC_MIGRATIONS),
+            )
+            connection.commit()
 
-    def update(self, statement):
+    def update(self, statement, params=()):
         with (
             contextlib.closing(sqlite3.connect(self.database)) as connection,
             connection,
         ):
-            connection.execute(statement)
+            connection.execute(statement, params)
 
     def check(self, version="2.4.0", **options):
         return bridge.history_source_database(
-            self.guards, self.database, version=version, **options
+            self.guards,
+            self.database,
+            version=version,
+            project=str(self.project),
+            **options,
         )
 
     def test_exact_profiles_and_empty_durable_state(self):
-        self.assertEqual(bridge.HISTORY_SOURCE_24, {"2.4.0", "2.4.1"})
+        self.assertEqual(bridge.HISTORY_SOURCE_24, {"2.4.0", "2.4.1", "2.4.2"})
+        self.assertEqual(bridge.HISTORY_SOURCE_SCRATCH_RELEASES, {"2.4.0", "2.4.1"})
         self.create()
         self.update("INSERT INTO session_v2 (id,time_idle,time_busy) VALUES ('s',2,1)")
         before = self.database.read_bytes()
@@ -1344,6 +1375,52 @@ class Database24Tests(unittest.TestCase):
             with self.subTest(release=release):
                 self.assertIsNone(self.check(release))
         self.assertEqual(self.database.read_bytes(), before)
+
+    def test_242_push_state_in_wal_is_a_refusal_before_and_after_admission(self):
+        self.create()
+        self.update("INSERT INTO kv VALUES ('push;unrelated','{}',1,1)")
+        self.assertIsNone(self.check("2.4.2", preflight=True))
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("INSERT INTO kv VALUES ('push:sent:synthetic','{}',1,1)")
+            writer.commit()
+            for preflight in (True, False):
+                with (
+                    self.subTest(preflight=preflight),
+                    self.assertRaisesRegex(bridge.HistorySourceError, "^push-state$"),
+                ):
+                    self.check("2.4.2", preflight=preflight)
+            self.assertEqual(writer.execute("SELECT COUNT(*) FROM kv").fetchone(), (2,))
+
+    def test_242_sweep_must_not_see_an_unbound_canonical_checkout(self):
+        self.create()
+        insert = (
+            "INSERT INTO project (id,worktree,time_created,time_updated,time_archived,"
+            "sandboxes) VALUES (?,?,1,1,?,'[]')"
+        )
+        self.update(insert, ("bound", str(self.project), None))
+        self.update(insert, ("global", "/synthetic/other", None))
+        self.update(insert, ("archived", "/synthetic/other", 2))
+        self.assertIsNone(self.check("2.4.2", preflight=True))
+        self.update(insert, ("foreign", "/synthetic/other", None))
+        before = self.database.read_bytes()
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+            self.check("2.4.2", preflight=True)
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_242_incomplete_migration_cannot_add_unchecked_projects(self):
+        self.create()
+        self.update("CREATE TABLE session (id TEXT PRIMARY KEY)")
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^migration-state$"):
+            self.check("2.4.2", preflight=True)
+        self.update(
+            "INSERT INTO kv VALUES ('migration.v1-v2','{\"phase\":\"completed\"}',1,1)"
+        )
+        self.assertIsNone(self.check("2.4.2", preflight=True))
+        self.update("UPDATE migration SET id = id || char(0) || 'unrecognized'")
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^migration-state$"):
+            self.check("2.4.2", preflight=True)
 
     def test_r24_default_guard_never_treats_durable_work_as_quiet(self):
         cases = (
@@ -1658,7 +1735,7 @@ class LeaseTests(unittest.TestCase):
             popen.assert_not_called()
 
     def test_exact_read_client_uses_only_bound_engine_and_private_stdin(self):
-        data = {**DATA, "opencode_version": "2.4.1", "project": "/synthetic/project"}
+        data = {**DATA, "opencode_version": "2.4.2", "project": "/synthetic/project"}
         child = self.child()
         token = service.LIFECYCLE_LOCK.set(object())
         self.addCleanup(service.LIFECYCLE_LOCK.reset, token)
@@ -1840,9 +1917,9 @@ class LeaseTests(unittest.TestCase):
             popen.assert_not_called()
 
     def test_r24_selection_is_exact_explicit_locked_and_pinned(self):
-        data = {**DATA, "opencode_version": "2.4.1"}
+        data = {**DATA, "opencode_version": "2.4.2"}
         with patch.object(service.subprocess, "Popen") as popen:
-            for version in (None, "2.4.0", "2.4.1", "2.4.2", "2.4.1+modified"):
+            for version in ("2.4.0", "2.4.1", "2.4.2"):
                 for stopped in (False, 1):
                     with service.history_source(
                         self.box,
@@ -1850,15 +1927,28 @@ class LeaseTests(unittest.TestCase):
                         stopped_source=stopped,
                     ) as selected:
                         self.assertIsNone(selected)
-            with service.history_source(
-                self.box, {**data, "opencode_version": "2.4.2"}, stopped_source=True
-            ) as selected:
-                self.assertIsNone(selected)
+            for version in (None, "2.4.3", "2.4.2+modified"):
+                with service.history_source(
+                    self.box, {**data, "opencode_version": version}, stopped_source=True
+                ) as selected:
+                    self.assertIsNone(selected)
             with self.assertRaisesRegex(BoxError, "source-not-stopped"):
                 with service.history_source(self.box, data, stopped_source=True):
                     self.fail("An unlocked source must not start.")
             token = service.LIFECYCLE_LOCK.set(object())
             try:
+                # The exact serial source does not qualify scratch or scoped
+                # engine admission; reject before any worker receives inputs.
+                for options in (
+                    {"scratch_binding": {"version": "2.4.2", "home": data["home"]}},
+                    {"engine_spawn": Mock()},
+                    {"spawn_admission": Mock()},
+                ):
+                    with self.assertRaisesRegex(BoxError, "scratch-unverified"):
+                        with service.history_source(
+                            self.box, data, stopped_source=True, **options
+                        ):
+                            self.fail("A scoped 2.4.2 source must not start.")
                 with self.assertRaisesRegex(BoxError, r"\(source\)"):
                     with service.history_source(
                         self.box,
@@ -1887,9 +1977,10 @@ if trailing:
 sys.exit(int(status))
 """
         self.box.captured_output = lambda **_: tempfile.TemporaryFile()
+        self.box.container_project = lambda _: "/synthetic/project"
         token = service.LIFECYCLE_LOCK.set(object())
         self.addCleanup(service.LIFECYCLE_LOCK.reset, token)
-        data = {**DATA, "opencode_version": "2.4.0"}
+        data = {**DATA, "opencode_version": "2.4.2"}
         for response, trailing, code, expected in (
             ({"endpoint": ENDPOINT}, "", 0, None),
             ({"endpoint": ENDPOINT}, "private-sentinel", 0, "cleanup-failed"),
@@ -1897,6 +1988,7 @@ sys.exit(int(status))
             ({"fallback": "queued-work"}, "private-sentinel", 0, "cleanup-failed"),
             ({"fallback": "queued-work"}, "", 2, "cleanup-failed"),
             ({"fallback": "schedule-present"}, "", 0, "startup-response"),
+            ({"fallback": "push-state"}, "", 0, "startup-response"),
         ):
             with self.subTest(expected=expected):
                 command = self.box.ContainerCommand(

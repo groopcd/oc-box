@@ -408,9 +408,11 @@ class HistorySource:
                 "version": self.data["opencode_version"],
                 "home": self.data["home"],
             }
+            if settings["version"] == "2.4.2":
+                settings["project"] = self.box.container_project(self.data)
             if self._scratch_binding is not None:
                 if (
-                    not self.exact
+                    settings["version"] not in bridge.HISTORY_SOURCE_SCRATCH_RELEASES
                     or type(self._scratch_binding) is not dict
                     or self._scratch_binding.get("home") != settings["home"]
                     or self._scratch_binding.get("version") != settings["version"]
@@ -683,18 +685,19 @@ def history_source(
 
     live = live_connection()
     version = data.get("opencode_version")
+    scoped = any(
+        option is not None
+        for option in (scratch_binding, engine_spawn, spawn_admission)
+    )
     if (
         live is not None
         or history_reader.current() is not None
         or history_recovery.FENCE.get() is not None
         or type(version) is not str
         or version not in opencode_v2_io.HISTORY_SOURCE_SUPPORTED
+        or (scoped and version not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES)
     ):
-        if (
-            scratch_binding is not None
-            or engine_spawn is not None
-            or spawn_admission is not None
-        ):
+        if scoped:
             raise box.BoxError(
                 "Private history source lease failed (scratch-unverified)."
             )
@@ -705,11 +708,7 @@ def history_source(
         if stopped_source is not True or (
             safeguard is not None and safeguard.current() is not None
         ):
-            if (
-                scratch_binding is not None
-                or engine_spawn is not None
-                or spawn_admission is not None
-            ):
+            if scoped:
                 raise box.BoxError(
                     "Private history source lease failed (scratch-unverified)."
                 )

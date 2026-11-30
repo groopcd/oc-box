@@ -206,6 +206,56 @@ class SessionSyncTests(unittest.TestCase):
             else:
                 self.assertIn("verification did not finish", errors.getvalue())
 
+    def test_manual_source_state_refusal_requires_inspection_in_both_output_modes(self):
+        release = "2.4.2"
+        data = {**self.data, "ready": True, "opencode_version": release}
+        binding = SimpleNamespace(
+            container="a" * 64, start_requested=True, start_verified=True
+        )
+        args = SimpleNamespace(
+            command="sync", _opencode_release=release, import_session=None
+        )
+        for reason in ("project-state", "migration-state", "push-state"):
+            for verbose in (False, True):
+                error = workspace_service.HistorySource(box, data).fail(reason)
+                with (
+                    self.subTest(reason=reason, diagnostic=verbose),
+                    lifecycle_output.invocation(
+                        "sync", self.root / "state", verbose=verbose
+                    ),
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                    patch.dict(
+                        os.environ,
+                        {"OC_BOX_STATE_HOME": str(self.root / "state")},
+                        clear=True,
+                    ),
+                    patch.object(box, "check_private_output"),
+                    patch.object(
+                        box, "loading_stage", return_value=contextlib.nullcontext()
+                    ),
+                    patch.object(
+                        box, "_capture_quiet_sync_binding", return_value=binding
+                    ),
+                    patch.object(box, "start_container"),
+                    patch.object(box, "prepare_runtime"),
+                    patch.object(box, "_verify_quiet_sync_source"),
+                    patch.object(box, "_stop_quiet_sync_source") as stop,
+                    patch.object(
+                        workspace_service, "history_source", side_effect=error
+                    ),
+                    patch.object(box, "sync_sessions") as sync,
+                    self.assertRaises(box.BoxError) as raised,
+                ):
+                    box.launch_environment(self.path, data, args)
+                stop.assert_called_once_with({**data, "container": binding.container})
+                sync.assert_not_called()
+                self.assertIs(raised.exception, error)
+                self.assertTrue(error.history_outcome_reported)
+                (line,) = stderr.getvalue().splitlines()
+                self.assertIn(f"private history source refused ({reason})", line)
+                self.assertIn("Inspect the native state before retrying.", line)
+                self.assertNotIn("'oc-box sync", line)
+
     def test_concise_outcome_waits_for_native_verification_source_and_final_stop(self):
         cases = {
             "live": ("start", "History synced.", None),
@@ -1692,10 +1742,11 @@ class SessionSyncTests(unittest.TestCase):
     def test_quiet_24_manual_sync_pins_proven_stopped_source_and_verifies_final_stop(
         self,
     ):
-        data = {**self.data, "ready": True, "opencode_version": "2.4.1"}
+        release = "2.4.2"
+        data = {**self.data, "ready": True, "opencode_version": release}
         box.atomic_json(self.path, data)
         args = SimpleNamespace(
-            command="sync", _opencode_release="2.4.1", import_session=None
+            command="sync", _opencode_release=release, import_session=None
         )
         ident = "a" * 64
         stopped = {

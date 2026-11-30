@@ -856,7 +856,10 @@ def refresh_credentials(binary, entries):
                 )
 
 
-HISTORY_SOURCE_24 = frozenset(("2.4.0", "2.4.1"))
+# Ordinary serial admission does not widen either guarded profile.
+HISTORY_SOURCE_SCRATCH_RELEASES = frozenset(("2.4.0", "2.4.1"))
+HISTORY_SOURCE_PURGE_RELEASES = frozenset(("2.4.0", "2.4.1"))
+HISTORY_SOURCE_24 = frozenset(("2.4.0", "2.4.1", "2.4.2"))
 PURGE_INVENTORY_SCOPE = "oc-box.private-home-v2/3"
 PURGE_INVENTORY_LIMIT = 10000
 _PURGE_METADATA_ROW_BYTES = 64 * 1024
@@ -872,6 +875,10 @@ _PURGE_TRANSCRIPT_PARTS = 20000
 _PURGE_HOME_ENTRY_LIMIT = 100000
 _PURGE_HOME_LINK_BYTES = 16 * 1024 * 1024
 HISTORY_SOURCE_SUPPORTED = HISTORY_SOURCE_24 | {"2.3.0"}
+# Sorted, newline-terminated IDs from stock 2.4.2's 64 native SQL migrations.
+_HISTORY_SOURCE_242_MIGRATIONS = (
+    "8f8c35cabeb6bf03da9a818c7f0bfbcdb6deff336abb32637bd0393393c082eb"
+)
 HISTORY_SOURCE_MAX_PAYLOAD = 131072
 HISTORY_SOURCE_MARKER = "oc-box-history-source: "
 HISTORY_SOURCE_FALLBACKS = frozenset(
@@ -906,6 +913,9 @@ HISTORY_SOURCE_ERRORS = frozenset(
         "execution-present",
         "execution-schema",
         "video-state",
+        "push-state",
+        "project-state",
+        "migration-state",
         "machine-schema",
         "machine-state",
         "blob-state",
@@ -1251,6 +1261,96 @@ def _history_source_24_queue_known(connection):
         raise HistorySourceError("queue-metadata")
 
 
+def _check_history_source_242_scope(guards, connection, project):
+    """Keep unconditional native startup sweeps inside the verified project."""
+    try:
+        guards["_table_schema"](
+            connection,
+            "migration",
+            {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
+            "job-schema",
+        )
+    except guards["Refusal"]:
+        raise HistorySourceError("migration-state") from None
+    migrations = connection.execute(
+        "SELECT CASE WHEN typeof(id)='text' THEN substr(CAST(id AS BLOB),1,81) END "
+        "FROM migration ORDER BY id COLLATE BINARY LIMIT 65"
+    ).fetchall()
+    if (
+        len(migrations) != 64
+        or any(
+            type(ident) is not bytes
+            or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
+            for (ident,) in migrations
+        )
+        or hashlib.sha256(
+            b"".join(ident + b"\n" for (ident,) in migrations)
+        ).hexdigest()
+        != _HISTORY_SOURCE_242_MIGRATIONS
+    ):
+        raise HistorySourceError("migration-state")
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
+        ).fetchone()
+        and not connection.execute(
+            "SELECT 1 FROM kv WHERE key='migration.v1-v2' AND CASE "
+            "WHEN typeof(kv.value)='text' AND length(CAST(kv.value AS BLOB)) <= 256 "
+            "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
+            "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END"
+        ).fetchone()
+    ):
+        raise HistorySourceError("migration-state")
+    try:
+        guards["_table_schema"](
+            connection,
+            "project",
+            {
+                "id": ("TEXT", None, True),
+                "worktree": ("TEXT", True, False),
+                "vcs": ("TEXT", False, False),
+                "name": ("TEXT", False, False),
+                "icon_url": ("TEXT", False, False),
+                "icon_url_override": ("TEXT", False, False),
+                "icon_color": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+                "time_initialized": ("INTEGER", False, False),
+                "time_active": ("INTEGER", True, False),
+                "time_archived": ("INTEGER", False, False),
+                "sandboxes": ("TEXT", True, False),
+                "commands": ("TEXT", False, False),
+            },
+            "job-schema",
+        )
+        guards["_table_schema"](
+            connection,
+            "worktree",
+            {
+                "project_id": ("TEXT", True, True),
+                "directory": ("TEXT", True, True),
+                "strategy": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+            },
+            "job-schema",
+        )
+        # Only the existing immutable project bind can witness a canonical
+        # checkout. Don't follow paths from SQLite or infer safety from age.
+        if project is None or not stat.S_ISDIR(
+            os.stat(project, follow_symlinks=False).st_mode
+        ):
+            raise HistorySourceError("project-state")
+    except (guards["Refusal"], OSError):
+        raise HistorySourceError("project-state") from None
+    if connection.execute(
+        "SELECT 1 FROM project WHERE time_archived IS NULL AND ("
+        "typeof(id) != 'text' OR (id COLLATE BINARY != 'global' AND "
+        "(typeof(worktree) != 'text' OR worktree COLLATE BINARY != ?))) LIMIT 1",
+        (project,),
+    ).fetchone():
+        raise HistorySourceError("project-state")
+
+
 def history_source_database(
     guards,
     database,
@@ -1260,6 +1360,7 @@ def history_source_database(
     expected=None,
     preflight=False,
     purge_inventory=None,
+    project=None,
 ):
     """Read execution metadata only; never initialize, migrate or edit a store.
 
@@ -1444,6 +1545,18 @@ def history_source_database(
                 # This validates all known jobs, and refuses unknown kinds,
                 # malformed recovery metadata and legacy jobs outright.
                 guards["_check_jobs"](connection, deadline)
+                # 2.4.2 installs push watchers even for unregistered stdio
+                # servers. Refuse persisted settings, devices, bells and sent
+                # records without reading their values or opting out to legacy.
+                if (
+                    version == "2.4.2"
+                    and connection.execute(
+                        "SELECT 1 FROM kv WHERE key >= 'push:' AND key < 'push;' LIMIT 1"
+                    ).fetchone()
+                ):
+                    raise HistorySourceError("push-state")
+                if version == "2.4.2":
+                    _check_history_source_242_scope(guards, connection, project)
             jobs = connection.execute('SELECT 1 FROM "job" LIMIT 1').fetchone() or (
                 connection.execute(
                     "SELECT 1 FROM kv WHERE key LIKE 'job.background/%' LIMIT 1"
@@ -1720,6 +1833,23 @@ def history_source_lease(binary, *, purge_read=False):
     fields = {"guards", "version", "home"}
     purge_fields = fields | {"digest", "directory", "action", "session"}
     if (
+        not purge_read
+        and isinstance(settings, dict)
+        and settings.get("version") == "2.4.2"
+    ):
+        fields.add("project")
+        project = settings.get("project")
+        if (
+            type(project) is not str
+            or not project.startswith("/")
+            or project.startswith("//")
+            or project == "/"
+            or os.path.normpath(project) != project
+            or len(os.fsencode(project)) > 4096
+            or any(char in project for char in "\0\r\n")
+        ):
+            raise HistorySourceError("payload")
+    if (
         not isinstance(settings, dict)
         or (purge_read and set(settings) - {"retained_project"} != purge_fields)
         or (
@@ -1739,7 +1869,7 @@ def history_source_lease(binary, *, purge_read=False):
     ):
         raise HistorySourceError("payload")
     if purge_read and (
-        settings["version"] not in HISTORY_SOURCE_24
+        settings["version"] not in HISTORY_SOURCE_PURGE_RELEASES
         or type(settings["digest"]) is not str
         or not re.fullmatch(r"[a-f0-9]{64}", settings["digest"])
         or type(settings["directory"]) is not str
@@ -1756,7 +1886,7 @@ def history_source_lease(binary, *, purge_read=False):
     ):
         raise HistorySourceError("payload")
     if "scratch_binding" in settings and (
-        settings["version"] not in HISTORY_SOURCE_24
+        settings["version"] not in HISTORY_SOURCE_SCRATCH_RELEASES
         or type(settings["scratch_binding"]) is not dict
         or settings["scratch_binding"].get("version") != settings["version"]
         or settings["scratch_binding"].get("home") != settings["home"]
@@ -1820,6 +1950,8 @@ def history_source_lease(binary, *, purge_read=False):
             database_options = {"version": release, "expected": expected}
             if purge_read:
                 database_options["purge_inventory"] = capture_inventory
+            elif release == "2.4.2":
+                database_options["project"] = project
         except guards["Refusal"] as error:
             raise HistorySourceError(error.category) from None
         except OSError:

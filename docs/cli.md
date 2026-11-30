@@ -817,7 +817,7 @@ to replay an uncertain pass. The optimized source has a ten-minute active-lease
 budget with separate bounded startup/cleanup; verified per-session progress is
 retained if a later operation fails.
 
-On stock native 2.4.0 and 2.4.1, the reusable source requires a previously
+On stock native 2.4.0, 2.4.1, and 2.4.2, the reusable source requires a previously
 ready workspace whose original container was positively observed stopped
 before this invocation started it. The launcher binds the same immutable
 container ID and local engine before startup and keeps that binding through
@@ -826,7 +826,11 @@ checks the exact native process. Positively identified pre-start ineligibility
 can keep the previous ordinary path after clean helper exit; an unverified
 store, native startup or cleanup failure cannot. Runtime-guarded workspaces
 do not use this optimization. This does not bypass ordinary preparation for
-`sync` without `--persisted`.
+`sync` without `--persisted`. On 2.4.2, admission also checks the stock
+migration journal and refuses pending V1 migration or persisted push state.
+Every active non-global project's canonical checkout must be the existing
+verified project bind, so native startup cannot sweep an unrelated checkout.
+Project, migration, or push-state refusals require inspection before retrying.
 
 This optimization does not apply to existing owners or post-stop recovery
 readers, and does not change their readiness/stop guarantees. Destination

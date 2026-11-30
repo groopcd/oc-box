@@ -4458,7 +4458,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         binding = _QUIET_SYNC_BINDING.get()
         if (
             type(first_overlap) is not history_overlap_transaction.FirstPass
-            or data.get("opencode_version") not in opencode_v2_io.HISTORY_SOURCE_24
+            or data.get("opencode_version")
+            not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES
             or source_mode != "private-endpoint"
             or history_reader.current() is not None
             or history_recovery.FENCE.get() is not None
@@ -4786,12 +4787,19 @@ _HISTORY_PHASES = frozenset(
         "verified checkpoint write",
     )
 )
+_HISTORY_SOURCE_INSPECT_FIRST = ("project-state", "migration-state", "push-state")
 
 
 def _report_history_result(report, *, recovered, error):
     """Emit the final archive outcome after required cleanup."""
     concise = lifecycle_output.concise()
     reason = report.reason
+    source_refusal = getattr(error, "history_source_category", None)
+    inspect_source = (
+        report.manual
+        and not report.recovery_attempted
+        and source_refusal in _HISTORY_SOURCE_INSPECT_FIRST
+    )
     interruption = " Interrupted work may be incomplete." if report.interrupted else ""
     if reason == "cleanup-unverified":
         level, outcome = "error", "failure"
@@ -4822,7 +4830,6 @@ def _report_history_result(report, *, recovered, error):
         status = "History partially synced" if report.verified else "History not synced"
         detail = _HISTORY_FAILURE_DETAILS.get(reason, "verification did not finish")
         guidance = interruption
-        source_refusal = getattr(error, "history_source_category", None)
         quiet_refused = (
             reason == "sync-failed"
             and report.manual
@@ -4843,10 +4850,14 @@ def _report_history_result(report, *, recovered, error):
                 "independently verify the destination before any retry."
             )
         elif quiet_refused:
+            next_step = (
+                "Inspect the native state before retrying."
+                if inspect_source
+                else "For a compatible stopped workspace, use 'oc-box sync --persisted'."
+            )
             message = (
                 f"{status}: the private history source refused ({source_refusal}). "
-                "Container data retained; standalone export was not retried. "
-                "For a compatible stopped workspace, use 'oc-box sync --persisted'."
+                f"Container data retained; standalone export was not retried. {next_step}"
             )
         elif reason == "pending" and report.manual:
             if report.recovery_attempted:
@@ -4902,8 +4913,10 @@ def _report_history_result(report, *, recovered, error):
         reason=reason,
         outcome=outcome,
     )
-    if concise or (
-        report.manual and not report.recovery_attempted and reason == "pending"
+    if (
+        concise
+        or inspect_source
+        or (report.manual and not report.recovery_attempted and reason == "pending")
     ):
         if error is not None:
             error.history_outcome_reported = True
@@ -5196,7 +5209,8 @@ def _bind_first_history_sync(path, data):
         or _QUIET_SYNC_BINDING.get() is not None
         or _history_overlap_engine_conflict()
         or workspace_service.live_connection() is not None
-        or data.get("opencode_version") not in opencode_v2_io.HISTORY_SOURCE_24
+        or data.get("opencode_version")
+        not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES
         or data.get("ready") is not True
         or data.get("podman_args")
         or data.get("devices")
@@ -5618,7 +5632,14 @@ def launch_environment(
             history_started
             and not concise
             and _first_history is None
-            and not (report.manual and report.reason == "pending")
+            and not (
+                report.manual
+                and (
+                    report.reason == "pending"
+                    or getattr(exc, "history_source_category", None)
+                    in _HISTORY_SOURCE_INSPECT_FIRST
+                )
+            )
         ):
             startup_output.line(
                 "oc-box: Container data retained. Retry with 'oc-box sync'.",
