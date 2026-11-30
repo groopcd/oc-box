@@ -465,6 +465,58 @@ class HostBackupTests(unittest.TestCase):
                 self.assertEqual(len(received), imports)
                 self.assertEqual(len(exported), exports)
 
+    def test_native_space_epoch_must_be_only_initial_record_and_remain_stable(self):
+        stage = self.root / "space-bootstrap"
+        stage.mkdir()
+        db = stage / "opencode.db"
+        initial = ("", "epoch", "01234567-89ab-4cde-8fed-0123456789ab", 0)
+        changed = ("", "epoch", "01234567-89ab-4cde-8fed-0123456789ac", 0)
+        with contextlib.closing(sqlite3.connect(db)) as sql:
+            sql.execute(
+                'CREATE TABLE "space" (space TEXT NOT NULL, key TEXT NOT NULL, '
+                "value TEXT, revision INTEGER NOT NULL, PRIMARY KEY (space,key))"
+            )
+        db.chmod(0o600)
+
+        def place(rows):
+            with contextlib.closing(sqlite3.connect(db)) as sql, sql:
+                sql.execute('DELETE FROM "space"')
+                sql.executemany('INSERT INTO "space" VALUES (?,?,?,?)', rows)
+
+        empty, _ = native_auth._fresh_database(db, stage)
+        place((initial,))
+        expected, _ = native_auth._fresh_database(db, stage)
+        store, data = native_auth._fresh_database(
+            db, stage, expected_store=expected, read=True
+        )
+        self.assertEqual(store, expected)
+        self.assertEqual(data, db.read_bytes())
+        with self.assertRaises(native_auth.NativeAuthError):
+            native_auth._fresh_database(db, stage, expected_store=empty)
+
+        invalid = {
+            "user space": (("client", *initial[1:]),),
+            "other key": ((initial[0], "other", *initial[2:]),),
+            "malformed value": ((*initial[:2], "not-a-native-epoch", 0),),
+            "other revision": ((*initial[:3], 1),),
+            "extra row": (initial, ("client", "setting", "unrelated", 1)),
+        }
+        for case, rows in invalid.items():
+            with self.subTest(case=case):
+                place(rows)
+                with self.assertRaises(native_auth.NativeAuthError):
+                    native_auth._fresh_database(db, stage)
+        for rows in ((), (changed,)):
+            place(rows)
+            with self.assertRaises(native_auth.NativeAuthError):
+                native_auth._fresh_database(db, stage, expected_store=expected)
+
+        place((initial,))
+        with contextlib.closing(sqlite3.connect(db)) as sql:
+            sql.execute('ALTER TABLE "space" ADD COLUMN unrecognized TEXT')
+        with self.assertRaises(native_auth.NativeAuthError):
+            native_auth._fresh_database(db, stage)
+
     def test_native_database_publication_cannot_move_to_a_replaced_parent(self):
         with self.profile(self.target):
             root = payload.destinations()[payload.OPENCODE_AUTH]

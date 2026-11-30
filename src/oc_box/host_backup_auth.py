@@ -42,6 +42,9 @@ _V2_VERSION = re.compile(
     rb"(?:opencode )?v?(2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\n"
 )
 _TABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_SPACE_EPOCH = re.compile(
+    r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
+)
 _VALUE_FIELDS = {
     "key": frozenset(("type", "key")),
     "oauth": frozenset(("type", "methodID", "access", "refresh", "expires")),
@@ -508,7 +511,41 @@ def _sidecars(db):
     )
 
 
-def _fresh_database(db, stage, credentials=0, *, expected_schema=None, read=False):
+def _initial_space_epoch(database):
+    """Recognize only the native store's initial global epoch, never Space data."""
+    if database.execute('SELECT 1 FROM "space" LIMIT 1').fetchone() is None:
+        return None
+    try:
+        history_reader._table_schema(
+            database,
+            "space",
+            {
+                "space": ("TEXT", True, True),
+                "key": ("TEXT", True, True),
+                "value": ("TEXT", False, False),
+                "revision": ("INTEGER", True, False),
+            },
+            "job-schema",
+        )
+    except history_reader.Refusal:
+        _fail("native-operation")
+    rows = database.execute(
+        "SELECT CASE WHEN typeof(space)='text' AND space COLLATE BINARY='' "
+        "AND typeof(key)='text' AND key COLLATE BINARY='epoch' "
+        "AND typeof(revision)='integer' AND revision=0 "
+        "AND typeof(value)='text' AND length(CAST(value AS BLOB))=36 THEN value END "
+        'FROM "space" LIMIT 2'
+    ).fetchall()
+    if (
+        len(rows) != 1
+        or not isinstance(rows[0][0], str)
+        or not _SPACE_EPOCH.fullmatch(rows[0][0])
+    ):
+        _fail("native-operation")
+    return rows[0][0]
+
+
+def _fresh_database(db, stage, credentials=0, *, expected_store=None, read=False):
     """Read only a quiescent scratch database; reject any saved work."""
     if _sidecars(db) or db.parent.resolve(strict=True) != db.parent:
         _fail("native-operation")
@@ -543,10 +580,11 @@ def _fresh_database(db, stage, credentials=0, *, expected_schema=None, read=Fals
             if (
                 not schema
                 or len(schema) > _MAX_SCHEMA_OBJECTS
-                or (expected_schema is not None and schema != expected_schema)
+                or (expected_store is not None and schema != expected_store[0])
             ):
                 _fail("native-operation")
             seen_credentials = 0
+            epoch = None
             for kind, name, _, definition in schema:
                 # The verified native scratch store only needs ordinary tables
                 # and indexes, not triggers, views or virtual tables.
@@ -568,6 +606,8 @@ def _fresh_database(db, stage, credentials=0, *, expected_schema=None, read=Fals
                             'SELECT 1 FROM "credential" LIMIT ?', (credentials + 1,)
                         ).fetchall()
                     )
+                elif name == "space":
+                    epoch = _initial_space_epoch(database)
                 elif name == "project":
                     # The native importer registers its empty config directory.
                     # Allow only that inert scratch record, not project commands.
@@ -583,7 +623,9 @@ def _fresh_database(db, stage, credentials=0, *, expected_schema=None, read=Fals
                     # Includes schedules, automations, jobs, KV and history,
                     # even when future native versions add new table names.
                     _fail("native-operation")
-            if seen_credentials != credentials:
+            if seen_credentials != credentials or (
+                expected_store is not None and epoch != expected_store[1]
+            ):
                 _fail("native-operation")
         result = source.read(MAX_DATABASE + 1) if read else None
         if (
@@ -600,7 +642,7 @@ def _fresh_database(db, stage, credentials=0, *, expected_schema=None, read=Fals
             or _sidecars(db)
         ):
             _fail("native-operation")
-        return schema, result
+        return (schema, epoch), result
 
 
 def _stage_database(stage, binary, rows, canonical, version):
@@ -618,11 +660,11 @@ def _stage_database(stage, binary, rows, canonical, version):
             _fail("native-operation")
         if _decoded(native.call("auth", "export", "--standalone"))[0]:
             _fail("native-operation")
-        schema, _ = _fresh_database(db, stage)
+        store, _ = _fresh_database(db, stage)
         native.call("auth", "import", "--standalone", payload=canonical, limit=1024)
         # A later standalone command can start a scheduler again. Recheck
         # emptiness and the fresh schema before asking native to re-export.
-        _fresh_database(db, stage, len(rows), expected_schema=schema)
+        _fresh_database(db, stage, len(rows), expected_store=store)
         verified = _decoded(native.call("auth", "export", "--standalone"))[0]
         key = lambda row: row["id"]
         if validate_native_export(
@@ -632,7 +674,7 @@ def _stage_database(stage, binary, rows, canonical, version):
         ):
             _fail("native-operation")
         _, contents = _fresh_database(
-            db, stage, len(rows), expected_schema=schema, read=True
+            db, stage, len(rows), expected_store=store, read=True
         )
         return detected, contents
     except NativeAuthError as error:
