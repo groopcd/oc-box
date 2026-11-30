@@ -875,10 +875,6 @@ _PURGE_TRANSCRIPT_PARTS = 20000
 _PURGE_HOME_ENTRY_LIMIT = 100000
 _PURGE_HOME_LINK_BYTES = 16 * 1024 * 1024
 HISTORY_SOURCE_SUPPORTED = HISTORY_SOURCE_24 | {"2.3.0"}
-# Sorted, newline-terminated IDs from stock 2.4.2's 64 native SQL migrations.
-_HISTORY_SOURCE_242_MIGRATIONS = (
-    "8f8c35cabeb6bf03da9a818c7f0bfbcdb6deff336abb32637bd0393393c082eb"
-)
 HISTORY_SOURCE_MAX_PAYLOAD = 131072
 HISTORY_SOURCE_MARKER = "oc-box-history-source: "
 HISTORY_SOURCE_FALLBACKS = frozenset(
@@ -1237,120 +1233,6 @@ def _history_source_24_paths(guards, database, deadline):
 _SOURCE_ABSENT = object()
 
 
-def _history_source_24_queue_known(connection):
-    # Only the audited persisted user/queue envelope can opt out to legacy
-    # sync. Refuse orphaned, unknown, oversized, or malformed rows instead.
-    # Validate in SQLite without returning or logging any payload.
-    if connection.execute(
-        "SELECT 1 FROM session_inbox AS i LEFT JOIN session_v2 AS s "
-        "ON s.id=i.session_id WHERE s.id IS NULL "
-        "OR i.type != 'user' OR i.delivery != 'queue' "
-        "OR typeof(i.id) != 'text' OR typeof(i.session_id) != 'text' "
-        "OR substr(i.id,1,3) != 'msg' OR length(i.id) NOT BETWEEN 4 AND 256 "
-        "OR i.id GLOB '*[^A-Za-z0-9_-]*' "
-        "OR substr(i.session_id,1,3) != 'ses' "
-        "OR length(i.session_id) NOT BETWEEN 4 AND 256 "
-        "OR i.session_id GLOB '*[^A-Za-z0-9_-]*' "
-        "OR typeof(i.enqueued_seq) != 'integer' OR i.enqueued_seq < 0 "
-        "OR typeof(i.time_created) != 'integer' OR i.time_created < 0 "
-        "OR CASE WHEN typeof(i.payload) = 'text' "
-        "AND length(CAST(i.payload AS BLOB)) <= 1048576 AND json_valid(i.payload) "
-        "THEN json_type(i.payload,'$.text') IS NOT 'text' "
-        "OR (SELECT count(*) FROM json_each(i.payload)) != 1 ELSE 1 END LIMIT 1"
-    ).fetchone():
-        raise HistorySourceError("queue-metadata")
-
-
-def _check_history_source_242_scope(guards, connection, project):
-    """Keep unconditional native startup sweeps inside the verified project."""
-    try:
-        guards["_table_schema"](
-            connection,
-            "migration",
-            {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
-            "job-schema",
-        )
-    except guards["Refusal"]:
-        raise HistorySourceError("migration-state") from None
-    migrations = connection.execute(
-        "SELECT CASE WHEN typeof(id)='text' THEN substr(CAST(id AS BLOB),1,81) END "
-        "FROM migration ORDER BY id COLLATE BINARY LIMIT 65"
-    ).fetchall()
-    if (
-        len(migrations) != 64
-        or any(
-            type(ident) is not bytes
-            or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
-            for (ident,) in migrations
-        )
-        or hashlib.sha256(
-            b"".join(ident + b"\n" for (ident,) in migrations)
-        ).hexdigest()
-        != _HISTORY_SOURCE_242_MIGRATIONS
-    ):
-        raise HistorySourceError("migration-state")
-    if (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
-        ).fetchone()
-        and not connection.execute(
-            "SELECT 1 FROM kv WHERE key='migration.v1-v2' AND CASE "
-            "WHEN typeof(kv.value)='text' AND length(CAST(kv.value AS BLOB)) <= 256 "
-            "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
-            "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END"
-        ).fetchone()
-    ):
-        raise HistorySourceError("migration-state")
-    try:
-        guards["_table_schema"](
-            connection,
-            "project",
-            {
-                "id": ("TEXT", None, True),
-                "worktree": ("TEXT", True, False),
-                "vcs": ("TEXT", False, False),
-                "name": ("TEXT", False, False),
-                "icon_url": ("TEXT", False, False),
-                "icon_url_override": ("TEXT", False, False),
-                "icon_color": ("TEXT", False, False),
-                "time_created": ("INTEGER", True, False),
-                "time_updated": ("INTEGER", True, False),
-                "time_initialized": ("INTEGER", False, False),
-                "time_active": ("INTEGER", True, False),
-                "time_archived": ("INTEGER", False, False),
-                "sandboxes": ("TEXT", True, False),
-                "commands": ("TEXT", False, False),
-            },
-            "job-schema",
-        )
-        guards["_table_schema"](
-            connection,
-            "worktree",
-            {
-                "project_id": ("TEXT", True, True),
-                "directory": ("TEXT", True, True),
-                "strategy": ("TEXT", False, False),
-                "time_created": ("INTEGER", True, False),
-            },
-            "job-schema",
-        )
-        # Only the existing immutable project bind can witness a canonical
-        # checkout. Don't follow paths from SQLite or infer safety from age.
-        if project is None or not stat.S_ISDIR(
-            os.stat(project, follow_symlinks=False).st_mode
-        ):
-            raise HistorySourceError("project-state")
-    except (guards["Refusal"], OSError):
-        raise HistorySourceError("project-state") from None
-    if connection.execute(
-        "SELECT 1 FROM project WHERE time_archived IS NULL AND ("
-        "typeof(id) != 'text' OR (id COLLATE BINARY != 'global' AND "
-        "(typeof(worktree) != 'text' OR worktree COLLATE BINARY != ?))) LIMIT 1",
-        (project,),
-    ).fetchone():
-        raise HistorySourceError("project-state")
-
-
 def history_source_database(
     guards,
     database,
@@ -1545,18 +1427,10 @@ def history_source_database(
                 # This validates all known jobs, and refuses unknown kinds,
                 # malformed recovery metadata and legacy jobs outright.
                 guards["_check_jobs"](connection, deadline)
-                # 2.4.2 installs push watchers even for unregistered stdio
-                # servers. Refuse persisted settings, devices, bells and sent
-                # records without reading their values or opting out to legacy.
-                if (
-                    version == "2.4.2"
-                    and connection.execute(
-                        "SELECT 1 FROM kv WHERE key >= 'push:' AND key < 'push;' LIMIT 1"
-                    ).fetchone()
-                ):
-                    raise HistorySourceError("push-state")
                 if version == "2.4.2":
-                    _check_history_source_242_scope(guards, connection, project)
+                    refusal = guards["_history_source_242_refusal"](connection, project)
+                    if refusal is not None:
+                        raise HistorySourceError(refusal)
             jobs = connection.execute('SELECT 1 FROM "job" LIMIT 1').fetchone() or (
                 connection.execute(
                     "SELECT 1 FROM kv WHERE key LIKE 'job.background/%' LIMIT 1"
@@ -1578,8 +1452,12 @@ def history_source_database(
                 if exact or not jobs
                 else None
             )
-            if exact and queued:
-                _history_source_24_queue_known(connection)
+            if (
+                exact
+                and queued
+                and not guards["_history_source_24_queue_known"](connection)
+            ):
+                raise HistorySourceError("queue-metadata")
             claim = (
                 "SELECT 1 FROM session_v2 WHERE time_suspended IS NOT NULL "
                 "OR time_compacting IS NOT NULL "

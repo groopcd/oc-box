@@ -1333,7 +1333,7 @@ class Database24Tests(unittest.TestCase):
             "".join(ident + "\n" for ident in SYNTHETIC_MIGRATIONS).encode()
         )
         scope = patch.object(
-            bridge, "_HISTORY_SOURCE_242_MIGRATIONS", digest.hexdigest()
+            history_reader, "_HISTORY_SOURCE_242_MIGRATIONS", digest.hexdigest()
         )
         scope.start()
         self.addCleanup(scope.stop)

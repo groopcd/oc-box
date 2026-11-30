@@ -8,6 +8,7 @@ It is also copied verbatim to ``python -c``; keep module imports stdlib-only.
 
 import contextlib
 import contextvars
+import hashlib
 import json
 import math
 import os
@@ -166,6 +167,135 @@ def _table_schema(connection, name, expected, category):
         for key, (kind, required, primary) in expected.items()
     ):
         raise Refusal(category)
+
+
+def _history_source_24_queue_known(connection):
+    # Only the audited persisted user/queue envelope can opt out to standalone
+    # sync. Refuse orphaned, unknown, oversized, or malformed rows instead.
+    # Validate in SQLite without returning or logging any payload.
+    return (
+        connection.execute(
+            "SELECT 1 FROM session_inbox AS i LEFT JOIN session_v2 AS s "
+            "ON s.id=i.session_id WHERE s.id IS NULL "
+            "OR i.type != 'user' OR i.delivery != 'queue' "
+            "OR typeof(i.id) != 'text' OR typeof(i.session_id) != 'text' "
+            "OR substr(i.id,1,3) != 'msg' OR length(i.id) NOT BETWEEN 4 AND 256 "
+            "OR i.id GLOB '*[^A-Za-z0-9_-]*' "
+            "OR substr(i.session_id,1,3) != 'ses' "
+            "OR length(i.session_id) NOT BETWEEN 4 AND 256 "
+            "OR i.session_id GLOB '*[^A-Za-z0-9_-]*' "
+            "OR typeof(i.enqueued_seq) != 'integer' OR i.enqueued_seq < 0 "
+            "OR typeof(i.time_created) != 'integer' OR i.time_created < 0 "
+            "OR CASE WHEN typeof(i.payload) = 'text' "
+            "AND length(CAST(i.payload AS BLOB)) <= 1048576 AND json_valid(i.payload) "
+            "THEN json_type(i.payload,'$.text') IS NOT 'text' "
+            "OR (SELECT count(*) FROM json_each(i.payload)) != 1 ELSE 1 END LIMIT 1"
+        ).fetchone()
+        is None
+    )
+
+
+# Sorted, newline-terminated IDs from stock 2.4.2's 64 native SQL migrations.
+_HISTORY_SOURCE_242_MIGRATIONS = (
+    "8f8c35cabeb6bf03da9a818c7f0bfbcdb6deff336abb32637bd0393393c082eb"
+)
+
+
+def _history_source_242_refusal(connection, project):
+    """Return a lease-only refusal category using the stdin-supplied guards."""
+    # Stock 2.4.2 starts push watchers even for an unregistered stdio server.
+    # Refuse persisted settings, devices, bells and sent records without
+    # reading their values or opting out to standalone.
+    if connection.execute(
+        "SELECT 1 FROM kv WHERE key >= 'push:' AND key < 'push;' LIMIT 1"
+    ).fetchone():
+        return "push-state"
+    try:
+        _table_schema(
+            connection,
+            "migration",
+            {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
+            "job-schema",
+        )
+    except Refusal:
+        return "migration-state"
+    migrations = connection.execute(
+        "SELECT CASE WHEN typeof(id)='text' THEN substr(CAST(id AS BLOB),1,81) END "
+        "FROM migration ORDER BY id COLLATE BINARY LIMIT 65"
+    ).fetchall()
+    if (
+        len(migrations) != 64
+        or any(
+            type(ident) is not bytes
+            or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
+            for (ident,) in migrations
+        )
+        or hashlib.sha256(
+            b"".join(ident + b"\n" for (ident,) in migrations)
+        ).hexdigest()
+        != _HISTORY_SOURCE_242_MIGRATIONS
+    ):
+        return "migration-state"
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
+        ).fetchone()
+        and not connection.execute(
+            "SELECT 1 FROM kv WHERE key='migration.v1-v2' AND CASE "
+            "WHEN typeof(kv.value)='text' AND length(CAST(kv.value AS BLOB)) <= 256 "
+            "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
+            "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END"
+        ).fetchone()
+    ):
+        return "migration-state"
+    try:
+        _table_schema(
+            connection,
+            "project",
+            {
+                "id": ("TEXT", None, True),
+                "worktree": ("TEXT", True, False),
+                "vcs": ("TEXT", False, False),
+                "name": ("TEXT", False, False),
+                "icon_url": ("TEXT", False, False),
+                "icon_url_override": ("TEXT", False, False),
+                "icon_color": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+                "time_initialized": ("INTEGER", False, False),
+                "time_active": ("INTEGER", True, False),
+                "time_archived": ("INTEGER", False, False),
+                "sandboxes": ("TEXT", True, False),
+                "commands": ("TEXT", False, False),
+            },
+            "job-schema",
+        )
+        _table_schema(
+            connection,
+            "worktree",
+            {
+                "project_id": ("TEXT", True, True),
+                "directory": ("TEXT", True, True),
+                "strategy": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+            },
+            "job-schema",
+        )
+        # Only the existing immutable project bind can witness a canonical
+        # checkout. Don't follow paths from SQLite or infer safety from age.
+        if project is None or not stat.S_ISDIR(
+            os.stat(project, follow_symlinks=False).st_mode
+        ):
+            return "project-state"
+    except (Refusal, OSError):
+        return "project-state"
+    if connection.execute(
+        "SELECT 1 FROM project WHERE time_archived IS NULL AND ("
+        "typeof(id) != 'text' OR (id COLLATE BINARY != 'global' AND "
+        "(typeof(worktree) != 'text' OR worktree COLLATE BINARY != ?))) LIMIT 1",
+        (project,),
+    ).fetchone():
+        return "project-state"
 
 
 def _check_scheduler(connection, profile):
