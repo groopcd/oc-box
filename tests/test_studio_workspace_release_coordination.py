@@ -1,6 +1,7 @@
 """Offline custody tests with real direct processes and synthetic owner objects."""
 
 from contextlib import contextmanager, ExitStack, suppress
+from copy import copy
 from dataclasses import replace
 from hashlib import sha256
 import os
@@ -167,6 +168,7 @@ def _mock_repeat(mode):
     run.outcome = run.retirement = None
     source._selected = SimpleNamespace(session=root)
     run.state = source._state = SimpleNamespace(
+        _chat=object(),
         _chat_ready=lambda: True,
         _selected_session=source._selected,
     )
@@ -299,7 +301,31 @@ def _repeat(fd, commands, notices, deadline, mode):
         assert os.waitpid(pid, 0) == (pid, 0)
     run, root, checks = _mock_repeat(mode)
     try:
-        result = receiver.receive(run, root)
+        receipt = receiver.receive(run, root)
+        if mode == "changed-after-receive":
+            run.state._chat = object()
+        for forged in (
+            release.ReceivedWorkspaceRelease(),
+            copy(receipt),
+            _projection(),
+        ):
+            try:
+                release._consume_repeat(forged, run, root)
+            except _REFUSAL:
+                continue
+            raise AssertionError("an unissued receipt was consumed")
+        # A fork can copy process memory, but it cannot take the issuer's
+        # receipt. Its refusal does not consume the actual receiver's copy.
+        if mode == "clean":
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    release._consume_repeat(receipt, run, root)
+                except _REFUSAL:
+                    os._exit(0)
+                os._exit(1)
+            assert os.waitpid(pid, 0) == (pid, 0)
+        result = release._consume_repeat(receipt, run, root)
     except _REFUSAL:
         os.write(notices, b"e")
     else:
@@ -309,9 +335,14 @@ def _repeat(fd, commands, notices, deadline, mode):
             and result.primary.history_sha256 == _projection()["history_sha256"]
         )
         assert result.primary.provider_receipt_sha256s == tuple(_PROVIDERS)
-        assert result.primary.generation_sha256 == _digest(_OLD[0]) and len(checks) == 2
-        assert result.repeat_generation_sha256 == _digest(_NEW[0])
-        assert result.repeat_started_at_sha256 == _digest(_NEW[1])
+        assert result.primary.generation_sha256 == _digest(_OLD[0]) and len(checks) == 3
+        assert result.epoch == (_digest(_NEW[0]), _digest(_NEW[1]))
+        try:
+            release._consume_repeat(receipt, run, root)
+        except _REFUSAL:
+            pass
+        else:
+            raise AssertionError("issued receipt consumed twice")
         os.write(notices, b"r")
     try:
         receiver.receive(run, root)
@@ -505,6 +536,7 @@ class WorkspaceReleaseTests(unittest.TestCase):
             "old-start",
             "generation-shift",
             "binding-shift",
+            "changed-after-receive",
             "descendant-request",
         ):
             with self.subTest(mode=mode), ExitStack() as stack:
@@ -514,7 +546,11 @@ class WorkspaceReleaseTests(unittest.TestCase):
                 repeat, _, notices = stack.enter_context(
                     self.launch(relay.repeat_fd(), "repeat", mode)
                 )
-                if mode in ("generation-shift", "binding-shift"):
+                if mode in (
+                    "generation-shift",
+                    "binding-shift",
+                    "changed-after-receive",
+                ):
                     relay.deliver(repeat)  # Wire delivery is not evidence of use.
                 else:
                     with self.assertRaises(_REFUSAL):

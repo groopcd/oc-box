@@ -226,8 +226,27 @@ class ProviderSequence:
             "fixture-provider-plan-unverified",
         )
         roles = tuple(stage.role for stage in witness._plan)
-        before = ()
-        if roles == _REPEAT:
+        if roles == _REPEAT and witness._repeat_release is not None:
+            profile = provider_role_wire.profile("repeat")
+            (stage,) = witness._plan
+            _require(
+                browser == "brave"
+                and primary is None
+                and witness._repeat_release.primary.scope.admission_sha256
+                == admission_sha256
+                and witness._root == profile.root
+                and (stage.origin, stage.prompt, stage.reply)
+                == ("chat", profile.transcript[-1][1], profile.reply),
+                "fixture-provider-repeat-scope-unverified",
+            )
+            # Old provider receipts and native rows are continuity evidence,
+            # never input for this fixed role's HTTP messages or reply.
+            plans = (
+                RequestPlan(
+                    profile.role, profile.root, profile.transcript, profile.reply
+                ),
+            )
+        elif roles == _REPEAT:
             _require(
                 browser == "brave"
                 and type(primary) is ProviderSequence
@@ -242,13 +261,14 @@ class ProviderSequence:
                 and primary._witness._repeat_claimed,
                 "fixture-provider-repeat-scope-unverified",
             )
-            before = primary._witness._plan
+            plans = _request_plans(witness._root, witness._plan, primary._witness._plan)
         else:
             _require(
                 roles == _PRIMARY and primary is None,
                 "fixture-provider-plan-unverified",
             )
-        self._plans = _request_plans(witness._root, witness._plan, before)
+            plans = _request_plans(witness._root, witness._plan)
+        self._plans = plans
         self._witness, self._browser, self._admission_sha = (
             witness,
             browser,

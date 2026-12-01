@@ -133,7 +133,9 @@ class EventCases(unittest.TestCase):
             _STOCK.check_enqueue("msg_not_native_generated", _item(_STOCK))
 
     def test_event_requires_armed_fresh_root_directory_sequence_and_id(self):
-        prior = witness._Retained((), (), frozenset({"evt_synthetic_8"}), 10)
+        prior = witness._Retained(
+            (), (), frozenset({witness._digest("evt_synthetic_8")}), 10
+        )
         for change in (
             "before-arm",
             "native-id-reuse",
@@ -223,7 +225,7 @@ def _serial():
     serial._source, serial._lease = object(), object()
     serial._run = SimpleNamespace(_workspace_only=False)
     serial._receipts, serial._flags = {}, set()
-    serial._retained = None
+    serial._retained = serial._repeat_release = None
     serial._failed = serial._busy = serial._repeat_claimed = False
     return serial
 
@@ -779,7 +781,7 @@ class WorkspaceRepeatCases(unittest.TestCase):
         retained = self.primary._retained = witness._Retained(
             (project, project, "synthetic-project-id", 1),
             (witness.sessions._revision({"text": row_text}),),
-            original_event_ids,
+            frozenset(map(witness._digest, original_event_ids)),
             4,
         )
         for attempt in (_CHAT, _STOCK):
@@ -810,6 +812,10 @@ class WorkspaceRepeatCases(unittest.TestCase):
         self.assertEqual(projection["history_count"], 1)
         self.assertEqual(projection["event_sequence"], 4)
         self.assertEqual(len(projection["event_id_sha256s"]), 6)
+        self.assertEqual(
+            projection["event_id_sha256s"],
+            sorted(map(witness._digest, original_event_ids)),
+        )
         self.assertEqual(set(projection["receipts"]), {_CHAT.role, _STOCK.role})
         for revision in (
             replace(retained, scope=("other evidence",)),

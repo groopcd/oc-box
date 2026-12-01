@@ -7,8 +7,8 @@ After both Send channels retire, the primary child publishes from the actual
 closed witness and installed result. The exercise collects that packet and
 reaps the same primary before loaning the repeat fd. The repeat foreground
 requests it from the bound parent only after its own live scope is established.
-The received digests are comparison material: the existing repeat observer and
-provider do not accept this projection in place of their in-process inputs.
+The repeat observer consumes a process-local receipt once, then independently
+compares the received digests with native readback before arming.
 """
 
 from contextlib import contextmanager, suppress
@@ -22,6 +22,7 @@ import socket
 import struct
 from threading import current_thread, main_thread
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from . import send_coordination as send
 
@@ -51,6 +52,7 @@ _MAX_SECONDS = 35 * 60
 _SCOPE = "workspace-release-scope-unverified"
 _WIRE = "workspace-release-channel-unverified"
 _REAP = "workspace-release-primary-reap-unverified"
+_ISSUED = WeakKeyDictionary()
 
 
 class WorkspaceReleaseRefused(ValueError):
@@ -118,13 +120,10 @@ class _PrimaryProjection:
     provider_receipt_sha256s: tuple[str, str]
 
 
-@dataclass(frozen=True, slots=True, repr=False)
 class ReceivedWorkspaceRelease:
-    """Local comparison data bound to the exact repeat epoch at receipt."""
+    """Opaque one-use receipt. Only the authenticated child can enroll it."""
 
-    primary: _PrimaryProjection
-    repeat_generation_sha256: str
-    repeat_started_at_sha256: str
+    __slots__ = ("__weakref__",)
 
 
 def _record(scope, projection, providers):
@@ -587,7 +586,16 @@ def _repeat_binding(run, root, scope):
         and scope._matches(lease.identity, root),
         _SCOPE,
     )
-    return owner, source, lease, state, profile, source._coordinator, lease.identity
+    return (
+        owner,
+        source,
+        lease,
+        state,
+        profile,
+        state._chat,
+        source._coordinator,
+        lease.identity,
+    )
 
 
 def _same_binding(before, after):
@@ -603,10 +611,56 @@ def _live_repeat(run, root, scope, deadline):
     return before
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _RepeatRelease:
+    child: object
+    run: object
+    root: str
+    bound: tuple
+    epoch: tuple[str, str]
+    primary: _PrimaryProjection
+
+    def _matches(self, binding):
+        identity = binding[-1]
+        return _same_binding(self.bound, binding) and self.epoch == (
+            _digest(identity.generation),
+            _digest(identity.started_at),
+        )
+
+    def current(self):
+        """Check the local binding without starting another native observation."""
+        try:
+            self.child._owned()
+            self.child._current()
+            return self.child._scope is self.primary.scope and self._matches(
+                _repeat_binding(self.run, self.root, self.primary.scope)
+            )
+        except Exception:
+            return False
+
+
+def _consume_repeat(receipt, run, root):
+    with _fixed_errors():
+        _require(type(receipt) is ReceivedWorkspaceRelease, _SCOPE)
+        claim = _ISSUED.pop(receipt, None)
+        _require(
+            claim is not None
+            and type(claim.child) is RepeatReleaseChild
+            and claim.run is run
+            and claim.root == root
+            and claim.current(),
+            _SCOPE,
+        )
+        current = _live_repeat(run, root, claim.primary.scope, claim.child._deadline)
+        _require(claim._matches(current) and claim.current(), _SCOPE)
+        return claim
+
+
 class RepeatReleaseChild(_ReleaseChild):
     """Receive once on the current repeat owner, before any repeat gesture."""
 
     def receive(self, run, root):
+        _require(type(self) is RepeatReleaseChild, _SCOPE)
         with self._use():
             bound = _live_repeat(run, root, self._scope, self._deadline)
             identity = bound[-1]
@@ -616,12 +670,10 @@ class RepeatReleaseChild(_ReleaseChild):
             data = _read_one(self._sock, self._parent, self._current, self._deadline)
             received = _projection(data, self._scope)
             _different(_epoch(received), epoch)
+            claim = _RepeatRelease(self, run, root, bound, epoch, received)
             current = _live_repeat(run, root, self._scope, self._deadline)
-            _require(
-                _same_binding(bound, current)
-                and epoch
-                == (_digest(current[-1].generation), _digest(current[-1].started_at)),
-                _SCOPE,
-            )
-            self._current()
-            return ReceivedWorkspaceRelease(received, *epoch)
+            _require(claim._matches(current) and claim.current(), _SCOPE)
+        # Publish only after the inherited endpoint has also closed.
+        receipt = ReceivedWorkspaceRelease()
+        _ISSUED[receipt] = claim
+        return receipt

@@ -244,6 +244,31 @@ class PreparedReceiptCases(unittest.TestCase):
             self.series.reserve("primary_original_open_code")
         self.assertTrue(self.series._failed)
 
+    def test_in_process_repeat_keeps_the_verified_primary_plan(self):
+        primary = self.series
+        primary._receipts = [
+            receipts.ProviderReceipt(stage.role, "a" * 64)
+            for stage in primary._witness._plan
+        ]
+        primary._witness._repeat_claimed = True
+        primary._witness._retained = object()
+        repeat = object.__new__(native.PreparedSendWitness)
+        repeat._plan, repeat._root = (_REPEAT,), _ROOT
+        repeat._retained, repeat._repeat_release = primary._witness._retained, None
+        repeat._live = lambda: True
+        repeat._run = SimpleNamespace(owner=object())
+        repeat._lease = SimpleNamespace(identity=_owner_identity())
+        repeat._busy, repeat._receipts = False, {}
+        series = receipts.ProviderSequence(
+            repeat, browser="brave", admission_sha256=_ADMISSION, primary=primary
+        )
+        self.assertEqual(
+            series.reserve("repeat").plan.transcript,
+            receipts._request_plans(_ROOT, (_REPEAT,), (_CHAT, _ORIGINAL))[
+                0
+            ].transcript,
+        )
+
     def test_existing_native_receipt_cannot_be_claimed_after_the_fact(self):
         self.witness._receipts["primary"] = self.settled
         with self.assertRaisesRegex(

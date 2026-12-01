@@ -140,14 +140,14 @@ def _attempt(role, origin, text):
 class _SendEvents(events._Chunks):
     """Keep only the fresh inbox ID from one filtered stock 2.4.1 stream."""
 
-    def __init__(self, root, directory, attempt, old_ids, armed, retained=None):
+    def __init__(self, root, directory, attempt, old_ids, armed, replay=None):
         super().__init__()
         self._root, self._location = root, {"directory": directory}
         self._attempt, self._old_ids, self._armed = attempt, old_ids, armed
         self._head, self._record = bytearray(), bytearray()
         self._received = 0
-        self._ids = set() if retained is None else set(retained.event_ids)
-        self._last_seq = -1 if retained is None else retained.event_sequence
+        self._ids = set() if replay is None else set(replay.event_id_sha256s)
+        self._last_seq = -1 if replay is None else replay.event_sequence
         self.queue = None
         self.succeeded = False
 
@@ -193,9 +193,10 @@ class _SendEvents(events._Chunks):
             and event_id.startswith("evt_")
             and len(event_id) > 4
             and events._EVENT_ID.fullmatch(event_id) is not None
-            and event_id not in self._ids
         )
-        self._ids.add(event_id)
+        event_digest = _digest(event_id)
+        _require(event_digest not in self._ids)
+        self._ids.add(event_digest)
         if not self.connected:
             _require(
                 value.keys() == {"id", "type", "data"}
@@ -321,8 +322,41 @@ class _Turn:
 class _Retained:
     scope: tuple
     revisions: tuple
-    event_ids: frozenset
+    event_id_sha256s: frozenset[str]
     event_sequence: int
+
+
+def _check_released_history(projection, root, selected, rows, revisions):
+    from . import provider_role_wire as wire
+
+    _require(
+        studio_send._proof_digest(selected).hex() == projection.native_scope_sha256
+        and len(rows) == projection.history_count
+        and sha256(b"".join(revisions)).hexdigest() == projection.history_sha256
+        and len(rows) >= 7  # The seed and two settled user/assistant/idle turns.
+        and projection.event_sequence <= 2**53 - 3  # Room for enqueue and success.
+    )
+    repeat, original = wire.profile("repeat"), wire.profile(_PRIMARY_ROLES[1])
+    seed = [
+        (row["type"], row.get("text")) for row in rows[:-6] if row["type"] != "idle"
+    ]
+    _require(seed == [repeat.transcript[0]])
+    attempts = (
+        _attempt(
+            _PRIMARY_ROLES[0], _CHAT, (wire.legacy.SEND_TEXT, wire.legacy.REPLY_TEXT)
+        ),
+        _attempt(
+            _PRIMARY_ROLES[1], _ORIGINAL, (original.transcript[-1][1], original.reply)
+        ),
+    )
+    for history, attempt, expected in zip(
+        (rows[-6:-3], rows[-3:]), attempts, projection.native_ids, strict=True
+    ):
+        turn = _completed(history, (), root, attempt, reviewed=True)
+        _require(
+            turn is not None
+            and (turn.user_id_sha256, turn.assistant_id_sha256) == expected
+        )
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -357,6 +391,8 @@ class PreparedSendWitness:
     ``ready`` signals a native baseline and live subscription only. The driver
     sets ``gesture_started`` just before dispatch and ``gesture_finished`` once
     done. Neither flag is browser proof. No callback dispatches the gesture.
+    The separate-owner fixture uses ``repeat_release`` from the inherited
+    channel in place of its local primary witness and text plan.
     """
 
     def __init__(
@@ -364,10 +400,11 @@ class PreparedSendWitness:
         run,
         root,
         *,
-        chat,
+        chat=None,
         original=None,
         retained_primary=None,
         primary_result=None,
+        repeat_release=None,
     ):
         _require(
             type(run) is _ForegroundLaunch
@@ -375,9 +412,17 @@ class PreparedSendWitness:
             and type(run.owner.custody) is Custody
             and type(run.transport) is OriginalPairTransport
             and conversation._session_id(root)
-            and ((original is None) != (retained_primary is None))
-            and (primary_result is None or retained_primary is not None)
         )
+        if repeat_release is None:
+            _require(
+                ((original is None) != (retained_primary is None))
+                and (primary_result is None or retained_primary is not None)
+            )
+        else:
+            _require(
+                run._workspace_only is True
+                and chat is original is retained_primary is primary_result is None
+            )
         self._run, self._source, self._state = run, run.transport, run.state
         self._lease = sessions._source_binding(self._source)
         self._profile = self._source._selected
@@ -396,9 +441,21 @@ class PreparedSendWitness:
         self._receipts = {}
         self._flags = set()
         self._retained = self._primary_scope = None
+        self._repeat_release = None
         self._failed = self._busy = self._repeat_claimed = False
         _require(self._live() and self._source not in _ATTEMPTED)
-        if retained_primary is None:
+        if repeat_release is not None:
+            from . import provider_role_wire as wire
+            from .workspace_release_coordination import _consume_repeat
+
+            fixed = wire.profile("repeat")
+            _require(root == fixed.root)
+            self._plan = (
+                _attempt(fixed.role, _CHAT, (fixed.transcript[-1][1], fixed.reply)),
+            )
+            self._repeat_release = _consume_repeat(repeat_release, run, root)
+            _require(self._live())
+        elif retained_primary is None:
             self._plan = (
                 _attempt("primary", _CHAT, chat),
                 _attempt("primary_original_open_code", _ORIGINAL, original),
@@ -530,9 +587,9 @@ class PreparedSendWitness:
     def workspace_release_projection(self, result):
         """Return bounded primary data for a separately verified child supervisor.
 
-        This observer does not admit a projection as repeat input. Transport
-        provenance, exact primary EOF/reap and admission of the independent
-        later child belong to the supervisor.
+        A projection by itself is not repeat input. Transport provenance,
+        exact primary EOF/reap and admission of the independent later child
+        belong to the supervisor.
         """
         _require(self._run._workspace_only is True and self._primary_complete())
         self._require_workspace_release(result)
@@ -540,7 +597,12 @@ class PreparedSendWitness:
         _require(
             0 < len(retained.revisions) < _LIMIT
             and all(type(row) is bytes and len(row) == 32 for row in retained.revisions)
-            and len(retained.event_ids) == 6  # Greeting, enqueue and success per Send.
+            and len(retained.event_id_sha256s)
+            == 6  # Greeting, enqueue and success per Send.
+            and all(
+                type(ident) is str and _SHA256.fullmatch(ident)
+                for ident in retained.event_id_sha256s
+            )
             and type(retained.event_sequence) is int
             and 0 <= retained.event_sequence <= 2**53 - 1
         )
@@ -575,7 +637,7 @@ class PreparedSendWitness:
             "scope_sha256": studio_send._proof_digest(retained.scope).hex(),
             "history_sha256": sha256(b"".join(retained.revisions)).hexdigest(),
             "history_count": len(retained.revisions),
-            "event_id_sha256s": sorted(_digest(ident) for ident in retained.event_ids),
+            "event_id_sha256s": sorted(retained.event_id_sha256s),
             "event_sequence": retained.event_sequence,
             "receipts": receipts,
         }
@@ -596,6 +658,7 @@ class PreparedSendWitness:
             and sessions._source_binding(source) is self._lease
             and self._state._chat_ready()
             and self._state._chat is self._chat
+            and (self._repeat_release is None or self._repeat_release.current())
         )
 
     def _stock_binding(self, expected=None, *, quiet=False, before_gesture=False):
@@ -823,6 +886,10 @@ class PreparedSendWitness:
             and conversation._data(get(inbox)) == []
             and scope() == selected
         )
+        if self._repeat_release is not None:
+            _check_released_history(
+                self._repeat_release.primary, root, selected, initial, revisions
+            )
         return revisions, previous_ids
 
     def _subscribe(
@@ -844,7 +911,9 @@ class PreparedSendWitness:
             attempt,
             old_ids,
             lambda: armed and ready.is_set() and gesture_started.is_set(),
-            self._retained,
+            self._retained
+            if self._repeat_release is None
+            else self._repeat_release.primary,
         )
         tunnel, deadline = peer._tunnel, peer.deadline
         peer._start_send_events()
