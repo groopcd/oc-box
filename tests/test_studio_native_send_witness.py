@@ -3,12 +3,15 @@
 from base64 import urlsafe_b64encode
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
+import json
 from threading import Event, Lock
 from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from oc_box import web_studio_installed as installed
 from tools.studio_installed_fixture import native_send_witness as witness
 
 
@@ -540,7 +543,10 @@ class SerialCases(unittest.TestCase):
         )
         primary._lease = SimpleNamespace(identity=SimpleNamespace(**prior))
         primary._run = SimpleNamespace(
-            owner=object(), outcome=witness.Outcome.CLOSED, cleanup_verified=False
+            owner=object(),
+            outcome=witness.Outcome.CLOSED,
+            cleanup_verified=False,
+            _workspace_only=False,
         )
         repeat = _serial()
         repeat._plan = (
@@ -548,7 +554,7 @@ class SerialCases(unittest.TestCase):
                 "repeat", "chat", ("Synthetic Repeat prompt", "Synthetic Repeat reply")
             ),
         )
-        repeat._run = SimpleNamespace(owner=object())
+        repeat._run = SimpleNamespace(owner=object(), _workspace_only=False)
         repeat._lease = SimpleNamespace(identity=SimpleNamespace(**prior))
         with self.assertRaises(ValueError):
             repeat._repeat_baseline(primary)
@@ -557,6 +563,268 @@ class SerialCases(unittest.TestCase):
             repeat._repeat_baseline(primary)
         repeat._lease.identity.generation = "new"
         repeat._lease.identity.started_at = "new"
+        with self.assertRaises(ValueError):
+            repeat._repeat_baseline(primary, primary_result=True)
         self.assertIs(repeat._repeat_baseline(primary), self.kept)
         with self.assertRaises(ValueError):
             repeat._repeat_baseline(primary)
+
+
+class WorkspaceRepeatCases(unittest.TestCase):
+    def setUp(self):
+        registered = SimpleNamespace(path="/fixture", address="/unused")
+        self.scope = installed.retained._RetainedStudio(registered)
+        registered._retained_studio = self.scope
+        self.scope._held = (registered.path, SimpleNamespace(closed=False))
+        old_fields = dict(
+            workspace_id="synthetic",
+            container_id="container",
+            generation="old",
+            started_at="old",
+        )
+        self.identity = SimpleNamespace(**old_fields)
+        ready = SimpleNamespace(identity=self.identity)
+        lifetime = SimpleNamespace(_identity=self.identity, _ticket=None)
+        self.custody = custody = object.__new__(witness.Custody)
+        custody._ready = ready
+        custody._run = lifetime
+        custody._child, custody._scope = object(), object()
+        producer = SimpleNamespace(
+            _owner=registered,
+            _run=lifetime,
+            _ready=ready,
+            _custody=custody,
+            _child=custody._child,
+            _plan=custody._scope,
+        )
+        owner = witness.HeldResidentOwner(ready, lifetime, custody, producer)
+        producer._prepared_owner = owner
+        self.launch = launch = witness._ForegroundLaunch(
+            owner,
+            self.identity,
+            frozenset(),
+            settings=True,
+            send_only_chat=True,
+            workspace_only=True,
+        )
+        self.scope._resident_owner = owner
+        self.scope._resident_producer = producer
+        self.scope._resident_launch = launch
+        launch.transport = object.__new__(witness.OriginalPairTransport)
+        launch.transport._selected = profile = SimpleNamespace(session=_ROOT)
+        launch.state = SimpleNamespace(
+            _selected_session=profile, _chat_ready=lambda: True, _chat=object()
+        )
+        lease = witness._ResidentLease(launch.transport, owner, self.identity)
+        with (
+            patch.object(witness.sessions, "_source_binding", return_value=lease),
+            patch.object(witness.PreparedSendWitness, "_live", return_value=True),
+            patch.object(self.scope, "_require_held") as held,
+        ):
+            self.primary = witness.PreparedSendWitness(
+                launch,
+                _ROOT,
+                chat=(_CHAT.prompt, _CHAT.reply),
+                original=(_STOCK.prompt, _STOCK.reply),
+            )
+            held.assert_called_once_with()  # Capture through the real original launch check.
+        self.assertIs(self.primary._primary_scope, self.scope)
+        self.primary._receipts = {
+            attempt.role: (object(), Event(), 1) for attempt in (_CHAT, _STOCK)
+        }
+        self.kept = self.primary._retained = witness._Retained(
+            (_DIR,), (b"retained",), frozenset(), 3
+        )
+        self.repeat = _serial()
+        self.repeat._plan = (
+            witness._attempt(
+                "repeat", "chat", ("Synthetic Repeat prompt", "Synthetic Repeat reply")
+            ),
+        )
+        self.repeat._run = SimpleNamespace(owner=object(), _workspace_only=True)
+        self.repeat._lease = SimpleNamespace(
+            identity=SimpleNamespace(
+                **(old_fields | {"generation": "new", "started_at": "new"})
+            )
+        )
+        self.pending = installed._PendingTerminal(object(), object())
+        self.launch._terminal_broker = SimpleNamespace(prepared=object())
+        self.launch.browser = object()
+        self._closed(self.pending)
+
+    def _closed(self, pending):
+        launch, scope, custody = self.launch, self.scope, self.custody
+        launch.outcome = witness.Outcome.CLOSED
+        launch._retirement = (
+            installed.DrainReview.VERIFIED
+            if pending is None
+            else installed.DrainReview.UNCONFIRMED
+        )
+        launch._terminal_closure = (
+            None
+            if pending is None
+            else (launch.browser, launch.terminal_prepared, pending)
+        )
+        checked = launch._history = custody._checked = installed.CheckedHistory(
+            self.identity, b"[[],[]]", pending
+        )
+        self.history = custody._workspace_receipt = installed.WorkspaceHistoryReceipt(
+            checked, "a" * 64
+        )
+        custody._result = installed.native.Result.RECEIPT_RECORDED
+        custody._exit_code = 0
+        launch.owner.run._ticket = object()
+        self.stop = installed.passive._Pass(
+            launch, launch.owner.run._ticket, self.history
+        )
+        self.stop.attempted = True
+        self.stop.terminal_stopped = pending
+        setattr(custody, installed.passive._CLAIM, self.stop)
+        release = scope._release = installed.retained.Release(
+            installed.DrainReview.VERIFIED, "released"
+        )
+        scope.owner._retained_studio = None
+        scope._held[1].closed = True
+        self.result = installed.Result(
+            installed.Step.WORKSPACE_COMPLETE,
+            launch.outcome,
+            launch,
+            self.history,
+            release,
+        )
+
+    def test_exact_terminal_only_release_admits_one_repeat_on_later_generation(self):
+        self.assertFalse(self.launch.cleanup_verified)
+        for field in ("generation", "started_at"):
+            with (
+                self.subTest(field=field),
+                patch.object(
+                    self.repeat._lease.identity, field, getattr(self.identity, field)
+                ),
+                self.assertRaises(ValueError),
+            ):
+                self.repeat._repeat_baseline(self.primary, primary_result=self.result)
+        self.assertIs(
+            self.repeat._repeat_baseline(self.primary, primary_result=self.result),
+            self.kept,
+        )
+        with self.assertRaises(ValueError):
+            self.repeat._repeat_baseline(self.primary, primary_result=self.result)
+
+    def test_workspace_repeat_refuses_unbound_or_failed_installed_results(self):
+        for result in (
+            None,
+            True,
+            self.result.release,
+            SimpleNamespace(step=self.result.step, release=self.result.release),
+            replace(self.result, launch=object()),
+            replace(self.result, step=installed.Step.PINS_RELEASE_UNVERIFIED),
+            replace(self.result, browser=witness.Outcome.EXPIRED),
+            replace(self.result, interrupted=True),
+            replace(self.result, retained=True),
+            replace(
+                self.result,
+                archive_receiver_retirement=installed.ArchiveReceiverRetirement.UNCONFIRMED,
+            ),
+            replace(self.result, history=replace(self.history)),
+            replace(self.result, release=replace(self.result.release)),
+        ):
+            with self.subTest(result=type(result)), self.assertRaises(ValueError):
+                self.repeat._repeat_baseline(self.primary, primary_result=result)
+        self.assertFalse(self.primary._repeat_claimed)
+
+    def test_release_requires_retained_scope_exact_custody_and_resolved_stop(self):
+        different = installed.retained._RetainedStudio(self.scope.owner)
+        for target, name, invalid in (
+            (self.primary, "_primary_scope", different),
+            (self.scope, "_resident_launch", object()),
+            (self.scope.owner, "_retained_studio", self.scope),
+            (installed.retained, "_active", self.scope),
+            (self.scope._held[1], "closed", False),
+            (self.scope, "_release", replace(self.result.release)),
+            (self.custody, "_workspace_receipt", replace(self.history)),
+            (self.custody, "_checked", replace(self.history.source)),
+            (self.custody, "_result", installed.native.Result.RETAIN_ORIGINAL),
+            (self.custody, "_exit_code", 1),
+            (self.custody, installed.passive._CLAIM, None),
+            (self.stop, "terminal_stopped", None),
+            (self.stop, "terminal_stopped", replace(self.pending)),
+            (self.stop, "ticket", object()),
+            (self.stop, "child", object()),
+            (self.launch, "_terminal_closure", None),
+            (self.repeat._run, "_workspace_only", False),
+        ):
+            with (
+                self.subTest(name=name),
+                patch.object(target, name, invalid),
+                self.assertRaises(ValueError),
+            ):
+                self.repeat._repeat_baseline(self.primary, primary_result=self.result)
+        self.assertFalse(self.primary._repeat_claimed)
+
+    def test_full_browser_cleanup_still_requires_the_workspace_release(self):
+        self._closed(None)
+        self.assertTrue(self.launch.cleanup_verified)
+        with self.assertRaises(ValueError):
+            self.repeat._repeat_baseline(self.primary)
+        self.assertIs(
+            self.repeat._repeat_baseline(self.primary, primary_result=self.result),
+            self.kept,
+        )
+
+    def test_digest_projection_is_bounded_and_cannot_authorize_repeat(self):
+        project = "/synthetic/private-project-path"
+        row_text = "Synthetic private history content"
+        original_event_ids = frozenset(f"evt_synthetic_private_{n}" for n in range(6))
+        retained = self.primary._retained = witness._Retained(
+            (project, project, "synthetic-project-id", 1),
+            (witness.sessions._revision({"text": row_text}),),
+            original_event_ids,
+            4,
+        )
+        for attempt in (_CHAT, _STOCK):
+            user = witness._digest(attempt.role + " user")
+            turn = witness._Turn(
+                witness._digest(_ROOT),
+                user,
+                witness._digest(attempt.role + " assistant"),
+                witness._digest(attempt.prompt),
+                witness._digest(attempt.reply),
+            )
+            self.primary._receipts[attempt.role] = (
+                witness.NativeReceipt(attempt.role, user, turn),
+                Event(),
+                1,
+            )
+        export = self.primary.workspace_release_projection
+        projection = export(self.result)
+        wire = json.dumps(projection, separators=(",", ":"), ensure_ascii=True)
+        self.assertLess(len(wire), 2048)
+        for raw in (project, row_text, _ROOT, *original_event_ids):
+            self.assertNotIn(raw, wire)
+        self.assertEqual(projection["workspace_sha256"], witness._digest("synthetic"))
+        self.assertEqual(projection["container_sha256"], witness._digest("container"))
+        self.assertEqual(projection["root_sha256"], witness._digest(_ROOT))
+        self.assertEqual(projection["generation_sha256"], witness._digest("old"))
+        self.assertEqual(projection["started_at_sha256"], witness._digest("old"))
+        self.assertEqual(projection["history_count"], 1)
+        self.assertEqual(projection["event_sequence"], 4)
+        self.assertEqual(len(projection["event_id_sha256s"]), 6)
+        self.assertEqual(set(projection["receipts"]), {_CHAT.role, _STOCK.role})
+        for revision in (
+            replace(retained, scope=("other evidence",)),
+            replace(retained, revisions=(b"a" * 32,)),
+        ):
+            with patch.object(self.primary, "_retained", revision):
+                self.assertNotEqual(projection, export(self.result))
+
+        with self.assertRaises(ValueError):
+            self.repeat._repeat_baseline(self.primary, primary_result=projection)
+        with (
+            patch.object(self.custody, "_workspace_receipt", None),
+            self.assertRaises(ValueError),
+        ):
+            export(self.result)
+        self.primary._receipts[_STOCK.role][1].set()
+        with self.assertRaises(ValueError):
+            export(self.result)

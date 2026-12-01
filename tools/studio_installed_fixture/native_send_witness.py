@@ -16,6 +16,7 @@ from weakref import WeakSet
 from oc_box import web_manager_native_events as events
 from oc_box import web_manager_resident_sessions as sessions
 from oc_box import web_studio_conversation as conversation
+from oc_box import web_studio_installed as installed
 from oc_box import web_studio_send as studio_send
 from oc_box.web_manager_foreground import Outcome, _ForegroundLaunch
 from oc_box.web_manager_native_pair import OriginalPairTransport
@@ -33,8 +34,10 @@ _STOCK_AGENT = "build"
 _STOCK_MODEL = {"providerID": "fixture", "id": _MODEL}
 _STOCK_DEFAULT_MODEL = {**_STOCK_MODEL, "variant": "default"}
 _ENQUEUE_ID = re.compile(r"msg_[0-9a-f]{12}[0-9A-Za-z]{14}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _CHAT = "chat"
 _ORIGINAL = "original_open_code"
+_PRIMARY_ROLES = ("primary", "primary_original_open_code")
 _ENQUEUED = "session.inbox.enqueued"
 _SUCCEEDED = "session.execution.succeeded"
 _STREAM_LIMIT = 16 * 1024
@@ -356,7 +359,16 @@ class PreparedSendWitness:
     done. Neither flag is browser proof. No callback dispatches the gesture.
     """
 
-    def __init__(self, run, root, *, chat, original=None, retained_primary=None):
+    def __init__(
+        self,
+        run,
+        root,
+        *,
+        chat,
+        original=None,
+        retained_primary=None,
+        primary_result=None,
+    ):
         _require(
             type(run) is _ForegroundLaunch
             and type(run.owner) is HeldResidentOwner
@@ -364,6 +376,7 @@ class PreparedSendWitness:
             and type(run.transport) is OriginalPairTransport
             and conversation._session_id(root)
             and ((original is None) != (retained_primary is None))
+            and (primary_result is None or retained_primary is not None)
         )
         self._run, self._source, self._state = run, run.transport, run.state
         self._lease = sessions._source_binding(self._source)
@@ -382,7 +395,7 @@ class PreparedSendWitness:
         self._root = root
         self._receipts = {}
         self._flags = set()
-        self._retained = None
+        self._retained = self._primary_scope = None
         self._failed = self._busy = self._repeat_claimed = False
         _require(self._live() and self._source not in _ATTEMPTED)
         if retained_primary is None:
@@ -391,25 +404,29 @@ class PreparedSendWitness:
                 _attempt("primary_original_open_code", _ORIGINAL, original),
             )
             _require(self._plan[0].prompt != self._plan[1].prompt)
+            if run._workspace_only is True:
+                scope = run.owner.owner._retained_studio
+                _require(
+                    type(scope) is installed.retained._RetainedStudio
+                    and scope._release is None
+                    and scope._original_resident_launch() is run
+                )
+                self._primary_scope = scope
         else:
             self._plan = (_attempt("repeat", _CHAT, chat),)
-            self._retained = self._repeat_baseline(retained_primary)
+            self._retained = self._repeat_baseline(
+                retained_primary, primary_result=primary_result
+            )
         # Spend the exact original transport once, even if an observation
         # refuses or the caller drops this object before the second slot.
         _ATTEMPTED.add(self._source)
 
-    def _repeat_baseline(self, primary):
+    def _repeat_baseline(self, primary, *, primary_result=None):
         _require(
             type(primary) is PreparedSendWitness
-            and not (primary._failed or primary._busy or primary._repeat_claimed)
+            and primary._primary_complete()
             and primary._root == self._root
-            and primary._receipts.keys() == {"primary", "primary_original_open_code"}
-            and primary._retained is not None
-            and primary._run.outcome is Outcome.CLOSED
-            and primary._run.cleanup_verified
-            and not any(
-                cancelled.is_set() for _, cancelled, _ in primary._receipts.values()
-            )
+            and primary._run._workspace_only is self._run._workspace_only
         )
         old, new = primary._lease.identity, self._lease.identity
         _require(
@@ -421,8 +438,147 @@ class PreparedSendWitness:
             and new.started_at != old.started_at
             and all(stage.prompt != self._plan[0].prompt for stage in primary._plan)
         )
+        if self._run._workspace_only is True:
+            primary._require_workspace_release(primary_result)
+        else:
+            _require(primary_result is None and primary._run.cleanup_verified)
         primary._repeat_claimed = True
         return primary._retained
+
+    def _primary_complete(self):
+        return (
+            not (self._failed or self._busy or self._repeat_claimed)
+            and self._receipts.keys() == set(_PRIMARY_ROLES)
+            and self._retained is not None
+            and self._run.outcome is Outcome.CLOSED
+            and not any(
+                cancelled.is_set() for _, cancelled, _ in self._receipts.values()
+            )
+        )
+
+    def _require_workspace_release(self, result):
+        # The installed wrapper returns after the original unlock and launcher
+        # pin cleanup. Match its receipts to the scope captured while held.
+        launch, scope = self._run, self._primary_scope
+        owner = launch.owner
+        custody = owner.custody
+        _require(
+            type(result) is installed.Result
+            and result.launch is launch
+            and launch.transport is self._source
+            and result.step is installed.Step.WORKSPACE_COMPLETE
+            and result.browser is Outcome.CLOSED
+            and result.exit_code == 0
+            and type(scope) is installed.retained._RetainedStudio
+            and scope._resident_launch is launch
+            and scope.owner is owner.owner
+            and scope._resident_owner is self._lease.owner is owner
+            and scope._resident_producer is owner._producer
+            and owner._same_custody()
+            and type(release := result.release) is installed.retained.Release
+            and release is scope._release
+            and release.verdict is installed.DrainReview.VERIFIED
+            and release.detail == "released"
+            and scope.owner._retained_studio is None
+            and installed.retained._active is not scope
+            and scope._held[1].closed
+            and type(history := result.history) is installed.WorkspaceHistoryReceipt
+            and history is custody._workspace_receipt
+            and type(checked := history.source) is installed.CheckedHistory
+            and checked is launch._history is custody._checked
+            and checked.identity
+            is self._lease.identity
+            is owner.identity
+            is launch._identity
+            and custody._result is installed.native.Result.RECEIPT_RECORDED
+            and type(custody.exit_code) is int
+            and custody.exit_code == 0
+        )
+        stop = getattr(custody, installed.passive._CLAIM, None)
+        _require(
+            type(stop) is installed.passive._Pass
+            and stop.foreground is launch
+            and stop.owner is owner
+            and stop.custody is custody
+            and stop.run is owner.run
+            and stop.producer is scope._resident_producer
+            and stop.ticket is owner.run._ticket is not None
+            and stop.receipt is history
+            and stop.restore_target is None
+            and stop.attempted is True
+            and stop.child is None
+            and stop.terminal_stopped
+            is stop.terminal_pending
+            is checked._terminal_pending
+        )
+        if launch.cleanup_verified:
+            _require(checked._terminal_pending is None)
+        else:
+            # The aggregate browser verdict remains unconfirmed. Admit only
+            # its original terminal correlation resolved by the exact stop.
+            closure = launch._terminal_closure
+            _require(
+                launch.retirement is installed.DrainReview.UNCONFIRMED
+                and type(closure) is tuple
+                and len(closure) == 3
+                and closure[0] is launch.browser
+                and closure[1] is launch.terminal_prepared is stop.terminal is not None
+                and type(pending := closure[2]) is installed._PendingTerminal
+                and pending is checked._terminal_pending
+            )
+
+    def workspace_release_projection(self, result):
+        """Return bounded primary data for a separately verified child supervisor.
+
+        This observer does not admit a projection as repeat input. Transport
+        provenance, exact primary EOF/reap and admission of the independent
+        later child belong to the supervisor.
+        """
+        _require(self._run._workspace_only is True and self._primary_complete())
+        self._require_workspace_release(result)
+        identity, retained = self._lease.identity, self._retained
+        _require(
+            0 < len(retained.revisions) < _LIMIT
+            and all(type(row) is bytes and len(row) == 32 for row in retained.revisions)
+            and len(retained.event_ids) == 6  # Greeting, enqueue and success per Send.
+            and type(retained.event_sequence) is int
+            and 0 <= retained.event_sequence <= 2**53 - 1
+        )
+        root = _digest(self._root)
+        receipts = {}
+        for role in _PRIMARY_ROLES:
+            receipt = self._receipts[role][0]
+            _require(
+                type(receipt) is NativeReceipt
+                and receipt.role == role
+                and type(turn := receipt._turn) is _Turn
+                and turn.root_sha256 == root
+                and receipt.queue_id_sha256 == turn.user_id_sha256
+                and all(
+                    type(value) is str and _SHA256.fullmatch(value) is not None
+                    for value in (turn.user_id_sha256, turn.assistant_id_sha256)
+                )
+            )
+            receipts[role] = {
+                "user_id_sha256": turn.user_id_sha256,
+                "assistant_id_sha256": turn.assistant_id_sha256,
+            }
+        _require(
+            len({value for row in receipts.values() for value in row.values()}) == 4
+        )
+        return {
+            "workspace_sha256": _digest(identity.workspace_id),
+            "container_sha256": _digest(identity.container_id),
+            "root_sha256": root,
+            "generation_sha256": _digest(identity.generation),
+            "started_at_sha256": _digest(identity.started_at),
+            "scope_sha256": studio_send._proof_digest(retained.scope).hex(),
+            "history_sha256": sha256(b"".join(retained.revisions)).hexdigest(),
+            "history_count": len(retained.revisions),
+            "event_id_sha256s": sorted(_digest(ident) for ident in retained.event_ids),
+            "event_sequence": retained.event_sequence,
+            "receipts": receipts,
+        }
 
     def _live(self):
         run, source = self._run, self._source
