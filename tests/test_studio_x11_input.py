@@ -9,12 +9,12 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from tools.studio_installed_fixture import stock_browser, stock_window
 from tools.studio_installed_fixture import x11_collect as x11, x11_delivery as delivery
 from tools.studio_installed_fixture import x11_input as actor
-from test_studio_x11_collect import Peer, _auth, _COOKIE, _setup
+from test_studio_x11_collect import Peer, SyntheticServer, _auth, _COOKIE, _setup
 from test_studio_x11_delivery import _CONTEXT, _TARGET, _reply
 
 
@@ -318,3 +318,231 @@ class ScopedActorTests(unittest.TestCase):
                     dispatch()
             self.assertTrue(raw.closed)
             self.assertEqual(server.writes, [_PRESS_RELEASE])
+
+
+_CHOICE, _CHAT_TOGGLE, _ORIGINAL_TOGGLE, _REFRESH, _FRAME = map(
+    _ref, ("choice", "chat_toggle", "original_toggle", "refresh", "frame_host")
+)
+
+
+class FirstPartyViewGestureTests(unittest.TestCase):
+    @contextmanager
+    def fixture(self, *, original=False, flattened=False, fault=None):
+        server = SyntheticServer(fault)
+        server.writes = []
+        server.peer = (55, os.getuid(), os.getgid())
+
+        class ViewActorPeer(ActorPeer):
+            def sendall(self, request):
+                super().sendall(request)
+                if request == _PRESS_RELEASE:
+                    # The independent collector must already be armed.
+                    server.gesture()
+
+        raw = ViewActorPeer(server, "actor", 0x6000000)
+        server.pending = iter((raw, server.control, server.data))
+        browser = object.__new__(stock_browser.StockBrowser)
+        browser._binding = browser._navigation_started = True
+        browser._home, browser._desktop = Path("/fixture-home"), {}
+        binding = object.__new__(stock_window._WindowBinding)
+        binding._anchors = SimpleNamespace(bus_id=_BUS_ID, document=_DOC)
+        binding._bus = (_AX_SOCKET, (1, 2))
+        binding._child = SimpleNamespace(pid=_TARGET.pid)
+        tab = object.__new__(stock_window._ExistingTab)
+        tab._armed = tab._spent = True
+        tab._manager, tab._child = binding, binding._child
+
+        children = {
+            _DOC: [_MAIN],
+            _MAIN: [_FRAME, _CHOICE, _CHAT],
+            _CHOICE: [_CHAT_TOGGLE, _ORIGINAL_TOGGLE],
+            _CHAT: [_REFRESH, _SEND],
+        }
+        if flattened:
+            children[_MAIN] = [_FRAME, _CHAT_TOGGLE, _ORIGINAL_TOGGLE, _CHAT]
+        roles = {
+            _MAIN: "landmark",
+            _FRAME: "section",
+            _CHOICE: "section",
+            _CHAT: "section",
+            _CHAT_TOGGLE: "toggle button",
+            _ORIGINAL_TOGGLE: "toggle button",
+            _REFRESH: "push button",
+            _SEND: "push button",
+        }
+        markup = {
+            _MAIN: {"tag": "main"},
+            _FRAME: {"tag": "div", "id": "studio-frame"},
+            _CHOICE: {"tag": "div", "id": "studio-chat-choice"},
+            _CHAT: {"tag": "section", "id": "studio-chat"},
+            _CHAT_TOGGLE: {"tag": "button", "id": "studio-open-chat"},
+            _ORIGINAL_TOGGLE: {"tag": "button", "id": "studio-open-stock"},
+            _REFRESH: {"tag": "button", "id": "studio-refresh-chat"},
+            _SEND: {"tag": "button", "class": "send"},
+        }
+        names = {
+            _CHAT: "Chat",
+            _CHAT_TOGGLE: "Chat",
+            _ORIGINAL_TOGGLE: "Original OpenCode",
+            _REFRESH: "Refresh transcript",
+        }
+        shown = (1 << stock_window._SHOWING) | (1 << stock_window._VISIBLE)
+        enabled = (1 << stock_window._ENABLED) | (1 << stock_window._SENSITIVE)
+        target = _ORIGINAL_TOGGLE if original else _REFRESH
+        states = {}
+
+        def state(node):
+            if node == _FRAME:
+                return shown if original and server.acted else 0
+            if original and server.acted and node == _CHAT:
+                return 0
+            return states.get(node, shown if server.acted else shown | enabled)
+
+        read = Mock()
+        read.bus_id.return_value = _BUS_ID
+        read.children.side_effect = children.__getitem__
+        read.role.side_effect = roles.__getitem__
+        read.markup.side_effect = markup.__getitem__
+        read.name.side_effect = names.__getitem__
+        read.state.side_effect = state
+        read.at_point.return_value = target
+        read._query.side_effect = lambda *args: b"0 0 100 100"
+
+        @contextmanager
+        def pinned(_binding, *, deadline):
+            self.assertIs(_binding, binding)
+            self.assertGreater(deadline, monotonic())
+            yield read
+
+        with TemporaryDirectory() as work, ExitStack() as stack:
+            auth = Path(work).resolve() / ".Xauthority"
+            auth.write_bytes(_auth())
+            auth.chmod(0o600)
+            env = {"DISPLAY": ":0", "XAUTHORITY": str(auth), "XDG_SESSION_TYPE": "x11"}
+            for obj, name, args in (
+                (
+                    stock_browser.StockBrowser,
+                    "check_current",
+                    {"return_value": _TARGET.pid},
+                ),
+                (stock_window._WindowBinding, "recheck", {}),
+                (stock_window._WindowBinding, "_pinned_read", {"new": pinned}),
+                (stock_browser, "_environment", {"return_value": env}),
+                (x11, "_login_session", {"return_value": "seat"}),
+                (x11, "_connect", {"side_effect": server.open}),
+                (x11, "_peer", {"return_value": server.peer}),
+                (x11, "_Server", {"return_value": Mock(peer=server.peer)}),
+            ):
+                stack.enter_context(patch.object(obj, name, **args))
+
+            def click(**overrides):
+                gesture = (
+                    actor.click_original_open_code
+                    if original
+                    else actor.click_chat_refresh_transcript
+                )
+                arguments = dict(
+                    tab=tab,
+                    session="c12",
+                    window=_TARGET.window,
+                    point=(34, 56),
+                    deadline=_due(),
+                )
+                gesture(browser, **(arguments | overrides))
+
+            yield SimpleNamespace(
+                server=server,
+                raw=raw,
+                target=target,
+                read=read,
+                click=click,
+                children=children,
+                markup=markup,
+                roles=roles,
+                states=states,
+                shown=shown,
+                tab=tab,
+            )
+
+    def test_scoped_delivery_and_no_view_assertion_for_either_control(self):
+        for original, flattened in ((False, False), (True, False), (True, True)):
+            with (
+                self.subTest(original=original, flattened=flattened),
+                self.fixture(original=original, flattened=flattened) as ax,
+            ):
+                self.assertIsNone(ax.click())
+                self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
+                self.assertTrue(ax.raw.closed)
+                self.assertTrue(ax.server.control.closed)
+                self.assertTrue(ax.server.data.closed)
+                self.assertFalse(ax.server.enabled)
+                self.assertEqual(
+                    ax.read.at_point.call_args_list, [call(_DOC, (34, 56))] * 3
+                )
+                self.assertNotIn(call(_SEND), ax.read.name.call_args_list)
+
+    def test_source_scope_hit_and_admission_are_required_before_send(self):
+        for case in (
+            "label only",
+            "wrong role",
+            "hidden choice",
+            "stale tab",
+            "wrong hit",
+            "disabled",
+            "foreign child",
+            "repeated child",
+            "wrong point",
+            "hidden chat",
+        ):
+            with (
+                self.subTest(case=case),
+                self.fixture(original=case != "hidden chat") as ax,
+            ):
+                arguments = {}
+                if case == "label only":
+                    ax.markup[ax.target] = {"tag": "button"}
+                elif case == "wrong role":
+                    ax.roles[ax.target] = "push button"
+                elif case == "hidden choice":
+                    ax.states[_CHOICE] = 0
+                elif case == "stale tab":
+                    ax.tab._child = None
+                elif case == "wrong hit":
+                    ax.read.at_point.return_value = _SEND
+                elif case == "disabled":
+                    ax.states[ax.target] = ax.shown
+                elif case == "foreign child":
+                    ax.children[_CHOICE].append((":1.9", ax.target[1]))
+                elif case == "repeated child":
+                    ax.children[_CHOICE].append(ax.target)
+                elif case == "hidden chat":
+                    ax.states[_CHAT] = 0
+                else:
+                    arguments["point"] = (True, 56)
+                with self.assertRaises(delivery.DeliveryUnverified):
+                    ax.click(**arguments)
+                self.assertFalse(ax.server.writes)
+
+    def test_collector_refusal_before_click_and_uncertainty_after_click(self):
+        with self.fixture() as ax:
+            ax.read.at_point.side_effect = (ax.target, _SEND)
+            with self.assertRaisesRegex(
+                delivery.DeliveryUnverified, "view-hit-unverified"
+            ):
+                ax.click()
+            self.assertFalse(ax.server.writes)
+            self.assertTrue(ax.server.data.closed)
+
+        with self.fixture(fault="early pair") as ax:
+            with self.assertRaises(delivery.DeliveryUnverified):
+                ax.click()
+            self.assertFalse(ax.server.writes)
+
+        for fault in ("no core pair", "xi2", "trailing end"):
+            with self.subTest(fault=fault), self.fixture(fault=fault) as ax:
+                with self.assertRaises(actor.ClickUnconfirmed):
+                    ax.click()
+                self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
+                self.assertTrue(ax.raw.closed)
+                self.assertTrue(ax.server.control.closed)
+                self.assertTrue(ax.server.data.closed)
