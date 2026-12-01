@@ -76,7 +76,7 @@ class _CountedTerminal:
         )
         return self.activity
 
-    def finish(self, *, attempted=False, attempt=None):
+    def finish(self, *, attempted=False, attempt=None, native_exit=None):
         if self.activity is None:
             return False
         activity, self.activity = self.activity, None
@@ -85,6 +85,7 @@ class _CountedTerminal:
             activity,
             attempted=attempted or self.dispatched or self.uncertain,
             attempt=attempt,
+            native_exit=native_exit,
         )
 
 
@@ -364,6 +365,7 @@ def pump_terminal_stream(
     observe_released=None,
     observe_local_reap=None,
     _counted=None,
+    _minted=False,
 ):
     """Run on the original registered worker after independent admission.
 
@@ -379,9 +381,9 @@ def pump_terminal_stream(
 
     An explicitly selected single-lifetime admission has no live release
     witness or detach command. The resident may supply ``observe_local_reap``
-    to bind a proven local reap to its exact native attempt. That moves the
-    terminal into separate whole-owner stop accounting, never verified live
-    drain or native retirement.
+    to bind a proven local reap to its exact native attempt. The original
+    minted helper can also produce a typed native shell exit receipt. Neither
+    moves the owner out of separate whole-owner stop accounting.
 
     By default records have no browser envelope. The supervisor may supply
     a parsed fixed WebSocket upgrade *only after* consuming its proof on the
@@ -435,6 +437,8 @@ def pump_terminal_stream(
                 or _counted.uncertain
             )
         )
+        or type(_minted) is not bool
+        or (_minted and (_counted is None or not _counted.dispatched))
         or not all(callable(fn) for fn in (observe, attach))
         or getattr(_ACTIVE, "pumping", False)
         or not admission.workers.current(admission.use)
@@ -444,7 +448,13 @@ def pump_terminal_stream(
     _ACTIVE.pumping = True
     try:
         return _run_admitted(
-            admission, observe, attach, observe_released, observe_local_reap, _counted
+            admission,
+            observe,
+            attach,
+            observe_released,
+            observe_local_reap,
+            _counted,
+            _minted,
         )
     finally:
         # Spend the exchange, not just the approval object. The registry still
@@ -456,7 +466,7 @@ def pump_terminal_stream(
 
 
 def _run_admitted(
-    admission, observe, attach, observe_released, observe_local_reap, counted
+    admission, observe, attach, observe_released, observe_local_reap, counted, minted
 ):
     pump = _Pump(admission, observe, attach)
     if not pump.authorized(pump.end, None):
@@ -475,6 +485,7 @@ def _run_admitted(
         observe_target=lambda: pump.target,
         attach=pump.open,
         publish=pump.publish,
+        _minted=minted,
     )
     binding = commands.TerminalCommandBinding(
         admission.use, admission.document, attempt
@@ -530,13 +541,19 @@ def _run_admitted(
             attempt.close()
         finally:
             confirmed = _account_end(
-                pump, attempt, activity, observe_released, observe_local_reap, counted
+                pump,
+                attempt,
+                activity,
+                observe_released,
+                observe_local_reap,
+                counted,
+                minted,
             )
     return StreamResult(status, sent, confirmed)
 
 
 def _account_end(
-    pump, attempt, activity, observe_released, observe_local_reap, counted
+    pump, attempt, activity, observe_released, observe_local_reap, counted, minted
 ):
     admission = pump.admission
     cleaned = (
@@ -545,7 +562,7 @@ def _account_end(
         and attempt.status.local_cleanup_confirmed is True
     )
     if observe_local_reap is not None:
-        native_attempt = None
+        native_attempt = native_exit = None
         pty = attempt._worker._pty
         # A local cleanup status is also possible before Popen. Require a
         # reaped direct exec as well as closed local PTY and handle.
@@ -556,13 +573,29 @@ def _account_end(
             and pty.fd is None
         ):
             try:
-                native_attempt = observe_local_reap(admission, lease=pump.issued)
+                native_attempt, native_exit = observe_local_reap(
+                    admission,
+                    lease=pump.issued,
+                    native_exit_verified=(
+                        minted
+                        and attempt.status.reason == "client-exited"
+                        and pty.native_exit_verified is True
+                    ),
+                )
             except Exception:
                 pass
         if counted is not None:
-            return counted.finish(attempted=pump.attempted, attempt=native_attempt)
+            return counted.finish(
+                attempted=pump.attempted,
+                attempt=native_attempt,
+                native_exit=native_exit,
+            )
         return admission.workers._finish_terminal(
-            admission.use, activity, attempted=pump.attempted, attempt=native_attempt
+            admission.use,
+            activity,
+            attempted=pump.attempted,
+            attempt=native_attempt,
+            native_exit=native_exit,
         )
     observed = not pump.attempted
     if cleaned and observe_released is not None:

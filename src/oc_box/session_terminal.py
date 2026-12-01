@@ -28,7 +28,11 @@ EXISTING_ONLY_ARGUMENT = (
 )
 RESIDENT_ARGUMENT = "resident-existing-pty"  # Internal private Studio helper.
 RESIDENT_MINTED_ARGUMENT = "resident-minted-pty"
+# Internal to the exact minted helper exec. Disjoint from its error status (1)
+# and Podman's exec errors (125–127) or signal-derived statuses (128+).
+RESIDENT_MINTED_EXITED_ZERO = 42
 _RESIDENT_VERSION = "2.4.1"
+_NORMAL_CLOSE = struct.pack("!H", 1000)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -269,6 +273,10 @@ def _unique_fields(pairs):
     return value
 
 
+def _native_offset(value):
+    return type(value) is int and 0 <= value <= 2**53 - 1
+
+
 def run(
     address,
     session,
@@ -428,6 +436,7 @@ def run(
     attached = False
     controlling = False
     code = 0
+    replay_end = exit_deadline = None
 
     def resize(*_):
         nonlocal resized
@@ -447,10 +456,24 @@ def run(
             output(base64.b64decode(snapshot["checkpoint"]))
         deadline = time.monotonic() + 30
         while True:
-            if not ready and time.monotonic() >= deadline:
+            now = time.monotonic()
+            if not ready and now >= deadline:
                 raise ValueError("Persistent session terminal replay timed out.")
-            for opcode, payload in websocket.frames():
+            if exit_deadline is not None and now >= exit_deadline:
+                raise ValueError("Reviewed terminal exit unavailable.")
+            batch = websocket.frames()
+            for index, (opcode, payload) in enumerate(batch):
                 if opcode == 8:
+                    if exit_deadline is not None:
+                        if (
+                            payload != _NORMAL_CLOSE
+                            or index != len(batch) - 1
+                            or websocket.buffer
+                            or websocket.fragment_type is not None
+                            or time.monotonic() >= exit_deadline
+                        ):
+                            raise ValueError("Reviewed terminal exit unavailable.")
+                        return code
                     if (
                         len(payload) >= 2
                         and struct.unpack("!H", payload[:2])[0] >= 4000
@@ -459,13 +482,17 @@ def run(
                             "Persistent session terminal became unavailable."
                         )
                     return code
+                if exit_deadline is not None:
+                    raise ValueError("Reviewed terminal exit unavailable.")
                 if opcode == 2:
                     if resident is not None and not attached:
                         raise ValueError("Reviewed terminal control unavailable.")
                     output(payload)
                     continue
+                if minted_project is not None and opcode != 1:
+                    raise ValueError("Reviewed terminal control unavailable.")
                 event = json.loads(
-                    payload,
+                    payload.decode("utf-8") if minted_project is not None else payload,
                     object_pairs_hook=_unique_fields
                     if minted_project is not None
                     else None,
@@ -494,6 +521,14 @@ def run(
                             != pty_pid
                         ):
                             raise ValueError("Reviewed persistent terminal changed.")
+                        if minted_project is not None:
+                            replay = event.get("replay")
+                            if type(replay) is not dict or not _native_offset(
+                                replay_end := replay.get("endOffset")
+                            ):
+                                raise ValueError(
+                                    "Reviewed terminal replay unavailable."
+                                )
                         output(base64.b64decode(snapshot["checkpoint"], validate=True))
                     attached = True
                 elif event.get("type") == "controller_changed":
@@ -501,12 +536,34 @@ def run(
                     if controlling:
                         resized = True
                 elif event.get("type") == "replay_complete":
+                    if minted_project is not None and (
+                        ready
+                        or event.keys() != {"type", "endOffset"}
+                        or not _native_offset(end_offset := event["endOffset"])
+                        or end_offset != replay_end
+                    ):
+                        raise ValueError("Reviewed terminal replay unavailable.")
                     ready = True
                 elif event.get("type") == "resized":
                     output(base64.b64decode(event["checkpoint"]))
                 elif event.get("type") == "exited":
                     exit_code = event.get("exitCode")
-                    if (
+                    if minted_project is not None:
+                        if (
+                            not ready
+                            or not controlling
+                            or event.keys() != {"type", "exitCode", "finalOffset"}
+                            or type(exit_code) is not int
+                            or not -(2**31) <= exit_code <= 2**31 - 1
+                            or not _native_offset(final_offset := event["finalOffset"])
+                            or final_offset < replay_end
+                        ):
+                            raise ValueError("Reviewed terminal exit unavailable.")
+                        # Stock sends this text event on the PTY's own attachment,
+                        # then queues a normal close. Never forward a shell code.
+                        code = RESIDENT_MINTED_EXITED_ZERO if exit_code == 0 else 1
+                        exit_deadline = time.monotonic() + 3
+                    elif (
                         resident is not None
                         and exit_code is not None
                         and (
@@ -515,19 +572,22 @@ def run(
                         )
                     ):
                         raise ValueError("Reviewed terminal exit unavailable.")
-                    code = exit_code or 0
+                    else:
+                        code = exit_code or 0
                 if resident is not None and not controlling:
                     raise ValueError("Reviewed terminal control unavailable.")
             cols, rows = terminal_size()
-            if ready and controlling and resized:
+            accepting_input = ready and exit_deadline is None
+            if accepting_input and controlling and resized:
                 websocket.send(struct.pack("!BHH", 0, cols, rows))
                 resized = False
-            readers = [websocket.socket] + ([sys.stdin] if ready else [])
+            readers = [websocket.socket] + ([sys.stdin] if accepting_input else [])
             readable, _, _ = select.select(readers, [], [], 0.2)
             if websocket.socket in readable:
                 chunk = websocket.socket.recv(65536)
                 if not chunk:
-                    return code
+                    # EOF does not finish a stock exit event sequence.
+                    return 1 if exit_deadline is not None else code
                 websocket.buffer.extend(chunk)
             if sys.stdin in readable:
                 content = os.read(sys.stdin.fileno(), 4096)

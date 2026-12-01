@@ -110,6 +110,7 @@ class ManagerTerminalFrames:
         publish,
         read_only=False,
         demo=False,
+        _minted=False,
     ):
         if (
             read_only is not False
@@ -161,6 +162,7 @@ class ManagerTerminalFrames:
                 approved=True,
                 current=current,
                 attach=attach,
+                _minted=_minted,
             )
         except terminal.ManagerTerminalError:
             pass

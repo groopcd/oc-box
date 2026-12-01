@@ -291,6 +291,53 @@ class ManagerTerminalTests(ContextTestCase):
         kill.assert_not_called()
         child.wait.assert_not_called()
 
+    def test_minted_status_requires_exact_passive_reap_and_fd_close(self):
+        exit_zero = terminal.session_terminal.RESIDENT_MINTED_EXITED_ZERO
+        for case, minted, state, code, close_error, expected in (
+            ("exact", True, "exited", exit_zero, None, True),
+            ("ordinary", False, "exited", exit_zero, None, False),
+            ("withdrawn", True, "disconnected", exit_zero, None, False),
+            ("bare zero", True, "exited", 0, None, False),
+            ("podman error", True, "exited", 125, None, False),
+            ("signal", True, "exited", -signal.SIGTERM, None, False),
+            ("unclosed fd", True, "exited", exit_zero, OSError(), False),
+        ):
+            with self.subTest(case=case):
+                transport = self.bounded_pty(minted=minted)
+                child = Mock(returncode=code)
+                child.wait.return_value = code
+                transport.process, transport.fd = child, 321
+                with (
+                    patch.object(
+                        terminal.os, "close", side_effect=close_error
+                    ) as close,
+                    patch.object(terminal.os, "killpg") as kill,
+                ):
+                    transport.disconnect(_state=state)
+                    transport.disconnect()
+                close.assert_called_once_with(321)
+                child.wait.assert_called_once()
+                kill.assert_not_called()
+                self.assertIs(transport.native_exit_verified, expected)
+                self.assertIs(transport.cleanup_confirmed, close_error is None)
+                self.assertEqual(transport.returncode, code)
+                self.assertIsNone(transport.process)
+
+    def test_unreaped_minted_client_is_retained_without_signaling_or_retry(self):
+        transport = self.bounded_pty(minted=True)
+        child = Mock(returncode=None)
+        child.wait.side_effect = subprocess.TimeoutExpired("synthetic", 0.2)
+        transport.process = child
+        with patch.object(terminal.os, "killpg") as kill:
+            transport.disconnect(_state="exited")
+            transport.disconnect()
+        child.wait.assert_called_once_with(timeout=terminal._REAP_WAIT)
+        kill.assert_not_called()
+        self.assertIs(transport.process, child)
+        self.assertIsNone(transport.returncode)
+        self.assertFalse(transport.cleanup_confirmed)
+        self.assertFalse(transport.native_exit_verified)
+
 
 class SyntheticPTYTests(unittest.TestCase):
     def test_local_pty_resize_control_input_backpressure_and_revoke(self):

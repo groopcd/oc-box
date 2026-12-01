@@ -23,8 +23,9 @@ from threading import Event
 from time import monotonic
 
 if __package__:
-    from . import tui_backend, tui_terminal
+    from . import session_terminal, tui_backend, tui_terminal
 else:
+    import session_terminal
     import tui_backend
     import tui_terminal
 
@@ -60,9 +61,12 @@ def _valid_size(columns, rows):
 class _BoundedPTY(tui_terminal.LocalPTY):
     """Reuse LocalPTY with bounded retirement and no manager input queue."""
 
-    def __init__(self):
+    def __init__(self, *, minted=False):
         super().__init__()
         self.cleanup_confirmed = True
+        self.native_exit_verified = False
+        self._minted = minted
+        self._wait_attempted = False
 
     def send(self, content):
         if (
@@ -92,6 +96,10 @@ class _BoundedPTY(tui_terminal.LocalPTY):
                 os.close(fd)
             except OSError:
                 self.cleanup_confirmed = False
+        if self._minted:
+            if process is not None:
+                self._reap_minted(process, had_fd=fd is not None, state=_state)
+            return
         if process is not None:
             if _state == "exited":
                 try:
@@ -124,6 +132,35 @@ class _BoundedPTY(tui_terminal.LocalPTY):
         if _state == "exited" and self.returncode != 0:
             self.state = "failed"
 
+    def _reap_minted(self, process, *, had_fd, state):
+        # A minted client is allowed one bounded passive reap after fd
+        # closure. Keep uncertainty sticky; never signal or wait a second time.
+        if not self._wait_attempted:
+            self._wait_attempted = True
+            try:
+                code = process.wait(timeout=_REAP_WAIT)
+            except (TimeoutExpired, OSError):
+                pass
+            else:
+                if type(code) is int and process.returncode == code:
+                    self.returncode = code
+                    self.native_exit_verified = (
+                        self.cleanup_confirmed
+                        and had_fd
+                        and state == "exited"
+                        and code == session_terminal.RESIDENT_MINTED_EXITED_ZERO
+                    )
+                    if (
+                        state == "exited"
+                        and code != 0
+                        and not self.native_exit_verified
+                    ):
+                        self.state = "failed"
+                    return
+        self.process = process
+        self.cleanup_confirmed = False
+        self.state = "failed"
+
 
 class ManagerTerminal:
     """Single-use local client and lease for the already-authorized controller.
@@ -138,7 +175,15 @@ class ManagerTerminal:
     """
 
     def __init__(
-        self, workspace, session, *, approved, current, attach, lifetime=MAX_LIFETIME
+        self,
+        workspace,
+        session,
+        *,
+        approved,
+        current,
+        attach,
+        lifetime=MAX_LIFETIME,
+        _minted=False,
     ):
         if (
             type(workspace) is not str
@@ -164,7 +209,7 @@ class ManagerTerminal:
         self._attach = attach
         self._deadline = monotonic() + lifetime
         self._revoked = Event()
-        self._pty = _BoundedPTY()
+        self._pty = _BoundedPTY(minted=_minted)
         self._filter = tui_terminal.ControlFilter()
         self._release = None
         self._status = TerminalStatus("new")

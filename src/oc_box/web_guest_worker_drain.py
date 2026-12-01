@@ -71,11 +71,19 @@ class _TerminalActivity(WorkerActivity):
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _NativeTerminalExit:
+    """Verified native exit zero on this exact, locally reaped minted attempt."""
+
+    attempt: object
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _PendingTerminal:
     """Local worker closure can expose this record, never resolve it."""
 
     call: object
     attempt: object
+    native_exit: _NativeTerminalExit | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -340,11 +348,12 @@ class AcceptedWorkers:
             return False
         return self._complete(use, activity, confirmed=confirmed)
 
-    def _finish_terminal(self, use, activity, *, attempted, attempt):
+    def _finish_terminal(self, use, activity, *, attempted, attempt, native_exit=None):
         """Retain a locally reaped terminal as a whole-owner stop obligation.
 
         ``attempt`` is the resident's exact native attempt correlation and is
         supplied only after the terminal's local I/O and direct exec ended.
+        A native exit receipt must be bound to that very attempt.
         No attach attempt can return a successful activity completion here.
         """
         if (
@@ -353,6 +362,12 @@ class AcceptedWorkers:
             or activity is not self._terminal_activity
         ):
             return False
+        if native_exit is not None and (
+            type(native_exit) is not _NativeTerminalExit
+            or attempt is None
+            or native_exit.attempt is not attempt
+        ):
+            return self._complete(use, activity, confirmed=False)
         if attempt is None:
             return self._complete(use, activity, confirmed=attempted is False)
         pending = []
@@ -372,7 +387,9 @@ class AcceptedWorkers:
                     and row.retirement is None
                     and _same(use.stream, row.stamp, disown=True)
                 ):
-                    self._pending_terminal = _PendingTerminal(activity.call, attempt)
+                    self._pending_terminal = _PendingTerminal(
+                        activity.call, attempt, native_exit
+                    )
                     del row.activities[activity]
                     self._cancel(use, row, pending)
                     if self._failed:
@@ -511,7 +528,7 @@ class AcceptedWorkers:
             and not self._notifications
         )
 
-    def _terminal_after_local_drain(self, *, call, attempt):
+    def _terminal_after_local_drain(self, *, call, attempt, native_exit=None):
         """Observe the exact terminal only after permanent fence and joins."""
         with self._lock:
             pending = self._pending_terminal
@@ -519,6 +536,7 @@ class AcceptedWorkers:
                 pending is not None
                 and pending.call is call
                 and pending.attempt is attempt
+                and pending.native_exit is native_exit
                 and self._locally_drained()
             ):
                 return pending

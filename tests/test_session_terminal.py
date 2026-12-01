@@ -385,16 +385,116 @@ class SessionTerminalTests(unittest.TestCase):
             "inputProtocol": 1,
             "role": "controller",
             "info": info,
+            "replay": {"endOffset": 12},
         }
-        for case, override in (
-            ("exact", {}),
+        replay = {"type": "replay_complete", "endOffset": 12}
+        exited = {"type": "exited", "exitCode": 0, "finalOffset": 13}
+        clean_close = (8, b"\x03\xe8")
+
+        def text(value):
+            return (1, json.dumps(value).encode("ascii"))
+
+        started = [text(attached), text(replay)]
+        receipt = terminal.RESIDENT_MINTED_EXITED_ZERO
+        readback_refusals = (
             ("not a root", {root: {"data": {**details, "parentID": "ses_parent"}}}),
             ("wrong project", {root: {"data": {**details, "projectID": "other"}}}),
             ("missing exact ID", {pty: {"data": None}}),
             ("competing PTY", {base: {"data": [info, {"id": "pty_other"}]}}),
             ("PID changed", {base: {"data": [{**info, "pid": 43}]}}),
             ("controller selected", {base + "/read": {"data": {"ptyID": pty_id}}}),
-        ):
+        )
+        events = (
+            ("exact exit", started + [text(exited), clean_close], receipt),
+            ("connection EOF", started, 0),
+            ("no exit event", started + [clean_close], 0),
+            ("exit without clean close", started + [text(exited)], 1),
+            (
+                "shell output resembling exit",
+                started + [(2, text(exited)[1]), clean_close],
+                0,
+            ),
+            (
+                "reserved shell status",
+                started + [text({**exited, "exitCode": receipt}), clean_close],
+                1,
+            ),
+            (
+                "status wraparound",
+                started + [text({**exited, "exitCode": 256 + receipt}), clean_close],
+                1,
+            ),
+            (
+                "foreign attachment",
+                [
+                    text({**attached, "attachmentID": "Z" * 24}),
+                    text(replay),
+                    text(exited),
+                    clean_close,
+                ],
+                None,
+            ),
+            (
+                "foreign terminal or modified event",
+                started + [text({**exited, "ptyID": "pty_other"}), clean_close],
+                None,
+            ),
+            ("before replay", [text(attached), text(exited), clean_close], None),
+            (
+                "after controller loss",
+                started
+                + [
+                    text({"type": "controller_changed", "attachmentID": "Z" * 24}),
+                    text(exited),
+                    clean_close,
+                ],
+                None,
+            ),
+            (
+                "forged replay",
+                [
+                    text(attached),
+                    text({**replay, "endOffset": 11}),
+                    text(exited),
+                    clean_close,
+                ],
+                None,
+            ),
+            (
+                "missing exit status",
+                started + [text({"type": "exited", "finalOffset": 13}), clean_close],
+                None,
+            ),
+            (
+                "boolean exit status",
+                started + [text({**exited, "exitCode": False}), clean_close],
+                None,
+            ),
+            (
+                "non-UTF-8 text frame",
+                started + [(1, json.dumps(exited).encode("utf-16")), clean_close],
+                None,
+            ),
+            (
+                "backwards offset",
+                started + [text({**exited, "finalOffset": 11}), clean_close],
+                None,
+            ),
+            (
+                "duplicate zero exit",
+                started + [text(exited), text(exited), clean_close],
+                None,
+            ),
+            ("other close", started + [text(exited), (8, b"\x03\xf4")], None),
+            (
+                "post-close payload",
+                started + [text(exited), clean_close, text(exited)],
+                None,
+            ),
+        )
+        cases = [(name, {}, batch, expected) for name, batch, expected in events]
+        cases += [(name, override, [], None) for name, override in readback_refusals]
+        for case, override, batch, expected in cases:
             with self.subTest(case=case):
                 responses = {
                     "/api/info": {
@@ -423,10 +523,10 @@ class SessionTerminalTests(unittest.TestCase):
                     return BytesIO(json.dumps(responses[request.selector]).encode())
 
                 peer = Mock()
-                peer.frames.return_value = [
-                    (1, json.dumps(attached).encode()),
-                    (8, b""),
-                ]
+                peer.frames.return_value = batch
+                peer.socket.recv.return_value = b""
+                peer.buffer = bytearray()
+                peer.fragment_type = None
                 with (
                     patch.object(
                         terminal.os, "environ", {"OPENCODE_PASSWORD": "synthetic"}
@@ -434,6 +534,9 @@ class SessionTerminalTests(unittest.TestCase):
                     patch.object(terminal.os, "isatty", return_value=False),
                     patch.object(terminal.sys, "stdin", Mock()),
                     patch.object(terminal.signal, "signal"),
+                    patch.object(
+                        terminal.select, "select", return_value=([peer.socket], [], [])
+                    ),
                     patch.object(
                         terminal, "build_opener", return_value=Mock(open=open_reply)
                     ),
@@ -451,23 +554,30 @@ class SessionTerminalTests(unittest.TestCase):
                         "42",
                         "project_exact",
                     ]
-                    if case == "exact":
-                        self.assertEqual(terminal._main(args), 0)
-                    else:
+                    if expected is None:
                         with self.assertRaises(ValueError):
                             terminal._main(args)
-                if case == "exact":
+                    else:
+                        self.assertEqual(terminal._main(args), expected)
+                if override:
+                    self.assertNotIn(pty + "/snapshot", seen)
+                    websocket.assert_not_called()
+                    output.assert_not_called()
+                else:
                     self.assertEqual(seen, list(responses))
                     websocket.assert_called_once()
                     request = urlsplit(websocket.call_args.args[1])
                     self.assertEqual(request.path, pty + "/connect")
                     self.assertEqual(parse_qs(request.query)["takeover"], ["false"])
-                    output.assert_called_once_with(b"checkpoint")
                     peer.close.assert_called_once()
-                else:
-                    self.assertNotIn(pty + "/snapshot", seen)
-                    websocket.assert_not_called()
-                    output.assert_not_called()
+                    if case == "exact exit":
+                        output.assert_called_once_with(b"checkpoint")
+                        peer.send.assert_not_called()
+                    if case == "shell output resembling exit":
+                        self.assertEqual(
+                            output.call_args_list,
+                            [call(b"checkpoint"), call(text(exited)[1])],
+                        )
 
     def test_new_session_shell_uses_server_environment_not_connecting_client_values(
         self,

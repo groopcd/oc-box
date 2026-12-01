@@ -251,6 +251,7 @@ class _PreparedTerminal:
         self._spent = Lock()
         self._created = None
         self._native_attempt = None
+        self._native_exit = None
 
     def _create_first(self, create, *, deadline):
         reviewed = self._review.terminal
@@ -314,7 +315,7 @@ class _PreparedTerminal:
         ):
             return None
         return admission.workers._terminal_after_local_drain(
-            call=admission._claim, attempt=attempt
+            call=admission._claim, attempt=attempt, native_exit=self._native_exit
         )
 
     def verify_original_stop(
@@ -493,15 +494,17 @@ class _PreparedTerminal:
                 return lease
             return None
 
-        def observe_local_reap(original, *, lease):
+        def observe_local_reap(original, *, lease, native_exit_verified):
             if (
                 original is admission
                 and lease is issued
                 and closed
                 and self._native_attempt is attempt
             ):
-                return attempt
-            return None
+                if minted and native_exit_verified is True:
+                    self._native_exit = workers._NativeTerminalExit(attempt)
+                return attempt, self._native_exit
+            return None, None
 
         result = streams.pump_terminal_stream(
             admission,
@@ -510,6 +513,7 @@ class _PreparedTerminal:
             observe_released=None if single_lifetime else observe_released,
             observe_local_reap=observe_local_reap if single_lifetime else None,
             _counted=self._counted,
+            _minted=minted,
         )
         # A single-lifetime approval spends the slot for the original owner's
         # whole lifetime. Only the legacy mode can reuse it after live proof.

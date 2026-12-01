@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import hmac
 import json
 import os
@@ -69,6 +70,7 @@ class PumpTests(ContextTestCase):
         self.pty = Mock(spec=terminal._BoundedPTY())
         self.pty.state = "connected"
         self.pty.cleanup_confirmed = True
+        self.pty.native_exit_verified = False
         self.pty.send.return_value = True
         self.pty.read.return_value = b""
         self.enter_context(patch.object(terminal, "_BoundedPTY", return_value=self.pty))
@@ -856,12 +858,86 @@ class PumpTests(ContextTestCase):
         self.assertIs(
             fixture.coordinator.drain_review().verdict, worker.DrainReview.UNCONFIRMED
         )
-        self.assertIs(
-            broker.prepared.pending_for_stop(
-                owner=fixture.owner, coordinator=fixture.coordinator
-            ).attempt,
-            attempt,
+        pending = broker.prepared.pending_for_stop(
+            owner=fixture.owner, coordinator=fixture.coordinator
         )
+        self.assertIs(pending.attempt, attempt)
+        self.assertIsNone(pending.native_exit)
+
+    def test_minted_exit_receipt_is_bound_to_attempt_and_original_worker_drain(self):
+        for case, verified, cleanup in (
+            ("exact", True, True),
+            ("status without passive proof", False, True),
+            ("unclosed local I/O", True, False),
+        ):
+            with self.subTest(case=case):
+                self.pty.state = "connected"
+                self.pty.cleanup_confirmed = True
+                self.pty.native_exit_verified = False
+                fixture, broker, upgrade, _, _ = self._first_terminal_fixture()
+                exited = Event()
+
+                def read(_limit):
+                    if exited.is_set():
+                        self.pty.state = "exited"
+                        self.pty.native_exit_verified = verified
+                        self.pty.cleanup_confirmed = cleanup
+                        self.pty.returncode = (
+                            resident.session_terminal.RESIDENT_MINTED_EXITED_ZERO
+                        )
+                        self.pty.fd = self.pty.process = None
+                    return b""
+
+                self.pty.read.side_effect = read
+                self._review_on_foreground(
+                    fixture,
+                    broker,
+                    lambda **_: b"CREATE AND CONNECT TERMINAL\n",
+                    creating=True,
+                )
+                peer = fixture.peer_stream
+                self.assertEqual(
+                    self.read_exact(peer, len(upgrade.reply)), upgrade.reply
+                )
+                self.assertEqual(
+                    self.read_exact(peer, 2 + stream._HEADER.size),
+                    b"\x82\x09"
+                    + stream._HEADER.pack(b"OMS\x01", stream.Record.LOCAL_CLIENT, 0),
+                )
+                attempt = broker.prepared.native_attempt
+
+                def pending_for_stop():
+                    return broker.prepared.pending_for_stop(
+                        owner=fixture.owner, coordinator=fixture.coordinator
+                    )
+
+                self.assertIsNone(pending_for_stop())
+                exited.set()
+                result = fixture.replies.get(timeout=2)
+                self.assertIs(type(result), stream.StreamResult)
+                self.assertIs(result.status.local_cleanup_confirmed, cleanup)
+                self.assertFalse(result.activity_confirmed)
+                self.assertIsNone(pending_for_stop())
+                self.assertIs(
+                    fixture.coordinator.drain_review().verdict,
+                    worker.DrainReview.UNCONFIRMED,
+                )
+                pending = pending_for_stop()
+                if not cleanup:
+                    self.assertIsNone(pending)
+                    continue
+                self.assertIs(pending.attempt, attempt)
+                if not verified:
+                    self.assertIsNone(pending.native_exit)
+                    continue
+                self.assertIs(type(pending.native_exit), worker._NativeTerminalExit)
+                self.assertIs(pending.native_exit.attempt, attempt)
+                with patch.object(
+                    fixture.coordinator._workers,
+                    "_pending_terminal",
+                    replace(pending, native_exit=worker._NativeTerminalExit(attempt)),
+                ):
+                    self.assertIsNone(pending_for_stop())
 
     def test_connect_phrase_never_approves_creation(self):
         fixture, broker, _, posts, _ = self._first_terminal_fixture()
