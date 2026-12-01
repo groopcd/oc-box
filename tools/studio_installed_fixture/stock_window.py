@@ -439,6 +439,23 @@ class _Read:
         )
         return _reference(body.split(b" "))
 
+    def extents(self, ref):
+        body = self._query(
+            "call",
+            ref,
+            "org.a11y.atspi.Component",
+            "GetExtents",
+            b"(iiii)",
+            "u",
+            "0",
+        )
+        values = body.split(b" ")
+        _require(
+            len(values) == 4 and all(re.fullmatch(rb"-?[0-9]{1,6}", v) for v in values),
+            "stock-accessibility-geometry-unverified",
+        )
+        return tuple(map(int, values))
+
     def peer(self, method, name):
         return _number(
             self._query(
