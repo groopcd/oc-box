@@ -727,6 +727,42 @@ class SecurityEvidenceTests(unittest.TestCase):
                         {**scope, **mismatch},
                         root / "bad",
                     )
+            audit_path = root / "pip-audit.json"
+            audited = {"pyte": "0.8.2", "wcwidth": "0.2.13"}
+            audit_bytes = json.dumps(
+                {
+                    "dependencies": [
+                        {"name": name, "version": version, "vulns": []}
+                        for name, version in audited.items()
+                    ]
+                }
+            ).encode()
+            audit_path.write_bytes(audit_bytes)
+            sha[audit_path.name] = hashlib.sha256(audit_bytes).hexdigest()
+            doc["pip_audit_exit"] = 0
+            raw = json.dumps(doc).encode()
+            (root / "security.json").write_bytes(raw)
+            pin = hashlib.sha256(raw).hexdigest()
+            result = runner.security_checks(
+                contract,
+                scanner,
+                root,
+                pin,
+                scope,
+                root / "audited",
+                viewport_versions=audited,
+            )
+            self.assertEqual(result["policy"]["pip-audit.json"], "passed")
+            with self.assertRaises(runner.Refused):
+                runner.security_checks(
+                    contract,
+                    scanner,
+                    root,
+                    pin,
+                    scope,
+                    root / "unaudited",
+                    viewport_versions={**audited, "wcwidth": "0.9.4"},
+                )
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ def admission(profile=_PROFILE):
         "release_channel": "devel",
         "dirty": False,
     }
-    return {
+    receipt = {
         "format": contract.WORKSPACE_ONLY_FORMATS[profile]["handoff"],
         "profile": profile,
         "scope": "admission-only",
@@ -46,6 +46,11 @@ def admission(profile=_PROFILE):
             for key, value in _ADMISSION["browsers"].items()
         },
     }
+    if profile == _V2_PROFILE:
+        receipt[contract.VIEWPORT_DEPENDENCY_PINS] = {
+            f"{name}/__init__.py": sha(name) for name in contract.VIEWPORT_DEPENDENCIES
+        }
+    return receipt
 
 
 def synthetic_records(handoff):
@@ -140,6 +145,26 @@ class WorkspaceOnlyEvidenceTests(unittest.TestCase):
         return contract.workspace_only_observations(
             json.dumps(evidence).encode(), self.admission, _ADMISSION_SHA, oracle
         )
+
+    def test_dependency_pins_are_required_and_closed_only_for_v2(self):
+        key = contract.VIEWPORT_DEPENDENCY_PINS
+        revised = admission(_V2_PROFILE)
+        contract.require_workspace_only_handoff(revised, profile=_V2_PROFILE)
+        for pins in (
+            {},
+            {**revised[key], "textual/__init__.py": sha("outside closure")},
+        ):
+            with self.assertRaises(ValueError):
+                contract.require_workspace_only_handoff(
+                    {**revised, key: pins}, profile=_V2_PROFILE
+                )
+        del revised[key]
+        with self.assertRaises(ValueError):
+            contract.require_workspace_only_handoff(revised, profile=_V2_PROFILE)
+        with self.assertRaises(ValueError):
+            contract.require_workspace_only_handoff(
+                {**self.admission, key: {}}, profile=_PROFILE
+            )
 
     def test_tracked_profile_selects_the_only_admissible_handoff(self):
         legacy = self.admission.copy()

@@ -250,6 +250,11 @@ HANDOFF_FIELDS = (
     }
 )
 WORKSPACE_ONLY_HANDOFF_FIELDS = HANDOFF_FIELDS | {"profile"}
+VIEWPORT_DEPENDENCIES = ("pyte", "wcwidth")
+VIEWPORT_DEPENDENCY_PINS = "installation_dependencies_sha256"
+_VIEWPORT_PYTHON_MEMBER = re.compile(
+    r"(?:[a-zA-Z_][a-zA-Z_0-9]*/)+[a-zA-Z_][a-zA-Z_0-9]*\.py"
+)
 _WORKSPACE_ONLY_BROWSERS = {
     "brave": r"Brave Browser [0-9]+(?:\.[0-9]+){1,4}(?: Chromium: [0-9]+(?:\.[0-9]+){1,4})?",
     "firefox": r"Mozilla Firefox [0-9]+(?:\.[0-9]+){1,4}(?:esr)?",
@@ -353,9 +358,12 @@ def _require_workspace_only_source(source):
 def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
     """Validate the selected closed admission shape; callers verify every pin."""
     require(type(profile) is str and profile in WORKSPACE_ONLY_FORMATS)
+    fields = WORKSPACE_ONLY_HANDOFF_FIELDS
+    if profile == WORKSPACE_ONLY_V2_PROFILE:
+        fields = fields | {VIEWPORT_DEPENDENCY_PINS}
     require(
         type(receipt) is dict
-        and receipt.keys() == WORKSPACE_ONLY_HANDOFF_FIELDS
+        and receipt.keys() == fields
         and receipt["format"] == WORKSPACE_ONLY_FORMATS[profile]["handoff"]
         and receipt["profile"] == profile
         and receipt["scope"] == "admission-only"
@@ -377,6 +385,20 @@ def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
     for key in _HANDOFF_PIN_TABLES:
         pins = receipt[key]
         require(type(pins) is dict and all(_sha(digest) for digest in pins.values()))
+    if profile == WORKSPACE_ONLY_V2_PROFILE:
+        pins = receipt[VIEWPORT_DEPENDENCY_PINS]
+        require(
+            type(pins) is dict
+            and len(pins) <= 256
+            and all(f"{name}/__init__.py" in pins for name in VIEWPORT_DEPENDENCIES)
+            and all(
+                len(name) <= 200
+                and _VIEWPORT_PYTHON_MEMBER.fullmatch(name)
+                and name.split("/", 1)[0] in VIEWPORT_DEPENDENCIES
+                and _sha(digest)
+                for name, digest in pins.items()
+            )
+        )
     browsers = receipt["browsers"]
     require(
         type(browsers) is dict and browsers.keys() == _WORKSPACE_ONLY_BROWSERS.keys()

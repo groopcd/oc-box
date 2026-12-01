@@ -9,7 +9,9 @@ no preflight-only fallback, browser substitute, publication, or outer VM control
 import argparse
 import configparser
 from contextlib import nullcontext
+from email.parser import BytesParser
 import hashlib
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -466,7 +468,9 @@ def checked_json(contract, path, *, maximum=16 * 1024, expected=None):
     return digest, contract.load_json(data)
 
 
-def security_checks(contract, scanner, directory, expected, scope, copies):
+def security_checks(
+    contract, scanner, directory, expected, scope, copies, *, viewport_versions=None
+):
     """Evaluate pinned, separately provenance-reviewed scanner evidence offline."""
     digest, doc = checked_json(contract, directory / "security.json", expected=expected)
     require(
@@ -492,6 +496,23 @@ def security_checks(contract, scanner, directory, expected, scope, copies):
         )
         if name.endswith(".sarif"):
             blockers, _ = scanner._summarize_codeql(report)
+        elif viewport_versions is not None:
+            _, audited = checked_json(
+                contract,
+                report,
+                maximum=scanner.MAX_REPORT_BYTES,
+                expected=doc["reports"][name],
+            )
+            _, blockers = scanner.parse_python(audited, doc["pip_audit_exit"])
+            for package, version in viewport_versions.items():
+                require(
+                    [
+                        row["version"]
+                        for row in audited["dependencies"]
+                        if row["name"].lower() == package
+                    ]
+                    == [version]
+                )
         else:
             _, blockers = scanner.parse_python(
                 scanner._read_report(report), doc["pip_audit_exit"]
@@ -524,8 +545,8 @@ def pip_install(python, wheels, env, batch):
     )
 
 
-def source_test_python(contract, interpreter, env, batch, directory, expected):
-    _, manifest = checked_json(contract, directory / "wheels.json", expected=expected)
+def test_wheel_manifest(contract, path, expected):
+    _, manifest = checked_json(contract, path, expected=expected)
     require(
         type(manifest) is dict
         and 4 <= len(manifest) <= 40
@@ -535,12 +556,109 @@ def source_test_python(contract, interpreter, env, batch, directory, expected):
             for name, value in manifest.items()
         )
     )
+    return manifest
+
+
+def stage_test_wheels(contract, batch, directory, expected, *, retain_manifest=False):
+    path = directory / "wheels.json"
+    if retain_manifest:
+        copy = batch / "inputs/test-wheels.json"
+        read_pin(path, maximum=16 * 1024, expected=expected, copy_to=copy)
+        path = copy
+    manifest = test_wheel_manifest(contract, path, expected)
     wheels = batch / "test-wheels"
     wheels.mkdir(mode=0o700)
     for name, value in manifest.items():
         read_pin(
             directory / name, maximum=80 * _MIB, expected=value, copy_to=wheels / name
         )
+
+
+def viewport_dependencies(contract, batch, expected):
+    """Derive the exact pure-Python runtime closure from the approved offline wheels."""
+    manifest = test_wheel_manifest(
+        contract, batch / "inputs/test-wheels.json", expected
+    )
+    versions, payloads = {}, {}
+    for package in contract.VIEWPORT_DEPENDENCIES:
+        matches = [name for name in manifest if name.lower().startswith(package + "-")]
+        require(len(matches) == 1)
+        name = matches[0]
+        version_tag = re.fullmatch(
+            rf"{package}-([0-9]+\.[0-9]+\.[0-9]+)-(py3|py2\.py3)-none-any\.whl",
+            name,
+        )
+        require(version_tag is not None)
+        version, tag = version_tag.groups()
+        versions[package] = version
+        _, raw = read_pin(
+            batch / "test-wheels" / name,
+            maximum=8 * _MIB,
+            expected=manifest[name],
+            read=True,
+        )
+        metadata = f"{package}-{version}.dist-info"
+        with zipfile.ZipFile(io.BytesIO(raw)) as wheel:
+            items = wheel.infolist()
+            names = {item.orig_filename for item in items}
+            require(
+                0 < len(items) <= 128
+                and len(names) == len(items)
+                and sum(item.file_size for item in items) <= 8 * _MIB
+                and {f"{metadata}/{leaf}" for leaf in ("WHEEL", "METADATA", "RECORD")}
+                <= names
+            )
+            for item in items:
+                path = PurePosixPath(item.orig_filename)
+                require(
+                    path.as_posix() == item.orig_filename == item.filename
+                    and len(path.parts) >= 2
+                    and path.parts[0] in (package, metadata)
+                    and ".." not in path.parts
+                    and "\\" not in item.filename
+                    and not item.flag_bits & 1
+                    and stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+                    and item.file_size <= _MIB
+                )
+                if path.parts[0] == metadata:
+                    continue
+                if path.name == "py.typed" or path.suffix == ".pyi":
+                    continue  # These markers/stubs are not runtime imports.
+                require(
+                    len(item.filename) <= 200
+                    and contract._VIEWPORT_PYTHON_MEMBER.fullmatch(item.filename)
+                    and item.file_size > 0
+                    and all(
+                        f"{parent}/__init__.py" in names
+                        for parent in path.parents
+                        if parent.parts
+                    )
+                )
+                payloads[item.filename] = wheel.read(item)
+            wheel_headers = BytesParser().parsebytes(wheel.read(f"{metadata}/WHEEL"))
+            tags = [f"{part}-none-any" for part in tag.split(".")]
+            require(
+                wheel_headers.get_all("Wheel-Version") == ["1.0"]
+                and wheel_headers.get_all("Root-Is-Purelib") == ["true"]
+                and sorted(wheel_headers.get_all("Tag", [])) == tags
+            )
+            headers = BytesParser().parsebytes(wheel.read(f"{metadata}/METADATA"))
+            require(
+                headers.get_all("Name") == [package]
+                and headers.get_all("Version") == [version]
+                and headers.get_all("Requires-Dist", [])
+                == (["wcwidth"] if package == "pyte" else [])
+                and f"{package}/__init__.py" in payloads
+            )
+    pins = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+    return versions, payloads, pins
+
+
+def source_test_python(
+    contract, interpreter, env, batch, directory, expected, *, staged=False
+):
+    if not staged:
+        stage_test_wheels(contract, batch, directory, expected)
     test_venv = batch / "source-checks"
     command(
         [interpreter, "-I", "-B", "-m", "venv", test_venv],
@@ -550,7 +668,7 @@ def source_test_python(contract, interpreter, env, batch, directory, expected):
         quiet=True,
     )
     python = test_venv / "bin/python"
-    pip_install(python, sorted(wheels.iterdir()), env, batch)
+    pip_install(python, sorted((batch / "test-wheels").iterdir()), env, batch)
     command(
         [python, "-I", "-B", "-m", "pip", "--isolated", "check"], env, batch, quiet=True
     )
@@ -642,13 +760,74 @@ def exercise_once(interpreter, argv, env, batch):
             return None, True
 
 
-def verify_install(python, launcher, package, data, expected_version, env, root):
+def viewport_import_origin(origin, venv):
+    # Tumbleweed puts venv/lib64 on sys.path before venv/lib. Admit only
+    # the standard venv's exact relative alias to the checked install tree.
+    alias = venv / "lib64"
+    if origin.is_relative_to(alias):
+        require(alias.is_symlink() and alias.readlink() == Path("lib"))
+        return venv / "lib" / origin.relative_to(alias)
+    return origin
+
+
+def installed_package_root(python, env, root, *, viewport=False):
     code = "import importlib.util; print(importlib.util.find_spec('oc_box').origin)"
     origin = Path(command([python, "-I", "-B", "-c", code], env, root).decode().strip())
+    venv = python.parent.parent
+    if viewport:
+        origin = viewport_import_origin(origin, venv)
+        site = venv / f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
+        require(origin == site / "site-packages/oc_box/__init__.py")
     target = origin.parent
     require(origin.name == "__init__.py" and target.resolve(strict=True) == target)
-    require(
-        target.is_relative_to(python.parent.parent) and "site-packages" in target.parts
+    require(target.is_relative_to(venv) and "site-packages" in target.parts)
+    return target
+
+
+def install_viewport_dependencies(site, payloads):
+    """Copy only runtime source files, without installing hooks or metadata."""
+    roots = {name.split("/", 1)[0] for name in payloads}
+    require(all(not os.path.lexists(site / name) for name in roots))
+    for relative, content in payloads.items():
+        path = site / relative
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(content)
+        path.chmod(0o400)
+
+
+def verify_viewport_install(site, expected):
+    """Verify the complete package trees at the product's exact install origin."""
+    require(site.resolve(strict=True) == site)
+    roots = {name.split("/", 1)[0] for name in expected}
+    directories = {str(Path(name).parent) for name in expected}
+    actual = set()
+    for root in roots:
+        path = site / root
+        info = path.lstat()
+        require(
+            stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.getuid()
+            and not info.st_mode & 0o7077
+        )
+        for path in path.rglob("*"):
+            relative = path.relative_to(site).as_posix()
+            info = path.lstat()
+            require(info.st_uid == os.getuid() and not info.st_mode & 0o7077)
+            if stat.S_ISDIR(info.st_mode):
+                require(relative in directories)
+                continue
+            require(relative in expected)
+            read_pin(path, maximum=_MIB, expected=expected[relative])
+            actual.add(relative)
+    require(actual == expected.keys())
+
+
+def verify_install(
+    python, launcher, package, data, expected_version, env, root, *, dependencies=None
+):
+    target = installed_package_root(
+        python, env, root, viewport=dependencies is not None
     )
     actual = {}
     for path in target.rglob("*"):
@@ -660,6 +839,24 @@ def verify_install(python, launcher, package, data, expected_version, env, root)
     require(actual == package)
     for relative, expected in data.items():
         read_pin(python.parent.parent / relative, maximum=6 * _MIB, expected=expected)
+    if dependencies is not None:
+        site = target.parent
+        verify_viewport_install(site, dependencies)
+        roots = sorted({name.split("/", 1)[0] for name in dependencies})
+        code = (
+            "import importlib.util, json, sys;"
+            "print(json.dumps([importlib.util.find_spec(n).origin for n in sys.argv[1:]]))"
+        )
+        origins = json.loads(
+            command([python, "-I", "-B", "-c", code, *roots], env, root)
+        )
+        require(
+            [
+                viewport_import_origin(Path(origin), python.parent.parent)
+                for origin in origins
+            ]
+            == [site / name / "__init__.py" for name in roots]
+        )
     digest, _ = read_pin(launcher, maximum=8 * 1024)
     require(
         command([launcher, "--version"], env, root).decode()
@@ -753,6 +950,7 @@ def main(argv=None):
         identity = source_snapshot(history, source_git, source, args.expect_commit)
         phase = "tracked-acceptance-profile"
         profile = source_profile(source_git, contract)
+        workspace_v2 = profile == contract.WORKSPACE_ONLY_V2_PROFILE
         profile_fields = {"profile": profile} if profile else {}
         formats = contract.WORKSPACE_ONLY_FORMATS.get(profile)
         runner_pins = {}
@@ -971,6 +1169,19 @@ def main(argv=None):
         read_pin(copies["sdist"], maximum=64 * _MIB, expected=args.expect_sdist_sha256)
         result["checks"]["build_only_wheel_and_sdist"] = "passed"
 
+        viewport_versions = dependency_payloads = dependency_pins = None
+        if workspace_v2:
+            phase = "viewport-dependency-inputs"
+            stage_test_wheels(
+                contract,
+                batch,
+                paths["test_deps_dir"],
+                args.expect_test_deps_sha256,
+                retain_manifest=True,
+            )
+            viewport_versions, dependency_payloads, dependency_pins = (
+                viewport_dependencies(contract, batch, args.expect_test_deps_sha256)
+            )
         phase = "security-evidence-policy"
         result["security"] = security_checks(
             contract,
@@ -979,6 +1190,7 @@ def main(argv=None):
             args.expect_security_sha256,
             scope,
             batch / "security",
+            viewport_versions=viewport_versions,
         )
         require(
             all(value == "passed" for value in result["security"]["policy"].values())
@@ -997,8 +1209,18 @@ def main(argv=None):
         )
         python, launcher = (environment / "bin" / name for name in ("python", "oc-box"))
         pip_install(python, [copies["wheel"]], env, batch)
+        if workspace_v2:
+            site = installed_package_root(python, env, batch, viewport=True).parent
+            install_viewport_dependencies(site, dependency_payloads)
         launcher_sha = verify_install(
-            python, launcher, package, data, identity["version"], env, batch
+            python,
+            launcher,
+            package,
+            data,
+            identity["version"],
+            env,
+            batch,
+            dependencies=dependency_pins,
         )
         result["checks"]["wheel_matches_source_and_noneditable_install"] = "passed"
 
@@ -1016,6 +1238,7 @@ def main(argv=None):
             batch,
             paths["test_deps_dir"],
             args.expect_test_deps_sha256,
+            staged=workspace_v2,
         )
         unit = contract.load_json(
             command(
@@ -1115,6 +1338,8 @@ def main(argv=None):
                 for name in _BROWSERS
             },
         }
+        if workspace_v2:
+            report[contract.VIEWPORT_DEPENDENCY_PINS] = dependency_pins
         if profile:
             contract.require_workspace_only_handoff(report, profile=profile)
         new_json(receipt, report)
@@ -1196,6 +1421,7 @@ def main(argv=None):
                 identity["version"],
                 env,
                 batch,
+                dependencies=dependency_pins,
             )
             == launcher_sha
         )

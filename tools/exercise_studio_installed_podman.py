@@ -345,7 +345,7 @@ def admission(args, runner, contract, opts, runner_pins, *, profile=None):
     return digest, receipt
 
 
-def installed_identity(args, runner, source_git, identity, receipt):
+def installed_identity(args, runner, source_git, identity, receipt, contract):
     public = identity["version"].split("+", 1)[0]
     dist = args.batch / "dist"
     wheel = dist / f"oc_box-{public}-py3-none-any.whl"
@@ -430,6 +430,12 @@ def installed_identity(args, runner, source_git, identity, receipt):
         launcher.startswith(b"#!" + os.fsencode(python) + b"\n")
         and os.access(args.oc_box, os.X_OK)
     )
+    if receipt.get("profile") == contract.WORKSPACE_ONLY_V2_PROFILE:
+        _, _, dependencies = runner.viewport_dependencies(
+            contract, args.batch, receipt["test_deps_sha256"]
+        )
+        require(dependencies == receipt[contract.VIEWPORT_DEPENDENCY_PINS])
+        runner.verify_viewport_install(site, dependencies)
     return site
 
 
@@ -550,6 +556,14 @@ class _FixtureImports:
             full = ".".join(("oc_box", *(parts[:-1] if package else parts)))
             add(full, root / source, digest, package=package, installed=True)
         require("oc_box" in self.members and self.members["oc_box"][2])
+        self.owned_roots = self.providers | {"oc_box", _FIXTURE_PACKAGE}
+        for name, digest in receipt.get("installation_dependencies_sha256", {}).items():
+            source = Path(name)
+            parts = source.with_suffix("").parts
+            package = parts[-1] == "__init__"
+            full = ".".join(parts[:-1] if package else parts)
+            add(full, handoff.site / source, digest, package=package, installed=True)
+            self.owned_roots |= {parts[0]}
 
     def trusted_stdlib_path(self, value):
         if not isinstance(value, str) or not Path(value).is_absolute():
@@ -645,7 +659,7 @@ def fixture_modules(handoff):
     loader = _FixtureImports(handoff, Path(os.__file__).resolve(strict=True).parent)
     for name, module in tuple(sys.modules.items()):
         root = name.partition(".")[0]
-        require(root not in loader.providers | {"oc_box", _FIXTURE_PACKAGE, "tools"})
+        require(root not in loader.owned_roots | {"tools"})
         if name == "__main__":
             continue
         require(loader.cached_stdlib(name, module))
@@ -658,10 +672,7 @@ def fixture_modules(handoff):
         sys.meta_path[:] = previous_meta
         sys.path[:] = previous_path
         for name in tuple(sys.modules):
-            if name.partition(".")[0] in loader.providers | {
-                "oc_box",
-                _FIXTURE_PACKAGE,
-            }:
+            if name.partition(".")[0] in loader.owned_roots:
                 del sys.modules[name]
 
 
@@ -883,7 +894,9 @@ def main(argv=None):
                 )
                 == identity
             )
-            site = installed_identity(args, runner, current_git, identity, receipt)
+            site = installed_identity(
+                args, runner, current_git, identity, receipt, contract
+            )
             require(disk_mount(site) == mount)
             pinned_inputs(args, runner, prerequisite, opts, receipt, current_git)
             return site
