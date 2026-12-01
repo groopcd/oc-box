@@ -29,10 +29,19 @@ with the original workspace and host mirror unchanged. Leave the v5 and
 earlier workspace-only-v1 requirements and receipts intact; a refusal in
 this profile does not satisfy their positive restore cases.
 
+Brave and Firefox remain loopback-only for the entire browser case. The
+disposable conversion approval may use verified DNS and HTTPS only to the
+official npm registry during the genuine production CLI/SDK preflight.
+Require independently verified scope and revocation when preflight ends;
+the decline case must perform no external egress. Staged packages, a
+substituted registry, or a previous preflight result do not establish this
+case. No other workspace, provider, or browser traffic is admitted.
+
 ## One invocation per frozen release channel
 
 Use a disposable non-root x86-64 Linux guest with working loopback as its sole
-network interface, a local rootless-overlay Podman installation, Python 3.11+
+network interface outside the reviewed v2 conversion preflight, a local
+rootless-overlay Podman installation, Python 3.11+
 with offline `venv`/`ensurepip`, and the repository's normal offline test tools
 (including Node, GNU makeinfo and age). Use a fresh, private disk-backed work
 parent outside both checkouts and the account's normal home. Both checkouts

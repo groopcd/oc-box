@@ -473,6 +473,30 @@ class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.validate(self.evidence)
 
+    def test_network_boundary_requires_positive_evidence_in_each_case(self):
+        for index, name, check in (
+            (0, "brave", "browser_case_loopback_only"),
+            (1, "firefox", "browser_case_loopback_only"),
+            (2, "conversion-decline", "conversion_decline_no_external_egress"),
+            (3, "conversion-approve", "conversion_preflight_official_registry_only"),
+            (3, "conversion-approve", "conversion_egress_revoked_after_preflight"),
+        ):
+            with self.subTest(case=name, check=check):
+                partial = copy.deepcopy(self.evidence)
+                partial["cases"] = partial["cases"][: index + 1]
+                case = partial["cases"][-1]
+                self.assertEqual(case["name"], name)
+                del case["checks"][check]
+                with self.assertRaises(ValueError):
+                    self.validate(partial)
+                case["checks"][check] = False
+                _, complete = self.validate(partial)
+                self.assertFalse(complete)
+                if index + 1 < len(self.evidence["cases"]):
+                    partial["cases"].extend(self.evidence["cases"][index + 1 :])
+                    with self.assertRaises(ValueError):
+                        self.validate(partial)
+
     def test_merge_requires_no_route_capability_and_both_preserving_refusals(self):
         for path, replacement in (
             (

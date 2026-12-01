@@ -75,6 +75,7 @@ _WORKSPACE_ONLY_BLOCKERS = (
 _WORKSPACE_ONLY_V2_BLOCKERS = (
     *_WORKSPACE_ONLY_COMMON_BLOCKERS,
     "session-merge-no-effect-trials-unavailable",
+    "conversion-registry-egress-proof-unavailable",
     *_WORKSPACE_ONLY_ARCHIVE_BLOCKERS,
 )
 

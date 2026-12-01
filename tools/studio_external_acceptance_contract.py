@@ -165,10 +165,25 @@ def _workspace_only_cases(browser_checks, exits):
 WORKSPACE_ONLY_CASES = _workspace_only_cases(
     _WORKSPACE_ONLY_BROWSER, _WORKSPACE_ONLY_EXITS
 )
-WORKSPACE_ONLY_V2_CASES = _workspace_only_cases(
-    _WORKSPACE_ONLY_BROWSER + ("studio_no_host_history_mirror_access",),
-    dict.fromkeys(("primary", "backup", "restore", "session_backup"), 0),
-)
+WORKSPACE_ONLY_V2_CASES = {
+    **_workspace_only_cases(
+        _WORKSPACE_ONLY_BROWSER
+        + ("studio_no_host_history_mirror_access", "browser_case_loopback_only"),
+        dict.fromkeys(("primary", "backup", "restore", "session_backup"), 0),
+    ),
+    "conversion-decline": (
+        CASES["conversion-decline"][0] + ("conversion_decline_no_external_egress",),
+        *CASES["conversion-decline"][1:],
+    ),
+    "conversion-approve": (
+        CASES["conversion-approve"][0]
+        + (
+            "conversion_preflight_official_registry_only",
+            "conversion_egress_revoked_after_preflight",
+        ),
+        *CASES["conversion-approve"][1:],
+    ),
+}
 _CASES_BY_PROFILE = {
     None: CASES,
     WORKSPACE_ONLY_PROFILE: WORKSPACE_ONLY_CASES,
