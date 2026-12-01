@@ -23,7 +23,7 @@ if __package__:
         workspace_service,
     )
     from . import web_studio_guest_durable_fence as guest_fence
-    from .web_guest_worker_drain import DrainReview
+    from .web_guest_worker_drain import DrainReview, _PendingTerminal
     from .web_manager_document_reads import ReadGrant
 else:
     import tui_operations
@@ -33,7 +33,7 @@ else:
     import web_studio_guest_durable_fence as guest_fence
     import workspace_control
     import workspace_service
-    from web_guest_worker_drain import DrainReview
+    from web_guest_worker_drain import DrainReview, _PendingTerminal
     from web_manager_document_reads import ReadGrant
 
 
@@ -216,7 +216,6 @@ class _ResidentArchiveHandoff:
             and retained._resident_launch is launch
             and launch._workspace_handoff is self
             and launch.outcome is foreground.Outcome.CLOSED
-            and launch.retirement is DrainReview.VERIFIED
             and retained._resident_owner is launch.owner is resident
             and resident.identity is launch._identity
             and retained._resident_producer is producer
@@ -253,15 +252,30 @@ class _ResidentArchiveHandoff:
         # Stop and release already verified the selected history disposition.
         # Use the receipt issued by this custody without reopening either store.
         if type(archive_receipt) is prepared.WorkspaceHistoryReceipt:
-            return (
+            if not (
                 archive_receipt is custody._workspace_receipt
                 and type(archive_receipt.source) is prepared.CheckedHistory
                 and archive_receipt.source is launch._history is custody._checked
                 and archive_receipt.source.identity is resident.identity
                 and getattr(custody, history._CLAIM, None) is None
+            ):
+                return False
+            pending = archive_receipt.source._terminal_pending
+            if pending is None:
+                return launch.retirement is DrainReview.VERIFIED
+            # Only the exact workspace-only terminal closure that went
+            # through the original stopped-runtime verifier qualifies here.
+            return (
+                type(pending) is _PendingTerminal
+                and launch._workspace_only
+                and launch.retirement is DrainReview.UNCONFIRMED
+                and stop.terminal_pending is stop.terminal_stopped is pending
+                and stop.terminal is not None
+                and launch.terminal_prepared is stop.terminal
             )
         return (
-            type(archive_receipt) is history.HostHistoryReceipt
+            launch.retirement is DrainReview.VERIFIED
+            and type(archive_receipt) is history.HostHistoryReceipt
             and archive_receipt.source is launch._history is custody._checked
             and type(archive_receipt._pass) is history._Pass
             and archive_receipt._pass is getattr(custody, history._CLAIM, None)
@@ -993,10 +1007,12 @@ class WorkspaceActions:
             self._check_document()
             return operations.Outcome.COMPLETED
         proof = self._launch.owner if resident is None else resident._producer._proof
-        if (
-            monotonic() >= deadline
-            or (resident is None and proof._foreground_studio is not self._launch)
-            or self._launch.retirement is not DrainReview.VERIFIED
+        if monotonic() >= deadline or (
+            resident is None
+            and (
+                proof._foreground_studio is not self._launch
+                or self._launch.retirement is not DrainReview.VERIFIED
+            )
         ):
             return operations.Outcome.REFUSED
         if resident is None and (

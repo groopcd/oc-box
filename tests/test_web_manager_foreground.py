@@ -20,6 +20,47 @@ from test_web_studio_guest_owner import GuestOwnerFixture
 
 
 class ForegroundSettingsTests(unittest.TestCase):
+    def test_archive_receiver_waits_only_for_a_locally_closed_handoff(self):
+        for drain, pending, handoff, outcome, waits in (
+            (DrainReview.VERIFIED, None, object(), foreground.Outcome.CLOSED, True),
+            (
+                DrainReview.UNCONFIRMED,
+                object(),
+                object(),
+                foreground.Outcome.CLOSED,
+                True,
+            ),
+            (DrainReview.UNCONFIRMED, None, object(), foreground.Outcome.CLOSED, False),
+            (DrainReview.UNCONFIRMED, object(), None, foreground.Outcome.CLOSED, False),
+            (
+                DrainReview.UNCONFIRMED,
+                object(),
+                object(),
+                foreground.Outcome.INTERRUPTED,
+                False,
+            ),
+        ):
+            with self.subTest(drain=drain, outcome=outcome, waits=waits):
+                launch = foreground._ForegroundLaunch(None, None, frozenset())
+                launch._retirement = drain
+                launch._workspace_handoff = handoff
+                receiver = launch._archive_receiver = Mock()
+                with (
+                    patch.object(
+                        foreground, "_terminal", return_value=nullcontext(object())
+                    ),
+                    patch.object(launch, "_serve", return_value=outcome),
+                    patch.object(launch, "retire", return_value=drain),
+                    patch.object(
+                        launch, "_workspace_terminal_stop_pending", return_value=pending
+                    ),
+                ):
+                    self.assertIs(
+                        foreground._run_foreground(launch, "ses_fixture"), launch
+                    )
+                self.assertEqual(receiver.stop_unsealed.call_count, int(waits))
+                self.assertEqual(receiver.close.call_count, int(not waits))
+
     def binding_options(self, launch):
         terminal, transport, allocation = Mock(), Mock(), Mock()
         transport.bind.return_value.coordinator._listening._scope = object()

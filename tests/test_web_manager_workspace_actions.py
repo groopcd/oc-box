@@ -18,7 +18,7 @@ from oc_box import web_studio_guest_native_host as native
 from oc_box import web_studio_guest_passive_stop as passive
 from oc_box import web_studio_guest_prepared_carrier as carrier
 from oc_box import web_studio_guest_prepared_wire as prepared_wire
-from oc_box.web_guest_worker_drain import DrainReview
+from oc_box.web_guest_worker_drain import DrainReview, _PendingTerminal
 
 
 class ReviewedWorkspaceHandoff(unittest.TestCase):
@@ -201,6 +201,12 @@ class ReviewedWorkspaceHandoff(unittest.TestCase):
             (backup, "workspace", None, completed),
             (restore, "workspace", None, completed),
             (session_backup, "workspace", None, completed),
+            (backup, "workspace", "terminal-verified", completed),
+            (backup, "workspace", "terminal-not-stopped", uncertain),
+            (session_backup, "workspace", "terminal-other-attachment", uncertain),
+            (restore, "workspace", "terminal-other-mode", uncertain),
+            (backup, "workspace", "unconfirmed-without-terminal", uncertain),
+            (backup, "host", "unconfirmed-without-terminal", uncertain),
             (backup, "workspace", "release", uncertain),
             (restore, "workspace", "copied-receipt", uncertain),
             (session_backup, "workspace", "truthy-receipt", uncertain),
@@ -239,7 +245,14 @@ class ReviewedWorkspaceHandoff(unittest.TestCase):
                     container_id="b" * 64,
                     started_at="2026-01-01T00:00:00Z",
                 )
-                checked = carrier.CheckedHistory(identity, b"synthetic history")
+                pending = (
+                    _PendingTerminal(object(), object())
+                    if fault is not None and fault.startswith("terminal-")
+                    else None
+                )
+                checked = carrier.CheckedHistory(
+                    identity, b"synthetic history", pending
+                )
                 run = SimpleNamespace(
                     _release_attempted=fault != "incomplete-release",
                     _blocked=True,
@@ -273,7 +286,14 @@ class ReviewedWorkspaceHandoff(unittest.TestCase):
                 )
                 launch = action._launch = SimpleNamespace(
                     owner=resident,
-                    retirement=DrainReview.VERIFIED,
+                    retirement=(
+                        DrainReview.UNCONFIRMED
+                        if pending is not None
+                        or fault == "unconfirmed-without-terminal"
+                        else DrainReview.VERIFIED
+                    ),
+                    _workspace_only=fault != "terminal-other-mode",
+                    terminal_prepared=object() if pending is not None else None,
                     _identity=identity,
                     _history=checked,
                     outcome=foreground.Outcome.CLOSED,
@@ -324,6 +344,10 @@ class ReviewedWorkspaceHandoff(unittest.TestCase):
                     )
                     stop = passive._Pass(launch, stop_ticket, stop_receipt)
                     stop.attempted = True
+                    if fault != "terminal-not-stopped":
+                        stop.terminal_stopped = pending
+                    if fault == "terminal-other-attachment":
+                        stop.terminal = object()
                     if fault == "stop-child":
                         stop.child = object()
                     setattr(custody, passive._CLAIM, stop)

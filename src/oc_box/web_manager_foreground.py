@@ -881,9 +881,12 @@ def _run_foreground(held, selected_root):
             receiver = held._archive_receiver
             if receiver is not None:
                 if (
-                    held.cleanup_verified
-                    and held.outcome is Outcome.CLOSED
+                    held.outcome is Outcome.CLOSED
                     and held._workspace_handoff is not None
+                    and (
+                        held.cleanup_verified
+                        or held._workspace_terminal_stop_pending() is not None
+                    )
                 ):
                     receiver.stop_unsealed()
                 else:
