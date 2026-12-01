@@ -1125,6 +1125,82 @@ class PumpTests(ContextTestCase):
             fixture.coordinator.drain_review().verdict, worker.DrainReview.UNCONFIRMED
         )
 
+    def test_minted_terminal_refuses_peer_loss_after_metadata_or_during_bind(self):
+        for stage in ("metadata retirement", "foreground bind"):
+            for loss in ("early bytes", "half close"):
+                with self.subTest(stage=stage, loss=loss):
+                    fixture, broker, _, posts, _ = self._first_terminal_fixture()
+                    peer = fixture.peer_stream
+                    hook = (
+                        fixture.proc.retire
+                        if stage == "metadata retirement"
+                        else fixture.bind_first
+                    )
+                    original = hook.side_effect
+
+                    def lose_peer(*args, **kwargs):
+                        result = original(*args, **kwargs)
+                        if loss == "early bytes":
+                            peer.sendall(b"before upgrade")
+                        else:
+                            peer.shutdown(socket.SHUT_WR)
+                        return result
+
+                    hook.side_effect = lose_peer
+                    self._review_on_foreground(
+                        fixture,
+                        broker,
+                        lambda **_: b"CREATE AND CONNECT TERMINAL\n",
+                        creating=True,
+                    )
+                    self.assertIs(
+                        type(fixture.replies.get(timeout=2)),
+                        resident.ResidentTerminalError,
+                    )
+                    try:
+                        self.assertEqual(peer.recv(1), b"")
+                    except ConnectionResetError:
+                        self.assertEqual(loss, "early bytes")
+                    self.assertEqual(len(posts), 1)
+                    self.assertEqual(
+                        fixture.bind_first.call_count, int(stage == "foreground bind")
+                    )
+                    self.assertIsNone(broker.prepared.native_attempt)
+                    self.pty.connect.assert_not_called()
+                    self.assertIs(
+                        fixture.coordinator.drain_review().verdict,
+                        worker.DrainReview.UNCONFIRMED,
+                    )
+
+    def test_terminal_101_refuses_bytes_arriving_after_writable_validation(self):
+        owned, peer = socket.socketpair()
+        with owned, peer:
+            peer.setblocking(False)
+            pump = object.__new__(stream._Pump)
+            pump.stream = owned
+            pump.use = object()
+            pump.end = monotonic() + 2
+            pump.admission = SimpleNamespace(
+                upgrade=SimpleNamespace(
+                    reply=b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+                ),
+                workers=SimpleNamespace(current=lambda _: True),
+            )
+
+            def ready(event, deadline, authorize):
+                self.assertTrue(pump._flags(event, 0) & event)
+                self.assertLess(monotonic(), deadline)
+                self.assertTrue(authorize())
+                peer.sendall(b"before upgrade")
+                return True
+
+            pump._ready = ready
+            pump.authorized = lambda *_: True
+            with self.assertRaises(stream.TerminalStreamError):
+                pump.upgrade()
+            with self.assertRaises(BlockingIOError):
+                peer.recv(1)
+
     def run_worker(self, *, small_buffer=False, upgrade=None, single_lifetime=False):
         owned, peer = socket.socketpair()
         self.addCleanup(peer.close)

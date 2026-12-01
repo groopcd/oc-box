@@ -259,11 +259,13 @@ class _Pump:
             record = browser_wire.binary_record(record)
         self._write_wire(record, end, authorize)
 
-    def _write_wire(self, record, end, authorize):
+    def _write_wire(self, record, end, authorize, *, upgrading=False):
         for part in record:
             pending = memoryview(part)
             while pending:
                 if not self._ready(select.POLLOUT, end, authorize):
+                    raise TerminalStreamError()
+                if upgrading and self._flags(select.POLLIN, 0) & select.POLLIN:
                     raise TerminalStreamError()
                 try:
                     count = self.stream.send(pending)
@@ -331,7 +333,10 @@ class _Pump:
             if self._flags(select.POLLIN, 0) & select.POLLIN:
                 raise TerminalStreamError()
             self._write_wire(
-                (self.admission.upgrade.reply,), end, lambda: self.authorized(end, None)
+                (self.admission.upgrade.reply,),
+                end,
+                lambda: self.authorized(end, None),
+                upgrading=True,
             )
 
     def loop(self, attempt, dispatch, binding):

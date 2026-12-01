@@ -66,6 +66,16 @@ _BROWSER_EVENTS = (
 )
 
 
+def _upgrade_idle(stream):
+    """Keep the original browser stream empty until the upgrade is sent."""
+    try:
+        poller = select.poll()
+        poller.register(stream, _BROWSER_EVENTS)
+        return not poller.poll(0)
+    except (OSError, ValueError):
+        return False
+
+
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _Pending:
     nonce: bytes
@@ -724,9 +734,11 @@ class TerminalBroker:
                     rechecked = select_pty(review_until)
                     if not terminal._same_terminal(first.terminal, rechecked):
                         raise terminal.ResidentTerminalError()
-            if monotonic() >= review_until or (
-                creating and not exchange.await_bind(rechecked)
+            if creating and (
+                not _upgrade_idle(use.stream) or not exchange.await_bind(rechecked)
             ):
+                raise terminal.ResidentTerminalError()
+            if monotonic() >= review_until or not _upgrade_idle(use.stream):
                 raise terminal.ResidentTerminalError()
             return prepared.serve(rechecked=rechecked)
         finally:
@@ -873,9 +885,17 @@ class TerminalBroker:
                 deadline = exchange.review_until
 
                 def bound_scope():
-                    return observe(
-                        first.document, first.worker, first.upgrade, deadline=deadline
-                    ) is first.document and selection._owner_current(deadline)
+                    return (
+                        observe(
+                            first.document,
+                            first.worker,
+                            first.upgrade,
+                            deadline=deadline,
+                        )
+                        is first.document
+                        and selection._owner_current(deadline)
+                        and _upgrade_idle(first.worker.stream)
+                    )
 
                 if (
                     type(minted) is terminal.NativeTerminal
