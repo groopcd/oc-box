@@ -9,6 +9,7 @@ import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hmac
+import json
 import math
 import secrets
 import select
@@ -16,6 +17,7 @@ from threading import Condition, Event, Lock, current_thread
 from time import monotonic
 
 if __package__:
+    from . import workspace_control
     from . import web_guest_duplex_exec as duplex, web_guest_worker_drain as workers
     from . import web_manager_access as access
     from . import (
@@ -25,6 +27,7 @@ if __package__:
     from . import (
         web_manager_resident_terminal as terminal,
         web_manager_terminal_browser as wire,
+        web_manager_terminal_stream as streams,
         web_manager_stock_session as sessions,
     )
     from . import (
@@ -34,6 +37,7 @@ if __package__:
     from .web_studio_guest import GuestGrant
     from .web_studio_send import _read_reply
 else:
+    import workspace_control
     import web_guest_duplex_exec as duplex
     import web_guest_worker_drain as workers
     import web_manager_access as access
@@ -41,6 +45,7 @@ else:
     import web_manager_possession as possession
     import web_manager_resident_terminal as terminal
     import web_manager_terminal_browser as wire
+    import web_manager_terminal_stream as streams
     import web_manager_stock_session as sessions
     import web_named_native_profile as native
     import web_studio_guest_binding as bindings
@@ -55,6 +60,7 @@ _PROBE_SECONDS = 3
 _SESSION_LIMIT = 8192
 _TERMINALS_LIMIT = 64 * 1024
 _MAX_TERMINALS = 64
+_PTY_ROUTE = b"/api/experimental/persistent-pty/"
 _BROWSER_EVENTS = (
     select.POLLIN | select.POLLERR | select.POLLRDHUP | select.POLLHUP | select.POLLNVAL
 )
@@ -73,7 +79,7 @@ class SelectionObservation:
     document: possession.DocumentPossession
     worker: workers.AcceptedWorker
     upgrade: wire.Upgrade
-    terminal: terminal.NativeTerminal
+    terminal: terminal.NativeTerminal | terminal._EmptyTerminal
 
 
 class _CountedRead:
@@ -86,8 +92,8 @@ class _CountedRead:
         self.ended.set()
 
 
-class _NativeRead:
-    """Sequential small GETs on the already authenticated original TCP peer."""
+class _NativePeer:
+    """Bounded exchanges on the already authenticated original TCP peer."""
 
     def __init__(self, peer, lease, current, deadline):
         identity = lease.identity
@@ -106,7 +112,7 @@ class _NativeRead:
             + b"Authorization: Basic "
             + auth
             + b"\r\nAccept: application/json\r\nAccept-Encoding: identity"
-            + b"\r\nConnection: keep-alive\r\n\r\n"
+            + b"\r\nConnection: keep-alive\r\n"
         )
         peer.open()  # Spend the one existing hardened handoff, never reopen.
 
@@ -146,10 +152,31 @@ class _NativeRead:
             raise terminal.ResidentTerminalError()
 
     def get(self, route, limit):
+        return self._request(b"GET " + route + self.headers + b"\r\n", limit)
+
+    def create_first(self, route, directory, dispatch):
+        body = json.dumps(
+            {"args": [], "cwd": directory, "title": "Terminal", "env": {}},
+            separators=(",", ":"),
+        ).encode("ascii")
+        request = (
+            b"POST "
+            + route
+            + self.headers
+            + b"Content-Type: application/json\r\nContent-Length: "
+            + str(len(body)).encode("ascii")
+            + b"\r\n\r\n"
+            + body
+        )
+        return self._request(request, _TERMINALS_LIMIT, dispatch=dispatch)
+
+    def _request(self, request, limit, *, dispatch=None):
         self.idle(self.deadline)
-        if not self.current(self.deadline) or not self.peer.send(
-            b"GET " + route + self.headers
-        ):
+        if not self.current(self.deadline):
+            raise terminal.ResidentTerminalError()
+        if dispatch is not None:
+            dispatch()
+        if not self.peer.send(request):
             raise terminal.ResidentTerminalError()
         body = _read_reply(self._recv, closing=False, limit=limit, raw=True)
         if self.pending is not None:
@@ -163,8 +190,7 @@ class _NativeRead:
         return value["data"]
 
 
-def _selected(reader, lease, profile, project, deadline):
-    reader.deadline = deadline
+def _session_root(reader, profile, project):
     detail = reader.get(profile.detail, _SESSION_LIMIT)
     if (
         type(detail) is not dict
@@ -172,11 +198,20 @@ def _selected(reader, lease, profile, project, deadline):
         or sessions._session_row(detail, profile, project=project) != project
     ):
         raise terminal.ResidentTerminalError()
-    route = (
+
+
+def _terminal_route(profile):
+    return (
         b"/api/experimental/session/" + profile.session.encode("ascii") + b"/terminal"
     )
+
+
+def _selected(reader, lease, profile, project, deadline, *, allow_empty=False):
+    reader.deadline = deadline
+    _session_root(reader, profile, project)
+    route = _terminal_route(profile)
     table = reader.get(route, _TERMINALS_LIMIT)
-    if type(table) is not list or not 1 <= len(table) <= _MAX_TERMINALS:
+    if type(table) is not list or len(table) > _MAX_TERMINALS:
         raise terminal.ResidentTerminalError()
     indexed = {}
     for row in table:
@@ -189,6 +224,10 @@ def _selected(reader, lease, profile, project, deadline):
             raise terminal.ResidentTerminalError()
         indexed[ident] = row
     current = reader.get(route + b"/read", _TERMINALS_LIMIT)
+    if allow_empty and not table and current is None:
+        return terminal._EmptyTerminal(
+            lease.identity, profile.session, profile.directory, project
+        )
     pty = current.get("ptyID") if type(current) is dict else None
     if type(pty) is not str:
         raise terminal.ResidentTerminalError()
@@ -338,8 +377,8 @@ class TerminalSelection:
             return nonce
 
     @contextmanager
-    def _exchange(self, use, upgrade, *, deadline):
-        """Spend the proof, and borrow the one counted read on this worker."""
+    def _exchange(self, use, upgrade, *, deadline, counted=None):
+        """Spend the proof and open one original worker's counted tunnel."""
         if (
             type(use) is not workers.AcceptedWorker
             or type(upgrade) is not wire.Upgrade
@@ -377,15 +416,19 @@ class TerminalSelection:
         registry = self._scope.coordinator._workers
         poller = select.poll()
         poller.register(use.stream, _BROWSER_EVENTS)
-        counted = _CountedRead()
-        activity = registry.admit(use, wake=counted.wake)
+        reader_work = _CountedRead()
+        activity = (
+            registry.admit(use, wake=reader_work.wake)
+            if counted is None
+            else counted.admit(wake=reader_work.wake)
+        )
         if activity is None:
             raise terminal.ResidentTerminalError()
 
         def current(limit):
             return (
                 monotonic() < limit
-                and not counted.ended.is_set()
+                and not reader_work.ended.is_set()
                 and self._worker_current(use)
                 and self._document_current()
                 # Until the actual 101, even one more request byte is a loss
@@ -395,40 +438,117 @@ class TerminalSelection:
 
         confirmed = False
         try:
-            peer = counted.process.start(
+            peer = reader_work.process.start(
                 self._lease,
                 deadline=end,
                 current=lambda limit: current(limit) and self._owner_current(limit),
                 running=lambda: current(end),
             )
-            reader = _NativeRead(peer, self._lease, current, end)
+            reader = _NativePeer(peer, self._lease, current, end)
 
             def selected(limit):
                 limit = min(limit, monotonic() + _PROBE_SECONDS)
                 if not current(limit) or not self._owner_current(limit):
                     raise terminal.ResidentTerminalError()
                 result = _selected(
-                    reader, self._lease, self._profile, self._project, limit
+                    reader,
+                    self._lease,
+                    self._profile,
+                    self._project,
+                    limit,
+                    allow_empty=counted is not None,
                 )
                 if not self._owner_current(limit) or not current(limit):
                     raise terminal.ResidentTerminalError()
                 return result
 
+            def create(reviewed, limit):
+                owner = self._scope.owner
+                path, baseline = owner._producer._path, owner.stop_token
+                limit = min(limit, monotonic() + _PROBE_SECONDS)
+                profile, project = self._profile, self._project
+                route = _terminal_route(profile)
+
+                def check():
+                    if (
+                        not current(limit)
+                        or not workspace_control.unchanged(path, baseline)
+                        or not self._owner_current(limit)
+                        or not workspace_control.unchanged(path, baseline)
+                        or not current(limit)
+                    ):
+                        raise terminal.ResidentTerminalError()
+
+                def dispatch():
+                    check()
+                    if counted.dispatched:
+                        raise terminal.ResidentTerminalError()
+                    # A lost or ambiguous response does not release the claim.
+                    counted.dispatched = True
+
+                try:
+                    with workspace_control.admission(
+                        path, timeout=max(0, limit - monotonic())
+                    ):
+                        # Do not hold admission during the TTY review. Stock
+                        # create itself has no compare-and-create condition.
+                        for _ in range(2):
+                            check()
+                            if not terminal._same_selection(reviewed, selected(limit)):
+                                raise terminal.ResidentTerminalError()
+                        reader.deadline = limit
+                        created = reader.create_first(
+                            route, profile.directory, dispatch
+                        )
+                        pty = created.get("id") if type(created) is dict else None
+                        if type(pty) is not str or terminal._PTY.fullmatch(pty) is None:
+                            raise terminal.ResidentTerminalError()
+                        validate = terminal.session_terminal._resident_pty
+                        pid = validate(created, pty, profile.session, profile.directory)
+                        info = reader.get(
+                            _PTY_ROUTE + pty.encode("ascii"), _TERMINALS_LIMIT
+                        )
+                        table = reader.get(route, _TERMINALS_LIMIT)
+                        latest = reader.get(route + b"/read", _TERMINALS_LIMIT)
+                        _session_root(reader, profile, project)
+                        terminal.session_terminal._verify_first_pty(
+                            info,
+                            table,
+                            latest,
+                            pty,
+                            pid,
+                            profile.session,
+                            profile.directory,
+                        )
+                        check()
+                    return terminal.NativeTerminal(
+                        self._lease.identity,
+                        profile.session,
+                        pty,
+                        profile.directory,
+                        pid,
+                    )
+                except (OSError, ValueError, RecursionError):
+                    raise terminal.ResidentTerminalError() from None
+
             first = SelectionObservation(
                 self._launch.document, use, upgrade, selected(end)
             )
-            yield first, selected, reader.idle
+            yield first, selected, reader.idle, create
         finally:
             try:
-                confirmed = counted.process.retire() is True
+                confirmed = reader_work.process.retire() is True
             finally:
-                confirmed = registry.complete(use, activity, confirmed=confirmed)
+                if counted is None:
+                    confirmed = registry.complete(use, activity, confirmed=confirmed)
+                else:
+                    counted.uncertain = not confirmed
             if not confirmed:
                 raise terminal.ResidentTerminalError()
 
     def observe(self, use, upgrade, *, deadline):
         """One read-only observation; the broker instead holds the counted read."""
-        with self._exchange(use, upgrade, deadline=deadline) as (first, _, _):
+        with self._exchange(use, upgrade, deadline=deadline) as (first, _, _, _):
             pass
         if not self._current(use, deadline):
             raise terminal.ResidentTerminalError()
@@ -438,13 +558,14 @@ class TerminalSelection:
 @dataclass(slots=True, eq=False, repr=False)
 class _ReviewRead:
     deadline: float
-    result: terminal.NativeTerminal | None = None
+    result: terminal.NativeTerminal | terminal._EmptyTerminal | None = None
 
 
 class _ReviewExchange:
-    def __init__(self, observation, review_until):
+    def __init__(self, observation, review_until, counted):
         self.original = observation
         self.review_until = review_until
+        self.counted = counted
         self.changed = Condition()
         self.read = self.prepared = None
         self.claimed = self.finished = self.closed = False
@@ -477,7 +598,7 @@ class _ReviewExchange:
                 idle(self.review_until, milliseconds=25)
                 continue
             result = selected(request.deadline)
-            if not terminal._same_terminal(self.original.terminal, result):
+            if not terminal._same_selection(self.original.terminal, result):
                 raise terminal.ResidentTerminalError()
             with self.changed:
                 request.result = self.original.terminal
@@ -530,17 +651,21 @@ class TerminalBroker:
     def serve(self, use, upgrade, *, deadline):
         """Wait on this original worker, then serve only the approved stream."""
         selection = self._selection
+        counted = streams._CountedTerminal(selection._scope.coordinator._workers, use)
         exchange = None
         try:
-            with selection._exchange(use, upgrade, deadline=deadline) as (
+            with selection._exchange(
+                use, upgrade, deadline=deadline, counted=counted
+            ) as (
                 first,
                 select_pty,
                 idle,
+                create,
             ):
                 review_until = min(
                     selection._grant.expires_at, monotonic() + terminal._REVIEW_SECONDS
                 )
-                exchange = _ReviewExchange(first, review_until)
+                exchange = _ReviewExchange(first, review_until, counted)
                 with self._lock:
                     self._pending_review = exchange
                 try:
@@ -551,15 +676,19 @@ class TerminalBroker:
                     raise
                 if prepared is None:
                     return None
-                rechecked = select_pty(review_until)
-                if not terminal._same_terminal(first.terminal, rechecked):
-                    raise terminal.ResidentTerminalError()
-            # The exclusive terminal activity can be admitted only after the
-            # exact metadata activity is independently confirmed closed.
+                if type(first.terminal) is terminal._EmptyTerminal:
+                    rechecked = prepared._create_first(create, deadline=review_until)
+                else:
+                    rechecked = select_pty(review_until)
+                    if not terminal._same_terminal(first.terminal, rechecked):
+                        raise terminal.ResidentTerminalError()
             if monotonic() >= review_until:
                 raise terminal.ResidentTerminalError()
             return prepared.serve(rechecked=rechecked)
         finally:
+            # If no attach attained its independently reaped local exec,
+            # any dispatched creation remains an unconfirmed native effect.
+            counted.finish()
             if exchange is not None:
                 exchange.close()
                 with self._lock:
@@ -589,6 +718,7 @@ class TerminalBroker:
             exchange.claimed = True
 
         first = exchange.original
+        creating = type(first.terminal) is terminal._EmptyTerminal
 
         def observe(document, use, upgrade, *, deadline):
             on_foreground = current_thread() is scope.coordinator._foreground
@@ -631,20 +761,32 @@ class TerminalBroker:
             deadline = min(deadline, exchange.review_until)
             if review.terminal is not first.terminal or cancelled():
                 return None
+            if creating:
+                action = (
+                    "Create this root session's first native persistent terminal and "
+                    "allow this original Studio document to control it once.\n"
+                )
+                phrase = "CREATE AND CONNECT TERMINAL"
+            else:
+                action = (
+                    f"Existing terminal: {first.terminal.pty_id}\n"
+                    "Allow this original Studio document to control this terminal once.\n"
+                )
+                phrase = "CONNECT TERMINAL"
             tty.discard_typeahead()
             tty.write(
                 f"\nStudio terminal review for workspace {scope.workspace_id}\n"
                 f"Project: {review.project!a}\n"
                 f"Root session: {first.terminal.session_id}\n"
-                f"Existing terminal: {first.terminal.pty_id}\n"
-                "Allow this original Studio document to control this terminal once.\n"
-                "Type CONNECT TERMINAL and press Enter to approve: ",
+                + action
+                + f"Type {phrase} and press Enter to approve: ",
                 deadline=deadline,
             )
             answer = tty.line(deadline=deadline, cancelled=cancelled)
             tty.check()
             if (
-                answer in (b"CONNECT TERMINAL\n", b"CONNECT TERMINAL\r\n")
+                answer
+                in (f"{phrase}\n".encode("ascii"), f"{phrase}\r\n".encode("ascii"))
                 and not cancelled()
             ):
                 return review
@@ -655,7 +797,7 @@ class TerminalBroker:
             tty.check()
             # Server-side identity for this one possession-checked exchange.
             browser = GuestGrant(selection._grant.expires_at)
-            prepared = terminal.review_terminal(
+            prepared = terminal._review_terminal(
                 scope,
                 terminal.ResidentTerminalWitness(scope.owner, current, selected),
                 first.document,
@@ -666,6 +808,8 @@ class TerminalBroker:
                 observe_exchange=observe,
                 confirm_local=confirm,
                 single_lifetime=True,
+                first=first.terminal if creating else None,
+                counted=exchange.counted,
             )
             self._prepared = prepared
         except (OSError, ValueError, EOFError):

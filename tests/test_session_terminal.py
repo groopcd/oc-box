@@ -266,6 +266,13 @@ class SessionTerminalTests(unittest.TestCase):
                 [attached, {"type": "controller_changed", "attachmentID": "U" * 24}],
                 [b"checkpoint"],
             ),
+            (
+                "noninteger exit status",
+                42,
+                info,
+                [attached, {"type": "exited", "exitCode": "synthetic raw diagnostic"}],
+                [b"checkpoint"],
+            ),
         ):
             with self.subTest(case=case):
                 responses = [
@@ -350,6 +357,117 @@ class SessionTerminalTests(unittest.TestCase):
                         },
                     )
                     peer.close.assert_called_once()
+
+    def test_minted_helper_checks_exact_get_and_inventory_without_selecting_current(
+        self,
+    ):
+        address = "http://127.0.0.1:12345"
+        session, cwd, pty_id, attachment = "ses_fixture", "/project", "pty_a", "T" * 24
+        root = "/api/session/" + session
+        base = f"/api/experimental/session/{session}/terminal"
+        pty = "/api/experimental/persistent-pty/" + pty_id
+        info = {
+            "id": pty_id,
+            "sessionID": session,
+            "cwd": cwd,
+            "pid": 42,
+            "status": "running",
+        }
+        details = {
+            "id": session,
+            "projectID": "project_exact",
+            "location": {"directory": cwd},
+            "time": {"created": 1, "updated": 2},
+        }
+        attached = {
+            "type": "attached",
+            "attachmentID": attachment,
+            "inputProtocol": 1,
+            "role": "controller",
+            "info": info,
+        }
+        for case, override in (
+            ("exact", {}),
+            ("not a root", {root: {"data": {**details, "parentID": "ses_parent"}}}),
+            ("wrong project", {root: {"data": {**details, "projectID": "other"}}}),
+            ("missing exact ID", {pty: {"data": None}}),
+            ("competing PTY", {base: {"data": [info, {"id": "pty_other"}]}}),
+            ("PID changed", {base: {"data": [{**info, "pid": 43}]}}),
+            ("controller selected", {base + "/read": {"data": {"ptyID": pty_id}}}),
+        ):
+            with self.subTest(case=case):
+                responses = {
+                    "/api/info": {
+                        "version": "2.4.1",
+                        "pid": 135,
+                        "urls": [address],
+                        "capabilities": {"persistentPty": True},
+                    },
+                    root: {"data": details},
+                    pty: {"data": info},
+                    base: {"data": [info]},
+                    base + "/read": {"data": None},
+                    pty + "/snapshot": {
+                        "data": {
+                            "info": {**info, "output": {"tail": 12}},
+                            "checkpoint": "Y2hlY2twb2ludA==",
+                        }
+                    },
+                    **override,
+                }
+                seen = []
+
+                def open_reply(request, *, timeout):
+                    self.assertEqual(request.get_method(), "GET")
+                    seen.append(request.selector)
+                    return BytesIO(json.dumps(responses[request.selector]).encode())
+
+                peer = Mock()
+                peer.frames.return_value = [
+                    (1, json.dumps(attached).encode()),
+                    (8, b""),
+                ]
+                with (
+                    patch.object(
+                        terminal.os, "environ", {"OPENCODE_PASSWORD": "synthetic"}
+                    ),
+                    patch.object(terminal.os, "isatty", return_value=False),
+                    patch.object(terminal.sys, "stdin", Mock()),
+                    patch.object(terminal.signal, "signal"),
+                    patch.object(
+                        terminal, "build_opener", return_value=Mock(open=open_reply)
+                    ),
+                    patch.object(terminal, "WebSocket", return_value=peer) as websocket,
+                    patch.object(terminal, "output") as output,
+                ):
+                    args = [
+                        address,
+                        session,
+                        cwd,
+                        terminal.RESIDENT_MINTED_ARGUMENT,
+                        pty_id,
+                        "135",
+                        attachment,
+                        "42",
+                        "project_exact",
+                    ]
+                    if case == "exact":
+                        self.assertEqual(terminal._main(args), 0)
+                    else:
+                        with self.assertRaises(ValueError):
+                            terminal._main(args)
+                if case == "exact":
+                    self.assertEqual(seen, list(responses))
+                    websocket.assert_called_once()
+                    request = urlsplit(websocket.call_args.args[1])
+                    self.assertEqual(request.path, pty + "/connect")
+                    self.assertEqual(parse_qs(request.query)["takeover"], ["false"])
+                    output.assert_called_once_with(b"checkpoint")
+                    peer.close.assert_called_once()
+                else:
+                    self.assertNotIn(pty + "/snapshot", seen)
+                    websocket.assert_not_called()
+                    output.assert_not_called()
 
     def test_new_session_shell_uses_server_environment_not_connecting_client_values(
         self,

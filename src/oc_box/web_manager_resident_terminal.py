@@ -39,6 +39,7 @@ else:
 
 _SESSION = re.compile(r"ses[A-Za-z0-9_-]{1,200}")
 _PTY = re.compile(r"pty[A-Za-z0-9_-]{1,200}")
+_PROJECT = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _PASSWORD = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 _ENDPOINT = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})")
 _REVIEW_SECONDS = 60
@@ -60,7 +61,7 @@ class ResidentTerminalError(ValueError):
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class NativeTerminal:
-    """Verified native session location and its exact current running PTY."""
+    """Verified native session location and an exact running PTY."""
 
     identity: GuestOwnerIdentity
     session_id: str
@@ -81,11 +82,34 @@ def _same_terminal(original, observed):
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _EmptyTerminal:
+    """Positive evidence of an empty native list and no current PTY."""
+
+    identity: GuestOwnerIdentity
+    session_id: str
+    directory: str
+    project: str
+
+
+def _same_selection(original, observed):
+    if type(original) is _EmptyTerminal:
+        return (
+            type(observed) is _EmptyTerminal
+            and observed.identity is original.identity
+            and observed.session_id == original.session_id
+            and observed.directory == original.directory
+            and observed.project == original.project
+        )
+    return _same_terminal(original, observed)
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class NativeAttempt:
     """Nonsecret correlation for this remote client, not native evidence."""
 
     terminal: NativeTerminal
     attachment_id: str
+    minted_project: str | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -117,7 +141,7 @@ class TerminalReview:
     scope: access.ResidentTerminalScope
     document: object
     project: str
-    terminal: NativeTerminal
+    terminal: NativeTerminal | _EmptyTerminal
     single_lifetime: bool = False
 
 
@@ -179,6 +203,11 @@ def _command(scope, attempt):
         raise ResidentTerminalError()
     environment["OPENCODE_PASSWORD"] = password
     terminal = attempt.terminal
+    mode = (
+        session_terminal.RESIDENT_ARGUMENT
+        if attempt.minted_project is None
+        else session_terminal.RESIDENT_MINTED_ARGUMENT
+    )
     return box.ContainerCommand(
         [
             *owner._producer._engine(),
@@ -201,24 +230,54 @@ def _command(scope, attempt):
             identity.endpoint,
             terminal.session_id,
             terminal.directory,
-            session_terminal.RESIDENT_ARGUMENT,
+            mode,
             terminal.pty_id,
             str(identity.native_pid),
             attempt.attachment_id,
             *(() if terminal.pty_pid is None else (str(terminal.pty_pid),)),
+            *(() if attempt.minted_project is None else (attempt.minted_project,)),
         ],
         environment,
     )
 
 
 class _PreparedTerminal:
-    def __init__(self, review, witness, admission, observe_exchange):
+    def __init__(self, review, witness, admission, observe_exchange, counted=None):
         self._review = review
         self._witness = witness
         self._admission = admission
         self._observe_exchange = observe_exchange
+        self._counted = counted
         self._spent = Lock()
+        self._created = None
         self._native_attempt = None
+
+    def _create_first(self, create, *, deadline):
+        reviewed = self._review.terminal
+        scope, counted = self._review.scope, self._counted
+        if (
+            type(reviewed) is not _EmptyTerminal
+            or counted is None
+            or counted.dispatched
+            or not counted.workers.current(counted.use)
+            or not scope.owner._terminal_claim.locked()
+        ):
+            raise ResidentTerminalError()
+        created = create(reviewed, deadline)
+        if (
+            not counted.dispatched
+            or type(created) is not NativeTerminal
+            or created.identity is not reviewed.identity
+            or created.session_id != reviewed.session_id
+            or created.directory != reviewed.directory
+            or type(created.pty_id) is not str
+            or _PTY.fullmatch(created.pty_id) is None
+            or type(created.pty_pid) is not int
+            or not 0 < created.pty_pid <= 2**31 - 1
+        ):
+            raise ResidentTerminalError()
+        self._created = created
+        return created
 
     @property
     def native_attempt(self) -> NativeAttempt | None:
@@ -308,11 +367,13 @@ class _PreparedTerminal:
         """Only on the original worker, while the spent proof is current.
 
         For the single-lifetime broker, ``rechecked`` is the same worker's
-        fresh observation on the original metadata tunnel, already retired
-        before admitting the exclusive terminal activity.
+        fresh observation on the original metadata tunnel. The tunnel has
+        retired; its counted terminal activity continues through this attach.
         """
         admission = self._admission
-        scope, target = self._review.scope, self._review.terminal
+        scope, reviewed = self._review.scope, self._review.terminal
+        minted = type(reviewed) is _EmptyTerminal
+        target = self._created if minted else reviewed
         owner, coordinator = scope.owner, scope.coordinator
         use, site = admission.use, scope._listening.prelisten.manager
         witness = self._witness
@@ -335,6 +396,8 @@ class _PreparedTerminal:
         if not self._spent.acquire(blocking=False):
             raise ResidentTerminalError()
         try:
+            if minted and (target is None or rechecked is not target):
+                raise ResidentTerminalError()
             if rechecked is not None and (
                 not single_lifetime
                 or target.pty_pid is None
@@ -402,7 +465,9 @@ class _PreparedTerminal:
             )
             if not _same_terminal(target, latest) or not exact(deadline):
                 raise ResidentTerminalError()
-            attempt = NativeAttempt(target, secrets.token_urlsafe(18))
+            attempt = NativeAttempt(
+                target, secrets.token_urlsafe(18), reviewed.project if minted else None
+            )
             command = _command(scope, attempt)
             issued = tui_backend.TerminalHandle(
                 command,
@@ -444,6 +509,7 @@ class _PreparedTerminal:
             attach=attach,
             observe_released=None if single_lifetime else observe_released,
             observe_local_reap=observe_local_reap if single_lifetime else None,
+            _counted=self._counted,
         )
         # A single-lifetime approval spends the slot for the original owner's
         # whole lifetime. Only the legacy mode can reuse it after live proof.
@@ -481,6 +547,36 @@ def review_terminal(
     even before spawn. The caller retains the original owner through a
     separately verified whole-owner stop; this API never clears the claim.
     """
+    return _review_terminal(
+        scope,
+        witness,
+        document,
+        use,
+        upgrade,
+        browser,
+        session_id,
+        observe_exchange=observe_exchange,
+        confirm_local=confirm_local,
+        single_lifetime=single_lifetime,
+    )
+
+
+def _review_terminal(
+    scope,
+    witness,
+    document,
+    use,
+    upgrade,
+    browser,
+    session_id,
+    *,
+    observe_exchange,
+    confirm_local,
+    single_lifetime,
+    first=None,
+    counted=None,
+):
+    """The broker may additionally review a positively empty original root."""
     if __package__:
         from .web_manager_possession import DocumentPossession
     else:
@@ -499,6 +595,28 @@ def review_terminal(
         or type(session_id) is not str
         or _SESSION.fullmatch(session_id) is None
         or type(single_lifetime) is not bool
+        or (
+            counted is not None
+            and (
+                not single_lifetime
+                or type(counted) is not streams._CountedTerminal
+                or counted.workers is not scope.coordinator._workers
+                or counted.use is not use
+                or counted.activity is None
+            )
+        )
+        or (
+            first is not None
+            and (
+                counted is None
+                or type(first) is not _EmptyTerminal
+                or first.identity is not scope.identity
+                or first.session_id != session_id
+                or first.directory != scope.owner.custody._scope.workdir
+                or type(first.project) is not str
+                or _PROJECT.fullmatch(first.project) is None
+            )
+        )
         or (
             witness.retired is not None
             if single_lifetime
@@ -542,7 +660,9 @@ def review_terminal(
 
         if not current():
             raise ResidentTerminalError()
-        target = _selected(scope, witness, session_id, deadline)
+        target = (
+            _selected(scope, witness, session_id, deadline) if first is None else first
+        )
         review = TerminalReview(
             scope,
             document,
@@ -556,8 +676,11 @@ def review_terminal(
             is not review
             or not scope.owner._control_withheld()
             or not current()
-            or not _same_terminal(
-                target, _selected(scope, witness, session_id, deadline)
+            or (
+                first is None
+                and not _same_terminal(
+                    target, _selected(scope, witness, session_id, deadline)
+                )
             )
             or not current()
         ):
@@ -583,8 +706,11 @@ def review_terminal(
             scope.manager_origin,
             upgrade=upgrade,
             single_lifetime=single_lifetime,
+            **({"_claim": counted.claim} if counted is not None else {}),
         )
-        prepared = _PreparedTerminal(review, witness, admission, observe_exchange)
+        prepared = _PreparedTerminal(
+            review, witness, admission, observe_exchange, counted=counted
+        )
         return prepared
     finally:
         if prepared is None:

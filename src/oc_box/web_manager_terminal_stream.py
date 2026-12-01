@@ -61,6 +61,33 @@ class TerminalStreamError(ValueError):
         super().__init__("Terminal stream refused.")
 
 
+class _CountedTerminal:
+    """Keep the original broker worker counted from selection through attach."""
+
+    def __init__(self, workers, use):
+        self.workers, self.use = workers, use
+        self.claim = Lock()
+        self.activity = None
+        self.dispatched = self.uncertain = False
+
+    def admit(self, *, wake):
+        self.activity = self.workers._admit_terminal(
+            self.use, call=self.claim, wake=wake
+        )
+        return self.activity
+
+    def finish(self, *, attempted=False, attempt=None):
+        if self.activity is None:
+            return False
+        activity, self.activity = self.activity, None
+        return self.workers._finish_terminal(
+            self.use,
+            activity,
+            attempted=attempted or self.dispatched or self.uncertain,
+            attempt=attempt,
+        )
+
+
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class TerminalStreamAdmission:
     """Trusted, host-only observation, never synthesized from a wire record."""
@@ -74,7 +101,7 @@ class TerminalStreamAdmission:
     origin: str
     upgrade: browser_wire.Upgrade | None = None
     single_lifetime: bool = False
-    _claim: Lock = field(default_factory=Lock, init=False)
+    _claim: Lock = field(default_factory=Lock, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,7 +357,13 @@ class _Pump:
 
 
 def pump_terminal_stream(
-    admission, *, observe, attach, observe_released=None, observe_local_reap=None
+    admission,
+    *,
+    observe,
+    attach,
+    observe_released=None,
+    observe_local_reap=None,
+    _counted=None,
 ):
     """Run on the original registered worker after independent admission.
 
@@ -390,6 +423,18 @@ def pump_terminal_stream(
                 or not callable(observe_local_reap)
             )
         )
+        or (
+            _counted is not None
+            and (
+                type(_counted) is not _CountedTerminal
+                or observe_local_reap is None
+                or _counted.workers is not admission.workers
+                or _counted.use is not admission.use
+                or _counted.claim is not admission._claim
+                or _counted.activity is None
+                or _counted.uncertain
+            )
+        )
         or not all(callable(fn) for fn in (observe, attach))
         or getattr(_ACTIVE, "pumping", False)
         or not admission.workers.current(admission.use)
@@ -399,7 +444,7 @@ def pump_terminal_stream(
     _ACTIVE.pumping = True
     try:
         return _run_admitted(
-            admission, observe, attach, observe_released, observe_local_reap
+            admission, observe, attach, observe_released, observe_local_reap, _counted
         )
     finally:
         # Spend the exchange, not just the approval object. The registry still
@@ -410,7 +455,9 @@ def pump_terminal_stream(
             del _ACTIVE.pumping
 
 
-def _run_admitted(admission, observe, attach, observe_released, observe_local_reap):
+def _run_admitted(
+    admission, observe, attach, observe_released, observe_local_reap, counted
+):
     pump = _Pump(admission, observe, attach)
     if not pump.authorized(pump.end, None):
         raise TerminalStreamError()
@@ -436,7 +483,9 @@ def _run_admitted(admission, observe, attach, observe_released, observe_local_re
         binding,
         observe_binding=lambda: binding if pump.scope(pump.end, pump.issued) else None,
     )
-    if observe_local_reap is None:
+    if counted is not None:
+        activity = counted.activity
+    elif observe_local_reap is None:
         activity = admission.workers.admit(admission.use, wake=pump.cancelled.set)
     else:
         activity = admission.workers._admit_terminal(
@@ -481,12 +530,14 @@ def _run_admitted(admission, observe, attach, observe_released, observe_local_re
             attempt.close()
         finally:
             confirmed = _account_end(
-                pump, attempt, activity, observe_released, observe_local_reap
+                pump, attempt, activity, observe_released, observe_local_reap, counted
             )
     return StreamResult(status, sent, confirmed)
 
 
-def _account_end(pump, attempt, activity, observe_released, observe_local_reap):
+def _account_end(
+    pump, attempt, activity, observe_released, observe_local_reap, counted
+):
     admission = pump.admission
     cleaned = (
         pump.attempted
@@ -508,6 +559,8 @@ def _account_end(pump, attempt, activity, observe_released, observe_local_reap):
                 native_attempt = observe_local_reap(admission, lease=pump.issued)
             except Exception:
                 pass
+        if counted is not None:
+            return counted.finish(attempted=pump.attempted, attempt=native_attempt)
         return admission.workers._finish_terminal(
             admission.use, activity, attempted=pump.attempted, attempt=native_attempt
         )

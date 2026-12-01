@@ -27,6 +27,7 @@ EXISTING_ONLY_ARGUMENT = (
     "existing-only"  # Internal helper protocol, not an oc-box CLI option.
 )
 RESIDENT_ARGUMENT = "resident-existing-pty"  # Internal private Studio helper.
+RESIDENT_MINTED_ARGUMENT = "resident-minted-pty"
 _RESIDENT_VERSION = "2.4.1"
 
 
@@ -233,7 +234,57 @@ def _resident_pty(info, pty_id, session_id, cwd):
     return pid
 
 
-def run(address, session, cwd, *, existing_only: bool = False, resident=None):
+def _verify_first_pty(info, terminals, current, pty_id, pid, session, cwd):
+    """Match the mint receipt against both native readbacks before control."""
+    if (
+        current is not None
+        or type(terminals) is not list
+        or len(terminals) != 1
+        or _resident_pty(terminals[0], pty_id, session, cwd) != pid
+        or _resident_pty(info, pty_id, session, cwd) != pid
+    ):
+        raise ValueError("Reviewed persistent terminal changed.")
+
+
+def _minted_terminal(request, session, cwd, pty_id, pid):
+    base = "/api/experimental/session/" + session + "/terminal"
+
+    def get(path):
+        response = request("GET", path)
+        if type(response) is not dict or response.keys() != {"data"}:
+            raise ValueError("Reviewed persistent terminal unavailable.")
+        return response["data"]
+
+    info = get("/api/experimental/persistent-pty/" + pty_id)
+    _verify_first_pty(info, get(base), get(base + "/read"), pty_id, pid, session, cwd)
+    return info
+
+
+def _unique_fields(pairs):
+    value = {}
+    for key, field in pairs:
+        if key in value:
+            raise ValueError("Reviewed terminal response unavailable.")
+        value[key] = field
+    return value
+
+
+def run(
+    address,
+    session,
+    cwd,
+    *,
+    existing_only: bool = False,
+    resident=None,
+    minted_project=None,
+):
+    if minted_project is not None and (
+        type(resident) is not tuple
+        or len(resident) != 4
+        or type(minted_project) is not str
+        or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", minted_project) is None
+    ):
+        raise ValueError("Invalid reviewed resident terminal identity.")
     if resident is not None and (
         not existing_only
         or type(resident) is not tuple
@@ -286,7 +337,12 @@ def run(address, session, cwd, *, existing_only: bool = False, resident=None):
                 body = response.read(MAX_FRAME + 1)
                 if not 0 < len(body) <= MAX_FRAME:
                     raise ValueError("Reviewed terminal response unavailable.")
-                return json.loads(body)
+                return json.loads(
+                    body,
+                    object_pairs_hook=_unique_fields
+                    if minted_project is not None
+                    else None,
+                )
             return json.load(response)
 
     info = request("GET", "/api/info")
@@ -306,6 +362,10 @@ def run(address, session, cwd, *, existing_only: bool = False, resident=None):
         ):
             raise ValueError("Original resident terminal service unavailable.")
         details = request("GET", "/api/session/" + session)
+        if minted_project is not None and (
+            type(details) is not dict or details.keys() != {"data"}
+        ):
+            raise ValueError("Reviewed terminal session unavailable.")
         details = details.get("data", details) if type(details) is dict else None
         if (
             type(details) is not dict
@@ -313,7 +373,23 @@ def run(address, session, cwd, *, existing_only: bool = False, resident=None):
             or details.get("location") != {"directory": cwd}
         ):
             raise ValueError("Reviewed terminal session unavailable.")
-    terminal = choose_terminal(request, session, cwd, existing_only=existing_only)
+        if minted_project is not None and (
+            details.get("projectID") != minted_project
+            or "parentID" in details
+            or "subpath" in details
+            or type(times := details.get("time")) is not dict
+            or "archived" in times
+            or any(
+                type(times.get(key)) not in (int, float)
+                or not 0 <= times[key] <= 2**53 - 1
+                for key in ("created", "updated")
+            )
+        ):
+            raise ValueError("Reviewed terminal session unavailable.")
+    if minted_project is None:
+        terminal = choose_terminal(request, session, cwd, existing_only=existing_only)
+    else:
+        terminal = _minted_terminal(request, session, cwd, expected_pty, resident[3])
     if resident is not None:
         pty_pid = _resident_pty(terminal, expected_pty, session, cwd)
         if len(resident) == 4 and pty_pid != resident[3]:
@@ -388,7 +464,12 @@ def run(address, session, cwd, *, existing_only: bool = False, resident=None):
                         raise ValueError("Reviewed terminal control unavailable.")
                     output(payload)
                     continue
-                event = json.loads(payload)
+                event = json.loads(
+                    payload,
+                    object_pairs_hook=_unique_fields
+                    if minted_project is not None
+                    else None,
+                )
                 if resident is not None and (
                     type(event) is not dict
                     or (not attached and event.get("type") != "attached")
@@ -424,7 +505,17 @@ def run(address, session, cwd, *, existing_only: bool = False, resident=None):
                 elif event.get("type") == "resized":
                     output(base64.b64decode(event["checkpoint"]))
                 elif event.get("type") == "exited":
-                    code = event.get("exitCode") or 0
+                    exit_code = event.get("exitCode")
+                    if (
+                        resident is not None
+                        and exit_code is not None
+                        and (
+                            type(exit_code) is not int
+                            or not -(2**31) <= exit_code <= 2**31 - 1
+                        )
+                    ):
+                        raise ValueError("Reviewed terminal exit unavailable.")
+                    code = exit_code or 0
                 if resident is not None and not controlling:
                     raise ValueError("Reviewed terminal control unavailable.")
             cols, rows = terminal_size()
@@ -474,13 +565,25 @@ def _main(arguments):
                 *map(int, arguments[7:]),
             ),
         )
+    if (
+        len(arguments) == 9
+        and arguments[3] == RESIDENT_MINTED_ARGUMENT
+        and re.fullmatch(r"[1-9][0-9]{0,9}", arguments[5])
+        and re.fullmatch(r"[1-9][0-9]{0,9}", arguments[7])
+    ):
+        return run(
+            *arguments[:3],
+            existing_only=True,
+            resident=(arguments[4], int(arguments[5]), arguments[6], int(arguments[7])),
+            minted_project=arguments[8],
+        )
     raise ValueError("Invalid native session terminal arguments.")
 
 
 if __name__ == "__main__":
     try:
         sys.exit(_main(sys.argv[1:]))
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         print(
             "oc-box: Native session terminal connection failed; private response data was not logged.",
             file=sys.stderr,
