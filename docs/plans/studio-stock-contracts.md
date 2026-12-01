@@ -118,6 +118,15 @@ selection before creation, then bind the one new PTY and shell. A missing
 or uncertain result never authorizes another creation, takeover, or
 replacement.
 
+Normal shutdown of that newly created terminal requires the shell's voluntary
+`exit 0` verified on its original native attachment. Verify shell and client
+reap before checking history. Only the pinned native terminal daemon may
+remain through that check; verify it is reaped after the original OpenCode
+owner's normal EOF before the no-force workspace stop. A stock 2.4.1
+synthetic-workspace probe exercised the native exit receipt and daemon reap.
+Installed browser, guest-process, and whole-container release evidence is
+still required.
+
 **Request:** Add an authenticated, recoverable retirement acknowledgment
 for one non-reusable lease on the exact daemon incarnation, session, and
 PTY. Only report retirement once the native attachment is gone, its input

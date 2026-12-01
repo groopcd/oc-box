@@ -567,14 +567,13 @@ Authored review cases, without stock execution:
 | Bound native document with the reviewed layout, exact root and seed, and stable selected rows | Original digests independently of Chat |
 | View, document, row or bindings change between checked observations | Unavailable, or binding invalidated by the top-level recheck |
 
-### X11 delivery receipt (source only)
+### X11 delivery receipt and Chat click (source only)
 
 `tools/studio_installed_fixture/x11_delivery.py` verifies raw replies for one
-core button pair. Its future collector must own the local disposable Xorg
-connections and supply complete wire replies from the same server, with the
-exact request sequences. The decoder opens no connections. Pin the prebound
-XID and point to the existing live pidfd and AT-SPI window/tab/document check;
-the decoder cannot authenticate a byte source or validate an OS process.
+core button pair. `x11_collect.py` owns the local disposable Xorg connections
+and supplies complete wire replies from the same server with the exact request
+sequences. It binds the preselected XID and point to the existing live pidfd
+and AT-SPI window/tab/document check.
 
 Feed the exact `RecordEnableContext` `StartOfData` reply, then check live
 `XResQueryClients`, `LocalClientPid`, viewable `GetWindowAttributes`, and
@@ -588,14 +587,21 @@ matched `EndOfData` before taking a receipt. A client death, same-XID creation,
 or delivered destroy/unmap/reparent of the target invalidates the attempt.
 This does not establish uninterrupted mapping or focus between observations.
 
+`x11_input.py` can dispatch one reviewed press and release for the first-party
+Chat Send button. It requires the pointer to be over the verified button and
+rechecks the same live target. Arm the independent collector for the same
+scope before dispatch. XTEST completion and RECORD delivery are separate
+observations; neither qualifies the Original composer.
+
 Use the raw RECORD framing; a library callback that splits XGE into 32-byte
 elements cannot be used. `GenericEvent` (including XI2) explicitly refuses;
 an absent core pair is incomplete. This does not establish which events
 stock Brave or Firefox use. The receipt covers what Xorg sent to an exact
 X connection/XID, not which input source caused it, physical hit-testing,
 DOM targeting or `isTrusted`, native enqueue, or visible Chat/Original
-OpenCode content. There is no live collector or input path in this source
-handoff and it cannot fill an acceptance row.
+OpenCode content. The collector and actor have synthetic tests. The installed
+exercise does not qualify or call them, and no stock-browser result fills an
+acceptance row.
 
 ### Native Send witness handoff (source only)
 
