@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import tempfile
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -14,6 +15,65 @@ from oc_box import web_studio_installed as studio
 
 
 class InstalledStudioTests(unittest.TestCase):
+    def test_observation_scope_requires_the_installed_script_root_and_same_pty(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            launcher = root / "installation/bin/oc-box"
+            source = (
+                root / "installation/lib/site-packages/oc_box/web_studio_installed.py"
+            )
+            registry = root / "workspaces" / ("a" * 32) / "workspace.json"
+            for path in (launcher, registry):
+                path.parent.mkdir(parents=True)
+                path.touch()
+            main = SimpleNamespace(__file__="/private/bootstrap.py")
+            argv = [
+                str(launcher),
+                "web",
+                "--studio",
+                "--workspace",
+                registry.parent.name,
+                "--session",
+                "ses_fixture",
+            ]
+            fake_sys = SimpleNamespace(
+                modules={"__main__": main},
+                argv=argv,
+                flags=SimpleNamespace(isolated=True, no_site=True),
+                dont_write_bytecode=True,
+                executable=str(launcher.with_name("python")),
+            )
+            for object_, name, value in (
+                (studio, "sys", fake_sys),
+                (studio, "__file__", str(source)),
+                (studio, "_observation", None),
+                (studio.guest, "_regular_host", lambda: True),
+                (studio.os, "getsid", lambda _: os.getpid()),
+                (studio.os, "getpgrp", os.getpid),
+            ):
+                stack.enter_context(patch.object(object_, name, value))
+            tty = stack.enter_context(
+                patch.object(studio, "_observation_tty", return_value=(1, 2, 3))
+            )
+            options = {"deadline": monotonic() + 2, "service": Mock()}
+            with studio._observe_installed_workspace(
+                launcher, registry, "ses_fixture", **options
+            ) as observation:
+                self.assertFalse(observation._current())  # Still in the bootstrap.
+                main.__file__ = str(launcher)
+                self.assertTrue(observation._current())
+                argv[-1] = "ses_other"
+                self.assertFalse(observation._current())
+                argv[-1] = "ses_fixture"
+                tty.return_value = (1, 2, 4)
+                self.assertFalse(observation._current())
+            self.assertIsNone(observation.result)
+            with self.assertRaises(studio.retained.ScopeError):
+                with studio._observe_installed_workspace(
+                    launcher, registry, "ses_fixture", **options
+                ):
+                    self.fail("consumed observation scope was replaced")
+
     def test_terminal_only_handoff_spends_the_exact_source_and_needs_native_reap_and_release(
         self,
     ):
@@ -593,6 +653,109 @@ class WorkspaceLaunchTests(unittest.TestCase):
         self.pin_engine.assert_not_called()
         self.pin_init.assert_not_called()
         self.prepare.assert_not_called()
+
+    def test_installed_observation_cannot_override_production_or_retry_a_launch(self):
+        with patch.object(studio, "_observation_tty", return_value=(1, 2, 3)):
+            observation = studio._InstalledObservation(
+                Path("/installed/bin/oc-box"),
+                self.path,
+                self.root,
+                monotonic() + 5,
+                Mock(),
+            )
+        self.box.__file__ = str(Path(studio.__file__).with_name("oc_box.py"))
+        with (
+            patch.dict(studio.sys.modules, {"oc_box.oc_box": self.box}),
+            patch.object(studio, "_observation", observation),
+            patch.object(observation, "_current", return_value=True),
+        ):
+            result = self._launch()
+            self.assertIs(result.step, studio.Step.INPUT_UNVERIFIED)
+            self.assertIs(studio._observation, studio._OBSERVATION_SPENT)
+            self.engine_env.assert_not_called()
+            observation._service.assert_not_called()
+            with self._approve_production():
+                self._launch()
+            self.assertFalse(hasattr(self.scope, "_installed_observation"))
+            self.assertIsNone(observation.result)
+
+    def test_installed_observation_yields_only_the_exact_result_after_cleanup(self):
+        self.box.__file__ = str(Path(studio.__file__).with_name("oc_box.py"))
+        for fail in (True, False):
+            with self.subTest(fail=fail):
+                step = Mock(
+                    side_effect=RuntimeError() if fail else None, return_value=True
+                )
+                with patch.object(studio, "_observation_tty", return_value=(1, 2, 3)):
+                    observation = studio._InstalledObservation(
+                        Path("/installed/bin/oc-box"),
+                        self.path,
+                        self.root,
+                        monotonic() + 5,
+                        step,
+                    )
+                original = []
+
+                def finish(scope, *_args, **_kwargs):
+                    self.assertIs(scope._installed_observation, observation)
+                    self.assertEqual(self.pins, {"engine", "init"})
+                    self.assertIsNone(observation.result)
+                    selected = SimpleNamespace(session=self.root)
+                    launch = studio.browser._ForegroundLaunch(None, None, frozenset())
+                    launch.transport = SimpleNamespace(_selected=selected)
+                    launch.state = SimpleNamespace(
+                        _chat_ready=lambda: True,
+                        _selected_session=selected,
+                        _reads=SimpleNamespace(_grant_is_current=lambda _: True),
+                    )
+                    grant = SimpleNamespace(expires_at=monotonic() + 2)
+                    with patch.object(
+                        scope, "_original_resident_launch", return_value=launch
+                    ):
+                        for _ in range(2):
+                            observation._service_wait(
+                                launch, scope, self.tty, grant, self.root
+                            )
+                    step.assert_called_once_with(launch, deadline=grant.expires_at)
+                    if fail:
+                        result = studio.Result(
+                            studio.Step.BROWSER_DRAIN_UNVERIFIED, launch=launch
+                        )
+                    else:
+                        scope._release = studio.retained.Release(
+                            studio.DrainReview.VERIFIED, "released"
+                        )
+                        scope.owner._retained_studio = studio.retained._active = None
+                        result = studio.Result(
+                            studio.Step.WORKSPACE_COMPLETE,
+                            studio.browser.Outcome.CLOSED,
+                            launch=launch,
+                            history=self.history,
+                            release=scope._release,
+                        )
+                    original.append(result)
+                    return result
+
+                self.prepared.side_effect = finish
+                with (
+                    self._approve_production(),
+                    patch.dict(studio.sys.modules, {"oc_box.oc_box": self.box}),
+                    patch.object(studio, "_observation", observation),
+                    patch.object(observation, "_current", return_value=True),
+                ):
+                    result = self._launch()
+                self.assertFalse(hasattr(self.scope, "_installed_observation"))
+                if fail:
+                    self.assertIs(result.step, studio.Step.BROWSER_DRAIN_UNVERIFIED)
+                    self.assertTrue(result.retained)
+                    self.assertEqual(self.pins, {"engine", "init"})
+                    self.assertIsNone(observation.result)
+                    self._close_fixture_pins()
+                    studio.retained._active = None
+                else:
+                    self.assertEqual(self.pins, set())
+                    self.assertIs(result, original[0])
+                    self.assertIs(observation.result, result)
 
     def test_read_only_requires_an_exact_boolean(self):
         for value in (None, 0, 1, "true"):

@@ -349,16 +349,22 @@ class ForegroundSettingsTests(unittest.TestCase):
     def test_workspace_composers_wait_for_read_approval_and_separate_settings_arm(self):
         identity = SimpleNamespace(workspace_id="a" * 32)
         resident = object.__new__(foreground.HeldResidentOwner)
-        capabilities = frozenset({foreground.Capability.STATUS})
+        capabilities = frozenset(
+            {foreground.Capability.STATUS, foreground.Capability.SESSIONS}
+        )
         scope = ReadScope(
             identity, "http://native.localhost", "http://manager.localhost"
         )
-        for answer, outcome in (
-            (b"APPROVE\n", foreground.Outcome.CLOSED),
-            (b"\n", foreground.Outcome.NOT_APPROVED),
+        for answer, enabled, outcome in (
+            (b"APPROVE\n", False, foreground.Outcome.CLOSED),
+            (b"APPROVE\n", True, foreground.Outcome.CLOSED),
+            (b"\n", True, foreground.Outcome.NOT_APPROVED),
         ):
-            with self.subTest(outcome=outcome), ExitStack() as stack:
+            with self.subTest(outcome=outcome, enabled=enabled), ExitStack() as stack:
                 terminal, transport, allocation = Mock(), Mock(), Mock()
+                observer = Mock()
+                retained = SimpleNamespace(_installed_observation=observer)
+                object.__setattr__(resident, "custody", Mock())
                 state = transport.bind.return_value
                 state.coordinator._listening._scope = identity
                 state.take_invitation.return_value = b"i" * 32
@@ -401,6 +407,17 @@ class ForegroundSettingsTests(unittest.TestCase):
                     _retain(allocation)
 
                 stack.enter_context(
+                    patch.object(foreground, "_WORKSPACE_TERMINAL_ENABLED", enabled)
+                )
+                stack.enter_context(
+                    patch.object(
+                        foreground.HeldResidentOwner,
+                        "owner",
+                        new_callable=PropertyMock,
+                        return_value=SimpleNamespace(_retained_studio=retained),
+                    )
+                )
+                stack.enter_context(
                     patch.object(
                         foreground.ports, "DualReservations", side_effect=reserve
                     )
@@ -431,7 +448,21 @@ class ForegroundSettingsTests(unittest.TestCase):
                     send_only_chat=True,
                     workspace_only=True,
                 )
-                self.assertIs(launch._serve(terminal, "ses_fixture"), outcome)
+
+                def observe(run, scope, tty, approved, root):
+                    self.assertIs(run, launch)
+                    self.assertIs(scope, retained)
+                    self.assertIs(tty, terminal)
+                    self.assertIs(approved, grant)
+                    self.assertEqual(root, "ses_fixture")
+                    self.assertEqual(terminal.line.call_count, 2)
+                    self.assertIn(
+                        "Read approval recorded.", terminal.write.call_args.args[0]
+                    )
+
+                observer._service_wait.side_effect = observe
+                with patch.object(launch, "_arm_terminal"):
+                    self.assertIs(launch._serve(terminal, "ses_fixture"), outcome)
                 notices = [call.args[0] for call in terminal.write.call_args_list]
                 self.assertIn(
                     "Original OpenCode views for session ses_fixture.", notices[1]
@@ -449,6 +480,10 @@ class ForegroundSettingsTests(unittest.TestCase):
                     self.assertEqual(len(notices), 2)
                     state._reads.finish_workspace_review.assert_not_called()
                     state._reads.arm_session_actions.assert_not_called()
+                self.assertEqual(
+                    observer._service_wait.call_count,
+                    int(enabled and outcome is foreground.Outcome.CLOSED),
+                )
 
     def test_independent_arm_and_exact_save_review_service_between_exit_waits(self):
         identity = SimpleNamespace(workspace_id="a" * 32)

@@ -481,6 +481,11 @@ class _ForegroundLaunch:
             deadline=min(grant.expires_at, monotonic() + 3),
         )
 
+        observation = scope = None
+        if manager_terminal:
+            scope = self.owner.owner._retained_studio
+            observation = getattr(scope, "_installed_observation", None)
+
         def service_proposals():
             if self._terminal_broker is not None:
                 self._terminal_broker.service(terminal)
@@ -494,8 +499,10 @@ class _ForegroundLaunch:
                 handoff = session_backup.service(terminal, held=held)
                 if handoff is not None and handoff is self._workspace_handoff:
                     return handoff
+            if observation is not None and held():
+                observation._service_wait(self, scope, terminal, grant, selected_root)
 
-        have_proposals = any(
+        have_proposals = observation is not None or any(
             row is not None
             for row in (
                 self._terminal_broker,

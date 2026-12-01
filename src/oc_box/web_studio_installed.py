@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 import json
@@ -12,6 +12,7 @@ import re
 import select
 import signal
 import subprocess
+import sys
 from threading import current_thread, main_thread
 from time import monotonic
 
@@ -184,6 +185,159 @@ class Result:
         return 1
 
 
+# A hash-pinned acceptance bootstrap can arm one child-local observation before
+# running the installed console script. It owns provenance and evidence export;
+# this scope only connects the normal entrypoint to its own foreground/result.
+_OBSERVATION_SPENT = object()
+_observation = None
+_OBSERVATION_SECONDS = 600
+_OBSERVATION_STEP_SECONDS = 90
+
+
+def _observation_tty():
+    if not os.ttyname(0).startswith("/dev/pts/"):
+        raise OSError()
+    stamps = []
+    for fd in (0, 1):
+        browser._Terminal(fd).check()  # Must be this process group's controlling PTY.
+        info = os.fstat(fd)
+        stamps.append((info.st_dev, info.st_ino, info.st_rdev))
+    if stamps[0] != stamps[1]:
+        raise OSError()
+    return stamps[0]
+
+
+class _InstalledObservation:
+    def __init__(self, launcher, path, root, deadline, service):
+        self._launcher, self._path, self._root = launcher, path, root
+        self._deadline, self._service = deadline, service
+        self._pid, self._parent = os.getpid(), os.getppid()
+        self._tty = _observation_tty()
+        self._argv = (
+            str(launcher),
+            "web",
+            "--studio",
+            "--workspace",
+            path.parent.name,
+            "--session",
+            root,
+        )
+        self._launch = self._result = None
+        self._complete = False
+
+    @property
+    def result(self):
+        """The actual matched launcher result, if observation completed in scope."""
+        return self._result
+
+    def _current(self):
+        try:
+            return (
+                current_thread() is main_thread()
+                and os.getpid() == os.getsid(0) == os.getpgrp() == self._pid
+                and os.getppid() == self._parent
+                and monotonic() < self._deadline
+                and getattr(sys.modules["__main__"], "__file__", None)
+                == str(self._launcher)
+                and tuple(sys.argv) == self._argv
+                and _observation_tty() == self._tty
+            )
+        except Exception:
+            return False
+
+    def _service_wait(self, run, scope, terminal, grant, selected_root):
+        if self._service is None or self._complete:
+            return
+
+        def current():
+            return (
+                self._current()
+                and scope._original_resident_launch() is run
+                and scope.owner.path == self._path
+                and selected_root == self._root
+                and run.state._selected_session is run.transport._selected
+                and run.state._selected_session.session == self._root
+                and run.state._reads._grant_is_current(grant)
+            )
+
+        try:
+            if not current() or (self._launch is not None and self._launch is not run):
+                raise retained.ScopeError()
+            if not run.state._chat_ready():
+                return  # The paired Chat admission may still be settling.
+            terminal.check()
+            self._launch = run
+            deadline = min(
+                self._deadline,
+                grant.expires_at,
+                monotonic() + _OBSERVATION_STEP_SECONDS,
+            )
+            if monotonic() >= deadline:
+                raise retained.ScopeError()
+            # The pinned fixture's calls cooperate with this absolute bound.
+            # The production proposal loop cannot preempt arbitrary Python.
+            done = self._service(run, deadline=deadline)
+            terminal.check()
+            if (
+                type(done) is not bool
+                or not current()
+                or not run.state._chat_ready()
+                or monotonic() >= deadline
+            ):
+                raise retained.ScopeError()
+            self._complete = done
+        except (Exception, SystemExit):
+            self._service = None  # Missing evidence; no retry or lifecycle effect.
+
+
+@contextmanager
+def _observe_installed_workspace(launcher, path, root, *, deadline, service):
+    """Arm the bootstrap's bounded wait-step function in its dedicated child.
+
+    The bootstrap must verify the installed script/package and fixture bytes
+    independently, then execute that script as __main__ with its normal argv.
+    Its step returns False for pending or True when ready for result readback.
+    This is trusted in-process fixture code, not an import or launch mechanism.
+    """
+    global _observation
+    if current_thread() is not main_thread() or _observation is not None:
+        raise retained.ScopeError()
+    _observation = _OBSERVATION_SPENT
+    try:
+        package = Path(__file__).parent
+        now = monotonic()
+        _require(
+            __package__ == "oc_box"
+            and sys.flags.isolated
+            and sys.flags.no_site
+            and sys.dont_write_bytecode
+            and guest._regular_host()
+            and isinstance(launcher, Path)
+            and launcher.name == "oc-box"
+            and launcher.resolve(strict=True) == launcher
+            and Path(sys.executable) == launcher.with_name("python")
+            and package.parent.name == "site-packages"
+            and package.is_relative_to(launcher.parent.parent)
+            and os.getpid() == os.getsid(0) == os.getpgrp()
+            and isinstance(path, Path)
+            and path.resolve(strict=True) == path
+            and fence._path(path, path.parent.name) == path
+            and valid_session(root)
+            and type(deadline) in (float, int)
+            and now < deadline <= now + _OBSERVATION_SECONDS
+            and callable(service)
+        )
+        observation = _InstalledObservation(launcher, path, root, deadline, service)
+    except Exception:
+        raise retained.ScopeError() from None
+    _observation = observation
+    try:
+        yield observation
+    finally:
+        _observation = _OBSERVATION_SPENT
+        observation._service = None
+
+
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class PassiveGeneration:
     """Same original scope and pinned local engine that performed passive boot."""
@@ -281,8 +435,12 @@ def run_workspace(
     foreground review. Installed Studio keeps native history in the workspace
     in every mode.
     """
+    global _observation
     if current_thread() is not main_thread() or not guest._regular_host():
         return Result(Step.FOREGROUND_REQUIRED)
+    candidate = _observation
+    if type(candidate) is _InstalledObservation:
+        _observation = _OBSERVATION_SPENT
     if (
         type(read_only) is not bool
         or type(send_only) is not bool
@@ -297,6 +455,18 @@ def run_workspace(
         mode = browser.Mode.READ_ONLY_2_4_1
     else:
         mode = browser.Mode.REVIEWED_WORKSPACE_2_4_1
+
+    observation = None
+    if (
+        type(candidate) is _InstalledObservation
+        and mode is browser.Mode.REVIEWED_WORKSPACE_2_4_1
+        and box is sys.modules.get("oc_box.oc_box")
+        and getattr(box, "__file__", None) == str(Path(__file__).with_name("oc_box.py"))
+        and path == candidate._path
+        and selected_root == candidate._root
+        and candidate._current()
+    ):
+        observation = candidate
 
     # Some inner barriers deliberately turn SIGINT into an unconfirmed receipt
     # to retain custody. Remember the original signal even in those cases.
@@ -313,15 +483,32 @@ def run_workspace(
         if tracking:
             signal.signal(signal.SIGINT, note_sigint)
         result = _run_workspace(
-            box, path, data, selected_root, reviewed_stop, mode=mode
+            box,
+            path,
+            data,
+            selected_root,
+            reviewed_stop,
+            mode=mode,
+            observation=observation,
         )
     finally:
         if tracking:
             signal.signal(signal.SIGINT, previous)
-    return replace(result, interrupted=True) if interrupted else result
+    if interrupted:
+        result = replace(result, interrupted=True)
+    if (
+        observation is not None
+        and observation._complete
+        and result.launch is observation._launch
+        and observation._current()
+    ):
+        observation._result = result
+    return result
 
 
-def _run_workspace(box, path, data, selected_root, reviewed_stop, *, mode):
+def _run_workspace(
+    box, path, data, selected_root, reviewed_stop, *, mode, observation=None
+):
     # Not a with-scope: on uncertainty the retained owner keeps these exact
     # pins, independent of the wrapper's return or its caller.
     pins = ExitStack()
@@ -406,14 +593,20 @@ def _run_workspace(box, path, data, selected_root, reviewed_stop, *, mode):
                 booting = False  # Cleanup cannot depend on the terminal.
 
             step = Step.PREPARED_UNVERIFIED
-            result = run_prepared(
-                scope,
-                selected_root,
-                approved_init=approved_init,
-                generation=generation,
-                mode=mode,
-                history_policy=HistoryPolicy.WORKSPACE_ONLY,
-            )
+            if observation is not None:
+                scope._installed_observation = observation
+            try:
+                result = run_prepared(
+                    scope,
+                    selected_root,
+                    approved_init=approved_init,
+                    generation=generation,
+                    mode=mode,
+                    history_policy=HistoryPolicy.WORKSPACE_ONLY,
+                )
+            finally:
+                if observation is not None:
+                    del scope._installed_observation
             _require(type(result) is Result)
             if result.step in (Step.COMPLETE, Step.WORKSPACE_COMPLETE):
                 step = Step.STOP_UNVERIFIED
