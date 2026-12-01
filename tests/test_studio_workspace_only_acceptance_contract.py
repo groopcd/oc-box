@@ -467,6 +467,12 @@ class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):
         self.assertNotIn(sha("repeat owner"), json.dumps(summary))
         self.assertNotIn("repeat_owner", summary["cases"][1])
 
+    def test_first_native_terminal_review_is_required(self):
+        checks = self.evidence["cases"][0]["manager"]["observation"]["checks"]
+        del checks["terminal-first-native-creation-reviewed"]
+        with self.assertRaises(ValueError):
+            self.validate(self.evidence)
+
     def test_merge_requires_no_route_capability_and_both_preserving_refusals(self):
         for path, replacement in (
             (

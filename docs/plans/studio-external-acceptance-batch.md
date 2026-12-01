@@ -16,6 +16,12 @@ and restore to a fresh destination, and encrypted session-tree backup. The
 restored workspace must contain the archived private native history. The
 original workspace resources and host history mirror remain unchanged.
 
+On each browser's primary owner, verify that stock OpenCode reports no
+terminal for the selected session, the host approves creating the first
+one, and exactly one native PTY and shell result. Verify its identity and
+the single attachment across dock, pop-out, resize, and redock. Normal
+owner shutdown has its separate proof.
+
 Individual session-tree restore joins the deferred actions. The initial
 profile has no session-restore writer case. Require the paired manager to
 withhold that capability and refuse unsupported proposals before dispatch,

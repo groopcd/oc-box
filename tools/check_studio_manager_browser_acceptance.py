@@ -239,6 +239,7 @@ _WORKSPACE_ONLY_V2_WRITERS = {
 }
 WORKSPACE_ONLY_V2_CHECKS = (
     *_WORKSPACE_ONLY_COMMON_CHECKS,
+    "terminal-first-native-creation-reviewed",
     *_WORKSPACE_ONLY_V2_WRITERS["restore"],
     "session-merge-route-not-offered",
     "session-merge-capability-not-offered",

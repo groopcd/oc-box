@@ -17,7 +17,7 @@ carries the private native database in the workspace archive.
 | Original blocker | Initial release decision |
 |---|---|
 | Individual session-tree restore into an existing workspace | Defer both live and stop-first session merge from Studio. Keep encrypted session-tree backup and whole-workspace restore to a fresh destination. |
-| Native retirement of one live terminal attachment | Keep one attachment for dock, pop-out, resize and redock through the original owner. Defer live detach and reattach. Verify normal owner shutdown separately. |
+| First native terminal and retirement of its attachment | After separate host review, create one native session terminal only when the original owner confirms none exists. Keep one attachment for dock, pop-out, resize and redock. Defer live detach and reattach. Verify normal owner shutdown separately. |
 | Exact conditional session-tree deletion | Defer permanent tree deletion. Keep browsing, archive/unarchive and reviewed read-only tree inspection. |
 | Generation-bound Podman volume removal | Defer workspace resource removal. Keep inventory and usage measurement. |
 | Read-only host archive verification and older-writer exclusion | Defer repeat host-history publication from Studio. Preserve existing archives and their provenance. |
@@ -111,6 +111,12 @@ The original manager retains the transport and sole terminal claim. Moving
 a view revokes its previous input and resize authority; it does not detach
 the native client, replay queued input, or create a new terminal. This
 workaround does not supply final detach or authorize reattachment.
+
+The initial release may ask the host to approve creating the first native
+terminal for the selected session. Verify the empty native inventory and
+selection before creation, then bind the one new PTY and shell. A missing
+or uncertain result never authorizes another creation, takeover, or
+replacement.
 
 **Request:** Add an authenticated, recoverable retirement acknowledgment
 for one non-reusable lease on the exact daemon incarnation, session, and
