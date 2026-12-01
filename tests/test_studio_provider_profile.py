@@ -22,6 +22,8 @@ _PROJECT = "synthetic-project"
 _ROOT = "ses_managed_guest_fixture"
 _MODEL = "gpt-studio-browser-fixture"
 _CONFIG_FILE = _HOME + "/.config/opencode/oc-box-profile.json"
+_PROVIDER_ROUTE = "/api/provider?location%5Bdirectory%5D=%2Ffixture%2Fproject"
+_DEFAULT_MODEL_ROUTE = "/api/model/default?location%5Bdirectory%5D=%2Ffixture%2Fproject"
 _FIXTURE_SETTINGS = {
     "baseURL": "http://127.0.0.1:38971/v1",
     "apiKey": "synthetic-not-a-credential",
@@ -248,6 +250,7 @@ class NativeReadback(unittest.TestCase):
         self.identity = SimpleNamespace(
             native_pid=123, endpoint="http://127.0.0.1:9876"
         )
+        self.selection = SimpleNamespace(directory=_CWD, session=_ROOT)
         self.seed = profile.planned_seed(_CWD, _PROJECT)
         self.config = profile._config()
         self.replies = {
@@ -266,7 +269,7 @@ class NativeReadback(unittest.TestCase):
                 {"type": "document", "path": _CONFIG_FILE, "info": self.config},
                 {"type": "document", "info": profile.supervisor._policy(self.review)},
             ],
-            "/api/provider": {
+            _PROVIDER_ROUTE: {
                 "location": {"directory": _CWD},
                 "data": [
                     {
@@ -278,7 +281,7 @@ class NativeReadback(unittest.TestCase):
                     }
                 ],
             },
-            "/api/model/default": {
+            _DEFAULT_MODEL_ROUTE: {
                 "location": {"directory": _CWD},
                 "data": {
                     "id": _MODEL,
@@ -303,7 +306,9 @@ class NativeReadback(unittest.TestCase):
         }
 
     def readback(self, reader):
-        profile._native_config(reader, self.scope, _PROJECT, self.identity)
+        profile._native_config(
+            reader, self.scope, _PROJECT, self.identity, self.selection
+        )
 
     def test_seed_matches_provider_roles_and_native_idle(self):
         self.assertEqual(
@@ -324,29 +329,29 @@ class NativeReadback(unittest.TestCase):
         for label, change in (
             (
                 "catalog ID only",
-                lambda v: v["/api/provider"]["data"][0].pop("settings"),
+                lambda v: v[_PROVIDER_ROUTE]["data"][0].pop("settings"),
             ),
             (
                 "wrong endpoint",
-                lambda v: v["/api/provider"]["data"][0]["settings"].update(
+                lambda v: v[_PROVIDER_ROUTE]["data"][0]["settings"].update(
                     baseURL="https://else.invalid"
                 ),
             ),
             (
                 "model override",
-                lambda v: v["/api/model/default"]["data"]["settings"].update(
+                lambda v: v[_DEFAULT_MODEL_ROUTE]["data"]["settings"].update(
                     baseURL="http://127.0.0.1:38791/v1"
                 ),
             ),
             (
                 "variant override",
-                lambda v: v["/api/model/default"]["data"]["variants"].append(
+                lambda v: v[_DEFAULT_MODEL_ROUTE]["data"]["variants"].append(
                     {"id": "alternate"}
                 ),
             ),
             (
                 "non-text",
-                lambda v: v["/api/model/default"]["data"]["capabilities"][
+                lambda v: v[_DEFAULT_MODEL_ROUTE]["data"]["capabilities"][
                     "input"
                 ].append("image"),
             ),

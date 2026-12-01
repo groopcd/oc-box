@@ -15,6 +15,7 @@ from time import monotonic
 
 from oc_box import private_memory, web_named_protocol
 from oc_box import web_manager_resident_sessions as sessions
+from oc_box import web_manager_stock_composer as composer
 from oc_box import web_studio_conversation as conversation
 from oc_box import web_studio_guest_passive_stop as passive
 from oc_box import web_studio_guest_prepared_profile as prepared
@@ -208,7 +209,9 @@ def stage_profile(project, home, *, workspace_id, image_id, deadline):
             selection._open = False
 
 
-def _native_config(read, scope, project, identity):
+def _native_config(read, scope, project, identity, selection):
+    _require((selection.directory, selection.session) == (scope.cwd, _ROOT))
+
     def selected():
         pid, directory, canonical, project_id, row = conversation._snapshot(
             read, identity.endpoint, scope.cwd, _DETAIL, _ROOT
@@ -244,7 +247,9 @@ def _native_config(read, scope, project, identity):
     # environment inputs and stored credentials. Nothing from these private
     # GETs is retained or returned. Catalog IDs alone are not evidence.
     fixture = _config()["providers"][_PROVIDER]
-    providers = read("/api/provider")
+    # Stock 2.4.1's unscoped catalog can use the built-in provider even
+    # when the selected location has a verified fixture configuration.
+    providers = read(composer.target(selection, "provider").decode("ascii"))
     _require(
         providers
         == {
@@ -280,7 +285,7 @@ def _native_config(read, scope, project, identity):
         "limit": model["limit"],
     }
     _require(
-        _json(read("/api/model/default"))
+        _json(read(composer.target(selection, "model/default").decode("ascii")))
         == _json({"location": {"directory": scope.cwd}, "data": expected})
     )
     _require(selected() == before)
@@ -640,6 +645,7 @@ class _StagedProfile:
                         scope,
                         project,
                         identity,
+                        selection,
                     )
                 store.check(deadline)
                 _require(inspect() == pid)
