@@ -18,7 +18,8 @@ from .provider_guest_process import _UNBOUND, _stamp
 from .provider_receipts import _require
 
 
-_ROLES = ("primary", "primary_original_open_code", "repeat")
+QUALIFICATION_ROLES = ("qualification_zero", "qualification_nonzero")
+_ROLES = ("primary", "primary_original_open_code", "repeat", *QUALIFICATION_ROLES)
 _UCRED = Struct("iII")
 _FD = Struct("i")
 # Linux x86_64 UAPI; not all supported Python builds expose these names.
