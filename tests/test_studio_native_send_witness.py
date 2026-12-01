@@ -1,8 +1,9 @@
 """Fixture-only wire and ordering cases; no native, display or process calls."""
 
+from base64 import urlsafe_b64encode
 from contextlib import contextmanager
 from copy import deepcopy
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -23,6 +24,23 @@ _STOCK = witness._attempt(
 )
 _CHAT_ID = "msg_019abc000000Abcdef12345678"
 _STOCK_ID = "msg_019abc000001Abcdef12345678"
+_MODEL = {"id": "gpt-studio-browser-fixture", "providerID": "fixture"}
+_DEFAULT_MODEL = {**_MODEL, "variant": "default"}
+
+
+def _cursor(row, direction, *, order="asc"):
+    value = f'{{"id":"{row["id"]}","order":"{order}","direction":"{direction}"}}'
+    return urlsafe_b64encode(value.encode("ascii")).rstrip(b"=").decode("ascii")
+
+
+def _stock_page(rows):
+    return {
+        "data": rows,
+        "cursor": {
+            "previous": _cursor(rows[0], "previous"),
+            "next": _cursor(rows[-1], "next"),
+        },
+    }
 
 
 def _event(number, kind, data):
@@ -162,7 +180,7 @@ class EventCases(unittest.TestCase):
                 "id": "msg_answer",
                 "type": "assistant",
                 "time": {"created": 2, "completed": 3},
-                "model": {"providerID": "fixture", "id": "gpt-studio-browser-fixture"},
+                "model": _MODEL,
                 "content": [{"type": "text", "text": _STOCK.reply}],
             },
             {
@@ -177,6 +195,21 @@ class EventCases(unittest.TestCase):
         rows[0].pop("metadata")
         with self.assertRaises(ValueError):
             witness._completed(rows, (), _ROOT, _STOCK)
+
+        rows[0]["metadata"] = _item(_STOCK)["payload"]["metadata"]
+        rows[1].update(model=_DEFAULT_MODEL, finish="stop")
+        self.assertEqual(
+            witness._completed(rows, (), _ROOT, _STOCK, reviewed=True), turn
+        )
+        for changed in (
+            {"model": _MODEL},
+            {"model": {**_MODEL, "variant": "high"}},
+            {"finish": "length"},
+            {"error": None},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                result = [rows[0], rows[1] | changed, rows[2]]
+                witness._completed(result, (), _ROOT, _STOCK, reviewed=True)
 
 
 def _serial():
@@ -197,6 +230,172 @@ def _flags():
         name: Event()
         for name in ("ready", "gesture_started", "gesture_finished", "cancelled")
     }
+
+
+class ReviewedWitnessCases(unittest.TestCase):
+    def setUp(self):
+        self.serial = _serial()
+        self.serial._run = SimpleNamespace(_workspace_only=True)
+
+    def test_requires_the_pinned_short_page_anchors_for_reviewed_history(self):
+        rows = [{"id": f"msg_seed_{i}", "type": "user"} for i in range(witness._LIMIT)]
+        short = rows[:2]
+        page = _stock_page(short)
+        self.assertEqual(
+            witness._rows(page, _ROOT, reviewed=True),
+            (short, {row["id"] for row in short}),
+        )
+        legacy = {"data": short, "cursor": {"next": None, "previous": None}}
+        self.assertEqual(witness._rows(legacy, _ROOT)[0], short)
+        with self.assertRaises(ValueError):
+            witness._rows(page, _ROOT)
+        for invalid in (
+            legacy,
+            _stock_page(rows),
+            _stock_page([short[0], short[0]]),
+            _stock_page([short[0], short[1] | {"sessionID": "ses_other"}]),
+            _stock_page([short[0], short[1] | {"type": "location-switched"}]),
+            {**page, "cursor": {"previous": None, "next": page["cursor"]["next"]}},
+            {**page, "cursor": page["cursor"] | {"next": _cursor(short[0], "next")}},
+            {
+                **page,
+                "cursor": page["cursor"]
+                | {"previous": _cursor(short[0], "previous", order="desc")},
+            },
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                witness._rows(invalid, _ROOT, reviewed=True)
+
+    def test_reviewed_baseline_refuses_to_arm_if_new_turn_would_saturate_page(self):
+        rows = [
+            {"id": "msg_seed", "type": "user", "text": "SYNTHETIC_" + _ROOT},
+            *(
+                {"id": f"msg_idle_{i}", "type": "idle"}
+                for i in range(witness._LIMIT - 4)
+            ),
+        ]
+
+        def get(path):
+            if path == b"/history":
+                return _stock_page(rows)
+            return {"data": [] if path == b"/inbox" else {}}
+
+        selected = (_DIR,)
+        args = (lambda: selected, get, b"/inbox", b"/history", selected, 0)
+        with self.assertRaises(ValueError):
+            self.serial._baseline(*args)
+        rows.pop()  # The expected three-row turn leaves a short page.
+        self.assertEqual(len(self.serial._baseline(*args)[0]), witness._LIMIT - 4)
+
+    def test_reviewed_root_model_is_exact_and_legacy_original_has_no_variant(self):
+        detail = b"/api/session/" + _ROOT.encode("ascii")
+        origin = "http://127.0.0.1:49152"
+        project = "synthetic-project"
+        self.serial._lease = SimpleNamespace(
+            identity=SimpleNamespace(endpoint=origin, native_pid=33)
+        )
+        self.serial._source = SimpleNamespace(_selected_project=project)
+        self.serial._profile = SimpleNamespace(directory=_DIR, detail=detail)
+        row = {
+            "id": _ROOT,
+            "location": {"directory": _DIR},
+            "projectID": project,
+            "time": {"created": 1, "updated": 2},
+            "agent": "build",
+            "model": _DEFAULT_MODEL,
+        }
+        replies = {
+            b"/api/info": {"version": "2.4.1", "urls": [origin], "pid": 33},
+            b"/api/location": {
+                "directory": _DIR,
+                "project": {"id": project, "directory": _DIR, "canonical": _DIR},
+            },
+            detail: {"data": row},
+        }
+        peer = SimpleNamespace(directory=_DIR, _get=lambda path, _: replies[path])
+        for attempt in (_CHAT, _STOCK):
+            scope, _, _, _ = self.serial._reader(peer, attempt)
+            self.assertEqual(scope(), (_DIR, _DIR, project, 1))
+            for changed in (
+                {"model": _MODEL},
+                {"model": _DEFAULT_MODEL | {"variant": "high"}},
+                {"model": _DEFAULT_MODEL | {"name": "unexpected"}},
+                {"agent": "plan"},
+                {"subpath": None},
+            ):
+                replies[detail] = {"data": row | changed}
+                with self.subTest(changed=changed), self.assertRaises(ValueError):
+                    scope()
+            replies[detail] = {"data": row}
+        self.serial._run._workspace_only = False
+        scope, _, _, _ = self.serial._reader(peer, _STOCK)
+        with self.assertRaises(ValueError):
+            scope()
+        row["model"] = _MODEL
+        self.assertEqual(scope(), (_DIR, _DIR, project, 1))
+
+    def test_existing_stock_binding_is_writable_and_exact_without_composer_gate(self):
+        entry, response, pairing = object(), object(), object()
+        stream = SimpleNamespace(entry=entry, response=response, pairing=pairing)
+        gate = SimpleNamespace(active=None, dispatched=None, unconfirmed=False)
+        source = self.serial._source = SimpleNamespace(
+            reviewed_send_ready=lambda: True,
+            _selected_project="synthetic-project",
+            _native_turn=None,
+            _native_turn_verified=True,
+        )
+        state = self.serial._state = SimpleNamespace(
+            _lock=Lock(),
+            _stock_entry=entry,
+            _stock_event=stream,
+            _send_gate=gate,
+            _composer_gate=None,
+            _original_spent=True,
+            _session_ready=True,
+            _response=response,
+            _pairing=pairing,
+            _chat_send_blocked=False,
+            _chat_write_active=lambda: False,
+            _read_only_chat=False,
+            _chat_requires_read_grant=True,
+            _chat_reads_current=lambda: True,
+            _session_project=source._selected_project,
+        )
+        bind = self.serial._stock_binding
+        pinned = (entry, stream, gate)
+        self.assertEqual(bind(quiet=True, before_gesture=True), pinned)
+        for target, name, changed in (
+            (source, "reviewed_send_ready", lambda: False),
+            (state, "_session_ready", False),
+            (state, "_read_only_chat", True),
+            (state, "_chat_requires_read_grant", False),
+            (state, "_chat_reads_current", lambda: False),
+            (state, "_chat_send_blocked", True),
+            (state, "_chat_write_active", lambda: True),
+            (state, "_session_project", "other"),
+            (state, "_stock_event", SimpleNamespace(**vars(stream))),
+            (stream, "entry", object()),
+            (stream, "response", object()),
+            (stream, "pairing", object()),
+            (gate, "active", object()),
+            (gate, "dispatched", object()),
+            (gate, "unconfirmed", True),
+        ):
+            with self.subTest(name=name), patch.object(target, name, changed):
+                self.assertIsNone(bind(pinned, quiet=True, before_gesture=True))
+        for turn, verified in ((object(), True), (None, False)):
+            source._native_turn, source._native_turn_verified = turn, verified
+            self.assertIsNone(bind(pinned, quiet=True, before_gesture=True))
+            self.assertEqual(bind(pinned, quiet=True), pinned)  # After this Send.
+        self.serial._run._workspace_only = False
+        self.assertIsNone(bind(pinned, quiet=True))  # Keep the legacy gate rule.
+
+        self.serial._run._workspace_only = True
+        state._composer_gate = SimpleNamespace(choosing=object(), uncertain=False)
+        self.assertIsNone(bind(pinned, quiet=True))
+        self.assertEqual(bind(pinned), pinned)  # The native prelude can run in flight.
+        state._composer_gate.uncertain = True
+        self.assertIsNone(bind(pinned))
 
 
 class SerialCases(unittest.TestCase):
@@ -302,6 +501,7 @@ class SerialCases(unittest.TestCase):
         self.assertEqual(self.log.count("borrow"), 2)
 
     def test_fresh_baseline_rejects_modified_prior_history(self):
+        self.serial._run = SimpleNamespace(_workspace_only=False)
         seed = {"id": "msg_seed", "type": "user", "text": "SYNTHETIC_" + _ROOT}
         prior = {"id": _CHAT_ID, "type": "user", "text": _CHAT.prompt}
         selected = (_DIR,)

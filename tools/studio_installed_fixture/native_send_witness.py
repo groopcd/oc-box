@@ -16,6 +16,7 @@ from weakref import WeakSet
 from oc_box import web_manager_native_events as events
 from oc_box import web_manager_resident_sessions as sessions
 from oc_box import web_studio_conversation as conversation
+from oc_box import web_studio_send as studio_send
 from oc_box.web_manager_foreground import Outcome, _ForegroundLaunch
 from oc_box.web_manager_native_pair import OriginalPairTransport
 from oc_box.web_studio_guest_binding import _ResidentLease
@@ -30,6 +31,7 @@ _ACTIVE = b"/api/session/active"
 _MODEL = "gpt-studio-browser-fixture"
 _STOCK_AGENT = "build"
 _STOCK_MODEL = {"providerID": "fixture", "id": _MODEL}
+_STOCK_DEFAULT_MODEL = {**_STOCK_MODEL, "variant": "default"}
 _ENQUEUE_ID = re.compile(r"msg_[0-9a-f]{12}[0-9A-Za-z]{14}")
 _CHAT = "chat"
 _ORIGINAL = "original_open_code"
@@ -57,9 +59,16 @@ def _fixture_text(text):
     )
 
 
-def _rows(page, root):
+def _rows(page, root, *, reviewed=False):
     rows, following = conversation._page(page, _LIMIT)
-    _require(following is None and page["cursor"]["previous"] is None)
+    previous = page["cursor"]["previous"]
+    if reviewed:
+        # A stock ascending page has both anchors even when it is complete.
+        # The short initial page proves completion; the fixture never follows
+        # a cursor or accepts a full page as proof of the complete history.
+        _require(0 < len(rows) < _LIMIT)
+    else:
+        _require(following is None and previous is None)
     seen = set()
     for row in rows:
         _require(
@@ -70,6 +79,11 @@ def _rows(page, root):
             and row.get("type") in ("user", "assistant", "idle")
         )
         seen.add(ident)
+    if reviewed:
+        _require(
+            previous == studio_send._asc_turn_cursor(rows[0]["id"], "previous")
+            and following == studio_send._asc_turn_cursor(rows[-1]["id"], "next")
+        )
     return rows, seen
 
 
@@ -226,7 +240,7 @@ class _SendEvents(events._Chunks):
             self.succeeded = True
 
 
-def _completed(rows, old, root, attempt):
+def _completed(rows, old, root, attempt, *, reviewed=False):
     # Compare the complete prior prefix, not merely the last message or count.
     prefix = tuple(sessions._revision(row) for row in rows[: len(old)])
     _require(prefix == old)
@@ -252,6 +266,14 @@ def _completed(rows, old, root, attempt):
         and model.get("providerID") == "fixture"
         and model.get("id") == _MODEL
         and assistant.get("error") is None
+        and (
+            not reviewed
+            or (
+                model == _STOCK_DEFAULT_MODEL
+                and assistant.get("finish") == "stop"
+                and "error" not in assistant
+            )
+        )
         and type(parts) is list
         and bool(parts)
         and all(
@@ -420,43 +442,66 @@ class PreparedSendWitness:
             and self._state._chat is self._chat
         )
 
-    def _stock_binding(self, expected=None, *, quiet=False):
+    def _stock_binding(self, expected=None, *, quiet=False, before_gesture=False):
         # Check existing ingress state only. This neither mounts the iframe
         # nor reads/spends its browser credentials or certifies its visibility.
-        state = self._state
+        state, source = self._state, self._source
+        reviewed = self._run._workspace_only is True
         with state._lock:
-            entry, stream, gate = (
+            entry, stream, gate, composer = (
                 state._stock_entry,
                 state._stock_event,
                 state._send_gate,
+                state._composer_gate,
             )
             if (
-                state._original_spent
-                and state._session_ready
-                and entry is not None
-                and stream is not None
-                and gate is not None
-                and not (gate.unconfirmed or state._chat_send_blocked)
-                and (
-                    not quiet
-                    or (
-                        gate.active is None
-                        and not state._chat_write_active()
-                        and state._composer_gate is not None
-                        and state._composer_gate.choosing is None
-                    )
-                )
-                and (
-                    expected is None
-                    or (
+                not state._original_spent
+                or not state._session_ready
+                or entry is None
+                or stream is None
+                or gate is None
+                or gate.unconfirmed
+                or state._chat_send_blocked
+                or (
+                    expected is not None
+                    and not (
                         entry is expected[0]
                         and stream is expected[1]
                         and gate is expected[2]
                     )
                 )
             ):
-                return entry, stream, gate
-        return None
+                return None
+            if quiet and (
+                gate.active is not None
+                or state._chat_write_active()
+                or (composer is None and not reviewed)
+                or (composer is not None and composer.choosing is not None)
+            ):
+                return None
+            if reviewed and (
+                not source.reviewed_send_ready()
+                or state._read_only_chat is not False
+                or state._chat_requires_read_grant is not True
+                or not state._chat_reads_current()
+                or state._session_project != source._selected_project
+                or stream.entry is not entry
+                or stream.response is not state._response
+                or stream.pairing is not state._pairing
+                or (composer is not None and composer.uncertain)
+                or (quiet and gate.dispatched is not None)
+                # The stock model prelude and prompt both need the prior
+                # Chat turn cleared by Studio's verified transcript read.
+                or (
+                    before_gesture
+                    and (
+                        source._native_turn is not None
+                        or source._native_turn_verified is not True
+                    )
+                )
+            ):
+                return None
+            return entry, stream, gate
 
     def observe(
         self, role, *, deadline, ready, gesture_started, gesture_finished, cancelled
@@ -487,7 +532,9 @@ class PreparedSendWitness:
             self._flags.update(flags)
             attempt = self._plan[index]
             stock = (
-                self._stock_binding(quiet=True) if attempt.origin == _ORIGINAL else None
+                self._stock_binding(quiet=True, before_gesture=True)
+                if attempt.origin == _ORIGINAL
+                else None
             )
             _require(attempt.origin != _ORIGINAL or stock is not None)
             bound = min(deadline, now + 2 * sessions._PROBE_SECONDS)
@@ -558,6 +605,7 @@ class PreparedSendWitness:
 
     def _reader(self, peer, attempt):
         root, identity = self._root, self._lease.identity
+        reviewed = self._run._workspace_only is True
         detail = self._profile.detail
         inbox = detail + b"/inbox"
         history = detail + f"/message?limit={_LIMIT}&order=asc".encode("ascii")
@@ -585,10 +633,12 @@ class PreparedSendWitness:
                 and "parentID" not in row
                 and "archived" not in row["time"]
                 and (
-                    attempt.origin != _ORIGINAL
+                    (not reviewed and attempt.origin != _ORIGINAL)
                     or (
                         row.get("agent") == _STOCK_AGENT
-                        and row.get("model") == _STOCK_MODEL
+                        and row.get("model")
+                        == (_STOCK_DEFAULT_MODEL if reviewed else _STOCK_MODEL)
+                        and (not reviewed or "subpath" not in row)
                     )
                 )
             )
@@ -598,12 +648,14 @@ class PreparedSendWitness:
 
     def _baseline(self, scope, get, inbox, history, selected, index):
         root = self._root
-        initial, previous_ids = _rows(get(history), root)
+        reviewed = self._run._workspace_only is True
+        initial, previous_ids = _rows(get(history), root, reviewed=reviewed)
         revisions = tuple(sessions._revision(row) for row in initial)
         user_text = [row.get("text") for row in initial if row["type"] == "user"]
         _require(
             user_text.count("SYNTHETIC_" + root) == 1
             and all(attempt.prompt not in user_text for attempt in self._plan[index:])
+            and (not reviewed or len(initial) + 3 < _LIMIT)
             and (
                 self._retained is None
                 or (selected, revisions)
@@ -664,7 +716,8 @@ class PreparedSendWitness:
                     )
                     _require(
                         stock is None
-                        or self._stock_binding(stock, quiet=True) is not None
+                        or self._stock_binding(stock, quiet=True, before_gesture=True)
+                        is not None
                     )
                     armed = True
                     ready.set()
@@ -675,9 +728,10 @@ class PreparedSendWitness:
         _require(False)
 
     def _settled(self, scope, get, inbox, history, selected, before, attempt, stream):
+        reviewed = self._run._workspace_only is True
         _require(scope() == selected)
-        messages, _ = _rows(get(history), self._root)
-        turn = _completed(messages, before, self._root, attempt)
+        messages, _ = _rows(get(history), self._root, reviewed=reviewed)
+        turn = _completed(messages, before, self._root, attempt, reviewed=reviewed)
         _require(
             turn is not None
             and _digest(stream.queue) == turn.user_id_sha256
