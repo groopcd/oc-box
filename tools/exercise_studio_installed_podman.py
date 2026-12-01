@@ -29,6 +29,7 @@ import re
 import resource
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,7 @@ _COMMIT = re.compile(r"[a-f0-9]{40}")
 _RUNNER = "tools/run_studio_external_acceptance.py"
 _EXERCISE = "tools/exercise_studio_installed_podman.py"
 _FIXTURE_PACKAGE = "_installed_studio_fixture"
+_FOREGROUND_CONTROLS = _FIXTURE_PACKAGE + ".foreground_controls"
 _BROWSERS = ("brave", "firefox")
 _COMPANIONS = (
     "preflight_web_studio_guest_podman.py",
@@ -96,7 +98,13 @@ import socket
 import stat
 import struct
 import sys
+from time import monotonic_ns
 from types import ModuleType
+
+PIN_SIZE = 196
+PLAN_SIZE = struct.calcsize("!BQ32s")
+CRED_SIZE = struct.calcsize("=iII")
+LOAN_SIZE = struct.calcsize("=3i")
 
 def require(ok):
     if not ok:
@@ -108,22 +116,44 @@ def command(proc):
     require(len(raw) <= 16384 and raw.endswith(b"\\0"))
     return [os.fsdecode(arg) for arg in raw[:-1].split(b"\\0")]
 
-def packet(wire):
+def packet(wire, loans):
     data, controls, flags, _ = wire.recvmsg(
-        196, socket.CMSG_SPACE(12), socket.MSG_CMSG_CLOEXEC
+        PIN_SIZE + PLAN_SIZE,
+        socket.CMSG_SPACE(CRED_SIZE) + socket.CMSG_SPACE(LOAN_SIZE),
+        socket.MSG_CMSG_CLOEXEC,
     )
+    credentials = []
+    rights = 0
     for level, kind, value in controls:
-        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
-            for (fd,) in struct.iter_unpack("=i", value):
-                os.close(fd)
-    require(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
-    return data, controls
+        if (level, kind) != (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            credentials.append((level, kind, value))
+            continue
+        rights += 1
+        loans.extend(fd for (fd,) in struct.iter_unpack("=i", value))
+    require(rights <= 1 and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+    return data, credentials
+
+def verify_loans(loans, wire, credentials):
+    info = os.fstat(wire.fileno())
+    seen = {(info.st_dev, info.st_ino)}
+    for fd in loans:
+        info = os.fstat(fd)
+        key = info.st_dev, info.st_ino
+        require(fd >= 3 and not os.get_inheritable(fd) and key not in seen
+                and stat.S_ISSOCK(info.st_mode))
+        seen.add(key)
+        with socket.socket(fileno=os.dup(fd)) as loan:
+            require(loan.family == socket.AF_UNIX and loan.type == socket.SOCK_SEQPACKET
+                    and loan.getsockname() == loan.getpeername() == ""
+                    and loan.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+                    and loan.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CRED_SIZE)
+                        == credentials)
 
 def stamp(info):
     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
             info.st_size, info.st_ctime_ns, info.st_mtime_ns)
 
-def bootstrap():
+def bootstrap(loans):
     require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
     require(os.getuid() == os.geteuid() and os.getgid() == os.getegid())
     fd = int(sys.argv[1])
@@ -137,7 +167,7 @@ def bootstrap():
         require(wire.family == socket.AF_UNIX and wire.type == socket.SOCK_SEQPACKET
                 and wire.getsockname() == wire.getpeername() == ""
                 and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
-                and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CRED_SIZE)
                     == credentials)
         batch = Path.cwd()
         exercise = batch / "inputs/exercise.py"
@@ -149,10 +179,23 @@ def bootstrap():
                 and os.path.samefile(peer / "exe", "/proc/self/exe")
                 and os.path.samefile(python, "/proc/self/exe"))
         wire.settimeout(6)
-        data, controls = packet(wire)
+        require(wire.send(b"OSFR") == 4)
+        data, controls = packet(wire, loans)
         require(controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
-                and re.fullmatch(rb"OSF1[a-f0-9]{192}", data)
-                and packet(wire) == (b"", []) and os.getppid() == parent)
+                and re.fullmatch(rb"OSF[12][a-f0-9]{192}", data[:PIN_SIZE]))
+        frame = data[PIN_SIZE:]
+        if data[:4] == b"OSF1":
+            require(not (frame or loans))
+        else:
+            require(len(frame) == PLAN_SIZE)
+            role, expires, _ = struct.unpack("!BQ32s", frame)
+            now = monotonic_ns()
+            require(role in (1, 2) and len(loans) == (3 if role == 1 else 2)
+                    and now < expires <= now + 600_000_000_000)
+            verify_loans(loans, wire, credentials)
+        count = len(loans)
+        require(packet(wire, loans) == (b"", []) and len(loans) == count
+                and os.getppid() == parent)
     exercise_sha, runner_sha, receipt_sha = (
         data[offset:offset + 64].decode("ascii") for offset in (4, 68, 132)
     )
@@ -171,12 +214,21 @@ def bootstrap():
     module = ModuleType("_installed_studio_child")
     module.__file__ = str(exercise)
     exec(compile(code, str(exercise), "exec"), vars(module))
-    module._installed_child(parent, cmd, exercise_sha, runner_sha, receipt_sha)
+    if frame:
+        module._installed_child(
+            parent, cmd, exercise_sha, runner_sha, receipt_sha, frame=frame, loans=loans
+        )
+    else:
+        module._installed_child(parent, cmd, exercise_sha, runner_sha, receipt_sha)
 
+loans = []
 try:
-    bootstrap()
+    bootstrap(loans)
 except (Exception, KeyboardInterrupt):
     sys.exit(1)
+finally:
+    for fd in loans:
+        os.close(fd)
 """
 
 
@@ -649,6 +701,7 @@ class _FixtureImports:
     """Resolve reviewed Python bytes without using a checkout or venv search path."""
 
     def __init__(self, handoff, stdlib):
+        self.handoff = handoff
         self.runner, self.stdlib = handoff.runner, stdlib
         self.standard_paths = (stdlib, canonical(stdlib / "lib-dynload"))
         self._standard_finders = {}
@@ -821,7 +874,7 @@ class InstalledForeground:
     loads. It is not a readiness acknowledgement or an exit measurement.
     """
 
-    def __init__(self, handoff, workspace, root):
+    def __init__(self, handoff, workspace, root, *, controls=None):
         require(
             handoff is not None
             and handoff is _admitted_handoff
@@ -847,10 +900,19 @@ class InstalledForeground:
         ).encode("ascii")
         require(re.fullmatch(rb"OSF1[a-f0-9]{192}", self._permit))
         arguments = studio_arguments(workspace, root)
+        self._controls = controls
+        if controls is not None:
+            require(handoff.profile == "studio-workspace-only-v2")
+            (loader,) = sys.meta_path
+            require(type(loader) is _FixtureImports and loader.handoff is handoff)
+            control_module = loader.load(_FOREGROUND_CONTROLS)
+            require(type(controls) is control_module.ParentForegroundControls)
+            controls.reserve(args.expect_commit, handoff.receipt_sha, workspace, root)
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         master = None
         try:
             with child:
+                parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 child.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 self._command = (
                     str(python),
@@ -909,6 +971,24 @@ class InstalledForeground:
                 and type(process) is subprocess.Popen
                 and process.pid == self._pid
                 and process.returncode is None
+            )
+            # Popen's exec notification can precede a readable /proc cmdline.
+            # Wait for one credentialed ready frame from the same Python child.
+            credentials = struct.pack("=iII", process.pid, os.getuid(), os.getgid())
+            wire.settimeout(3)
+            ready, ancillary, flags, _ = wire.recvmsg(
+                4, socket.CMSG_SPACE(len(credentials)), socket.MSG_CMSG_CLOEXEC
+            )
+            for level, kind, value in ancillary:
+                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    for (fd,) in struct.iter_unpack("=i", value):
+                        os.close(fd)
+            require(
+                ready == b"OSFR"
+                and ancillary
+                == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
+                and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                and os.getppid() == self._runner
                 and os.waitid(
                     os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
                 )
@@ -919,7 +999,10 @@ class InstalledForeground:
                 and os.getsid(process.pid) == process.pid
             )
             wire.settimeout(1)
-            require(wire.send(self._permit) == len(self._permit))
+            if self._controls is None:
+                require(wire.send(self._permit) == len(self._permit))
+            else:
+                self._controls.grant(wire, process, self._permit[4:])
             wire.shutdown(socket.SHUT_WR)
 
     def refuse(self):
@@ -949,7 +1032,16 @@ def _console(launcher, runner, expected, arguments):
     exec(compile(code, str(launcher), "exec"), vars(console))
 
 
-def _installed_child(parent, parent_command, exercise_sha, runner_sha, receipt_sha):
+def _installed_child(
+    parent,
+    parent_command,
+    exercise_sha,
+    runner_sha,
+    receipt_sha,
+    *,
+    frame=None,
+    loans=None,
+):
     """Rebuild the same sealed import scope after consuming parent permission."""
     host_identity()
     require(os.getppid() == parent and process_command(parent) == parent_command)
@@ -972,7 +1064,7 @@ def _installed_child(parent, parent_command, exercise_sha, runner_sha, receipt_s
         exercise=parent,
         expected=(exercise_sha, runner_sha, receipt_sha),
     )
-    with fixture_modules(handoff):
+    with fixture_modules(handoff) as load:
         require(
             os.getppid() == parent
             and process_parent(parent) == handoff.runner_parent
@@ -980,6 +1072,22 @@ def _installed_child(parent, parent_command, exercise_sha, runner_sha, receipt_s
             and os.path.samefile(f"/proc/{parent}/exe", "/proc/self/exe")
             and os.path.samefile(sys.executable, "/proc/self/exe")
         )
+        if frame is not None:
+            require(handoff.profile == "studio-workspace-only-v2")
+            control_module = load(_FOREGROUND_CONTROLS)
+            with control_module.child_controls(
+                frame,
+                loans,
+                parent=parent,
+                commit=args.expect_commit,
+                admission=receipt_sha,
+                workspace=arguments[3],
+                root=arguments[5],
+            ):
+                # The actual child service must supply the original witness
+                # and provider proofs. Until that is wired, a role loan alone
+                # cannot run the console or arm production observation.
+                raise LiveDriversUnavailable()
         _console(
             args.oc_box, handoff.runner, handoff.receipt["launcher_sha256"], arguments
         )

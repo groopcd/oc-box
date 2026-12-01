@@ -1,6 +1,7 @@
 """Offline process/PTY checks for installed Studio console custody."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -15,7 +16,9 @@ from tools import run_studio_external_acceptance as runner
 
 
 _EXERCISE = """
+from contextlib import ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path
 import pty
@@ -24,45 +27,155 @@ import socket
 import struct
 import subprocess
 import sys
+from time import monotonic, monotonic_ns
 from types import SimpleNamespace
 
 batch = Path.cwd()
 launch = batch / "installation/bin/oc-box"
 python = launch.with_name("python")
 site = batch / "site"
-exercise_path = batch / "inputs/exercise.py"
+commit, admission = "b" * 40, "a" * 64
+workspace, root = "a" * 32, "sesSynthetic"
 
 def fixture(name):
     return SimpleNamespace(**runpy.run_path(str(batch / name)))
 
-def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha):
-    entry = fixture("exercise_code.py")
+def synthetic_scope(entry, parent):
     runner = fixture("runner.py")
     mount = object()
     # This is a synthetic process test of import lifetime and console custody,
     # not an admission or an alternate live exercise entry.
     entry.fixture_modules.__wrapped__.__globals__["disk_mount"] = lambda _: mount
-    member_sha, launcher_sha = (batch / "pins").read_text().split()
-    assert not os.path.exists(f"/proc/self/fd/{sys.argv[1]}")
-    handoff = SimpleNamespace(
-        runner=runner, site=site, args=SimpleNamespace(batch=batch),
+    member_sha, _ = (batch / "pins").read_text().split()
+    return SimpleNamespace(
+        runner=runner, site=site, fixture_dir=batch / "fixtures",
+        profile="studio-workspace-only-v2",
+        args=SimpleNamespace(
+            batch=batch, fixture_dir=batch / "fixtures", oc_box=launch, expect_commit=commit,
+        ),
         receipt={
-            "exercise_fixtures_sha256": {},
+            "exercise_fixtures_sha256": json.loads((batch / "fixture-pins").read_text()),
             "exercise_provider_donors_sha256": dict.fromkeys(runner._PROVIDER_DONORS, "a" * 64),
             "installation_package_sha256": {
                 "__init__.py": hashlib.sha256(b"# pinned package\\n").hexdigest(),
                 "oc_box.py": member_sha,
             },
         },
-        parent=parent, mount=mount, recheck_inputs=lambda: site,
+        parent=parent, mount=mount, recheck_inputs=lambda: site, receipt_sha=admission,
     )
-    arguments = entry.studio_arguments("a" * 32, "sesSynthetic")
-    with entry.fixture_modules(handoff):
-        entry._console(launch, runner, launcher_sha, arguments)
+
+def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
+                     *, frame=None, loans=None):
+    entry = fixture("exercise_code.py")
+    handoff = synthetic_scope(entry, parent)
+    _, launcher_sha = (batch / "pins").read_text().split()
+    assert not os.path.exists(f"/proc/self/fd/{sys.argv[1]}")
+    arguments = entry.studio_arguments(workspace, root)
+    with entry.fixture_modules(handoff) as load:
+        if frame is not None:
+            (batch / "checks-started").touch(exist_ok=False)
+            mod = load(entry._FOREGROUND_CONTROLS)
+            fds = tuple(loans)
+            assert all(not os.get_inheritable(fd) for fd in fds)
+            with mod.child_controls(
+                frame, loans, parent=parent, commit=commit, admission=admission,
+                workspace=workspace, root=root,
+            ) as role:
+                modes = {
+                    "primary": (("primary", "primary_original_open_code"),
+                                mod.release.PrimaryReleaseChild),
+                    "repeat": (("repeat",), mod.release.RepeatReleaseChild),
+                }
+                sends, release_type = modes[role.role]
+                assert tuple(role.sends) == sends
+                assert type(role.release) is release_type
+                assert role.scope == mod.release_scope(
+                    commit, admission, workspace, root, "c" * 64
+                )
+                assert not loans and all(not os.get_inheritable(fd) for fd in fds)
+            assert all(not os.path.exists(f"/proc/self/fd/{fd}") for fd in fds)
+            raise SystemExit(19)  # Synthetic FD adoption only; no installed result.
+        entry._console(launch, handoff.runner, launcher_sha, arguments)
+
+def control_parent(entry, mode, original):
+    handoff = synthetic_scope(entry, os.getppid())
+    handoff.receipt.update(
+        exercise_sha256=original, runner={"sha256": {entry._RUNNER: "a" * 64}},
+    )
+    scope = entry.InstalledForeground.__init__.__globals__
+    scope["_admitted_handoff"] = handoff
+    scope["require_live_drivers"] = lambda _: None  # The test process only.
+    with entry.fixture_modules(handoff) as load:
+        mod = load(entry._FOREGROUND_CONTROLS)
+        binding = mod.release_scope(commit, admission, workspace, root, "c" * 64)
+        deadline = monotonic() + 8
+        role = mode.removeprefix("controls-")
+        with mod.release.WorkspaceReleaseRelay(binding, deadline=deadline) as relay:
+            plan = mod.ParentForegroundControls(role, relay, deadline=deadline)
+            try:
+                if role == "repeat":
+                    try:
+                        entry.InstalledForeground(handoff, workspace, root, controls=plan)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError("repeat without collected primary")
+                    # The release coordination end-to-end tests supply the full
+                    # primary proof; exercising the repeat FD shape here is synthetic.
+                    relay._phase = "collected"
+                held = entry.InstalledForeground(handoff, workspace, root, controls=plan)
+                try:
+                    try:
+                        entry.InstalledForeground(handoff, workspace, root, controls=plan)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError("role plan rebound to another launch")
+                    held.authorize()
+                    assert plan.held._process is held.process
+                    assert all(attempt._inherit.fileno() < 0 for attempt in plan.attempts)
+                    assert relay._loan.fileno() < 0
+                    print(plan.held.reap(deadline=deadline))
+                finally:
+                    held.refuse()
+                    os.close(held.master)
+            finally:
+                plan.close()
+
+def invalid_control(out, permit, mode, slave):
+    with ExitStack() as stack:
+        endpoints = []
+        for _ in range(3):
+            left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            stack.enter_context(left)
+            stack.enter_context(right)
+            right.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            endpoints.append(right.fileno())
+        if mode == "controls-duplicate":
+            endpoints[2] = endpoints[1]
+        elif mode == "controls-tty":
+            endpoints[2] = slave
+        elif mode == "controls-short":
+            endpoints.pop()
+        role = 3 if mode == "controls-unknown-role" else 1
+        expires = monotonic_ns() + 8_000_000_000
+        if mode == "controls-expired":
+            expires = 1
+        frame = b"OSF2" + permit[4:] + struct.pack(
+            "!BQ32s", role, expires, bytes.fromhex("c" * 64)
+        )
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                      struct.pack(f"={len(endpoints)}i", *endpoints))]
+        out.sendmsg([frame], ancillary)
+        if mode == "controls-trailing":
+            out.send(b"extra")
 
 def parent():
     mode, original = sys.argv[1:]
     entry = fixture("exercise_code.py")
+    if mode in ("controls-primary", "controls-repeat"):
+        control_parent(entry, mode, original)
+        return
     if mode in ("exact", "changed-child-command"):
         # Exercise the real Popen custody and permit with the synthetic
         # contents above. The real live-driver guard is separately tested.
@@ -136,6 +249,8 @@ def parent():
                 elif mode == "rights":
                     out.sendmsg([permit], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                             struct.pack("=i", slave))])
+                elif mode.startswith("controls-"):
+                    invalid_control(out, permit, mode, slave)
                 else:
                     out.send(permit + (b"x" if mode == "oversized" else b""))
                     if mode == "replay":
@@ -210,6 +325,24 @@ class InstalledForegroundTests(unittest.TestCase):
             for path in product.iterdir():
                 path.chmod(0o600)
             (batch / "pins").write_text(f"{sha(_PRODUCT)} {sha(code)}")
+            staged_fixtures = batch / "fixtures"
+            staged_fixtures.mkdir()
+            pins = {}
+            for name in (
+                "foreground_controls.py",
+                "send_coordination.py",
+                "workspace_release_coordination.py",
+            ):
+                code = (
+                    Path(exercise.__file__).parent / "studio_installed_fixture" / name
+                ).read_bytes()
+                member = staged_fixtures / name
+                pins[name] = sha(code)
+                if mode == "controls-changed-pins" and name == "foreground_controls.py":
+                    code += b"\n"
+                member.write_bytes(code)
+                member.chmod(0o400)
+            (batch / "fixture-pins").write_text(json.dumps(pins))
             output = subprocess.run(
                 [sys.executable, "-I", "-S", "-B", staged, mode, original],
                 cwd=batch,
@@ -219,6 +352,9 @@ class InstalledForegroundTests(unittest.TestCase):
                 timeout=12,
             )
             self.assertEqual(output.stderr, b"")
+            if mode.startswith("controls-"):
+                self.assertFalse((batch / "entered").exists())
+                return output.stdout, (batch / "checks-started").exists()
             return output.stdout, (batch / "entered").exists()
 
     def test_exact_script_runs_as_main_in_pinned_interpreter_and_controlling_pty(self):
@@ -241,6 +377,28 @@ class InstalledForegroundTests(unittest.TestCase):
         ):
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_process(mode), (b"1\n", False))
+
+    def test_exact_primary_and_repeat_loan_shapes(self):
+        for role in ("primary", "repeat"):
+            with self.subTest(role=role):
+                self.assertEqual(self.run_process(f"controls-{role}"), (b"19\n", True))
+
+    def test_bad_role_descriptors_refuse_before_loading_child_code(self):
+        for reason in (
+            "duplicate",
+            "tty",
+            "short",
+            "unknown-role",
+            "expired",
+            "trailing",
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    self.run_process(f"controls-{reason}"), (b"1\n", False)
+                )
+
+    def test_role_adoption_requires_pinned_fixture_code(self):
+        self.assertEqual(self.run_process("controls-changed-pins"), (b"1\n", True))
 
     def test_fabricated_handoff_cannot_reach_the_process_spawn(self):
         with patch.object(exercise.subprocess, "Popen") as spawn:
