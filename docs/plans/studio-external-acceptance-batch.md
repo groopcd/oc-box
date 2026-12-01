@@ -12,7 +12,9 @@ cases and exact stock Send observations below. The workspace keeps its own
 native history across a genuine later owner; Studio does not access or modify
 the host history mirror. Verify the approved manager actions, the single
 terminal attachment through exact owner shutdown, encrypted workspace backup
-and restore to a fresh destination, and encrypted session-tree backup.
+and restore to a fresh destination, and encrypted session-tree backup. The
+restored workspace must contain the archived private native history. The
+original workspace resources and host history mirror remain unchanged.
 
 Individual session-tree restore joins the deferred actions. The initial
 profile has no session-restore writer case. Require the paired manager to
@@ -199,6 +201,10 @@ engine and canonical immutable resource IDs; only loopback, no pulls, real
 credentials/projects, host services/mounts, or published ports. Use the existing
 installed foreground entry for the original selected root, not the demo,
 ordinary `web`, a named login, or a second owner that substitutes for it.
+
+The browser checklist below describes the complete-feature profile. Select
+the tracked profile's exact cases, roles and verdict rules for initial
+release acceptance.
 
 - Use the full [Phase 3 browser observations](studio-manager-browser-acceptance.md)
   for each browser. Populate the expected workspace/container/root from the
