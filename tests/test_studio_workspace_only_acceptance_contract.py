@@ -455,13 +455,14 @@ class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):
         self.handoff = admission(_V2_PROFILE)
         self.evidence = synthetic_records(self.handoff)
 
-    def validate(self, record, *, handoff=None, manager_oracle=oracle):
+    def validate(self, record, *, handoff=None, manager_oracle=oracle, receipts=None):
         return contract.workspace_only_observations(
             json.dumps(record).encode(),
             self.handoff if handoff is None else handoff,
             _ADMISSION_SHA,
             manager_oracle,
             profile=_V2_PROFILE,
+            operator_send_receipts=receipts,
         )
 
     def test_retained_cases_roles_and_sanitized_evidence(self):
@@ -491,6 +492,56 @@ class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):
         self.assertTrue(all(summary["cases"][0]["repeat_owner"].values()))
         self.assertNotIn(sha("repeat owner"), json.dumps(summary))
         self.assertNotIn("repeat_owner", summary["cases"][1])
+
+    def test_operator_receipt_is_read_only_evidence_for_the_original_gesture(self):
+        role = "primary_original_open_code"
+        case = self.evidence["cases"][0]
+        attempt = case["send_attempts"][role]
+        attempt["gesture"].update(
+            source="operator-observed", fallback_reason="delivery-witness-unavailable"
+        )
+        opt_in = {**self.handoff, "allow_operator_original_send": True}
+
+        def receipt():
+            return {
+                ("brave", role): contract.operator_send_digest(
+                    _ADMISSION_SHA,
+                    "brave",
+                    role,
+                    case["store_sha256"],
+                    sha(case["manager"]["fixture"]["selected_root"]),
+                    attempt,
+                )
+            }
+
+        with self.assertRaises(ValueError):
+            self.validate(self.evidence, receipts=receipt())
+        prefix = {**self.evidence, "cases": self.evidence["cases"][:1]}
+        observed, passes = self.validate(prefix, handoff=opt_in)
+        self.assertFalse(passes)
+        self.assertIsNone(
+            observed["cases"][0]["send_attempts"][role]["gesture"][
+                "fixture_receipt_matches"
+            ]
+        )
+        proved = receipt()
+        observed, passes = self.validate(self.evidence, handoff=opt_in, receipts=proved)
+        self.assertTrue(passes)
+        self.assertNotIn(proved["brave", role], json.dumps(observed))
+        with self.assertRaises(ValueError):
+            self.validate(
+                self.evidence,
+                handoff=opt_in,
+                receipts={("brave", "primary"): proved["brave", role]},
+            )
+        attempt["views"]["original_open_code"] = None
+        observed, passes = self.validate(prefix, handoff=opt_in, receipts=receipt())
+        self.assertFalse(passes)
+        self.assertTrue(
+            observed["cases"][0]["send_attempts"][role]["gesture"][
+                "fixture_receipt_matches"
+            ]
+        )
 
     def test_first_native_terminal_review_is_required(self):
         checks = self.evidence["cases"][0]["manager"]["observation"]["checks"]

@@ -78,6 +78,10 @@ _BROWSER_EXITS = dict.fromkeys(
 )
 _PRIMARY_SENDS = {"primary": "chat", "primary_original_open_code": "original_open_code"}
 _SEND_ROLES = {"brave": {**_PRIMARY_SENDS, "repeat": "chat"}, "firefox": _PRIMARY_SENDS}
+_ORIGINAL_SEND_SLOTS = frozenset(
+    (browser, "primary_original_open_code") for browser in _SEND_ROLES
+)
+_OPERATOR_ORIGINAL_POLICY = "allow_operator_original_send"
 _SEND_VIEWS = ("chat", "original_open_code")
 _SEND_FALLBACK_REASONS = (
     "delivery-protocol-unsupported",
@@ -361,6 +365,9 @@ def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
     fields = WORKSPACE_ONLY_HANDOFF_FIELDS
     if profile == WORKSPACE_ONLY_V2_PROFILE:
         fields = fields | {VIEWPORT_DEPENDENCY_PINS}
+        if type(receipt) is dict and _OPERATOR_ORIGINAL_POLICY in receipt:
+            require(type(receipt[_OPERATOR_ORIGINAL_POLICY]) is bool)
+            fields = fields | {_OPERATOR_ORIGINAL_POLICY}
     require(
         type(receipt) is dict
         and receipt.keys() == fields
@@ -865,32 +872,51 @@ def observations(
         and admission.get("format")
         not in tuple(formats["handoff"] for formats in WORKSPACE_ONLY_FORMATS.values())
     )
-    permitted = admission.get("allow_operator_send_fallback", False)
-    require(type(permitted) is bool)
-    receipts = {}
-    if operator_send_receipts is not None:
-        slots = {
-            (browser, role) for browser, roles in _SEND_ROLES.items() for role in roles
-        }
-        require(
-            permitted
-            and type(operator_send_receipts) is dict
-            and operator_send_receipts.keys() <= slots
-            and all(_sha(item) for item in operator_send_receipts.values())
-            and len(set(operator_send_receipts.values())) == len(operator_send_receipts)
-        )
-        receipts = operator_send_receipts.copy()
-    return _observations(data, admission, admission_sha256, oracle, receipts, permitted)
+    opt_in = admission.get("allow_operator_send_fallback", False)
+    require(type(opt_in) is bool)
+    allowed = (
+        {(browser, role) for browser, roles in _SEND_ROLES.items() for role in roles}
+        if opt_in
+        else ()
+    )
+    receipts = _operator_receipts(operator_send_receipts, allowed)
+    return _observations(data, admission, admission_sha256, oracle, receipts, allowed)
+
+
+def _operator_receipts(receipts, allowed):
+    if receipts is None:
+        return {}
+    require(
+        allowed
+        and type(receipts) is dict
+        and receipts.keys() <= allowed
+        and all(_sha(item) for item in receipts.values())
+        and len(set(receipts.values())) == len(receipts)
+    )
+    return receipts.copy()
 
 
 def workspace_only_observations(
-    data, admission, admission_sha256, oracle, *, profile=WORKSPACE_ONLY_PROFILE
+    data,
+    admission,
+    admission_sha256,
+    oracle,
+    *,
+    profile=WORKSPACE_ONLY_PROFILE,
+    operator_send_receipts=None,
 ):
-    """Validate the selected workspace-only profile; operator Send is unserved."""
+    """Validate v2 Original gesture receipts supplied by a separate live witness."""
     require_workspace_only_handoff(admission, profile=profile)
     require(_sha(admission_sha256))
+    allowed = (
+        _ORIGINAL_SEND_SLOTS
+        if profile == WORKSPACE_ONLY_V2_PROFILE
+        and admission.get(_OPERATOR_ORIGINAL_POLICY) is True
+        else ()
+    )
+    receipts = _operator_receipts(operator_send_receipts, allowed)
     return _observations(
-        data, admission, admission_sha256, oracle, {}, False, profile=profile
+        data, admission, admission_sha256, oracle, receipts, allowed, profile=profile
     )
 
 
@@ -900,7 +926,7 @@ def _observations(
     admission_sha256,
     oracle,
     receipts,
-    permitted,
+    allowed,
     *,
     profile=None,
 ):
@@ -1001,7 +1027,7 @@ def _observations(
                     scope = workspace_only_scope_digest(fixture)
 
             def verify_operator(role, attempt):
-                require(permitted)
+                require((name, role) in allowed)
                 receipt = receipts.pop((name, role), None)
                 if receipt is None or store is None or root_sha is None:
                     return None

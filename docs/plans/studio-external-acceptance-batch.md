@@ -398,6 +398,14 @@ and the exercise still refuses before live effects. An edited receipt,
 environment setting, standalone oracle, manual output file, or runtime driver
 refusal cannot enable it.
 
+The workspace-only-v2 observation contract uses
+`allow_operator_original_send` instead. It restricts the separate runner
+receipt to the single Original Send slot in each browser; both Chat slots
+and Brave's later Chat repeat still require the unattended stock route.
+An independent Original transcript read remains mandatory even when the
+gesture receipt matches. The installed runner and final publication verifier
+do not yet serve this exception.
+
 1. Establish fallback eligibility for every assigned origin before the
    batch's first Send, including the separate Brave repeat slot. Use the
    reviewed unattended route when it can establish stock delivery. Choose the
