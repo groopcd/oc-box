@@ -36,6 +36,12 @@ Require independently verified scope and revocation when preflight ends;
 the decline case must perform no external egress. Staged packages, a
 substituted registry, or a previous preflight result do not establish this
 case. No other workspace, provider, or browser traffic is admitted.
+Qualify kernel exit-status support in the conversion guest before starting
+either case. The fixture pins the authenticated native server and its
+original lease parent before the stock Quit action. Both pidfds must show
+reap and retained kernel wait status zero while the exact container init is
+still alive. The same launcher's later EOF and exit, container stop, and
+lock release remain separate observations.
 
 For each browser's primary owner, verify four separate results: voluntary
 exit on the exact native attachment and original shell reap; reap of the
@@ -523,6 +529,15 @@ input injection. This detects a control as reported by accessibility, not
 hit-testing, compositor focus, a trusted gesture, or rendered conversation
 content. It cannot identify the Original OpenCode Send target or its root.
 It populates no oracle field and does not change `INCOMPLETE`.
+
+The separate `binding.qualify_original_send()` check binds the shown native
+iframe and exact session URL in the original tab. It uses two samples at the
+same reviewed screen point. The ready stock composer must expose a unique
+shown, enabled Send control and its normal-mode alternate-delivery sibling.
+Those source-reviewed relationships have synthetic coverage; the check
+refuses missing or flattened markers and supplies no click or transcript
+evidence. Both unchanged stock browsers still need to demonstrate the
+required accessibility shape.
 
 ### Rendered conversation observation (source only)
 
