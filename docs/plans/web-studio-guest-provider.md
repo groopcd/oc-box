@@ -247,3 +247,128 @@ provider/model selection, outbound endpoint containment, or auth custody.
 No installed launch, fixture grant, or carrier payload calls either adapter.
 The host prerequisite is available only through the separate unserved review;
 the guest prerequisite remains independent.
+
+## Installed fixture exec custody: stock source review
+
+The serial fixture bootstrap uses the ordinary `_fixture=False` owner after
+the terminal PIN. It does not have a qualified local Podman binding from its
+original attached CLI child to the guest process for that child's exec session.
+Keep `fixture-provider-guest-pid-binding-unavailable` before spawn when that
+capability is absent. A successful local wait or a provider result cannot fill
+`provider_receipt_and_exact_reap`.
+
+The review covers upstream Podman [`v6.2.0`][podman-exec-source] and conmon
+[`v2.2.1`][conmon-exec-source] as source references. It does not identify a
+deployed distribution build, the selected OCI runtime, or a usable host
+permission profile. A check of Podman [`v5.8.1`][podman-581-exec-source] found
+the same CLI split between the attached exit-code path and the detached
+session-ID output.
+
+- [Attached `podman exec`][podman-attached-cli] forwards the interactive
+  streams and installs the local engine's exit code. Libpod [generates
+  the session ID and copies the exec config][podman-exec-create]. The
+  [local attach adapter][podman-terminal-exec] uses the internal session-ID
+  callback to proxy signals; it does not give that ID to the invoking
+  parent. `--cidfile` supplies the *container* ID, `--detach` prints the
+  session ID but gives up the original attached wait, and `--no-session`
+  omits the durable session.
+- [Container inspect][podman-inspect-ids] projects the `ExecIDs` list; a new
+  ID does not identify the CLI that created it. [`podman top`][podman-top-doc]
+  can report host PIDs, without an owning exec session. The service's
+  [exec-inspect route][podman-exec-inspect] can report container, session ID
+  and PID, without tying an existing local CLI child to that session.
+  The local `inspect` command [does not accept an exec type][podman-inspect-types].
+- [Conmon startup][podman-conmon-start] uses the full container ID, session
+  UUID and per-session bundle and PID file. The monitor [forks away, creates
+  its own session and becomes a subreaper][conmon-fork]. It [reads the runtime's
+  PID file and sends the PID on the private engine sync pipe][conmon-pid].
+  The CLI does not expose that pipe or have the surviving monitor as its
+  direct child. Libpod itself [notes the race when converting the reported
+  PID to a process handle][podman-pid-race].
+- For [normal attached exit][podman-exec-doc], conmon [collects a child
+  wait status][conmon-wait] and [writes it for that session][conmon-exit].
+  Libpod [reads and records it][podman-exec-collect], then [returns the
+  session's exit code or its died-event status][podman-exec-return]. The CLI
+  installs that code. Linux rootless re-exec can add a same-Podman waiter
+  that [propagates the inner process's status][podman-rootless-wait].
+  Libpod's detach branch returns zero without waiting for the guest to exit.
+
+A numeric PID, matching command or launch marker, and private bundle
+snapshot are insufficient. After the monitor forks, a parent-PID walk from
+the original CLI is incomplete. The [per-session `exec_pid` file][podman-exec-pid-file]
+is internal to the bundle that Podman removes during normal cleanup. The
+process spec inherits the container process environment and [may contain
+configured secret values][podman-exec-env]. Process tables, events, debug
+logs and before/after `ExecIDs` do not supply the missing binding. The
+documented crun-only `--preserve-fd` option forwards an FD; it does not
+provide an exec-session or status witness on that FD.
+
+### Required deployment capability
+
+1. **Approve one witness before spawn.** Retain the exact installed foreground
+   owner, terminal PIN, original local engine/store and running container
+   generation. Verify the deployed Podman, conmon and OCI-runtime artifacts
+   and effective exec behavior. The provider must use the original
+   `--network=none` workspace, the fixed synthetic profile and the original
+   private no-TTY pipes. Check the initial OCI process environment, including
+   absence of container-injected secrets, before `/usr/bin/env -i` can clear
+   that environment for Python. Verify that detach is disabled and that exec
+   is unprivileged: [Podman sources both defaults from configuration][podman-exec-defaults],
+   and an unprivileged *container* is not a readback of its exec option.
+   The documented `--detach-keys=` and explicit `--privileged=false` are
+   possible fixed controls for a separately reviewed launch.
+2. **Bind the original attached launch to its real guest process.** An
+   approved local engine/monitor witness must bind one immutable exec
+   session to the exact held CLI invocation and communicate the host-visible
+   guest process identity before the fixture accepts readiness or permits
+   Send. Use a private, bounded observation tied to that invocation, with a
+   live pidfd or equivalent startup hold and checked handoff that cannot
+   substitute a recycled numeric PID. Verify the original container's PID,
+   network, mount and user namespaces, the exact executable and fixed
+   arguments, and distinctness from the container init, native server and
+   local Podman transport. Use only permissions available to the installed
+   unprivileged owner. A provider-reported PID or a PID selected by a process
+   listing is insufficient.
+3. **Prove completion for that same binding.** Require the original private
+   protocol to complete once, with native verification before `FINISH`,
+   strict report EOF and exact local-child wait. Verify the guest's ordinary
+   zero exit came through the reviewed same-session monitor and attached
+   CLI path, and observe actual reap of the pinned guest process; an
+   exit-readable pidfd can still denote a zombie and does not report a
+   non-child's exit status. Missing status, detach, replacement, cancellation
+   or uncertain reap blocks the provider receipt and the next role.
+
+Qualification on the approved disposable host must observe original
+`FINISH`/EOF delivery, the same-session ordinary zero and nonzero status
+paths, and rejection of a wrong session/process, detached zero, and an
+exited-but-unreaped guest process. Keep process, provider, and native
+acceptance distinct.
+
+There is no qualified stock adapter for the current attached invocation.
+Retain the refusal without opening a service socket, adding a separate engine,
+elevating permissions, changing lifecycle state, or retrying. This is a
+source-only finding; no Podman, VM, network or browser acceptance was run.
+
+[podman-exec-source]: https://github.com/podman-container-tools/podman/commit/055de046937d29450f310fce0fe3071485d8bed9
+[podman-581-exec-source]: https://github.com/podman-container-tools/podman/blob/c6077f645788743258a1a749f8005b4fb3cbe533/cmd/podman/containers/exec.go#L192-L207
+[conmon-exec-source]: https://github.com/containers/conmon/commit/c8cc2c4db27531bd4e084ce7857f73cd21ee639d
+[podman-attached-cli]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/cmd/podman/containers/exec.go#L184-L219
+[podman-exec-defaults]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/cmd/podman/containers/exec.go#L59-L84
+[podman-terminal-exec]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/pkg/domain/infra/abi/terminal/terminal_common.go#L18-L42
+[podman-exec-create]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/container_exec.go#L175-L247
+[podman-inspect-ids]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/container_inspect.go#L83-L86
+[podman-top-doc]: https://docs.podman.io/en/v6.2.0/markdown/podman-top.1.html
+[podman-exec-inspect]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/pkg/api/server/register_exec.go#L334-L355
+[podman-inspect-types]: https://docs.podman.io/en/v6.2.0/markdown/podman-inspect.1.html
+[podman-conmon-start]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/oci_conmon_exec_common.go#L387-L474
+[conmon-fork]: https://github.com/containers/conmon/blob/c8cc2c4db27531bd4e084ce7857f73cd21ee639d/src/conmon.c#L87-L141
+[conmon-pid]: https://github.com/containers/conmon/blob/c8cc2c4db27531bd4e084ce7857f73cd21ee639d/src/conmon.c#L397-L415
+[podman-pid-race]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/container_exec.go#L250-L269
+[podman-exec-doc]: https://docs.podman.io/en/v6.2.0/markdown/podman-exec.1.html
+[conmon-wait]: https://github.com/containers/conmon/blob/c8cc2c4db27531bd4e084ce7857f73cd21ee639d/src/ctr_exit.c#L34-L142
+[conmon-exit]: https://github.com/containers/conmon/blob/c8cc2c4db27531bd4e084ce7857f73cd21ee639d/src/conmon.c#L479-L535
+[podman-exec-collect]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/container_exec.go#L386-L464
+[podman-exec-return]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/container_exec.go#L877-L903
+[podman-exec-pid-file]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/container_exec.go#L905-L931
+[podman-rootless-wait]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/pkg/rootless/rootless_linux.c#L959-L972
+[podman-exec-env]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/oci_conmon_exec_common.go#L679-L724
