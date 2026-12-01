@@ -660,6 +660,317 @@ class StockOriginalDraftTests(unittest.TestCase):
                 )
 
 
+_DOCK, _INTERMEDIATE, _FORM, _TOOLBAR, _ACTIONS, _ALT, _TIP, _SEND = (
+    _ref(node)
+    for node in (
+        "dock",
+        "intermediate",
+        "form",
+        "toolbar",
+        "actions",
+        "alt",
+        "tip",
+        "send",
+    )
+)
+_POINT = (300, 240)
+_HIT = call(
+    "call",
+    _ORIGINAL,
+    "org.a11y.atspi.Component",
+    "GetAccessibleAtPoint",
+    b"(so)",
+    "iiu",
+    "300",
+    "240",
+    "0",
+)
+
+
+@contextmanager
+def _send_qualification(spec, *, bind=True):
+    browser, key, _, app, frame = spec
+    replies = {
+        (_MANAGER, key): _MANAGER_URL,
+        (_OTHER_DOCUMENT, key): "about:blank",
+        (_ORIGINAL, key): _ORIGINAL_URL,
+    }
+    with _browser(app, frame, replies) as ax:
+        ax.children.update(
+            {
+                _FRAME: [_LIST, _OTHER_DOCUMENT],
+                _ORIGINAL: [_DOCK],
+                _DOCK: [_INTERMEDIATE],
+                _INTERMEDIATE: [_FORM],
+                _FORM: [_EDITOR, _TOOLBAR],
+                _TOOLBAR: [_ACTIONS],
+                _ACTIONS: [_ALT, _TIP],
+                _TIP: [_SEND],
+            }
+        )
+        ax.roles.update(
+            {
+                _DOCK: "section",
+                _INTERMEDIATE: "panel",
+                _FORM: "form",
+                _EDITOR: "entry",
+                _TOOLBAR: "section",
+                _ACTIONS: "section",
+                _ALT: "push button",
+                _TIP: "panel",
+                _SEND: "push button",
+            }
+        )
+        ax.markup.update(
+            {
+                _DOCK: {
+                    "tag": "div",
+                    "class": (
+                        "w-full shrink-0 flex flex-col justify-center items-center "
+                        "pb-3 pointer-events-none"
+                    ),
+                },
+                _INTERMEDIATE: {"tag": "div"},
+                _FORM: {
+                    "tag": "form",
+                    "class": (
+                        "group/composer relative w-full overflow-clip rounded-xl "
+                        "bg-v2-background-bg-base"
+                    ),
+                },
+                _TOOLBAR: {
+                    "tag": "div",
+                    "class": "flex h-11 shrink-0 items-center px-2",
+                },
+                _ACTIONS: {"tag": "div", "class": "flex shrink-0 items-center"},
+                _ALT: {
+                    "tag": "button",
+                    "class": "me-3 gap-1.5 px-1.5 ![font-weight:530]",
+                },
+                _TIP: {"tag": "div"},
+                _SEND: {"tag": "button", "class": "size-7 rounded-md p-[6px]"},
+            }
+        )
+        ax.names[_SEND] = "Send"
+        enabled = (1 << stock_window._ENABLED) | (1 << stock_window._SENSITIVE)
+        ax.states.update(dict.fromkeys((_ALT, _SEND), ax.shown | enabled))
+        ax.hit = _SEND
+        ax.parent_overrides = {}
+        document_reply = ax.query.side_effect
+
+        def reply(*args):
+            if args == _HIT.args:
+                ref = ax.hit
+            elif args[:1] == ("get-property",) and args[2:] == (
+                stock_window._AX,
+                "Parent",
+                b"(so)",
+            ):
+                node = args[1]
+                ref = ax.parent_overrides.get(node)
+                if ref is None:
+                    (ref,) = (
+                        parent for parent, kids in ax.children.items() if node in kids
+                    )
+            else:
+                return document_reply(*args)
+            return f'"{ref[0]}" "{ref[1]}"'.encode("ascii")
+
+        ax.query.side_effect = reply
+        tab = stock_window._ExistingTab(
+            Mock(pid=_PID), browser, _MANAGER_URL, _BUS, monotonic() + 10
+        )
+        if bind:
+            tab.arm_navigation()
+            ax.children[_FRAME] = [_LIST, _MANAGER]
+            tab.bind_manager()
+        ax.query.reset_mock()
+        stock_window._Read.children.reset_mock()
+        stock_window._Read.name.reset_mock()
+        yield ax, tab, replies
+
+
+class StockOriginalSendQualificationTests(unittest.TestCase):
+    def qualify(self, tab, **overrides):
+        return tab.qualify_original_send(
+            **{
+                "native_origin": _NATIVE_ORIGIN,
+                "root": "sesSeed",
+                "point": _POINT,
+                "deadline": monotonic() + 10,
+                **overrides,
+            }
+        )
+
+    def test_exact_native_hit_with_normal_only_sibling_is_read_twice(self):
+        for spec in _BROWSERS:
+            for flattened in (False, True):
+                with (
+                    self.subTest(browser=spec[0], flattened=flattened),
+                    _send_qualification(spec) as (ax, tab, _),
+                ):
+                    if flattened:
+                        ax.children[_ACTIONS][-1] = _SEND
+                        del ax.children[_TIP]
+                    self.assertIsNone(self.qualify(tab))
+                    self.assertEqual(ax.query.call_args_list.count(_HIT), 2)
+                    self.assertEqual(
+                        ax.query.call_args_list.count(_url_query(_ORIGINAL, spec[1])), 4
+                    )
+                    self.assertEqual(_text_queries(ax), [])
+                    self.assertNotIn(
+                        call(_EDITOR), stock_window._Read.children.call_args_list
+                    )
+                    self.assertNotIn(
+                        call(_EDITOR), stock_window._Read.name.call_args_list
+                    )
+                    self.assertNotIn(call(_ALT), stock_window._Read.name.call_args_list)
+
+    def test_unbound_tab_invalid_point_and_unbound_sibling_fail_before_reads(self):
+        for bind, overrides in (
+            (False, {}),
+            (True, {"point": (True, 240)}),
+            (True, {"native_origin": _NATIVE_ORIGIN.replace("a" * 32, "b" * 32)}),
+            (True, {"native_origin": _NATIVE_ORIGIN.replace("8001", "8000")}),
+            (True, {"root": "sesSeed?different"}),
+            (True, {"deadline": 0}),
+        ):
+            with (
+                self.subTest(bind=bind, overrides=overrides),
+                _send_qualification(_BROWSERS[0], bind=bind) as (ax, tab, _),
+            ):
+                with self.assertRaises(stock_window.WindowUnverified):
+                    self.qualify(tab, **overrides)
+                ax.query.assert_not_called()
+
+    def test_native_document_must_be_shown_at_the_exact_root_before_hit(self):
+        spec = _BROWSERS[1]
+        for case in (
+            "wrong root",
+            "hidden frame",
+            "foreign child document",
+            "Chat shown",
+        ):
+            with self.subTest(case=case), _send_qualification(spec) as (ax, tab, urls):
+                if case == "wrong root":
+                    urls[(_ORIGINAL, spec[1])] = _ORIGINAL_URL + "Other"
+                elif case == "hidden frame":
+                    ax.states[_IFRAME] = 0
+                elif case == "foreign child document":
+                    ax.children[_IFRAME] = [(":1.3", _ORIGINAL[1])]
+                else:
+                    ax.children[_MAIN].append(_CHAT)
+                with self.assertRaises(stock_window.WindowUnverified):
+                    self.qualify(tab)
+                self.assertNotIn(_HIT, ax.query.call_args_list)
+
+    def test_wrong_ancestry_or_unknown_mode_is_unavailable_without_text(self):
+        for case in (
+            "wrong ready dock",
+            "duplicate ready dock",
+            "flattened toolbar",
+            "wrong form",
+            "broken parent edge",
+            "miss",
+            "foreign hit",
+            "null hit",
+            "loop",
+            "idle",
+            "shell",
+            "reordered controls",
+            "duplicate Send",
+            "disabled Send",
+            "hidden normal marker",
+            "wrong Send label",
+        ):
+            with (
+                self.subTest(case=case),
+                _send_qualification(_BROWSERS[0]) as (ax, tab, _),
+            ):
+                if case == "wrong ready dock":
+                    ax.markup[_DOCK]["class"] = (
+                        "w-full shrink-0 bg-v2-background-bg-base pb-3"
+                    )
+                elif case == "duplicate ready dock":
+                    duplicate = _ref("duplicate_dock")
+                    ax.children[_ORIGINAL].append(duplicate)
+                    ax.roles[duplicate] = ax.roles[_DOCK]
+                    ax.markup[duplicate] = ax.markup[_DOCK].copy()
+                elif case == "flattened toolbar":
+                    ax.children[_FORM] = [_EDITOR, _ACTIONS]
+                    del ax.children[_TOOLBAR]
+                elif case == "wrong form":
+                    ax.markup[_FORM]["tag"] = "div"
+                elif case == "broken parent edge":
+                    ax.parent_overrides[_FORM] = _DOCK
+                elif case == "miss":
+                    ax.hit = _ALT
+                elif case == "foreign hit":
+                    ax.hit = (":1.3", _SEND[1])
+                elif case == "null hit":
+                    ax.hit = (_SEND[0], "/org/a11y/atspi/accessible/null")
+                elif case == "loop":
+                    ax.parent_overrides[_SEND] = _SEND
+                elif case == "idle":
+                    ax.children[_ACTIONS].remove(_ALT)
+                elif case == "shell":
+                    ax.markup[_ALT]["class"] = "me-3 gap-1.5 px-1.5"
+                elif case == "reordered controls":
+                    ax.children[_ACTIONS].reverse()
+                elif case == "duplicate Send":
+                    extra = _ref("duplicate_send")
+                    ax.children[_ACTIONS].append(extra)
+                    ax.roles[extra] = ax.roles[_SEND]
+                    ax.markup[extra] = ax.markup[_SEND].copy()
+                elif case == "disabled Send":
+                    ax.states[_SEND] = ax.shown
+                elif case == "hidden normal marker":
+                    ax.states[_ALT] = 0
+                else:
+                    ax.names[_SEND] = "Stop"
+                with self.assertRaises(stock_window.WindowUnverified):
+                    self.qualify(tab)
+                self.assertEqual(_text_queries(ax), [])
+
+    def test_replacement_marker_frame_and_tab_refuse_the_second_sample(self):
+        for replaced, reason in (
+            ("normal marker", "stock-original-send-binding-changed"),
+            ("native iframe", "stock-original-send-binding-changed"),
+            ("tab", "stock-tab-unverified"),
+        ):
+            with (
+                self.subTest(replaced=replaced),
+                _send_qualification(_BROWSERS[0]) as (ax, tab, _),
+            ):
+                reply = ax.query.side_effect
+
+                def change(*args):
+                    if args == _HIT.args and ax.query.call_args_list.count(_HIT) == 2:
+                        if replaced == "tab":
+                            ax.children[_LIST].append(_OTHER_TAB)
+                        elif replaced == "native iframe":
+                            new = _ref("new_frame")
+                            ax.children[_HOST] = [new]
+                            ax.children[new] = [_ORIGINAL]
+                            ax.roles[new] = ax.roles[_IFRAME]
+                            ax.markup[new] = ax.markup[_IFRAME].copy()
+                            ax.names[new] = ax.names[_IFRAME]
+                        else:
+                            new = _ref("new_alt")
+                            ax.children[_ACTIONS][0] = new
+                            ax.roles[new] = ax.roles[_ALT]
+                            ax.markup[new] = ax.markup[_ALT].copy()
+                            ax.states[new] = ax.states[_ALT]
+                    return reply(*args)
+
+                ax.query.side_effect = change
+                with self.assertRaisesRegex(
+                    stock_window.WindowUnverified, f"^{reason}$"
+                ):
+                    self.qualify(tab)
+                self.assertEqual(_text_queries(ax), [])
+
+
 _LAUNCH, _ANNOUNCEMENT, _APPROVAL, _PANELS = (
     _ref(node) for node in ("launch", "announcement", "approval", "panels")
 )

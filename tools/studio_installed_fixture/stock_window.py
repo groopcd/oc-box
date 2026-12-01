@@ -330,6 +330,22 @@ def _text(raw):
     return text
 
 
+def _reference(parts):
+    _require(len(parts) == 2, "stock-accessibility-tree-unverified")
+    bus, path = parts
+    _require(
+        bus.startswith(b'"')
+        and bus.endswith(b'"')
+        and _NAME.fullmatch(bus[1:-1])
+        and path.startswith(b'"')
+        and path.endswith(b'"')
+        and _PATH.fullmatch(path[1:-1])
+        and not path.endswith(b'/null"'),
+        "stock-accessibility-tree-unverified",
+    )
+    return bus[1:-1].decode("ascii"), path[1:-1].decode("ascii")
+
+
 def _markup(raw):
     """Keep only structural tokens from the bounded AT-SPI attribute map."""
     header, _, _ = raw.partition(b" ")
@@ -401,21 +417,27 @@ class _Read:
             size <= _CHILDREN and len(pieces) == 1 + 2 * size,
             "stock-accessibility-tree-unverified",
         )
-        refs = []
-        for bus, path in zip(pieces[1::2], pieces[2::2], strict=True):
-            _require(
-                bus.startswith(b'"')
-                and bus.endswith(b'"')
-                and _NAME.fullmatch(bus[1:-1])
-                and path.startswith(b'"')
-                and path.endswith(b'"')
-                and _PATH.fullmatch(path[1:-1])
-                and not path.endswith(b'/null"'),
-                "stock-accessibility-tree-unverified",
-            )
-            refs.append((bus[1:-1].decode("ascii"), path[1:-1].decode("ascii")))
+        refs = [_reference(pieces[i : i + 2]) for i in range(1, len(pieces), 2)]
         _require(len(set(refs)) == size, "stock-accessibility-tree-unverified")
         return refs
+
+    def parent(self, ref):
+        body = self._query("get-property", ref, _AX, "Parent", b"(so)")
+        return _reference(body.split(b" "))
+
+    def at_point(self, ref, point):
+        body = self._query(
+            "call",
+            ref,
+            "org.a11y.atspi.Component",
+            "GetAccessibleAtPoint",
+            b"(so)",
+            "iiu",
+            str(point[0]),
+            str(point[1]),
+            "0",  # Screen coordinates.
+        )
+        return _reference(body.split(b" "))
 
     def peer(self, method, name):
         return _number(
@@ -696,6 +718,34 @@ _MAIN = MarkupStep("main", _STRUCTURE)
 _CHAT = MarkupStep("section", _STRUCTURE, ("id", "studio-chat"))
 _FRAME_HOST = MarkupStep("div", _STRUCTURE, ("id", "studio-frame"))
 _ORIGINAL_FRAME = MarkupStep("iframe", frozenset({"internal frame", "embedded"}))
+# Exact DOM literals from the manifest-checked stock 2.4.1 assets. These are
+# required if exposed; missing/flattened structural markers are unavailable.
+# route-C828EcrQ.js QF is the ready session dock, not the preparing dock LB.
+_ORIGINAL_DOCK = MarkupStep(
+    "div",
+    _STRUCTURE,
+    (
+        "class",
+        "w-full shrink-0 flex flex-col justify-center items-center pb-3 pointer-events-none",
+    ),
+)
+# dropzone-B3eq3GUn.js du -> toolbar -> uu -> td (normal only) and nd (Send).
+_ORIGINAL_FORM = MarkupStep(
+    "form",
+    _STRUCTURE | {"form"},
+    (
+        "class",
+        "group/composer relative w-full overflow-clip rounded-xl bg-v2-background-bg-base",
+    ),
+)
+_ORIGINAL_TOOLBAR = MarkupStep(
+    "div", _STRUCTURE, ("class", "flex h-11 shrink-0 items-center px-2")
+)
+_ORIGINAL_ACTIONS = "flex shrink-0 items-center"
+_ORIGINAL_ALTERNATE = "me-3 gap-1.5 px-1.5 ![font-weight:530]"
+_ORIGINAL_SEND = "size-7 rounded-md p-[6px]"
+_ORIGINAL_SEND_DEPTH = 24
+_ORIGINAL_SEND_UNVERIFIED = "stock-original-send-structure-unverified"
 _CHAT_MOUNT = MarkupStep("div", _STRUCTURE, ("id", "workspace-studio-transcript"), True)
 _CHAT_SECTION = MarkupStep("section", _STRUCTURE)
 _CHAT_LAYOUT = TranscriptLayout(
@@ -909,6 +959,125 @@ def _studio_view_path(tree, document, original_url):
     return (*path, frame_host, *_original_document(tree, frame_host, original_url))
 
 
+def _original_session_url(manager_url, native_origin, root):
+    manager = _MANAGER_URL.fullmatch(manager_url)
+    native = (
+        _NATIVE_ORIGIN.fullmatch(native_origin) if type(native_origin) is str else None
+    )
+    if (
+        manager is None
+        or native is None
+        or native[1] != manager[1]
+        or native[2] == manager[2]
+        or int(native[2]) > 65535
+        or type(root) is not str
+        or _SESSION_ID.fullmatch(root) is None
+    ):
+        return None
+    key = urlsafe_b64encode(native_origin.encode("ascii")).rstrip(b"=").decode("ascii")
+    return f"{native_origin}/server/{key}/session/{root}"
+
+
+def _original_button(tree, node, role, css_class):
+    read = tree.read
+    path = (node,)
+    if role in _STRUCTURE:
+        # tooltip--HUhoILt.js wraps just its button in an unclassed div when
+        # active. The inactive tooltip and an AX-flattened tooltip are direct.
+        _require(
+            read.markup(node) == {"tag": "div"} and _shown(read, node),
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        children = tree.children(node)
+        _require(len(children) == 1, _ORIGINAL_SEND_UNVERIFIED)
+        node, role = children[0]
+        path = (*path, node)
+    _require(
+        role == "push button"
+        and read.markup(node) == {"tag": "button", "class": css_class},
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    state = read.state(node)
+    _require(
+        _has(state, _SHOWING, _VISIBLE, _ENABLED, _SENSITIVE)
+        and not _has(state, _EDITABLE),
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    return path
+
+
+def _original_send_path(read, outer, url, point):
+    tree = _TurnTree(read, outer)
+    view = _studio_view_path(tree, outer, url)
+    document = view[-1]
+    target = read.at_point(document, point)
+    # Follow only the single proposed hit's parents. No search of rendered
+    # labels, transcripts, or unrelated native branches for a replacement.
+    reverse_path = []
+    node = target
+    while node != document:
+        _require(
+            node[0] == document[0]
+            and node not in reverse_path
+            and len(reverse_path) < _ORIGINAL_SEND_DEPTH,
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        reverse_path.append(node)
+        node = read.parent(node)
+    path = (document, *reversed(reverse_path))
+    for parent, child in zip(path[:-1], path[1:], strict=True):
+        _require(child in read.children(parent), _ORIGINAL_SEND_UNVERIFIED)
+    scopes = []
+    for i, node in enumerate(path[1:-1], 1):
+        role = read.role(node)
+        _require(
+            role in _STRUCTURE | {"form", "scroll pane"} and _shown(read, node),
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        markup = read.markup(node)
+        _require(
+            markup.get("tag") in ("div", "main", "section", "form"),
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        for marker in (_ORIGINAL_DOCK, _ORIGINAL_FORM):
+            if markup.get("class") == marker.id_or_class[1]:
+                _require(
+                    tree.locate(path[i - 1], marker) == node, _ORIGINAL_SEND_UNVERIFIED
+                )
+                scopes.append((marker, i))
+    _require(
+        tuple(marker for marker, _ in scopes) == (_ORIGINAL_DOCK, _ORIGINAL_FORM),
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    form_index = scopes[-1][1]
+    _require(form_index + 3 < len(path), _ORIGINAL_SEND_UNVERIFIED)
+    form, toolbar, actions = path[form_index : form_index + 3]
+    toolbar_children = tree.children(toolbar)
+    _require(
+        tree.locate(form, _ORIGINAL_TOOLBAR) == toolbar
+        and toolbar_children
+        and toolbar_children[-1][0] == actions
+        and read.markup(actions) == {"tag": "div", "class": _ORIGINAL_ACTIONS},
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    controls = tree.children(actions)
+    _require(len(controls) == 2, "stock-original-send-normal-mode-unverified")
+    # td's alternate-delivery button is only inserted when V() === normal.
+    # It can be absent while idle. The same Send label/class in shell mode
+    # cannot qualify without this positive sibling.
+    normal = _original_button(tree, *controls[0], _ORIGINAL_ALTERNATE)
+    send = _original_button(tree, *controls[1], _ORIGINAL_SEND)
+    _require(
+        send == path[form_index + 3 :] and read.name(target) == "Send",
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    _require(
+        _studio_view_path(_TurnTree(read, outer), outer, url) == view,
+        "stock-original-send-binding-changed",
+    )
+    return view, path, normal
+
+
 def _rendered_turn(
     read, document, original_url, layout, seed_title, prompt_index, prompt, reply
 ):
@@ -986,20 +1155,20 @@ class _WindowBinding:
             raise
 
     @contextmanager
-    def _observation(self):
+    def _observation(self, *, deadline=float("inf")):
         # A selected pinned tab can remain selected while another tab opens.
         # Rewalk chrome on both sides, with the usual per-read bounds separate
         # from the document query. A failed view read still gets the final check.
-        self.recheck()
+        self.recheck(deadline=deadline)
         try:
-            with self._pinned_read() as read:
+            with self._pinned_read(deadline=deadline) as read:
                 _require(
                     read.bus_id() == self._anchors.bus_id,
                     "stock-local-accessibility-bus-changed",
                 )
                 yield read
         finally:
-            self.recheck()
+            self.recheck(deadline=deadline)
 
     def observe_rendered_turn(
         self,
@@ -1037,26 +1206,9 @@ class _WindowBinding:
         )
         original_url, layout = None, _CHAT_LAYOUT
         if view == "original_open_code":
-            manager = _MANAGER_URL.fullmatch(self._url)
-            native = (
-                _NATIVE_ORIGIN.fullmatch(native_origin)
-                if type(native_origin) is str
-                else None
-            )
-            if (
-                native is None
-                or native[1] != manager[1]
-                or native[2] == manager[2]
-                or int(native[2]) > 65535
-                or not _reviewed_layout(native_layout)
-            ):
+            original_url = _original_session_url(self._url, native_origin, root)
+            if original_url is None or not _reviewed_layout(native_layout):
                 return None
-            key = (
-                urlsafe_b64encode(native_origin.encode("ascii"))
-                .rstrip(b"=")
-                .decode("ascii")
-            )
-            original_url = f"{native_origin}/server/{key}/session/{root}"
             layout = native_layout
 
         samples = []
@@ -1151,6 +1303,36 @@ class _ExistingTab:
         except WindowUnverified:
             self._close()
             raise
+
+    def qualify_original_send(self, *, native_origin, root, point, deadline):
+        """Check the source-reviewed candidate on an already approved tab.
+
+        The fixture supplies the pinned stock 2.4.1 instance's sibling origin,
+        root and a previously selected screen point independently of these
+        reads. A normal return only means two scoped AX samples agreed. It
+        carries no target reference, input authority, or acceptance evidence.
+        """
+        binding = self._manager
+        url = _original_session_url(self._url, native_origin, root)
+        _require(
+            binding is not None
+            and binding._child is not None
+            and url is not None
+            and type(point) is tuple
+            and len(point) == 2
+            and all(type(value) is int and 0 <= value <= 32767 for value in point)
+            and type(deadline) in (float, int)
+            and monotonic() < deadline < float("inf"),
+            "stock-original-send-qualification-unavailable",
+        )
+        document = binding._anchors.document
+        with binding._observation(deadline=deadline) as read:
+            first = _original_send_path(read, document, url, point)
+        with binding._observation(deadline=deadline) as read:
+            _require(
+                _original_send_path(read, document, url, point) == first,
+                "stock-original-send-binding-changed",
+            )
 
     def _close(self):
         self._child = self._blank._child = None
