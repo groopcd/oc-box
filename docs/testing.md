@@ -223,23 +223,25 @@ override rather than replacing that selection.
 The npm upgrade fixture audits the generated public plugin SDK dependency tree at all
 reported severities before installing the resolved tree. An advisory or
 failed audit fails the job and therefore blocks PyPI publication through the
-reusable source gate. The selected V2 SDK scopes fixes to the affected
-dependency ranges for
-[glob](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4) and
-[minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249) to the SDK;
-old SDK caches prepared without those fixes are not reused. Deprecation
+reusable source gate. The launcher scopes dependency overrides for affected
+[glob](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4)
+([additional advisory](https://github.com/advisories/GHSA-qxr8-q827-836c)),
+[minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249), and
+[cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) versions to
+the selected V2 SDK. Old SDK caches prepared without those fixes are not reused. Deprecation
 warnings are not the advisory check. Updating the managed overrides invalidates
 the old copied lock, so other ranges in a custom profile can also re-resolve.
-For these releases, the launcher resolves the lock without package scripts
-and checks for the two affected ranges locally before `npm ci`; it refuses a
-resolution that reintroduces an affected version, even via a custom override.
+For managed installs, the launcher resolves the lock without package scripts
+and checks the resolved tree locally before `npm ci`. This check also refuses
+affected versions introduced by custom dependencies or overrides. The
+installed-tree check verifies on-disk versions for managed packages
+identified in either lock, including aliases.
 Managed resolution and `npm ci` use the same shallow layout: npm 10 can
 otherwise hoist scoped overrides into a lockfile that its own `ci` rejects.
 The SDK-scoped selectors include each fixed endpoint so npm can match an
 edge whose spec was already rewritten to that pin. SDK dependencies whose
 requirements permit the endpoint can use it; requirements strictly above it
-are unaffected. The affected versions rejected by the lock check are
-unchanged. The unmanaged install path keeps npm's ordinary strategy.
+are unaffected. The unmanaged install path keeps npm's ordinary strategy.
 The CI audit does not inspect dependencies
 bundled inside upstream executables, distro packages, or private/user plugin
 and MCP dependency graphs; no private dependency names are sent to npm audit.

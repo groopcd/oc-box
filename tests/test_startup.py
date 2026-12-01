@@ -76,6 +76,44 @@ class ConfigCacheTests(unittest.TestCase):
                 (config / dependency).rmdir()
                 self.assertTrue(sync.sdk_modules_match(config, "2.4.2"))
 
+    def test_sdk_alias_named_in_either_lock_requires_matching_disk_version(self):
+        for named_lock in ("public", "installed"):
+            with (
+                self.subTest(named_lock=named_lock),
+                tempfile.TemporaryDirectory() as name,
+            ):
+                config = Path(name)
+                sdk = "node_modules/@opencode/plugin"
+                alias = f"{sdk}/node_modules/spawn-alias"
+                sdk_path = config / sdk
+                dependency = config / alias
+                dependency.mkdir(parents=True)
+                (sdk_path / "package.json").write_text(json.dumps({"version": "2.4.2"}))
+                for kind, lock in (
+                    ("public", config / "package-lock.json"),
+                    ("installed", config / "node_modules/.package-lock.json"),
+                ):
+                    package = {"version": "7.1.0"}
+                    if kind == named_lock:
+                        package["name"] = "cross-spawn"
+                    lock.write_text(
+                        json.dumps(
+                            {
+                                "lockfileVersion": 3,
+                                "packages": {sdk: {"version": "2.4.2"}, alias: package},
+                            }
+                        )
+                    )
+                manifest = dependency / "package.json"
+                manifest.write_text(
+                    json.dumps({"name": "cross-spawn", "version": "7.0.6"})
+                )
+                self.assertFalse(sync.sdk_modules_match(config, "2.4.2"))
+                manifest.write_text(
+                    json.dumps({"name": "cross-spawn", "version": "7.1.0"})
+                )
+                self.assertTrue(sync.sdk_modules_match(config, "2.4.2"))
+
     def test_sdk_remediation_includes_each_fixed_endpoint_only_in_the_selected_v2_sdk(
         self,
     ):

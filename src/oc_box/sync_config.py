@@ -134,7 +134,8 @@ def sdk_modules_match(config, version):
             if item.get("optional") is not True or os.path.lexists(config / location):
                 return False
     for location, item in installed.items():
-        names = sdk_lock_names(location, item)
+        expected = manifest.get(location, {})
+        names = sdk_lock_names(location, item) | sdk_lock_names(location, expected)
         if (
             not names & SDK_PATCH_PACKAGES
             and location != f"node_modules/{V2_PLUGIN_PACKAGE}"
@@ -145,7 +146,7 @@ def sdk_modules_match(config, version):
             return False
         installed_file = read_json(path / "package.json")
         if (
-            manifest.get(location, {}).get("version") != item.get("version")
+            expected.get("version") != item.get("version")
             or not isinstance(installed_file, dict)
             or installed_file.get("version") != item.get("version")
         ):
