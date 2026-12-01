@@ -76,10 +76,11 @@ def build_permission_regression(root, env, project):
         payload = box.config_archive({"home": str(home)})
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
         archive.extractall(home / ".config/opencode", filter="data")
-    # This fixture plugin is plain JS and does not import the SDK. Seed the
-    # exact SDK manifest so mainline does not contact npm during an offline
-    # permission test (a cold package install can otherwise take 60+ seconds).
+    # This fixture plugin is plain JS and does not import the SDK. Represent a
+    # warm install: V1 checks the lockfile's root dependencies even when
+    # node_modules exists, and otherwise tries to install the SDK from npm.
     installed, _ = bounded(["opencode", "--version"], env=env, cwd=project, timeout=10)
+    version = installed.strip()
     config_directory = home / ".config/opencode"
     package = config_directory / "node_modules/@opencode-ai/plugin"
     package.mkdir(parents=True)
@@ -87,13 +88,15 @@ def build_permission_regression(root, env, project):
         json.dumps(
             {
                 "name": "@opencode-ai/plugin",
-                "version": installed.strip(),
+                "version": version,
                 "type": "module",
             }
         )
     )
-    (config_directory / "package.json").write_text(
-        json.dumps({"dependencies": {"@opencode-ai/plugin": installed.strip()}})
+    manifest = {"dependencies": {"@opencode-ai/plugin": version}}
+    (config_directory / "package.json").write_text(json.dumps(manifest))
+    (config_directory / "package-lock.json").write_text(
+        json.dumps({"lockfileVersion": 3, "packages": {"": manifest}})
     )
     profile = home / ".config/opencode/oc-box-profile.json"
     scoped = dict(env)
