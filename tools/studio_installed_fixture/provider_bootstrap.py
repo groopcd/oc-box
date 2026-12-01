@@ -1,6 +1,6 @@
 """Fixture-only launcher for one reserved synthetic provider, after terminal PIN."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 import os
@@ -19,6 +19,7 @@ from oc_box.web_studio_guest_prepared_profile import NativeSendReview
 from oc_box.web_studio_guest_resident_producer import HeldResidentOwner, _EnginePin
 
 from . import provider_role_wire as wire
+from .provider_exec_fd import CheckedPreservedFD, CredentialHandoff, GUEST_HANDOFF
 from .provider_guest_process import GuestProcess, _UNBOUND, _UNREAPED
 from .provider_receipts import (
     ProviderEvidenceRefused,
@@ -42,7 +43,9 @@ _PATH = "/usr/bin:/bin"
 _ENDPOINT = f"http://{wire.legacy._HOST}:{wire.legacy.GUEST_PORT}/v1"
 _MAX_SOURCE = 64 * 1024
 _ENV = ("/usr/bin/env", "-i", f"PATH={_PATH}", "LC_ALL=C.UTF-8")
-_GUEST_ENTRY = """\
+_GUEST_ENTRY = (
+    GUEST_HANDOFF
+    + """\
 import os
 import resource
 import socket
@@ -67,6 +70,8 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     legacy = load("studio_fixture_provider", *sources[0])
     legacy._guest_guard()
+    if startup is not None:
+        verify_provider_fd(*startup)
     if role == "primary":
         return legacy.main()
     package = sys.modules["_studio_guest_provider"] = ModuleType("_studio_guest_provider")
@@ -88,6 +93,7 @@ except (Exception, KeyboardInterrupt):
     status = 1
 sys.exit(status)
 """
+)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -98,7 +104,7 @@ class ProviderSources:
     wire: bytes
     child: bytes
 
-    def command(self, role):
+    def command(self, role, *, handoff=None):
         _require(type(role) is str, _UNVERIFIED)
         if role != "primary":
             wire.profile(role)
@@ -113,10 +119,16 @@ class ProviderSources:
             ),
             _UNVERIFIED,
         )
+        _require(
+            handoff is None
+            or (type(handoff) is CredentialHandoff and handoff.role == role),
+            _UNVERIFIED,
+        )
+        startup = None if handoff is None else (handoff.fd, handoff.hello)
         # A fresh non-secret launch marker is included in the exact argv
         # checked against the guest PID; it is not a bearer grant or receipt.
         payload = (
-            f"role = {role!r}\nsources = {pins!r}\n"
+            f"role = {role!r}\nsources = {pins!r}\nstartup = {startup!r}\n"
             f"# fixture launch {token_hex(16)}\n{_GUEST_ENTRY}"
         )
         _require(len(payload.encode("ascii")) <= _MAX_SOURCE, _UNVERIFIED)
@@ -143,15 +155,23 @@ class ProviderBootstrap:
     """Own one fixed guest exec and join local/guest reap before advancing.
 
     ``observe_profile(owner, until)`` independently checks the installed
-    native process. ``resolve_guest_pid(child, owner, until, *, engine, env)``
-    must obtain the host-namespace PID of this exact OCI exec from the same
-    pinned engine and prove its status is propagated by the original attached
-    foreground exec. These are bounded external fixture capabilities. Without
-    the PID capability there is no spawn and no local-pipe-only receipt.
+    native process. An independently qualified ``preserved_fd`` binds this
+    launch through one kernel-credentialed socket. Alternatively, the
+    independent ``resolve_guest_pid(child, owner, until, *, engine, env)``
+    capability must obtain the host PID and prove same-exec attached status
+    propagation itself. Exactly one binding is selected before spawn.
     """
 
     def __init__(
-        self, slot, *, sources, image_id, deadline, observe_profile, resolve_guest_pid
+        self,
+        slot,
+        *,
+        sources,
+        image_id,
+        deadline,
+        observe_profile,
+        resolve_guest_pid=None,
+        preserved_fd=None,
     ):
         self._slot = slot
         self._sources, self._image = sources, image_id
@@ -160,6 +180,7 @@ class ProviderBootstrap:
             observe_profile,
             resolve_guest_pid,
         )
+        self._preserved_fd = preserved_fd
         self._resources = ExitStack()
         self._driver = self._guest = self._transport = self._guest_reap = None
         self._started = self._spent = self._guest_reap_attempted = False
@@ -225,6 +246,11 @@ class ProviderBootstrap:
             and network["Ports"] in (None, {}),
             _UNVERIFIED,
         )
+        if self._preserved_fd is not None:
+            _require(
+                info.get("OCIRuntime") == "crun" and host.get("Privileged") is False,
+                _UNBOUND,
+            )
         if self._init is None:
             self._init = passive._Init(
                 self._resources, pid, approved_init=owner.custody._held._approved_init
@@ -260,6 +286,8 @@ class ProviderBootstrap:
         self._check(deadline)
         if not self._driver._closed[0]:
             self._guest.live()
+            if self._preserved_fd is not None:
+                self._check_exec_transport()
         return self._binding
 
     def _prepare(self):
@@ -276,7 +304,15 @@ class ProviderBootstrap:
         )
         slot._bootstrap = self  # No retry or replacement, including after refusal.
         _require(
-            callable(self._resolve_guest_pid) and hasattr(os, "pidfd_open"), _UNBOUND
+            (
+                (self._preserved_fd is None and callable(self._resolve_guest_pid))
+                or (
+                    type(self._preserved_fd) is CheckedPreservedFD
+                    and self._resolve_guest_pid is None
+                )
+            )
+            and hasattr(os, "pidfd_open"),
+            _UNBOUND,
         )
         _require(callable(self._observe_profile), _PROFILE)
         now = monotonic()
@@ -327,15 +363,52 @@ class ProviderBootstrap:
             producer._plan.engine_environment,
         )
         self._init = None
-        return self._sources.command(plan.role)
 
-    def _spawn(self, argv):
+    def _check_preserved(self, deadline):
+        approval = self._preserved_fd
+        if approval is not None:
+            try:
+                _require(
+                    monotonic() < deadline
+                    and approval.owner is self._identity
+                    and approval.engine_pin is self._owner._producer._engine
+                    and approval.current(deadline) is approval
+                    and monotonic() < deadline,
+                    _UNBOUND,
+                )
+            except Exception:
+                raise ProviderEvidenceRefused(_UNBOUND) from None
+
+    def _check_exec_transport(self):
+        self._driver._child_check()
+        pid = self._transport.pid
+        _require(
+            self._transport.args == self._exec_command
+            and os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+            and os.path.samestat(os.stat(self._engine[0]), os.stat(f"/proc/{pid}/exe")),
+            _UNBOUND,
+        )
+
+    def _spawn(self):
         until = min(self._deadline, monotonic() + 5)
-        slot, identity = self._slot, self._identity
-        producer = self._owner._producer
         self._check(until)
+        self._check_preserved(until)
         self._check_profile(until)
         self._check(until)
+        channel = nullcontext()
+        if self._preserved_fd is not None:
+            try:
+                channel = CredentialHandoff(self._slot.plan.role)
+            except Exception:
+                raise ProviderEvidenceRefused(_UNBOUND) from None
+        with channel as handoff:
+            argv = self._sources.command(self._slot.plan.role, handoff=handoff)
+            self._launch(argv, handoff, until)
+            self._bind_guest(argv, handoff, until)
+
+    def _launch(self, argv, handoff, until):
+        slot, identity = self._slot, self._identity
+        producer = self._owner._producer
         with workspace_control.admission(
             producer._path, timeout=max(0, min(1, until - monotonic()))
         ):
@@ -346,18 +419,25 @@ class ProviderBootstrap:
                 and producer._engine() == self._engine,
                 _UNVERIFIED,
             )
+            flags, kwargs = (), {}
+            if handoff is not None:
+                fd = handoff.launch_fd()
+                flags = ("--detach-keys=", "--privileged=false", f"--preserve-fd={fd}")
+                kwargs = {"pass_fds": (fd,)}
+            self._exec_command = (
+                *self._engine,
+                "exec",
+                "-i",
+                *flags,
+                "--workdir",
+                "/",
+                identity.container_id,
+                *_ENV,
+                *argv,
+            )
             self._started = True
             self._transport = Popen(
-                (
-                    *self._engine,
-                    "exec",
-                    "-i",
-                    "--workdir",
-                    "/",
-                    identity.container_id,
-                    *_ENV,
-                    *argv,
-                ),
+                self._exec_command,
                 cwd="/",
                 env=dict(self._engine_env),
                 stdin=subprocess.PIPE,
@@ -367,7 +447,10 @@ class ProviderBootstrap:
                 close_fds=True,
                 shell=False,
                 text=False,
+                **kwargs,
             )
+            if handoff is not None:
+                handoff.launched()
             self._binding = AdmittedRoleChild(
                 self._transport,
                 identity,
@@ -379,24 +462,42 @@ class ProviderBootstrap:
             self._driver = RoleProviderPipe(
                 slot, self._binding, deadline=self._deadline
             )
+
+    def _bind_guest(self, argv, handoff, until):
+        identity = self._identity
         _require(monotonic() < until, _UNBOUND)
         try:
-            pid = self._resolve_guest_pid(
-                self._transport,
-                identity,
-                until,
-                engine=self._engine,
-                env=dict(self._engine_env),
-            )
-            _require(monotonic() < until, _UNBOUND)
-            self._guest = GuestProcess(
-                self._resources,
-                pid=pid,
+            scope = dict(
                 transport=self._transport,
                 init=self._init,
                 argv=argv,
                 native_pid=identity.native_pid,
             )
+            if handoff is None:
+                pid = self._resolve_guest_pid(
+                    self._transport,
+                    identity,
+                    until,
+                    engine=self._engine,
+                    env=dict(self._engine_env),
+                )
+                _require(monotonic() < until, _UNBOUND)
+                self._guest = GuestProcess(self._resources, pid=pid, **scope)
+            else:
+                self._check_exec_transport()
+                with handoff.claim(until) as (pid, pidfd):
+                    self._guest = GuestProcess(
+                        self._resources,
+                        pid=pid,
+                        pidfd=pidfd,
+                        endpoint=(handoff.fd, handoff.stamp),
+                        **scope,
+                    )
+                self._check(until)
+                self._check_preserved(until)
+                self._check_exec_transport()
+                self._guest.live()
+                handoff.release(until)
             _require(monotonic() < until, _UNBOUND)
         except Exception:
             raise ProviderEvidenceRefused(_UNBOUND) from None
@@ -409,10 +510,11 @@ class ProviderBootstrap:
         slot = self._slot
         completed = False
         try:
-            self._spawn(self._prepare())
+            self._prepare()
+            self._spawn()
             with self._driver:
                 self._driver.ready()
-                self._guest.live()
+                self._guest.endpoint_dropped()
                 yield self
                 _require(slot._receipt is not None and slot._current(), _UNVERIFIED)
             _require(self.cleanup_confirmed, _UNVERIFIED)
@@ -465,11 +567,13 @@ class ProviderBootstrap:
                 _UNVERIFIED,
             )
             self._check_profile(min(self._deadline, monotonic() + 3))
+            self._check_preserved(min(self._deadline, monotonic() + 3))
             observed = driver.finish()
             _require(driver.cleanup_confirmed, _LOCAL_CLEANUP)
             deadline = min(self._deadline, monotonic() + 3)
             self._reap_guest(deadline)
             self._check(deadline)
+            self._check_preserved(deadline)
             slot._receipt = _bootstrapped_receipt(
                 slot, driver, observed, self._guest_reap
             )

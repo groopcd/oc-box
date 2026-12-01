@@ -349,6 +349,52 @@ Retain the refusal without opening a service socket, adding a separate engine,
 elevating permissions, changing lifecycle state, or retrying. This is a
 source-only finding; no Podman, VM, network or browser acceptance was run.
 
+### Conditional preserved-FD witness
+
+The fixture has a separate, opt-in design for a qualified stock **local**
+Podman/crun deployment. Podman [`v6.1.3`][podman-613-extra-fd] and
+[`v6.2.0`][podman-620-extra-fd] preserve the selected FD's number using
+conmon `ExtraFiles`, fill unused lower positions with empty slots, and
+[request that crun preserve through that position][podman-pass-fd].
+The [rootless namespace-join code][podman-rootless-fd] closes inherited
+copies in the waiting parent after the fork; the executing child inherits
+them. Stock [crun 1.31][crun-exec-fd] closes or marks close-on-exec only
+descriptors above the preserved range on this route. Conmon's
+[normal exit cleanup][conmon-exit] also explains why the guest must shut
+down the endpoint itself: a monitor can retain a duplicate until exit.
+These source observations are not measurements of deployed builds.
+
+The already qualified external caller supplies `CheckedPreservedFD`,
+bound to the exact original owner and pinned engine. Its bounded readback
+must carry the verified deployed Podman/conmon/crun artifacts, original
+store and prior positive preserved-FD, pipe EOF and attached status checks
+on that deployment, including absence of extra activation descriptors. The
+runtime's `crun` label and help/version output are insufficient. There is
+no default producer for that qualification. The bootstrap passes one
+unnamed `AF_UNIX` `SOCK_SEQPACKET` endpoint to the original attached CLI,
+with no detach, privilege, TTY or second engine.
+
+Inside that fixed exec, the bootstrap sends one role/nonce packet before it
+binds a listener. The host requires Linux `SO_PASSCRED` and `SO_PASSPIDFD`,
+with kernel-supplied `SCM_CREDENTIALS` and a close-on-exec `SCM_PIDFD` in the
+same packet. It checks the original direct child, sender and invoking
+UID/GID, exact interpreter and argv, original guest namespaces and the
+same socket inode at the preserved FD. The kernel pidfd is retained; no
+PID number is reopened for the new path. Only then does the host acknowledge.
+The guest shuts down and closes the socket, and the host requires strict
+side-channel EOF and confirms the guest FD is gone before allowing Send.
+The original READY/FINISH/result pipes are unchanged. The inherited
+endpoint binds the launch to the attached exec without using Podman's
+internal session ID as an external identifier.
+
+The exact local exit status and passive guest reap still have to complete
+after the independent native Send proof. Missing kernel support, mismatched
+credentials or namespaces, a dropped or substituted FD, unsafe runtime
+configuration, or uncertain completion refuses the attempt without a
+fallback or retry. Local subprocess/socket tests cover the credential
+handoff and its refusal paths; the rootless Podman transfer, policy,
+status/EOF propagation, and stock fixture acceptance remain unverified.
+
 [podman-exec-source]: https://github.com/podman-container-tools/podman/commit/055de046937d29450f310fce0fe3071485d8bed9
 [podman-581-exec-source]: https://github.com/podman-container-tools/podman/blob/c6077f645788743258a1a749f8005b4fb3cbe533/cmd/podman/containers/exec.go#L192-L207
 [conmon-exec-source]: https://github.com/containers/conmon/commit/c8cc2c4db27531bd4e084ce7857f73cd21ee639d
@@ -372,3 +418,8 @@ source-only finding; no Podman, VM, network or browser acceptance was run.
 [podman-exec-pid-file]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/container_exec.go#L905-L931
 [podman-rootless-wait]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/pkg/rootless/rootless_linux.c#L959-L972
 [podman-exec-env]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/oci_conmon_exec_common.go#L679-L724
+[podman-613-extra-fd]: https://github.com/podman-container-tools/podman/blob/85b994955e0b4e30fbce9c8351cab85676140ede/libpod/oci_conmon_common.go#L960-L991
+[podman-620-extra-fd]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/oci_conmon_common.go#L984-L1015
+[podman-pass-fd]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/libpod/oci_conmon_exec_common.go#L393-L405
+[podman-rootless-fd]: https://github.com/podman-container-tools/podman/blob/055de046937d29450f310fce0fe3071485d8bed9/pkg/rootless/rootless_linux.c#L1144-L1172
+[crun-exec-fd]: https://github.com/containers/crun/blob/a84965e1278d08d6c75d5b8a41a3e72a7a11fa5b/src/libcrun/container.c#L4293-L4304

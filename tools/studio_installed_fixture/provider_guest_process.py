@@ -31,14 +31,25 @@ def _stamp(info):
 class GuestProcess:
     """Prove and retain the actual guest process independently of Podman I/O.
 
-    The resolver supplies a host-namespace PID from the original OCI exec
-    on the pinned engine; never use a PID read from provider output. Match a
-    fresh launch's entire fixed command, interpreter and original namespaces.
+    A separately admitted resolver or the preserved-FD kernel credential
+    provides the original host-namespace identity. Match a fresh launch's
+    entire fixed command, interpreter and original namespaces.
     A pidfd distinguishes exit from PID reuse; a readable pidfd with a
     nonnegative Pid in fdinfo can still be an unreaped zombie.
     """
 
-    def __init__(self, resources, *, pid, transport, init, argv, native_pid):
+    def __init__(
+        self,
+        resources,
+        *,
+        pid,
+        transport,
+        init,
+        argv,
+        native_pid,
+        pidfd=None,
+        endpoint=None,
+    ):
         _require(
             type(pid) is int
             and pid > 1
@@ -49,10 +60,12 @@ class GuestProcess:
         self._proc = os.open("/proc", _PROC_DIR)
         resources.callback(os.close, self._proc)
         _require(_procfs(self._proc), _UNBOUND)
-        self._fd = os.pidfd_open(pid)
+        _require((pidfd is None) == (endpoint is None), _UNBOUND)
+        self._fd = os.pidfd_open(pid) if pidfd is None else os.dup(pidfd)
         resources.callback(os.close, self._fd)
-        guest = os.open(str(pid), _PROC_DIR, dir_fd=self._proc)
+        self._guest = guest = os.open(str(pid), _PROC_DIR, dir_fd=self._proc)
         resources.callback(os.close, guest)
+        self._endpoint = endpoint
         self._poller = select.poll()
         self._poller.register(self._fd, select.POLLIN)
         self._stamp = _stamp(os.fstat(self._fd))
@@ -88,7 +101,24 @@ class GuestProcess:
             and _read(guest, "cmdline", len(args)) == args,
             _UNBOUND,
         )
+        if endpoint is not None:
+            fd, stamp = endpoint
+            seen = os.stat(f"fd/{fd}", dir_fd=guest)
+            _require(stat.S_ISSOCK(seen.st_mode) and _stamp(seen) == stamp, _UNBOUND)
         init.current()
+        self.live()
+
+    def endpoint_dropped(self):
+        """Check the startup endpoint left the pinned provider before readiness."""
+        self.live()
+        if self._endpoint is not None:
+            fd, stamp = self._endpoint
+            try:
+                seen = os.stat(f"fd/{fd}", dir_fd=self._guest)
+            except FileNotFoundError:
+                self.live()
+                return
+            _require(_stamp(seen) != stamp, _UNBOUND)
         self.live()
 
     def _seen_pid(self):

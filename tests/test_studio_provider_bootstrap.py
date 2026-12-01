@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
+import errno
 import os
 from pathlib import Path
 import select
@@ -15,6 +16,7 @@ from unittest.mock import Mock, PropertyMock, patch
 from studio_guest_provider_driver import _COMPLETE, _READY
 from tools.studio_installed_fixture import native_send_witness as native
 from tools.studio_installed_fixture import provider_bootstrap as bootstrap
+from tools.studio_installed_fixture import provider_exec_fd as fdwire
 from tools.studio_installed_fixture import provider_guest_process as process
 from tools.studio_installed_fixture import provider_receipts as receipts
 from tools.studio_installed_fixture import provider_role_wire as wire
@@ -113,8 +115,10 @@ class SerialCases(unittest.TestCase):
                 "NetworkMode": "none",
                 "PublishAllPorts": False,
                 "PortBindings": {},
+                "Privileged": False,
             },
             "NetworkSettings": {"Ports": {}},
+            "OCIRuntime": "crun",
         }
         cwd = Path("/synthetic")
         self.engine = (f"/proc/{os.getpid()}/fd/44", "--remote=false")
@@ -293,6 +297,118 @@ class SerialCases(unittest.TestCase):
             with attempt.open():
                 self.fail("an unverified run must refuse")
         spawn.assert_not_called()
+
+    def preserved_fd(self):
+        current = Mock()
+        approval = fdwire.CheckedPreservedFD(
+            self.identity, self.run.owner._producer._engine, current
+        )
+        current.return_value = approval
+        return approval
+
+    def test_preserved_fd_requires_exact_admitted_capability_and_crun(self):
+        self.info["OCIRuntime"] = "runc"
+        attempt = self.attempt(
+            "primary", resolve_guest_pid=None, preserved_fd=self.preserved_fd()
+        )
+        with (
+            patch.object(bootstrap, "Popen") as spawn,
+            self.assertRaisesRegex(
+                receipts.ProviderEvidenceRefused, "guest-pid-binding-unavailable"
+            ),
+        ):
+            with attempt.open():
+                self.fail("unreviewed OCI runtime was admitted")
+        spawn.assert_not_called()
+        self.resolver.assert_not_called()
+
+    def test_expired_preservation_qualification_does_not_fall_back(self):
+        approval = self.preserved_fd()
+        approval.current.return_value = None
+        attempt = self.attempt("primary", resolve_guest_pid=None, preserved_fd=approval)
+        with (
+            patch.object(bootstrap, "Popen") as spawn,
+            self.assertRaisesRegex(
+                receipts.ProviderEvidenceRefused, "guest-pid-binding-unavailable"
+            ),
+        ):
+            with attempt.open():
+                self.fail("expired qualification was admitted")
+        spawn.assert_not_called()
+        self.resolver.assert_not_called()
+
+    def test_unsupported_kernel_socket_capability_refuses_before_spawn(self):
+        attempt = self.attempt(
+            "primary", resolve_guest_pid=None, preserved_fd=self.preserved_fd()
+        )
+        with (
+            patch.object(bootstrap, "Popen") as spawn,
+            patch.object(
+                bootstrap, "CredentialHandoff", side_effect=OSError(errno.ENOPROTOOPT)
+            ),
+            self.assertRaisesRegex(
+                receipts.ProviderEvidenceRefused, "guest-pid-binding-unavailable"
+            ),
+        ):
+            with attempt.open():
+                self.fail("unsupported credential mechanism was admitted")
+        spawn.assert_not_called()
+        self.resolver.assert_not_called()
+
+    def test_preserved_fd_launch_passes_only_the_original_private_endpoint(self):
+        try:
+            with fdwire.CredentialHandoff("primary"):
+                pass
+        except OSError as error:
+            if error.errno in (errno.ENOPROTOOPT, errno.EOPNOTSUPP):
+                self.skipTest("kernel does not support SO_PASSPIDFD")
+            raise
+        attempt = self.attempt(
+            "primary", resolve_guest_pid=None, preserved_fd=self.preserved_fd()
+        )
+        child = self.pipe_child(attempt)
+        opened = []
+
+        def direct_spawn(argv, **kwargs):
+            (fd,) = kwargs["pass_fds"]
+            self.assertFalse(os.get_inheritable(fd))
+            self.assertEqual(
+                argv[:10],
+                (
+                    *self.engine,
+                    "exec",
+                    "-i",
+                    "--detach-keys=",
+                    "--privileged=false",
+                    f"--preserve-fd={fd}",
+                    "--workdir",
+                    "/",
+                    self.identity.container_id,
+                ),
+            )
+            opened.append(fd)
+            return child  # A local pipe child; no Podman process is launched.
+
+        def missing_binding(argv, handoff, until):
+            self.assertEqual(opened, [handoff.fd])
+            self.assertEqual(handoff._guest.fileno(), -1)
+            self.assertIn(f"startup = ({handoff.fd}, {handoff.hello!r})", argv[-1])
+            raise receipts.ProviderEvidenceRefused(bootstrap._UNBOUND)
+
+        with (
+            patch.object(bootstrap, "Popen", side_effect=direct_spawn) as spawn,
+            patch.object(attempt, "_bind_guest", side_effect=missing_binding),
+            self.assertRaisesRegex(
+                receipts.ProviderEvidenceRefused, "guest-pid-binding-unavailable"
+            ),
+        ):
+            with attempt.open():
+                self.fail("missing launch binding granted readiness")
+        spawn.assert_called_once()
+        self.resolver.assert_not_called()
+        self.assertTrue(attempt._driver.cleanup_confirmed)
+        self.assertFalse(attempt.cleanup_confirmed)
+        self.assertEqual(self.series._receipts, [])
 
     def test_old_fixture_arm_refuses_before_spawn(self):
         self.custody._fixture = object()
