@@ -7,21 +7,26 @@ draining ingress and reaping the terminal helper, the caller must separately
 verify that attachment's actual native ``exited(0)`` event. A helper exit code
 or EOF cannot supply that event.
 
-``check_only_daemon`` checks the guest process boundary. It does not show
-that the stock daemon has no other registered work or bind a later global
-shutdown to the idle daemon. No API dispatch or retirement grant is here.
+Only the normal owner EOF path may use this evidence. The stock daemon
+loses its ownership connection on ordinary ``serve --stdio`` teardown.
+Check its pinned PID independently after the exact native EOF and reap;
+neither this helper nor the caller needs a daemon-wide shutdown request.
 """
 
 from contextlib import contextmanager, ExitStack
 import os
+import re
 import select
 import stat
+from time import sleep
 
 if __package__:
     from . import web_studio_guest_prepared_profile as prepared
+    from .web_studio_guest_native_retirement import GuestNativeRetirement
     from .web_studio_guest_native_startup import NativeIdentity
 else:
     import web_studio_guest_prepared_profile as prepared
+    from web_studio_guest_native_retirement import GuestNativeRetirement
     from web_studio_guest_native_startup import NativeIdentity
 
 
@@ -74,15 +79,19 @@ class _Process:
         )
         return True
 
-    def _read_stamp(self):
+    def _stat_fields(self):
         prefix, separator, raw = prepared._read_proc(self.pid, "stat").rpartition(b") ")
         fields = raw.split()
         _require(
             separator
             and prefix.startswith(f"{self.pid} (".encode("ascii"))
             and len(fields) >= 20
-            and fields[0] not in (b"Z", b"X", b"x")
         )
+        return fields
+
+    def _read_stamp(self):
+        fields = self._stat_fields()
+        _require(fields[0] not in (b"Z", b"X", b"x"))
         owner = os.stat(self._path)
         _require(owner.st_uid == os.geteuid())
         namespaces = []
@@ -102,14 +111,19 @@ class _Process:
             and not self._exited()
         )
 
-    def reaped(self):
-        _require(self._exited())
+    def gone(self):
+        if not self._exited():
+            return False
         try:
-            os.stat(self._path, follow_symlinks=False)
+            fields = self._stat_fields()
         except (FileNotFoundError, ProcessLookupError):
-            return
-        # An exited but unreaped task and a reused PID both refuse.
-        raise prepared.PreparedProfileError()
+            return True
+        # Expected wait state only for the original zombie, not PID reuse.
+        _require(fields[0] in (b"Z", b"X", b"x") and int(fields[19]) == self._stamp[3])
+        return False
+
+    def reaped(self):
+        _require(self.gone())
 
     def check_daemon_binary(self, deadline):
         self.current()
@@ -126,8 +140,15 @@ class _Process:
 
 
 class _FirstTerminal:
-    def __init__(self, resources, native, native_fd, deadline):
-        _require(type(native) is NativeIdentity and native.version == "2.4.1")
+    def __init__(self, resources, native, native_fd, selected_root, deadline):
+        _require(
+            type(native) is NativeIdentity
+            and native.version == "2.4.1"
+            and type(selected_root) is str
+            and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", selected_root) is not None
+        )
+        self._identity = native
+        self._selected_root = selected_root
         prepared._budget(deadline)
         prepared._exclusive_resident(native.pid)
         self._baseline = _processes(deadline)
@@ -145,6 +166,7 @@ class _FirstTerminal:
         self._census(self._baseline, deadline)
         self._attempted = self._only_daemon = False
         self._shell = self._daemon = None
+        self._exit_attempted = self._normal_exit = False
 
     def capture(self, shell_pid, *, deadline):
         """Bind the first approved PTY from the original native create reply."""
@@ -167,13 +189,17 @@ class _FirstTerminal:
 
     def _census(self, expected, deadline):
         self._native.current()
-        for process in self._passive:
-            process.current()
-        _require(_processes(deadline) == expected)
-        for process in self._passive:
-            process.current()
+        _require(self._observed(deadline) == expected)
         self._native.current()
         prepared._budget(deadline)
+
+    def _observed(self, deadline):
+        for process in self._passive:
+            process.current()
+        observed = _processes(deadline)
+        for process in self._passive:
+            process.current()
+        return observed
 
     def check_only_daemon(self, *, deadline):
         """Observe the original daemon as the only extra task after shell reap."""
@@ -188,6 +214,63 @@ class _FirstTerminal:
         prepared._budget(deadline)
         self._only_daemon = True
 
+    def observe_normal_exit(self, shell_pid, event, *, deadline):
+        """Consume the exact decoded event from a trusted private exit witness.
+
+        The witness must bind the event to the one native attachment and
+        prove its helper reaped and ingress drained. Browser input, an
+        inferred exit code, and a bare PTY PID cannot supply it.
+        """
+        _require(not self._exit_attempted)
+        self._exit_attempted = True
+        _require(
+            self._shell is not None
+            and type(shell_pid) is int
+            and shell_pid == self._shell.pid
+            and type(event) is dict
+            and event.keys() == {"type", "exitCode", "finalOffset"}
+            and event["type"] == "exited"
+            and type(event["exitCode"]) is int
+            and event["exitCode"] == 0
+            and type(event["finalOffset"]) is int
+            and 0 <= event["finalOffset"] < 2**53
+        )
+        self.check_only_daemon(deadline=deadline)
+        self._normal_exit = True
+
+    def check_history(self, identity, *, deadline):
+        """Admit only the original daemon through the live history fence."""
+        _require(self._normal_exit and identity is self._identity)
+        self.check_only_daemon(deadline=deadline)
+
+    def check_after_owner_eof(self, monitor, *, deadline, current):
+        """Wait for the daemon after the same monitor's strict EOF and reap.
+
+        Native's exit code is observed by the monitor. The daemon's exit
+        status is not observed and is never inferred from its disappearance.
+        """
+        _require(
+            self._normal_exit
+            and self._only_daemon
+            and type(monitor) is GuestNativeRetirement
+            and monitor.input_closed
+            and monitor.exit_code == 0
+            and monitor._pid == self._native.pid
+        )
+        expected = self._baseline - {self._native.pid}
+        while True:
+            prepared._budget(deadline)
+            _require(current(deadline) is self._identity)
+            self._native.reaped()
+            self._shell.reaped()
+            observed = self._observed(deadline)
+            if self._daemon.gone() and observed == expected:
+                _require(current(deadline) is self._identity)
+                prepared._budget(deadline)
+                return
+            _require(observed == expected or observed == expected | {self._daemon.pid})
+            sleep(0.02)
+
     def check_retired(self, *, deadline):
         """Check exact disappearance before the regular prepared history checks."""
         prepared._budget(deadline)
@@ -200,7 +283,7 @@ class _FirstTerminal:
 
 
 @contextmanager
-def pin_before_create(native, native_fd, *, deadline):
+def pin_before_create(native, native_fd, selected_root, *, deadline):
     """Keep process pins alongside the original prepared owner's resources."""
     with ExitStack() as stack:
-        yield _FirstTerminal(stack, native, native_fd, deadline)
+        yield _FirstTerminal(stack, native, native_fd, selected_root, deadline)

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from oc_box import web_studio_guest_prepared_supervisor as supervisor
 from oc_box import web_studio_guest_terminal_exit as terminal
 
 
@@ -58,6 +59,7 @@ class FirstTerminalProcessesTests(unittest.TestCase):
             _stamp=(parent, session, tty),
             _exe=object(),
             reaped=Mock(side_effect=reaped),
+            gone=Mock(side_effect=lambda: pid in self.dead),
             current=Mock(side_effect=live),
             check_daemon_binary=Mock(),
         )
@@ -72,7 +74,7 @@ class FirstTerminalProcessesTests(unittest.TestCase):
     ):
         error = terminal.prepared.PreparedProfileError
         with terminal.pin_before_create(
-            self.native, self.native_fd, deadline=self.deadline
+            self.native, self.native_fd, "ses_fixture", deadline=self.deadline
         ) as proof:
             with self.assertRaises(error):
                 proof.check_only_daemon(deadline=self.deadline)
@@ -103,7 +105,7 @@ class FirstTerminalProcessesTests(unittest.TestCase):
 
     def test_verified_daemon_retirement_returns_to_the_original_strict_census(self):
         with terminal.pin_before_create(
-            self.native, self.native_fd, deadline=self.deadline
+            self.native, self.native_fd, "ses_fixture", deadline=self.deadline
         ) as proof:
             self.pids.update((self.daemon.pid, self.shell.pid))
             proof.capture(self.shell.pid, deadline=self.deadline)
@@ -117,7 +119,7 @@ class FirstTerminalProcessesTests(unittest.TestCase):
     def test_lost_or_foreign_create_is_not_recaptured(self):
         error = terminal.prepared.PreparedProfileError
         with terminal.pin_before_create(
-            self.native, self.native_fd, deadline=self.deadline
+            self.native, self.native_fd, "ses_fixture", deadline=self.deadline
         ) as proof:
             self.pids.update((self.daemon.pid, self.shell.pid))
             self.daemon._stamp = (99, self.daemon.pid, 0)
@@ -127,6 +129,101 @@ class FirstTerminalProcessesTests(unittest.TestCase):
             with self.assertRaises(error):
                 proof.capture(self.shell.pid, deadline=self.deadline)
             self.daemon.check_daemon_binary.assert_not_called()
+
+    def test_normal_exit_holds_only_this_daemon_until_native_eof_and_exact_reap(self):
+        error = terminal.prepared.PreparedProfileError
+        deadline = self.deadline
+        current = lambda _: self.native
+        with terminal.pin_before_create(
+            self.native, self.native_fd, "ses_fixture", deadline=deadline
+        ) as proof:
+            self.pids.update((self.daemon.pid, self.shell.pid))
+            proof.capture(self.shell.pid, deadline=deadline)
+            self.gone(self.shell)
+            event = {"type": "exited", "exitCode": 0, "finalOffset": 17}
+            with self.assertRaises(error):
+                proof.check_history(self.native, deadline=deadline)
+            proof.observe_normal_exit(self.shell.pid, event, deadline=deadline)
+            proof.check_history(self.native, deadline=deadline)
+            monitor = object.__new__(terminal.GuestNativeRetirement)
+            monitor._pid = self.native.pid
+            monitor._input_closed, monitor._exit_code = True, None
+            with self.assertRaises(error):
+                proof.check_after_owner_eof(monitor, deadline=deadline, current=current)
+            monitor._exit_code = 0
+            with self.assertRaises(error):
+                proof.check_after_owner_eof(monitor, deadline=deadline, current=current)
+            self.gone(self.tasks[self.native.pid])
+            with self.assertRaises(error):
+                proof.check_after_owner_eof(
+                    monitor, deadline=deadline, current=lambda _: None
+                )
+            self.pids.add(2_000_003)
+            with self.assertRaises(error):
+                proof.check_after_owner_eof(monitor, deadline=deadline, current=current)
+            self.pids.remove(2_000_003)
+            # A lagging original daemon may be observed until it actually
+            # disappears. Nothing signals or waits on it as a direct child.
+            with patch.object(
+                terminal, "sleep", side_effect=lambda _: self.gone(self.daemon)
+            ):
+                proof.check_after_owner_eof(monitor, deadline=deadline, current=current)
+
+    def test_bad_exit_event_never_arms_history_or_accepts_a_retry(self):
+        error = terminal.prepared.PreparedProfileError
+        deadline = self.deadline
+        with terminal.pin_before_create(
+            self.native, self.native_fd, "ses_fixture", deadline=deadline
+        ) as proof:
+            self.pids.update((self.daemon.pid, self.shell.pid))
+            proof.capture(self.shell.pid, deadline=deadline)
+            self.gone(self.shell)
+            event = {"type": "exited", "exitCode": False, "finalOffset": 0}
+            with self.assertRaises(error):
+                proof.observe_normal_exit(self.shell.pid, event, deadline=deadline)
+            with self.assertRaises(error):
+                proof.observe_normal_exit(
+                    self.shell.pid, {**event, "exitCode": 0}, deadline=deadline
+                )
+            with self.assertRaises(error):
+                proof.check_history(self.native, deadline=deadline)
+
+
+class RetirementBoundaryTests(unittest.TestCase):
+    def test_terminal_check_precedes_retirement_authorization_after_native_reap(self):
+        identity, grant = object(), object()
+        owner = SimpleNamespace(
+            _final_ready=True,
+            _terminal_history=Mock(),
+            _source_current=Mock(),
+            _history_pins=Mock(),
+            authority=SimpleNamespace(
+                _identity=identity,
+                _retirement_current=Mock(return_value=grant),
+                _events=Mock(return_value=False),
+            ),
+        )
+        monitor = SimpleNamespace(input_closed=False, exit_code=None)
+        entry = SimpleNamespace(
+            _supervisor=owner, _controller=SimpleNamespace(_monitor=monitor)
+        )
+        deadline = monotonic() + 2
+        normal_retirement = supervisor._PreparedEntry._retirement_current
+        self.assertIs(normal_retirement(entry, identity, deadline), grant)
+        owner._source_current.assert_called_once_with(deadline)
+        monitor.input_closed = True
+        self.assertIs(normal_retirement(entry, identity, deadline), grant)
+        owner._terminal_history.check_after_owner_eof.assert_not_called()
+        monitor.exit_code = 0
+        owner._terminal_history.check_after_owner_eof.side_effect = (
+            terminal.prepared.PreparedProfileError()
+        )
+        with self.assertRaises(terminal.prepared.PreparedProfileError):
+            normal_retirement(entry, identity, deadline)
+        context = owner._terminal_history.check_after_owner_eof.call_args.kwargs
+        self.assertIs(context["current"](deadline), identity)
+        owner.authority._events.return_value = True
+        self.assertIsNone(context["current"](deadline))
 
 
 class KernelProcessTests(unittest.TestCase):

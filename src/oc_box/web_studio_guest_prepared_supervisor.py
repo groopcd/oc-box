@@ -22,6 +22,7 @@ if __package__:
     from . import web_studio_guest_restore_apply as restore_apply
     from . import web_studio_guest_restore_delta as restore_delta
     from . import web_studio_guest_resident_supervisor as resident
+    from . import web_studio_guest_terminal_exit as terminal_exit
     from .web_studio_guest_resident_authority import SETTLING
 else:
     import web_studio_guest_native_entry as entry
@@ -31,6 +32,7 @@ else:
     import web_studio_guest_restore_apply as restore_apply
     import web_studio_guest_restore_delta as restore_delta
     import web_studio_guest_resident_supervisor as resident
+    import web_studio_guest_terminal_exit as terminal_exit
     from web_studio_guest_resident_authority import SETTLING
 
 
@@ -302,6 +304,18 @@ class _PreparedEntry(entry.ResidentGuestEntry):
                 owner._source_current(deadline)
             else:
                 owner._history_pins.close()
+                if monitor.exit_code == 0 and owner._terminal_history is not None:
+                    authority = owner.authority
+                    owner._terminal_history.check_after_owner_eof(
+                        monitor,
+                        deadline=deadline,
+                        current=lambda until: (
+                            identity
+                            if authority._identity is identity
+                            and not authority._events(until)
+                            else None
+                        ),
+                    )
         return granted
 
 
@@ -423,11 +437,13 @@ class _Supervisor(resident._Supervisor):
         self._history_pins = ExitStack()
         self._final_ready = False
         self._history_witness = None
+        self._terminal_history = None
         self._restore_observed = False
         self._restore_snapshot_attempted = False
 
-    def _live_history_source(self):
+    def _live_history_source(self, *, terminal=None):
         """Bind file/owner checks to the original prepared readiness pins."""
+        _require(terminal is None or type(terminal) is terminal_exit._FirstTerminal)
         authority = self.authority
         identity = authority._identity
         held = self.ready_profile
@@ -468,7 +484,10 @@ class _Supervisor(resident._Supervisor):
                 _native_files(
                     held, self.child, identity.pid, self.native, stamps, until
                 )
-            prepared._exclusive_resident(identity.pid)
+            if terminal is None:
+                prepared._exclusive_resident(identity.pid)
+            else:
+                terminal.check_history(identity, deadline=until)
             resident._no_system_config()
             return identity
 
@@ -724,7 +743,22 @@ class _Supervisor(resident._Supervisor):
         current()
         _require(os.write(tx[0], end) == len(end))
 
-    def _checked_history(self, password, deadline):
+    def _checked_history(self, password, deadline, *, terminal=None):
+        # A future workspace-only private dispatcher must retain
+        # terminal_exit.pin_before_create in this supervisor's pins before
+        # CREATE, call capture after the verified reply and before attachment,
+        # and call observe_normal_exit only after the original host helper
+        # reaped and the browser/work admission census closed. No existing
+        # carrier frame or archive caller supplies this argument.
+        if terminal is not None:
+            _require(
+                type(terminal) is terminal_exit._FirstTerminal
+                and not self._fixture
+                and type(self._scope.native_send_review) is prepared.NativeSendReview
+                and terminal._selected_root == self._scope.native_send_review.root
+                and self._history_witness is None
+                and not self._final_ready
+            )
         authority = self.authority
         seal = authority._seal
         _require(
@@ -733,7 +767,9 @@ class _Supervisor(resident._Supervisor):
         )
         grant = object()
         _require(authority._ask(SETTLING, grant, deadline) is grant)
-        identity, store, source_stamp, fenced = self._live_history_source()
+        identity, store, source_stamp, fenced = self._live_history_source(
+            terminal=terminal
+        )
         before_companions, (before_main, before_wal) = source_stamp(deadline)
         wal_fd = self.ready_profile.sqlite[1]
         wal_limit = prepared._SQLITE_LIMITS[1]
@@ -760,6 +796,16 @@ class _Supervisor(resident._Supervisor):
                     and prepared._sqlite_digest(wal_fd, wal, wal_limit, deadline)
                     == wal_digest
                 )
+            if terminal is not None:
+                root = self._scope.native_send_review.root
+                _require(
+                    request(
+                        "GET",
+                        f"/api/experimental/session/{root}/terminal",
+                        deadline=deadline,
+                    )
+                    == {"data": []}
+                )
             payload = history.collect_checked_exports(
                 request, self._scope.cwd, deadline
             )
@@ -785,6 +831,7 @@ class _Supervisor(resident._Supervisor):
 
         self._source_current = source_current
         self._history_witness = unchanged
+        self._terminal_history = terminal
         _require(authority._ask(SETTLING, grant, deadline) is grant)
         source_current(deadline)
         frame = prepared_wire.CHECKED + seal + len(payload).to_bytes(4, "big")

@@ -39,6 +39,7 @@ _RESIDENT_MODULES = (
 )
 _PREPARED_MODULES = (
     "web_studio_guest_prepared_profile",
+    "web_studio_guest_terminal_exit",
     "web_studio_guest_prepared_wire",
     "web_studio_guest_live_history",
     "web_studio_guest_restore_delta",
