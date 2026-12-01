@@ -643,11 +643,20 @@ def viewport_dependencies(contract, batch, expected):
                 and sorted(wheel_headers.get_all("Tag", [])) == tags
             )
             headers = BytesParser().parsebytes(wheel.read(f"{metadata}/METADATA"))
+            # Some universal wcwidth wheels declare the pre-Python-3.2
+            # backport. The installed v2 fixture cannot run on that Python.
+            requirements = (
+                (["wcwidth"],)
+                if package == "pyte"
+                else (
+                    [],
+                    ['backports.functools-lru-cache >=1.2.1 ; python_version < "3.2"'],
+                )
+            )
             require(
                 headers.get_all("Name") == [package]
                 and headers.get_all("Version") == [version]
-                and headers.get_all("Requires-Dist", [])
-                == (["wcwidth"] if package == "pyte" else [])
+                and headers.get_all("Requires-Dist", []) in requirements
                 and f"{package}/__init__.py" in payloads
             )
     pins = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}

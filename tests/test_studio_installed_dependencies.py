@@ -31,7 +31,11 @@ def wheel(path, *, requires=None, pure="true", extra=None):
     name, version, tag, _, _ = path.name.split("-")
     release = f"{name}-{version}.dist-info"
     if requires is None:
-        requires = "Requires-Dist: wcwidth\n" if name == "pyte" else ""
+        requires = (
+            "Requires-Dist: wcwidth\n"
+            if name == "pyte"
+            else 'Requires-Dist: backports.functools-lru-cache >=1.2.1 ; python_version < "3.2"\n'
+        )
     with zipfile.ZipFile(path, "w") as archive:
         for member, data in _RUNTIME_MEMBERS.items():
             if member.startswith(name + "/"):
@@ -107,12 +111,14 @@ class InstalledViewportDependencyTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
-    def stage(self, label, *, wcwidth=None, omit=None, **pyte_options):
+    def stage(
+        self, label, *, wcwidth=None, wcwidth_requires=None, omit=None, **pyte_options
+    ):
         source = self.root / label / "originals"
         source.mkdir(parents=True)
         wheel(source / _WHEEL_NAMES[0], **pyte_options)
         if wcwidth is None:
-            wheel(source / _WHEEL_NAMES[1])
+            wheel(source / _WHEEL_NAMES[1], requires=wcwidth_requires)
         else:
             (source / wcwidth).write_bytes(b"synthetic platform wheel")
         for name in ("textual", "pillow", "cryptography"):
@@ -265,6 +271,12 @@ class InstalledViewportDependencyTests(unittest.TestCase):
             ("platform", {"wcwidth": "wcwidth-0.9.4-cp310-abi3-linux_x86_64.whl"}),
             ("impure", {"pure": "false"}),
             ("additional-dependency", {"requires": "Requires-Dist: not-approved\n"}),
+            (
+                "active-backport",
+                {
+                    "wcwidth_requires": "Requires-Dist: backports.functools-lru-cache >=1.2.1\n"
+                },
+            ),
             ("pth", {"extra": "activate.pth"}),
             ("native", {"extra": "pyte/native.so"}),
             ("escape", {"extra": "pyte/../other.py"}),
