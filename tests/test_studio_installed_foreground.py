@@ -1,0 +1,277 @@
+"""Offline process/PTY checks for installed Studio console custody."""
+
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from tools import exercise_studio_installed_podman as exercise
+from tools import run_studio_external_acceptance as runner
+
+
+_EXERCISE = """
+import hashlib
+import os
+from pathlib import Path
+import pty
+import runpy
+import socket
+import struct
+import subprocess
+import sys
+from types import SimpleNamespace
+
+batch = Path.cwd()
+launch = batch / "installation/bin/oc-box"
+python = launch.with_name("python")
+site = batch / "site"
+exercise_path = batch / "inputs/exercise.py"
+
+def fixture(name):
+    return SimpleNamespace(**runpy.run_path(str(batch / name)))
+
+def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha):
+    entry = fixture("exercise_code.py")
+    runner = fixture("runner.py")
+    mount = object()
+    # This is a synthetic process test of import lifetime and console custody,
+    # not an admission or an alternate live exercise entry.
+    entry.fixture_modules.__wrapped__.__globals__["disk_mount"] = lambda _: mount
+    member_sha, launcher_sha = (batch / "pins").read_text().split()
+    assert not os.path.exists(f"/proc/self/fd/{sys.argv[1]}")
+    handoff = SimpleNamespace(
+        runner=runner, site=site, args=SimpleNamespace(batch=batch),
+        receipt={
+            "exercise_fixtures_sha256": {},
+            "exercise_provider_donors_sha256": dict.fromkeys(runner._PROVIDER_DONORS, "a" * 64),
+            "installation_package_sha256": {
+                "__init__.py": hashlib.sha256(b"# pinned package\\n").hexdigest(),
+                "oc_box.py": member_sha,
+            },
+        },
+        parent=parent, mount=mount, recheck_inputs=lambda: site,
+    )
+    arguments = entry.studio_arguments("a" * 32, "sesSynthetic")
+    with entry.fixture_modules(handoff):
+        entry._console(launch, runner, launcher_sha, arguments)
+
+def parent():
+    mode, original = sys.argv[1:]
+    entry = fixture("exercise_code.py")
+    if mode in ("exact", "changed-child-command"):
+        # Exercise the real Popen custody and permit with the synthetic
+        # contents above. The real live-driver guard is separately tested.
+        mount = object()
+        handoff = SimpleNamespace(
+            parent=os.getppid(), mount=mount, site=site, recheck_inputs=lambda: site,
+            args=SimpleNamespace(batch=batch, oc_box=launch),
+            receipt={
+                "exercise_sha256": original,
+                "runner": {"sha256": {entry._RUNNER: "a" * 64}},
+            },
+            receipt_sha="a" * 64,
+        )
+        scope = entry.InstalledForeground.__init__.__globals__
+        scope["_admitted_handoff"] = handoff
+        scope["require_live_drivers"] = lambda _: None
+        scope["disk_mount"] = lambda _: mount
+        held = entry.InstalledForeground(handoff, "a" * 32, "sesSynthetic")
+        try:
+            process = held.process
+            assert type(process) is subprocess.Popen
+            if mode == "changed-child-command":
+                held._command += ("extra",)
+                try:
+                    held.authorize()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("altered child admitted")
+            else:
+                held.authorize()
+            try:
+                held.authorize()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("permit replay accepted")
+            assert held.process is process
+            print(process.wait(timeout=8))
+        finally:
+            held.refuse()
+            os.close(held.master)
+        return
+    permit = b"OSF1" + original.encode() + b"a" * 128
+    kind = socket.SOCK_STREAM if mode == "stream" else socket.SOCK_SEQPACKET
+    out, held = socket.socketpair(socket.AF_UNIX, kind)
+    with out, held:
+        held.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        if mode == "wrong-interpreter":
+            python.unlink()
+            python.symlink_to("/usr/bin/false")
+        master, slave = pty.openpty()
+        try:
+            argv = [
+                str(python), "-I", "-S", "-B", "-c",
+                entry._FOREGROUND_BOOTSTRAP, str(held.fileno()),
+            ]
+            process = subprocess.Popen(
+                argv, executable="/proc/self/exe", start_new_session=True,
+                stdin=slave, stdout=slave, stderr=slave,
+                pass_fds=(held.fileno(),) if mode != "missing-fd" else (),
+            )
+            held.close()
+            if mode not in ("missing-fd", "no-permit", "wrong-interpreter", "stream"):
+                if mode == "other-sender":
+                    sender = os.fork()
+                    if sender == 0:
+                        out.send(permit)
+                        os._exit(0)
+                    assert os.waitpid(sender, 0) == (sender, 0)
+                elif mode == "rights":
+                    out.sendmsg([permit], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                            struct.pack("=i", slave))])
+                else:
+                    out.send(permit + (b"x" if mode == "oversized" else b""))
+                    if mode == "replay":
+                        out.send(permit)
+            out.shutdown(socket.SHUT_WR)
+            print(process.wait(timeout=8))
+        finally:
+            os.close(slave)
+            os.close(master)
+
+if __name__ == "__main__":
+    parent()
+"""
+
+_PRODUCT = b"""\
+import os
+from pathlib import Path
+import sys
+
+def entrypoint():
+    batch = Path.cwd()
+    assert Path(sys.executable) == batch / "installation/bin/python"
+    assert os.path.samefile(sys.executable, "/proc/self/exe")
+    assert sys.argv == [
+        str(batch / "installation/bin/oc-box"), "web", "--studio", "--workspace",
+        "a" * 32, "--session", "sesSynthetic",
+    ]
+    assert sys.modules["__main__"].__file__ == sys.argv[0]
+    assert os.getpid() == os.getsid(0) == os.getpgrp() == os.tcgetpgrp(0)
+    assert all(os.path.samestat(os.fstat(0), os.fstat(fd)) for fd in (1, 2))
+    assert "/site/" in __file__
+    (batch / "entered").touch(exist_ok=False)
+    return 17
+"""
+
+
+def sha(code):
+    return hashlib.sha256(code).hexdigest()
+
+
+class InstalledForegroundTests(unittest.TestCase):
+    def run_process(self, mode):
+        with TemporaryDirectory() as root:
+            batch = Path(root).resolve()
+            staged = batch / "inputs/exercise.py"
+            staged.parent.mkdir()
+            staged.write_text(_EXERCISE)
+            original = sha(staged.read_bytes())
+            if mode == "changed-exercise":
+                staged.write_text(_EXERCISE + "\n")
+            staged.chmod(0o400)
+            (batch / "exercise_code.py").write_bytes(
+                Path(exercise.__file__).read_bytes()
+            )
+            (batch / "runner.py").write_bytes(Path(runner.__file__).read_bytes())
+            launcher = batch / "installation/bin/oc-box"
+            launcher.parent.mkdir(parents=True)
+            python = launcher.with_name("python")
+            python.symlink_to(Path(sys.executable).resolve(strict=True))
+            code = (
+                f"#!{python}\nfrom oc_box.oc_box import entrypoint\n"
+                "if __name__ == '__main__':\n    raise SystemExit(entrypoint())\n"
+            ).encode()
+            launcher.write_bytes(code + (b"# changed\n" if mode == "launcher" else b""))
+            launcher.chmod(0o700)
+            product = batch / "site/oc_box"
+            product.mkdir(parents=True)
+            (product / "__init__.py").write_bytes(b"# pinned package\n")
+            (product / "oc_box.py").write_bytes(
+                _PRODUCT + (b"# changed\n" if mode == "package" else b"")
+            )
+            for path in product.iterdir():
+                path.chmod(0o600)
+            (batch / "pins").write_text(f"{sha(_PRODUCT)} {sha(code)}")
+            output = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", staged, mode, original],
+                cwd=batch,
+                env=runner._ENV,
+                capture_output=True,
+                check=True,
+                timeout=12,
+            )
+            self.assertEqual(output.stderr, b"")
+            return output.stdout, (batch / "entered").exists()
+
+    def test_exact_script_runs_as_main_in_pinned_interpreter_and_controlling_pty(self):
+        self.assertEqual(self.run_process("exact"), (b"17\n", True))
+
+    def test_refusals_do_not_enter_the_installed_console(self):
+        for mode in (
+            "no-permit",
+            "stream",
+            "missing-fd",
+            "other-sender",
+            "rights",
+            "oversized",
+            "replay",
+            "changed-child-command",
+            "changed-exercise",
+            "wrong-interpreter",
+            "launcher",
+            "package",
+        ):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.run_process(mode), (b"1\n", False))
+
+    def test_fabricated_handoff_cannot_reach_the_process_spawn(self):
+        with patch.object(exercise.subprocess, "Popen") as spawn:
+            with self.assertRaises(ValueError):
+                exercise.InstalledForeground(object(), "a" * 32, "sesSynthetic")
+        spawn.assert_not_called()
+
+    def test_custody_still_requires_the_live_driver_gate(self):
+        handoff = object()
+        with (
+            patch.object(exercise, "_admitted_handoff", handoff),
+            patch.object(exercise.subprocess, "Popen") as spawn,
+        ):
+            with self.assertRaises(exercise.LiveDriversUnavailable):
+                exercise.InstalledForeground(handoff, "a" * 32, "sesSynthetic")
+        spawn.assert_not_called()
+
+    def test_mismatched_source_refuses_before_loading_runner_code(self):
+        args = SimpleNamespace(
+            source=Path("/another-source"),
+            runner=Path("/synthetic-runner"),
+            expect_commit="a" * 40,
+        )
+        opts = {"--source": "/admitted-source", "--expect-commit": args.expect_commit}
+        with (
+            patch.object(exercise, "canonical", side_effect=lambda path: path),
+            patch.object(exercise, "parent_options", return_value=(os.getppid(), opts)),
+            patch.object(exercise, "bootstrap_runner") as load,
+        ):
+            with self.assertRaises(ValueError):
+                exercise.admit_exercise(
+                    args, exercise=os.getppid(), expected=("b" * 64,) * 3
+                )
+        load.assert_not_called()

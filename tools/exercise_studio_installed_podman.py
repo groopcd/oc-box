@@ -7,6 +7,7 @@ yet enabled. An admitted handoff by itself is always INCOMPLETE.
 
 import argparse
 from contextlib import contextmanager
+import fcntl
 import hashlib
 from importlib import import_module
 from importlib.machinery import (
@@ -22,13 +23,17 @@ from importlib.machinery import (
 import json
 import os
 from pathlib import Path
+import pty
 import pwd
 import re
 import resource
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import termios
+import threading
 from types import ModuleType, SimpleNamespace
 
 
@@ -78,6 +83,101 @@ _WORKSPACE_ONLY_V2_BLOCKERS = (
     "conversion-registry-egress-proof-unavailable",
     *_WORKSPACE_ONLY_ARCHIVE_BLOCKERS,
 )
+_admitted_handoff = None
+
+# The only code run before examining the inherited permission. It is an inline
+# stdlib-only program, so there is no mutable child-script path to execute.
+_FOREGROUND_BOOTSTRAP = """\
+import hashlib
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import struct
+import sys
+from types import ModuleType
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+def command(proc):
+    with (proc / "cmdline").open("rb") as stream:
+        raw = stream.read(16385)
+    require(len(raw) <= 16384 and raw.endswith(b"\\0"))
+    return [os.fsdecode(arg) for arg in raw[:-1].split(b"\\0")]
+
+def packet(wire):
+    data, controls, flags, _ = wire.recvmsg(
+        196, socket.CMSG_SPACE(12), socket.MSG_CMSG_CLOEXEC
+    )
+    for level, kind, value in controls:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            for (fd,) in struct.iter_unpack("=i", value):
+                os.close(fd)
+    require(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+    return data, controls
+
+def stamp(info):
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+            info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+def bootstrap():
+    require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+    require(os.getuid() == os.geteuid() and os.getgid() == os.getegid())
+    fd = int(sys.argv[1])
+    require(3 <= fd and os.get_inheritable(fd))
+    os.set_inheritable(fd, False)
+    parent = os.getppid()
+    require(parent > 1)
+    peer = Path("/proc") / str(parent)
+    credentials = struct.pack("=iII", parent, os.getuid(), os.getgid())
+    with socket.socket(fileno=fd) as wire:
+        require(wire.family == socket.AF_UNIX and wire.type == socket.SOCK_SEQPACKET
+                and wire.getsockname() == wire.getpeername() == ""
+                and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+                and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                    == credentials)
+        batch = Path.cwd()
+        exercise = batch / "inputs/exercise.py"
+        python = batch / "installation/bin/python"
+        cmd = command(peer)
+        require(len(cmd) > 5 and cmd[1:5] == ["-I", "-S", "-B", str(exercise)]
+                and Path(sys.executable) == python and sys.orig_argv[0] == str(python)
+                and os.path.samefile(peer / "cwd", batch)
+                and os.path.samefile(peer / "exe", "/proc/self/exe")
+                and os.path.samefile(python, "/proc/self/exe"))
+        wire.settimeout(6)
+        data, controls = packet(wire)
+        require(controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
+                and re.fullmatch(rb"OSF1[a-f0-9]{192}", data)
+                and packet(wire) == (b"", []) and os.getppid() == parent)
+    exercise_sha, runner_sha, receipt_sha = (
+        data[offset:offset + 64].decode("ascii") for offset in (4, 68, 132)
+    )
+    require(exercise.resolve(strict=True) == exercise)
+    with os.fdopen(os.open(exercise, os.O_RDONLY | os.O_NOFOLLOW
+                           | os.O_CLOEXEC | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) in (0o400, 0o500)
+                and info.st_nlink == 1 and 0 < info.st_size <= 1048576)
+        code = stream.read(info.st_size + 1)
+        require(len(code) == info.st_size
+                and stamp(info) == stamp(os.fstat(stream.fileno())) == stamp(exercise.lstat())
+                and hashlib.sha256(code).hexdigest() == exercise_sha
+                and os.getppid() == parent and command(peer) == cmd)
+    module = ModuleType("_installed_studio_child")
+    module.__file__ = str(exercise)
+    exec(compile(code, str(exercise), "exec"), vars(module))
+    module._installed_child(parent, cmd, exercise_sha, runner_sha, receipt_sha)
+
+try:
+    bootstrap()
+except (Exception, KeyboardInterrupt):
+    sys.exit(1)
+"""
 
 
 class LiveDriversUnavailable(Exception):
@@ -109,7 +209,7 @@ def private(path, *, directory=False, read_only=False):
     return info
 
 
-def host_process():
+def host_identity():
     # Do this before reading a receipt or importing code from either checkout.
     require(
         sys.platform == "linux"
@@ -124,6 +224,10 @@ def host_process():
         and sys.dont_write_bytecode
         and os.getsid(0) == os.getpid()
     )
+
+
+def host_process():
+    host_identity()
     null = os.stat("/dev/null")
     require(
         all(
@@ -135,22 +239,36 @@ def host_process():
     os.umask(0o077)
 
 
-def parent_options(runner_path):
+def process_command(pid):
+    with (Path("/proc") / str(pid) / "cmdline").open("rb") as stream:
+        raw = stream.read(16 * 1024 + 1)
+    require(len(raw) <= 16 * 1024 and raw.endswith(b"\0"))
+    return [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
+
+
+def process_parent(pid):
+    with (Path("/proc") / str(pid) / "status").open("rb") as stream:
+        raw = stream.read(16 * 1024 + 1)
+    match = re.search(rb"^PPid:\t([0-9]{1,10})$", raw, re.MULTILINE)
+    require(len(raw) <= 16 * 1024 and match is not None)
+    return int(match[1])
+
+
+def parent_options(runner_path, *, exercise=None):
     """Bind the receipt to the documented live runner, not a standalone CLI."""
-    pid = os.getppid()
+
+    def current():
+        return os.getppid() if exercise is None else process_parent(exercise)
+
+    pid = current()
     peer = Path("/proc") / str(pid)
     require(
         peer.stat().st_uid == os.getuid()
         and (peer / "exe").resolve(strict=True)
         == Path(sys.executable).resolve(strict=True)
     )
-    with (peer / "cmdline").open("rb") as stream:
-        raw = stream.read(16 * 1024 + 1)
-    require(len(raw) <= 16 * 1024 and raw.endswith(b"\0"))
-    command = [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
-    require(
-        command[1:5] == ["-I", "-S", "-B", str(runner_path)] and os.getppid() == pid
-    )
+    command = process_command(pid)
+    require(command[1:5] == ["-I", "-S", "-B", str(runner_path)] and current() == pid)
     confirms = {"--confirm-disposable-host", "--confirm-frozen-candidate"}
     opts = {}
     args = iter(command[5:])
@@ -161,7 +279,7 @@ def parent_options(runner_path):
     return pid, opts
 
 
-def bootstrap_runner(path, commit):
+def bootstrap_runner(path, commit, *, expected=None):
     """Load verified Git bytes, with no checkout on sys.path."""
     require(_COMMIT.fullmatch(commit))
     data = subprocess.run(
@@ -192,10 +310,18 @@ def bootstrap_runner(path, commit):
         check=True,
     ).stdout
     require(0 < len(data) <= _MIB)
+    digest = hashlib.sha256(data).hexdigest()
+    require(expected is None or digest == expected)
+    if expected is not None:
+        # The foreground child starts no runner code before checking its pin.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as stream:
+            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
+            original = stream.read(_MIB + 1)
+        require(data == original)
     runner = ModuleType("_installed_studio_runner")
     runner.__file__ = str(path)
     exec(compile(data, str(path), "exec"), runner.__dict__)
-    digest = hashlib.sha256(data).hexdigest()
     runner.read_pin(path, maximum=_MIB, expected=digest)
     return runner, digest
 
@@ -345,6 +471,14 @@ def admission(args, runner, contract, opts, runner_pins, *, profile=None):
     return digest, receipt
 
 
+def installed_site(batch):
+    return (
+        batch
+        / f"installation/lib/python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+
+
 def installed_identity(args, runner, source_git, identity, receipt, contract):
     public = identity["version"].split("+", 1)[0]
     dist = args.batch / "dist"
@@ -375,10 +509,7 @@ def installed_identity(args, runner, source_git, identity, receipt, contract):
         if sep and key.strip().lower() == b"include-system-site-packages"
     ]
     require(values == [b"false"])
-    site = (
-        venv
-        / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
-    )
+    site = installed_site(args.batch)
     private(site, directory=True)
     for member in site.iterdir():
         require(
@@ -647,7 +778,7 @@ class _FixtureImports:
 
 @contextmanager
 def fixture_modules(handoff):
-    """Reserve the sealed import lifetime for a future admitted case driver."""
+    """Reserve the sealed import lifetime for an admitted process."""
     require(
         sys.flags.isolated
         and sys.flags.no_site
@@ -674,6 +805,184 @@ def fixture_modules(handoff):
         for name in tuple(sys.modules):
             if name.partition(".")[0] in loader.owned_roots:
                 del sys.modules[name]
+
+
+def studio_arguments(workspace, root):
+    require(re.fullmatch(r"[a-f0-9]{32}", workspace))
+    require(re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", root))
+    return ["web", "--studio", "--workspace", workspace, "--session", root]
+
+
+class InstalledForeground:
+    """Hold the exact direct Popen and its private PTY, even on refusal.
+
+    The gated caller owns the PTY and exclusive waits from spawn through real
+    shutdown. Admission loans one descriptor, consumed before installed code
+    loads. It is not a readiness acknowledgement or an exit measurement.
+    """
+
+    def __init__(self, handoff, workspace, root):
+        require(
+            handoff is not None
+            and handoff is _admitted_handoff
+            and threading.current_thread() is threading.main_thread()
+        )
+        require_live_drivers(handoff)
+        require(
+            os.getppid() == handoff.parent
+            and disk_mount(handoff.args.batch) == handoff.mount
+            and handoff.recheck_inputs() == handoff.site
+        )
+        args = handoff.args
+        python = args.oc_box.with_name("python")
+        require(os.path.samefile(python, "/proc/self/exe"))
+        self._parent = os.getpid()
+        self._runner = handoff.parent
+        self._permit = b"OSF1" + "".join(
+            (
+                handoff.receipt["exercise_sha256"],
+                handoff.receipt["runner"]["sha256"][_RUNNER],
+                handoff.receipt_sha,
+            )
+        ).encode("ascii")
+        require(re.fullmatch(rb"OSF1[a-f0-9]{192}", self._permit))
+        arguments = studio_arguments(workspace, root)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        master = None
+        try:
+            with child:
+                child.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                self._command = (
+                    str(python),
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    _FOREGROUND_BOOTSTRAP,
+                    str(child.fileno()),
+                    *arguments,
+                )
+                master, slave = pty.openpty()
+                try:
+                    os.set_blocking(master, False)
+                    termios.tcsetwinsize(slave, (40, 120))
+                    self._process = subprocess.Popen(
+                        self._command,
+                        # The admitted venv's Python aliases this already
+                        # running interpreter. Pin exec against a path swap;
+                        # argv[0] still selects the admitted venv identity.
+                        executable="/proc/self/exe",
+                        cwd=args.batch,
+                        env=dict(os.environ),
+                        stdin=slave,
+                        stdout=slave,
+                        stderr=slave,
+                        start_new_session=True,
+                        pass_fds=(child.fileno(),),
+                    )
+                    self._pid = self._process.pid
+                finally:
+                    os.close(slave)
+        except BaseException:
+            parent.close()
+            if master is not None:
+                os.close(master)
+            raise
+        self.master = master
+        self._permission = parent
+
+    @property
+    def process(self):
+        return self._process
+
+    def authorize(self):
+        """Release one attempt; the Popen and PTY stay with the caller."""
+        require(
+            os.getpid() == self._parent
+            and threading.current_thread() is threading.main_thread()
+            and self._permission.fileno() >= 3
+        )
+        with self._permission as wire:
+            process = self.process
+            require(
+                os.getppid() == self._runner
+                and type(process) is subprocess.Popen
+                and process.pid == self._pid
+                and process.returncode is None
+                and os.waitid(
+                    os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                )
+                is None
+                and tuple(process_command(process.pid)) == self._command
+                and os.path.samefile(f"/proc/{process.pid}/exe", "/proc/self/exe")
+                and os.path.samefile(self._command[0], "/proc/self/exe")
+                and os.getsid(process.pid) == process.pid
+            )
+            wire.settimeout(1)
+            require(wire.send(self._permit) == len(self._permit))
+            wire.shutdown(socket.SHUT_WR)
+
+    def refuse(self):
+        """Withhold permission. The caller still owns direct-child cleanup."""
+        self._permission.close()
+
+
+def _console(launcher, runner, expected, arguments):
+    """Interpret the original console bytes, with their ordinary Python argv."""
+    private(launcher)
+    _, code = runner.read_pin(launcher, maximum=8192, expected=expected, read=True)
+    require(
+        code.startswith(b"#!" + os.fsencode(sys.executable) + b"\n")
+        and os.access(launcher, os.X_OK)
+        and os.ttyname(0).startswith("/dev/pts/")
+        and all(
+            os.isatty(fd) and os.path.samestat(os.fstat(fd), os.fstat(0))
+            for fd in (1, 2)
+        )
+    )
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    require(os.getpid() == os.getsid(0) == os.getpgrp() == os.tcgetpgrp(0))
+    console = ModuleType("__main__")
+    console.__file__ = str(launcher)
+    sys.modules["__main__"] = console
+    sys.argv[:] = [str(launcher), *arguments]
+    exec(compile(code, str(launcher), "exec"), vars(console))
+
+
+def _installed_child(parent, parent_command, exercise_sha, runner_sha, receipt_sha):
+    """Rebuild the same sealed import scope after consuming parent permission."""
+    host_identity()
+    require(os.getppid() == parent and process_command(parent) == parent_command)
+    require(sys.orig_argv[1:6] == ["-I", "-S", "-B", "-c", _FOREGROUND_BOOTSTRAP])
+    arguments = sys.argv[2:]
+    require(
+        len(arguments) == 6
+        and arguments == studio_arguments(arguments[3], arguments[5])
+    )
+    args = exercise_parser().parse_args(parent_command[5:])
+    require(
+        args.batch == Path.cwd()
+        and args.batch / "inputs/exercise.py" == Path(__file__)
+        and args.oc_box == args.batch / "installation/bin/oc-box"
+        and args.oc_box.with_name("python") == Path(sys.executable)
+        and os.path.samefile(sys.executable, "/proc/self/exe")
+    )
+    handoff, _ = admit_exercise(
+        args,
+        exercise=parent,
+        expected=(exercise_sha, runner_sha, receipt_sha),
+    )
+    with fixture_modules(handoff):
+        require(
+            os.getppid() == parent
+            and process_parent(parent) == handoff.runner_parent
+            and process_command(parent) == parent_command
+            and os.path.samefile(f"/proc/{parent}/exe", "/proc/self/exe")
+            and os.path.samefile(sys.executable, "/proc/self/exe")
+        )
+        _console(
+            args.oc_box, handoff.runner, handoff.receipt["launcher_sha256"], arguments
+        )
 
 
 @contextmanager
@@ -811,7 +1120,7 @@ class Parser(argparse.ArgumentParser):
         self.exit(2, "Installed Studio exercise INCOMPLETE: invalid-options\n")
 
 
-def main(argv=None):
+def exercise_parser():
     parser = Parser(description=__doc__, allow_abbrev=False)
     for name in (
         "source",
@@ -827,81 +1136,94 @@ def main(argv=None):
     ):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--expect-commit", required=True)
-    args = parser.parse_args(argv)
-    phase = "disposable-runner-child"
-    try:
-        host_process()
-        runner_path = canonical(args.runner / _RUNNER)
-        parent, opts = parent_options(runner_path)
-        require(
-            args.expect_commit == opts["--expect-commit"]
-            and args.source == Path(opts["--source"])
-            and not args.source.is_relative_to(args.runner)
-            and not args.runner.is_relative_to(args.source)
-        )
-        phase = "runner-pin"
-        commit = opts["--expect-runner-commit"]
-        runner, runner_sha = bootstrap_runner(runner_path, commit)
-        runner_git = runner.clean_git(args.runner, commit)
-        pins = {_RUNNER: runner_sha}
-        helpers = []
-        for name in _COMPANIONS:
-            if name == "check_security_scan.py":
-                pins["tools/" + name] = runner.source_file(
-                    runner_git, args.runner, "tools/" + name
-                )
-                continue  # The exercise verifies the pin; it never runs the scanner.
-            helper, digest = runner.companion(
-                runner_path.with_name(name), runner_git, args.runner
-            )
-            helpers.append(helper)
-            pins["tools/" + name] = digest
-        prerequisite, history, contract = helpers
-        phase = "private-placement"
-        mount = admit_placement(args, runner, prerequisite, history, opts)
-        phase = "tracked-acceptance-profile"
-        source_git = runner.clean_git(canonical(args.source), args.expect_commit)
-        profile = runner.source_profile(source_git, contract)
-        phase = "admission-pin"
-        receipt_sha, receipt = admission(
-            args, runner, contract, opts, pins, profile=profile
-        )
-        phase = "frozen-source-and-wheel"
-        identity = runner.source_snapshot(
-            history, source_git, args.source, args.expect_commit
-        )
-        channel = "devel" if ".dev0+" in identity["version"] else "stable"
-        require(
-            channel == opts["--expect-channel"]
-            and receipt["source"]
-            == {
-                "commit": args.expect_commit,
-                "version": identity["version"],
-                "release_channel": channel,
-                "dirty": False,
-            }
-        )
-        phase = "external-input-pin"
+    return parser
 
-        def recheck_inputs():
-            runner.read_pin(
-                args.admission, maximum=runner._ADMISSION_MAX, expected=receipt_sha
-            )
-            current_git = runner.clean_git(args.source, args.expect_commit)
-            require(
-                runner.source_snapshot(
-                    history, current_git, args.source, args.expect_commit
-                )
-                == identity
-            )
-            site = installed_identity(
-                args, runner, current_git, identity, receipt, contract
-            )
-            require(disk_mount(site) == mount)
-            pinned_inputs(args, runner, prerequisite, opts, receipt, current_git)
-            return site
 
-        site = recheck_inputs()
+def admit_exercise(args, *, exercise=None, expected=None, phase=lambda _: None):
+    """Reconstruct the original runner-bound handoff without importing a checkout."""
+    require((exercise is None) == (expected is None))
+    runner_path = canonical(args.runner / _RUNNER)
+    runner_parent, opts = parent_options(runner_path, exercise=exercise)
+    parent = runner_parent if exercise is None else exercise
+    require(
+        os.getppid() == parent
+        and args.expect_commit == opts["--expect-commit"]
+        and args.source == Path(opts["--source"])
+        and not args.source.is_relative_to(args.runner)
+        and not args.runner.is_relative_to(args.source)
+        and (expected is None or expected[0] == opts["--expect-exercise-sha256"])
+    )
+    phase("runner-pin")
+    commit = opts["--expect-runner-commit"]
+    runner, runner_sha = bootstrap_runner(
+        runner_path, commit, expected=expected[1] if expected is not None else None
+    )
+    runner_git = runner.clean_git(args.runner, commit)
+    pins = {_RUNNER: runner_sha}
+    helpers = []
+    for name in _COMPANIONS:
+        if name == "check_security_scan.py":
+            pins["tools/" + name] = runner.source_file(
+                runner_git, args.runner, "tools/" + name
+            )
+            continue  # The exercise verifies the pin; it never runs the scanner.
+        helper, digest = runner.companion(
+            runner_path.with_name(name), runner_git, args.runner
+        )
+        helpers.append(helper)
+        pins["tools/" + name] = digest
+    prerequisite, history, contract = helpers
+    phase("private-placement")
+    mount = admit_placement(args, runner, prerequisite, history, opts)
+    phase("tracked-acceptance-profile")
+    source_git = runner.clean_git(canonical(args.source), args.expect_commit)
+    profile = runner.source_profile(source_git, contract)
+    phase("admission-pin")
+    receipt_sha, receipt = admission(
+        args, runner, contract, opts, pins, profile=profile
+    )
+    require(expected is None or receipt_sha == expected[2])
+    phase("frozen-source-and-wheel")
+    identity = runner.source_snapshot(
+        history, source_git, args.source, args.expect_commit
+    )
+    channel = "devel" if ".dev0+" in identity["version"] else "stable"
+    require(
+        channel == opts["--expect-channel"]
+        and receipt["source"]
+        == {
+            "commit": args.expect_commit,
+            "version": identity["version"],
+            "release_channel": channel,
+            "dirty": False,
+        }
+    )
+    phase("external-input-pin")
+
+    def recheck_inputs():
+        runner.read_pin(
+            args.admission, maximum=runner._ADMISSION_MAX, expected=receipt_sha
+        )
+        current_git = runner.clean_git(args.source, args.expect_commit)
+        require(
+            runner.source_snapshot(
+                history, current_git, args.source, args.expect_commit
+            )
+            == identity
+        )
+        site = installed_identity(
+            args, runner, current_git, identity, receipt, contract
+        )
+        require(disk_mount(site) == mount)
+        pinned_inputs(args, runner, prerequisite, opts, receipt, current_git)
+        return site
+
+    site = installed_site(args.batch)
+    oracle = None
+    # The foreground's fixture_modules entry runs the same recheck before
+    # loading any installed runtime. The exercise also verifies its oracle.
+    if exercise is None:
+        require(recheck_inputs() == site)
         oracle, _ = runner.companion(
             args.source / runner._MANAGER_ORACLE,
             source_git,
@@ -912,30 +1234,49 @@ def main(argv=None):
             contract.workspace_only_oracle(oracle, profile)
         else:
             require(callable(oracle.gaps))
-        require(os.getppid() == parent)
-        handoff = SimpleNamespace(
-            args=args,
-            runner=runner,
-            prerequisite=prerequisite,
-            identity=identity,
-            receipt=receipt,
-            site=site,
-            mount=mount,
-            parent=parent,
-            oracle=oracle,
-            profile=profile,
-            recheck_inputs=recheck_inputs,
-        )
+    require(os.getppid() == parent)
+    return SimpleNamespace(
+        args=args,
+        runner=runner,
+        prerequisite=prerequisite,
+        identity=identity,
+        receipt=receipt,
+        receipt_sha=receipt_sha,
+        site=site,
+        mount=mount,
+        parent=parent,
+        runner_parent=runner_parent,
+        oracle=oracle,
+        profile=profile,
+        recheck_inputs=recheck_inputs,
+    ), contract
 
+
+def main(argv=None):
+    global _admitted_handoff
+    args = exercise_parser().parse_args(argv)
+    phase = "disposable-runner-child"
+
+    def progress(value):
+        nonlocal phase
+        phase = value
+
+    try:
+        host_process()
+        handoff, contract = admit_exercise(args, phase=progress)
+        require(_admitted_handoff is None)
         # No reviewed graphical adapter or production case driver has been
         # integrated. Pinning stock browser bytes and having the browser oracle
         # is NOT adapter verification. Never invoke prepare_empty_store here,
         # or use a manual verdict, a smoke DOM, or the preflight as live evidence.
         phase = "live-drivers-unavailable"
+        _admitted_handoff = handoff
         try:
             require_live_drivers(handoff)
         except LiveDriversUnavailable:
-            report_refusal(handoff, contract, receipt_sha)
+            report_refusal(handoff, contract, handoff.receipt_sha)
+        finally:
+            _admitted_handoff = None
     except KeyboardInterrupt:
         phase = "interrupted"
     except Exception:
