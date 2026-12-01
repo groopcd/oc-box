@@ -185,6 +185,7 @@ def _serial():
     serial = object.__new__(witness.PreparedSendWitness)
     serial._root, serial._plan = _ROOT, (_CHAT, _STOCK)
     serial._source, serial._lease = object(), object()
+    serial._run = SimpleNamespace(_workspace_only=False)
     serial._receipts, serial._flags = {}, set()
     serial._retained = None
     serial._failed = serial._busy = serial._repeat_claimed = False
@@ -207,11 +208,14 @@ class SerialCases(unittest.TestCase):
         self.kept = witness._Retained((_DIR,), (b"retained",), frozenset(), 2)
 
     @contextmanager
-    def borrow(self, source, lease, root, *, deadline, use, live):
+    def borrow(
+        self, source, lease, root, *, deadline, use, live, observe_reviewed_send=False
+    ):
         self.assertIs(source, self.serial._source)
         self.assertIs(lease, self.serial._lease)
         self.assertEqual(root, _ROOT)
         self.assertIsNone(use)
+        self.assertIs(observe_reviewed_send, self.serial._run._workspace_only)
         self.assertTrue(live())
         index = 1 + self.log.count("borrow")
         self.log.append("borrow")
@@ -269,6 +273,11 @@ class SerialCases(unittest.TestCase):
             self.log,
             ["borrow", "baseline", "enqueue", "reap", "borrow", "settled", "reap"] * 2,
         )
+
+    def test_workspace_only_uses_the_reviewed_observer_for_both_relays(self):
+        self.serial._run._workspace_only = True
+        self.assertEqual(self.observe(_CHAT).role, _CHAT.role)
+        self.assertEqual(self.log.count("borrow"), 2)
 
     def test_retirement_uncertainty_ends_both_without_retry(self):
         for end in (1, 2):

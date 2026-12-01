@@ -633,15 +633,14 @@ match, and the new owner generation and start identity must differ. The
 repeat has one `repeat` (Chat) slot and checks the exact retained transcript.
 The host still verifies both owners' lifecycle, resource and archive evidence.
 
-The observer uses the existing paired foreground count
-(`web_manager_resident_sessions._borrow_paired`, `use=None`). It uses the
-existing same-socket authenticated `/api/info` PID/version proof and exact
-retirement on every providerless relay to the **same** prepared native
-process. It does not tap the browser's stock `/api/event` stream, spend a
-browser cookie or add a listener, authentication scope, write route, DB read,
-file staging or credential reporting. The fixed GETs cover identity/location,
-selected detail, active state, selected inbox, one complete bounded history
-page, and the filtered native event subscription.
+The observer uses a separately counted read-only foreground borrow for
+reviewed workspace-only Send. The original Send gate can admit the Send while
+this observer holds its subscription; both borrows must retire before the
+owner can drain. Every relay uses the existing same-socket authenticated
+`/api/info` PID/version proof against the **same** prepared native process.
+The fixed GETs cover identity/location, selected detail, active state, selected
+inbox, one complete bounded history page, and the filtered native event
+subscription. This is separate from the browser's stock event stream.
 
 The stock 2.4.1 build source (`698800f59cf3808e3a670b91e35ba1eb14d92411`)
 has `session.inbox.enqueued` in the authenticated `event.subscribe` contract

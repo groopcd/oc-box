@@ -233,7 +233,16 @@ class _SessionPeer:
     """Consume only the original same-socket authenticated handoff."""
 
     def __init__(
-        self, tunnel, identity, directory, session_id, password, live, deadline
+        self,
+        tunnel,
+        identity,
+        directory,
+        session_id,
+        password,
+        live,
+        deadline,
+        *,
+        observe_reviewed_send=False,
     ):
         if (
             tunnel._native_identity is not identity
@@ -244,19 +253,39 @@ class _SessionPeer:
         tunnel.open()  # Spend the sealed handoff; no second socket.
         auth = base64.b64encode(("opencode:" + password).encode("ascii"))
         self._hidden = (password, auth.decode("ascii"))
-        self._headers = (
+        self._authorization = (
             b" HTTP/1.1\r\nHost: "
             + identity.endpoint.removeprefix("http://").encode("ascii")
             + b"\r\nAuthorization: Basic "
             + auth
-            + b"\r\nAccept: application/json\r\nAccept-Encoding: identity"
-            + b"\r\nConnection: keep-alive\r\n"
+            + b"\r\n"
+        )
+        self._headers = (
+            self._authorization
+            + b"Accept: application/json\r\nAccept-Encoding: identity\r\n"
+            + b"Connection: keep-alive\r\n"
         )
         self._route = b"/api/session/" + session_id.encode("ascii")
         self._session_id = session_id
         self.directory = directory
         self.deadline, self._live, self._tunnel = deadline, live, tunnel
         self.patch_attempted = False
+        self._events_started = False
+        self._observer_reads = (
+            frozenset(
+                b"GET " + path + self._headers + b"\r\n"
+                for path in (
+                    b"/api/info",
+                    b"/api/location",
+                    b"/api/session/active",
+                    self._route,
+                    self._route + b"/inbox",
+                    self._route + b"/message?limit=40&order=asc",
+                )
+            )
+            if observe_reviewed_send
+            else None
+        )
 
     def _require(self):
         if monotonic() >= self.deadline or not self._live() or self._tunnel.ended:
@@ -271,6 +300,11 @@ class _SessionPeer:
     def _exchange(self, wire, *, limit=4096, patch=False, before_send=None, raw=False):
         tunnel = self._tunnel
         self._require()
+        if self._events_started or (
+            self._observer_reads is not None
+            and (patch or wire not in self._observer_reads)
+        ):
+            raise _TargetError()
         if patch:
             if self.patch_attempted:
                 raise _TargetError()
@@ -318,6 +352,21 @@ class _SessionPeer:
         return self._exchange(
             b"GET " + path + self._headers + b"\r\n", limit=limit, raw=raw
         )
+
+    def _start_send_events(self):
+        """Open the fixed live Send feed as this connection's last request."""
+        self._require()
+        if self.patch_attempted or self._events_started:
+            raise _TargetError()
+        self._events_started = True
+        request = (
+            b"GET /api/event?types=session.inbox.enqueued&types=session.execution.succeeded"
+            + self._authorization
+            + b"Accept: text/event-stream\r\nAccept-Encoding: identity\r\n"
+            + b"Connection: close\r\n\r\n"
+        )
+        if not self._tunnel.send(request):
+            raise _TargetError()
 
     def snapshot(self):
         def location():
@@ -452,14 +501,30 @@ def _borrow(gateway, binding, session_id, *, deadline, live, use=None):
 
 
 @contextmanager
-def _borrow_paired(source, lease, session_id, *, deadline, live, use):
-    """Spend the same paired launch count; do not mint or refresh any login."""
+def _borrow_paired(
+    source, lease, session_id, *, deadline, live, use, observe_reviewed_send=False
+):
+    """Borrow the same paired owner without minting or refreshing any login."""
     if __package__:
         from .web_manager_native_pair import _Counted
     else:
         from web_manager_native_pair import _Counted
 
-    if _source_binding(source) is not lease:
+    if (
+        _source_binding(source) is not lease
+        or type(observe_reviewed_send) is not bool
+        or (
+            observe_reviewed_send
+            and (
+                type(source) is not _paired_type()
+                or use is not None
+                or source._workspace_only is not True
+                or source._selected is None
+                or session_id != source._selected.session
+                or not source.reviewed_send_ready()
+            )
+        )
+    ):
         raise _TargetError()
     coord, owner = source._coordinator, lease.owner
     deadline = min(deadline, monotonic() + _PROBE_SECONDS)
@@ -484,10 +549,11 @@ def _borrow_paired(source, lease, session_id, *, deadline, live, use):
     if not current(deadline):
         raise _TargetError()
     activity = None
+    slot = "_send_observer" if observe_reviewed_send else "_mint_count"
     if use is None:
-        if source._mint_count is not None:
+        if not source.mint_retired:
             raise _TargetError()
-        source._mint_count = counted
+        setattr(source, slot, counted)
     else:
         activity = coord._workers.admit(use, wake=counted.wake)
         if activity is None:
@@ -507,6 +573,7 @@ def _borrow_paired(source, lease, session_id, *, deadline, live, use):
                 owner.ready.password,
                 running,
                 deadline,
+                observe_reviewed_send=observe_reviewed_send,
             ),
             current,
         )
@@ -517,7 +584,9 @@ def _borrow_paired(source, lease, session_id, *, deadline, live, use):
             if activity is not None:
                 retired = coord._workers.complete(use, activity, confirmed=retired)
             elif retired:
-                source._mint_count = None
+                retired = getattr(source, slot) is counted
+                if retired:
+                    setattr(source, slot, None)
             if not retired:
                 coord.fence()
         if not retired:

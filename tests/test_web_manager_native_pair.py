@@ -456,15 +456,18 @@ class ReviewedWorkspaceEnqueueTests(unittest.TestCase):
         review = NativeSendReview("ses_reviewed", "approved", "reviewed")
         transport._native_send_review = review
         transport._native_send_ready = None
-        transport._mint_count = None
+        transport._mint_count = transport._send_observer = None
         owner = SimpleNamespace(native_send_review=review)
         transport._resident_lease = SimpleNamespace(owner=owner)
         self.assertFalse(transport.reviewed_send_ready())
         transport._native_send_ready = review
         self.assertTrue(transport.reviewed_send_ready())
+        transport._send_observer = object()
+        self.assertTrue(transport.reviewed_send_ready())
+        self.assertFalse(transport.mint_retired)
         transport._mint_count = object()
         self.assertFalse(transport.reviewed_send_ready())
-        transport._mint_count = None
+        transport._mint_count = transport._send_observer = None
         owner.native_send_review = NativeSendReview(
             "ses_reviewed", "approved", "reviewed"
         )

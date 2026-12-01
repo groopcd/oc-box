@@ -35,11 +35,6 @@ _CHAT = "chat"
 _ORIGINAL = "original_open_code"
 _ENQUEUED = "session.inbox.enqueued"
 _SUCCEEDED = "session.execution.succeeded"
-_EVENT_GET = (
-    b"GET /api/event?types=session.inbox.enqueued&types=session.execution.succeeded"
-)
-_GET_SUFFIX = b"Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n"
-_EVENT_SUFFIX = b"Accept: text/event-stream\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
 _STREAM_LIMIT = 16 * 1024
 
 
@@ -505,6 +500,9 @@ class PreparedSendWitness:
                     and (stock is None or self._stock_binding(stock) is not None)
                 )
 
+            observer = (
+                {"observe_reviewed_send": True} if self._run._workspace_only else {}
+            )
             with sessions._borrow_paired(
                 self._source,
                 self._lease,
@@ -512,6 +510,7 @@ class PreparedSendWitness:
                 deadline=bound,
                 use=None,
                 live=live,
+                **observer,
             ) as (peer, current):
                 scope, get, inbox, history = self._reader(peer, attempt)
                 selected = scope()
@@ -533,6 +532,7 @@ class PreparedSendWitness:
                 deadline=bound,
                 use=None,
                 live=live,
+                **observer,
             ) as (peer, _):
                 scope, get, inbox, history = self._reader(peer, attempt)
                 turn, retained = self._settled(
@@ -639,15 +639,7 @@ class PreparedSendWitness:
             self._retained,
         )
         tunnel, deadline = peer._tunnel, peer.deadline
-        peer._require()
-        # Retain the checked peer's authorization prefix as opaque wire bytes:
-        # do not fetch, decode, return or log a password or browser credential.
-        _require(peer._headers.endswith(_GET_SUFFIX))
-        _require(
-            tunnel.send(
-                _EVENT_GET + peer._headers.removesuffix(_GET_SUFFIX) + _EVENT_SUFFIX
-            )
-        )
+        peer._start_send_events()
         # A long-lived response is the last request on this TCP connection.
         while deadline - monotonic() > _RESERVE:
             peer._require()

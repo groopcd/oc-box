@@ -7,7 +7,7 @@ from threading import current_thread
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from oc_box import tui_sessions
@@ -15,6 +15,7 @@ from oc_box import web_manager_native_pair as paired
 from oc_box import web_manager_resident_sessions as resident
 from oc_box import web_manager_stock_session as stock
 from oc_box import web_manager_tree_preflight as preflight
+from oc_box.web_studio_guest_prepared_profile import NativeSendReview
 
 
 _DIR = "/fixture/project"
@@ -72,7 +73,7 @@ class TreePreflightTests(unittest.TestCase):
             source, source._owner, identity
         )
         source._resident_ready = identity
-        source._mint_count = None
+        source._mint_count = source._send_observer = None
         source._selected = stock.selected_session(
             "http://native.localhost:40001", _CHAT, _DIR
         )
@@ -153,7 +154,8 @@ class TreePreflightTests(unittest.TestCase):
 
             def start(self, lease, *, deadline, current, running):
                 test.assertIs(lease, test.lease)
-                test.assertIs(test.source._mint_count.process, self)
+                counted = test.source._mint_count or test.source._send_observer
+                test.assertIs(counted.process, self)
                 test.assertTrue(current(deadline) and running())
                 test.borrows.append(self)
                 return self
@@ -172,6 +174,12 @@ class TreePreflightTests(unittest.TestCase):
                     (b"GET", b"HTTP/1.1", b"\r\n\r\n", b""),
                 )
                 test.assertIn(b"\r\nAuthorization: Basic ", head)
+                if path == (
+                    b"/api/event?types=session.inbox.enqueued"
+                    b"&types=session.execution.succeeded"
+                ):
+                    test.assertIn(b"\r\nAccept: text/event-stream\r\n", head)
+                    return True
                 payload = json.dumps(test.answer(path.decode("ascii"))).encode("ascii")
                 self.reply = (
                     b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n"
@@ -192,7 +200,8 @@ class TreePreflightTests(unittest.TestCase):
                 pass
 
             def retire(self):
-                test.assertIs(test.source._mint_count.process, self)
+                counted = test.source._mint_count or test.source._send_observer
+                test.assertIs(counted.process, self)
                 test.retired.append(self)
                 return test.confirm_retirement
 
@@ -254,6 +263,65 @@ class TreePreflightTests(unittest.TestCase):
             {(peer, method) for peer, method, _ in self.calls},
             {(self.borrows[0], b"GET")},
         )
+
+    def test_exact_send_observer_counts_for_drain_without_blocking_the_send_lane(self):
+        source = self.source
+        source._workspace_only = True
+        review = source._native_send_review = source._native_send_ready = (
+            NativeSendReview(_CHAT, "fixture", "reviewed")
+        )
+        options = dict(deadline=monotonic() + 4, live=lambda: True, use=None)
+        with patch.object(
+            resident.HeldResidentOwner,
+            "native_send_review",
+            new_callable=PropertyMock,
+            return_value=review,
+        ):
+            with self.assertRaises(resident._TargetError):
+                with resident._borrow_paired(
+                    source, self.lease, _OTHER, observe_reviewed_send=True, **options
+                ):
+                    self.fail("A foreign root borrowed the reviewed observer.")
+            with resident._borrow_paired(
+                source, self.lease, _CHAT, observe_reviewed_send=True, **options
+            ) as (peer, _):
+                self.assertTrue(source.reviewed_send_ready())
+                self.assertFalse(source.mint_retired)
+                self.assertIsNone(source._mint_count)
+                for observe in (False, True):
+                    with self.assertRaises(resident._TargetError):
+                        with resident._borrow_paired(
+                            source,
+                            self.lease,
+                            _CHAT,
+                            observe_reviewed_send=observe,
+                            **options,
+                        ):
+                            self.fail("An overlapping foreground relay borrowed.")
+                with self.assertRaises(resident._TargetError):
+                    peer._get(b"/api/session/ses_other")
+                with self.assertRaises(resident._TargetError):
+                    peer.set_archived(
+                        True, before_send=lambda: self.fail("An observer mutated.")
+                    )
+                self.assertEqual(peer._get(b"/api/location"), self.location())
+                peer._start_send_events()
+                with self.assertRaises(resident._TargetError):
+                    peer._start_send_events()
+                with self.assertRaises(resident._TargetError):
+                    peer._get(b"/api/location")
+            self.assertTrue(source.mint_retired)
+            self.assert_one_get_only_borrow()
+
+            self.confirm_retirement = False
+            with self.assertRaises(resident._TargetError):
+                with resident._borrow_paired(
+                    source, self.lease, _CHAT, observe_reviewed_send=True, **options
+                ):
+                    pass
+            self.assertTrue(self.fenced)
+            self.assertFalse(source.mint_retired)
+            self.assertIsNotNone(source._send_observer)
 
     def test_exact_tree_after_two_exhausted_walks_and_retirement(self):
         observed = self.inspect()

@@ -592,6 +592,7 @@ class OriginalPairTransport:
         self._resident_lease = self._resident_ready = None
         self._binding = self._minted = self._redeemed = False
         self._mint_count = self._state = self._listening = None
+        self._send_observer = None
         self._coordinator = None
         self._checked_pairing = None
         self._document_enabled = False
@@ -611,8 +612,8 @@ class OriginalPairTransport:
 
     @property
     def mint_retired(self):
-        """Local foreground count only, not permission to release the owner."""
-        return self._mint_count is None
+        """All foreground borrows must close before the owner can drain."""
+        return self._mint_count is None and self._send_observer is None
 
     def reviewed_send_ready(self):
         """Only the fixed original mint can record a ready native Send lane."""
@@ -622,7 +623,7 @@ class OriginalPairTransport:
             and self._native_send_ready is review
             and self._resident_lease is not None
             and self._resident_lease.owner.native_send_review is review
-            and self.mint_retired
+            and self._mint_count is None
         )
 
     def _retain_coordinator(self, coordinator):
@@ -2495,7 +2496,7 @@ class OriginalPairTransport:
     ):
         counted = _Counted()
         if workers is None:
-            if self._mint_count is not None or not owners._foreground(self._owner):
+            if not self.mint_retired or not owners._foreground(self._owner):
                 native._refuse()
             self._mint_count = counted
         else:
