@@ -18,30 +18,66 @@ long-lived `pasta` need not be a child of that attach command. Correlate its
 exact argv and executable with the sandbox namespace and the stage PID;
 verify its *upstream* namespace separately. Other pasta profiles are refused.
 
-Deployment still requires a privileged, independent default-deny supervisor.
-The approved upstream namespace/cgroup must restrict the exact pasta process,
-not the guest UID or whole owner. Make the stock interface usable for pasta
-setup with external routes denied. Independently read back the route-selected
-interface and match its namespace and ifindex to the sole enforcing uplink.
-If cgroup policy is used, establish socket custody before creation; moving
-the daemon after it opens sockets does not prove their original cgroup.
-Arrange a pre-first-packet rendezvous: Podman may run the stage before a
-userspace poll sees it, and npm has no fetch retry. Ambiguous identities,
-setup races or deadline loss cannot open the route. Keep browser cases and
-the decline case off this path entirely.
+Registry relay deployment contract (disposable guest only):
 
-Allow only DNS for `registry.npmjs.org` and TCP 443 to that same origin.
-For example, route the scoped resolver answer to one dedicated gateway
-address that relays only to the independently resolved registry, with TLS
-passing through unchanged. An address set on a shared CDN, or SNI alone
-for an arbitrary client, is insufficient. Verify the pinned production
-`RegistryProxy` plus scriptless npm and public TLS server authentication;
-provide no generic gateway, DNS forwarding, substitute registry, or CA.
-Revoke the route and active relays on stage close, cancellation, deadline,
-or parent loss, with independent kernel/broker readback before the offline
-probe or any later work. Process exit is separately observable here; it does
-not prove route, relay or namespace revocation. No supervisor or acceptance
-verdict is provided by this module.
+1. Keep the runner and both browser cases in the original loopback-only
+   namespace. Give the approval a separate upstream namespace with one
+   private point-to-point link to a privileged guardian. The peer has no
+   general routing or NAT to QEMU's outside network. The decline, ordinary
+   owner, offline probe and unrelated children get no grant. Independently
+   read back pasta's route-selected interface and match the namespace and
+   ifindex to the private link.
+2. Before network socket creation, capture the stock pasta exec under the
+   original attach, place it in a non-delegated cgroup v2 leaf, and install
+   default-deny policy. Retain the daemonizing fork's provenance as it happens.
+   No inherited uplink sockets or alternate route are admissible. An exec-stop
+   capture is a candidate only if it preserves stock Podman and rootless
+   helper behavior. Moving a running daemon to a leaf cannot relabel existing
+   sockets. Read back effective kernel programs/rules and verify the egress
+   socket's cgroup at the originating side, before the link. At the receiving
+   side, an INET peer address/port, ifindex or namespace cookie does not
+   identify the sending process; a PID from a separate poll does not bind it.
+3. Before the full stage binding, permit that leaf only a local resolver
+   rendezvous. Hold one bounded A/AAAA lookup pair for the exact
+   `registry.npmjs.org` name within the stock resolver deadline. Make no
+   public query and admit no TCP before `bind_stage()` and kernel policy
+   readback agree on the same live grant generation. Isolate the queue by
+   kernel admission on that unique link, and discard it on mismatch or
+   expiration. Stock npm has zero fetch retries. Opening wider access until
+   the stage shows up, or answering DNS and policing only TCP later, would
+   leave the first-packet gap open.
+4. Answer only that name with the private gateway address. Admit TCP 443
+   only to that address from the same authorized leaf; have the gateway
+   resolve only the fixed public registry and connect only to its returned
+   public addresses on 443. Traffic is opaque end-to-end TLS: no CA,
+   substitute registry, generic DNS forwarding or CONNECT listener. Scope
+   depends on the independently verified production `RegistryProxy`,
+   scriptless npm and npm's public TLS validation; DNS, an IP set or TLS SNI
+   cannot establish the encrypted HTTP authority of an arbitrary client.
+   Bound DNS requests and responses, concurrent TCP connections, aggregate
+   bytes, and per-connection and total deadlines. A suitable ceiling is the
+   stock stage's eight tunnels, 256 MiB aggregate and 180 seconds per tunnel,
+   constrained by the original stage/case deadline.
+5. On stage close, cancel, expiry, or guardian/control-channel loss, close
+   the grant for *existing* as well as new traffic and close both ends of all
+   tunnels. Use a supervisor-owned lifetime signal and a hard expiry enforced
+   at the kernel boundary so a crashed supervisor cannot leave an allow rule
+   installed indefinitely. A generic established-flow accept rule must not
+   outlive the grant. Independently verify the withdrawn kernel policy,
+   absence of relay sockets and effective denial before admitting the
+   subsequent `--network=none` probe or later work. Observe exact process
+   exit separately; it is not revocation proof. Measure external denial
+   before and after the grant, denial to unrelated subjects and destinations
+   while active, and cutoff of a pre-existing active TCP pair at revocation.
+
+The missing effective interface is the privileged capture that joins the
+owner/stage/pasta pidfds and stage sandbox to the exact pre-socket leaf and
+private-link generation, then proves that generation governed the queued and
+active flows in the kernel. It also needs a supervisor-owned lifetime signal
+and verified revocation acknowledgement before the stage-to-probe boundary.
+Neither stock Podman nor the installed preflight exposes this exchange here.
+Until a disposable supervisor demonstrates it, retain default deny. This
+module provides only readback and cannot admit a public relay.
 """
 
 from contextlib import contextmanager, ExitStack
