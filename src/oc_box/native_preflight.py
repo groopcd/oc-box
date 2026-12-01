@@ -633,7 +633,7 @@ if __name__ == "__main__":
 )
 
 
-_STAGE = r"""
+_STAGE_PACKAGES = r"""
 import contextlib
 import json
 import os
@@ -830,7 +830,9 @@ def fetch(version):
             stage_cli(npm, Path("/tmp/runtime"), Path("/tmp/wrapper"), package, version)
         except Exception as error:
             raise stage_refusal(41, "cli-package-staging", error) from None
-        try:
+"""
+
+_STAGE_MATERIALIZE = r"""        try:
             proof = artifact["materialize"]("/tmp/runtime", version)
             # npm extracts into bounded tmpfs. Copy only the verified CLI
             # target, not its package tree or registry cache, across phases.
@@ -845,7 +847,9 @@ def fetch(version):
                 raise ValueError()
         except Exception as error:
             raise stage_refusal(43, "cli-artifact-verification", error) from None
-        step = "sdk-lock-generation"
+"""
+
+_STAGE_SDK = r"""        step = "sdk-lock-generation"
         try:
             config = Path("/tmp/sdk")
             config.mkdir()
@@ -876,6 +880,58 @@ if __name__ == "__main__":
     except Exception:
         raise SystemExit(41) from None
 """
+
+# Keep the owning stage's embedded source unchanged.
+_STAGE = _STAGE_PACKAGES + _STAGE_MATERIALIZE + _STAGE_SDK
+
+# Only the standalone check uses this stage. Both stages source the exact
+# wrapper and platform package through the same scriptless official npm path.
+# The offline probe launches one command, so only bind the primary metadata.
+_PRIMARY_STAGE_SOURCE = r"""
+def publish_primary(prefix, target, package, version):
+    with (
+        artifact["prefix_directory"](prefix) as base,
+        artifact["directory"](base, artifact["_CLI"]) as cli,
+    ):
+        metadata = artifact["package_json"](cli)
+        commands = metadata.get("bin")
+        dependencies = metadata.get("optionalDependencies")
+        if (
+            metadata.get("name") != "@opencode/cli" or metadata.get("version") != version
+            or not isinstance(commands, dict)
+            or commands.get("opencode") not in ("./bin/opencode.exe", "bin/opencode.exe")
+            or metadata.get("opencodeSourceBinary", "opencode") != "opencode"
+            or not isinstance(dependencies, dict) or dependencies.get(package) != version
+        ):
+            raise ValueError()
+        with artifact["platform_binary"](base, package, version) as origin:
+            fd = os.open("opencode", artifact["_FILE"], dir_fd=origin)
+            with os.fdopen(fd, "rb") as source:
+                proof = artifact["native_digest"](source.fileno())
+                executable = target / artifact["_EXE"]
+                executable.parent.mkdir(parents=True)
+                source.seek(0)
+                with executable.open("xb") as destination:
+                    shutil.copyfileobj(source, destination, 1024 * 1024)
+                executable.chmod(0o700)
+    (target / "bin").mkdir()
+    (target / "bin/opencode").symlink_to("../" + artifact["_EXE"])
+    if artifact["fingerprint"](str(target)) != proof:
+        raise ValueError()
+    return proof
+"""
+
+_PRIMARY_STAGE = (
+    _PRIMARY_STAGE_SOURCE
+    + _STAGE_PACKAGES
+    + r"""
+        try:
+            proof = publish_primary("/tmp/runtime", Path("/scratch/runtime"), package, version)
+        except Exception as error:
+            raise stage_refusal(43, "cli-artifact-verification", error) from None
+"""
+    + _STAGE_SDK
+)
 
 
 _PROBE = r"""
@@ -1360,7 +1416,7 @@ def _source(*modules):
     )
 
 
-def _scripts(box, version):
+def _scripts(box, version, stage=_STAGE):
     package = Path(__file__).parent
     common = _source(
         ("artifact", FINGERPRINT_SOURCE),
@@ -1387,7 +1443,7 @@ def _scripts(box, version):
             "profile": profile,
         }
     )
-    return common + _STAGE, common + bridge + _PROBE, settings
+    return common + stage, common + bridge + _PROBE, settings
 
 
 def _backend(root, reference):
@@ -1420,6 +1476,16 @@ def _backend(root, reference):
 
 
 def check(box, version):
+    """Run the disposable check with the owning installation's alias rules."""
+    return _check(box, version, _STAGE)
+
+
+def check_release(box, version):
+    """Check only the official primary command for standalone runtime-check."""
+    return _check(box, version, _PRIMARY_STAGE)
+
+
+def _check(box, version, stage_source):
     """Return one SHA-256 after exact-artifact startup, activation and cleanup."""
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise Refusal("unsupported-version")
@@ -1447,7 +1513,7 @@ def check(box, version):
         try:
             with _logged_phase("stage", version):
                 scratch = _backend(root, reference)
-                stage, probe, settings = _scripts(box, version)
+                stage, probe, settings = _scripts(box, version, stage_source)
                 proof = scratch.run("stage", stage, (version,), _STAGE_SECONDS, details)
             try:
                 with _logged_phase("probe", version):

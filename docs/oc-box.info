@@ -360,15 +360,17 @@ host:
 The check uses disposable local rootless Podman containers and public
 package downloads.  It requires a pinned official tool image in the
 local rootless store; if it is missing, the check prints the exact
-one-time pull command.  It prepares the exact native CLI and matching
-SDK with oc-box's generated Build permissions plugin, then checks
-required plugin activation in an offline synthetic project.  It does not
-open a real project, private home, host OpenCode store or vault, or run
-the user's plugins or providers.  It does not enroll or change any
-workspace.  A pass does not certify every workspace, credential backend,
-platform, or future OpenCode integration.  The console prints one result
-line; ‘oc-box logs --tail’ shows the staging, offline probe, and cleanup
-outcomes and timings.  Raw native and installer output is not saved.
+one-time pull command.  It prepares the exact official primary
+‘opencode’ executable and matching SDK with oc-box's generated Build
+permissions plugin, then checks required plugin activation in an offline
+synthetic project.  It does not validate installation of secondary CLI
+aliases.  It does not open a real project, private home, host OpenCode
+store or vault, or run the user's plugins or providers.  It does not
+enroll or change any workspace.  A pass does not certify every
+workspace, credential backend, platform, or future OpenCode integration.
+The console prints one result line; ‘oc-box logs --tail’ shows the
+staging, offline probe, and cleanup outcomes and timings.  Raw native
+and installer output is not saved.
 
 4.5 start
 =========
@@ -442,8 +444,9 @@ padding.  The container OpenCode version is verified against the host on
 every launch; there is no automatic switch to another release.  Routine
 OpenCode upgrades do not enroll a workspace into the runtime safeguard
 or require the disposable probe.  Use ‘oc-box runtime-check VERSION’ to
-run that check independently, or ‘oc-box start --runtime-guard’ to
-require it when enrolling or advancing a protected workspace.
+check the primary executable independently, or ‘oc-box start
+--runtime-guard’ to require the probe with the owning install's alias
+checks when enrolling or advancing a protected workspace.
 
 On an already enrolled workspace, plain owning ‘start’ warns on a
 forward stable OpenCode change and continues without the disposable
@@ -5914,20 +5917,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5743
 Node: Commands11723
-Node: Options179758
-Node: Lifecycle and persistence249100
-Node: Distribution images251400
-Node: Sessions and recovery256477
-Node: Devices and host permissions263163
-Node: Resource reports265509
-Node: Configuration and environment267620
-Node: Files279001
-Node: Exit status289911
-Node: Examples291319
-Node: Troubleshooting293458
-Node: Installation and manuals306125
-Node: Authors and license316315
-Node: See also316922
+Node: Options179910
+Node: Lifecycle and persistence249252
+Node: Distribution images251552
+Node: Sessions and recovery256629
+Node: Devices and host permissions263315
+Node: Resource reports265661
+Node: Configuration and environment267772
+Node: Files279153
+Node: Exit status290063
+Node: Examples291471
+Node: Troubleshooting293610
+Node: Installation and manuals306277
+Node: Authors and license316467
+Node: See also317074
 
 End Tag Table
 
