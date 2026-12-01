@@ -214,12 +214,13 @@ class _FirstTerminal:
         prepared._budget(deadline)
         self._only_daemon = True
 
-    def observe_normal_exit(self, shell_pid, event, *, deadline):
-        """Consume the exact decoded event from a trusted private exit witness.
+    def observe_normal_exit(self, shell_pid, *, deadline):
+        """Consume the verified normal-exit stage of the private authority wire.
 
         The witness must bind the event to the one native attachment and
         prove its helper reaped and ingress drained. Browser input, an
-        inferred exit code, and a bare PTY PID cannot supply it.
+        inferred exit code, and a bare PTY PID cannot supply it. The wire
+        carries only the authorized terminal identity, no output metadata.
         """
         _require(not self._exit_attempted)
         self._exit_attempted = True
@@ -227,13 +228,6 @@ class _FirstTerminal:
             self._shell is not None
             and type(shell_pid) is int
             and shell_pid == self._shell.pid
-            and type(event) is dict
-            and event.keys() == {"type", "exitCode", "finalOffset"}
-            and event["type"] == "exited"
-            and type(event["exitCode"]) is int
-            and event["exitCode"] == 0
-            and type(event["finalOffset"]) is int
-            and 0 <= event["finalOffset"] < 2**53
         )
         self.check_only_daemon(deadline=deadline)
         self._normal_exit = True

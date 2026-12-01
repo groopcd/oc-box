@@ -743,13 +743,96 @@ class _Supervisor(resident._Supervisor):
         current()
         _require(os.write(tx[0], end) == len(end))
 
-    def _checked_history(self, password, deadline, *, terminal=None):
-        # A future workspace-only private dispatcher must retain
-        # terminal_exit.pin_before_create in this supervisor's pins before
-        # CREATE, call capture after the verified reply and before attachment,
-        # and call observe_normal_exit only after the original host helper
-        # reaped and the browser/work admission census closed. No existing
-        # carrier frame or archive caller supplies this argument.
+    def _history_request(self, password):
+        authority = self.authority
+        seal, identity = authority._seal, authority._identity
+        terminal = bound = None
+        exited = False
+        while True:
+            authority.wait_for_retirement()
+            deadline = monotonic() + prepared_wire.TERMINAL_SECONDS
+            prefix = os.read(authority._rx[0], 1)
+            if prefix == prepared_wire.SETTLE[:1]:
+                # An unused pin has no effect on the strict legacy census.
+                _require(bound is None or exited)
+                return terminal if exited else None
+            _require(
+                not self._fixture
+                and not exited
+                and type(review := self._scope.native_send_review)
+                is prepared.NativeSendReview
+                and prefix
+                in (
+                    prepared_wire.TERMINAL_PIN[:1],
+                    prepared_wire.TERMINAL_BIND[:1],
+                    prepared_wire.TERMINAL_EXIT[:1],
+                )
+            )
+            frame = prefix + authority._read(prepared_wire.TERMINAL_SIZE - 1, deadline)
+            record = prepared_wire.parse_terminal_frame(
+                frame, seal, authority._sequence + 1
+            )
+            kind = type(record)
+            if kind is prepared_wire.TerminalPin:
+                _require(terminal is None and record.root == review.root)
+            elif kind is prepared_wire.TerminalBind:
+                _require(terminal is not None and bound is None)
+            else:
+                _require(
+                    bound is not None
+                    and (bound.pty, bound.pid) == (record.pty, record.pid)
+                )
+            grant = object()
+            _require(authority._ask(SETTLING, grant, deadline) is grant)
+            _require(
+                self.entry.verified and self.entry._outer_live(deadline, quiet=True)
+            )
+            _child_alive(self.child, identity.pid, deadline)
+            resident._no_system_config()
+            request = history.native.endpoint_request(
+                {"url": identity.url, "password": password}
+            )
+
+            def read(method, route, *, deadline):
+                return request(method, route, deadline=deadline, max_body=8192)
+
+            history._exact_native(identity, read, deadline)
+            root = f"/api/experimental/session/{review.root}/terminal"
+            if kind is prepared_wire.TerminalPin:
+                _require(read("GET", root, deadline=deadline) == {"data": []})
+                terminal = self._pins.enter_context(
+                    terminal_exit.pin_before_create(
+                        identity, self.native, review.root, deadline=deadline
+                    )
+                )
+            elif kind is prepared_wire.TerminalBind:
+                native = read("GET", root, deadline=deadline)
+                _require(
+                    type(native) is dict
+                    and native.keys() == {"data"}
+                    and type(rows := native["data"]) is list
+                    and len(rows) == 1
+                    and type(row := rows[0]) is dict
+                    and row.get("id") == record.pty
+                    and row.get("sessionID") == review.root
+                    and row.get("cwd") == self._scope.cwd
+                    and type(row.get("pid")) is int
+                    and row["pid"] == record.pid
+                    and row.get("status") == "running"
+                )
+                terminal.capture(record.pid, deadline=deadline)
+                bound = record
+            else:
+                # Only the original host custody may deliver this stage, after
+                # the exact native exit observation and local worker drain.
+                terminal.observe_normal_exit(record.pid, deadline=deadline)
+                exited = True
+            _child_alive(self.child, identity.pid, deadline)
+            _require(not authority._events(deadline))
+            ack = prepared_wire.terminal_ack(seal, frame)
+            _require(os.write(authority._tx[0], ack) == len(ack))
+
+    def _checked_history(self, password, deadline, *, terminal=None, prefix=b""):
         if terminal is not None:
             _require(
                 type(terminal) is terminal_exit._FirstTerminal
@@ -761,9 +844,10 @@ class _Supervisor(resident._Supervisor):
             )
         authority = self.authority
         seal = authority._seal
+        settle = prepared_wire.SETTLE + seal
         _require(
-            authority._read(len(prepared_wire.SETTLE) + len(seal), deadline)
-            == prepared_wire.SETTLE + seal
+            prefix in (b"", settle[:1])
+            and prefix + authority._read(len(settle) - len(prefix), deadline) == settle
         )
         grant = object()
         _require(authority._ask(SETTLING, grant, deadline) is grant)
@@ -966,8 +1050,13 @@ class _Supervisor(resident._Supervisor):
             and self.entry.verified
         )
         authority._identity = self.entry._startup.identity
-        authority.wait_for_retirement()
-        expected = self._checked_history(password, monotonic() + history._MAX_SECONDS)
+        terminal = self._history_request(password)
+        expected = self._checked_history(
+            password,
+            monotonic() + history._MAX_SECONDS,
+            terminal=terminal,
+            prefix=prepared_wire.SETTLE[:1],
+        )
         del password
         authority.wait_for_retirement()
         self._finalize_or_check_tree(

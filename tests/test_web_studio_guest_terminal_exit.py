@@ -140,10 +140,9 @@ class FirstTerminalProcessesTests(unittest.TestCase):
             self.pids.update((self.daemon.pid, self.shell.pid))
             proof.capture(self.shell.pid, deadline=deadline)
             self.gone(self.shell)
-            event = {"type": "exited", "exitCode": 0, "finalOffset": 17}
             with self.assertRaises(error):
                 proof.check_history(self.native, deadline=deadline)
-            proof.observe_normal_exit(self.shell.pid, event, deadline=deadline)
+            proof.observe_normal_exit(self.shell.pid, deadline=deadline)
             proof.check_history(self.native, deadline=deadline)
             monitor = object.__new__(terminal.GuestNativeRetirement)
             monitor._pid = self.native.pid
@@ -169,7 +168,7 @@ class FirstTerminalProcessesTests(unittest.TestCase):
             ):
                 proof.check_after_owner_eof(monitor, deadline=deadline, current=current)
 
-    def test_bad_exit_event_never_arms_history_or_accepts_a_retry(self):
+    def test_foreign_exit_identity_never_arms_history_or_accepts_a_retry(self):
         error = terminal.prepared.PreparedProfileError
         deadline = self.deadline
         with terminal.pin_before_create(
@@ -178,13 +177,10 @@ class FirstTerminalProcessesTests(unittest.TestCase):
             self.pids.update((self.daemon.pid, self.shell.pid))
             proof.capture(self.shell.pid, deadline=deadline)
             self.gone(self.shell)
-            event = {"type": "exited", "exitCode": False, "finalOffset": 0}
             with self.assertRaises(error):
-                proof.observe_normal_exit(self.shell.pid, event, deadline=deadline)
+                proof.observe_normal_exit(self.daemon.pid, deadline=deadline)
             with self.assertRaises(error):
-                proof.observe_normal_exit(
-                    self.shell.pid, {**event, "exitCode": 0}, deadline=deadline
-                )
+                proof.observe_normal_exit(self.shell.pid, deadline=deadline)
             with self.assertRaises(error):
                 proof.check_history(self.native, deadline=deadline)
 

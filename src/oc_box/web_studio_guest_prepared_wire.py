@@ -1,5 +1,6 @@
 """Typed prepared frames on the original resident authority pipes."""
 
+from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import json
@@ -29,6 +30,13 @@ RESTORE_QUERY = b"\xbdOGA\x01"
 RESTORE_CHECKED = b"\xbeOGA\x01"
 RESTORE_SNAPSHOT = b"\xbfOGA\x01"
 RESTORE_CHECKED_END = b"\xc0OGA\x01"
+TERMINAL_PIN = b"\xc1OGA\x01"
+TERMINAL_BIND = b"\xc2OGA\x01"
+TERMINAL_EXIT = b"\xc3OGA\x01"
+TERMINAL_ACK = b"\xc4OGA\x01"
+TERMINAL_SIZE = 384
+TERMINAL_ACK_SIZE = len(TERMINAL_ACK) + SEAL_SIZE + 32
+TERMINAL_SECONDS = 5
 TREE_SECONDS = 5
 TREE_ROOT_SIZE = 128
 TREE_REQUEST_SIZE = len(TREE_CHECK) + 16 + 32 + TREE_ROOT_SIZE + 32
@@ -49,6 +57,82 @@ HISTORY_REQUESTS = 256
 READY = "oc-box.studio-guest-prepared/1"
 SIZE = 4096  # One atomic Linux pipe write; never stream a partial scope.
 _require = prepared._require
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class TerminalPin:
+    root: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class TerminalBind:
+    pty: str
+    pid: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class TerminalExit:
+    pty: str
+    pid: int
+
+
+_TERMINAL_TYPES = {
+    TERMINAL_PIN: TerminalPin,
+    TERMINAL_BIND: TerminalBind,
+    TERMINAL_EXIT: TerminalExit,
+}
+
+
+def terminal_frame(record, seal, sequence):
+    _require(
+        type(seal) is bytes
+        and len(seal) == SEAL_SIZE
+        and type(sequence) is int
+        and 1 <= sequence <= MAX_SEQUENCE
+    )
+    kind = type(record)
+    if kind is TerminalPin:
+        _require(
+            type(record.root) is str
+            and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", record.root)
+        )
+        tag, values = TERMINAL_PIN, (record.root,)
+    else:
+        _require(
+            kind in (TerminalBind, TerminalExit)
+            and type(record.pty) is str
+            and re.fullmatch(r"pty[A-Za-z0-9_-]{1,200}", record.pty)
+            and type(record.pid) is int
+            and 1 < record.pid <= 2**31 - 1
+        )
+        tag, values = TERMINAL_BIND, (record.pty, record.pid)
+        if kind is TerminalExit:
+            tag = TERMINAL_EXIT
+    body = json.dumps(values, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    frame = tag + seal + sequence.to_bytes(4, "big") + body
+    _require(len(frame) < TERMINAL_SIZE)
+    return frame.ljust(TERMINAL_SIZE, b"\0")
+
+
+def parse_terminal_frame(frame, seal, sequence):
+    _require(type(frame) is bytes and len(frame) == TERMINAL_SIZE)
+    prefix_size = len(TERMINAL_PIN)
+    try:
+        constructor = _TERMINAL_TYPES[frame[:prefix_size]]
+        body = frame[prefix_size + SEAL_SIZE + 4 :].rstrip(b"\0")
+        values = json.loads(body.decode("ascii"))
+        _require(type(values) is list)
+        record = constructor(*values)
+        _require(terminal_frame(record, seal, sequence) == frame)
+        return record
+    except (KeyError, ValueError, UnicodeError, TypeError, RecursionError):
+        raise prepared.PreparedProfileError() from None
+
+
+def terminal_ack(seal, frame):
+    _require(type(seal) is bytes and len(seal) == SEAL_SIZE)
+    _require(type(frame) is bytes and len(frame) == TERMINAL_SIZE)
+    return TERMINAL_ACK + seal + hashlib.sha256(frame).digest()
 
 
 class TreePathKind(Enum):

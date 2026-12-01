@@ -35,9 +35,9 @@ else:
     from web_guest_worker_drain import _PendingTerminal
 
 
-_PAYLOAD_SHA256 = "7bf4ac815249f05b165129091a35155f7c1e28b17bc9636309111523358a1ba0"
+_PAYLOAD_SHA256 = "ee73bd940fbda50038c3d60d9f3bed82e530d0216407a03bd36ab28542784543"
 _FIXTURE_PAYLOAD_SHA256 = (
-    "f1b37e6ae784ff89d243ee78337edbe5f0b48aa7bc0916d6f80e93ae1a6b35ef"
+    "30a5b2ecff53908039403e4cc5edce1c69ce71223814f2aebc3fc96cbe766369"
 )
 _PACKED_LOADER = """\
 def _prepared_code():
@@ -341,6 +341,18 @@ def build(held, *, deadline):
     )
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _TerminalPin:
+    foreground: object
+    root: str
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _TerminalBinding:
+    pin: _TerminalPin
+    created: object
+
+
 class Custody(host.ResidentExecCustody):
     """Prepared scope delivery and native-spawn grant on one held exec."""
 
@@ -366,6 +378,8 @@ class Custody(host.ResidentExecCustody):
         self._retirement_attempted = False
         self._checked = None
         self._workspace_receipt = None
+        self._first_terminal = None
+        self._terminal_uncertain = False
         super().__init__(
             child,
             original_pid=child.pid,
@@ -489,6 +503,188 @@ class Custody(host.ResidentExecCustody):
     def ready(self, *, deadline):
         self._ready_until = deadline
         return super().ready(deadline=deadline)
+
+    def _terminal_exchange(self, foreground, record, *, deadline, pending=None):
+        if __package__:
+            from .web_manager_foreground import _ForegroundLaunch
+        else:
+            from web_manager_foreground import _ForegroundLaunch
+
+        _require(
+            self._on_owner_thread()
+            and not self._terminal_uncertain
+            and not (
+                self._history_attempted
+                or self._restore_attempted
+                or self._retirement_attempted
+            )
+            and self._restore_review is None
+            and self._fixture is None
+            and self._result is None
+            and self._ready is not None
+            and self._run._identity is self._ready.identity
+            and type(self._native_send_granted) is profile.NativeSendReview
+            and self._native_send_granted is self._held._scope.native_send_review
+            and type(foreground) is _ForegroundLaunch
+            and foreground._workspace_only is True
+            and foreground._send_only_chat is True
+            and foreground._identity is self._ready.identity
+            and foreground.owner is self._held._owner._prepared_owner
+            and foreground.owner.custody is self
+            and type(deadline) in (int, float)
+            and 0 < deadline - monotonic() <= prepared_wire.TERMINAL_SECONDS
+        )
+        self._terminal_uncertain = True
+        path = self._held._owner._path
+        identity = self._ready.identity
+        retained = foreground.owner.owner._retained_studio
+
+        def recheck():
+            _require(retained._resident_launch is foreground)
+            if pending is None:
+                _require(
+                    foreground.outcome is None and foreground.owner._control_withheld()
+                )
+            else:
+                _require(foreground._resident_shutdown_current(pending))
+            self._check_handles(deadline)
+            self._run.check_live_borrow(identity, deadline=deadline)
+            _require(self._wait(peek=True) is None and not self._readable.poll(0))
+
+        def checkpoint():
+            if pending is not None:
+                # This witness takes admission itself. Keep it, and full
+                # runtime inspection, outside the short writer gates.
+                _require(
+                    foreground._resident_work_fenced(
+                        deadline=deadline, terminal_pending=pending
+                    )
+                    is identity
+                )
+            self._check_outer(deadline)
+            recheck()
+
+        @contextmanager
+        def admitted():
+            checkpoint()
+            with (
+                workspace_control.admission(
+                    path, timeout=min(1, host.retirement._remaining(deadline))
+                ),
+                workspace_control.retirement_gate(
+                    path, timeout=min(1, host.retirement._remaining(deadline))
+                ),
+            ):
+                recheck()
+                yield
+
+        sequence = self._sequence + 1
+        frame = prepared_wire.terminal_frame(record, self._seal, sequence)
+        with admitted():
+            _require(os.fpathconf(self._tx[0], "PC_PIPE_BUF") >= len(frame))
+            _require(os.write(self._tx[0], frame) == len(frame))
+        authority = host.authority
+        query = authority.record(
+            authority.QUERY, authority.SETTLING, self._seal, sequence
+        )
+        _require(self._read_history(len(query), deadline) == query)
+        with admitted():
+            self._write_grant(sequence, authority.SETTLING, deadline)
+        _require(
+            self._read_history(prepared_wire.TERMINAL_ACK_SIZE, deadline)
+            == prepared_wire.terminal_ack(self._seal, frame)
+        )
+        checkpoint()
+        self._terminal_uncertain = False
+
+    def pin_first_terminal(self, foreground, root, *, deadline):
+        """Foreground baseline pin before browser invitation; grants no create."""
+        try:
+            _require(
+                self._first_terminal is None and root == self._native_send_granted.root
+            )
+            pin = _TerminalPin(foreground, root)
+            self._terminal_exchange(
+                foreground, prepared_wire.TerminalPin(root), deadline=deadline
+            )
+            self._first_terminal = pin
+            return pin
+        except Exception:
+            return None
+
+    def bind_first_terminal(self, pin, created, *, deadline):
+        """Bind the verified CREATE readback after its reader reaps, before attach."""
+        if __package__:
+            from .web_manager_resident_terminal import NativeTerminal
+        else:
+            from web_manager_resident_terminal import NativeTerminal
+
+        if not (
+            self._on_owner_thread()
+            and type(pin) is _TerminalPin
+            and pin is self._first_terminal
+        ):
+            return None
+        try:
+            _require(
+                type(created) is NativeTerminal
+                and created.identity is pin.foreground._identity
+                and created.session_id == pin.root
+                and created.directory == self._held._scope.cwd
+            )
+            binding = _TerminalBinding(pin, created)
+            self._terminal_exchange(
+                pin.foreground,
+                prepared_wire.TerminalBind(created.pty_id, created.pty_pid),
+                deadline=deadline,
+            )
+            self._first_terminal = binding
+            return binding
+        except Exception:
+            self._terminal_uncertain = True
+            return None
+
+    def finish_first_terminal(self, binding, pending, *, deadline):
+        """Return the exact worker-owned exit receipt after the guest accepts it."""
+        if __package__:
+            from .web_manager_resident_terminal import NativeAttempt
+        else:
+            from web_manager_resident_terminal import NativeAttempt
+
+        if not (
+            self._on_owner_thread()
+            and type(binding) is _TerminalBinding
+            and binding is self._first_terminal
+        ):
+            return None
+        try:
+            if __package__:
+                from .web_guest_worker_drain import _NativeTerminalExit
+            else:
+                from web_guest_worker_drain import _NativeTerminalExit
+
+            _require(
+                type(pending) is _PendingTerminal
+                and type(receipt := pending.native_exit) is _NativeTerminalExit
+                and type(attempt := receipt.attempt) is NativeAttempt
+                and pending.attempt is attempt
+                and attempt.terminal is binding.created
+                and attempt.minted_project is not None
+            )
+            self._terminal_exchange(
+                binding.pin.foreground,
+                prepared_wire.TerminalExit(
+                    binding.created.pty_id,
+                    binding.created.pty_pid,
+                ),
+                deadline=deadline,
+                pending=pending,
+            )
+            self._first_terminal = pending
+            return receipt
+        except Exception:
+            self._terminal_uncertain = True
+            return None
 
     def _read_history(self, size, deadline):
         value = bytearray()
@@ -839,12 +1035,23 @@ class Custody(host.ResidentExecCustody):
                 and 0 < deadline - monotonic() <= history._MAX_SECONDS
             )
             identity = self._ready.identity
+            first = self._first_terminal
             _require(
-                terminal_pending is None
-                or (
-                    type(terminal_pending) is _PendingTerminal
-                    and terminal_pending.attempt.terminal.identity is identity
-                    and identity.version == "2.4.1"
+                not self._terminal_uncertain
+                and type(first) is not _TerminalBinding
+                and (type(first) is not _PendingTerminal or terminal_pending is first)
+                and (
+                    terminal_pending is None
+                    or (
+                        type(terminal_pending) is _PendingTerminal
+                        and terminal_pending.attempt.terminal.identity is identity
+                        and identity.version == "2.4.1"
+                        and (
+                            getattr(terminal_pending.attempt, "minted_project", None)
+                            is None
+                            or terminal_pending is first
+                        )
+                    )
                 )
             )
 
