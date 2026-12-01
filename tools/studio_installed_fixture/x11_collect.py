@@ -1,0 +1,643 @@
+"""Fixture-only raw delivery collector for an admitted disposable Xorg desktop.
+
+The caller owns disposable-guest admission and the independently reviewed
+GUI actor and target. This module never moves the pointer, invokes an action,
+or navigates. A receipt proves core X11 delivery, not who caused it, the DOM
+target, browser trust, native work, or transcript content.
+"""
+
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import stat
+from struct import pack, unpack_from
+from time import monotonic
+from weakref import WeakSet
+
+from . import stock_browser, stock_window, x11_delivery as delivery
+from .x11_delivery import _require
+
+
+_SYSTEM_BUS = Path("/run/dbus/system_bus_socket")
+_X_SOCKETS = Path("/tmp/.X11-unix")
+_XORG = (Path("/usr/lib/xorg/Xorg"), Path("/usr/libexec/Xorg"))
+_LOGIN = "org.freedesktop.login1"
+_MANAGER = "/org/freedesktop/login1"
+_AUTH = b"MIT-MAGIC-COOKIE-1"
+_FOCUS = b"\x2b\x00\x01\x00"  # GetInputFocus. Also an ordered round trip.
+_MAX_SETUP = 64 * 1024
+_MAX_AUTH = 4096
+_MAX_SECONDS = 20
+_WIRE_SECONDS = 5
+_ACTIVE = WeakSet()
+
+
+def _remaining(deadline):
+    remaining = deadline - monotonic()
+    _require(remaining > 0, "x11-deadline")
+    return remaining
+
+
+def _stamp(path):
+    return stock_window._file_stamp(path.lstat())
+
+
+def _login_session(session, display, deadline, *, server_pid=None):
+    """Read an existing active, local seat0 session without bus activation."""
+    category = "x11-local-session-unverified"
+    _require(
+        type(session) is str and re.fullmatch(r"[A-Za-z0-9]{1,32}", session),
+        category,
+    )
+    initial = _SYSTEM_BUS.lstat()
+    _require(
+        stat.S_ISSOCK(initial.st_mode)
+        and initial.st_uid == 0
+        and _SYSTEM_BUS.resolve(strict=True) == _SYSTEM_BUS,
+        category,
+    )
+    stock_window._safe_system_file(stock_window._BUSCTL)
+    command = [
+        stock_window._BUSCTL,
+        f"--address=unix:path={_SYSTEM_BUS}",
+        "--auto-start=no",
+        "--no-pager",
+        "--timeout=600ms",
+    ]
+
+    def read(*args):
+        return stock_window._output(
+            [*command, *args], min(deadline, monotonic() + 0.60)
+        )
+
+    ref = read(
+        "call", _LOGIN, _MANAGER, _LOGIN + ".Manager", "GetSession", "s", session
+    )
+    match = re.fullmatch(
+        rb'o "(/org/freedesktop/login1/session/[A-Za-z0-9_]{1,98})"', ref
+    )
+    _require(match is not None, category)
+    path = match[1].decode("ascii")
+    if server_pid is not None:
+        owner = read(
+            "call",
+            _LOGIN,
+            _MANAGER,
+            _LOGIN + ".Manager",
+            "GetSessionByPID",
+            "u",
+            str(server_pid),
+        )
+        _require(owner == ref, category)
+    uid = os.getuid()
+    properties = {
+        "User": f'(uo) {uid} "{_MANAGER}/user/_{uid}"'.encode("ascii"),
+        "Remote": b"b false",
+        "Active": b"b true",
+        "Type": b's "x11"',
+        "Class": b's "user"',
+        "Seat": f'(so) "seat0" "{_MANAGER}/seat/seat0"'.encode("ascii"),
+        "Display": f's "{display}"'.encode("ascii"),
+    }
+
+    def property_(name):
+        return read("get-property", _LOGIN, path, _LOGIN + ".Session", name)
+
+    for name, value in properties.items():
+        _require(property_(name) == value, category)
+    vt = property_("VTNr")
+    _require(
+        re.fullmatch(rb"u (?:[1-9]|[1-5][0-9]|6[0-3])", vt)
+        and _stamp(_SYSTEM_BUS) == stock_window._file_stamp(initial),
+        category,
+    )
+    return path, vt, stock_window._file_stamp(initial)
+
+
+def _cookie(data, host, display):
+    """Read only one exact FamilyLocal Xauthority cookie; never use Wild."""
+    category = "x11-authority-unverified"
+    candidates = []
+    offset = 0
+    while offset < len(data):
+        _require(len(data) - offset >= 2, category)
+        family = unpack_from(">H", data, offset)[0]
+        offset += 2
+        fields = []
+        for _ in range(4):
+            _require(len(data) - offset >= 2, category)
+            size = unpack_from(">H", data, offset)[0]
+            offset += 2
+            _require(size <= len(data) - offset, category)
+            fields.append(data[offset : offset + size])
+            offset += size
+        address, number, scheme, secret = fields
+        if scheme == _AUTH and number in (b"", display):
+            _require(family != 65535, category)
+            if family == 256 and address == host and number == display:
+                _require(len(secret) == 16 and not candidates, category)
+                candidates.append(secret)
+    _require(len(candidates) == 1, category)
+    return candidates[0]
+
+
+def _authority(files, path, number):
+    category = "x11-authority-unverified"
+    _require(stock_browser._private_member(path, stat.S_ISREG), category)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    files.callback(os.close, fd)
+    info = os.fstat(fd)
+    identity = stock_window._file_stamp(info)
+    _require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o7077
+        and _stamp(path) == identity
+        and info.st_nlink == 1
+        and 0 < info.st_size <= _MAX_AUTH,
+        category,
+    )
+    data = os.read(fd, _MAX_AUTH + 1)
+    _require(
+        len(data) == info.st_size
+        and _stamp(path) == stock_window._file_stamp(os.fstat(fd)) == identity,
+        category,
+    )
+    secret = _cookie(data, os.fsencode(socket.gethostname()), number.encode("ascii"))
+    return secret, (path, fd, identity)
+
+
+def _peer(connection):
+    return unpack_from(
+        "iII", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    )
+
+
+class _Server:
+    def __init__(self, files, path, connection):
+        category = "x11-local-server-unverified"
+        self.path, self.socket_stamp = path, _stamp(path)
+        self.peer = _peer(connection)
+        pid, uid, _ = self.peer
+        _require(pid > 0 and uid == os.getuid() != 0, category)
+        self.proc = Path("/proc") / str(pid)
+        self.executable = (self.proc / "exe").readlink()
+        _require(self.executable in _XORG, category)
+        stock_window._safe_system_file(self.executable)
+        self.exe = os.open(self.executable, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        files.callback(os.close, self.exe)
+        self.exe_stamp = stock_window._file_stamp(os.fstat(self.exe))
+        pidfd = os.pidfd_open(pid)
+        files.callback(os.close, pidfd)
+        self.poll = select.poll()
+        self.poll.register(pidfd, select.POLLIN)
+        self.current()
+
+    def current(self):
+        _require(
+            not self.poll.poll(0)
+            and _stamp(self.path) == self.socket_stamp
+            and self.proc.stat().st_uid == self.peer[1]
+            and _stamp(self.executable)
+            == stock_window._file_stamp((self.proc / "exe").stat())
+            == stock_window._file_stamp(os.fstat(self.exe))
+            == self.exe_stamp
+            and not self.poll.poll(0),
+            "x11-local-server-changed",
+        )
+
+
+def _connect(files, path, deadline):
+    category = "x11-local-socket-unverified"
+    directory = path.parent.lstat()
+    info = path.lstat()
+    _require(
+        path.resolve(strict=True) == path
+        and stat.S_ISDIR(directory.st_mode)
+        and directory.st_uid == 0
+        and (not directory.st_mode & 0o022 or directory.st_mode & stat.S_ISVTX)
+        and stat.S_ISSOCK(info.st_mode)
+        and info.st_uid == os.getuid(),
+        category,
+    )
+    connection = files.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+    connection.settimeout(_remaining(deadline))
+    connection.connect(str(path))
+    _require(_stamp(path) == stock_window._file_stamp(info), category)
+    return connection
+
+
+def _setup(body):
+    category = "x11-setup-unverified"
+    _require(len(body) >= 32, category)
+    base, mask = unpack_from("<II", body, 4)
+    vendor_size, limit, screens, formats = unpack_from("<HHBB", body, 16)
+    screen = 32 + ((vendor_size + 3) & ~3) + formats * 8
+    _require(
+        screens == 1
+        and 0 < formats <= 32
+        and screen + 40 <= len(body)
+        and body[32 : 32 + vendor_size] == b"The X.Org Foundation"
+        and limit >= 32
+        and base > 3
+        and mask > 0
+        and not base & mask,
+        category,
+    )
+    root = unpack_from("<I", body, screen)[0]
+    root_depths = body[screen + 39]
+    end = screen + 40
+    for _ in range(root_depths):
+        _require(end + 8 <= len(body), category)
+        visuals = unpack_from("<H", body, end + 2)[0]
+        end += 8 + visuals * 24
+    _require(root > 0 and root_depths > 0 and end == len(body), category)
+    return base, mask, root
+
+
+class _Wire:
+    """One private little-endian stream. Never skip or reconstruct a reply."""
+
+    def __init__(self, connection, cookie, deadline):
+        self._socket = connection
+        self.sequence = 0
+        setup = pack("<BBHHHHH", 0x6C, 0, 11, 0, len(_AUTH), len(cookie), 0)
+        self._send(setup + _AUTH.ljust(20, b"\0") + cookie, deadline)
+        status, _, major, minor, words = unpack_from("<BBHHH", self._read(8, deadline))
+        _require(
+            status == 1 and (major, minor) == (11, 0) and 32 <= words * 4 <= _MAX_SETUP,
+            "x11-setup-unverified",
+        )
+        self.base, self.mask, self.root = _setup(self._read(words * 4, deadline))
+
+    def _send(self, data, deadline):
+        self._socket.settimeout(_remaining(deadline))
+        self._socket.sendall(data)
+        _remaining(deadline)
+
+    def _read(self, size, deadline):
+        data = bytearray()
+        while len(data) < size:
+            self._socket.settimeout(_remaining(deadline))
+            part = self._socket.recv(size - len(data))
+            _require(part, "x11-wire-eof")
+            data.extend(part)
+        _remaining(deadline)
+        return bytes(data)
+
+    def request(self, data, deadline):
+        self._send(data, deadline)
+        self.sequence = (self.sequence + 1) & 0xFFFF
+        return self.sequence
+
+    def reply(self, sequence, deadline):
+        head = self._read(delivery._HEADER, deadline)
+        kind, _, observed, words = unpack_from("<BBHI", head)
+        _require(
+            kind == 1
+            and observed == sequence
+            and delivery._HEADER + words * 4 <= delivery._MAX_REPLY,
+            "x11-wire-reply-unverified",
+        )
+        return head + self._read(words * 4, deadline)
+
+    def exchange(self, data, deadline):
+        seq = self.request(data, deadline)
+        return delivery.Exchange(data, seq, self.reply(seq, deadline))
+
+    def quiet(self, deadline):
+        _remaining(deadline)
+        self._socket.setblocking(False)
+        try:
+            self._socket.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return
+        raise delivery.DeliveryUnverified("x11-wire-unexpected-data-or-eof")
+
+
+def _extension(control, name, deadline):
+    request = pack("<BBHH2x", 98, 0, 2 + (len(name) + 3) // 4, len(name))
+    response = control.exchange(
+        request + name.ljust((len(name) + 3) & ~3, b"\0"), deadline
+    ).reply
+    _require(
+        len(response) == 32 and response[8] == 1 and 128 <= response[9],
+        "x11-extension-unavailable",
+    )
+    return response[9]
+
+
+def _versions(control, deadline):
+    xres = _extension(control, b"X-Resource", deadline)
+    record = _extension(control, b"RECORD", deadline)
+    for request, version in (
+        (pack("<BBHBB2x", xres, 0, 2, 1, 2), (1, 2)),
+        (pack("<BBHHH", record, 0, 2, 1, 13), (1, 13)),
+    ):
+        reply = control.exchange(request, deadline).reply
+        _require(
+            len(reply) == 32 and unpack_from("<HH", reply, 8) == version,
+            "x11-extension-version-unverified",
+        )
+    _require(xres != record, "x11-extension-opcode-unverified")
+    return xres, record
+
+
+def _recipient(control, xres, window, pid, deadline):
+    """Prove the resource base before selecting any RECORD range."""
+    category = "x11-recipient-unverified"
+    clients = control.exchange(pack("<BBH", xres, 1, 1), deadline).reply
+    count = unpack_from("<I", clients, 8)[0]
+    _require(0 < count <= 128 and len(clients) == 32 + 8 * count, category)
+    owners = [
+        (base, mask)
+        for offset in range(32, len(clients), 8)
+        for base, mask in (unpack_from("<II", clients, offset),)
+        if base == (window & ~mask)
+    ]
+    _require(len(owners) == 1, category)
+    base, mask = owners[0]
+    # 1, 2 and 3 are RECORD's Current/Future/AllClients selectors.
+    _require(base > 3 and mask > 0 and not base & mask, category)
+    check = control.exchange(pack("<BBHIII", xres, 4, 4, 1, base, 2), deadline).reply
+    _require(
+        len(check) == 48
+        and unpack_from("<I", check, 8) == (1,)
+        and unpack_from("<IIII", check, 32) == (base, 2, 4, pid),
+        category,
+    )
+    return base
+
+
+def _focus(control, deadline):
+    reply = control.exchange(_FOCUS, deadline).reply
+    _require(len(reply) == 32 and reply[1] <= 2, "x11-focus-reply-unverified")
+    return unpack_from("<I", reply, 8)[0]
+
+
+def _pointer(control, target, deadline):
+    """Require the exact pointer leaf and focus, with no modifiers or drag."""
+    category = "x11-pointer-target-unverified"
+    _require(_focus(control, deadline) == target.window, category)
+    window = target.root
+    seen = set()
+    for _ in range(16):
+        _require(window not in seen, category)
+        seen.add(window)
+        reply = control.exchange(pack("<BBHI", 38, 0, 2, window), deadline).reply
+        _require(len(reply) == 32 and reply[1] == 1, category)
+        root, child, x, y, _, _, mask = unpack_from("<IIhhhhH", reply, 8)
+        _require(
+            (root, x, y, mask) == (target.root, target.root_x, target.root_y, 0),
+            category,
+        )
+        if not child:
+            _require(window == target.window, category)
+            return
+        window = child
+    raise delivery.DeliveryUnverified(category)
+
+
+def _covers_document(control, target, rect, deadline):
+    """Tie the checked document extent to the exact X11 recipient viewport."""
+    category = "x11-document-window-unverified"
+    geometry = control.exchange(pack("<BBHI", 14, 0, 2, target.window), deadline).reply
+    _require(len(geometry) == 32 and geometry[1] > 0, category)
+    root, _, _, width, height = unpack_from("<IhhHH", geometry, 8)
+    request = pack("<BBHIIhh", 40, 0, 4, target.window, target.root, 0, 0)
+    translated = control.exchange(request, deadline).reply
+    _require(len(translated) == 32 and translated[1] == 1, category)
+    x, y = unpack_from("<hh", translated, 12)
+    left, top, doc_width, doc_height = rect
+    _require(
+        root == target.root
+        and x <= left
+        and left + doc_width <= x + width
+        and y <= top
+        and top + doc_height <= y + height,
+        category,
+    )
+
+
+def _browser_point(browser, binding, target, deadline):
+    """Check the child's original selected AX document and its screen extent."""
+    category = "x11-browser-document-unverified"
+    _require(
+        browser._binding
+        and binding._child is not None
+        and binding._child.pid == browser.check_current() == target.pid,
+        category,
+    )
+    binding.recheck(deadline=deadline)
+    anchors = binding._anchors
+    with binding._pinned_read(deadline=deadline) as read:
+        _require(read.bus_id() == anchors.bus_id, category)
+        body = read._query(
+            "call",
+            anchors.document,
+            "org.a11y.atspi.Component",
+            "GetExtents",
+            b"(iiii)",
+            "u",
+            "0",  # ATSPI_COORD_TYPE_SCREEN
+        )
+    parts = body.split(b" ")
+    _require(
+        len(parts) == 4
+        and all(re.fullmatch(rb"-?(?:0|[1-9][0-9]{0,9})", p) for p in parts),
+        category,
+    )
+    x, y, width, height = rect = tuple(map(int, parts))
+    _require(
+        all(-32768 <= n <= 32767 for n in rect)
+        and x <= target.root_x < x + width
+        and y <= target.root_y < y + height,
+        category,
+    )
+    binding.recheck(deadline=deadline)
+    return rect
+
+
+def _create(record, context, base):
+    def range_(request=(0, 0), events=(0, 0), died=0):
+        return bytes(request) + bytes(14) + bytes(events) + bytes(5) + bytes((died,))
+
+    ranges = (
+        range_(request=(1, 1), events=(4, 5), died=1),
+        range_(events=(17, 18)),
+        range_(events=(21, 21)),
+        range_(events=(35, 35)),
+    )
+    return pack(
+        "<BBHIB3xIII", record, 1, 30, context, 0, 1, len(ranges), base
+    ) + b"".join(ranges)
+
+
+def _scope(control, target, xres, record, context, deadline):
+    return delivery.Scope(
+        control.exchange(pack("<BBH", xres, 1, 1), deadline),
+        control.exchange(
+            pack("<BBHIII", xres, 4, 4, 1, target.resource_base, 2), deadline
+        ),
+        control.exchange(pack("<BBHI", 3, 0, 2, target.window), deadline),
+        control.exchange(pack("<BBHI", record, 4, 2, context), deadline),
+    )
+
+
+@dataclass(repr=False, slots=True)
+class ClickObservation:
+    """A receipt becomes available only after successful scope and closure."""
+
+    _pair: delivery.DeliveredPair | None = None
+
+    @property
+    def receipt(self):
+        _require(self._pair is not None, "x11-record-delivery-incomplete")
+        return self._pair
+
+
+@contextmanager
+def collect_click(browser, binding, *, session, window, point, deadline):
+    """Arm one scoped core pair; collect after the caller's separate GUI action.
+
+    Use a current StockBrowser existing-tab binding, a positively reviewed
+    active Xorg session and the externally established XID/screen point. The
+    caller owns the timed action. Missing or unsupported input aborts the
+    attempt; no automatic retry or fallback. Work only on the already admitted
+    disposable desktop. As with AT-SPI alone, this samples current state and
+    cannot exclude a transient covering window, focus change or away-and-back.
+    """
+    now = monotonic()
+    _require(
+        type(browser) is stock_browser.StockBrowser
+        and type(binding) is stock_window._WindowBinding
+        and browser._binding
+        and browser._navigation_started
+        and browser not in _ACTIVE
+        and type(window) is int
+        and 0 < window <= 0xFFFFFFFF
+        and type(point) is tuple
+        and len(point) == 2
+        and all(type(n) is int and 0 <= n <= 32767 for n in point)
+        and type(deadline) in (float, int)
+        and now < deadline < float("inf"),
+        "x11-collector-admission-unverified",
+    )
+    deadline = min(deadline, now + _MAX_SECONDS)
+    observation = ClickObservation()
+    _ACTIVE.add(browser)
+    try:
+        pid = browser.check_current()
+        env = stock_browser._environment(browser._home, browser._desktop)
+        display, auth = env.get("DISPLAY"), env.get("XAUTHORITY")
+        _require(
+            env.get("XDG_SESSION_TYPE") == "x11"
+            and "WAYLAND_DISPLAY" not in env
+            and isinstance(display, str)
+            and re.fullmatch(r":(?:0|[1-9][0-9]{0,2})", display)
+            and auth is not None,
+            "x11-desktop-profile-unverified",
+        )
+        session_stamp = _login_session(session, display, deadline)
+        path = _X_SOCKETS / ("X" + display[1:])
+        with ExitStack() as files:
+            raw_control = _connect(files, path, deadline)
+            server = _Server(files, path, raw_control)
+            raw_data = _connect(files, path, deadline)
+            _require(_peer(raw_data) == server.peer, "x11-record-server-changed")
+            server.current()
+            _require(
+                _login_session(session, display, deadline, server_pid=server.peer[0])
+                == session_stamp,
+                "x11-desktop-profile-changed",
+            )
+            server.current()
+            cookie, authority = _authority(files, Path(auth), display[1:])
+            control = _Wire(raw_control, cookie, deadline)
+            data = _Wire(raw_data, cookie, deadline)
+            del cookie
+            _require(
+                control.root == data.root != window
+                and control.mask == data.mask
+                and control.base != data.base,
+                "x11-record-connection-unverified",
+            )
+            xres, record = _versions(control, deadline)
+            base = _recipient(control, xres, window, pid, deadline)
+            target = delivery.Target(pid, base, window, control.root, *point)
+            rect = _browser_point(browser, binding, target, deadline)
+            _covers_document(control, target, rect, deadline)
+            _pointer(control, target, deadline)
+            context = control.base | (control.mask & -control.mask)
+            wire_deadline = min(deadline, monotonic() + _WIRE_SECONDS)
+            control.request(_create(record, context, base), wire_deadline)
+            _focus(control, wire_deadline)  # Create was processed before Enable.
+            enable = pack("<BBHI", record, 5, 2, context)
+            seq = data.request(enable, wire_deadline)
+            verifier = delivery.RecordDelivery(
+                target,
+                xres_opcode=xres,
+                record_opcode=record,
+                context=context,
+                enable_request=enable,
+                enable_sequence=seq,
+            )
+            verifier.feed_reply(data.reply(seq, wire_deadline))
+            verifier.check_scope(
+                _scope(control, target, xres, record, context, wire_deadline)
+            )
+            server.current()
+            binding.recheck(deadline=wire_deadline)
+            _require(browser.check_current() == pid, "x11-browser-document-unverified")
+            _pointer(control, target, wire_deadline)
+            data.quiet(wire_deadline)
+            yield observation
+
+            while len(verifier._times) != 2:
+                verifier.feed_reply(data.reply(seq, wire_deadline))
+            _pointer(control, target, wire_deadline)
+            _require(
+                _browser_point(browser, binding, target, wire_deadline) == rect,
+                "x11-browser-document-changed",
+            )
+            _covers_document(control, target, rect, wire_deadline)
+            server.current()
+            verifier.check_scope(
+                _scope(control, target, xres, record, context, wire_deadline)
+            )
+            control.request(pack("<BBHI", record, 6, 2, context), wire_deadline)
+            while not verifier._ended:
+                verifier.feed_reply(data.reply(seq, wire_deadline))
+            # A round trip on the RECORD connection fences any trailing old
+            # reply. The ordered control round trip also checks FreeContext.
+            _focus(data, wire_deadline)
+            data.quiet(wire_deadline)
+            control.request(pack("<BBHI", record, 7, 2, context), wire_deadline)
+            _focus(control, wire_deadline)
+            control.quiet(wire_deadline)
+            pair = verifier.finish()
+            server.current()
+            auth_path, fd, stamp = authority
+            _require(
+                _stamp(auth_path) == stock_window._file_stamp(os.fstat(fd)) == stamp
+                and _login_session(
+                    session, display, deadline, server_pid=server.peer[0]
+                )
+                == session_stamp,
+                "x11-desktop-profile-changed",
+            )
+            server.current()
+            binding.recheck(deadline=deadline)
+            _require(browser.check_current() == pid, "x11-browser-document-unverified")
+        _remaining(deadline)
+        observation._pair = pair
+    except (OSError, stock_browser.BrowserUnverified, stock_window.WindowUnverified):
+        raise delivery.DeliveryUnverified(
+            "x11-collector-transport-unverified"
+        ) from None
+    finally:
+        _ACTIVE.remove(browser)
