@@ -52,6 +52,39 @@ class ForegroundSettingsTests(unittest.TestCase):
             self.assertIs(options[flag], False)
         self.assertNotIn("send_only_chat", options)
 
+    def test_unready_reviewed_send_starts_drain_census_without_issuing_invitation(self):
+        resident = object.__new__(foreground.HeldResidentOwner)
+        launch = foreground._ForegroundLaunch(
+            resident,
+            object(),
+            frozenset({foreground.Capability.STATUS}),
+            send_only_chat=True,
+        )
+        transport, terminal, allocation = Mock(), Mock(), Mock()
+        state = transport.bind.return_value
+        coordinator = state.coordinator
+        coordinator._listening._scope = launch._identity
+        coordinator.start.return_value = True
+        transport.reviewed_send_ready.return_value = False
+        state._expires = monotonic() + 4
+        terminal.write.side_effect = OSError()
+
+        def reserve(*, _retain):
+            _retain(allocation)
+
+        with (
+            patch.object(foreground.ports, "DualReservations", side_effect=reserve),
+            patch.object(
+                foreground.pairing, "OriginalPairTransport", return_value=transport
+            ),
+        ):
+            self.assertIs(
+                launch._serve(terminal, "ses_fixture"), foreground.Outcome.NOT_APPROVED
+            )
+        coordinator.start.assert_called_once_with()
+        state.take_invitation.assert_not_called()
+        state.approve_manager_reads.assert_not_called()
+
     def test_terminal_binding_requires_the_disabled_gate_reviewed_workspace_and_sessions(
         self,
     ):

@@ -7,7 +7,7 @@ from hashlib import sha256
 import hmac
 import re
 from threading import Event, current_thread
-from time import monotonic
+from time import monotonic, sleep
 
 if __package__:
     from . import web_guest_duplex_exec as duplex, web_manager_owner as owners
@@ -392,7 +392,72 @@ def _checked_selected(fetch, site, profile, project=None):
     return session_view.check_detail(raw, profile, project)
 
 
-def _verify_pre_pair_root(peer, site, profile, auth, *, left, checked):
+def _reviewed_model_matches(row, review):
+    return (
+        row["id"] == review.root
+        and not {"subpath", "revert", "fork"} & row.keys()
+        and studio_send._default_model_ref(
+            row.get("model"),
+            {"id": review.model_id, "providerID": review.provider_id},
+            require_variant=True,
+        )
+    )
+
+
+def _reviewed_catalogs(get, profile, review):
+    """True for an exact match, False for a cold catalog, None for a mismatch."""
+
+    def rows(kind):
+        value = get(
+            composer.target(profile, kind).decode("ascii"), composer.LIMITS[kind]
+        )
+        if (
+            type(value) is not dict
+            or value.keys() != {"location", "data"}
+            or value["location"] != {"directory": profile.directory}
+        ):
+            native._refuse()
+        entries = composer._rows(value["data"], composer._MAX_ROWS[kind])
+        if any(type(row) is not dict for row in entries):
+            native._refuse()
+        return entries
+
+    providers = rows("provider")
+    # Stock 2.4.1 initially returns an empty catalog while settling. It must
+    # eventually expose only the provider allowed by the fixed Studio policy.
+    if not providers:
+        return False
+    if (
+        len(providers) != 1
+        or providers[0].get("id") != review.provider_id
+        or providers[0].get("canonical", review.provider_id) != review.provider_id
+        or providers[0].get("activation") not in {"auto", "enabled"}
+    ):
+        return None
+    models = rows("model")
+    if not models:
+        return False
+    seen = set()
+    selected = None
+    for row in models:
+        model = composer._token(row.get("id"))
+        if row.get("providerID") != review.provider_id or model in seen:
+            return None
+        seen.add(model)
+        if model == review.model_id:
+            selected = row
+    if (
+        selected is None
+        or selected.get("modelID") != review.model_id
+        or selected.get("enabled") is not True
+        or selected.get("type", "chat") != "chat"
+        or selected.get("status") not in {"active", "alpha", "beta"}
+    ):
+        return None
+    return True
+
+
+def _verify_pre_pair_root(peer, site, profile, auth, *, left, checked, review=None):
     """Only these GETs can precede mint on the original authenticated socket."""
     location_path = "/api/location"
 
@@ -459,14 +524,35 @@ def _verify_pre_pair_root(peer, site, profile, auth, *, left, checked):
     # The unqueried location is the held resident's native default. Do not
     # retry it with a directory override or treat a stored session as a location.
     project = location()
-    value = get(profile.detail.decode("ascii"), profile.reads[profile.detail].max_body)
-    if type(value) is not dict or value.keys() != {"data"}:
+
+    def detail():
+        value = get(
+            profile.detail.decode("ascii"), profile.reads[profile.detail].max_body
+        )
+        if type(value) is not dict or value.keys() != {"data"}:
+            native._refuse()
+        row = value["data"]
+        session_view._session_row(row, profile, project=project)
+        if "subpath" in row:
+            native._refuse()
+        return row
+
+    row = detail()
+    ready = False
+    if review is not None and _reviewed_model_matches(row, review):
+        # Only repeat known empty, bounded stock reads on this same
+        # authenticated stream. Transport errors are never a warm-up.
+        for attempt in range(6):
+            if attempt:
+                sleep(min(0.2, left()))
+            ready = _reviewed_catalogs(get, profile, review)
+            if ready is not False:
+                break
+        if ready is True and detail() != row:
+            ready = False
+    if location() != project:
         native._refuse()
-    row = value["data"]
-    session_view._session_row(row, profile, project=project)
-    if "subpath" in row or location() != project:
-        native._refuse()
-    return project, row
+    return project, row, ready is True
 
 
 def _provider_endpoint():
@@ -517,6 +603,7 @@ class OriginalPairTransport:
         self._selected = self._selected_project = None
         self._send_choice = None
         self._native_send_review = self._native_turn = None
+        self._native_send_ready = None
         self._workspace_only = False
         self._native_turn_verified = False
         self._stock_cookie_digest = None
@@ -526,6 +613,17 @@ class OriginalPairTransport:
     def mint_retired(self):
         """Local foreground count only, not permission to release the owner."""
         return self._mint_count is None
+
+    def reviewed_send_ready(self):
+        """Only the fixed original mint can record a ready native Send lane."""
+        review = self._native_send_review
+        return (
+            review is not None
+            and self._native_send_ready is review
+            and self._resident_lease is not None
+            and self._resident_lease.owner.native_send_review is review
+            and self.mint_retired
+        )
 
     def _retain_coordinator(self, coordinator):
         # A failed mint can still leave this exact activated pair and its
@@ -1307,6 +1405,7 @@ class OriginalPairTransport:
             if (
                 scope is not self._resident_lease
                 or scope.owner.native_send_review is not self._native_send_review
+                or not self.reviewed_send_ready()
                 or not self._choice_send_slot(attempt)
             ):
                 native._refuse()
@@ -1455,52 +1554,10 @@ class OriginalPairTransport:
         profile = turn.profile
         root = conversation._data(get(profile.detail.decode("ascii")))
         session_view._session_row(root, profile, project=turn.project)
-        model = {"id": turn.review.model_id, "providerID": turn.review.provider_id}
-        if (
-            "revert" in root
-            or "fork" in root
-            or not studio_send._default_model_ref(
-                root.get("model"), model, require_variant=True
-            )
+        if not _reviewed_model_matches(root, turn.review) or (
+            catalog and _reviewed_catalogs(get, profile, turn.review) is not True
         ):
             native._refuse()
-        if catalog:
-            catalogs = {}
-            for kind in ("provider", "model"):
-                value = get(
-                    composer.target(profile, kind).decode("ascii"),
-                    composer.LIMITS[kind],
-                )
-                if (
-                    type(value) is not dict
-                    or value.keys() != {"location", "data"}
-                    or value["location"] != {"directory": profile.directory}
-                ):
-                    native._refuse()
-                catalogs[kind] = composer._rows(value["data"], composer._MAX_ROWS[kind])
-            providers = [
-                row
-                for row in catalogs["provider"]
-                if row.get("id") == model["providerID"]
-            ]
-            models = [
-                row
-                for row in catalogs["model"]
-                if row.get("id") == model["id"]
-                and row.get("providerID") == model["providerID"]
-            ]
-            if (
-                len(providers) != 1
-                or providers[0].get("activation") not in {"auto", "enabled"}
-                or providers[0].get("canonical", model["providerID"])
-                != model["providerID"]
-                or len(models) != 1
-                or models[0].get("modelID") != model["id"]
-                or models[0].get("enabled") is not True
-                or models[0].get("type", "chat") != "chat"
-                or models[0].get("status") not in {"active", "alpha", "beta"}
-            ):
-                native._refuse()
         return root
 
     @staticmethod
@@ -1894,7 +1951,7 @@ class OriginalPairTransport:
                     timeout=min(2.0, studio_send._remaining(deadline)),
                 ):
                     checked()
-                    if turn is not None and self._workspace_only:
+                    if turn is not None:
                         self._recheck_native_enqueue(turn, get, baseline)
                         checked()
                     if (
@@ -2033,17 +2090,16 @@ class OriginalPairTransport:
                     turn, cookie, workers, use, deadline, checked
                 ) as reader:
                     baseline = self._native_turn_baseline(turn, reader, prompt=prompt)
-                    if self._workspace_only:
 
-                        def verify_and_dispatch():
-                            self._recheck_native_enqueue(turn, reader[1], baseline)
-                            if not checked(deadline):
-                                native._refuse()
-                            mark_dispatch()
+                    def verify_and_dispatch():
+                        self._recheck_native_enqueue(turn, reader[1], baseline)
+                        if not checked(deadline):
+                            native._refuse()
+                        mark_dispatch()
 
-                        # The existing counted reader stays live through the
-                        # final comparison, under the stock POST admission.
-                        raw = send_prompt(verify_and_dispatch)
+                    # The existing counted reader stays live through the
+                    # final comparison, under the stock POST admission.
+                    raw = send_prompt(verify_and_dispatch)
             else:
                 _identity(
                     exchange_one(
@@ -2453,7 +2509,7 @@ class OriginalPairTransport:
                 native._refuse()
             return result
 
-        project = choice = None
+        project = choice = ready_review = None
         try:
             resident = self._resident_lease
             peer = counted.process.start(
@@ -2490,9 +2546,18 @@ class OriginalPairTransport:
                         native._refuse()
                     left()
 
-                project, row = _verify_pre_pair_root(
-                    peer, site, self._selected, auth, left=left, checked=checked
+                review = self._native_send_review
+                project, row, ready = _verify_pre_pair_root(
+                    peer,
+                    site,
+                    self._selected,
+                    auth,
+                    left=left,
+                    checked=checked,
+                    review=review,
                 )
+                if ready:
+                    ready_review = review
                 custody = scope.owner.custody
                 approved = (
                     custody._held._provider_review if type(custody) is Custody else None
@@ -2559,4 +2624,5 @@ class OriginalPairTransport:
         if project is not None:
             self._selected_project = project
             self._send_choice = choice
+            self._native_send_ready = ready_review
         return bytes(reply)

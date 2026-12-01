@@ -451,13 +451,79 @@ def json_reply(value):
 
 
 class ReviewedWorkspaceEnqueueTests(unittest.TestCase):
-    def test_both_composers_recheck_under_admission_before_any_queue_write(self):
-        for surface in ("Chat", "Original"):
-            for drift in (None, "providerID", "id", "active", "archived"):
-                with self.subTest(surface=surface, drift=drift):
-                    self.check_enqueue(surface, drift)
+    def test_native_mint_evidence_is_specific_to_original_review_and_retirement(self):
+        transport = object.__new__(pair_transport.OriginalPairTransport)
+        review = NativeSendReview("ses_reviewed", "approved", "reviewed")
+        transport._native_send_review = review
+        transport._native_send_ready = None
+        transport._mint_count = None
+        owner = SimpleNamespace(native_send_review=review)
+        transport._resident_lease = SimpleNamespace(owner=owner)
+        self.assertFalse(transport.reviewed_send_ready())
+        transport._native_send_ready = review
+        self.assertTrue(transport.reviewed_send_ready())
+        transport._mint_count = object()
+        self.assertFalse(transport.reviewed_send_ready())
+        transport._mint_count = None
+        owner.native_send_review = NativeSendReview(
+            "ses_reviewed", "approved", "reviewed"
+        )
+        self.assertFalse(transport.reviewed_send_ready())
 
-    def check_enqueue(self, surface, drift):
+    def test_provider_and_model_snapshots_require_the_exact_scoped_choice(self):
+        profile = stock_session.selected_session(
+            "http://127.0.0.1:49876", "ses_reviewed", "/work/project"
+        )
+        review = NativeSendReview(profile.session, "approved", "reviewed")
+        providers = [{"id": "approved", "activation": "enabled"}]
+        models = [
+            {
+                "id": "reviewed",
+                "providerID": "approved",
+                "modelID": "reviewed",
+                "status": "active",
+                "enabled": True,
+            }
+        ]
+        for case, provider_rows, model_rows, expected in (
+            ("stock", providers, models, True),
+            ("cold-provider", [], models, False),
+            ("cold-model", providers, [], False),
+            ("another-provider", providers + [{"id": "other"}], models, None),
+            ("alias", [{**providers[0], "canonical": "other"}], models, None),
+            ("another-model", providers, [{**models[0], "id": "other"}], None),
+            ("upstream-alias", providers, [{**models[0], "modelID": "other"}], None),
+            ("model-disabled", providers, [{**models[0], "enabled": False}], None),
+            ("duplicate-model", providers, models * 2, None),
+        ):
+            with self.subTest(case=case):
+
+                def get(path, limit):
+                    kind = "provider" if path.startswith("/api/provider?") else "model"
+                    self.assertEqual(
+                        path,
+                        pair_transport.composer.target(profile, kind).decode("ascii"),
+                    )
+                    self.assertEqual(limit, pair_transport.composer.LIMITS[kind])
+                    return {
+                        "location": {"directory": profile.directory},
+                        "data": provider_rows if kind == "provider" else model_rows,
+                    }
+
+                self.assertIs(
+                    pair_transport._reviewed_catalogs(get, profile, review), expected
+                )
+
+    def test_both_composers_recheck_under_admission_before_any_queue_write(self):
+        for workspace_only in (False, True):
+            for surface in ("Chat", "Original"):
+                for drift in (None, "providerID", "id", "active", "archived"):
+                    with self.subTest(
+                        workspace_only=workspace_only, surface=surface, drift=drift
+                    ):
+                        self.check_enqueue(workspace_only, surface, drift)
+
+    def check_enqueue(self, workspace_only, surface, drift):
         site = SimpleNamespace(
             origin="https://127.0.0.1:49876", authority="127.0.0.1:49876"
         )
@@ -544,8 +610,10 @@ class ReviewedWorkspaceEnqueueTests(unittest.TestCase):
         )
         transport._resident_ready = identity
         transport._listening = SimpleNamespace(_scope=identity)
-        transport._workspace_only = True
+        transport._workspace_only = workspace_only
         transport._native_send_review = review
+        transport._native_send_ready = review
+        transport._mint_count = None
         transport._native_turn = None
         transport._selected, transport._selected_project = profile, "project"
         transport._stock_cookie_digest = sha256(cookie.encode("ascii")).digest()

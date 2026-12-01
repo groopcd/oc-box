@@ -92,7 +92,11 @@ class Step(Enum):
     SCOPE_UNVERIFIED = (
         "Studio could not verify the selected workspace and reviewed stop baseline."
     )
-    INPUT_UNVERIFIED = "Studio cannot start until installed browser input and native operation safeguards are verified."
+    INPUT_UNVERIFIED = (
+        "Full Studio cannot verify a native session terminal on the original "
+        "stopped workspace. Use --send-only for reviewed text Send or "
+        "--read-only for browsing."
+    )
     SEND_REVIEW_UNVERIFIED = "Studio did not receive an exact foreground Send review."
     ENGINE_UNVERIFIED = "Studio could not verify a pinned local rootless Podman engine."
     INIT_UNVERIFIED = "Studio could not qualify the original host's catatonit helper."
@@ -205,10 +209,11 @@ def _require(ok):
 
 
 def _production_input_verified(box, path, data, selected_root):
-    # The write-capable prepared pair enables real Send on the selected root.
-    # The no-provider overlay and disposable fixture grant are not evidence
-    # for production input. Replace this refusal only with a reviewed
-    # production admission contract, never a launch flag or an observer.
+    # Full workspace Studio requires a terminal on the original owner.
+    # The existing-only broker cannot start a PTY; stock 2.4.1 forgets the
+    # current PTY on restart. Even a live shell would fail the prepared
+    # history verifier's exclusive guest-process check. Keep full mode
+    # closed; the separately reviewed Send-only owner needs neither.
     return False
 
 
@@ -227,7 +232,7 @@ def _review_native_send(terminal, data, selected_root):
         f"Workspace: {data['id']}\n"
         f"Project: {data['project']!a}\n"
         f"Native root: {selected_root}\n"
-        "OpenCode uses the provider already configured in this workspace.\n"
+        "Use the provider and default-variant model already selected in this workspace.\n"
         "Enter only IDs, never a key or configuration. Enter alone declines.\n"
         "Type SEND <root> <provider-id> <model-id>: ",
         deadline=deadline,

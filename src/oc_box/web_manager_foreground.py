@@ -282,6 +282,18 @@ class _ForegroundLaunch:
             or not coordinator.start()
         ):
             return Outcome.REFUSED
+        if self._send_only_chat and not self.transport.reviewed_send_ready():
+            # Start the original census so this no-invitation outcome can
+            # use the ordinary verified drain and workspace-only close.
+            try:
+                terminal.write(
+                    "\nStudio could not verify the selected session's saved model "
+                    "and reviewed provider in the original OpenCode workspace.\n",
+                    deadline=min(self.state._expires, monotonic() + 3),
+                )
+            except (OSError, termios.error):
+                pass  # The refusal can still drain after terminal loss.
+            return Outcome.NOT_APPROVED
         invite = self.state.take_invitation()
         if invite is None:
             return Outcome.REFUSED
