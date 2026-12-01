@@ -1,7 +1,6 @@
 """Private stop intent and bounded admission, independent of lifecycle locks.
 
-Only an owning launch or explicit stop may call :func:`capture` or
-:func:`request_stop`: these are the only initializers. A stop publishes its new
+Only an owning launch or explicit stop may initialize control. A stop publishes its new
 opaque token *before* its caller waits for :func:`admission`. An admission holder
 can safely call either marker operation: the short marker-writer lock is distinct
 and no marker operation acquires admission. Readers never create or repair state.
@@ -51,6 +50,7 @@ _CATEGORIES = frozenset(
         "unsafe-control",
         "invalid-marker",
         "incomplete-control",
+        "stop-requested",
         "uncertain-control",
         "control-timeout",
         "control-unavailable",
@@ -447,6 +447,41 @@ def capture(path):
         with _writer(directory):
             _validate_locks(directory)
             return _certain(_read_marker(directory))
+
+
+def observe(path):
+    """Observe a certain stop baseline or positive absence, with no writes."""
+    with _errors():
+        try:
+            with _control(path, create=False) as (directory, _):
+                _validate_locks(directory)
+                return _certain(_read_marker(directory))
+        except ControlError as exc:
+            if exc.category != "missing-control":
+                raise
+            return None
+
+
+def capture_reviewed(path, observed):
+    """Admit an accepted optional transition only under the reviewed token.
+
+    An absent baseline may initialize control only after the user accepted.
+    Stop-intent publication shares the gate, so initial creation by a racing
+    explicit stop is not silently adopted as approval.
+    """
+    if observed is not None and (
+        type(observed) is not str or _TOKEN.fullmatch(observed) is None
+    ):
+        raise ControlError("invalid-baseline")
+    with retirement_gate(path), _errors():
+        if observe(path) != observed:
+            raise ControlError("stop-requested")
+        if observed is not None:
+            return observed
+        with _control(path, create=True) as (directory, created):
+            if not created:
+                raise ControlError("stop-requested")
+            return _initialize(directory)
 
 
 def request_stop(path):

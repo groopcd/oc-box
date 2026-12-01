@@ -3,6 +3,7 @@
 Standard-library HTTP/WebSocket transport. Service credentials arrive in the
 client environment only and are cleared before shell creation (which uses the
 server's environment). Ctrl-] detaches without removing the persistent terminal.
+The host launcher may opt into selecting only the session's current running PTY.
 """
 
 import base64
@@ -19,9 +20,19 @@ import termios
 import time
 import tty
 from urllib.parse import quote, urlencode, urlparse
-from urllib.request import Request, build_opener, ProxyHandler
+from urllib.request import HTTPRedirectHandler, Request, build_opener, ProxyHandler
 
 MAX_FRAME = 16 * 1024 * 1024
+EXISTING_ONLY_ARGUMENT = (
+    "existing-only"  # Internal helper protocol, not an oc-box CLI option.
+)
+RESIDENT_ARGUMENT = "resident-existing-pty"  # Internal private Studio helper.
+_RESIDENT_VERSION = "2.4.1"
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class WebSocket:
@@ -155,17 +166,36 @@ def terminal_size():
         return 80, 24
 
 
-def choose_terminal(request, session, cwd):
-    terminals = request("GET", "/api/experimental/session/" + session + "/terminal")[
-        "data"
-    ]
+def choose_terminal(request, session, cwd, *, existing_only: bool = False):
+    if type(existing_only) is not bool:
+        raise ValueError("Invalid native session terminal mode.")
+    base = "/api/experimental/session/" + session + "/terminal"
+    response = request("GET", base)
+    if existing_only:
+        terminals = response.get("data") if isinstance(response, dict) else None
+        read = request("GET", base + "/read")
+        current = read.get("data") if isinstance(read, dict) else None
+        ident = current.get("ptyID") if isinstance(current, dict) else None
+        if (
+            not isinstance(terminals, list)
+            or not isinstance(ident, str)
+            or not re.fullmatch(r"pty[A-Za-z0-9_-]{1,200}", ident)
+        ):
+            raise ValueError("Current session terminal is unavailable.")
+        matches = [
+            item
+            for item in terminals
+            if isinstance(item, dict) and item.get("id") == ident
+        ]
+        if len(matches) != 1 or matches[0].get("status") != "running":
+            raise ValueError("Current session terminal is unavailable.")
+        return matches[0]
+    terminals = response["data"]
     running = [
         terminal for terminal in terminals if terminal.get("status") == "running"
     ]
     if running:
-        current = request(
-            "GET", "/api/experimental/session/" + session + "/terminal/read"
-        )["data"]
+        current = request("GET", base + "/read")["data"]
         return next(
             (
                 terminal
@@ -177,7 +207,7 @@ def choose_terminal(request, session, cwd):
     cols, rows = terminal_size()
     return request(
         "POST",
-        "/api/experimental/session/" + session + "/terminal",
+        base,
         {
             "args": [],
             "cwd": cwd,
@@ -188,7 +218,36 @@ def choose_terminal(request, session, cwd):
     )["data"]
 
 
-def run(address, session, cwd):
+def _resident_pty(info, pty_id, session_id, cwd):
+    """Pin the running process behind the reviewed native PTY."""
+    if (
+        type(info) is not dict
+        or info.get("id") != pty_id
+        or info.get("sessionID") != session_id
+        or info.get("cwd") != cwd
+        or info.get("status") != "running"
+        or type(pid := info.get("pid")) is not int
+        or not 0 < pid <= 2**31 - 1
+    ):
+        raise ValueError("Reviewed persistent terminal changed.")
+    return pid
+
+
+def run(address, session, cwd, *, existing_only: bool = False, resident=None):
+    if resident is not None and (
+        not existing_only
+        or type(resident) is not tuple
+        or len(resident) not in (3, 4)
+        or not re.fullmatch(r"pty[A-Za-z0-9_-]{1,200}", resident[0])
+        or type(resident[1]) is not int
+        or not 0 < resident[1] <= 2**31 - 1
+        or not re.fullmatch(r"[A-Za-z0-9_-]{24}", resident[2])
+        or (
+            len(resident) == 4
+            and (type(resident[3]) is not int or not 0 < resident[3] <= 2**31 - 1)
+        )
+    ):
+        raise ValueError("Invalid reviewed resident terminal identity.")
     parsed = urlparse(address)
     if (
         parsed.scheme != "http"
@@ -208,7 +267,9 @@ def run(address, session, cwd):
             ("opencode:" + os.environ.pop("OPENCODE_PASSWORD")).encode()
         ).decode()
     )
-    opener = build_opener(ProxyHandler({}))
+    opener = build_opener(
+        ProxyHandler({}), *([_NoRedirect()] if resident is not None else [])
+    )
 
     def request(method, path, data=None):
         req = Request(
@@ -221,6 +282,11 @@ def run(address, session, cwd):
             },
         )
         with opener.open(req, timeout=15) as response:
+            if resident is not None:
+                body = response.read(MAX_FRAME + 1)
+                if not 0 < len(body) <= MAX_FRAME:
+                    raise ValueError("Reviewed terminal response unavailable.")
+                return json.loads(body)
             return json.load(response)
 
     info = request("GET", "/api/info")
@@ -228,18 +294,50 @@ def run(address, session, cwd):
         raise ValueError(
             "This OpenCode service does not support session shell terminals."
         )
-    terminal = choose_terminal(request, session, cwd)
+    if resident is not None:
+        expected_pty, expected_pid, attachment = resident[:3]
+        if (
+            info.get("version") != _RESIDENT_VERSION
+            or type(info.get("pid")) is not int
+            or info["pid"] != expected_pid
+            or info.get("urls") != [address]
+            or info.get("capabilities") != {"persistentPty": True}
+            or info["capabilities"]["persistentPty"] is not True
+        ):
+            raise ValueError("Original resident terminal service unavailable.")
+        details = request("GET", "/api/session/" + session)
+        details = details.get("data", details) if type(details) is dict else None
+        if (
+            type(details) is not dict
+            or details.get("id") != session
+            or details.get("location") != {"directory": cwd}
+        ):
+            raise ValueError("Reviewed terminal session unavailable.")
+    terminal = choose_terminal(request, session, cwd, existing_only=existing_only)
+    if resident is not None:
+        pty_pid = _resident_pty(terminal, expected_pty, session, cwd)
+        if len(resident) == 4 and pty_pid != resident[3]:
+            raise ValueError("Reviewed persistent terminal changed.")
+    # This is an observation, not an atomic native admission. Use only its
+    # exact PTY ID from here on, even if it disappears before connection.
     ident = quote(terminal["id"], safe="")
     snapshot = request(
         "GET", "/api/experimental/persistent-pty/" + ident + "/snapshot"
     )["data"]
-    attachment = base64.urlsafe_b64encode(os.urandom(18)).decode().rstrip("=")
+    if resident is None:
+        attachment = base64.urlsafe_b64encode(os.urandom(18)).decode().rstrip("=")
+    elif type(snapshot) is not dict or (
+        _resident_pty(snapshot.get("info"), expected_pty, session, cwd) != pty_pid
+    ):
+        raise ValueError("Reviewed persistent terminal changed.")
     query = urlencode(
         {
             "cursor": snapshot["info"]["output"]["tail"],
             "role": "controller",
             "attachment_id": attachment,
-            "takeover": "true",
+            # A Studio review authorizes one new attachment, not evicting an
+            # existing native controller. Keep ordinary terminals unchanged.
+            "takeover": "true" if resident is None else "false",
             "input_protocol": "1",
         }
     )
@@ -251,6 +349,7 @@ def run(address, session, cwd):
     previous = None
     resized = True
     ready = False
+    attached = False
     controlling = False
     code = 0
 
@@ -268,7 +367,8 @@ def run(address, session, cwd):
         handler = signal.signal(signal.SIGWINCH, resize)
         if previous:
             tty.setraw(sys.stdin.fileno())
-        output(base64.b64decode(snapshot["checkpoint"]))
+        if resident is None:
+            output(base64.b64decode(snapshot["checkpoint"]))
         deadline = time.monotonic() + 30
         while True:
             if not ready and time.monotonic() >= deadline:
@@ -284,15 +384,37 @@ def run(address, session, cwd):
                         )
                     return code
                 if opcode == 2:
+                    if resident is not None and not attached:
+                        raise ValueError("Reviewed terminal control unavailable.")
                     output(payload)
                     continue
                 event = json.loads(payload)
+                if resident is not None and (
+                    type(event) is not dict
+                    or (not attached and event.get("type") != "attached")
+                ):
+                    raise ValueError("Reviewed terminal control unavailable.")
                 if event.get("type") == "attached":
                     if event.get("inputProtocol") != 1:
                         raise ValueError(
                             "Unsupported persistent terminal input protocol."
                         )
                     controlling = event.get("role") == "controller"
+                    if resident is not None:
+                        if (
+                            attached
+                            or not controlling
+                            or event.get("attachmentID") != attachment
+                            or type(event.get("inputProtocol")) is not int
+                        ):
+                            raise ValueError("Reviewed terminal control unavailable.")
+                        if (
+                            _resident_pty(event.get("info"), expected_pty, session, cwd)
+                            != pty_pid
+                        ):
+                            raise ValueError("Reviewed persistent terminal changed.")
+                        output(base64.b64decode(snapshot["checkpoint"], validate=True))
+                    attached = True
                 elif event.get("type") == "controller_changed":
                     controlling = event.get("attachmentID") == attachment
                     if controlling:
@@ -303,6 +425,8 @@ def run(address, session, cwd):
                     output(base64.b64decode(event["checkpoint"]))
                 elif event.get("type") == "exited":
                     code = event.get("exitCode") or 0
+                if resident is not None and not controlling:
+                    raise ValueError("Reviewed terminal control unavailable.")
             cols, rows = terminal_size()
             if ready and controlling and resized:
                 websocket.send(struct.pack("!BHH", 0, cols, rows))
@@ -319,7 +443,8 @@ def run(address, session, cwd):
                 if not content or b"\x1d" in content:
                     # Detach, preserving the shell and its state in OpenCode.
                     return 0
-                websocket.send(struct.pack("!BHH", 1, cols, rows) + content)
+                if resident is None or controlling:
+                    websocket.send(struct.pack("!BHH", 1, cols, rows) + content)
     finally:
         websocket.close()
         if handler is not None:
@@ -328,9 +453,33 @@ def run(address, session, cwd):
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, previous)
 
 
+def _main(arguments):
+    if len(arguments) == 3:
+        return run(*arguments)
+    if len(arguments) == 4 and arguments[3] == EXISTING_ONLY_ARGUMENT:
+        return run(*arguments[:3], existing_only=True)
+    if (
+        len(arguments) in (7, 8)
+        and arguments[3] == RESIDENT_ARGUMENT
+        and re.fullmatch(r"[1-9][0-9]{0,9}", arguments[5])
+        and (len(arguments) == 7 or re.fullmatch(r"[1-9][0-9]{0,9}", arguments[7]))
+    ):
+        return run(
+            *arguments[:3],
+            existing_only=True,
+            resident=(
+                arguments[4],
+                int(arguments[5]),
+                arguments[6],
+                *map(int, arguments[7:]),
+            ),
+        )
+    raise ValueError("Invalid native session terminal arguments.")
+
+
 if __name__ == "__main__":
     try:
-        sys.exit(run(*sys.argv[1:]))
+        sys.exit(_main(sys.argv[1:]))
     except (OSError, ValueError, KeyError):
         print(
             "oc-box: Native session terminal connection failed; private response data was not logged.",

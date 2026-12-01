@@ -13,8 +13,9 @@ import threading
 import time
 
 if __package__:
-    from . import status_report, workspace_service
+    from . import session_terminal, status_report, workspace_service
 else:
+    import session_terminal
     import status_report
     import workspace_service
 
@@ -37,6 +38,7 @@ TERMINAL_REFUSALS = {
     "invalid-session": "The requested session ID is invalid.",
     "session-unavailable": "The private service could not return the requested session. For an old owner-selected session, choose an existing live workspace source instead.",
     "session-scope": "The requested session does not belong to this workspace's internal project directory.",
+    "invalid-mode": "The terminal attachment mode is invalid.",
     "client-build": "The native terminal helper could not be prepared. Check that the dashboard checkout/installation is complete.",
     "client-launch": "The local native terminal client could not start. No maintenance shell or owning launch was attempted.",
 }
@@ -154,6 +156,8 @@ class TerminalHandle:
     environment: dict = field(repr=False)
     close: object = field(repr=False)
     session_id: str = ""
+    existing_only: bool = False
+    spawn_guard: object = field(default=None, repr=False)
 
 
 @dataclass
@@ -470,8 +474,20 @@ class DashboardBackend:
                 "Live workspace API unavailable; no workspace was started."
             ) from None
 
-    def terminal(self, workspace, session=None):
-        """Explicit attach/takeover. The caller owns and must close the lease."""
+    def terminal(self, workspace, session=None, *, existing_only: bool = False):
+        """Explicit takeover. Existing-only requires an exact supplied session.
+
+        The caller owns and must close the lease. A handle describes how to
+        launch the client, not native terminal/controller readiness.
+        """
+        if type(existing_only) is not bool:
+            raise TerminalAttachmentError("invalid-mode")
+        if existing_only and (
+            not isinstance(session, str)
+            or len(session) > 203
+            or not self.box.valid_session_id(session)
+        ):
+            raise TerminalAttachmentError("invalid-session")
         try:
             path, data = self.selected(workspace)
         except DashboardError:
@@ -501,18 +517,21 @@ class DashboardBackend:
             ) != self.box.container_project(data):
                 raise TerminalAttachmentError("session-scope")
             stage = "client"
+            arguments = [
+                "python3",
+                "-c",
+                (self.box.PACKAGE / "session_terminal.py").read_text(),
+                connection["url"],
+                target,
+                self.box.container_project(data),
+            ]
+            if existing_only:
+                arguments.append(session_terminal.EXISTING_ONLY_ARGUMENT)
             command = workspace_service.client_command(
                 self.box,
                 data,
                 connection,
-                [
-                    "python3",
-                    "-c",
-                    (self.box.PACKAGE / "session_terminal.py").read_text(),
-                    connection["url"],
-                    target,
-                    self.box.container_project(data),
-                ],
+                arguments,
                 force_tty=True,
             )
             return TerminalHandle(
@@ -520,6 +539,7 @@ class DashboardBackend:
                 command.environment,
                 lambda: lease.__exit__(None, None, None),
                 target,
+                existing_only=existing_only,
             )
         except BaseException as error:
             if entered:

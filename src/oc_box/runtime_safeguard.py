@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import Callable
 
 if __package__:
     from . import (
@@ -405,7 +406,11 @@ def _inspect(
         staged = entrypoint_migration.RETIRE in data
         prefix = (
             ("--remote=false",)
-            if staged or saved or engine_env is not None or home_review is not None
+            if staged
+            or saved
+            or engine_env is not None
+            or home_review is not None
+            or reviewed_engine() is not None
             else ()
         )
         check = "container-inspection"
@@ -669,6 +674,7 @@ class Admission:
     launching: bool = True
     engine_env: dict | None = None
     require_current_start_token: bool = False
+    owning_engine: ReviewedEngine | None = None
 
     def _engine_options(self):
         return {"env": self.engine_env} if self.engine_env is not None else {}
@@ -771,7 +777,12 @@ class Admission:
         try:
             staged = entrypoint_migration.RETIRE in data
             saved = guarded_devices.paths(data)
-            local = staged or bool(saved) or self.engine_env is not None
+            local = (
+                staged
+                or bool(saved)
+                or self.engine_env is not None
+                or self.owning_engine is not None
+            )
             prefix = ("--remote=false",) if local else ()
             engine_options = self._engine_options()
             mount_env = (
@@ -945,6 +956,69 @@ def current():
     return _ACTIVE.get()
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class ReviewedEngine:
+    """Keep the one Studio conversion's providerless local Podman binding."""
+
+    environment: tuple[tuple[str, str], ...]
+    executable: Callable[[], tuple[str, str]]
+    store: tuple[tuple[Path, int, int], ...]
+
+    def prefix(self, box):
+        try:
+            path, local = self.executable()
+            if local != "--remote=false" or not path.startswith("/proc/"):
+                raise ValueError
+            for root, device, inode in self.store:
+                row = root.lstat()
+                if (
+                    root.resolve(strict=True) != root
+                    or not stat.S_ISDIR(row.st_mode)
+                    or row.st_uid != os.getuid()
+                    or (row.st_dev, row.st_ino) != (device, inode)
+                ):
+                    raise ValueError
+            graph, runtime, volume = (row[0] for row in self.store)
+        except (OSError, ValueError):
+            raise box.BoxError(
+                "The reviewed local Podman executable or store changed."
+            ) from None
+        return (
+            path,
+            local,
+            f"--root={graph}",
+            f"--runroot={runtime}",
+            f"--volumepath={volume}",
+        )
+
+    def command(self, box, argv):
+        start = 2 if argv[1:2] == ["--remote=false"] else 1
+        return [*self.prefix(box), *argv[start:]]
+
+
+_REVIEWED_ENGINE = ContextVar("oc_box_reviewed_conversion_engine", default=None)
+
+
+def reviewed_engine():
+    scope = current()
+    if scope is not None:
+        return getattr(scope, "owning_engine", None)
+    return _REVIEWED_ENGINE.get()
+
+
+@contextlib.contextmanager
+def reviewed_engine_scope(engine):
+    """Borrow only the engine, not the owning admission or its credentials."""
+    if engine is None:
+        yield
+        return
+    token = _REVIEWED_ENGINE.set(engine)
+    try:
+        yield
+    finally:
+        _REVIEWED_ENGINE.reset(token)
+
+
 def private_python(arguments):
     """Pin launcher-authored Python snippets without changing native tool PATH."""
     if not arguments or arguments[0] != "python3":
@@ -1017,13 +1091,45 @@ def bind_client(box, path, data, connection, *, engine_env=None):
 
 @contextlib.contextmanager
 def admit(
-    box, path, data, args, previous, *, prepare_replacement=None, engine_env=None
+    box,
+    path,
+    data,
+    args,
+    previous,
+    *,
+    prepare_replacement=None,
+    engine_env=None,
+    studio_review=None,
 ):
     """Run before the vault/readiness path; the caller holds the workspace lock."""
     command = args.command
     requested = getattr(args, "convert_legacy_container", False)
     rebuild = getattr(args, "rebuild_legacy_container", False)
     pending = entrypoint_migration.FIELD in data
+    if entrypoint_migration.graceful_pending(data):
+        raise box.BoxError(entrypoint_migration.GRACEFUL_PENDING)
+    if studio_review is not None and (
+        type(studio_review) is not entrypoint_migration.GracefulReview
+        or studio_review._attempt.box is not box
+        or studio_review._attempt.path != path
+        or studio_review._attempt.data is not data
+        or command != "start"
+        or requested
+        or rebuild
+        or previous is not None
+        or entrypoint_migration.durable_registry(data)
+        or data.get("opencode_version") != "2.4.1"
+        or not isinstance(engine_env, dict)
+    ):
+        raise box.BoxError(entrypoint_migration.REFUSED)
+    owning_engine = None
+    if studio_review is not None:
+        owning_engine = getattr(studio_review._attempt.graceful, "owning_engine", None)
+        if (
+            type(owning_engine) is not ReviewedEngine
+            or dict(owning_engine.environment) != engine_env
+        ):
+            raise box.BoxError(entrypoint_migration.REFUSED)
     retirement_env = None
     if entrypoint_migration.RETIRE in data:
         entrypoint_migration.retirement_target(box, data)
@@ -1106,7 +1212,10 @@ def admit(
             else entrypoint_migration.engine_environment(box)
         )
     source_id = None
-    if pending:
+    if studio_review is not None:
+        source_id = studio_review.container_id
+        resources = None
+    elif pending:
         resources = None
     else:
         try:
@@ -1164,7 +1273,13 @@ def admit(
             "Runtime safeguard resource identity changed; no new startup was admitted."
         )
     try:
-        token = workspace_control.capture(path)
+        token = (
+            entrypoint_migration.accept_graceful(studio_review)
+            if studio_review is not None
+            else workspace_control.capture(path)
+        )
+    except entrypoint_migration.Unverified:
+        raise box.BoxError(entrypoint_migration.REFUSED) from None
     except workspace_control.ControlError as exc:
         if exc.category == "uncertain-control":
             raise box.BoxError(
@@ -1175,7 +1290,8 @@ def admit(
     if converting:
         if saved and "CONTAINERS_CONF_OVERRIDE" in retirement_env:
             raise box.BoxError(str(guarded_devices.DeviceError("override")))
-        entrypoint_migration.consent(box, args, data)
+        if studio_review is None:
+            entrypoint_migration.consent(box, args, data)
     with pinned_host(box) as host:
         version = _host_release(box, host)
         if getattr(args, "_opencode_release", version) != version:
@@ -1183,7 +1299,11 @@ def admit(
                 "The host OpenCode changed while selecting the guarded runtime."
             )
         key = release_key(version)
-        if key is None or key < release_key(baseline):
+        if (
+            key is None
+            or key < release_key(baseline)
+            or (studio_review is not None and version != "2.4.1")
+        ):
             raise box.BoxError(
                 f"The guarded workspace will not launch below or outside its admitted OpenCode 2.x runtime ({baseline}). "
                 "Changing executables does not roll back state."
@@ -1239,12 +1359,32 @@ def admit(
             prepare_replacement()
             box.check_guarded_exec_environment(data, retirement_env)
             host.command(box)
-            entrypoint_migration.convert(
-                box, path, data, token, source_id, rebuild=rebuild, env=retirement_env
-            )
-            resources = _inspect(
-                box, path, data, running=False, engine_env=retirement_env
-            )
+            if studio_review is None:
+                entrypoint_migration.convert(
+                    box,
+                    path,
+                    data,
+                    token,
+                    source_id,
+                    rebuild=rebuild,
+                    env=retirement_env,
+                )
+            else:
+                attempt = studio_review._attempt
+                entrypoint_migration.convert(
+                    box,
+                    path,
+                    data,
+                    token,
+                    source_id,
+                    graceful=attempt.graceful,
+                    deadline=attempt.deadline,
+                    review=studio_review,
+                )
+            with reviewed_engine_scope(owning_engine):
+                resources = _inspect(
+                    box, path, data, running=False, engine_env=retirement_env
+                )
         record = (
             previous
             if not transition
@@ -1265,6 +1405,7 @@ def admit(
             token,
             not record.ready,
             engine_env=retirement_env,
+            owning_engine=owning_engine,
         )
         scope._unchanged(box)
         args._opencode_release = version

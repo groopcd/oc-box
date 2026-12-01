@@ -1333,10 +1333,75 @@ class OperationTests(unittest.TestCase):
                 self.assertEqual(restore.call_count, int(imported))
                 if imported:
                     self.assertIs(restore.call_args.args[1], restore_plan)
-                self.assertEqual(
-                    prepare.call_args.args[1:], (str(self.output), str(self.project))
+                prepare.assert_called_once_with(
+                    ANY,
+                    str(self.output),
+                    str(self.project),
+                    identities=request["identities"],
+                    reviewed_parent=request["bindings"]["backup_parent"],
+                    reviewed_file=request["bindings"]["backup_file"],
                 )
                 restore_plan.close.assert_called_once()
+                connection.close.assert_called_once()
+
+    def test_session_restore_refuses_archive_substitution_after_child_recheck(self):
+        from oc_box import backup_crypto, session_backups
+
+        entries = ("key.age", "manifest.age", "sessions.age")
+        for change in ("parent", "file"):
+            with self.subTest(change=change):
+                parent = self.root / change
+                parent.mkdir()
+                archive = self.archive(parent / "synthetic.ocsession", names=entries)
+                plan = self.controller.prepare(
+                    "session-restore",
+                    backup=archive,
+                    origin="host",
+                    store="/synthetic/native.db",
+                    destination=self.project,
+                )
+                request = self.controller.confirm(plan, "")
+                connection = SimpleNamespace(
+                    origin="host",
+                    store="/synthetic/native.db",
+                    close=Mock(),
+                    ownership=Mock(),
+                    request=lambda *args: {"data": [], "cursor": {"next": None}},
+                )
+
+                def connect(_workspace):
+                    # Swap the target after child revalidation, before the read.
+                    if change == "parent":
+                        parent.rename(parent.with_name("previous-parent"))
+                        parent.mkdir()
+                    else:
+                        archive.rename(archive.with_name("previous.ocsession"))
+                        self.archive(archive, names=entries)
+                    return connection
+
+                backend = SimpleNamespace(
+                    session_connection=connect, associations=Mock(return_value=[])
+                )
+                interaction = Mock()
+                with (
+                    patch.object(operations, "_OperationBackend", return_value=backend),
+                    patch.object(
+                        session_backups,
+                        "_unpack",
+                        side_effect=AssertionError("unexpected ciphertext read"),
+                    ) as unpack,
+                    patch.object(backup_crypto, "tools") as tools,
+                    patch.object(backup_crypto, "load_key") as unlock,
+                    patch.object(session_backups, "restore") as restore,
+                    self.assertRaises(session_backups.SessionBackupError) as caught,
+                ):
+                    operations.execute(box, request, interaction=interaction)
+                self.assertEqual(caught.exception.reason, "selection-changed")
+                unpack.assert_not_called()
+                tools.assert_not_called()
+                unlock.assert_not_called()
+                interaction.review.assert_not_called()
+                restore.assert_not_called()
                 connection.close.assert_called_once()
 
     def test_partial_session_restore_reports_only_fresh_recovery_ids(self):

@@ -126,7 +126,9 @@ function offerGuest(root) {
       const response = await fetch(url, {
         method: "POST", body: challenge, headers: { "Content-Type": "text/plain" },
         mode: "same-origin", credentials: "same-origin", cache: "no-store",
-        redirect: "error", referrerPolicy: "no-referrer", signal: abort.signal,
+        // Firefox turns Origin into null for a same-origin POST under
+        // no-referrer. Send only this origin, never the path or a credential.
+        redirect: "error", referrerPolicy: "origin", signal: abort.signal,
       });
       if (response.status !== 200) throw new TypeError();
       const grant = await readStudioJSON(response, url, "application/json", 128, current);

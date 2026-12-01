@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish an existing GitHub release to PyPI (false runs release preflight only)
+        description: Publish an existing GitHub release to PyPI (required for Studio; false runs preflight)
         type: boolean
         default: false
       release_tag:
@@ -39,6 +39,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       commit: ${{ steps.resolve.outputs.commit }}
+      route: ${{ steps.resolve.outputs.route }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -59,6 +60,7 @@ jobs:
           fi
           [[ "$EVENT_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$EVENT_SHA"
+          policy=$(python3 -B tools/check_release.py --policy)
           if [[ -n "$RELEASE_TAG" || "$PUBLISH_REQUESTED" == true ]]; then
             [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.dev0)?$ ]]
             test "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" = "$EVENT_SHA"
@@ -68,27 +70,41 @@ jobs:
               test "$EVENT_REF" = "refs/heads/$branch"
             fi
           fi
+          route=preflight
+          if [[ "$PUBLISH_REQUESTED" == true ]]; then
+            route="$policy"
+            if [[ "$policy" == studio && "$EVENT" == release ]]; then
+              route=hold
+              printf '%s\n' 'Studio requires manual publication from the matching channel.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
           printf 'commit=%s\n' "$EVENT_SHA" >> "$GITHUB_OUTPUT"
+          printf 'route=%s\n' "$route" >> "$GITHUB_OUTPUT"
           printf 'Candidate: `%s`\n' "$EVENT_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   source:
     needs: candidate
+    if: needs.candidate.outputs.route != 'hold'
     uses: ./.github/workflows/ci.yml
 
   distros:
     needs: candidate
+    if: needs.candidate.outputs.route != 'hold'
     uses: ./.github/workflows/distros.yml
 
   codeql:
     needs: candidate
+    if: needs.candidate.outputs.route != 'hold'
     uses: ./.github/workflows/security-codeql.yml
 
   build:
     needs: candidate
+    if: needs.candidate.outputs.route != 'hold'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
       publish_validated: ${{ steps.artifacts.outputs.publish_validated }}
+      studio_approval_sha256: ${{ steps.artifacts.outputs.studio_approval_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -121,7 +137,7 @@ jobs:
       - name: Validate source and release version
         id: release
         env:
-          PUBLISH_REQUESTED: ${{ github.event_name == 'release' || inputs.publish }}
+          PUBLISH_REQUESTED: ${{ needs.candidate.outputs.route == 'legacy' || needs.candidate.outputs.route == 'studio' }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -146,26 +162,44 @@ jobs:
       - name: Run source regression tests
         run: '"$RUNNER_TEMP/oc-box-build/bin/python" -B -m unittest discover -s tests -v'
       - name: Build wheel and source distribution
+        if: needs.candidate.outputs.route != 'studio'
+        run: '"$RUNNER_TEMP/oc-box-build/bin/python" -m build --no-isolation'
+      - name: Stage the accepted immutable Studio package assets
+        if: needs.candidate.outputs.route == 'studio'
+        env:
+          STUDIO_RELEASE_APPROVAL: ${{ vars.STUDIO_RELEASE_APPROVAL }}
         run: |
-          "$RUNNER_TEMP/oc-box-build/bin/python" -m build --no-isolation
-          "$RUNNER_TEMP/oc-box-build/bin/python" -m twine check dist/*
+          python -B tools/studio_release.py dist --identity "$RUNNER_TEMP/oc-box-validated-identity.json" \
+            stage --release-json "$RUNNER_TEMP/oc-box-release.json"
+      - name: Check distribution metadata with Twine
+        run: '"$RUNNER_TEMP/oc-box-build/bin/python" -m twine check dist/*'
       - name: Verify isolated package installation and resources
         run: python tools/check_package.py dist --with-vault --with-tui
       - name: Revalidate clean source and bind exact release artifacts
         id: artifacts
         env:
-          PUBLISH_REQUESTED: ${{ github.event_name == 'release' || inputs.publish }}
+          ROUTE: ${{ needs.candidate.outputs.route }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
           GH_TOKEN: ${{ github.token }}
+          STUDIO_RELEASE_APPROVAL: ${{ vars.STUDIO_RELEASE_APPROVAL }}
         run: |
           args=(dist --identity "$RUNNER_TEMP/oc-box-validated-identity.json")
-          if [[ "$PUBLISH_REQUESTED" == true ]]; then
+          if [[ "$ROUTE" == legacy || "$ROUTE" == studio ]]; then
             gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
               > "$RUNNER_TEMP/oc-box-release-final.json"
-            args+=(--release-json "$RUNNER_TEMP/oc-box-release-final.json")
           fi
-          python tools/check_release_artifacts.py "${args[@]}"
-          if [[ "$PUBLISH_REQUESTED" == true ]]; then
+          if [[ "$ROUTE" == studio ]]; then
+            approval=$(env -u GH_TOKEN python -B tools/studio_release.py "${args[@]}" \
+              bundle --release-json "$RUNNER_TEMP/oc-box-release-final.json")
+            [[ "$approval" =~ ^[0-9a-f]{64}$ ]]
+            printf 'studio_approval_sha256=%s\n' "$approval" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "$ROUTE" == legacy ]]; then
+              args+=(--release-json "$RUNNER_TEMP/oc-box-release-final.json")
+            fi
+            python tools/check_release_artifacts.py "${args[@]}"
+          fi
+          if [[ "$ROUTE" == legacy || "$ROUTE" == studio ]]; then
             echo 'publish_validated=true' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -182,7 +216,8 @@ jobs:
   publish:
     if: >-
       success() &&
-      (github.event_name == 'release' || inputs.publish) &&
+      (needs.candidate.outputs.route == 'legacy' ||
+       (needs.candidate.outputs.route == 'studio' && github.event_name == 'workflow_dispatch' && inputs.publish)) &&
       needs.build.outputs.publish_validated == 'true'
     needs: [candidate, source, distros, codeql, build]
     runs-on: ubuntu-latest
@@ -191,6 +226,7 @@ jobs:
       name: pypi
       url: https://pypi.org/project/oc-box/
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -232,6 +268,27 @@ jobs:
           for name in sorted(packages):
               shutil.copyfile(bundle / name, destination / name)
           PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: needs.candidate.outputs.route == 'studio'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: studio-source
+      - name: Recheck the Studio approval and immutable GitHub assets
+        if: needs.candidate.outputs.route == 'studio'
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+          STUDIO_RELEASE_APPROVAL: ${{ vars.STUDIO_RELEASE_APPROVAL }}
+          VERIFIED_STUDIO_APPROVAL_SHA256: ${{ needs.build.outputs.studio_approval_sha256 }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.dev0)?$ ]]
+          gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
+            > "$RUNNER_TEMP/oc-box-studio-release.json"
+          env -u GH_TOKEN python -E -s -B studio-source/tools/studio_release.py --root studio-source \
+            dist --identity release-artifacts/validated-identity.json \
+            recheck --release-json "$RUNNER_TEMP/oc-box-studio-release.json"
       - name: Recheck the live public tag before uploading
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
@@ -257,8 +314,9 @@ jobs:
           packages-dir: dist/
 
   linkedin:
-    needs: [build, publish]
+    needs: [candidate, build, publish]
     if: >-
+      needs.candidate.outputs.route == 'legacy' &&
       !inputs.skip_linkedin &&
       !contains(github.event.release.body || '', '<!-- linkedin:skip -->') &&
       !contains(github.event.release.body || '', '<!-- oc-box: skip-linkedin -->') &&

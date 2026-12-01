@@ -30,13 +30,15 @@ export function createStudioShellView(root, controller) {
       (controller.send !== undefined && typeof controller.send !== "function")) return null;
   const document = root.ownerDocument;
   const window = document.defaultView;
-  const standalone = root.dataset.namedStudio === "" || root.dataset.guestStudio === "";
+  const guest = root.dataset.guestStudio === "";
+  const standalone = root.dataset.namedStudio === "" || guest;
   const shell = standalone ? window?.ocBoxNamedStudioChrome : window?.ocBoxWebShell;
   const chat = root.querySelector(":scope > #workspace-content > #workspace-chat");
   const frame = chat?.querySelector(":scope > #native");
   const center = chat?.querySelector(":scope > #workspace-studio-center");
   const transcriptSlot = center?.querySelector(":scope > #workspace-studio-transcript");
   const composerSlot = center?.querySelector(":scope > #workspace-studio-composer");
+  const actions = chat?.querySelector(":scope > .workspace-chat-head > .workspace-actions");
   if (document.getElementById("web-shell") !== root || !root.isConnected ||
       (standalone ? root.querySelector("iframe") : !frame || shell?.frame !== frame) ||
       shell?.version !== 1 ||
@@ -52,8 +54,28 @@ export function createStudioShellView(root, controller) {
   const nativeLabel = chat.getAttribute("aria-label");
   let binding = null;
   let visible = false;
-  let reading = false;
+  let transcriptReady = false;
+  let reading = null;
   let highestGeneration = -1;
+
+  // Only the iframe-free guest gets this control. It never makes a
+  // selection or grants Send authority, and keeps its DOM identity on refresh.
+  const refreshButton = guest && actions ? document.createElement("button") : null;
+  const refreshStatus = refreshButton && document.createElement("span");
+  if (refreshButton) {
+    refreshButton.type = "button";
+    refreshButton.className = "workspace-action";
+    refreshButton.textContent = "Refresh transcript";
+    refreshButton.setAttribute("aria-controls", transcriptSlot.id);
+    refreshButton.hidden = true;
+    refreshStatus.setAttribute("role", "status");
+    actions.prepend(refreshButton, refreshStatus);
+    refreshButton.addEventListener("click", event => {
+      if (!event.isTrusted || chat.inert) return;
+      const expected = selectedBinding();
+      if (expected !== null) void refresh(expected, true);
+    });
+  }
 
   function current() {
     if (!root.isConnected || (standalone ? window.ocBoxNamedStudioChrome : window.ocBoxWebShell) !== shell ||
@@ -77,7 +99,7 @@ export function createStudioShellView(root, controller) {
   }
 
   function composerSelection() {
-    const expected = visible && selectedBinding();
+    const expected = transcriptReady && selectedBinding();
     return expected?.writable ? expected : null;
   }
 
@@ -88,13 +110,17 @@ export function createStudioShellView(root, controller) {
     if (chat.inert || expected === null || expected.sessionID !== action.sessionID ||
         expected.generation !== action.generation) return "refused";
     return send(action);
-  }) : null;
+  }, { retainUncertainty: guest }) : null;
   mounted.add(root);
 
   function invalidate() {
     if (binding === null) return;
     binding = null; // Revoke the scope before clearing any DOM.
-    visible = false;
+    visible = transcriptReady = false;
+    if (refreshButton) {
+      refreshButton.hidden = true;
+      refreshStatus.textContent = "";
+    }
     center.hidden = true;
     transcript.clear();
     composer?.clear();
@@ -103,11 +129,56 @@ export function createStudioShellView(root, controller) {
     else chat.setAttribute("aria-label", nativeLabel);
   }
 
+  async function sample(ticket) {
+    // Install the serialization token before invoking the controller.
+    const task = Promise.resolve().then(() => pinnedRead(ticket));
+    reading = task;
+    if (refreshButton) refreshButton.disabled = true;
+    let result = null;
+    try { result = await task; }
+    catch { /* Don't display upstream errors. */ }
+    finally {
+      reading = null;
+      if (refreshButton) refreshButton.disabled = false;
+    }
+    return result;
+  }
+
+  function pinnedRead(ticket) {
+    const expected = selectedBinding();
+    if (expected?.sessionID === ticket.sessionID && expected.generation === ticket.generation) {
+      return readTranscript(ticket);
+    }
+    return null;
+  }
+
+  function reveal(expected) {
+    visible = true;
+    if (transcriptReady) composer?.refresh();
+    if (selectedBinding() !== expected) {
+      if (binding === expected) invalidate();
+      return false;
+    }
+    // On the ordinary page the fallback stays mounted with its original attributes.
+    chat.setAttribute(activeAttribute, "");
+    chat.setAttribute("aria-label", "Workspace conversation");
+    center.hidden = false;
+    if (refreshButton) refreshButton.hidden = false;
+    return true;
+  }
+
   async function present() {
     const next = current();
     if (sameSelection(binding, next)) return visible;
     invalidate();
-    if (next === null || reading || next.generation <= highestGeneration) return false;
+    // Abort belongs to the controller. An explicit newer selection must
+    // not be dropped if the previous canceled read is still unwinding.
+    while (reading !== null) {
+      try { await reading; } catch { /* The old observation is discarded. */ }
+      if (!sameSelection(next, current())) return false;
+      if (sameSelection(binding, next)) return visible;
+    }
+    if (next === null || next.generation <= highestGeneration) return false;
     binding = Object.freeze(next);
     highestGeneration = next.generation;
     const ticket = transcript.begin();
@@ -115,52 +186,43 @@ export function createStudioShellView(root, controller) {
       invalidate();
       return false;
     }
-    reading = true;
-    let result = null;
-    try { result = await readTranscript(ticket); }
-    catch { /* Keep fallback; don't display upstream errors. */ }
-    finally { reading = false; }
+    const result = await sample(ticket);
     if (binding !== next) return false;
-    if (!transcript.commit(ticket, result)) {
+    transcriptReady = transcript.commit(ticket, result);
+    if (!transcriptReady && !refreshButton) {
       invalidate();
       return false;
     }
-    visible = true;
-    composer?.refresh();
-    if (selectedBinding() !== next) {
-      if (binding === next) invalidate();
-      return false;
-    }
-    // On the ordinary page the fallback stays mounted with its original attributes.
-    chat.setAttribute(activeAttribute, "");
-    chat.setAttribute("aria-label", "Workspace conversation");
-    center.hidden = false;
-    return true;
+    return reveal(next);
   }
 
-  async function refresh(scope) {
+  async function refresh(scope, explicit = false) {
     if (!visible || reading) return false;
     const expected = selectedBinding();
     if (expected === null || scope?.sessionID !== expected.sessionID ||
         scope.generation !== expected.generation) return false;
-    const ticket = transcript.beginRefresh();
+    const wasReady = transcriptReady;
+    const ticket = wasReady ? transcript.beginRefresh() : transcript.begin();
     if (ticket === null) return false;
-    reading = true;
-    try {
-      let result = null;
-      try { result = await readTranscript(ticket); }
-      catch { /* Keep the last valid transcript for a still-current scope. */ }
-      if (binding !== expected) return false;
-      if (selectedBinding() !== expected) {
-        if (binding === expected) invalidate();
-        return false;
-      }
-      // This never remounts, refreshes or focuses the separate composer.
-      return transcript.commit(ticket, result);
-    } finally {
-      reading = false;
+    if (explicit) refreshStatus.textContent = "Refreshing transcript…";
+    const result = await sample(ticket);
+    if (binding !== expected) return false;
+    if (selectedBinding() !== expected) {
+      if (binding === expected) invalidate();
+      return false;
     }
+    const updated = transcript.commit(ticket, result);
+    if (explicit || refreshStatus?.textContent) {
+      refreshStatus.textContent = updated ? "Transcript refreshed." :
+        wasReady ? "Refresh unconfirmed; showing the previous transcript." : "Transcript unavailable.";
+    }
+    if (updated && !wasReady) {
+      transcriptReady = true;
+      composer?.refresh();
+    }
+    // A repeat observation never refreshes or focuses the separate composer.
+    return updated;
   }
 
-  return Object.freeze({ present, refresh, invalidate });
+  return Object.freeze({ present, refresh: scope => refresh(scope), invalidate });
 }

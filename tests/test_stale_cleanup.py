@@ -192,6 +192,39 @@ class StaleCleanupTests(unittest.TestCase):
     def run_cleanup(self):
         return box.main(["purge", "--cleanup"])
 
+    def test_unresolved_studio_slot_skips_before_engine_and_keeps_registry(self):
+        path, data, _ = self.workspace("managed", missing=True)
+        self.engine.add(data)
+        slot = path.with_name("managed-guest")
+        slot.mkdir(mode=0o700)
+        original = path.read_bytes()
+        self.assertEqual(self.run_cleanup(), 1)
+        self.open_engine.assert_not_called()
+        self.confirm.assert_not_called()
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(slot.iterdir()), [])
+        self.assertFalse(self.archived(path).exists())
+        self.assertIn("Managed Studio custody", self.errors.getvalue())
+
+    def test_studio_release_appearing_after_review_refuses_removal(self):
+        path, data, _ = self.workspace("late-fence", missing=True)
+        self.engine.add(data)
+        pending = path.with_name("managed-guest-release-pending.json")
+
+        def confirm(*_):
+            pending.touch(mode=0o600)
+            return True
+
+        self.confirm.side_effect = confirm
+        self.assertEqual(self.run_cleanup(), 1)
+        self.confirm.assert_called_once()
+        self.assertEqual(self.engine.removals, [])
+        self.assertTrue(path.is_file())
+        self.assertEqual(pending.read_bytes(), b"")
+        self.assertFalse(self.archived(path).exists())
+        self.assertIn("Managed Studio custody", self.errors.getvalue())
+
     def test_batch_removes_only_missing_projects_and_preserves_existing_history(self):
         first, one, project = self.workspace("one", missing=True)
         full = self.engine.add(one)

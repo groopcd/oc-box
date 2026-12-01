@@ -46,23 +46,26 @@ class Page(HTMLParser):
 
 
 class StudioShellMarkupTests(unittest.TestCase):
-    def test_ordinary_native_renderer_bytes_match_before_opt_in(self):
+    def test_ordinary_shell_keeps_one_native_frame_with_the_reviewed_markup(self):
         state = fixture_state()
+        # Pin the intentional browser-local Status follow/Favorites markup.
+        # Native selection, bootstrap state and any attachment add-on remain
+        # independent of the dormant first-party composer/manager paths.
         cases = (
             (
                 None,
                 (),
-                "60ee0c11c8fe340420f837a7b53d9c417e7fd06041639ef7bda9e377a71887e2",
+                "52ef69f0907ee3c3067f33713d702080736f21f8e6f9b16ee716c5e0ddacad88",
             ),
             (
                 state,
                 (),
-                "086fe483f41f0294f5f6975f99333034fded1daeb3b4622b9220ee20e8a49d40",
+                "48d3df4ca7e42546056bd7fafb44e0af6bbd7abc16a6d3665c3802a1911bf125",
             ),
             (
                 state,
                 ("/auth/oc-box-attachments.js",),
-                "deb9510e5103063d60e7c0f0852cb11678d631d0fde49aa4915aff08cd04e069",
+                "741cb02a42e82814f5c54d347d2b9ceab3317864784d5bb5ba3f74b159af2f9f",
             ),
         )
         for selection, addons, expected in cases:
@@ -70,6 +73,16 @@ class StudioShellMarkupTests(unittest.TestCase):
                 ordinary = fixture_document(selection, addons)
                 self.assertEqual(hashlib.sha256(ordinary).hexdigest(), expected)
                 self.assertNotIn(b"workspace-studio-center", ordinary)
+                frames = [
+                    attrs for name, attrs in Page(ordinary).tags if name == "iframe"
+                ]
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(frames[0]["id"], "native")
+                self.assertEqual(
+                    frames[0].get("src"),
+                    None if selection is None else selection["selection"]["route"],
+                )
+                self.assertEqual("hidden" in frames[0], selection is None)
 
     def test_explicit_opt_in_adds_only_inert_mount_markup(self):
         state = fixture_state()

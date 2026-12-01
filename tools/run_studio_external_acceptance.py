@@ -1,0 +1,1245 @@
+#!/usr/bin/env python3
+"""Run one frozen Studio acceptance batch on a disposable external host.
+
+The installed exercise owns all live observations and process custody. This
+runner pins it to the exact candidate and enforces the final verdict. There is
+no preflight-only fallback, browser substitute, publication, or outer VM control.
+"""
+
+import argparse
+import configparser
+from contextlib import nullcontext
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import pwd
+import re
+import resource
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from types import ModuleType
+import zipfile
+
+
+_FORMAT = "oc-box-installed-studio-external-handoff-v3"
+_POLICY = ".github/studio-release-policy"
+_EXERCISE = "tools/exercise_studio_installed_podman.py"
+_FIXTURES = "tools/studio_installed_fixture"
+_PROVIDER_DONORS = (
+    "studio_fixture_provider.py",
+    "studio_guest_provider_driver.py",
+    "studio_guest_provider_producer.py",
+    "studio_prepared_provider_policy.py",
+)
+_MANAGER_ORACLE = "tools/check_studio_manager_browser_acceptance.py"
+_RETAINED_WRAPPER = "src/oc_box/web_studio_installed.py"
+_PREREQUISITE = "preflight_web_studio_guest_podman.py"
+_HISTORY = "test_session_sync_podman.py"
+_CONTRACT = "studio_external_acceptance_contract.py"
+_SECURITY = "check_security_scan.py"
+_SHA = re.compile(r"[a-f0-9]{64}")
+_COMMIT = re.compile(r"[a-f0-9]{40}")
+_MIB = 1024**2
+_ADMISSION_MAX = 128 * 1024
+_BROWSERS = ("brave", "firefox")
+_SCANS = ("actions.sarif", "javascript.sarif", "python.sarif", "pip-audit.json")
+_RUN_SECONDS = 35 * 60
+_CANCEL_SECONDS = 240
+_ENV = {
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+    "LC_ALL": "C.UTF-8",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_OPTIONAL_LOCKS": "0",
+}
+
+
+class Refused(ValueError):
+    """Only fixed phase names are emitted."""
+
+
+def require(condition):
+    if not condition:
+        raise Refused()
+
+
+def source_profile(git, contract):
+    """Derive the evidence profile from the candidate's tracked policy."""
+    entry = git("ls-tree", "HEAD", "--", _POLICY)
+    if not entry:
+        return None
+    revision = "HEAD:" + _POLICY
+    policies = {
+        b"studio-v1\n": None,
+        **{
+            (profile + "\n").encode("ascii"): profile
+            for profile in contract.WORKSPACE_ONLY_FORMATS
+        },
+    }
+    require(
+        entry.startswith(b"100644 blob ")
+        and git("cat-file", "-s", revision)
+        in {f"{len(policy)}\n".encode("ascii") for policy in policies}
+    )
+    policy = git("show", revision)
+    require(policy in policies)
+    return policies[policy]
+
+
+def source_workspace_only(git, contract):
+    """Compatibility entrypoint for an older candidate-pinned exercise."""
+    profile = source_profile(git, contract)
+    require(profile in (None, contract.WORKSPACE_ONLY_PROFILE))
+    return profile is not None
+
+
+def stamp(row):
+    return (
+        row.st_dev,
+        row.st_ino,
+        row.st_uid,
+        row.st_mode,
+        row.st_nlink,
+        row.st_size,
+        row.st_mtime_ns,
+        row.st_ctime_ns,
+    )
+
+
+def read_pin(path, *, maximum, expected=None, copy_to=None, read=False):
+    """Bound and hash regular input bytes, optionally preserving a private copy."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and not info.st_mode & 0o7022
+            and 0 < info.st_size <= maximum
+            and stamp(info) == stamp(path.lstat())
+        )
+        digest = hashlib.sha256()
+        if copy_to is None and read:
+            value = stream.read(info.st_size + 1)
+            require(len(value) == info.st_size)
+            digest.update(value)
+        else:
+            destination = copy_to.open("xb") if copy_to is not None else nullcontext()
+            with destination as target:
+                # The copied bytes, not a later reopen of the input, go to tools.
+                remaining = info.st_size
+                while remaining:
+                    chunk = stream.read(min(_MIB, remaining))
+                    require(chunk)
+                    remaining -= len(chunk)
+                    digest.update(chunk)
+                    if target is not None:
+                        target.write(chunk)
+                require(not stream.read(1))
+            if copy_to is not None:
+                copy_to.chmod(0o500 if info.st_mode & stat.S_IXUSR else 0o400)
+            value = None
+        require(stamp(info) == stamp(os.fstat(stream.fileno())) == stamp(path.lstat()))
+        require(expected is None or digest.hexdigest() == expected)
+        return digest.hexdigest(), value
+
+
+def companion(path, git, runner, *, expected=None):
+    digest, data = read_pin(path, maximum=2 * _MIB, expected=expected, read=True)
+    relative = path.relative_to(runner).as_posix()
+    require(data == git("show", f"HEAD:{relative}"))
+    module = ModuleType("_studio_external_" + path.stem)
+    module.__file__ = str(path)
+    exec(compile(data, str(path), "exec"), module.__dict__)
+    return module, digest
+
+
+def command(argv, env, cwd, *, seconds=20, maximum=64 * 1024, quiet=False):
+    result = subprocess.run(
+        argv,
+        env=env,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL if quiet else subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=seconds,
+        check=False,
+    )
+    require(result.returncode == 0 and (quiet or len(result.stdout) <= maximum))
+    return result.stdout
+
+
+def clean_git(source, expected):
+    def git(*args):
+        return command(
+            [
+                "/usr/bin/git",
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+                source,
+                *args,
+            ],
+            _ENV,
+            "/",
+            maximum=6 * _MIB,
+        )
+
+    require(
+        _COMMIT.fullmatch(expected)
+        and git("rev-parse", "--show-toplevel") == os.fsencode(source) + b"\n"
+        and git("rev-parse", "HEAD") == expected.encode() + b"\n"
+        and git("rev-parse", "--is-shallow-repository") == b"false\n"
+        and not git("status", "--porcelain=v1", "--untracked-files=all")
+        # Hidden skip-worktree and assume-unchanged bits would make the
+        # source test directory disagree with the claimed clean commit.
+        and all(
+            record.startswith(b"H ")
+            for record in filter(None, git("ls-files", "-v", "-z").split(b"\0"))
+        )
+    )
+    return git
+
+
+def source_snapshot(history, git, source, expected):
+    history.git = lambda root, *argv: git(*argv) if root == source else None
+    identity = history.source_snapshot(source, expected)
+    require(
+        not git(
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--",
+            "tests",
+            ".github",
+            "docs",
+            "completions",
+        )
+    )
+    return identity
+
+
+def wheel_members(path, identity, git):
+    """Match shipped package bytes to the clean source and generated identity."""
+    import tomllib  # The external runner requires Python 3.11+.
+
+    data = {
+        "share/man/man1/oc-box.1": "docs/oc-box.1",
+        "share/info/oc-box.info": "docs/oc-box.info",
+        "share/bash-completion/completions/oc-box": "completions/oc-box",
+    }
+    public = identity["version"].split("+", 1)[0]
+    data_prefix = f"oc_box-{public}.data/data/"
+    with zipfile.ZipFile(path) as wheel:
+        index = wheel.infolist()
+        require(0 < len(index) <= 1024 and sum(i.file_size for i in index) <= 48 * _MIB)
+        members, metadata_dirs, installed_data = {}, set(), {}
+        for item in index:
+            name = PurePosixPath(item.filename)
+            kind = stat.S_IFMT(item.external_attr >> 16)
+            require(
+                name.as_posix() == item.filename
+                and len(name.parts) >= 2
+                and not name.is_absolute()
+                and ".." not in name.parts
+                and "\\" not in item.filename
+                and not item.flag_bits & 1
+                and kind in (0, stat.S_IFREG)
+                and item.filename not in members
+            )
+            members[item.filename] = item
+            if item.filename.startswith(data_prefix):
+                installed_name = item.filename.removeprefix(data_prefix)
+                tracked_data = data.get(installed_name)
+                require(tracked_data is not None)
+                content = wheel.read(item)
+                require(content == git("show", f"HEAD:{tracked_data}"))
+                installed_data[installed_name] = hashlib.sha256(content).hexdigest()
+                continue
+            if name.parts[0] != "oc_box":
+                require(name.parts[0] == f"oc_box-{public}.dist-info")
+                metadata_dirs.add(name.parts[0])
+        require(len(metadata_dirs) == 1 and installed_data.keys() == data.keys())
+        entry = configparser.ConfigParser(interpolation=None)
+        entry.read_string(
+            wheel.read(f"oc_box-{public}.dist-info/entry_points.txt").decode()
+        )
+        require(
+            not entry.defaults()
+            and entry.sections() == ["console_scripts"]
+            and dict(entry["console_scripts"]) == {"oc-box": "oc_box.oc_box:entrypoint"}
+        )
+        build = json.loads(wheel.read("oc_box/build-info.json"))
+        require(
+            {
+                name: build[name]
+                for name in ("commit", "commit_count", "version", "dirty")
+            }
+            == {
+                name: identity[name]
+                for name in ("commit", "commit_count", "version", "dirty")
+            }
+            and build["dirty"] is False
+            and type(build["commit_count"]) is int
+            and build["distribution_version"] == public
+            and json.loads(wheel.read("oc_box/distribution.json"))
+            == {"installer": "python-package", "name": "oc-box", "version": public}
+        )
+        generated = {"oc_box/build-info.json", "oc_box/distribution.json"}
+        package = {}
+        for name in members:
+            if not name.startswith("oc_box/"):
+                continue
+            digest = hashlib.sha256(wheel.read(name)).hexdigest()
+            package[name.removeprefix("oc_box/")] = digest
+            if name in generated:
+                continue
+            tracked = identity["sha256"].get("src/" + name)
+            if tracked is None:
+                relative = name.removeprefix("oc_box/")
+                # Flat release resources shipped beside Python modules.
+                require(
+                    relative
+                    in {
+                        "install.sh",
+                        "README.md",
+                        "CONTRIBUTING.md",
+                        "SECURITY.md",
+                        "LICENSE",
+                        "NOTICE",
+                        "completions/oc-box",
+                    }
+                    or relative.startswith("docs/")
+                )
+                tracked = hashlib.sha256(git("show", f"HEAD:{relative}")).hexdigest()
+            require(digest == tracked)
+        assets = tomllib.loads(git("show", "HEAD:pyproject.toml").decode())["tool"][
+            "setuptools"
+        ]["package-data"]["oc_box"]
+        excluded = {"setup.py", "web_tls_cli.py", "web_tls_setup.py"}
+        expected_modules = {
+            entry.removeprefix("src/oc_box/")
+            for entry in identity["sha256"]
+            if re.fullmatch(r"src/oc_box/[^/]+\.py", entry)
+        } - excluded
+        require((expected_modules | set(assets)) <= package.keys())
+        return package, installed_data
+
+
+def system_elf(path, wanted):
+    """Require a reviewed, system-installed executable, not a lab artifact."""
+    require(
+        path == path.resolve(strict=True)
+        and any(path.is_relative_to(base) for base in ("/usr", "/opt"))
+        and _SHA.fullmatch(wanted)
+    )
+    for selected in (path, *path.parents):
+        info = selected.lstat()
+        require(info.st_uid == 0 and not info.st_mode & 0o022)
+    require(path.is_file() and os.access(path, os.X_OK))
+    digest, _ = read_pin(path, maximum=512 * _MIB, expected=wanted)
+    with path.open("rb") as binary:
+        require(binary.read(4) == b"\x7fELF")
+    return digest
+
+
+def version_browser(path, name, env, cwd):
+    value = command([path, "--version"], env, cwd).decode("ascii").strip()
+    prefix = {"brave": "Brave Browser", "firefox": "Mozilla Firefox"}[name]
+    suffix = (
+        r"(?:esr)?" if name == "firefox" else r"(?: Chromium: [0-9]+(?:\.[0-9]+){1,4})?"
+    )
+    require(re.fullmatch(rf"{prefix} [0-9]+(?:\.[0-9]+){{1,4}}{suffix}", value))
+    return value
+
+
+def new_json(path, value):
+    with path.open("x", encoding="utf-8") as output:
+        json.dump(value, output, sort_keys=True)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    path.chmod(0o400)
+
+
+def source_file(git, source, relative, *, maximum=_MIB, expected=None, copy_to=None):
+    blob = git("show", f"HEAD:{relative}")
+    digest = hashlib.sha256(blob).hexdigest()
+    require(expected is None or digest == expected)
+    read_pin(source / relative, maximum=maximum, expected=digest, copy_to=copy_to)
+    return digest
+
+
+def fixture_inputs(git, source, destination):
+    """Copy only reviewed fixture code and resources from the exact candidate."""
+    records = git("ls-tree", "-r", "-z", "HEAD", "--", _FIXTURES).split(b"\0")
+    require(len(records) <= 65)
+    pins = {}
+    destination.mkdir(mode=0o700)
+    for record in filter(None, records):
+        header, name = record.split(b"\t", 1)
+        mode, kind, _ = header.split()
+        relative = name.decode("ascii")
+        local = relative.removeprefix(_FIXTURES + "/")
+        require(
+            local != relative
+            and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,100}", local)
+            and local not in _PROVIDER_DONORS
+            and mode in (b"100644", b"100755")
+            and kind == b"blob"
+        )
+        pins[local] = source_file(git, source, relative, copy_to=destination / local)
+    return pins
+
+
+def _provider_sources(git):
+    paths = {name: "tests/" + name for name in _PROVIDER_DONORS}
+    records = git("ls-tree", "-z", "HEAD", "--", *paths.values())
+    tracked = set()
+    for row in filter(None, records.split(b"\0")):
+        header, name = row.split(b"\t", 1)
+        mode, kind, _ = header.split()
+        relative = name.decode("ascii")
+        require(mode == b"100644" and kind == b"blob" and relative not in tracked)
+        tracked.add(relative)
+    require(tracked == set(paths.values()))
+    return paths
+
+
+def copy_provider_inputs(git, source, destination):
+    """Stage only the original, candidate-tracked provider donor bytes."""
+    paths = _provider_sources(git)
+    destination.mkdir(mode=0o700)
+    pins = {}
+    for name, relative in paths.items():
+        path = source / relative
+        require(path.resolve(strict=True) == path)
+        pins[name] = source_file(git, source, relative, copy_to=destination / name)
+    return pins
+
+
+def check_provider_inputs(git, source, destination, pins):
+    """Verify an existing private copy and its independent candidate provenance."""
+    paths = _provider_sources(git)
+    require(
+        type(pins) is dict
+        and pins.keys() == paths.keys()
+        and destination.resolve(strict=True) == destination
+    )
+    info = destination.lstat()
+    require(
+        info.st_uid == os.getuid()
+        and stat.S_ISDIR(info.st_mode)
+        and stat.S_IMODE(info.st_mode) == 0o700
+        and {path.name for path in destination.iterdir()} == paths.keys()
+    )
+    for name, relative in paths.items():
+        digest = pins[name]
+        path = destination / name
+        original = source / relative
+        info = path.lstat()
+        require(
+            type(digest) is str
+            and _SHA.fullmatch(digest)
+            and stat.S_ISREG(info.st_mode)
+            and stat.S_IMODE(info.st_mode) == 0o400
+            and info.st_uid == os.getuid()
+            and original.resolve(strict=True) == original
+        )
+        source_file(git, source, relative, expected=digest)
+        read_pin(path, maximum=_MIB, expected=digest)
+
+
+def checked_json(contract, path, *, maximum=16 * 1024, expected=None):
+    digest, data = read_pin(path, maximum=maximum, expected=expected, read=True)
+    return digest, contract.load_json(data)
+
+
+def security_checks(contract, scanner, directory, expected, scope, copies):
+    """Evaluate pinned, separately provenance-reviewed scanner evidence offline."""
+    digest, doc = checked_json(contract, directory / "security.json", expected=expected)
+    require(
+        type(doc) is dict
+        and doc.keys() == {"format", "candidate", "reports", "pip_audit_exit"}
+        and doc["format"] == "oc-box-studio-security-inputs-v1"
+        and doc["candidate"] == scope
+        and type(doc["pip_audit_exit"]) is int
+        and type(doc["reports"]) is dict
+        and doc["reports"].keys() == set(_SCANS)
+        and len(set(doc["reports"].values())) == len(_SCANS)
+        and all(_SHA.fullmatch(value) for value in doc["reports"].values())
+    )
+    copies.mkdir(mode=0o700)
+    policy = {}
+    for name in _SCANS:
+        report = copies / name
+        read_pin(
+            directory / name,
+            maximum=scanner.MAX_REPORT_BYTES,
+            expected=doc["reports"][name],
+            copy_to=report,
+        )
+        if name.endswith(".sarif"):
+            blockers, _ = scanner._summarize_codeql(report)
+        else:
+            _, blockers = scanner.parse_python(
+                scanner._read_report(report), doc["pip_audit_exit"]
+            )
+        policy[name] = "passed" if blockers == 0 else "blocked"
+    return {"manifest_sha256": digest, "policy": policy}
+
+
+def pip_install(python, wheels, env, batch):
+    command(
+        [
+            python,
+            "-I",
+            "-B",
+            "-m",
+            "pip",
+            "--isolated",
+            "install",
+            "--no-index",
+            "--no-deps",
+            "--no-cache-dir",
+            "--disable-pip-version-check",
+            "--no-compile",
+            *wheels,
+        ],
+        env,
+        batch,
+        seconds=100,
+        quiet=True,
+    )
+
+
+def source_test_python(contract, interpreter, env, batch, directory, expected):
+    _, manifest = checked_json(contract, directory / "wheels.json", expected=expected)
+    require(
+        type(manifest) is dict
+        and 4 <= len(manifest) <= 40
+        and all(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{1,200}\.whl", name)
+            and _SHA.fullmatch(value)
+            for name, value in manifest.items()
+        )
+    )
+    wheels = batch / "test-wheels"
+    wheels.mkdir(mode=0o700)
+    for name, value in manifest.items():
+        read_pin(
+            directory / name, maximum=80 * _MIB, expected=value, copy_to=wheels / name
+        )
+    test_venv = batch / "source-checks"
+    command(
+        [interpreter, "-I", "-B", "-m", "venv", test_venv],
+        env,
+        batch,
+        seconds=100,
+        quiet=True,
+    )
+    python = test_venv / "bin/python"
+    pip_install(python, sorted(wheels.iterdir()), env, batch)
+    command(
+        [python, "-I", "-B", "-m", "pip", "--isolated", "check"], env, batch, quiet=True
+    )
+    return python
+
+
+_UNIT = """
+import importlib.util
+import json
+import os
+import sys
+import unittest
+
+root = sys.argv[1]
+sys.path[:0] = [root + "/src", root]
+for name in ("cryptography", "pyte", "textual", "PIL"):
+    spec = importlib.util.find_spec(name)
+    if not spec or not spec.origin or not spec.origin.startswith(sys.prefix + "/"):
+        raise SystemExit(1)
+# Run all discovered cases without serializing tracebacks or test output.
+with open(os.devnull, "w") as private:
+    preserved = os.dup(1)
+    os.dup2(private.fileno(), 1)
+    case = unittest.defaultTestLoader.discover(root + "/tests")
+    result = unittest.TextTestRunner(stream=private).run(case)
+    record = {"ran": result.testsRun, "skipped": len(result.skipped)}
+    if not result.wasSuccessful() or record["ran"] == record["skipped"]:
+        raise SystemExit(1)
+    os.write(preserved, json.dumps(record).encode())
+    os.close(preserved)
+"""
+
+_NATIVE_TESTS = {
+    "native-studio-resident": "tests/smoke_web_studio_guest_stock_supervisor.py",
+    "native-studio-transcript": "tests/smoke_web_studio_guest_read.py",
+    "native-studio-history": "tests/smoke_web_studio_guest_live_history.py",
+    "native-stopped-history": "tests/smoke_history_source_v24.py",
+}
+
+
+def run_script(python, source, script, pycache, env, *args, seconds=120):
+    # -I drops the script path. Restore just its tracked directory for
+    # explicit sibling imports (no cwd, user-site, or inherited PYTHONPATH).
+    code = (
+        "import pathlib,runpy,sys;"
+        "script=sys.argv[1];sys.argv=sys.argv[1:];"
+        "sys.path[:0]=[str(pathlib.Path(script).parent)];"
+        "runpy.run_path(script,run_name='__main__')"
+    )
+    command(
+        [
+            python,
+            "-I",
+            "-B",
+            "-X",
+            f"pycache_prefix={pycache}",
+            "-c",
+            code,
+            source / script,
+            *args,
+        ],
+        env,
+        source,
+        seconds=seconds,
+        quiet=True,
+    )
+
+
+def exercise_once(interpreter, argv, env, batch):
+    """Supervise one exact child. Never kill its owner or manufacture cleanup."""
+    child = subprocess.Popen(
+        [interpreter, "-I", "-S", "-B", *argv],
+        env=env,
+        cwd=batch,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        return child.wait(timeout=_RUN_SECONDS), False
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        # Send one request to the exact direct child, not its process group.
+        # The exercise still owns its PTY and all admitted operations.
+        child.send_signal(signal.SIGINT)
+        try:
+            return child.wait(timeout=_CANCEL_SECONDS), True
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            return None, True
+
+
+def verify_install(python, launcher, package, data, expected_version, env, root):
+    code = "import importlib.util; print(importlib.util.find_spec('oc_box').origin)"
+    origin = Path(command([python, "-I", "-B", "-c", code], env, root).decode().strip())
+    target = origin.parent
+    require(origin.name == "__init__.py" and target.resolve(strict=True) == target)
+    require(
+        target.is_relative_to(python.parent.parent) and "site-packages" in target.parts
+    )
+    actual = {}
+    for path in target.rglob("*"):
+        require(not path.is_symlink())
+        if path.is_file():
+            relative = path.relative_to(target).as_posix()
+            digest, _ = read_pin(path, maximum=48 * _MIB)
+            actual[relative] = digest
+    require(actual == package)
+    for relative, expected in data.items():
+        read_pin(python.parent.parent / relative, maximum=6 * _MIB, expected=expected)
+    digest, _ = read_pin(launcher, maximum=8 * 1024)
+    require(
+        command([launcher, "--version"], env, root).decode()
+        == f"oc-box {expected_version}\n"
+    )
+    return digest
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, _message):
+        self.exit(2, "Studio installed batch refused: invalid-options\n")
+
+
+def main(argv=None):
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    for name in (
+        "source",
+        "work-dir",
+        "wheel",
+        "sdist",
+        "opencode-v2",
+        "image-archive",
+        "test-deps-dir",
+        "security-dir",
+        *_BROWSERS,
+    ):
+        parser.add_argument("--" + name, type=Path, required=True)
+    for name in (
+        "commit",
+        "runner-commit",
+        "wheel-sha256",
+        "sdist-sha256",
+        "exercise-sha256",
+        "manager-oracle-sha256",
+        "image-sha256",
+        "test-deps-sha256",
+        "security-sha256",
+        *(name + "-sha256" for name in _BROWSERS),
+    ):
+        parser.add_argument("--expect-" + name, required=True)
+    parser.add_argument("--expect-channel", required=True, choices=("stable", "devel"))
+    for name in ("disposable-host", "frozen-candidate"):
+        parser.add_argument("--confirm-" + name, action="store_true", required=True)
+    args = parser.parse_args(argv)
+    phase = "external-host"
+    batch = None
+    result = None
+    try:
+        # Do not sanitize away container markers before applying the existing guard.
+        require(
+            sys.platform == "linux"
+            and os.uname().machine == "x86_64"
+            and os.getuid() == os.geteuid() != 0
+            and os.getgid() == os.getegid()
+            and os.environ.get("OC_BOX_CONTAINER") != "1"
+            and "container" not in os.environ
+            and not any(
+                os.path.lexists(p) for p in ("/.dockerenv", "/run/.containerenv")
+            )
+        )
+        phase = "isolated-python"
+        require(
+            sys.version_info >= (3, 11)
+            and sys.flags.isolated
+            and sys.flags.no_site
+            and sys.dont_write_bytecode
+        )
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        phase = "runner-pin"
+        here = Path(__file__).resolve(strict=True)
+        runner = here.parents[1]
+        runner_git = clean_git(runner, args.expect_runner_commit)
+        prerequisite, prerequisite_sha = companion(
+            here.with_name(_PREREQUISITE),
+            runner_git,
+            runner,
+        )
+        phase = "external-host"
+        prerequisite._host_guard()
+        phase = "source-and-runner-pin"
+        history, history_sha = companion(here.with_name(_HISTORY), runner_git, runner)
+        contract, contract_sha = companion(
+            here.with_name(_CONTRACT), runner_git, runner
+        )
+        scanner, scanner_sha = companion(here.with_name(_SECURITY), runner_git, runner)
+        source = history.safe_path(args.source)
+        require(not source.is_relative_to(runner) and not runner.is_relative_to(source))
+        source_git = clean_git(source, args.expect_commit)
+        # Use the same sanitized, replacement-disabled Git for all source
+        # identity checks, including the loaded history helper.
+        identity = source_snapshot(history, source_git, source, args.expect_commit)
+        phase = "tracked-acceptance-profile"
+        profile = source_profile(source_git, contract)
+        profile_fields = {"profile": profile} if profile else {}
+        formats = contract.WORKSPACE_ONLY_FORMATS.get(profile)
+        runner_pins = {}
+        for path, digest in (
+            (here, read_pin(here, maximum=_MIB)[0]),
+            (here.with_name(_PREREQUISITE), prerequisite_sha),
+            (here.with_name(_HISTORY), history_sha),
+            (here.with_name(_CONTRACT), contract_sha),
+            (here.with_name(_SECURITY), scanner_sha),
+        ):
+            relative = path.relative_to(runner).as_posix()
+            require(
+                hashlib.sha256(runner_git("show", f"HEAD:{relative}")).hexdigest()
+                == digest
+            )
+            runner_pins[relative] = digest
+        phase = "installed-exercise-unavailable"
+        exercise = history.safe_path(source / _EXERCISE)
+        require(exercise.is_file() and _SHA.fullmatch(args.expect_exercise_sha256))
+        exercise_sha = source_file(
+            source_git, source, _EXERCISE, expected=args.expect_exercise_sha256
+        )
+        wrapper_sha = source_file(source_git, source, _RETAINED_WRAPPER)
+        phase = "manager-oracle-pin"
+        oracle, oracle_sha = companion(
+            source / _MANAGER_ORACLE,
+            source_git,
+            source,
+            expected=args.expect_manager_oracle_sha256,
+        )
+        if profile:
+            _, manager_checks = contract.workspace_only_oracle(oracle, profile)
+        phase = "private-placement"
+        parent = prerequisite._private_parent(history, args.work_dir, source, runner)
+        account = pwd.getpwuid(os.getuid())
+        require(not parent.is_relative_to(Path(account.pw_dir).resolve()))
+        require(
+            not any(checkout.is_relative_to(parent) for checkout in (source, runner))
+        )
+        paths = {
+            name: history.safe_path(getattr(args, name))
+            for name in (
+                "wheel",
+                "sdist",
+                "opencode_v2",
+                "image_archive",
+                "test_deps_dir",
+                "security_dir",
+                *_BROWSERS,
+            )
+        }
+        executable_ids = {
+            (info.st_dev, info.st_ino)
+            for info in (paths[name].stat() for name in _BROWSERS)
+        }
+        require(
+            all(
+                (path.is_dir() if name.endswith("_dir") else path.is_file())
+                and not path.is_relative_to(source)
+                and not path.is_relative_to(runner)
+                for name, path in paths.items()
+            )
+            and len(executable_ids) == len(_BROWSERS)
+            and all(
+                _SHA.fullmatch(value)
+                for value in (
+                    args.expect_wheel_sha256,
+                    args.expect_sdist_sha256,
+                    args.expect_image_sha256,
+                    args.expect_test_deps_sha256,
+                    args.expect_security_sha256,
+                )
+            )
+            and paths["wheel"].name
+            == f"oc_box-{identity['version'].split('+', 1)[0]}-py3-none-any.whl"
+            and paths["sdist"].name
+            == f"oc_box-{identity['version'].split('+', 1)[0]}.tar.gz"
+        )
+        phase = "system-podman-and-browsers"
+        podman = prerequisite._system_podman()
+        podman_sha, _ = read_pin(podman, maximum=512 * _MIB)
+        executable_shas = {
+            name: system_elf(paths[name], getattr(args, "expect_" + name + "_sha256"))
+            for name in _BROWSERS
+        }
+        phase = "native-input"
+        native_sha = prerequisite._native_digest(paths["opencode_v2"])
+        phase = "private-inputs"
+        os.umask(0o077)
+        batch = Path(tempfile.mkdtemp(prefix="studio-external-", dir=parent))
+        result = {
+            "format": formats["result"] if formats else contract.FINAL_FORMAT,
+            **profile_fields,
+            "verdict": "INCOMPLETE",
+            "external_acceptance_established": False,
+            "source": {
+                "commit": args.expect_commit,
+                "version": identity["version"],
+                "release_channel": args.expect_channel,
+                "dirty": False,
+            },
+            "runner": {"commit": args.expect_runner_commit, "sha256": runner_pins},
+            "checks": {},
+        }
+        home, inputs, dist = (batch / name for name in ("home", "inputs", "dist"))
+        for directory in (home, inputs, dist):
+            directory.mkdir(mode=0o700)
+        env = {
+            **_ENV,
+            "HOME": str(home),
+            "TMPDIR": str(batch),
+            "PIP_CONFIG_FILE": "/dev/null",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "USER": account.pw_name,
+            "LOGNAME": account.pw_name,
+        }
+        for key in ("CONFIG", "DATA", "CACHE", "STATE"):
+            directory = home / key.lower()
+            directory.mkdir(mode=0o700)
+            env[f"XDG_{key}_HOME"] = str(directory)
+        copies = {
+            "exercise": inputs / "exercise.py",
+            "wheel": dist / paths["wheel"].name,
+            "sdist": dist / paths["sdist"].name,
+            "opencode_v2": inputs / "opencode",
+            "image_archive": inputs / "image.archive",
+        }
+        for key, path, limit, digest in (
+            ("exercise", exercise, _MIB, exercise_sha),
+            ("wheel", paths["wheel"], 48 * _MIB, args.expect_wheel_sha256),
+            ("sdist", paths["sdist"], 64 * _MIB, args.expect_sdist_sha256),
+            ("opencode_v2", paths["opencode_v2"], 512 * _MIB, native_sha),
+            (
+                "image_archive",
+                paths["image_archive"],
+                4 * 1024 * _MIB,
+                args.expect_image_sha256,
+            ),
+        ):
+            read_pin(path, maximum=limit, expected=digest, copy_to=copies[key])
+        fixture_dir = inputs / "live-fixtures"
+        fixture_pins = fixture_inputs(source_git, source, fixture_dir)
+        provider_dir = inputs / "provider-fixtures"
+        provider_pins = copy_provider_inputs(source_git, source, provider_dir)
+        interpreter = Path(sys.executable).resolve(strict=True)
+        phase = "source-channel-identity"
+        # check_release.py is a pure source/build check here. Neither it nor
+        # check_release_artifacts is allowed a release inventory or publish flag.
+        release_script = "tools/check_release.py"
+        artifact_script = "tools/check_release_artifacts.py"
+        package_script = "tools/check_package.py"
+        pycache = batch / "unused-bytecode-prefix"
+        for relative in (
+            release_script,
+            artifact_script,
+            package_script,
+            "tools/build_docs.py",
+            *_NATIVE_TESTS.values(),
+        ):
+            source_file(source_git, source, relative)
+        release = contract.load_json(
+            command(
+                [
+                    interpreter,
+                    "-I",
+                    "-S",
+                    "-B",
+                    source / release_script,
+                    "--root",
+                    source,
+                ],
+                env,
+                source,
+            )
+        )
+        require(
+            release["publish_validated"] is False
+            and release["release_channel"] == args.expect_channel
+            and release.get("studio_profile") == profile
+            and all(
+                release[name] == identity[name]
+                for name in (
+                    "commit",
+                    "version",
+                    "commit_count",
+                    "dirty",
+                )
+            )
+        )
+        result["checks"]["source_channel_identity"] = "passed"
+        scope = {
+            "commit": identity["commit"],
+            "release_channel": release["release_channel"],
+            "wheel_sha256": args.expect_wheel_sha256,
+            "sdist_sha256": args.expect_sdist_sha256,
+        }
+        result["artifacts"] = scope
+        phase = "build-only-package-checks"
+        identity_path = batch / "build-identity.json"
+        new_json(identity_path, release)
+        run_script(
+            interpreter,
+            source,
+            artifact_script,
+            pycache,
+            env,
+            dist,
+            "--root",
+            source,
+            "--identity",
+            identity_path,
+        )
+        # No --with-vault/--with-tui: those options download from PyPI.
+        run_script(interpreter, source, package_script, pycache, env, dist, seconds=240)
+        read_pin(copies["wheel"], maximum=48 * _MIB, expected=args.expect_wheel_sha256)
+        read_pin(copies["sdist"], maximum=64 * _MIB, expected=args.expect_sdist_sha256)
+        result["checks"]["build_only_wheel_and_sdist"] = "passed"
+
+        phase = "security-evidence-policy"
+        result["security"] = security_checks(
+            contract,
+            scanner,
+            paths["security_dir"],
+            args.expect_security_sha256,
+            scope,
+            batch / "security",
+        )
+        require(
+            all(value == "passed" for value in result["security"]["policy"].values())
+        )
+        result["checks"]["security_evidence_policy"] = "passed"
+
+        phase = "wheel-source-and-install"
+        package, data = wheel_members(copies["wheel"], identity, source_git)
+        require(package.get("web_studio_installed.py") == wrapper_sha)
+        environment = batch / "installation"
+        command(
+            [interpreter, "-I", "-B", "-m", "venv", environment],
+            env,
+            batch,
+            seconds=100,
+        )
+        python, launcher = (environment / "bin" / name for name in ("python", "oc-box"))
+        pip_install(python, [copies["wheel"]], env, batch)
+        launcher_sha = verify_install(
+            python, launcher, package, data, identity["version"], env, batch
+        )
+        result["checks"]["wheel_matches_source_and_noneditable_install"] = "passed"
+
+        phase = "source-regressions"
+        require(
+            all(
+                shutil.which(name, path=env["PATH"])
+                for name in ("node", "makeinfo", "age")
+            )
+        )
+        test_python = source_test_python(
+            contract,
+            interpreter,
+            env,
+            batch,
+            paths["test_deps_dir"],
+            args.expect_test_deps_sha256,
+        )
+        unit = contract.load_json(
+            command(
+                [
+                    test_python,
+                    "-I",
+                    "-B",
+                    "-X",
+                    f"pycache_prefix={pycache}",
+                    "-c",
+                    _UNIT,
+                    source,
+                ],
+                env,
+                source,
+                seconds=900,
+            )
+        )
+        require(
+            type(unit) is dict
+            and unit.keys() == {"ran", "skipped"}
+            and all(type(value) is int for value in unit.values())
+            and 0 <= unit["skipped"] < unit["ran"] <= 100_000
+        )
+        result["checks"]["source_regressions"] = unit
+        phase = "manuals-and-completion"
+        run_script(interpreter, source, "tools/build_docs.py", pycache, env, "--check")
+        command(
+            ["/usr/bin/bash", "-n", source / "completions/oc-box"],
+            env,
+            source,
+            quiet=True,
+        )
+        result["checks"]["manuals_and_completion"] = "passed"
+        phase = "stock-native-regressions"
+        read_pin(copies["opencode_v2"], maximum=512 * _MIB, expected=native_sha)
+        for checkpoint, relative in _NATIVE_TESTS.items():
+            native_args = ["--opencode", copies["opencode_v2"]]
+            if checkpoint == "native-stopped-history":
+                native_args.extend(("--release", "2.4.1"))
+            run_script(
+                test_python, source, relative, pycache, env, *native_args, seconds=240
+            )
+            result["checks"][checkpoint] = "passed"
+
+        phase = "browser-versions"
+        versions = {
+            name: version_browser(paths[name], name, env, batch) for name in _BROWSERS
+        }
+        phase = "final-input-recheck"
+        for name, digest in executable_shas.items():
+            system_elf(paths[name], digest)
+        require(
+            read_pin(podman, maximum=512 * _MIB, expected=podman_sha)[0] == podman_sha
+        )
+        require(
+            source_snapshot(
+                history,
+                clean_git(source, args.expect_commit),
+                source,
+                args.expect_commit,
+            )
+            == identity
+        )
+        clean_git(runner, args.expect_runner_commit)
+        prerequisite._host_guard()
+        phase = "handoff-receipt"
+        receipt = batch / "admission.json"
+        report = {
+            "format": formats["handoff"] if formats else _FORMAT,
+            **profile_fields,
+            "scope": "admission-only",
+            "external_acceptance_established": False,
+            "source": result["source"],
+            "runner": {"commit": args.expect_runner_commit, "sha256": runner_pins},
+            "exercise_sha256": exercise_sha,
+            "exercise_fixtures_sha256": fixture_pins,
+            "exercise_provider_donors_sha256": provider_pins,
+            "manager_oracle_sha256": oracle_sha,
+            "wheel_sha256": args.expect_wheel_sha256,
+            "sdist_sha256": args.expect_sdist_sha256,
+            "launcher_sha256": launcher_sha,
+            "installation_package_sha256": package,
+            "installation_data_sha256": data,
+            "retained_wrapper_sha256": wrapper_sha,
+            "image_archive_sha256": args.expect_image_sha256,
+            "native_sha256": native_sha,
+            "podman_executable_sha256": podman_sha,
+            "test_deps_sha256": args.expect_test_deps_sha256,
+            "security_sha256": args.expect_security_sha256,
+            "browser_order": list(_BROWSERS),
+            "browsers": {
+                name: {
+                    "version": versions[name],
+                    "executable_sha256": executable_shas[name],
+                }
+                for name in _BROWSERS
+            },
+        }
+        if profile:
+            contract.require_workspace_only_handoff(report, profile=profile)
+        new_json(receipt, report)
+        receipt_sha = read_pin(receipt, maximum=_ADMISSION_MAX)[0]
+        result["admission_sha256"] = receipt_sha
+        phase = "exercise-handoff"
+        read_pin(copies["exercise"], maximum=_MIB, expected=exercise_sha)
+        for name, digest in fixture_pins.items():
+            read_pin(fixture_dir / name, maximum=_MIB, expected=digest)
+        check_provider_inputs(source_git, source, provider_dir, provider_pins)
+        read_pin(copies["opencode_v2"], maximum=512 * _MIB, expected=native_sha)
+        read_pin(
+            copies["image_archive"],
+            maximum=4 * 1024 * _MIB,
+            expected=args.expect_image_sha256,
+        )
+        code, cancelled = exercise_once(
+            interpreter,
+            [
+                copies["exercise"],
+                "--source",
+                source,
+                "--expect-commit",
+                identity["commit"],
+                "--runner",
+                runner,
+                "--batch",
+                batch,
+                "--admission",
+                receipt,
+                "--fixture-dir",
+                fixture_dir,
+                "--oc-box",
+                launcher,
+                "--opencode-v2",
+                copies["opencode_v2"],
+                "--image-archive",
+                copies["image_archive"],
+                "--podman",
+                podman,
+                *(item for name in _BROWSERS for item in ("--" + name, paths[name])),
+            ],
+            env,
+            batch,
+        )
+        result["exercise_exit"] = code
+        result["exercise_cancelled"] = cancelled
+        phase = "live-observations"
+        complete = False
+        if code is not None:
+            read_pin(receipt, maximum=_ADMISSION_MAX, expected=receipt_sha)
+            evidence_path = batch / contract.LIVE_REPORT
+            info = evidence_path.lstat()
+            require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
+            _, evidence = read_pin(evidence_path, maximum=64 * 1024, read=True)
+            if profile:
+                result["observations"], complete = contract.workspace_only_observations(
+                    evidence, report, receipt_sha, oracle, profile=profile
+                )
+            else:
+                result["observations"], complete = contract.observations(
+                    evidence, report, receipt_sha, oracle
+                )
+        require(code == 0 and not cancelled and complete)
+        phase = "final-source-and-install-recheck"
+        require(
+            source_snapshot(
+                history,
+                clean_git(source, args.expect_commit),
+                source,
+                args.expect_commit,
+            )
+            == identity
+            and verify_install(
+                python,
+                launcher,
+                package,
+                data,
+                identity["version"],
+                env,
+                batch,
+            )
+            == launcher_sha
+        )
+        for name, digest in executable_shas.items():
+            system_elf(paths[name], digest)
+        for key, limit, digest in (
+            ("exercise", _MIB, exercise_sha),
+            ("wheel", 48 * _MIB, args.expect_wheel_sha256),
+            ("sdist", 64 * _MIB, args.expect_sdist_sha256),
+            ("opencode_v2", 512 * _MIB, native_sha),
+        ):
+            read_pin(copies[key], maximum=limit, expected=digest)
+        read_pin(podman, maximum=512 * _MIB, expected=podman_sha)
+        check_provider_inputs(source_git, source, provider_dir, provider_pins)
+        clean_git(runner, args.expect_runner_commit)
+        prerequisite._host_guard()
+        result.update(verdict="PASS", external_acceptance_established=True)
+        if profile:
+            contract.require_workspace_only_pass_result(
+                result, args.expect_runner_commit, manager_checks, profile=profile
+            )
+        new_json(batch / "result.json", result)
+    except (Exception, KeyboardInterrupt):
+        print(f"Studio installed batch INCOMPLETE: {phase}", file=sys.stderr)
+        if result is not None:
+            result.update(
+                verdict="INCOMPLETE",
+                external_acceptance_established=False,
+                boundary=phase,
+            )
+            try:
+                new_json(batch / "result.json", result)
+            except OSError:
+                print(
+                    "Studio batch result could not be recorded safely.", file=sys.stderr
+                )
+        if batch is not None:
+            print(
+                f"Retained private batch directory name: {batch.name}", file=sys.stderr
+            )
+        return 1
+    print(f"Studio installed batch PASS: {batch.name}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,11 +1,14 @@
 """Synthetic session history only; no native shared service or host credentials."""
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -15,8 +18,11 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from oc_box import backup_crypto as crypto
+from oc_box import backups
 from oc_box import session_backups as engine
-from oc_box import tui_sessions
+from oc_box import studio_session_provenance as provenance
+from oc_box import tui_operation_io, tui_operations, tui_sessions
+from oc_box import web_studio_guest_prepared_wire as prepared_wire
 
 
 def transcript(
@@ -118,6 +124,708 @@ class Native:
 
     def mutations(self):
         return [call for call in self.calls if call[0] != "GET"]
+
+
+class RestorePagingTests(unittest.TestCase):
+    def test_restore_inventory_and_checked_export_accept_stock_terminal_pages(self):
+        target = Native(transcript("ses_existing"))
+        original = copy.deepcopy(target.values["ses_existing"])
+        root = transcript()
+        payload = {
+            "source": {"origin": "host", "store": "synthetic-store", "id": "ses_root"},
+            "sessions": [root],
+        }
+
+        def stock_pages(_method, path, _body):
+            route = urlsplit(path)
+            if route.path == "/api/session":
+                rows = [item["info"] for item in target.values.values()]
+            elif route.path.endswith("/message"):
+                ident = route.path.split("/")[-2]
+                rows = target.values[ident]["messages"]
+            else:
+                return None
+            if not rows or "cursor" in parse_qs(route.query):
+                return {"data": [], "cursor": {}}
+            return {
+                "data": copy.deepcopy(rows),
+                "cursor": {"previous": "prev", "next": "more"},
+            }
+
+        target.hook = stock_pages
+        catalog = target.catalog()
+        with patch.object(engine, "_load", return_value=payload):
+            plan = engine.prepare_restore(
+                catalog, "/synthetic/session.ocsession", "/target"
+            )
+        self.assertEqual(target.mutations(), [])
+        result = engine.restore(catalog, plan)
+        self.assertEqual(result["created_ids"], plan.review["created_ids"])
+        self.assertEqual(target.values["ses_existing"], original)
+        (ident,) = result["created_ids"]
+        self.assertEqual(
+            target.values[ident]["messages"][0]["text"], root["messages"][0]["text"]
+        )
+        self.assertTrue(
+            any(path.endswith(f"/{ident}/export") for _, path, _ in target.calls)
+        )
+
+        with (
+            patch.object(tui_sessions, "MAX_PAGES", 1),
+            self.assertRaises(engine.SessionBackupError) as caught,
+        ):
+            engine._export(catalog, ident)
+        self.assertEqual(caught.exception.reason, "history-limit")
+
+    def test_checked_export_refuses_other_empty_or_malformed_terminal_pages(self):
+        for tail in (
+            {"data": transcript("ses_other")["messages"], "cursor": {}},
+            {"data": [], "cursor": {"previous": "prev"}},
+            {"data": [], "cursor": {}, "extra": None},
+            page([], "more"),
+        ):
+            with self.subTest(tail=tail):
+                native = Native(transcript())
+
+                def messages(_method, path, _body):
+                    route = urlsplit(path)
+                    if not route.path.endswith("/message"):
+                        return None
+                    if "cursor" in parse_qs(route.query):
+                        return tail
+                    return page(native.values["ses_root"]["messages"], "more")
+
+                native.hook = messages
+                with self.assertRaises(engine.SessionBackupError) as caught:
+                    engine._export(native.catalog(), "ses_root")
+                self.assertEqual(caught.exception.reason, "incomplete-history")
+                self.assertFalse(
+                    any(path.endswith("/export") for _, path, _ in native.calls)
+                )
+
+
+class ReviewedInspectionTests(unittest.TestCase):
+    def test_changed_reviewed_input_refuses_before_prompt(self):
+        for change in ("parent", "file", "during-copy"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temp:
+                parent = Path(temp)
+                archive = parent / "synthetic.ocsession"
+                archive.write_bytes(b"synthetic ciphertext")
+                archive.chmod(0o600)
+                reviewed_parent = tui_operations.directory_identity(parent)
+                reviewed_file = tui_operations.file_identity(archive)
+                if change == "parent":
+                    reviewed_parent[1] += 1
+                elif change == "file":
+                    archive.write_bytes(b"longer synthetic ciphertext")
+
+                def copy_ciphertext(source, _directory):
+                    self.assertEqual(source.read(), b"synthetic ciphertext")
+                    archive.write_bytes(b"longer synthetic ciphertext")
+
+                with (
+                    patch.object(
+                        engine, "_unpack", side_effect=copy_ciphertext
+                    ) as unpack,
+                    patch.object(crypto, "tools") as tools,
+                    patch.object(crypto, "load_key") as load_key,
+                    self.assertRaises(engine.SessionBackupError) as caught,
+                ):
+                    engine.inspect(
+                        archive,
+                        reviewed_parent=reviewed_parent,
+                        reviewed_file=reviewed_file,
+                    )
+                self.assertEqual(caught.exception.reason, "selection-changed")
+                self.assertEqual(unpack.call_count, int(change == "during-copy"))
+                tools.assert_not_called()
+                load_key.assert_not_called()
+
+
+class StudioPublicationTests(unittest.TestCase):
+    def test_published_ciphertext_is_read_back_even_if_inode_and_size_match(self):
+        payload = {
+            "source": {"origin": "workspace", "store": "synthetic", "id": "ses_root"},
+            "sessions": [transcript()],
+        }
+        ciphertext = {
+            name: b"synthetic ciphertext: " + name.encode() for name in engine.ENTRIES
+        }
+        link = backups._link_archive
+
+        def stage(directory, *_args, **_kwargs):
+            for name, value in ciphertext.items():
+                (directory / name).write_bytes(value)
+
+        for damage in (False, True):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                output = root / "synthetic.ocsession"
+                parent = root.stat()
+                identity = (parent.st_dev, parent.st_ino)
+
+                def link_output(fd, parent, name):
+                    link(fd, parent, name)
+                    if damage:
+                        before = output.stat()
+                        with output.open("r+b") as archive:
+                            archive.write(b"X")
+                        after = output.stat()
+                        self.assertTrue(os.path.samestat(before, after))
+                        self.assertEqual(before.st_size, after.st_size)
+
+                with (
+                    patch.object(engine, "_stage_tree", side_effect=stage),
+                    patch.object(backups, "_link_archive", side_effect=link_output),
+                ):
+                    if damage:
+                        with self.assertRaises(engine.SessionBackupError) as caught:
+                            engine._publish_studio_tree(
+                                output, identity, payload, protect=lambda: None
+                            )
+                        self.assertEqual(
+                            caught.exception.reason, "publication-unconfirmed"
+                        )
+                    else:
+                        published = engine._publish_studio_tree(
+                            output, identity, payload, protect=lambda: None
+                        )
+
+                self.assertEqual(list(root.iterdir()), [output])
+                self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+                if damage:
+                    self.assertTrue(output.read_bytes().startswith(b"X"))
+                else:
+                    packed = output.read_bytes()
+                    self.assertEqual(published.size, len(packed))
+                    self.assertEqual(
+                        published.sha256, hashlib.sha256(packed).hexdigest()
+                    )
+                    with (
+                        tempfile.TemporaryDirectory() as unpacked,
+                        output.open("rb") as source,
+                    ):
+                        directory = Path(unpacked)
+                        engine._unpack(source, directory)
+                        self.assertEqual(
+                            {
+                                name: (directory / name).read_bytes()
+                                for name in ciphertext
+                            },
+                            ciphertext,
+                        )
+
+
+class StudioProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.state = Path(temporary.name).resolve()
+        self.workspace = "a" * 32
+        self.registration = (
+            self.state / "workspaces" / self.workspace / "workspace.json"
+        )
+        self.registration.parent.mkdir(parents=True, mode=0o700)
+        self.data = {"id": self.workspace, "project": "/synthetic/project"}
+        self.registration.write_text(json.dumps(self.data))
+        self.members = (
+            ("ses_root", None, "synthetic-project", "/synthetic/project", None, None),
+            (
+                "ses_child",
+                "ses_root",
+                "synthetic-project",
+                "/synthetic/project",
+                None,
+                None,
+            ),
+        )
+        self.ciphertext = engine._VerifiedStudioCiphertext(123, "b" * 64)
+        self.receipts = self.state / provenance._DIRECTORY
+
+    def source(self, subpath=None):
+        return provenance.checked_source(
+            self.workspace, "ses_root", self.members, subpath=subpath
+        )
+
+    def test_exact_native_scope_preserves_null_and_empty(self):
+        null, empty = self.source(), self.source("")
+        self.assertIsNone(null.subpath)
+        self.assertEqual(empty.subpath, "")
+        self.assertNotEqual(null.tree_sha256, empty.tree_sha256)
+        with self.assertRaisesRegex(engine.SessionBackupError, "source-provenance"):
+            self.source("not-the-reviewed-path")
+
+    def test_published_receipt_is_private_and_never_replaced(self):
+        provenance.record(
+            self.state, self.registration, self.data, self.source(""), self.ciphertext
+        )
+        (name,) = tuple(self.receipts.iterdir())
+        self.assertEqual(name.name, self.ciphertext.sha256 + ".json")
+        self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(name.stat().st_mode), 0o600)
+        before = name.read_bytes()
+        record = json.loads(before)
+        self.assertEqual(
+            record["ciphertext"], {"sha256": self.ciphertext.sha256, "size": 123}
+        )
+        self.assertEqual(record["source"]["workspace"], self.workspace)
+        self.assertEqual(record["source"]["root"], "ses_root")
+        self.assertEqual(record["source"]["subpath"], "")
+        with self.assertRaisesRegex(engine.SessionBackupError, "source-provenance"):
+            provenance.record(
+                self.state, self.registration, self.data, self.source(), self.ciphertext
+            )
+        self.assertEqual(name.read_bytes(), before)
+
+    def test_changed_registration_and_linked_receipt_directory_refuse(self):
+        self.registration.write_text(json.dumps({**self.data, "project": "/other"}))
+        with self.assertRaisesRegex(engine.SessionBackupError, "source-provenance"):
+            provenance.record(
+                self.state, self.registration, self.data, self.source(), self.ciphertext
+            )
+        self.assertFalse(self.receipts.exists())
+        self.registration.write_text(json.dumps(self.data))
+        foreign = self.state / "unrelated"
+        foreign.mkdir(mode=0o700)
+        self.receipts.symlink_to(foreign, target_is_directory=True)
+        with self.assertRaisesRegex(engine.SessionBackupError, "source-provenance"):
+            provenance.record(
+                self.state, self.registration, self.data, self.source(), self.ciphertext
+            )
+        self.assertEqual(list(foreign.iterdir()), [])
+
+    def test_restore_review_attests_pinned_ciphertext_before_unlock(self):
+        stored = transcript(directory="/synthetic/project")
+        stored["info"]["projectID"] = "synthetic-project"
+        child = transcript(
+            "ses_child", parent="ses_root", directory="/synthetic/project"
+        )
+        child["info"]["projectID"] = "synthetic-project"
+        payload = {
+            "source": {
+                "origin": "workspace",
+                "store": self.workspace,
+                "id": "ses_root",
+            },
+            "sessions": [stored, child],
+        }
+        source = self.source("")
+        archive = self.state / "synthetic.ocsession"
+        components = {name: name.encode() * 2 for name in engine.ENTRIES}
+        manifest = {}
+
+        def stage(directory, *_args, **_kwargs):
+            for name, value in components.items():
+                (directory / name).write_bytes(value)
+            manifest.update(
+                format=engine.FORMAT,
+                format_version=engine.VERSION,
+                review=engine._review(payload),
+                components={
+                    name: crypto.digest(directory / name)
+                    for name in ("key.age", "sessions.age")
+                },
+            )
+
+        parent = self.state.stat()
+        reviewed_parent = [parent.st_dev, parent.st_ino]
+        with patch.object(engine, "_stage_tree", side_effect=stage):
+            ciphertext = engine._publish_studio_tree(
+                archive, tuple(reviewed_parent), payload, protect=lambda: None
+            )
+        original_bytes = archive.read_bytes()
+
+        for change in (
+            "missing",
+            "different-ciphertext",
+            "receipt-replacement",
+            "archive-replacement",
+            None,
+            "null-source",
+            "different-directory",
+            "nested-subpath",
+        ):
+            with self.subTest(change=change):
+                if change == "different-ciphertext":
+                    provenance.record(
+                        self.state, self.registration, self.data, source, ciphertext
+                    )
+                    with archive.open("r+b") as output:
+                        output.seek(512)  # Keep the tar header and byte count intact.
+                        output.write(b"X")
+                elif change != "missing":
+                    archive.write_bytes(original_bytes)
+                if change in ("null-source", "different-directory", "nested-subpath"):
+                    receipt = self.receipts / (ciphertext.sha256 + ".json")
+                    receipt.unlink()  # Replace only this isolated fixture's receipt.
+                    if change == "null-source":
+                        alternate = self.source()
+                    elif change == "different-directory":
+                        members = tuple(
+                            (*row[:3], "/synthetic/other", *row[4:])
+                            for row in self.members
+                        )
+                        alternate = provenance.checked_source(
+                            self.workspace, "ses_root", members, subpath=""
+                        )
+                    else:
+                        members = tuple(
+                            (*row[:4], "nested", None) for row in self.members
+                        )
+                        alternate = provenance.checked_source(
+                            self.workspace, "ses_root", members, subpath="nested"
+                        )
+                    provenance.record(
+                        self.state,
+                        self.registration,
+                        self.data,
+                        alternate,
+                        ciphertext,
+                    )
+
+                def unlock(*_args):
+                    if change == "receipt-replacement":
+                        receipt = self.receipts / (ciphertext.sha256 + ".json")
+                        replacement = self.receipts / "replacement"
+                        replacement.write_bytes(receipt.read_bytes())
+                        replacement.chmod(0o600)
+                        replacement.replace(receipt)
+                    if change == "archive-replacement":
+                        replacement = archive.with_suffix(".replacement")
+                        replacement.write_bytes(original_bytes)
+                        replacement.chmod(0o600)
+                        replacement.replace(archive)
+                    return object()
+
+                with (
+                    patch.object(tui_operations, "_host_guard"),
+                    patch.object(tui_operations, "_require_foreground"),
+                    patch.object(tui_operation_io, "protect_private_input"),
+                    patch.object(crypto, "tools"),
+                    patch.object(crypto, "load_key", side_effect=unlock) as load_key,
+                    patch.object(
+                        engine,
+                        "_decrypt",
+                        side_effect=lambda path, *_: engine._json(
+                            manifest if path.name == "manifest.age" else payload
+                        ),
+                    ),
+                ):
+
+                    def review():
+                        return provenance.review_restore_archive(
+                            self.state,
+                            self.registration,
+                            self.data,
+                            archive,
+                            reviewed_parent=reviewed_parent,
+                            reviewed_file=list(crypto._file_stamp(archive.stat())),
+                        )
+
+                    if change is not None:
+                        reason = {
+                            "archive-replacement": "selection-changed",
+                            "null-source": "native-scope",
+                            "different-directory": "native-scope",
+                            "nested-subpath": "native-scope",
+                        }.get(change, "source-provenance")
+                        with self.assertRaisesRegex(
+                            engine.SessionBackupError,
+                            reason,
+                        ):
+                            review()
+                        self.assertEqual(
+                            load_key.call_count,
+                            int(
+                                change in ("receipt-replacement", "archive-replacement")
+                            ),
+                        )
+                        if change == "missing":
+                            self.assertFalse(self.receipts.exists())
+                    else:
+                        verified = review()
+                        self.assertEqual(verified.source, source)
+                        borrowed_source, payload_bytes, count = (
+                            verified._checked_review(
+                                self.state, self.registration, self.data
+                            )
+                        )
+                        self.assertIs(borrowed_source, verified.source)
+                        self.assertEqual(count, 2)
+                        seal, sequence = b"s" * 16, 1
+                        with self.assertRaises(TypeError):
+                            copy.copy(verified)
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            with self.assertRaisesRegex(
+                                engine.SessionBackupError, "invalid-review"
+                            ):
+                                pool.submit(
+                                    verified.take, seal=seal, sequence=sequence
+                                ).result(timeout=2)
+                        header, body = verified.take(seal=seal, sequence=sequence)
+                        self.assertEqual(body, payload_bytes)
+                        with self.assertRaisesRegex(
+                            engine.SessionBackupError, "invalid-review"
+                        ):
+                            verified._checked_review(
+                                self.state, self.registration, self.data
+                            )
+                        size, _, member_count = prepared_wire.parse_restore_header(
+                            header, seal, sequence
+                        )
+                        self.assertEqual(size, len(body))
+                        self.assertEqual(member_count, 2)
+                        root, child = engine._decode_studio_root_requests(
+                            prepared_wire.verify_restore_payload(header, body),
+                            member_count=member_count,
+                            workspace=source.workspace,
+                            project=source.project,
+                            directory=source.directory,
+                        )
+                        with self.assertRaisesRegex(
+                            engine.SessionBackupError, "invalid-review"
+                        ):
+                            verified.take(seal=seal, sequence=sequence)
+                        self.assertNotEqual(root["info"]["id"], "ses_root")
+                        self.assertNotEqual(child["info"]["id"], "ses_child")
+                        self.assertNotIn("parentID", root["info"])
+                        self.assertEqual(child["info"]["parentID"], root["info"]["id"])
+                        for item, original in zip((root, child), payload["sessions"]):
+                            self.assertEqual(item["info"]["projectID"], source.project)
+                            self.assertEqual(
+                                item["location"], {"directory": source.directory}
+                            )
+                            self.assertEqual(item["info"]["permissions"], [])
+                            self.assertNotIn("subpath", item["info"])
+                            self.assertNotEqual(
+                                item["messages"][0]["id"], original["messages"][0]["id"]
+                            )
+                            self.assertEqual(
+                                item["messages"][0]["text"],
+                                original["messages"][0]["text"],
+                            )
+                        load_key.assert_called_once()
+
+
+class StudioImportReadbackTests(unittest.TestCase):
+    def test_prepared_restore_refuses_unqualified_blob_effects(self):
+        project, directory = "synthetic-project", "/synthetic/project"
+        workspace = "a" * 32
+        payload = {
+            "source": {"origin": "workspace", "store": workspace, "id": "ses_root"},
+            "sessions": [transcript(directory=directory)],
+        }
+        source_message = payload["sessions"][0]["messages"][0]
+        for kind in ("user-file", "tool-file"):
+            with self.subTest(kind=kind):
+                prepared = copy.deepcopy(payload)
+                messages = prepared["sessions"][0]["messages"]
+                if kind == "user-file":
+                    messages[0]["files"] = [{"mime": "image/png", "data": "eA=="}]
+                else:
+                    messages[0] = {
+                        "id": source_message["id"],
+                        "type": "assistant",
+                        "time": {"created": 1, "completed": 2},
+                        "content": [
+                            {
+                                "type": "tool",
+                                "state": {
+                                    "status": "completed",
+                                    "content": [
+                                        {
+                                            "type": "file",
+                                            "uri": "data:image/png;base64,eA==",
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    }
+                requests = engine._imports(
+                    prepared, directory, set(), project_id=project
+                )
+                with self.assertRaisesRegex(
+                    engine.SessionBackupError, "native-restore-media"
+                ):
+                    engine._validate_studio_root_requests(
+                        requests,
+                        workspace=workspace,
+                        project=project,
+                        directory=directory,
+                    )
+
+    def test_fresh_id_absence_requires_the_complete_unfiltered_inventory(self):
+        chosen = "ses_" + "f" * 32
+        unrelated = transcript("ses_existing")["info"]
+        for fault in (None, "foreign-collision", "incomplete", "loop"):
+            with self.subTest(fault=fault):
+                requests = []
+
+                def inventory(method, route):
+                    self.assertEqual(method, "GET")
+                    parsed = urlsplit(route)
+                    self.assertEqual(parsed.path, "/api/session")
+                    query = parse_qs(parsed.query, keep_blank_values=True)
+                    requests.append(query)
+                    if "cursor" not in query:
+                        self.assertEqual(query, {"order": ["asc"], "limit": ["100"]})
+                        return page([unrelated], "later")
+                    self.assertEqual(query["cursor"], ["later"])
+                    if fault == "foreign-collision":
+                        return page(
+                            [transcript(chosen, directory="/synthetic/other")["info"]]
+                        )
+                    if fault == "incomplete":
+                        return {"data": [unrelated], "cursor": {}}
+                    if fault == "loop":
+                        return page([], "later")
+                    return {"data": [], "cursor": {}}
+
+                catalog = tui_sessions.SessionCatalog(
+                    inventory, "workspace", "synthetic"
+                )
+                if fault is None:
+                    engine.verify_studio_fresh_ids(catalog, (chosen,))
+                else:
+                    reason = (
+                        "identity-collision"
+                        if fault == "foreign-collision"
+                        else "native-scope"
+                    )
+                    with self.assertRaisesRegex(engine.SessionBackupError, reason):
+                        engine.verify_studio_fresh_ids(catalog, (chosen,))
+                self.assertEqual(len(requests), 2)
+
+    def test_prepared_requests_bind_foreign_fields_and_parent_first_order(self):
+        project, directory = "synthetic-project", "/synthetic/project"
+        workspace = "a" * 32
+        payload = {
+            "source": {"origin": "workspace", "store": workspace, "id": "ses_root"},
+            "sessions": [
+                transcript(directory=directory),
+                transcript("ses_child_a", parent="ses_root", directory=directory),
+                transcript("ses_child_b", parent="ses_root", directory=directory),
+            ],
+        }
+        root, *children = engine._imports(payload, directory, set(), project_id=project)
+        # Fresh sibling IDs need not retain the old siblings' lexical order.
+        requests = [
+            root,
+            *sorted(children, key=lambda row: row["info"]["id"], reverse=True),
+        ]
+
+        def verify(rows):
+            engine._validate_studio_root_requests(
+                rows, workspace=workspace, project=project, directory=directory
+            )
+
+        verify(requests)
+        encoded = engine._json(requests)
+        for body, count in ((b" " + encoded, 3), (encoded, 2)):
+            with self.assertRaisesRegex(
+                engine.SessionBackupError, "invalid-restore-requests"
+            ):
+                engine._decode_studio_root_requests(
+                    body,
+                    member_count=count,
+                    workspace=workspace,
+                    project=project,
+                    directory=directory,
+                )
+        for fault in (
+            "route",
+            "privilege",
+            "scope",
+            "parent",
+            "message-owner",
+            "duplicate-id",
+        ):
+            with self.subTest(fault=fault):
+                altered = copy.deepcopy(requests)
+                child = altered[1]
+                if fault == "route":
+                    child["route"] = "/api/session"
+                elif fault == "privilege":
+                    child["info"]["permissions"] = [{"effect": "allow"}]
+                elif fault == "scope":
+                    child["info"]["projectID"] = "foreign-project"
+                elif fault == "parent":
+                    child["info"]["parentID"] = "ses_" + "f" * 32
+                elif fault == "message-owner":
+                    child["messages"][0]["sessionID"] = root["info"]["id"]
+                else:
+                    child["info"]["id"] = root["info"]["id"]
+                with self.assertRaisesRegex(
+                    engine.SessionBackupError, "invalid-restore-requests"
+                ):
+                    verify(altered)
+
+    def test_exact_native_root_membership_and_independent_readbacks(self):
+        project, directory = "synthetic-project", "/synthetic/project"
+        payload = {
+            "source": {"origin": "workspace", "store": "synthetic", "id": "ses_root"},
+            "sessions": [transcript(directory=directory)],
+        }
+        expected = engine._imports(payload, directory, set(), project_id=project)
+        item = expected[0]
+        identity = item["info"]["id"]
+        for fault in (
+            None,
+            "missing-membership",
+            "foreign-list",
+            "foreign-get",
+            "foreign-export",
+        ):
+            with self.subTest(fault=fault):
+                native = Native({key: item[key] for key in ("info", "messages")})
+
+                def observations(method, route, _body):
+                    self.assertEqual(method, "GET")
+                    parsed = urlsplit(route)
+                    if parsed.path == "/api/session":
+                        self.assertEqual(
+                            parse_qs(parsed.query, keep_blank_values=True),
+                            {
+                                "order": ["asc"],
+                                "limit": ["100"],
+                                "project": [project],
+                                "subpath": [""],
+                            },
+                        )
+                        if fault == "missing-membership":
+                            return {"data": [], "cursor": {}}
+                        row = copy.deepcopy(item["info"])
+                        if fault == "foreign-list":
+                            row["location"]["directory"] += "/foreign"
+                        return page([row])
+                    if (
+                        fault == "foreign-get"
+                        and parsed.path == f"/api/session/{identity}"
+                    ):
+                        return {"data": {**item["info"], "projectID": "other"}}
+                    if fault == "foreign-export" and parsed.path.endswith("/export"):
+                        return {
+                            "data": {
+                                "info": {**item["info"], "projectID": "other"},
+                                "messages": item["messages"],
+                            }
+                        }
+                    return None
+
+                native.hook = observations
+                catalog = tui_sessions.SessionCatalog(native, "workspace", "synthetic")
+                if fault is None:
+                    engine.verify_studio_root_imports(catalog, expected)
+                    self.assertTrue(
+                        any(route.endswith("/export") for _, route, _ in native.calls)
+                    )
+                else:
+                    with self.assertRaisesRegex(
+                        engine.SessionBackupError, "native-scope"
+                    ):
+                        engine.verify_studio_root_imports(catalog, expected)
+                self.assertEqual(native.mutations(), [])
 
 
 class GatesTests(unittest.TestCase):

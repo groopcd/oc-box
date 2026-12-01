@@ -11,6 +11,13 @@ include src/oc_box/activity_timeline_events.mjs
 include src/oc_box/inline_timestamps.mjs src/oc_box/inline_timestamps_tui.mjs
 include src/oc_box/web_sessions.css
 include src/oc_box/web_studio_shell.css src/oc_box/web_studio_shell.mjs
+include src/oc_box/web_manager_read_panels.mjs src/oc_box/web_manager_operation_panels.mjs
+include src/oc_box/web_manager_session_panel.mjs
+include src/oc_box/web_manager_settings_panel.mjs
+include src/oc_box/web_manager_bootstrap.mjs
+include src/oc_box/web_manager_frame_bootstrap.mjs
+include src/oc_box/web_manager_terminal_panel.mjs
+include src/oc_box/web_manager_terminal_viewport.mjs
 include src/oc_box/web_studio_transcript.css src/oc_box/web_studio_transcript.mjs
 include src/oc_box/web_studio_composer.css src/oc_box/web_studio_composer.mjs
 include src/oc_box/web_named_login.html src/oc_box/web_named_login.css src/oc_box/web_named_login.mjs

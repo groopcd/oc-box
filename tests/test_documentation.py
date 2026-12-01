@@ -82,6 +82,7 @@ class DocumentationTests(unittest.TestCase):
             dependencies.parser(),
             logs_cli.parser(),
             workspace_service.web_parser(),
+            workspace_service.web_parser(studio=True),
             tui.parser(),
             box.secrets_parser(),
             box.completion_parser(),

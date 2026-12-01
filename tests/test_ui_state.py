@@ -384,16 +384,23 @@ class WiringTests(unittest.TestCase):
         return self.ping
 
     def test_ready_probe_is_pinned_and_quiet_on_refusal(self):
+        api = self.native.workspace_service.api
         self.assertTrue(ui.available(self.native, self.data, self.connection))
         self.assertEqual(
-            self.native.workspace_service.api.call_args.args[3:5],
+            api.call_args.args[3:6],
             (
                 "POST",
                 ui._target("ping", "/synthetic/project"),
+                {"input": {}},
             ),
         )
-        self.native.workspace_service.api.side_effect = box.BoxError("private-sentinel")
-        self.assertFalse(ui.available(self.native, self.data, self.connection))
+        responses = [{}, {"data": [ACTIVE_PLUGIN]}]
+        for index, stage in enumerate(("model", "catalog", "ping")):
+            with self.subTest(stage=stage):
+                api.reset_mock()
+                api.side_effect = responses[:index] + [box.BoxError("private-sentinel")]
+                self.assertFalse(ui.available(self.native, self.data, self.connection))
+                self.assertEqual(api.call_count, index + 1)
 
     def test_early_empty_catalog_waits_for_one_active_helper_and_pings_once(self):
         api = self.native.workspace_service.api

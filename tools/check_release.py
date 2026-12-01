@@ -19,6 +19,44 @@ from pathlib import Path
 
 SOURCE = "src/oc_box/version_info.py"
 CHANNEL_BRANCHES = {"stable": "master", "devel": "devel"}
+STUDIO_POLICY = ".github/studio-release-policy"
+STUDIO_V5_PROFILE = "studio-v1"
+STUDIO_WORKSPACE_ONLY_PROFILE = "studio-workspace-only-v1"
+STUDIO_WORKSPACE_ONLY_V2_PROFILE = "studio-workspace-only-v2"
+STUDIO_WORKSPACE_ONLY_PROFILES = (
+    STUDIO_WORKSPACE_ONLY_PROFILE,
+    STUDIO_WORKSPACE_ONLY_V2_PROFILE,
+)
+
+
+def studio_profile(root, *, commit="HEAD"):
+    """Read the exact tracked Studio profile, independent of working-tree bytes."""
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(root), *args], stderr=subprocess.PIPE, timeout=10
+        )
+
+    entry = git("ls-tree", commit, "--", STUDIO_POLICY)
+    if not entry:
+        return None
+    if not entry.startswith(b"100644 blob "):
+        raise ValueError("Unsupported tracked Studio release policy")
+    blob = entry.split(maxsplit=3)[2].decode("ascii")
+    size = git("cat-file", "-s", blob)
+    for profile in (STUDIO_V5_PROFILE, *STUDIO_WORKSPACE_ONLY_PROFILES):
+        marker = (profile + "\n").encode("ascii")
+        if (
+            size == f"{len(marker)}\n".encode("ascii")
+            and git("cat-file", "blob", blob) == marker
+        ):
+            return profile
+    raise ValueError("Unsupported tracked Studio release policy")
+
+
+def publication_policy(root):
+    """Keep Studio profiles on the same manual publication route."""
+    return "studio" if studio_profile(root) is not None else "legacy"
 
 
 def source_identity(text):
@@ -114,7 +152,8 @@ def validate(root, *, publish=False, tag=None, release=None):
             ) from None
     elif tag is not None or release is not None:
         raise ValueError("Release inputs require explicit publication validation")
-    return {
+    profile = studio_profile(root, commit=commit)
+    identity = {
         "version": public + "+g" + commit[:7],
         "distribution_version": public,
         "commit": commit,
@@ -125,16 +164,28 @@ def validate(root, *, publish=False, tag=None, release=None):
         "tag": expected_tag,
         "publish_validated": publish,
     }
+    if profile in STUDIO_WORKSPACE_ONLY_PROFILES:
+        # Keep the legacy and v5 identity bytes unchanged.
+        identity["studio_profile"] = profile
+    return identity
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument(
+        "--policy", action="store_true", help="print the tracked release policy"
+    )
     parser.add_argument("--tag")
     parser.add_argument("--release-json", type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.policy:
+            if args.publish or args.tag is not None or args.release_json is not None:
+                raise ValueError("Policy inspection does not accept publication inputs")
+            print(publication_policy(args.root))
+            return 0
         release = (
             json.loads(args.release_json.read_text())
             if args.release_json is not None

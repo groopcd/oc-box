@@ -75,20 +75,27 @@ def _read(stream):
     return value
 
 
-def _running_instance(box, data, target, *, env=None):
-    """Read the real owned running instance, never retry by mutable name."""
+def _inspect_one(box, kind, target, *, env, deadline, engine=None):
     with box.captured_output(private=True) as output:
-        result = box.podman(
-            "container",
-            "inspect",
-            target,
+        timeout = _INSPECT_TIMEOUT
+        if deadline is not None:
+            timeout = min(timeout, deadline - monotonic())
+            if not timeout > 0:
+                raise OwnerLeaseError()
+        argv = (kind, "inspect", target)
+        options = dict(
             private=True,
             check=False,
-            timeout=_INSPECT_TIMEOUT,
+            timeout=timeout,
             env=box.maintenance_host_env() if env is None else env,
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.DEVNULL,
+        )
+        result = (
+            box.podman(*argv, **options)
+            if engine is None
+            else box.run([*engine, *argv], cwd="/", **options)
         )
         if result.returncode:
             raise OwnerLeaseError()
@@ -99,7 +106,24 @@ def _running_instance(box, data, target, *, env=None):
     entries = json.loads(payload, object_pairs_hook=_unique)
     if type(entries) is not list or len(entries) != 1 or type(entries[0]) is not dict:
         raise OwnerLeaseError()
-    info = entries[0]
+    return entries[0]
+
+
+def _running_instance(
+    box,
+    data,
+    target,
+    *,
+    env=None,
+    require_passive=False,
+    deadline=None,
+    prepared_mounts=False,
+    engine=None,
+):
+    """Read the real owned running instance, never retry by mutable name."""
+    info = _inspect_one(
+        box, "container", target, env=env, deadline=deadline, engine=engine
+    )
     container = info.get("Id")
     state = info["State"]
     started = state.get("StartedAt")
@@ -141,7 +165,63 @@ def _running_instance(box, data, target, *, env=None):
         or home[0].get("Name") != data["home_volume"]
     ):
         raise OwnerLeaseError()
+    if require_passive or prepared_mounts:
+        if __package__:
+            from .history_recovery import passive_workspace_mounts
+        else:
+            from history_recovery import passive_workspace_mounts
+
+        # Use the same inspection, not a second lookup or the weaker
+        # attach-only exception for legacy PATH-selected startup.
+        signature = passive_workspace_mounts(box, data, info)
+        if prepared_mounts:
+            if (
+                container != target
+                or len(mounts) != 2
+                or any(item.get("RW") is not True for item in mounts)
+                or host.get("Privileged") is not False
+            ):
+                raise OwnerLeaseError()
+            return container, started, signature
     return container, started
+
+
+def _prepared_home(box, data, source, *, env, deadline, engine=None, stopped=False):
+    """Read only the same engine's ordinary private named volume."""
+    name = data["home_volume"]
+    if (
+        type(stopped) is not bool
+        or name != "oc-box-home-" + data["id"]
+        or not source.endswith(f"/{name}/_data")
+    ):
+        raise OwnerLeaseError()
+    volume = _inspect_one(
+        box, "volume", name, env=env, deadline=deadline, engine=engine
+    )
+    # Podman need not mount an optionless local volume on the host. Its
+    # counter can be zero while the container's separately checked bind exists.
+    mount_counts = (0,) if stopped else (0, 1)
+    if (
+        volume.get("Name") != name
+        or volume.get("Driver") != "local"
+        or volume.get("Scope") != "local"
+        or volume.get("Options") not in (None, {})
+        or volume.get("Anonymous", False) is not False
+        or volume.get("StorageID", "") != ""
+        or volume.get("Mountpoint") != source
+        or type(volume.get("MountCount")) is not int
+        or volume["MountCount"] not in mount_counts
+        or type(volume.get("Labels")) is not dict
+        or volume["Labels"].get(box.LABEL) != data["id"]
+    ):
+        raise OwnerLeaseError()
+    created = volume.get("CreatedAt")
+    if not isinstance(created, str) or not 1 <= len(created) <= 64:
+        raise OwnerLeaseError()
+    timestamp = datetime.fromisoformat(created)
+    if timestamp.tzinfo is None or timestamp.year <= 1:
+        raise OwnerLeaseError()
+    return name, source, created
 
 
 class NamedControl:

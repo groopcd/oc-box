@@ -24,15 +24,21 @@ approved mockup (`21e966ce80d2dde4db853c5a784ef10b28d90af4`); it is not the loca
 Full TUI or a browser gateway to host management.
 
 - **Status** shows the workspace label, verified TUI membership and the
-  retained browser selection. Refresh is explicit; there are no host resource
-  readings, workspace registry, or activity entries.
-- **Settings** stages display density and whether workspace details open.
+  retained browser selection. It supports explicit refresh and opt-in
+  membership follow; there are no resource readings, host registry, or
+  activity entries.
+- **Settings** stages display density, whether workspace details open, and
+  whether the visible Status panel follows TUI membership. Follow is off by
+  default, uses a 1–60 second interval, and pauses on a failed check until a
+  successful explicit refresh. It never follows private history.
   Apply affects only this page; Reset to defaults stages defaults, and Revert
   or Esc discards unapplied changes. Reload resets the preferences. There is
-  no automatic refresh, browser storage, or host/native settings write.
+  no browser storage or host/native settings write.
 - **Sessions** lists selected-source metadata in a searchable table. Archive
-  filters apply only to workspace history. An explicit row open returns to
-  the last chat layout and uses the existing native selection checks.
+  filters apply only to workspace history. Favorites are page-local filters
+  for verified rows, not a way to restore an unavailable membership or
+  history entry. An explicit row open returns to the last chat layout and
+  uses the existing native selection checks.
 - **Terminals**, **Logs**, **Storage**, and **Backup/restore** provide local host
   guidance only. The browser manager cannot attach to terminals, read logs or
   storage, or read or write backups.

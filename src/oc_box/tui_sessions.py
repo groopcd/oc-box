@@ -136,12 +136,23 @@ def _check_cancelled(cancelled):
         _fail("cancelled")
 
 
+def _stock_terminal_page(page):
+    """Stock 2.4.1 omits both undefined cursors on the final empty page."""
+    return (
+        isinstance(page, dict)
+        and isinstance(page.get("data"), list)
+        and isinstance(page.get("cursor"), dict)
+        and page == {"data": [], "cursor": {}}
+    )
+
+
 def list_sessions(request, *, directory=None, cancelled=None):
     """Return a complete inventory or raise; no partial-result success.
 
     Omitted archived/parentID filters intentionally include archived and child
     sessions. A short *or empty* page is not completion if it has a next cursor.
-    Cursors are opaque and URL encoded; missing next is invalid, not exhaustion.
+    Cursors are opaque and URL encoded. Only the exact stock empty terminal
+    envelope may omit next.
     """
     if directory is not None and not _directory(directory):
         _fail("invalid-directory")
@@ -159,6 +170,8 @@ def list_sessions(request, *, directory=None, cancelled=None):
             route + ("&cursor=" + quote(cursor, safe="") if cursor else ""),
         )
         _check_cancelled(cancelled)
+        if _stock_terminal_page(page):
+            return values
         if (
             not isinstance(page, dict)
             or not isinstance(page.get("data"), list)
@@ -231,6 +244,7 @@ class SessionCatalog:
         self.ownership = ownership
         self.managed_ids = frozenset(managed_ids)
         self._snapshots, self._previews = {}, {}
+        self._snapshot_directory = None
 
     def _validate_binding(self):
         request, origin, store = self._binding
@@ -242,10 +256,23 @@ class SessionCatalog:
         values = list_sessions(self.request, directory=directory, cancelled=cancelled)
         # A failed/cancelled refresh never replaces the last complete snapshot.
         self._snapshots = {item["id"]: copy.deepcopy(item) for item in values}
+        self._snapshot_directory = directory
         self._previews.clear()
         return values
 
-    def _get(self, ident):
+    def retained_session(self, session_id, *, directory):
+        """Return a copy from the completed directory-scoped inventory, no I/O."""
+        self._validate_binding()
+        session_identity(self.origin, self.store, session_id)
+        if not _directory(directory) or self._snapshot_directory != directory:
+            _fail("snapshot-required")
+        expected = self._snapshots.get(session_id)
+        if expected is None or expected["location"]["directory"] != directory:
+            _fail("snapshot-required")
+        return copy.deepcopy(expected)
+
+    def read_session(self, ident):
+        """Read exact normalized metadata without changing the catalog selection."""
         self._validate_binding()
         if not _session_id(ident):
             _fail("invalid-identity")
@@ -258,10 +285,11 @@ class SessionCatalog:
         return value
 
     def _unchanged(self, expected):
-        if self._get(expected["id"]) != expected:
+        if self.read_session(expected["id"]) != expected:
             _fail("snapshot-changed")
 
-    def _idle(self, identities):
+    def observe_ownership(self, identities):
+        """Check the existing source connection without testing activity."""
         self._validate_binding()
         if self.ownership is None:
             _fail("ownership-unknown")
@@ -272,6 +300,10 @@ class SessionCatalog:
         if ownership not in ("exclusive", "process-local"):
             _fail("ownership-unknown")
         self._validate_binding()
+        return ownership
+
+    def _idle(self, identities):
+        ownership = self.observe_ownership(identities)
         # Two complete quiet pairs catch the completed-job -> foreground handoff.
         for _ in range(2):
             response = _call(self.request, "GET", "/api/session/active")
@@ -304,6 +336,20 @@ class SessionCatalog:
 
     def archive(self, session_id, archived):
         """PATCH only the selected native session; 204/None is success."""
+        self._archive(session_id, archived)
+
+    def archive_reviewed(self, session_id, archived, *, authorize):
+        """Gate the same PATCH with the final snapshot and exact addressed IDs.
+
+        ``authorize(snapshot, ids, ownership)`` runs just before the PATCH.
+        Returned IDs describe the request, not observed native effects; the
+        caller must independently verify them with a fresh metadata read.
+        """
+        if not callable(authorize):
+            _fail("archive-authorization")
+        return self._archive(session_id, archived, authorize=authorize)
+
+    def _archive(self, session_id, archived, *, authorize=None):
         self._validate_binding()
         if type(archived) is not bool:
             _fail("invalid-archive-state")
@@ -312,25 +358,46 @@ class SessionCatalog:
         if expected is None:
             _fail("snapshot-required")
         self._unchanged(expected)
-        self._idle([session_id])
+        ownership = self._idle([session_id])
         self._unchanged(expected)
         self._validate_binding()
-        result = _call(
-            self.request,
-            "PATCH",
-            "/api/session/" + quote(session_id, safe=""),
-            {"archived": archived},
-        )
-        self._snapshots.pop(session_id, None)
-        self._previews.clear()
+        addressed = (session_id,)
+        if authorize is not None:
+            if (
+                authorize(copy.deepcopy(expected), addressed, ownership) is not True
+                or self._snapshots.get(session_id) != expected
+            ):
+                _fail("archive-authorization")
+            self._validate_binding()
+        received = False
+        try:
+            result = _call(
+                self.request,
+                "PATCH",
+                "/api/session/" + quote(session_id, safe=""),
+                {"archived": archived},
+            )
+            received = True
+        finally:
+            # A reviewed request with a lost reply may already have taken effect.
+            if received or authorize is not None:
+                self._snapshots.pop(session_id, None)
+                self._previews.clear()
         if result is not None:
             _fail("invalid-mutation-response")
-        return None
+        return addressed
 
-    def _delete_snapshot(self, session_id):
+    def _delete_inventory(self):
         # No directory filter: native DELETE follows children across locations.
+        self._validate_binding()
         values = list_sessions(self.request)
-        selected = _descendants(values, session_id)
+        self._validate_binding()
+        return values
+
+    def _delete_snapshot(self, session_id, *, check_tree=None):
+        selected = _descendants(self._delete_inventory(), session_id)
+        if check_tree is not None and check_tree(selected) is not True:
+            _fail("delete-scope")
         for item in selected:
             self._unchanged(item)
         if (
@@ -364,9 +431,18 @@ class SessionCatalog:
                 _fail("session-terminal-running")
 
     def prepare_delete(self, session_id):
+        return self._prepare_delete(session_id)
+
+    def prepare_reviewed_delete(self, session_id, *, check_tree):
+        """Check the complete cascade's scope before per-session requests."""
+        if not callable(check_tree):
+            _fail("delete-scope")
+        return self._prepare_delete(session_id, check_tree=check_tree)
+
+    def _prepare_delete(self, session_id, *, check_tree=None):
         self._validate_binding()
         session_identity(self.origin, self.store, session_id)
-        selected, ownership = self._delete_snapshot(session_id)
+        selected, ownership = self._delete_snapshot(session_id, check_tree=check_tree)
         previous = self._snapshots.get(session_id)
         if previous is not None and previous != selected[0]:
             _fail("snapshot-changed")
@@ -381,8 +457,7 @@ class SessionCatalog:
         self._previews = {preview["token"]: copy.deepcopy(preview)}
         return preview
 
-    def delete(self, preview):
-        """Revalidate confirmed origin, full tree, identity and quiet ownership."""
+    def _validate_delete_preview(self, preview, *, reviewed):
         self._validate_binding()
         if not isinstance(preview, dict) or not isinstance(preview.get("token"), str):
             _fail("invalid-preview")
@@ -391,12 +466,45 @@ class SessionCatalog:
             _fail("invalid-preview")
         if preview["origin"] != self.origin or preview["store"] != self.store:
             _fail("origin-changed")
-        selected, ownership = self._delete_snapshot(preview["id"])
+
+        # On the reviewed workspace path, do not probe any newly linked rows
+        # outside the exact reviewed tree. The unfiltered inventory is needed
+        # to discover them, but it does not authorize requests for them.
+        def exact(selected):
+            return selected == expected["sessions"]
+
+        selected, ownership = self._delete_snapshot(
+            preview["id"], check_tree=exact if reviewed else None
+        )
         if selected != preview["sessions"] or ownership != preview["ownership"]:
             _fail("snapshot-changed")
+        return selected, ownership
+
+    def revalidate_reviewed_delete(self, preview):
+        """Recheck the original preview without producing a replacement token."""
+        self._validate_delete_preview(preview, reviewed=True)
+
+    def delete(self, preview):
+        """Revalidate confirmed origin, full tree, identity and quiet ownership."""
+        self._delete(preview)
+
+    def delete_reviewed(self, preview, *, authorize, verifying):
+        """Review one native cascade and verify its observable ID delta.
+
+        The final validated inventory and DELETE are not a native transaction.
+        ``authorize`` must approve the exact final rows, IDs and ownership.
+        ``verifying`` rechecks authority after the native acknowledgement.
+        """
+        if not callable(authorize) or not callable(verifying):
+            _fail("delete-authorization")
+        return self._delete(preview, authorize=authorize, verifying=verifying)
+
+    def _delete(self, preview, *, authorize=None, verifying=None):
+        reviewed = authorize is not None
+        selected, ownership = self._validate_delete_preview(preview, reviewed=reviewed)
         # A second full tree observation also detects newly linked children that
         # appeared during identity/activity reads. Native still has a final race.
-        if _descendants(list_sessions(self.request), preview["id"]) != selected:
+        if _descendants(self._delete_inventory(), preview["id"]) != selected:
             _fail("snapshot-changed")
         for item in selected:
             self._unchanged(item)
@@ -404,15 +512,49 @@ class SessionCatalog:
             _fail("snapshot-changed")
         self._no_running_terminals(selected)
         self._validate_binding()
-        result = _call(
-            self.request, "DELETE", "/api/session/" + quote(preview["id"], safe="")
-        )
-        self._previews.clear()
-        for item in selected:
-            self._snapshots.pop(item["id"], None)
+        addressed = tuple(item["id"] for item in selected)
+        if reviewed:
+            # Also catch children linked during the last terminal reads. Keep
+            # only the expected survivor IDs, not other projects' metadata.
+            inventory = self._delete_inventory()
+            if (
+                _descendants(inventory, preview["id"]) != selected
+                or self.observe_ownership(addressed) != ownership
+                or self._previews.get(preview["token"]) != preview
+            ):
+                _fail("snapshot-changed")
+            remaining = {item["id"] for item in inventory}.difference(addressed)
+            del inventory
+            if authorize(copy.deepcopy(selected), addressed, ownership) is not True:
+                _fail("delete-authorization")
+            self._validate_binding()
+            if self._previews.get(preview["token"]) != preview:
+                _fail("invalid-preview")
+            self._previews.clear()  # Spend even if the native response is lost.
+        received = False
+        try:
+            result = _call(
+                self.request, "DELETE", "/api/session/" + quote(preview["id"], safe="")
+            )
+            received = True
+        finally:
+            if received or reviewed:
+                self._previews.clear()
+                for ident in addressed:
+                    self._snapshots.pop(ident, None)
         if result is not None:
             _fail("invalid-mutation-response")
-        return None
+        if reviewed:
+            if verifying() is not True:
+                _fail("delete-authorization")
+            observed = self._delete_inventory()
+            if (
+                {item["id"] for item in observed} != remaining
+                or any(item.get("parentID") in addressed for item in observed)
+                or self.observe_ownership(addressed) != ownership
+            ):
+                _fail("delete-unverified")
+        return addressed
 
 
 def archive_associations(

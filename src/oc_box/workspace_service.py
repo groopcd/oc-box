@@ -44,6 +44,9 @@ _QUIET_HISTORY_SOURCE = contextvars.ContextVar(
     "oc_box_quiet_history_source", default=None
 )
 LIFECYCLE_LOCK = contextvars.ContextVar("oc_box_owner_lifecycle_lock", default=None)
+_LIFECYCLE_ORIGIN = contextvars.ContextVar(
+    "oc_box_owner_lifecycle_origin", default=None
+)
 _NAMED_ONLY = "named-only"
 MAX_CONTROL = 16384
 PROXY = """import os,select,socket,sys
@@ -92,6 +95,42 @@ def socket_path(box, data, *, create=True):
 
 def live_connection():
     return CONNECTION.get(None)
+
+
+@contextlib.contextmanager
+def _hold_lifecycle_scope(path, stream):
+    held = (path, stream)
+    lock_token = LIFECYCLE_LOCK.set(held)
+
+    def original():
+        nonlocal origin_token
+        if LIFECYCLE_LOCK.get() is not held or _LIFECYCLE_ORIGIN.get() is not original:
+            return False
+        # A copied Context can see both values, but cannot reset a token
+        # created in the original Context. No lock or connection is replaced.
+        try:
+            _LIFECYCLE_ORIGIN.reset(origin_token)
+        except (ValueError, RuntimeError):
+            return False
+        origin_token = _LIFECYCLE_ORIGIN.set(original)
+        return True
+
+    restore_origin = _LIFECYCLE_ORIGIN.set(original)
+    try:
+        origin_token = _LIFECYCLE_ORIGIN.set(original)
+        yield
+    finally:
+        # Restoration is independent of the observation token, including an
+        # interruption between its reset and renewal.
+        try:
+            _LIFECYCLE_ORIGIN.reset(restore_origin)
+        finally:
+            LIFECYCLE_LOCK.reset(lock_token)
+
+
+def _original_lifecycle_context():
+    original = _LIFECYCLE_ORIGIN.get()
+    return original is not None and original()
 
 
 class HistorySource:
@@ -892,6 +931,7 @@ def client_command(
     if type(image_preview) is not bool:
         raise box.BoxError("Invalid private workspace image-preview setting.")
     active_engine = getattr(guarded, "engine_env", None)
+    reviewed = getattr(guarded, "owning_engine", None)
     if active_engine is None:
         active_engine = _borrowed_device_engine(data, guarded_container)
     if engine_env is not None and (
@@ -1023,9 +1063,14 @@ def client_command(
                     names[preview.ROOTS] = json.dumps(mounts)
 
                     def preview_host_open(kind, candidate):
-                        sources = preview.host_export_mounts(
-                            box, data, container, **engine_options
-                        )
+                        with (
+                            safeguard.reviewed_engine_scope(reviewed)
+                            if reviewed is not None
+                            else contextlib.nullcontext()
+                        ):
+                            sources = preview.host_export_mounts(
+                                box, data, container, **engine_options
+                            )
                         if sources is None:
                             raise file_preview_host.PreviewError(
                                 "host-mounts-unverified",
@@ -1563,10 +1608,18 @@ class Owner:
         self._named_control = None
         self._guest_stop_token = guest_stop_token
         self._guest_proof = None
+        self._retained_studio = None
         self._engine_env = None
+        self._reviewed_engine = None
 
     def __enter__(self):
         box = self.box
+        if self._retained_studio is not None:
+            self._retained_studio._require_held()
+            if self._retained_studio._resident_requested:
+                raise box.BoxError(
+                    "Studio retains the prepared resident attempt; ordinary startup is unavailable."
+                )
         # The caller owns the lifecycle lock. A refused connection is stale;
         # a live controller must never be replaced by a new server.
         named = self._named_stop_token is not None
@@ -1575,8 +1628,9 @@ class Owner:
         guarded = safeguard.current() if safeguard else None
         pinned = getattr(guarded, "engine_env", None)
         # Request threads do not inherit Admission. Keep only the verified
-        # Podman environment on this owner, never in the lease reply.
+        # Podman environment and optional reviewed binding, never in a reply.
         self._engine_env = pinned.copy() if pinned is not None else None
+        self._reviewed_engine = getattr(guarded, "owning_engine", None)
         if named and guarded:
             # These startup envelopes were verified separately. Do not waive
             # either exact readiness check to let one masquerade as the other.
@@ -1693,6 +1747,7 @@ class Owner:
                     stdout=subprocess.PIPE,
                     stderr=self.error_file,
                     start_new_session=True,
+                    **getattr(command, "engine_spawn_options", {}),
                 )
             assert self.child.stdout is not None
             output = bytearray()
@@ -1763,6 +1818,11 @@ class Owner:
                 )
             self.connection["workspace"] = self.data["id"]
             self.connection["image_preview"] = self.image_preview
+            if guest:
+                # The managed Gateway is the only external guest admission.
+                # An ordinary info/attach reply (or an ambient CONNECTION)
+                # could retain this password past any counted client lifetime.
+                return self
             if guarded:
                 self.connection["_runtime_container"] = guarded.record.container
                 self.connection["_runtime_digest"] = guarded.record.digest
@@ -1791,7 +1851,9 @@ class Owner:
             self.thread.start()
             return self
         except BaseException:
-            self.shutdown()
+            if self._retained_studio is None:
+                self.shutdown()
+            # The explicit scope owns even a partially prepared retained owner.
             raise
 
     def publish(self, session):
@@ -1802,6 +1864,8 @@ class Owner:
         if self._guest_proof is not None:
             try:
                 self._guest_proof.before_publish()
+                if self._retained_studio is not None:
+                    self._retained_studio._pin_publication(self)
             except (
                 self.box.BoxError,
                 OSError,
@@ -1839,7 +1903,12 @@ class Owner:
             engine_options = (
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
             )
-            with history_recovery.budget(4):
+            with (
+                history_recovery.budget(4),
+                self.box.runtime_safeguard.reviewed_engine_scope(self._reviewed_engine)
+                if self._reviewed_engine is not None
+                else contextlib.nullcontext(),
+            ):
                 snapshot = native_tabs.inspect(
                     self.box, self.data, connection=self.connection, **engine_options
                 )
@@ -1881,6 +1950,10 @@ class Owner:
         assert self.child is not None
         held = False
         with stream:
+            if self._guest_stop_token is not None or self._guest_proof is not None:
+                # Also refuse stale/already accepted legacy streams, before
+                # admitting a hold, native metadata I/O or replying.
+                return
             try:
                 _, uid, _ = struct.unpack(
                     "3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -1946,8 +2019,33 @@ class Owner:
                         self.clients -= 1
                         self.condition.notify_all()
 
+    def _guest_control_withheld(self, proof):
+        """Only an original guest with no ordinary endpoint publication."""
+        with self.condition:
+            return (
+                proof is not None
+                and self._guest_proof is proof
+                and self._guest_stop_token is not None
+                and self._guest_stop_token == proof.stop_token
+                and self._named_stop_token is None
+                and self._named_control is None
+                and self.listener is None
+                and not self.bound
+                and not hasattr(self, "token")
+                and self.clients == 0
+                and not self.closing
+                and live_connection() is None
+                and not os.path.lexists(self.address)
+            )
+
     def wait_clients(self):
+        if self._retained_studio is not None:
+            raise self.box.BoxError(
+                "Studio retains this workspace owner; use its explicit foreground release."
+            )
         assert self.child is not None
+        if self._guest_stop_token is not None or self._guest_proof is not None:
+            raise self.box.BoxError("Studio guest requires its original work fence.")
         with self.condition:
             if self.clients:
                 if lifecycle_output.concise():
@@ -1970,12 +2068,32 @@ class Owner:
                 self.condition.wait(timeout=0.2)
             self.closing = True
 
-    def shutdown(self):
+    def shutdown(self, *, _studio_scope=None):
+        if self._guest_proof is not None and self._guest_proof._resident_claimed:
+            raise self.box.BoxError(
+                "Studio guest requires its original resident custody."
+            )
+        studio = self._retained_studio
+        if (
+            self._guest_proof is not None
+            and not self._guest_proof.studio_release_ready()
+        ):
+            raise self.box.BoxError(
+                "Studio browser cleanup is not verified; retain the original workspace owner."
+            )
+        if (studio is not None and not studio._may_shutdown(self, _studio_scope)) or (
+            studio is None and _studio_scope is not None
+        ):
+            raise self.box.BoxError(
+                "Studio retains this workspace owner; use its explicit foreground release."
+            )
         self.closing = True
         guest_retired = True
         if self._guest_proof is not None:
             self._guest_proof.retire()
-        if self.listener:
+        if studio is not None:
+            studio._retire_controller()
+        elif self.listener:
             self.listener.close()
             if hasattr(self, "thread"):
                 self.thread.join(timeout=2)
@@ -1987,7 +2105,10 @@ class Owner:
                 try:
                     self._guest_proof.retire_worker(self.child)
                 except (OSError, ValueError, subprocess.SubprocessError):
-                    pass
+                    if studio is not None:
+                        raise self.box.BoxError(
+                            "Studio guest native owner retirement could not be verified."
+                        ) from None
                 else:
                     guest_retired = True
             else:
@@ -2255,6 +2376,23 @@ def _gateway_socket_identity(listener):
     return fd, info.st_dev, info.st_ino
 
 
+def _close_exact_gateway_socket(listener, identity):
+    """Close only the pinned local descriptor; this is not worker drain."""
+    if listener.fileno() < 0:
+        return False
+    try:
+        original = _gateway_socket_identity(listener) == identity
+    except (OSError, ValueError):
+        original = False
+    if original:
+        listener.close()
+        return listener.fileno() < 0
+    # Do not let a Python finalizer close a descriptor now owned by a
+    # different socket (or another object entirely).
+    listener.detach()
+    return False
+
+
 class _GatewayListenerProof:
     """Listener evidence only; never an owner lease or worker drain verdict."""
 
@@ -2328,23 +2466,9 @@ class _GatewayListenerProof:
         )
 
     def _close_original(self):
-        # Never close a different socket that replaced the descriptor.
-        # This confirms only the local close, not acceptor or worker drain.
         with self._lock:
             self._retired = True
-            if self._listener.fileno() < 0:
-                return False
-            try:
-                original = _gateway_socket_identity(self._listener) == self._identity
-            except (OSError, ValueError):
-                original = False
-            if original:
-                self._listener.close()
-                return self._listener.fileno() < 0
-            # Fail closed without leaving a Python finalizer that could
-            # later close a descriptor now owned by a different socket.
-            self._listener.detach()
-            return False
+            return _close_exact_gateway_socket(self._listener, self._identity)
 
 
 class Gateway:
@@ -2708,20 +2832,49 @@ def preflight_port(port):
         probe.bind(("127.0.0.1", port))
 
 
-def web_parser():
-    if __package__:
-        from .log_config import add_launch_arguments
-    else:
-        from log_config import add_launch_arguments
-
+def web_parser(*, studio=False):
+    unavailable = "Full Studio remains unavailable pending verified browser mutations."
     result = argparse.ArgumentParser(
         prog="oc-box web",
-        description="Open Studio around the native web UI on the private V2 workspace service; attach to a running session or own a new foreground lease.",
+        allow_abbrev=not studio,
+        description=(
+            "Open a Studio milestone on a prepared existing workspace in a foreground host terminal. "
+            + unavailable
+            if studio
+            else "Open Studio around the native web UI on the private V2 workspace service; attach to a running session or own a new foreground lease."
+        ),
         epilog=(
-            "Run on the host with OpenCode 2.x. Keep the command open while using "
-            "the loopback browser relay. Sign in with the native one-use link."
+            None
+            if studio
+            else (
+                "Run on the host with OpenCode 2.x. Keep the command open while using "
+                "the loopback browser relay. Sign in with the native one-use link. "
+                "Separate experimental form: oc-box web --studio "
+                "(--read-only | --send-only) [--project PATH | --workspace ID] --session ID. "
+                + unavailable
+            )
         ),
     )
+    if studio:
+        result.add_argument(
+            "--studio",
+            required=True,
+            action="store_true",
+            help="request the experimental retained Studio owner",
+        )
+        mode = result.add_mutually_exclusive_group()
+        mode.add_argument(
+            "--read-only",
+            action="store_true",
+            help="print one pairing link for Studio views without Send or browser mutations",
+        )
+        mode.add_argument(
+            "--send-only",
+            action="store_true",
+            help="enable reviewed native Send for both views; other browser mutations stay unavailable",
+        )
+    else:
+        result.set_defaults(studio=False)
     group = result.add_mutually_exclusive_group()
     group.add_argument(
         "--project",
@@ -2732,8 +2885,21 @@ def web_parser():
     result.add_argument(
         "--session",
         metavar="ID",
-        help="explicit existing private-service conversation ID; overrides the launcher selection",
+        required=studio,
+        help=(
+            "explicit existing root session ID in the registered workspace"
+            if studio
+            else "explicit existing private-service conversation ID; overrides the launcher selection"
+        ),
     )
+    if studio:
+        return result
+
+    if __package__:
+        from .log_config import add_launch_arguments
+    else:
+        from log_config import add_launch_arguments
+
     result.add_argument(
         "--port",
         type=int,
@@ -2756,7 +2922,7 @@ def web_parser():
     result.add_argument(
         "--workspace-layout",
         action="store_true",
-        help="compatibility flag; Studio is now the only browser workspace layout on launch",
+        help="compatibility flag; ordinary web always uses the existing Studio layout",
     )
     result.add_argument(
         "--no-vault",
@@ -2765,3 +2931,16 @@ def web_parser():
     )
     add_launch_arguments(result)
     return result
+
+
+def parse_web_args(arguments):
+    # Keep old abbreviations such as --s for --session, but do not let an
+    # abbreviation, --workspace-layout, or an option value select this owner.
+    studio = False
+    for argument in arguments:
+        if argument == "--":
+            break
+        if argument == "--studio":
+            studio = True
+            break
+    return web_parser(studio=studio).parse_args(arguments)

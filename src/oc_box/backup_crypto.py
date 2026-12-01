@@ -236,9 +236,20 @@ def passphrase_minimum(recipients, override=None):
         raise BackupError(str(exc)) from exc
 
 
-def encrypt_passphrase(private, output, minimum):
+def encrypt_passphrase(private, output, minimum, *, protect=None):
+    def guarded_reader(prompt):
+        protect()
+        value = secret_prompt.read_secret(prompt, before_accept=protect)
+        protect()
+        return value
+
     try:
-        phrase = secret_prompt.new_passphrase("backup", minimum)
+        if protect is None:
+            phrase = secret_prompt.new_passphrase("backup", minimum)
+        else:
+            phrase = secret_prompt.new_passphrase(
+                "backup", minimum, reader=guarded_reader
+            )
     except (OSError, EOFError) as exc:
         raise BackupError(
             "Passphrase-encrypted backup requires a controlling host terminal; use --recipient for unattended backups."
@@ -251,10 +262,13 @@ def encrypt_passphrase(private, output, minimum):
             phrase,
             source=source,
             prompts=(b"Enter passphrase", b"Confirm passphrase"),
+            **({"protect": protect} if protect is not None else {}),
         )
 
 
-def _passphrase_tool(command, phrase, *, source=None, prompts=(b"Enter passphrase",)):
+def _passphrase_tool(
+    command, phrase, *, source=None, prompts=(b"Enter passphrase",), protect=None
+):
     """Bounded native age prompt adapter, never a dashboard output parser.
 
     Only age's fixed passphrase protocol is recognized. Its private terminal
@@ -312,6 +326,8 @@ def _passphrase_tool(command, phrase, *, source=None, prompts=(b"Enter passphras
                 if step < len(prompts) and prompts[step] in pending:
                     remaining = memoryview(phrase.encode() + b"\n")
                     while remaining:
+                        if protect is not None:
+                            protect()
                         written = os.write(master, remaining)
                         if not written:
                             raise BackupError("Backup passphrase terminal closed.")
@@ -347,7 +363,9 @@ def _passphrase_tool(command, phrase, *, source=None, prompts=(b"Enter passphras
                 process.wait()
 
 
-def generate_key(recipients, output, *, minimum=None):
+def generate_key(recipients, output, *, minimum=None, protect=None):
+    if protect is not None:
+        protect()
     tools()
     validate_recipients(recipients)
     minimum = passphrase_minimum(recipients, minimum)
@@ -361,7 +379,12 @@ def generate_key(recipients, output, *, minimum=None):
             command.extend(["--recipient", value])
         small(command, data=private)
     else:
-        encrypt_passphrase(private, output, minimum)
+        encrypt_passphrase(
+            private,
+            output,
+            minimum,
+            **({"protect": protect} if protect is not None else {}),
+        )
     output.chmod(0o600)
     return private, recipient
 

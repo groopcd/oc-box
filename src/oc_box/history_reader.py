@@ -376,19 +376,7 @@ def _check_scheduler(connection, profile):
     return table
 
 
-def _check_jobs(connection, deadline):
-    """Validate bounded shell/subagent metadata, never outputs or transcripts.
-
-    All known statuses remain historical metadata, not proof of completion. The
-    unregistered native profile must preserve these rows, including execution
-    claims/inbox state; this guard never edits, acknowledges or resumes anything.
-    """
-
-    def budget():
-        if time.monotonic() >= deadline:
-            raise Refusal("deadline")
-
-    budget()
+def _check_job_tables(connection):
     _table_schema(
         connection,
         "job",
@@ -419,6 +407,22 @@ def _check_jobs(connection, deadline):
         },
         "job-schema",
     )
+
+
+def _check_jobs(connection, deadline):
+    """Validate bounded shell/subagent metadata, never outputs or transcripts.
+
+    All known statuses remain historical metadata, not proof of completion. The
+    unregistered native profile must preserve these rows, including execution
+    claims/inbox state; this guard never edits, acknowledges or resumes anything.
+    """
+
+    def budget():
+        if time.monotonic() >= deadline:
+            raise Refusal("deadline")
+
+    budget()
+    _check_job_tables(connection)
     if connection.execute(
         "SELECT 1 FROM kv WHERE key LIKE 'job.background/%' LIMIT 1"
     ).fetchone():
@@ -1249,6 +1253,7 @@ class _Exports:
                 stdout=subprocess.PIPE,
                 stderr=self.error_file,
                 start_new_session=True,
+                **getattr(command, "engine_spawn_options", {}),
             )
         os.set_blocking(self.child.stdin.fileno(), False)
         os.set_blocking(self.child.stdout.fileno(), False)
@@ -1678,6 +1683,7 @@ class Reader:
                     stdout=subprocess.PIPE,
                     stderr=self.error_file,
                     start_new_session=True,
+                    **getattr(command, "engine_spawn_options", {}),
                 )
             payload = (
                 json.dumps(

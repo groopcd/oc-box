@@ -443,16 +443,24 @@ def workspace_views(page, gateway, first, history):
             "button", name="Open in native chat: Synthetic Archived"
         )
         expect(archived).to_be_visible()
+        page.get_by_role(
+            "button", name="Favorite: Synthetic Archived", exact=True
+        ).click()
+        only_favorites = page.get_by_label("Favorites only (this page)", exact=True)
+        only_favorites.check()
+        expect(table.locator("tbody tr")).to_have_count(1)
+        expect(archived).to_be_visible()
+        only_favorites.uncheck()
         page.get_by_label("Include archived").uncheck()
         expect(archived).to_have_count(0)
         source.select_option("archived")
         expect(archived).to_be_visible()
-        expect(table.get_by_role("button")).to_have_count(1)
+        expect(table.locator("tbody tr")).to_have_count(1)
         source.select_option("history")
         page.get_by_label("Include archived").check()
         search = page.get_by_role("searchbox", name="Search sessions", exact=True)
         search.fill("ses_browser_history")
-        expect(table.get_by_role("button")).to_have_count(1)
+        expect(table.locator("tbody tr")).to_have_count(1)
         expect(
             table.get_by_role(
                 "button", name="Open in native chat: Synthetic History-only"
@@ -465,6 +473,35 @@ def workspace_views(page, gateway, first, history):
             requests == [("GET", web_sessions.CATALOG), ("GET", web_sessions.HISTORY)],
             "History filtering or browsing fetched anything beyond the existing catalogs.",
         )
+        sections.get_by_role("tab", name="Settings", exact=True).click()
+        follow = page.get_by_label("Follow TUI membership")
+        expect(follow).not_to_be_checked()
+        follow.check()
+        page.get_by_label("Interval (seconds)").fill("1")
+        page.get_by_role("button", name="Apply", exact=True).click()
+        require(len(requests) == 2, "Applying Settings started a request in Settings.")
+        with page.expect_response(
+            lambda response: urlsplit(response.url).path == web_sessions.CATALOG
+        ) as sample:
+            sections.get_by_role("tab", name="Status", exact=True).click()
+        require(
+            sample.value.status == 200, "The opted-in Status check did not succeed."
+        )
+        expect(page.locator("#workspace-manager-follow-status")).to_contain_text(
+            "Checking TUI membership"
+        )
+        sections.get_by_role("tab", name="Settings", exact=True).click()
+        follow.uncheck()
+        page.get_by_role("button", name="Apply", exact=True).click()
+        require(
+            requests[-1] == ("GET", web_sessions.CATALOG)
+            and all(
+                method == "GET" and route == web_sessions.CATALOG
+                for method, route in requests[2:]
+            ),
+            "Opted-in Status issued work other than membership reads.",
+        )
+        sections.get_by_role("tab", name="Sessions", exact=True).click()
         preserved()
     finally:
         page.remove_listener("request", first_party)

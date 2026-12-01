@@ -35,6 +35,7 @@ import time
 import traceback
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 
 REPO = Path(__file__).resolve().parents[1]
@@ -542,8 +543,23 @@ def exercise(binary, root):
             transport = LocalTransport(binary, env, project, connection)
             ready = ui_state.available(transport.box, transport.data, connection)
             if not ready:
-                plugins = native("GET", "/api/plugin")["data"]
+                # Diagnose the same location and input envelope without
+                # changing the result of the production readiness check.
+                target = ui_state._target("ping", str(project))
+                deadline = time.monotonic() + 2
+                query = "?location%5Bdirectory%5D=" + quote(str(project), safe="")
                 summaries = []
+                try:
+                    plugins = native("GET", "/api/plugin" + query, deadline=deadline)[
+                        "data"
+                    ]
+                    if not isinstance(plugins, list) or any(
+                        not isinstance(plugin, dict) for plugin in plugins
+                    ):
+                        raise ValueError("Invalid plugin catalog.")
+                except Exception as error:
+                    plugins = []
+                    summaries.append({"exception_type": type(error).__name__})
                 for plugin in plugins:
                     if (
                         "ui-state" not in str(plugin.get("source", {}))
@@ -577,16 +593,28 @@ def exercise(binary, root):
                     )
                 print("PLUGIN_DIAGNOSTIC " + json.dumps(summaries), flush=True)
                 try:
-                    ping = native("POST", ui_state._target("ping", str(project)), {})
+                    ping = native("POST", target, {"input": {}}, deadline=deadline)
                     print(
                         "PING_DIAGNOSTIC "
-                        + json.dumps({"http_ok": ping == {"output": {"protocol": 1}}}),
+                        + json.dumps(
+                            {
+                                "protocol_1": ping == {"output": {"protocol": 1}}
+                                and type(ping["output"]["protocol"]) is int,
+                            }
+                        ),
                         flush=True,
                     )
                 except Exception as error:
                     print(
                         "PING_DIAGNOSTIC "
-                        + json.dumps({"exception_type": type(error).__name__}),
+                        + json.dumps(
+                            {
+                                "exception_type": type(error).__name__,
+                                "http_status": error.code
+                                if isinstance(error, HTTPError)
+                                else None,
+                            }
+                        ),
                         flush=True,
                     )
             require(ready, "public-rpc-ready")

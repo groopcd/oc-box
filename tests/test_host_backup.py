@@ -29,6 +29,24 @@ from oc_box import tui_operation_io
 from oc_box import tui_operations
 
 
+_SPACE_SCHEMA = """
+    CREATE TABLE `space` (
+      `space` text NOT NULL,
+      `key` text NOT NULL,
+      `value` text,
+      `revision` integer NOT NULL,
+      CONSTRAINT `space_pk` PRIMARY KEY(`space`, `key`)
+    );
+"""
+_SPACE_INDEXES = (
+    "CREATE INDEX `space_live_idx` ON `space` (`space`,`revision`) "
+    'WHERE "space"."value" is not null',
+    "CREATE INDEX `space_revision_idx` ON `space` (`space`,`revision`)",
+    "CREATE INDEX `space_tombstone_idx` ON `space` (`space`,`revision`,`value`) "
+    'WHERE "space"."value" is null',
+)
+
+
 class HostBackupTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory(prefix="oc-box-host-backup-test-")
@@ -361,6 +379,20 @@ class HostBackupTests(unittest.TestCase):
             }
         ]
         canonical = native_auth.validate_native_export(json.dumps(rows).encode())
+        epoch = "6a583f9a-22bf-4386-8678-5ae89708a561"
+        seed = ("", "epoch", epoch, 0)
+        rotate = "UPDATE space SET value = '3fb8665a-9559-429d-aa1a-eefdefab14f2'"
+        unknown_space_schema = _SPACE_SCHEMA.replace(
+            "integer NOT NULL", "integer NOT NULL DEFAULT 0"
+        )
+        space_boot_rows = {
+            "space-client": [("client", "epoch", epoch, 0)],
+            "space-floor": [seed, ("", "floor:client", "1", 0)],
+            "space-tombstone": [seed, ("client", "setting", None, 1)],
+            "space-wrong-revision": [("", "epoch", epoch, 0.5)],
+            "space-wrong-value-type": [("", "epoch", epoch.encode(), 0)],
+            "space-wrong-uuid": [("", "epoch", epoch.upper(), 0)],
+        }
         cases = (
             (b"opencode v2.8.9\n", None, None, "success", 1, 2),
             (b"v2.0.0\n", "2.0.0", None, "success", 1, 2),
@@ -375,6 +407,61 @@ class HostBackupTests(unittest.TestCase):
             (b"opencode v2.8.9\n", None, "missing", "native-operation", 1, 1),
             (b"opencode v2.8.9\n", None, "roundtrip", "native-operation", 1, 2),
             (b"opencode v2.8.9\n", None, "verification-work", "native-operation", 1, 2),
+            (b"opencode v2.8.9\n", None, "space", "success", 1, 2),
+            (b"opencode v2.8.9\n", None, "space-empty", "success", 1, 2),
+            (
+                b"opencode v2.8.9\n",
+                None,
+                "space-missing-index",
+                "native-operation",
+                0,
+                1,
+            ),
+            (
+                b"opencode v2.8.9\n",
+                None,
+                "space-changed-index",
+                "native-operation",
+                0,
+                1,
+            ),
+            (b"opencode v2.8.9\n", None, "space-replaced", "native-operation", 1, 1),
+            (
+                b"opencode v2.8.9\n",
+                None,
+                "space-unknown-schema",
+                "native-operation",
+                0,
+                1,
+            ),
+            (
+                b"opencode v2.8.9\n",
+                None,
+                "space-import-epoch",
+                "native-operation",
+                1,
+                1,
+            ),
+            (
+                b"opencode v2.8.9\n",
+                None,
+                "space-deleted-epoch",
+                "native-operation",
+                1,
+                1,
+            ),
+            (
+                b"opencode v2.8.9\n",
+                None,
+                "space-export-epoch",
+                "native-operation",
+                1,
+                2,
+            ),
+            (b"opencode v2.8.9\n", None, "space-work", "native-operation", 1, 1),
+        ) + tuple(
+            (b"opencode v2.8.9\n", None, case, "native-operation", 0, 1)
+            for case in space_boot_rows
         )
         for index, (
             reported,
@@ -412,6 +499,32 @@ class HostBackupTests(unittest.TestCase):
                             with contextlib.closing(sqlite3.connect(db)) as sql:
                                 sql.execute("CREATE TABLE credential (id TEXT)")
                                 sql.execute("CREATE TABLE future_work (id TEXT)")
+                                if break_at is not None and break_at.startswith(
+                                    "space"
+                                ):
+                                    sql.execute(
+                                        unknown_space_schema
+                                        if break_at == "space-unknown-schema"
+                                        else _SPACE_SCHEMA
+                                    )
+                                    indexes = _SPACE_INDEXES
+                                    if break_at == "space-missing-index":
+                                        indexes = indexes[1:]
+                                    elif break_at == "space-changed-index":
+                                        indexes = (
+                                            indexes[0].replace(
+                                                "is not null", "is null"
+                                            ),
+                                            *indexes[1:],
+                                        )
+                                    for definition in indexes:
+                                        sql.execute(definition)
+                                    sql.executemany(
+                                        "INSERT INTO space VALUES (?, ?, ?, ?)",
+                                        []
+                                        if break_at == "space-empty"
+                                        else space_boot_rows.get(break_at, [seed]),
+                                    )
                                 if break_at == "before":
                                     sql.execute(
                                         "INSERT INTO future_work VALUES ('fixture')"
@@ -430,6 +543,10 @@ class HostBackupTests(unittest.TestCase):
                                     "INSERT INTO future_work VALUES ('fixture')"
                                 )
                                 sql.commit()
+                        if break_at == "space-export-epoch":
+                            with contextlib.closing(sqlite3.connect(db)) as sql:
+                                sql.execute(rotate)
+                                sql.commit()
                         return b"[]" if break_at == "roundtrip" else canonical
                     self.assertEqual(args, ("auth", "import", "--standalone"))
                     self.assertEqual(payload, canonical)
@@ -439,11 +556,19 @@ class HostBackupTests(unittest.TestCase):
                             sql.execute(
                                 "INSERT INTO credential VALUES ('cred_synthetic')"
                             )
-                        if break_at == "after":
+                        if break_at in ("after", "space-work"):
                             sql.execute("INSERT INTO future_work VALUES ('fixture')")
                         if break_at == "drift":
                             sql.execute("CREATE TABLE unexpected_empty (id TEXT)")
+                        if break_at == "space-import-epoch":
+                            sql.execute(rotate)
+                        if break_at == "space-deleted-epoch":
+                            sql.execute("DELETE FROM space")
                         sql.commit()
+                    if break_at == "space-replaced":
+                        replacement = db.with_name("replacement.db")
+                        self.write(replacement, db.read_bytes())
+                        os.replace(replacement, db)
                     return b""
 
                 with (
@@ -472,10 +597,9 @@ class HostBackupTests(unittest.TestCase):
         initial = ("", "epoch", "01234567-89ab-4cde-8fed-0123456789ab", 0)
         changed = ("", "epoch", "01234567-89ab-4cde-8fed-0123456789ac", 0)
         with contextlib.closing(sqlite3.connect(db)) as sql:
-            sql.execute(
-                'CREATE TABLE "space" (space TEXT NOT NULL, key TEXT NOT NULL, '
-                "value TEXT, revision INTEGER NOT NULL, PRIMARY KEY (space,key))"
-            )
+            sql.execute(_SPACE_SCHEMA)
+            for definition in _SPACE_INDEXES:
+                sql.execute(definition)
         db.chmod(0o600)
 
         def place(rows):
@@ -487,12 +611,12 @@ class HostBackupTests(unittest.TestCase):
         place((initial,))
         expected, _ = native_auth._fresh_database(db, stage)
         store, data = native_auth._fresh_database(
-            db, stage, expected_store=expected, read=True
+            db, stage, expected=expected, read=True
         )
         self.assertEqual(store, expected)
         self.assertEqual(data, db.read_bytes())
         with self.assertRaises(native_auth.NativeAuthError):
-            native_auth._fresh_database(db, stage, expected_store=empty)
+            native_auth._fresh_database(db, stage, expected=empty)
 
         invalid = {
             "user space": (("client", *initial[1:]),),
@@ -509,7 +633,7 @@ class HostBackupTests(unittest.TestCase):
         for rows in ((), (changed,)):
             place(rows)
             with self.assertRaises(native_auth.NativeAuthError):
-                native_auth._fresh_database(db, stage, expected_store=expected)
+                native_auth._fresh_database(db, stage, expected=expected)
 
         place((initial,))
         with contextlib.closing(sqlite3.connect(db)) as sql:

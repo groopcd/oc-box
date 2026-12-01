@@ -671,6 +671,7 @@ def main(argv=None):
             print(json.dumps({"linkedin_profiles": rows}, ensure_ascii=True))
             return 0
         require(isinstance(args.tag, str) and TAG.fullmatch(args.tag), "release-tag")
+        require(check_release.publication_policy(".") == "legacy", "studio-release")
         require(
             (args.post_id is not None) == (args.action == "reconcile"),
             "invalid-options",

@@ -184,6 +184,23 @@
       membership.textContent = namedPage ? "Not reported" : !membershipKnown ? "Unknown" :
         openIds.has(item.id) ? "Open in TUI" : "Not in current TUI catalog";
       tr.append(session, provenance, membership);
+      if (!namedPage) {
+        const actions = document.createElement("td");
+        const favorite = document.createElement("button");
+        const starred = workspace.favorite(item.id);
+        favorite.type = "button";
+        favorite.className = "workspace-action";
+        favorite.dataset.favoriteSession = item.id;
+        favorite.setAttribute("aria-label", "Favorite: " + title);
+        favorite.setAttribute("aria-pressed", String(starred));
+        favorite.textContent = starred ? "Favorited" : "Favorite";
+        favorite.disabled = !starred && workspace.favoritesFull();
+        if (favorite.disabled) favorite.title = "Page favorite limit reached; remove another favorite first.";
+        favorite.addEventListener("click", () => { if (ready) workspace.toggleFavorite(item); });
+        if (focused?.favoriteSession === item.id) refocus = favorite;
+        actions.append(favorite);
+        tr.append(actions);
+      }
       return tr;
     });
     tbody.replaceChildren(...rendered);
@@ -342,7 +359,7 @@
       window.dispatchEvent(new CustomEvent("oc-box:frame-ready", { detail: selection() }));
     });
   }
-  async function refreshTabs() {
+  async function refreshTabs(signal = null) {
     if (busy || (namedPage && !named.readCatalog)) return;
     busy = true;
     workspace.updateRefresh();
@@ -355,9 +372,12 @@
         if (controller.signal.aborted) return;
         recentMore = data.hasEarlier === true;
       } else {
-        const response = await fetch(endpoint, { credentials: "same-origin", headers: { Accept: "application/json" } });
+        const response = await fetch(endpoint, {
+          credentials: "same-origin", headers: { Accept: "application/json" }, signal: signal ?? undefined,
+        });
         if (!response.ok) throw new Error("catalog");
         data = await response.json();
+        if (signal?.aborted) return;
       }
       members = memberRows(data);
       membershipKnown = data.status === "valid";
@@ -365,7 +385,7 @@
       render(); // Deliberately never select/reload a frame on metadata refresh.
       changed();
     } catch {
-      if (controller?.signal.aborted) return;
+      if (controller?.signal.aborted || signal?.aborted) return;
       membershipKnown = false;
       membershipRefreshFailed = true;
       recentMore = false;
@@ -485,9 +505,14 @@
     const statusRefresh = byId("manager-status-refresh"), sessionRefresh = byId("manager-session-refresh");
     const managerSource = byId("manager-source"), managerSearch = byId("manager-search");
     const includeArchives = byId("manager-include-archives"), clearSearch = byId("manager-clear-search");
+    const favoritesOnly = byId("manager-favorites-only"), favorites = new Set();
+    const favoriteLimit = 64;
     const density = byId("manager-density"), expandDetails = byId("manager-expand-details");
-    const displayDefaults = { density: "comfortable", expanded: false };
+    const follow = byId("manager-follow"), refreshSeconds = byId("manager-refresh-seconds");
+    const followStatus = byId("manager-follow-status");
+    const displayDefaults = { density: "comfortable", expanded: false, follow: false, seconds: 5 };
     let display = displayDefaults;
+    let followTimer = null, followRead = null, showingPage = true;
     const search = byId("search");
     const library = byId("library");
     const toggles = { sessions: byId("sessions-toggle"), inspector: byId("inspector-toggle") };
@@ -519,11 +544,40 @@
     const historySource = () => source !== "tabs";
     const listStatus = () => byId(managerSessions() ? "manager-session-count" : "search-status");
     const refreshSource = () => historySource() ? loadHistory() : refreshTabs();
+    const canFollow = () => ready && !namedPage && display.follow && showingPage && !document.hidden &&
+      manager() && section === "status" && !membershipRefreshFailed;
+    function stopFollowing() {
+      if (followTimer !== null) window.clearInterval(followTimer);
+      followTimer = null;
+      followRead?.abort();
+      followRead = null;
+    }
+    function updateFollowing() {
+      if (namedPage || !followStatus) return;
+      const state = !display.follow ? "Automatic refresh off." :
+        membershipRefreshFailed ? "Automatic refresh paused after a failed check. Refresh manually to resume." :
+          canFollow() ? `Checking TUI membership every ${display.seconds}s.` : "Automatic refresh paused.";
+      if (followStatus.textContent !== state) followStatus.textContent = state;
+      if (!canFollow()) {
+        stopFollowing();
+      } else if (followTimer === null) {
+        const timer = window.setInterval(() => {
+          if (followTimer !== timer || !canFollow() || busy || followRead) return;
+          const current = new AbortController();
+          followRead = current;
+          void refreshTabs(current.signal).finally(() => {
+            if (followRead === current) followRead = null;
+          });
+        }, display.seconds * 1000);
+        followTimer = timer;
+      }
+    }
     function updateRefresh() {
       statusRefresh.disabled = busy || (namedPage && !named.readCatalog);
       refresh.disabled = sessionRefresh.disabled = historySource()
         ? historyState === "loading" || (namedPage && !named.readHistory)
         : busy || (namedPage && !named.readCatalog);
+      updateFollowing();
     }
 
     async function loadHistory() {
@@ -623,6 +677,7 @@
       byId("inspector-context").textContent = view === "dashboard" ?
         "Workspace overview" : "Workspace inspector";
       dividers.fit();
+      updateFollowing();
     }
     function show(next) {
       if (view === next) return;
@@ -654,15 +709,27 @@
     function stageDisplay(value, message) {
       density.value = value.density;
       expandDetails.checked = value.expanded;
+      if (!namedPage && follow && refreshSeconds) {
+        follow.checked = value.follow;
+        refreshSeconds.value = String(value.seconds);
+      }
       byId("settings-notice").textContent = message;
     }
     function applyDisplay() {
       if (density.value !== "comfortable" && density.value !== "compact") return;
-      display = { density: density.value, expanded: expandDetails.checked };
+      const monitoring = !namedPage && follow?.checked === true;
+      const interval = !namedPage && refreshSeconds ? refreshSeconds.value : String(displayDefaults.seconds);
+      if (!/^[1-9][0-9]?$/.test(interval) || Number(interval) > 60) {
+        byId("settings-notice").textContent = "Enter a refresh interval from 1 to 60 seconds.";
+        return;
+      }
+      stopFollowing();
+      display = { density: density.value, expanded: expandDetails.checked, follow: monitoring, seconds: Number(interval) };
       if (display.density === "compact") managerRegion.dataset.compact = "";
       else delete managerRegion.dataset.compact;
       byId("manager-details").open = display.expanded;
       byId("settings-notice").textContent = "Applied for this page only. No host changes.";
+      updateFollowing();
     }
     function toggleSessions() {
       if (!sessionsDrawer()) return;
@@ -711,6 +778,7 @@
     on(sessionRefresh, "click", () => { if (managerSessions()) void refreshSource(); });
     on(managerSource, "change", () => { if (managerSessions()) setSource(managerSource.value); });
     on(managerSearch, "input", render);
+    if (favoritesOnly) on(favoritesOnly, "change", render);
     on(includeArchives, "change", () => {
       navigation += 1;
       render();
@@ -755,6 +823,12 @@
     on(wide, "change", fitPanes);
     for (const [kind, button] of Object.entries(sources)) on(button, "click", () => setSource(kind));
     on(search, "input", render);
+    if (!namedPage && followStatus) {
+      document.addEventListener("visibilitychange", updateFollowing);
+      window.addEventListener("pagehide", () => { showingPage = false; stopFollowing(); });
+      window.addEventListener("pageshow", () => { showingPage = true; updateFollowing(); });
+    }
+    stageDisplay(displayDefaults, "");
     apply();
     return {
       manager,
@@ -764,6 +838,16 @@
       historySummary: () => historyState === "valid" ? `${historyRows.length} verified project records` :
         { idle: "Not requested", loading: "Loading…", unavailable: "Unavailable" }[historyState],
       refresh: refreshSource,
+      favorite: id => favorites.has(id),
+      favoritesFull: () => favorites.size >= favoriteLimit,
+      toggleFavorite(item) {
+        const snapshot = historySource() ? historyRows : membershipKnown ? members : [];
+        if (namedPage || !managerSessions() || !snapshot.includes(item)) return;
+        const removed = favorites.delete(item.id);
+        if (!removed && favorites.size < favoriteLimit) favorites.add(item.id);
+        render();
+        if (removed && favoritesOnly?.checked) favoritesOnly.focus();
+      },
       cancel() {
         if (historyController) {
           historyController.abort();
@@ -781,8 +865,10 @@
           excludeArchives ? historyRows.filter(item => !item.archived) :
           history ? historyRows : membershipKnown ? members : [];
         clearSearch.disabled = !managerSearch.value;
-        const visible = list.filter(item =>
-          !query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query));
+        const starFilter = !namedPage && managerSessions() && favoritesOnly?.checked;
+        const visible = list.filter(item => (!starFilter || favorites.has(item.id)) &&
+          (!query || item.title.toLowerCase().includes(query) || item.id.toLowerCase().includes(query)));
+        const emptyFilter = starFilter ? "No favorites match this view." : null;
         listStatus().textContent = history ?
           historyState === "loading" ? "Loading workspace history…" :
           historyState !== "valid" ? (namedPage && !named.readHistory
@@ -790,15 +876,15 @@
             : "Workspace history unavailable. Refresh to retry.") :
           list.length === 0 ? (source === "archived" ? "No archived sessions in this workspace project." :
             excludeArchives ? "No non-archived sessions in this workspace project." : "No sessions in this workspace project.") :
-          visible.length === 0 ? "No workspace history matches this search." :
+          visible.length === 0 ? emptyFilter || "No workspace history matches this search." :
           `${visible.length} of ${list.length} ${source === "archived" ? "archived" : "workspace history"} rows. Not TUI membership.` :
           namedPage ? (!membershipKnown ? "Recent workspace sessions unavailable." :
             members.length === 0 ? "No recent workspace sessions." :
-            visible.length === 0 ? "No recent sessions match this search." :
+             visible.length === 0 ? emptyFilter || "No recent sessions match this search." :
             `${visible.length} of ${members.length} recent sessions.`) :
           !membershipKnown ? "Verified open TUI sessions unavailable." :
           members.length === 0 ? "No verified open TUI sessions." :
-          visible.length === 0 ? "No open TUI sessions match this search." :
+           visible.length === 0 ? emptyFilter || "No open TUI sessions match this search." :
           `${visible.length} of ${members.length} open TUI tabs.`;
         return visible;
       },

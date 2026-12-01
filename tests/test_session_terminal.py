@@ -1,8 +1,11 @@
+from io import BytesIO
+import json
 import os
 import socket
 import struct
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+from urllib.parse import parse_qs, urlsplit
 
 from oc_box import session_terminal as terminal
 
@@ -93,6 +96,260 @@ class SessionTerminalTests(unittest.TestCase):
         self.assertEqual(
             [call.args[0] for call in request.call_args_list], ["GET", "GET"]
         )
+
+    def test_default_selects_last_running_terminal_if_no_current_terminal(self):
+        terminals = [
+            {"id": "pty_other", "status": "running"},
+            {"id": "pty_latest", "status": "running"},
+            {"id": "pty_exited", "status": "exited"},
+        ]
+        request = Mock(side_effect=[{"data": terminals}, {"data": None}])
+        self.assertIs(
+            terminal.choose_terminal(request, "ses_fixture", "/project"), terminals[1]
+        )
+        self.assertEqual(
+            [entry.args[0] for entry in request.call_args_list], ["GET"] * 2
+        )
+
+    def test_existing_only_selects_exact_running_current_pty_or_refuses(self):
+        base = "/api/experimental/session/ses_fixture/terminal"
+        current = {"id": "pty_current", "status": "running"}
+        other = {"id": "pty_other", "status": "running"}
+        for inventory, reported, expected in (
+            ({"data": [current, other]}, {"data": {"ptyID": "pty_current"}}, current),
+            ({"data": [other]}, {"data": {"ptyID": "pty_current"}}, None),
+            ({"data": [other]}, {"data": None}, None),
+            ({"data": []}, {"data": {"ptyID": "pty_current"}}, None),
+            ({"data": [current, current]}, {"data": {"ptyID": "pty_current"}}, None),
+            (
+                {"data": [{**current, "status": "exited"}, other]},
+                {"data": {"ptyID": "pty_current"}},
+                None,
+            ),
+            (
+                {"data": [{"id": "/pty", "status": "running"}]},
+                {"data": {"ptyID": "/pty"}},
+                None,
+            ),
+            ([], {"data": {"ptyID": "pty_current"}}, None),
+            ({"data": [current]}, {}, None),
+        ):
+            with self.subTest(inventory=inventory, reported=reported):
+                request = Mock(side_effect=[inventory, reported])
+                if expected is None:
+                    with self.assertRaisesRegex(
+                        ValueError, "Current session terminal is unavailable"
+                    ):
+                        terminal.choose_terminal(
+                            request, "ses_fixture", "/project", existing_only=True
+                        )
+                else:
+                    self.assertIs(
+                        terminal.choose_terminal(
+                            request, "ses_fixture", "/project", existing_only=True
+                        ),
+                        expected,
+                    )
+                self.assertEqual(
+                    request.call_args_list,
+                    [call("GET", base), call("GET", base + "/read")],
+                )
+
+    def test_private_entrypoint_preserves_default_and_only_accepts_exact_mode(self):
+        args = ["http://127.0.0.1:12345", "ses_fixture", "/project"]
+        with patch.object(terminal, "run", return_value=7) as run:
+            self.assertEqual(terminal._main(args), 7)
+            run.assert_called_once_with(*args)
+            run.reset_mock()
+            self.assertEqual(
+                terminal._main([*args, terminal.EXISTING_ONLY_ARGUMENT]), 7
+            )
+            run.assert_called_once_with(*args, existing_only=True)
+            run.reset_mock()
+            for suffix in (["true"], [terminal.EXISTING_ONLY_ARGUMENT, "extra"]):
+                with self.assertRaisesRegex(
+                    ValueError, "Invalid native session terminal arguments"
+                ):
+                    terminal._main([*args, *suffix])
+            run.assert_not_called()
+
+    def test_existing_only_stale_snapshot_does_not_create_or_reattach_elsewhere(self):
+        base = "/api/experimental/session/ses_fixture/terminal"
+        responses = {
+            "/api/info": {"capabilities": {"persistentPty": True}},
+            base: {
+                "data": [
+                    {"id": "pty_current", "status": "running"},
+                    {"id": "pty_other", "status": "running"},
+                ]
+            },
+            base + "/read": {"data": {"ptyID": "pty_current"}},
+        }
+        marks = []
+
+        def fake_open(req, *, timeout):
+            marks.append((req.get_method(), req.selector))
+            if req.selector == "/api/experimental/persistent-pty/pty_current/snapshot":
+                raise OSError("Synthetic PTY disappeared")
+            return BytesIO(json.dumps(responses[req.selector]).encode())
+
+        with (
+            patch.object(terminal.os, "environ", {"OPENCODE_PASSWORD": "synthetic"}),
+            patch.object(terminal, "build_opener", return_value=Mock(open=fake_open)),
+            patch.object(terminal, "WebSocket") as websocket,
+        ):
+            with self.assertRaisesRegex(OSError, "Synthetic PTY disappeared"):
+                terminal.run(
+                    "http://127.0.0.1:12345",
+                    "ses_fixture",
+                    "/project",
+                    existing_only=True,
+                )
+        websocket.assert_not_called()
+        self.assertEqual(
+            marks,
+            [
+                ("GET", "/api/info"),
+                ("GET", base),
+                ("GET", base + "/read"),
+                ("GET", "/api/experimental/persistent-pty/pty_current/snapshot"),
+            ],
+        )
+
+    def test_resident_checks_one_non_takeover_attachment_before_projecting_output(self):
+        address = "http://127.0.0.1:12345"
+        session, cwd, pty_id, attachment = "ses_fixture", "/project", "pty_a", "T" * 24
+        info = {
+            "id": pty_id,
+            "sessionID": session,
+            "cwd": cwd,
+            "pid": 42,
+            "status": "running",
+        }
+        attached = {
+            "type": "attached",
+            "attachmentID": attachment,
+            "inputProtocol": 1,
+            "role": "controller",
+            "info": info,
+        }
+        for case, selected_pid, snapshot, events, emitted in (
+            (
+                "exact",
+                42,
+                info,
+                [attached, b"shell output"],
+                [b"checkpoint", b"shell output"],
+            ),
+            ("new inventory pid", 43, info, [attached], []),
+            ("new snapshot pid", 42, {**info, "pid": 43}, [attached], []),
+            ("observer", 42, info, [{**attached, "role": "observer"}], []),
+            (
+                "wrong attachment",
+                42,
+                info,
+                [{**attached, "attachmentID": "U" * 24}],
+                [],
+            ),
+            (
+                "wrong process",
+                42,
+                info,
+                [{**attached, "info": {**info, "pid": 43}}],
+                [],
+            ),
+            ("unbound output", 42, info, [b"unbound"], []),
+            (
+                "lost controller",
+                42,
+                info,
+                [attached, {"type": "controller_changed", "attachmentID": "U" * 24}],
+                [b"checkpoint"],
+            ),
+        ):
+            with self.subTest(case=case):
+                responses = [
+                    {
+                        "version": "2.4.1",
+                        "pid": 135,
+                        "urls": [address],
+                        "capabilities": {"persistentPty": True},
+                    },
+                    {"data": {"id": session, "location": {"directory": cwd}}},
+                    {"data": [{**info, "pid": selected_pid}]},
+                    {"data": {"ptyID": pty_id}},
+                    {
+                        "data": {
+                            "info": {**snapshot, "output": {"tail": 12}},
+                            "checkpoint": "Y2hlY2twb2ludA==",
+                        },
+                    },
+                ]
+                peer = Mock()
+                peer.frames.return_value = [
+                    (2, event)
+                    if type(event) is bytes
+                    else (1, json.dumps(event).encode())
+                    for event in events
+                ] + [(8, b"")]
+                opener = Mock(
+                    open=Mock(
+                        side_effect=[
+                            BytesIO(json.dumps(item).encode()) for item in responses
+                        ]
+                    )
+                )
+                with (
+                    patch.object(
+                        terminal.os, "environ", {"OPENCODE_PASSWORD": "synthetic"}
+                    ),
+                    patch.object(terminal.os, "isatty", return_value=False),
+                    patch.object(terminal.sys, "stdin", Mock()),
+                    patch.object(terminal.signal, "signal"),
+                    patch.object(terminal, "build_opener", return_value=opener),
+                    patch.object(terminal, "WebSocket", return_value=peer) as websocket,
+                    patch.object(terminal, "output") as output,
+                ):
+                    args = (address, session, cwd)
+                    kwargs = {
+                        "existing_only": True,
+                        "resident": (pty_id, 135, attachment, 42),
+                    }
+                    if case == "exact":
+                        self.assertEqual(terminal.run(*args, **kwargs), 0)
+                    else:
+                        with self.assertRaises(ValueError):
+                            terminal.run(*args, **kwargs)
+                self.assertEqual(
+                    output.call_args_list, [call(data) for data in emitted]
+                )
+                self.assertEqual(
+                    [
+                        entry.args[0].get_method()
+                        for entry in opener.open.call_args_list
+                    ],
+                    ["GET"] * (4 if case == "new inventory pid" else 5),
+                )
+                if case in ("new inventory pid", "new snapshot pid"):
+                    websocket.assert_not_called()
+                    peer.close.assert_not_called()
+                else:
+                    websocket.assert_called_once()
+                    path = urlsplit(websocket.call_args.args[1])
+                    self.assertEqual(
+                        path.path, f"/api/experimental/persistent-pty/{pty_id}/connect"
+                    )
+                    self.assertEqual(
+                        parse_qs(path.query),
+                        {
+                            "cursor": ["12"],
+                            "role": ["controller"],
+                            "attachment_id": [attachment],
+                            "takeover": ["false"],
+                            "input_protocol": ["1"],
+                        },
+                    )
+                    peer.close.assert_called_once()
 
     def test_new_session_shell_uses_server_environment_not_connecting_client_values(
         self,

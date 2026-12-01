@@ -1,0 +1,630 @@
+"""Pure evidence-shape tests; do not make or retain any live observations."""
+
+import copy
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from test_studio_external_acceptance_contract import _ADMISSION, report, sha
+
+from tools import check_studio_manager_browser_acceptance as oracle
+from tools import exercise_studio_installed_podman as exercise
+from tools import run_studio_external_acceptance as runner
+from tools import studio_external_acceptance_contract as contract
+
+
+_PROFILE = contract.WORKSPACE_ONLY_PROFILE
+_V2_PROFILE = contract.WORKSPACE_ONLY_V2_PROFILE
+_ADMISSION_SHA = sha("synthetic admission")
+_RUNNER = "b" * 40
+
+
+def admission(profile=_PROFILE):
+    source = {
+        **_ADMISSION["source"],
+        "version": "1.9.123.dev0+g2222222",
+        "release_channel": "devel",
+        "dirty": False,
+    }
+    return {
+        "format": contract.WORKSPACE_ONLY_FORMATS[profile]["handoff"],
+        "profile": profile,
+        "scope": "admission-only",
+        "external_acceptance_established": False,
+        "source": source,
+        "runner": {
+            "commit": _RUNNER,
+            "sha256": {key: sha(key) for key in contract._FINAL_RUNNER_PINS},
+        },
+        **{key: sha(key) for key in contract._HANDOFF_HASHES},
+        **{key: {"synthetic": sha(key)} for key in contract._HANDOFF_PIN_TABLES},
+        "browser_order": ["brave", "firefox"],
+        "browsers": {
+            key: {**value, "executable_sha256": sha(key)}
+            for key, value in _ADMISSION["browsers"].items()
+        },
+    }
+
+
+def synthetic_records(handoff):
+    profile = handoff["profile"]
+    cases, manager_checks = (
+        (contract.WORKSPACE_ONLY_V2_CASES, oracle.WORKSPACE_ONLY_V2_CHECKS)
+        if profile == _V2_PROFILE
+        else (contract.WORKSPACE_ONLY_CASES, oracle.WORKSPACE_ONLY_CHECKS)
+    )
+    evidence = report()
+    evidence.update(
+        format=contract.WORKSPACE_ONLY_FORMATS[profile]["observations"],
+        profile=profile,
+        admission_sha256=_ADMISSION_SHA,
+    )
+    for (name, (checks, exits, _)), case in zip(
+        cases.items(), evidence["cases"], strict=True
+    ):
+        case["checks"] = dict.fromkeys(checks, True)
+        if "manager" not in case:
+            continue
+        case["owner_exits"] = exits.copy()
+        fixture = case["manager"]["fixture"]
+        fixture.update(
+            project_sha256=sha(f"{name} project"),
+            home_sha256=sha(f"{name} home"),
+            launcher_sha256=handoff["launcher_sha256"],
+            native_sha256=handoff["native_sha256"],
+        )
+        case["manager"]["observation"] = {
+            "profile": profile,
+            "binding": fixture.copy(),
+            "checks": dict.fromkeys(manager_checks, "VERIFIED"),
+        }
+        turns = [send["native"] for send in case["send_attempts"].values()]
+        primary = contract.workspace_only_turns_digest(turns[:2])
+        case["history"] = {
+            "primary_stopped_turns_sha256": primary,
+            "host_mirror": dict.fromkeys(("before", *exits), sha(f"{name} mirror")),
+        }
+        if name == "brave":
+            case["history"].update(
+                repeat_before_send_turns_sha256=primary,
+                repeat_stopped_turns_sha256=contract.workspace_only_turns_digest(turns),
+            )
+        scope = contract.workspace_only_scope_digest(fixture)
+        if profile == _V2_PROFILE:
+            snapshot = {
+                "scope_sha256": scope,
+                "workspace_state_sha256": sha(f"{name} workspace state"),
+                "host_mirror_sha256": case["history"]["host_mirror"]["before"],
+            }
+            case["deferred_session_merge"] = {
+                "stale_proposal_refused_before_dispatch": True,
+                "forged_proposal_refused_before_dispatch": True,
+                **{
+                    key: snapshot.copy()
+                    for key in ("before", "after_stale", "after_forged")
+                },
+            }
+            if name == "brave":
+                case["repeat_owner"] = {
+                    "primary_reaped_owner_sha256": sha("primary owner"),
+                    "repeat_started_owner_sha256": sha("repeat owner"),
+                    "repeat_reaped_owner_sha256": sha("repeat owner"),
+                    "repeat_scope_sha256": scope,
+                    "primary_stop_receipt_sha256": sha("primary exact stop"),
+                    "repeat_verified_prior_stop_receipt_sha256": sha(
+                        "primary exact stop"
+                    ),
+                }
+            continue
+        case["session_restore"] = {
+            "original_stop_receipt_sha256": sha(f"{name} stop receipt"),
+            "restore_admitted_stop_receipt_sha256": sha(f"{name} stop receipt"),
+            "stopped_before_scope_sha256": scope,
+            "stopped_after_scope_sha256": scope,
+            "existing_history_before_sha256": sha(f"{name} retained history"),
+            "existing_history_after_sha256": sha(f"{name} retained history"),
+            "reviewed_tree_sha256": sha(f"{name} reviewed fresh tree"),
+            "restored_tree_sha256": sha(f"{name} reviewed fresh tree"),
+        }
+    return evidence
+
+
+class WorkspaceOnlyEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.admission = admission()
+        self.evidence = synthetic_records(self.admission)
+
+    def validate(self, evidence):
+        return contract.workspace_only_observations(
+            json.dumps(evidence).encode(), self.admission, _ADMISSION_SHA, oracle
+        )
+
+    def test_tracked_profile_selects_the_only_admissible_handoff(self):
+        legacy = self.admission.copy()
+        del legacy["profile"]
+        legacy["format"] = runner._FORMAT
+        handoffs = {
+            None: legacy,
+            _PROFILE: self.admission,
+            _V2_PROFILE: admission(_V2_PROFILE),
+        }
+        hashes = {
+            "--expect-" + name: self.admission[key]
+            for name, key in (
+                ("exercise-sha256", "exercise_sha256"),
+                ("manager-oracle-sha256", "manager_oracle_sha256"),
+                ("image-sha256", "image_archive_sha256"),
+                ("wheel-sha256", "wheel_sha256"),
+                ("sdist-sha256", "sdist_sha256"),
+                ("test-deps-sha256", "test_deps_sha256"),
+                ("security-sha256", "security_sha256"),
+            )
+        }
+        hashes["--expect-runner-commit"] = _RUNNER
+        pins = self.admission["runner"]["sha256"]
+        args = SimpleNamespace(admission=object())
+
+        def tracked(
+            marker, *, select=runner.source_profile, entry=b"100644 blob synthetic\n"
+        ):
+            output = {
+                "ls-tree": entry,
+                "cat-file": f"{len(marker)}\n".encode("ascii"),
+                "show": marker,
+            }
+            return select(lambda command, *_: output[command], contract)
+
+        with patch.object(exercise, "private"):
+            for expected, marker in (
+                (None, "studio-v1"),
+                (_PROFILE, _PROFILE),
+                (_V2_PROFILE, _V2_PROFILE),
+            ):
+                selected = tracked((marker + "\n").encode("ascii"))
+                self.assertEqual(selected, expected)
+                for actual, receipt in handoffs.items():
+                    # Preserve the expected runner/exercise pins in every variant.
+                    with patch.object(
+                        runner, "checked_json", return_value=(_ADMISSION_SHA, receipt)
+                    ):
+                        if actual != selected:
+                            with self.assertRaises(ValueError):
+                                exercise.admission(
+                                    args,
+                                    runner,
+                                    contract,
+                                    hashes,
+                                    pins,
+                                    profile=selected,
+                                )
+                        else:
+                            self.assertEqual(
+                                exercise.admission(
+                                    args,
+                                    runner,
+                                    contract,
+                                    hashes,
+                                    pins,
+                                    profile=selected,
+                                ),
+                                (_ADMISSION_SHA, receipt),
+                            )
+        self.assertIsNone(tracked(b"ignored", entry=b""))
+        for marker in (b"studio-v2\n", _V2_PROFILE.encode("ascii"), b""):
+            with self.subTest(marker=marker), self.assertRaises(runner.Refused):
+                tracked(marker)
+        self.assertTrue(
+            tracked(
+                (_PROFILE + "\n").encode("ascii"), select=runner.source_workspace_only
+            )
+        )
+        self.assertFalse(tracked(b"studio-v1\n", select=runner.source_workspace_only))
+        with self.assertRaises(runner.Refused):
+            tracked(
+                (_V2_PROFILE + "\n").encode("ascii"),
+                select=runner.source_workspace_only,
+            )
+
+    def test_exact_order_requests_and_sanitized_subproofs(self):
+        result, complete = self.validate(self.evidence)
+        self.assertTrue(complete)
+        self.assertEqual(
+            [row["name"] for row in result["cases"]],
+            ["brave", "firefox", "conversion-decline", "conversion-approve"],
+        )
+        self.assertEqual(
+            [row["provider_requests"] for row in result["cases"]], [3, 2, 0, 0]
+        )
+        for raw, sanitized in zip(self.evidence["cases"][:2], result["cases"][:2]):
+            self.assertTrue(all(sanitized["history"].values()))
+            self.assertTrue(all(sanitized["session_restore"].values()))
+            text = json.dumps(sanitized)
+            for witness in (
+                raw["session_restore"]["original_stop_receipt_sha256"],
+                raw["history"]["host_mirror"]["before"],
+                raw["history"]["primary_stopped_turns_sha256"],
+                raw["manager"]["fixture"]["selected_root"],
+            ):
+                self.assertNotIn(witness, text)
+        for omitted in range(len(self.evidence["cases"])):
+            self.assertFalse(
+                self.validate(
+                    {**self.evidence, "cases": self.evidence["cases"][:omitted]}
+                )[1]
+            )
+        self.evidence["cases"].reverse()
+        with self.assertRaises(ValueError):
+            self.validate(self.evidence)
+
+    def test_host_mirror_and_independent_native_readbacks_are_required(self):
+        for field in (
+            "primary_stopped_turns_sha256",
+            "repeat_before_send_turns_sha256",
+            "repeat_stopped_turns_sha256",
+        ):
+            for value in (None, sha("different native history")):
+                with self.subTest(field=field, value=value):
+                    variant = copy.deepcopy(self.evidence)
+                    variant["cases"][0]["history"][field] = value
+                    incomplete = {**variant, "cases": variant["cases"][:1]}
+                    self.assertFalse(self.validate(incomplete)[1])
+                    with self.assertRaises(ValueError):
+                        self.validate(variant)
+        brave = self.evidence["cases"][0]
+        brave["history"]["repeat_stopped_turns_sha256"] = brave["history"][
+            "primary_stopped_turns_sha256"
+        ]
+        incomplete = {**self.evidence, "cases": [brave]}
+        row = self.validate(incomplete)[0]["cases"][0]
+        self.assertIs(row["history"]["repeat_stopped_turns_match"], False)
+        brave["history"]["host_mirror"]["session_restore"] = sha("changed host mirror")
+        row = self.validate(incomplete)[0]["cases"][0]
+        self.assertIs(row["history"]["host_mirror_unchanged"], False)
+
+    def test_stop_first_restore_cannot_be_substituted(self):
+        for key in (
+            "restore_admitted_stop_receipt_sha256",
+            "stopped_before_scope_sha256",
+            "stopped_after_scope_sha256",
+            "existing_history_after_sha256",
+            "restored_tree_sha256",
+        ):
+            with self.subTest(key=key):
+                variant = copy.deepcopy(self.evidence)
+                case = variant["cases"][0]
+                case["session_restore"][key] = sha("wrong restore observation")
+                self.assertFalse(self.validate({**variant, "cases": [case]})[1])
+                with self.assertRaises(ValueError):
+                    self.validate(variant)
+        first = self.evidence["cases"][0]
+        first["owner_exits"].pop("session_restore")
+        self.assertEqual(first["owner_exits"]["restore"], 0)
+        self.assertFalse(self.validate({**self.evidence, "cases": [first]})[1])
+
+    def test_deferred_no_effect_and_distinct_archive_proofs(self):
+        first = self.evidence["cases"][0]
+        manager = first["manager"]
+        checks = manager["observation"]["checks"]
+        for check in (
+            "terminal-live-detach-reattach-no-effect",
+            "sessions-tree-delete-no-effect",
+            "storage-removal-no-effect",
+            "session-restore-original-stopped-before-write",
+            "session-restore-checked-fresh-tree-before-reopen",
+            "session-restore-fresh-ids-and-privileges-cleared",
+            "session-restore-verified-writer-result",
+            "session-restore-original-tab-result",
+            "session-restore-result-receiver-retirement",
+            "session-restore-writer-cleanup",
+        ):
+            with self.subTest(check=check):
+                checks[check] = "NOT_RUN"
+                self.assertFalse(self.validate({**self.evidence, "cases": [first]})[1])
+                with self.assertRaises(ValueError):
+                    self.validate(self.evidence)
+                del checks[check]
+                with self.assertRaises(ValueError):
+                    oracle.workspace_only_gaps(
+                        manager["fixture"], manager["observation"]
+                    )
+                checks[check] = "VERIFIED"
+        for legacy in (
+            "terminal-exact-detach-reattach",
+            "sessions-safe-tree-delete",
+            "storage-removal",
+        ):
+            with self.subTest(legacy=legacy):
+                checks[legacy] = "VERIFIED"
+                with self.assertRaises(ValueError):
+                    oracle.workspace_only_gaps(
+                        manager["fixture"], manager["observation"]
+                    )
+                del checks[legacy]
+
+    def test_legacy_and_new_handoffs_and_observations_cannot_mix(self):
+        existing = report()
+        with self.assertRaises(ValueError):
+            self.validate(existing)
+        with self.assertRaises(ValueError):
+            contract.workspace_only_observations(
+                json.dumps(self.evidence).encode(), _ADMISSION, _ADMISSION_SHA, oracle
+            )
+        with self.assertRaises(ValueError):
+            contract.observations(
+                json.dumps(existing).encode(), self.admission, _ADMISSION_SHA, oracle
+            )
+        manager = self.evidence["cases"][0]["manager"]
+        with self.assertRaises(ValueError):
+            oracle.gaps(manager["fixture"], manager["observation"])
+        for key in ("profile", "format", "scope", "external_acceptance_established"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                contract.require_workspace_only_handoff({**self.admission, key: None})
+        with self.assertRaises(ValueError):
+            contract.require_workspace_only_handoff(
+                {**self.admission, "allow_operator_send_fallback": True}
+            )
+        variant = copy.deepcopy(self.evidence)
+        variant["cases"][0]["send_attempts"]["primary"]["gesture"].update(
+            source="operator-observed",
+            fallback_reason="delivery-protocol-unsupported",
+        )
+        with self.assertRaises(ValueError):
+            self.validate(variant)
+        self.evidence["admission_sha256"] = sha("stale admission")
+        with self.assertRaises(ValueError):
+            self.validate(self.evidence)
+
+    def test_final_summary_has_no_legacy_publication_authority(self):
+        summary, _ = self.validate(self.evidence)
+        result = {
+            "format": contract.WORKSPACE_ONLY_FINAL_FORMAT,
+            "profile": _PROFILE,
+            "verdict": "PASS",
+            "external_acceptance_established": True,
+            "exercise_exit": 0,
+            "exercise_cancelled": False,
+            "admission_sha256": _ADMISSION_SHA,
+            "source": self.admission["source"],
+            "runner": self.admission["runner"],
+            "artifacts": {
+                key: self.admission["source"][key]
+                for key in ("commit", "release_channel")
+            }
+            | {key: self.admission[key] for key in ("wheel_sha256", "sdist_sha256")},
+            "checks": dict.fromkeys(contract._FINAL_PASS_CHECKS, "passed")
+            | {"source_regressions": {"ran": 20, "skipped": 1}},
+            "security": {
+                "manifest_sha256": self.admission["security_sha256"],
+                "policy": dict.fromkeys(contract._FINAL_SECURITY_REPORTS, "passed"),
+            },
+            "observations": summary,
+        }
+
+        def verify(candidate):
+            contract.require_workspace_only_pass_result(
+                candidate, _RUNNER, oracle.WORKSPACE_ONLY_CHECKS
+            )
+
+        verify(result)
+        with self.assertRaises(ValueError):
+            contract.require_pass_result(result, _RUNNER, oracle.CHECKS)
+        with self.assertRaises(ValueError):
+            verify({**result, "format": contract.FINAL_FORMAT})
+        with self.assertRaises(ValueError):
+            verify(
+                {**result, "observations": {**summary, "format": contract.LIVE_FORMAT}}
+            )
+        result["artifacts"]["release_channel"] = "stable"
+        with self.assertRaises(ValueError):
+            verify(result)
+        result["artifacts"]["release_channel"] = "devel"
+        summary["cases"][0]["session_restore"]["fresh_tree_matches_review"] = 1
+        with self.assertRaises(ValueError):
+            verify(result)
+
+
+class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.handoff = admission(_V2_PROFILE)
+        self.evidence = synthetic_records(self.handoff)
+
+    def validate(self, record, *, handoff=None, manager_oracle=oracle):
+        return contract.workspace_only_observations(
+            json.dumps(record).encode(),
+            self.handoff if handoff is None else handoff,
+            _ADMISSION_SHA,
+            manager_oracle,
+            profile=_V2_PROFILE,
+        )
+
+    def test_retained_cases_roles_and_sanitized_evidence(self):
+        summary, complete = self.validate(self.evidence)
+        self.assertTrue(complete)
+        self.assertEqual(
+            [row["name"] for row in summary["cases"]],
+            ["brave", "firefox", "conversion-decline", "conversion-approve"],
+        )
+        self.assertEqual(
+            [row["provider_requests"] for row in summary["cases"]], [3, 2, 0, 0]
+        )
+        for raw, row in zip(
+            self.evidence["cases"][:2], summary["cases"][:2], strict=True
+        ):
+            self.assertEqual(
+                row["owner_exits"].keys(),
+                {"primary", "backup", "restore", "session_backup"}
+                | ({"repeat"} if row["name"] == "brave" else set()),
+            )
+            self.assertTrue(all(row["deferred_session_merge"].values()))
+            self.assertNotIn("session_restore", row)
+            self.assertNotIn(
+                raw["deferred_session_merge"]["before"]["workspace_state_sha256"],
+                json.dumps(row),
+            )
+        self.assertTrue(all(summary["cases"][0]["repeat_owner"].values()))
+        self.assertNotIn(sha("repeat owner"), json.dumps(summary))
+        self.assertNotIn("repeat_owner", summary["cases"][1])
+
+    def test_merge_requires_no_route_capability_and_both_preserving_refusals(self):
+        for path, replacement in (
+            (
+                ("manager", "observation", "checks", "session-merge-route-not-offered"),
+                "FAILED",
+            ),
+            (
+                (
+                    "manager",
+                    "observation",
+                    "checks",
+                    "session-merge-capability-not-offered",
+                ),
+                "NOT_RUN",
+            ),
+            (
+                ("manager", "observation", "checks", "restore-fresh-destination"),
+                "FAILED",
+            ),
+            (
+                (
+                    "manager",
+                    "observation",
+                    "checks",
+                    "restore-recovered-workspace-history",
+                ),
+                "NOT_RUN",
+            ),
+            (("checks", "studio_no_host_history_mirror_access"), False),
+            (
+                ("deferred_session_merge", "stale_proposal_refused_before_dispatch"),
+                False,
+            ),
+            (
+                ("deferred_session_merge", "forged_proposal_refused_before_dispatch"),
+                None,
+            ),
+            (
+                ("deferred_session_merge", "after_stale", "workspace_state_sha256"),
+                sha("temporary mutation"),
+            ),
+            (
+                ("deferred_session_merge", "after_forged", "scope_sha256"),
+                sha("different workspace"),
+            ),
+            (
+                ("deferred_session_merge", "after_forged", "host_mirror_sha256"),
+                sha("different mirror"),
+            ),
+            (("history", "host_mirror", "before"), sha("unrelated mirror")),
+        ):
+            with self.subTest(path=path):
+                variant = copy.deepcopy(self.evidence)
+                target = variant["cases"][0]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = replacement
+                self.assertFalse(
+                    self.validate({**variant, "cases": variant["cases"][:1]})[1]
+                )
+                with self.assertRaises(ValueError):
+                    self.validate(variant)
+
+    def test_brave_requires_independently_reaped_later_owner_of_same_workspace(self):
+        row = self.evidence["cases"][0]
+        proof = row["repeat_owner"]
+        same_owner = proof["primary_reaped_owner_sha256"]
+        for check, evidence in (
+            (
+                "fresh_owner",
+                {
+                    "repeat_started_owner_sha256": same_owner,
+                    "repeat_reaped_owner_sha256": same_owner,
+                },
+            ),
+            ("repeat_owner_reaped", {"repeat_reaped_owner_sha256": None}),
+            (
+                "same_workspace_scope",
+                {"repeat_scope_sha256": sha("replacement workspace")},
+            ),
+            (
+                "admitted_after_verified_original_stop",
+                {"repeat_verified_prior_stop_receipt_sha256": sha("stale stop")},
+            ),
+        ):
+            with self.subTest(check=check):
+                case = {**row, "repeat_owner": {**proof, **evidence}}
+                result, complete = self.validate({**self.evidence, "cases": [case]})
+                self.assertFalse(complete)
+                self.assertEqual(
+                    [
+                        key
+                        for key, value in result["cases"][0]["repeat_owner"].items()
+                        if value is not True
+                    ],
+                    [check],
+                )
+
+    def test_profiles_cannot_relabel_or_reuse_an_old_oracle(self):
+        older_handoff = admission()
+        older = synthetic_records(older_handoff)
+        with self.assertRaises(ValueError):
+            self.validate(self.evidence, handoff=older_handoff)
+        with self.assertRaises(ValueError):
+            self.validate(
+                {**older, "profile": _V2_PROFILE, "format": self.evidence["format"]}
+            )
+        v1_oracle = SimpleNamespace(
+            WORKSPACE_ONLY_PROFILE=_PROFILE,
+            WORKSPACE_ONLY_CHECKS=oracle.WORKSPACE_ONLY_CHECKS,
+            workspace_only_gaps=oracle.workspace_only_gaps,
+        )
+        with self.assertRaises(ValueError):
+            self.validate(self.evidence, manager_oracle=v1_oracle)
+        first = self.evidence["cases"][0]
+        first["owner_exits"]["session_restore"] = 0
+        with self.assertRaises(ValueError):
+            self.validate(self.evidence)
+        del first["owner_exits"]["session_restore"]
+        first["deferred_session_merge"]["stale_proposal_refused_before_dispatch"] = 1
+        with self.assertRaises(ValueError):
+            self.validate(self.evidence)
+
+    def test_unavailable_exercise_records_only_closed_empty_refusal(self):
+        batch = Path("/synthetic-private-batch")
+        reports = {}
+        handoff = SimpleNamespace(
+            args=SimpleNamespace(admission=batch / "admission.json", batch=batch),
+            runner=SimpleNamespace(
+                _ADMISSION_MAX=runner._ADMISSION_MAX,
+                read_pin=lambda *_args, **_kwargs: None,
+                new_json=lambda path, value: reports.update({path.name: value}),
+            ),
+            profile=_V2_PROFILE,
+            parent=100,
+            mount="synthetic mount",
+        )
+        with self.assertRaises(exercise.LiveDriversUnavailable):
+            exercise.require_live_drivers(handoff)
+        with (
+            patch.object(exercise.os, "getppid", return_value=handoff.parent),
+            patch.object(exercise.os.path, "lexists", return_value=False),
+            patch.object(exercise, "disk_mount", return_value=handoff.mount),
+        ):
+            exercise.report_refusal(handoff, contract, _ADMISSION_SHA)
+        self.assertEqual(
+            set(reports), {contract.LIVE_REPORT, "exercise-incomplete.json"}
+        )
+        refusal = reports["exercise-incomplete.json"]
+        self.assertEqual(refusal["profile"], _V2_PROFILE)
+        self.assertIn("session-merge-no-effect-trials-unavailable", refusal["blockers"])
+        self.assertNotIn(
+            "stopped-session-restore-writer-unavailable", refusal["blockers"]
+        )
+        observations = reports[contract.LIVE_REPORT]
+        self.assertEqual(observations["cases"], [])
+        self.assertEqual(self.validate(observations), (observations, False))
+
+
+if __name__ == "__main__":
+    unittest.main()

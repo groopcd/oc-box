@@ -1,0 +1,866 @@
+"""Verify that installed orchestration cannot skip a retained-owner barrier."""
+
+from contextlib import contextmanager, ExitStack, nullcontext
+from dataclasses import replace
+import os
+from pathlib import Path
+import signal
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from oc_box import web_studio_installed as studio
+
+
+class InstalledStudioTests(unittest.TestCase):
+    def test_terminal_only_handoff_spends_the_exact_source_and_needs_native_reap_and_release(
+        self,
+    ):
+        reviewed = studio.browser.Mode.REVIEWED_WORKSPACE_2_4_1
+        workspace = studio.HistoryPolicy.WORKSPACE_ONLY
+        verified = studio.retained.Release(studio.DrainReview.VERIFIED, "released")
+        unverified = studio.retained.Release(
+            studio.DrainReview.UNCONFIRMED, "unconfirmed"
+        )
+        pending = studio._PendingTerminal(object(), object())
+        checked = studio.CheckedHistory(object(), b"[[],[]]", pending)
+        receipt = studio.WorkspaceHistoryReceipt(checked, "a" * 64)
+        reaped = studio.native.Result.RECEIPT_RECORDED
+
+        for case, step in (
+            ("legacy", studio.Step.BROWSER_DRAIN_UNVERIFIED),
+            ("host-archive", studio.Step.BROWSER_DRAIN_UNVERIFIED),
+            ("other-drain-failure", studio.Step.BROWSER_DRAIN_UNVERIFIED),
+            ("copied-pending", studio.Step.SOURCE_HISTORY_UNVERIFIED),
+            ("copied-source", studio.Step.WORKSPACE_HISTORY_UNVERIFIED),
+            ("unreaped", studio.Step.NATIVE_REAP_UNVERIFIED),
+            ("unverified-stop", studio.Step.STOP_UNVERIFIED),
+            ("exact", studio.Step.WORKSPACE_COMPLETE),
+        ):
+            with self.subTest(case=case):
+                scope = Mock()
+                scope.launch_prepared_native.return_value = SimpleNamespace(
+                    outcome=studio.browser.Outcome.CLOSED, cleanup_verified=False
+                )
+                scope.pending_prepared_terminal_shutdown.return_value = (
+                    None if case == "other-drain-failure" else pending
+                )
+                scope.checked_prepared_history.return_value = (
+                    replace(checked, _terminal_pending=replace(pending))
+                    if case == "copied-pending"
+                    else checked
+                )
+                scope.keep_prepared_workspace_history.return_value = (
+                    replace(receipt, source=replace(checked))
+                    if case == "copied-source"
+                    else receipt
+                )
+                scope.retire_prepared_native.return_value = (
+                    studio.native.Result.RETAIN_ORIGINAL
+                    if case == "unreaped"
+                    else reaped
+                )
+                scope.finish_prepared_native.return_value = (
+                    unverified if case == "unverified-stop" else verified
+                )
+                result = studio._run_prepared(
+                    scope,
+                    "ses_fixture",
+                    None,
+                    None,
+                    mode=studio.browser.Mode.REVIEWED_SEND_2_4_1
+                    if case == "legacy"
+                    else reviewed,
+                    history_policy=studio.HistoryPolicy.HOST_ARCHIVE
+                    if case == "host-archive"
+                    else workspace,
+                )
+                self.assertIs(result.step, step)
+                self.assertEqual(result.exit_code, 0 if case == "exact" else 1)
+                self.assertFalse(result.launch.cleanup_verified)
+                scope.archive_prepared_history.assert_not_called()
+                if step is studio.Step.BROWSER_DRAIN_UNVERIFIED:
+                    scope.checked_prepared_history.assert_not_called()
+                else:
+                    self.assertIs(
+                        scope.checked_prepared_history.call_args.kwargs[
+                            "terminal_pending"
+                        ],
+                        pending,
+                    )
+                if case in ("exact", "unverified-stop"):
+                    self.assertIs(
+                        scope.finish_prepared_native.call_args.args[0], receipt
+                    )
+                else:
+                    scope.finish_prepared_native.assert_not_called()
+
+    def test_archive_receiver_uncertainty_keeps_the_verified_writer_and_release(self):
+        scope = object.__new__(studio.retained._RetainedStudio)
+        generation = studio.PassiveGeneration(
+            None, "fixture", "c" * 64, "synthetic", (), (), None, "a" * 64
+        )
+        scope._passive_generation = generation
+        receiver = Mock()
+        scope._resident_launch = SimpleNamespace(
+            _workspace_handoff=object(), _archive_receiver=receiver
+        )
+        release = studio.retained.Release(studio.DrainReview.VERIFIED, "released")
+        base = studio.Result(
+            studio.Step.COMPLETE, studio.browser.Outcome.CLOSED, release=release
+        )
+        writer = studio.operations.Status(studio.operations.State.COMPLETED, None)
+        delivery = object()
+
+        with (
+            patch.object(studio, "_run_prepared", return_value=base),
+            patch.object(
+                studio.actions,
+                "finish_resident_archive",
+                return_value=studio.actions._FinishedArchive(writer, delivery),
+            ) as finish_writer,
+        ):
+            for value, interrupted, expected in (
+                (studio.ArchiveReceiverRetirement.VERIFIED, False, 0),
+                (studio.ArchiveReceiverRetirement.UNCONFIRMED, False, 1),
+                (studio.ArchiveReceiverRetirement.UNCONFIRMED, True, 130),
+            ):
+                with self.subTest(value=value, interrupted=interrupted):
+                    receiver.finish.reset_mock()
+                    finish_writer.reset_mock()
+                    receiver.finish.return_value = value
+                    receiver.finish.side_effect = (
+                        KeyboardInterrupt if interrupted else None
+                    )
+                    result = studio.run_prepared(
+                        scope, "ses_fixture", approved_init=None, generation=generation
+                    )
+                    self.assertIs(result.step, studio.Step.COMPLETE)
+                    self.assertIs(result.release, release)
+                    self.assertIs(result.workspace_action, writer)
+                    self.assertIs(result.archive_receiver_retirement, value)
+                    self.assertFalse(result.retained)
+                    self.assertEqual(result.exit_code, expected)
+                    self.assertEqual(
+                        "could not verify retirement of its archive result connection"
+                        in result.diagnostic,
+                        value is studio.ArchiveReceiverRetirement.UNCONFIRMED,
+                    )
+                    receiver.finish.assert_called_once_with(delivery)
+                    finish_writer.assert_called_once_with(
+                        scope, archive_receipt=None, release=release
+                    )
+
+    def test_prepared_home_binding_rejects_reuse_of_the_volume_name_or_path(self):
+        uid = os.geteuid()
+        workspace = "a" * 32
+        volume = "oc-box-home-" + workspace
+        data = {"id": workspace, "home_volume": volume}
+        box = SimpleNamespace(LABEL="io.oc-box.workspace")
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            path = Path(root) / volume / "_data"
+            path.mkdir(parents=True, mode=0o700)
+            source = str(path)
+            row = {
+                "Name": volume,
+                "Driver": "local",
+                "Scope": "local",
+                "Mountpoint": source,
+                "MountCount": 0,
+                "Labels": {box.LABEL: workspace},
+                "CreatedAt": "2026-03-04T05:06:07Z",
+            }
+            stack.enter_context(
+                patch.object(studio.engine, "_inspect_one", return_value=row)
+            )
+
+            def observe(*, stopped=False):
+                return studio.engine._prepared_home(
+                    box, data, source, env={}, deadline=1.0, stopped=stopped
+                )
+
+            home = studio._PreparedHomeBinding(
+                observe(stopped=True),
+                studio.workspace_podman._pin(
+                    stack, source, uid, owner=uid, directory=True
+                ),
+            )
+            home.check(observe())
+            for count in (False, None, -1, 2, "0"):
+                with self.subTest(count=count):
+                    row["MountCount"] = count
+                    with self.assertRaises(studio.engine.OwnerLeaseError):
+                        observe()
+            row["MountCount"] = 1
+            home.check(observe())
+            with self.assertRaises(studio.engine.OwnerLeaseError):
+                observe(stopped=True)
+            row["CreatedAt"] = "2026-03-04T05:06:08Z"
+            with self.assertRaises(studio.guest.GuestOwnerError):
+                home.check(observe())
+            row["CreatedAt"] = "2026-03-04T05:06:07Z"
+            path.rename(path.with_name("parked"))
+            path.mkdir(mode=0o700)
+            with self.assertRaises(studio.workspace_podman.InventoryError):
+                home.check(observe())
+
+    def test_substituted_passive_record_cannot_start_the_prepared_resident(self):
+        scope = object.__new__(studio.retained._RetainedStudio)
+        original = studio.PassiveGeneration(
+            None, "fixture", "c" * 64, "synthetic", (), (), None, "a" * 64
+        )
+        scope._passive_generation = original
+        with patch.object(scope, "start_prepared_native") as start:
+            with self.assertRaises(studio.retained.ScopeError):
+                studio.run_prepared(
+                    scope,
+                    "ses_fixture",
+                    approved_init=None,
+                    generation=replace(original),
+                    mode=studio.browser.Mode.READ_ONLY_2_4_1,
+                )
+            start.assert_not_called()
+
+    def test_workspace_mode_refuses_host_history_or_missing_send_review(self):
+        scope = object.__new__(studio.retained._RetainedStudio)
+        root = "ses_fixture"
+        reviewed = studio.NativeSendReview(root, "openai", "gpt-4.1")
+        for policy, review in (
+            (studio.HistoryPolicy.HOST_ARCHIVE, reviewed),
+            (studio.HistoryPolicy.WORKSPACE_ONLY, None),
+        ):
+            generation = studio.PassiveGeneration(
+                None,
+                "fixture",
+                "c" * 64,
+                "synthetic",
+                (),
+                (),
+                None,
+                "a" * 64,
+                native_send_review=review,
+            )
+            scope._passive_generation = generation
+            with (
+                self.subTest(policy=policy),
+                patch.object(scope, "start_prepared_native") as start,
+                self.assertRaises(studio.retained.ScopeError),
+            ):
+                studio.run_prepared(
+                    scope,
+                    root,
+                    approved_init=None,
+                    generation=generation,
+                    mode=studio.browser.Mode.REVIEWED_WORKSPACE_2_4_1,
+                    history_policy=policy,
+                )
+            start.assert_not_called()
+
+    def test_partial_or_uncertain_handoff_never_reaches_a_later_effect(self):
+        release = studio.retained.Release(studio.DrainReview.VERIFIED, "released")
+        for interrupted, failure, step in (
+            (False, "start_prepared_native", studio.Step.NATIVE_START_UNVERIFIED),
+            (False, "launch_prepared_native", studio.Step.BROWSER_DRAIN_UNVERIFIED),
+            (False, "checked_prepared_history", studio.Step.SOURCE_HISTORY_UNVERIFIED),
+            (False, "archive_prepared_history", studio.Step.HOST_ARCHIVE_UNVERIFIED),
+            (False, "retire_prepared_native", studio.Step.NATIVE_REAP_UNVERIFIED),
+            (False, "finish_prepared_native", studio.Step.STOP_UNVERIFIED),
+            (False, None, studio.Step.COMPLETE),
+            (True, None, studio.Step.COMPLETE),
+        ):
+            with (
+                self.subTest(failure=failure, interrupted=interrupted),
+                ExitStack() as stack,
+            ):
+                scope = object.__new__(studio.retained._RetainedStudio)
+                generation = studio.PassiveGeneration(
+                    None, "fixture", "c" * 64, "synthetic", (), (), None, "a" * 64
+                )
+                scope._passive_generation = generation
+                seen = []
+                source_receipt, host_receipt, approved = object(), object(), object()
+                browser = (
+                    studio.browser.Outcome.INTERRUPTED
+                    if interrupted
+                    else studio.browser.Outcome.CLOSED
+                )
+                launch = SimpleNamespace(
+                    outcome=browser,
+                    cleanup_verified=failure != "launch_prepared_native",
+                )
+                good = (
+                    ("start_prepared_native", object(), None),
+                    ("launch_prepared_native", launch, launch),
+                    ("checked_prepared_history", source_receipt, None),
+                    (
+                        "archive_prepared_history",
+                        SimpleNamespace(
+                            status=studio.archive.Status.VERIFIED, receipt=host_receipt
+                        ),
+                        SimpleNamespace(
+                            status=studio.archive.Status.RETAIN_UNCONFIRMED
+                        ),
+                    ),
+                    (
+                        "retire_prepared_native",
+                        studio.native.Result.RECEIPT_RECORDED,
+                        studio.native.Result.RETAIN_ORIGINAL,
+                    ),
+                    (
+                        "finish_prepared_native",
+                        release,
+                        studio.retained.Release(
+                            studio.DrainReview.UNCONFIRMED, "unconfirmed"
+                        ),
+                    ),
+                )
+
+                def effect(name, success, refused):
+                    def invoke(*args, **kwargs):
+                        seen.append(name)
+                        if name == "start_prepared_native":
+                            self.assertIs(kwargs["approved_init"], approved)
+                            self.assertIs(kwargs["generation"], generation)
+                        elif name == "launch_prepared_native":
+                            self.assertIs(
+                                kwargs["mode"], studio.browser.Mode.READ_ONLY_2_4_1
+                            )
+                            self.assertEqual(kwargs["selected_root"], "ses_fixture")
+                        elif name == "archive_prepared_history":
+                            self.assertIs(args[0], source_receipt)
+                        elif name in (
+                            "retire_prepared_native",
+                            "finish_prepared_native",
+                        ):
+                            self.assertIs(args[0], host_receipt)
+                        return refused if name == failure else success
+
+                    return invoke
+
+                for name, success, refused in good:
+                    stack.enter_context(
+                        patch.object(
+                            scope, name, side_effect=effect(name, success, refused)
+                        )
+                    )
+                result = studio.run_prepared(
+                    scope,
+                    "ses_fixture",
+                    approved_init=approved,
+                    generation=generation,
+                    mode=studio.browser.Mode.READ_ONLY_2_4_1,
+                )
+                order = [name for name, _, _ in good]
+                self.assertEqual(
+                    seen,
+                    order if failure is None else order[: order.index(failure) + 1],
+                )
+                self.assertIs(result.step, step)
+                if step is studio.Step.COMPLETE:
+                    self.assertIs(result.release, release)
+                    self.assertEqual(result.exit_code, 130 if interrupted else 0)
+                else:
+                    self.assertEqual(result.exit_code, 1)
+
+    def test_repeat_archive_verdict_is_only_a_fixed_failure_diagnostic(self):
+        private = "PRIVATE_SYNTHETIC"
+        launch = SimpleNamespace(
+            outcome=studio.browser.Outcome.CLOSED, cleanup_verified=True, body=private
+        )
+        scope = SimpleNamespace(
+            start_prepared_native=Mock(return_value=object()),
+            launch_prepared_native=Mock(return_value=launch),
+            checked_prepared_history=Mock(return_value=object()),
+            archive_prepared_history=Mock(),
+            retire_prepared_native=Mock(),
+            finish_prepared_native=Mock(),
+        )
+        for repeat in studio.archive._Repeat:
+            with self.subTest(repeat=repeat):
+                scope.archive_prepared_history.return_value = studio.archive.Review(
+                    studio.archive.Status.REFUSED, repeat=repeat
+                )
+                result = studio._run_prepared(scope, "ses_fixture", None, None)
+                self.assertIs(result.step, studio.Step.HOST_ARCHIVE_UNVERIFIED)
+                self.assertIs(result.archive_repeat, repeat)
+                self.assertIsNone(result.history)
+                self.assertIsNone(result.release)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn(f"repeat-check={repeat.value}", result.diagnostic)
+                self.assertNotIn(private, result.diagnostic)
+                self.assertIn(
+                    "no fallback was attempted",
+                    replace(result, retained=True).diagnostic,
+                )
+        scope.launch_prepared_native.assert_called_with(
+            mode=studio.browser.Mode.REVIEWED_SETTINGS_2_4_1,
+            capabilities=studio.browser._CAPABILITIES,
+            selected_root="ses_fixture",
+        )
+        scope.retire_prepared_native.assert_not_called()
+        scope.finish_prepared_native.assert_not_called()
+
+    def test_workspace_only_close_never_opens_the_host_archive(self):
+        release = studio.retained.Release(studio.DrainReview.VERIFIED, "released")
+        for keep in (False, True):
+            with self.subTest(keep=keep):
+                checked = object()
+                receipt = studio.WorkspaceHistoryReceipt(checked, "a" * 64)
+                scope = SimpleNamespace(
+                    start_prepared_native=Mock(return_value=object()),
+                    launch_prepared_native=Mock(
+                        return_value=SimpleNamespace(
+                            outcome=studio.browser.Outcome.CLOSED, cleanup_verified=True
+                        )
+                    ),
+                    checked_prepared_history=Mock(return_value=checked),
+                    keep_prepared_workspace_history=Mock(
+                        return_value=receipt if keep else None
+                    ),
+                    archive_prepared_history=Mock(
+                        side_effect=AssertionError("opened a host archive")
+                    ),
+                    retire_prepared_native=Mock(
+                        return_value=studio.native.Result.RECEIPT_RECORDED
+                    ),
+                    finish_prepared_native=Mock(return_value=release),
+                )
+                result = studio._run_prepared(
+                    scope,
+                    "ses_fixture",
+                    None,
+                    None,
+                    history_policy=studio.HistoryPolicy.WORKSPACE_ONLY,
+                )
+                scope.archive_prepared_history.assert_not_called()
+                self.assertIs(
+                    scope.keep_prepared_workspace_history.call_args.args[0], checked
+                )
+                if keep:
+                    self.assertIs(result.step, studio.Step.WORKSPACE_COMPLETE)
+                    self.assertIn("Host history was left unchanged.", result.diagnostic)
+                    self.assertEqual(result.exit_code, 0)
+                    self.assertIs(result.history, receipt)
+                    self.assertIs(
+                        scope.retire_prepared_native.call_args.args[0], receipt
+                    )
+                    self.assertIs(
+                        scope.finish_prepared_native.call_args.args[0], receipt
+                    )
+                else:
+                    self.assertIs(result.step, studio.Step.WORKSPACE_HISTORY_UNVERIFIED)
+                    self.assertEqual(result.exit_code, 1)
+                    scope.retire_prepared_native.assert_not_called()
+                    scope.finish_prepared_native.assert_not_called()
+
+
+class WorkspaceLaunchTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+
+        def patching(*args, **kwargs):
+            return stack.enter_context(patch.object(*args, **kwargs))
+
+        temporary = stack.enter_context(tempfile.TemporaryDirectory())
+        self.address = Path(temporary) / "controller"
+        self.path = Path(temporary) / "workspaces" / ("a" * 32) / "workspace.json"
+        self.data = {"id": self.path.parent.name, "project": "/synthetic/project"}
+        self.root, self.stop = "ses_fixture", "b" * 64
+        self.box = SimpleNamespace(
+            runtime_safeguard=SimpleNamespace(current=Mock(return_value=None))
+        )
+        self.tty, self.init_current = Mock(), Mock(return_value=True)
+        self.env = {"PATH": "/usr/bin", "HOME": "/synthetic/home"}
+        self.command = (f"/proc/{os.getpid()}/fd/99", "--remote=false")
+        self.approved = studio.passive.CatatonitInit((), "c" * 64)
+        self.history = studio.WorkspaceHistoryReceipt(object(), "e" * 64)
+        self.pins = set()
+        self.handoff = None
+        self.scope = None
+        patching(studio.retained, "_active", None)
+        patching(studio.guest, "_regular_host", return_value=True)
+        self.foreground = patching(
+            studio.studio_init_offer, "terminal", return_value=nullcontext(self.tty)
+        )
+        self.engine_env = patching(
+            studio.migration, "engine_environment", return_value=self.env
+        )
+        self.pin_engine = patching(
+            studio.local, "pin_local_witness_engine", side_effect=self._engine
+        )
+        self.pin_init = patching(
+            studio.passive, "qualified_catatonit", side_effect=self._init
+        )
+        patching(studio.workspace_service, "socket_path", return_value=self.address)
+        self.prepare = patching(studio.retained, "prepare", side_effect=self._prepare)
+        self.boot = patching(
+            studio.retained._RetainedStudio,
+            "boot_passive",
+            autospec=True,
+            side_effect=self._boot,
+        )
+        self.prepared = patching(studio, "run_prepared")
+        self.ordinary = patching(studio.workspace_service.Owner, "__enter__")
+        self.generic_release = patching(studio.retained._RetainedStudio, "release")
+        self.addCleanup(self._close_fixture_pins)
+
+    def _launch(self, *, root="ses_fixture", **options):
+        result = studio.run_workspace(
+            self.box, self.path, self.data, root, reviewed_stop=self.stop, **options
+        )
+        self.ordinary.assert_not_called()
+        self.generic_release.assert_not_called()
+        return result
+
+    @contextmanager
+    def _engine(self, environment):
+        self.assertIs(environment, self.env)
+        self.pins.add("engine")
+        try:
+            yield SimpleNamespace(
+                environment=environment, command_path=lambda: self.command[0]
+            )
+        finally:
+            self.pins.remove("engine")
+
+    @contextmanager
+    def _init(self, *, deadline):
+        self.pins.add("init")
+        try:
+            yield (None, None, self.approved, self.init_current)
+        finally:
+            self.pins.remove("init")
+
+    def _prepare(self, owner, *, capture_stop, reviewed_stop):
+        self.assertIs(type(owner), studio.workspace_service.Owner)
+        self.assertIs(owner.path, self.path)
+        self.assertIs(owner.data, self.data)
+        self.assertIs(capture_stop, True)
+        self.assertEqual(reviewed_stop, self.stop)
+        self.assertEqual(self.pins, {"engine", "init"})
+        self.scope = studio.retained._RetainedStudio(owner)
+        owner._retained_studio = studio.retained._active = self.scope
+        return self.scope
+
+    def _boot(
+        self,
+        scope,
+        *,
+        prefix,
+        environment,
+        approved_init,
+        deadline,
+        native_send_review=None,
+    ):
+        self.assertIs(scope, self.scope)
+        self.assertIs(environment, self.env)
+        self.assertIs(approved_init, self.approved)
+        self.assertEqual(self.pins, {"engine", "init"})
+        self.assertEqual(prefix(), self.command)
+        self.handoff = studio.PassiveGeneration(
+            self.path,
+            self.data["id"],
+            "d" * 64,
+            "synthetic",
+            (),
+            tuple(environment.items()),
+            prefix,
+            self.stop,
+            init=approved_init,
+            native_send_review=native_send_review,
+        )
+        scope._passive_requested = True
+        scope._passive_generation = self.handoff
+        return self.handoff
+
+    def _close_fixture_pins(self):
+        if self.scope is not None and hasattr(self.scope, "_installed_resources"):
+            self.scope._installed_resources.close()
+
+    def test_terminal_and_production_input_refuse_before_engine_or_ownership(self):
+        self.foreground.return_value = nullcontext(None)
+        result = self._launch(read_only=True)
+        self.assertIs(result.step, studio.Step.FOREGROUND_REQUIRED)
+        self.foreground.return_value = nullcontext(self.tty)
+        result = self._launch()
+        self.assertIs(result.step, studio.Step.INPUT_UNVERIFIED)
+        self.assertIs(self._launch(read_only=False).step, studio.Step.INPUT_UNVERIFIED)
+        self.assertFalse(result.retained)
+        self.assertEqual(result.exit_code, 1)
+        self.engine_env.assert_not_called()
+        self.pin_engine.assert_not_called()
+        self.pin_init.assert_not_called()
+        self.prepare.assert_not_called()
+
+    def test_read_only_requires_an_exact_boolean(self):
+        for value in (None, 0, 1, "true"):
+            with self.subTest(value=value):
+                result = self._launch(read_only=value)
+                self.assertIs(result.step, studio.Step.SCOPE_UNVERIFIED)
+                self.assertFalse(result.retained)
+        self.foreground.assert_not_called()
+        self.engine_env.assert_not_called()
+        self.prepare.assert_not_called()
+
+    def _send_modes(self):
+        return SimpleNamespace(
+            READ_ONLY_2_4_1=studio.browser.Mode.READ_ONLY_2_4_1,
+            REVIEWED_SETTINGS_2_4_1=studio.browser.Mode.REVIEWED_SETTINGS_2_4_1,
+            REVIEWED_WORKSPACE_2_4_1=studio.browser.Mode.REVIEWED_WORKSPACE_2_4_1,
+            REVIEWED_SEND_2_4_1=object(),
+        )
+
+    @contextmanager
+    def _approve_production(self):
+        review = studio.NativeSendReview(self.root, "openai", "gpt-4.1")
+        with (
+            patch.object(studio, "_production_input_verified", return_value=True),
+            patch.object(studio, "_review_native_send", return_value=review) as asked,
+        ):
+            yield asked
+
+    def test_send_only_requires_an_exact_boolean_and_cannot_combine_modes(self):
+        for value in (None, 0, 1, "true"):
+            with self.subTest(value=value):
+                result = self._launch(send_only=value)
+                self.assertIs(result.step, studio.Step.SCOPE_UNVERIFIED)
+        self.assertIs(
+            self._launch(read_only=True, send_only=True).step,
+            studio.Step.SCOPE_UNVERIFIED,
+        )
+        self.foreground.assert_not_called()
+        self.engine_env.assert_not_called()
+
+    def test_exact_foreground_send_review_is_retained_with_the_original_boot(self):
+        modes = self._send_modes()
+        self.tty.fd = 42
+        self.prepared.return_value = studio.Result(studio.Step.NATIVE_START_UNVERIFIED)
+        with (
+            patch.object(studio.browser, "Mode", modes),
+            patch.object(studio.select, "select", return_value=([42], [], [])),
+            patch.object(
+                studio.os, "read", return_value=b"SEND ses_fixture openai gpt-4.1\n"
+            ),
+            patch.object(studio, "_production_input_verified") as default_gate,
+        ):
+            result = self._launch(send_only=True)
+        default_gate.assert_not_called()
+        self.assertIs(result.step, studio.Step.NATIVE_START_UNVERIFIED)
+        review = self.boot.call_args.kwargs["native_send_review"]
+        self.assertEqual(
+            review, studio.NativeSendReview(self.root, "openai", "gpt-4.1")
+        )
+        self.assertIs(self.handoff.native_send_review, review)
+        self.prepared.assert_called_once_with(
+            self.scope,
+            self.root,
+            approved_init=self.approved,
+            generation=self.handoff,
+            mode=modes.REVIEWED_SEND_2_4_1,
+            history_policy=studio.HistoryPolicy.WORKSPACE_ONLY,
+        )
+
+    def test_missing_or_unbound_send_review_refuses_before_boot(self):
+        modes = self._send_modes()
+        self.tty.fd = 42
+        with (
+            patch.object(studio.browser, "Mode", modes),
+            patch.object(studio.select, "select", return_value=([42], [], [])),
+            patch.object(studio.os, "read") as read,
+        ):
+            for answer in (
+                b"\n",
+                b"SEND ses_another openai gpt-4.1\n",
+                b"SEND ses_fixture open* gpt-4.1\n",
+                b"SEND ses_fixture openai+alias gpt-4.1\n",
+                b"SEND ses_fixture openai gpt-4.1@variant\n",
+                b"SEND ses_fixture openai gpt-4.1",
+                b"SEND ses_fixture openai gpt-4.1 extra\n",
+            ):
+                with self.subTest(answer=answer):
+                    read.return_value = answer
+                    result = self._launch(send_only=True)
+                    self.assertIs(result.step, studio.Step.SEND_REVIEW_UNVERIFIED)
+                    self.assertFalse(result.retained)
+        self.engine_env.assert_not_called()
+        self.prepare.assert_not_called()
+
+    def test_workspace_mode_requires_an_exact_review_after_production_admission(self):
+        step = studio.Step
+        self.prepared.return_value = studio.Result(step.NATIVE_START_UNVERIFIED)
+        with self._approve_production() as asked:
+            review = asked.return_value
+            asked.return_value = studio.NativeSendReview(
+                "ses_other", "openai", "gpt-4.1"
+            )
+            self.assertIs(self._launch().step, step.SEND_REVIEW_UNVERIFIED)
+            self.boot.assert_not_called()
+            asked.return_value = review
+            self.assertIs(self._launch().step, step.NATIVE_START_UNVERIFIED)
+        self.assertIs(self.handoff.native_send_review, review)
+        self.assertIs(
+            self.prepared.call_args.kwargs["mode"],
+            studio.browser.Mode.REVIEWED_WORKSPACE_2_4_1,
+        )
+        self.assertIs(
+            self.prepared.call_args.kwargs["history_policy"],
+            studio.HistoryPolicy.WORKSPACE_ONLY,
+        )
+
+    def test_existing_lifecycle_lock_connection_admission_and_implicit_root_refuse(
+        self,
+    ):
+        held = studio.workspace_service.LIFECYCLE_LOCK.set((self.path, object()))
+        try:
+            self.assertIs(
+                self._launch(read_only=True).step, studio.Step.SCOPE_UNVERIFIED
+            )
+        finally:
+            studio.workspace_service.LIFECYCLE_LOCK.reset(held)
+        with patch.object(studio.workspace_service, "live_connection", return_value={}):
+            self.assertIs(
+                self._launch(read_only=True).step, studio.Step.SCOPE_UNVERIFIED
+            )
+        self.box.runtime_safeguard.current.return_value = object()
+        self.assertIs(self._launch(read_only=True).step, studio.Step.SCOPE_UNVERIFIED)
+        self.box.runtime_safeguard.current.return_value = None
+        self.assertIs(
+            self._launch(read_only=True, root=None).step, studio.Step.SCOPE_UNVERIFIED
+        )
+        self.engine_env.assert_not_called()
+        self.prepare.assert_not_called()
+
+    def test_original_engine_helper_scope_and_generation_stay_pinned_until_release(
+        self,
+    ):
+        def finish(
+            scope, selected_root, *, approved_init, generation, mode, history_policy
+        ):
+            self.assertIs(scope, self.scope)
+            self.assertEqual(selected_root, self.root)
+            self.assertIs(approved_init, self.approved)
+            self.assertIs(generation, self.handoff)
+            self.assertIs(mode, studio.browser.Mode.READ_ONLY_2_4_1)
+            self.assertIs(history_policy, studio.HistoryPolicy.WORKSPACE_ONLY)
+            self.assertEqual(self.pins, {"engine", "init"})
+            # Losing the terminal after boot cannot stop original cleanup.
+            self.tty.check.side_effect = OSError()
+            self.init_current.return_value = False
+            self.assertEqual(generation.prefix(), self.command)
+            release = studio.retained.Release(studio.DrainReview.VERIFIED, "released")
+            scope._release = release
+            scope.owner._retained_studio = studio.retained._active = None
+            return studio.Result(
+                studio.Step.WORKSPACE_COMPLETE,
+                studio.browser.Outcome.CLOSED,
+                history=self.history,
+                release=release,
+            )
+
+        self.prepared.side_effect = finish
+        with patch.object(studio, "_production_input_verified") as production_input:
+            result = self._launch(read_only=True)
+        production_input.assert_not_called()
+        self.assertIs(result.step, studio.Step.WORKSPACE_COMPLETE)
+        self.assertEqual(result.exit_code, 0)
+        self.assertFalse(result.retained)
+        self.assertEqual(self.pins, set())
+        self.assertEqual(self.tty.check.call_count, 2)
+
+    def test_lost_terminal_cannot_hand_off_passive_boot(self):
+        self.tty.check.side_effect = [None, OSError("private terminal detail")]
+        with self._approve_production():
+            result = self._launch()
+        self.assertIs(result.step, studio.Step.PASSIVE_START_UNVERIFIED)
+        self.assertTrue(result.retained)
+        self.assertEqual(self.pins, {"engine", "init"})
+        self.assertNotIn("private terminal detail", result.diagnostic)
+        self.prepared.assert_not_called()
+
+    def test_unconfirmed_stop_capture_keeps_scope_without_boot(self):
+        def capture(owner, **kwargs):
+            scope = self._prepare(owner, **kwargs)
+            scope._release = studio.retained.Release(
+                studio.DrainReview.UNCONFIRMED, "unconfirmed"
+            )
+            return scope
+
+        self.prepare.side_effect = capture
+        result = self._launch(read_only=True)
+        self.assertIs(result.step, studio.Step.SCOPE_UNVERIFIED)
+        self.assertTrue(result.retained)
+        self.assertEqual(self.pins, {"engine", "init"})
+        self.boot.assert_not_called()
+        self.prepared.assert_not_called()
+
+    def test_apparent_complete_without_original_scope_release_retains_both_pins(self):
+        self.prepared.return_value = studio.Result(
+            studio.Step.WORKSPACE_COMPLETE,
+            studio.browser.Outcome.CLOSED,
+            history=self.history,
+            release=studio.retained.Release(studio.DrainReview.VERIFIED, "released"),
+        )
+        with self._approve_production():
+            result = self._launch()
+        self.assertIs(result.step, studio.Step.STOP_UNVERIFIED)
+        self.assertTrue(result.retained)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.pins, {"engine", "init"})
+
+    def test_workspace_success_requires_launcher_pins_to_close(self):
+        def fail_close():
+            raise OSError("private pin details")
+
+        def finish(scope, *_args, **_kwargs):
+            scope._installed_resources.callback(fail_close)
+            release = studio.retained.Release(studio.DrainReview.VERIFIED, "released")
+            scope._release = release
+            scope.owner._retained_studio = studio.retained._active = None
+            return studio.Result(
+                studio.Step.WORKSPACE_COMPLETE,
+                studio.browser.Outcome.CLOSED,
+                history=self.history,
+                release=release,
+            )
+
+        self.prepared.side_effect = finish
+        result = self._launch(read_only=True)
+        self.assertIs(result.step, studio.Step.PINS_RELEASE_UNVERIFIED)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.pins, set())
+        self.assertNotIn("private pin details", result.diagnostic)
+
+    def test_helper_refusal_releases_preownership_engine_and_reports_fixed_failure(
+        self,
+    ):
+        self.pin_init.side_effect = ValueError("private engine or helper details")
+        with self._approve_production():
+            result = self._launch()
+        self.assertIs(result.step, studio.Step.INIT_UNVERIFIED)
+        self.assertFalse(result.retained)
+        self.assertEqual(self.pins, set())
+        self.assertEqual(result.diagnostic, studio.Step.INIT_UNVERIFIED.value)
+        self.prepare.assert_not_called()
+
+    def test_sigint_absorbed_by_original_barrier_still_exits_130(self):
+        def unconfirmed(*args, **kwargs):
+            try:
+                signal.raise_signal(signal.SIGINT)
+            except KeyboardInterrupt:
+                return studio.Result(studio.Step.BROWSER_DRAIN_UNVERIFIED)
+            self.fail("SIGINT did not reach the original barrier")
+
+        self.prepared.side_effect = unconfirmed
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with self._approve_production():
+                result = self._launch()
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        self.assertIs(result.step, studio.Step.BROWSER_DRAIN_UNVERIFIED)
+        self.assertTrue(result.retained)
+        self.assertEqual(result.exit_code, 130)
+        self.assertEqual(self.pins, {"engine", "init"})
