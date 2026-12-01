@@ -14,12 +14,17 @@ if __package__:
     from . import web_manager_native_pair as pairing, web_manager_owner as owners
     from . import web_manager_foreground_settings as settings_driver
     from . import web_manager_reservations as ports, web_studio_guest_owner as guest
-    from .web_guest_worker_drain import DrainReview, _PendingTerminal
+    from .web_guest_worker_drain import (
+        DrainReview,
+        _NativeTerminalExit,
+        _PendingTerminal,
+    )
     from .web_manager_acceptors import DrainReceipt
     from .web_manager_access import Capability
     from .web_manager_document_reads import ReadReview
     from .web_manager_stock_session import valid_session
     from .web_studio_guest_prepared_carrier import CheckedHistory, Custody
+    from .web_studio_guest_prepared_wire import TERMINAL_SECONDS
     from .web_studio_guest_resident_producer import HeldResidentOwner
 else:
     import web_manager_native_pair as pairing
@@ -27,12 +32,17 @@ else:
     import web_manager_owner as owners
     import web_manager_reservations as ports
     import web_studio_guest_owner as guest
-    from web_guest_worker_drain import DrainReview, _PendingTerminal
+    from web_guest_worker_drain import (
+        DrainReview,
+        _NativeTerminalExit,
+        _PendingTerminal,
+    )
     from web_manager_acceptors import DrainReceipt
     from web_manager_access import Capability
     from web_manager_document_reads import ReadReview
     from web_manager_stock_session import valid_session
     from web_studio_guest_prepared_carrier import CheckedHistory, Custody
+    from web_studio_guest_prepared_wire import TERMINAL_SECONDS
     from web_studio_guest_resident_producer import HeldResidentOwner
 
 
@@ -169,6 +179,8 @@ class _ForegroundLaunch:
         self._archive_receiver = None
         self._terminal_broker = None
         self._terminal_closure = None
+        self._terminal_pin = None
+        self._terminal_binding = None
 
     @property
     def retirement(self):
@@ -208,8 +220,20 @@ class _ForegroundLaunch:
             self.state.coordinator,
             deadline=min(grant.expires_at, monotonic() + 3),
         )
+
+        def bind_first(minted, *, deadline):
+            self._terminal_binding = self.owner.custody.bind_first_terminal(
+                self._terminal_pin,
+                minted,
+                deadline=min(deadline, monotonic() + TERMINAL_SECONDS),
+            )
+            if self._terminal_binding is not None:
+                return minted
+            return None
+
         self._terminal_broker = self.state._terminal_broker = TerminalBroker(
-            TerminalSelection(scope, self.transport, self.state._reads, grant)
+            TerminalSelection(scope, self.transport, self.state._reads, grant),
+            bind_first=bind_first if self._terminal_pin is not None else None,
         )
 
     def _retain_allocation(self, allocation):
@@ -294,6 +318,14 @@ class _ForegroundLaunch:
             except (OSError, termios.error):
                 pass  # The refusal can still drain after terminal loss.
             return Outcome.NOT_APPROVED
+        if manager_terminal:
+            self._terminal_pin = self.owner.custody.pin_first_terminal(
+                self,
+                selected_root,
+                deadline=min(self.state._expires, monotonic() + TERMINAL_SECONDS),
+            )
+            if self._terminal_pin is None:
+                return Outcome.REFUSED
         invite = self.state.take_invitation()
         if invite is None:
             return Outcome.REFUSED
@@ -750,6 +782,19 @@ class _ForegroundLaunch:
             options = {}
             current = self._resident_work_fenced
             if terminal_pending is not None:
+                if self._terminal_binding is not None:
+                    exit_receipt = terminal_pending.native_exit
+                    if (
+                        type(exit_receipt) is not _NativeTerminalExit
+                        or exit_receipt.attempt is not terminal_pending.attempt
+                        or self.owner.custody.finish_first_terminal(
+                            self._terminal_binding,
+                            terminal_pending,
+                            deadline=min(deadline, monotonic() + TERMINAL_SECONDS),
+                        )
+                        is not exit_receipt
+                    ):
+                        return None
                 options["terminal_pending"] = terminal_pending
 
                 def current(*, deadline):

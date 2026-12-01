@@ -209,11 +209,8 @@ def _require(ok):
 
 
 def _production_input_verified(box, path, data, selected_root):
-    # Full workspace Studio requires a terminal on the original owner.
-    # The existing-only broker cannot start a PTY; stock 2.4.1 forgets the
-    # current PTY on restart. Even a live shell would fail the prepared
-    # history verifier's exclusive guest-process check. Keep full mode
-    # closed; the separately reviewed Send-only owner needs neither.
+    # Full workspace Studio needs the production composition for the stock
+    # graphical input and the original terminal's verified retirement.
     return False
 
 
