@@ -32,6 +32,7 @@ else:
 
 _DAEMON_SHA256 = "3a781ac5ff8bc189d229149f73a9555c82d4bc8a27c7642240859411cc5f0049"
 _DAEMON_LIMIT = 64 * 1024 * 1024
+_CAPTURE_PROCESS_LIMIT = 512
 _require = prepared._require
 
 
@@ -46,6 +47,48 @@ def _processes(deadline):
                 # and the single terminal's daemon and shell.
                 _require(len(pids) <= 6)
     return pids
+
+
+def _stat_fields(pid):
+    prefix, separator, raw = prepared._read_proc(pid, "stat").rpartition(b") ")
+    fields = raw.split()
+    _require(
+        separator
+        and prefix.startswith(f"{pid} (".encode("ascii"))
+        and len(fields) >= 20
+    )
+    return fields
+
+
+def _capture_pids(deadline):
+    pids = set()
+    with os.scandir("/proc") as entries:
+        for item in entries:
+            prepared._budget(deadline)
+            if item.name.isascii() and item.name.isdecimal():
+                pids.add(int(item.name))
+                _require(len(pids) <= _CAPTURE_PROCESS_LIMIT)
+    return pids
+
+
+def _capture_parentage(deadline):
+    """Observe process groups, including children forked by any native thread."""
+    pids = _capture_pids(deadline)
+    graph = {}
+    for pid in pids:
+        prepared._budget(deadline)
+        fields = _stat_fields(pid)
+        # stat reports the parent's process ID (thread group), unlike a
+        # single /proc/<leader>/task/<leader>/children listing.
+        _require(re.fullmatch(rb"[0-9]{1,10}", fields[1]))
+        _require(re.fullmatch(rb"[0-9]{1,20}", fields[19]))
+        parent, start = int(fields[1]), int(fields[19])
+        _require(
+            parent != pid and (parent == 0 or parent in pids) and 0 < start < 2**64
+        )
+        graph[pid] = parent, start
+    _require(_capture_pids(deadline) == pids)
+    return graph
 
 
 class _Process:
@@ -79,18 +122,8 @@ class _Process:
         )
         return True
 
-    def _stat_fields(self):
-        prefix, separator, raw = prepared._read_proc(self.pid, "stat").rpartition(b") ")
-        fields = raw.split()
-        _require(
-            separator
-            and prefix.startswith(f"{self.pid} (".encode("ascii"))
-            and len(fields) >= 20
-        )
-        return fields
-
     def _read_stamp(self):
-        fields = self._stat_fields()
+        fields = _stat_fields(self.pid)
         _require(fields[0] not in (b"Z", b"X", b"x"))
         owner = os.stat(self._path)
         _require(owner.st_uid == os.geteuid())
@@ -115,7 +148,7 @@ class _Process:
         if not self._exited():
             return False
         try:
-            fields = self._stat_fields()
+            fields = _stat_fields(self.pid)
         except (FileNotFoundError, ProcessLookupError):
             return True
         # Expected wait state only for the original zombie, not PID reuse.
@@ -181,11 +214,32 @@ class _FirstTerminal:
             daemon.pid not in self._baseline
             and daemon._stamp[:3] == (self._native.pid, daemon.pid, 0)
         )
+        self._capture_graph(daemon, shell, deadline)
         daemon.check_daemon_binary(deadline)
-        self._census(self._baseline | {daemon.pid, shell.pid}, deadline)
-        shell.current()
-        daemon.current()
+        self._capture_graph(daemon, shell, deadline)
         self._shell, self._daemon = shell, daemon
+
+    def _capture_graph(self, daemon, shell, deadline):
+        # Only capture uses a subtree check. Unrelated relay processes may be
+        # present while the browser is live; they grant no lifecycle authority.
+        pinned = (self._native, *self._passive, daemon, shell)
+        for task in pinned:
+            task.current()
+        graph = _capture_parentage(deadline)
+        expected = {
+            self._native.pid: {daemon.pid},
+            daemon.pid: {shell.pid},
+            shell.pid: set(),
+        }
+        children = {pid: set() for pid in expected}
+        for pid, (parent, _) in graph.items():
+            if parent in children:
+                children[parent].add(pid)
+        _require(self._baseline <= graph.keys() and children == expected)
+        for task in pinned:
+            _require(graph.get(task.pid) == (task._stamp[0], task._stamp[3]))
+            task.current()
+        prepared._budget(deadline)
 
     def _census(self, expected, deadline):
         self._native.current()
