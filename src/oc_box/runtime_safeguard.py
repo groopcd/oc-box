@@ -95,11 +95,11 @@ def cli(box, arguments):
     if release_key(args.version) is None:
         parser.error("VERSION must be an exact stable 2.x.y release.")
     with startup_output.invocation(), lifecycle_output.invocation("runtime-check"):
-        preflight(box, args.version)
+        preflight(box, args.version, native_preflight.check_release)
     return 0
 
 
-def preflight(box, version, *, expected=None):
+def preflight(box, version, check, *, expected=None):
     with lifecycle_output.preparation(
         "native-preflight",
         quiet=True,
@@ -113,7 +113,7 @@ def preflight(box, version, *, expected=None):
                 if lifecycle_output.concise()
                 else contextlib.nullcontext()
             ):
-                digest = native_preflight.check(box, version)
+                digest = check(box, version)
                 if (
                     not isinstance(digest, str)
                     or not _HASH.fullmatch(digest)
@@ -213,7 +213,7 @@ def _candidate_digest(box, path, host, version, *, recheck):
                 report.update(outcome="refused", reason=previous.category)
             raise _preflight_error(box, version, previous.category, remembered=True)
         try:
-            return preflight(box, version, expected=host.digest)
+            return preflight(box, version, native_preflight.check, expected=host.digest)
         except box.BoxError as failure:
             exc = failure.__cause__
             if (

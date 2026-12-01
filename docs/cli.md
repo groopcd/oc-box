@@ -287,9 +287,10 @@ oc-box runtime-check 2.4.0
 The check uses disposable local rootless Podman containers and public package
 downloads. It requires a pinned official tool image in the local rootless
 store; if it is missing, the check prints the exact one-time pull command.
-It prepares the exact native CLI and matching SDK with oc-box's
-generated Build permissions plugin, then checks required plugin activation in
-an offline synthetic project. It does not open a real project, private home,
+It prepares the exact official primary `opencode` executable and matching SDK
+with oc-box's generated Build permissions plugin, then checks required plugin
+activation in an offline synthetic project. It does not validate installation
+of secondary CLI aliases. It does not open a real project, private home,
 host OpenCode store or vault, or run the user's plugins or providers. It does
 not enroll or change any workspace. A pass does not certify every workspace,
 credential backend, platform, or future OpenCode integration. The console
@@ -361,9 +362,9 @@ Pipes and `TERM=dumb` receive neither badge nor padding.
 The container OpenCode version is verified against the host on every launch;
 there is no automatic switch to another release. Routine OpenCode upgrades do
 not enroll a workspace into the runtime safeguard or require the disposable
-probe. Use `oc-box runtime-check VERSION` to run that check independently, or
-`oc-box start --runtime-guard` to require it when enrolling or advancing a
-protected workspace.
+probe. Use `oc-box runtime-check VERSION` to check the primary executable
+independently, or `oc-box start --runtime-guard` to require the probe with the
+owning install's alias checks when enrolling or advancing a protected workspace.
 
 On an already enrolled workspace, plain owning `start` warns on a forward
 stable OpenCode change and continues without the disposable probe. It still

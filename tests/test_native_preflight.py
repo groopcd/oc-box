@@ -163,6 +163,67 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(self.alias.resolve(), self.executable)
         self.assertEqual(program.stat().st_ino, self.executable.stat().st_ino)
 
+    def test_standalone_stage_binds_only_the_exact_official_primary(self):
+        package, program = self.install()
+        version = "2.0.0"
+        wrapper = self.executable.parent.parent / "package.json"
+        (program.parent.parent / "package.json").write_text(
+            json.dumps({"name": package, "version": version})
+        )
+        # The verified early wrapper has a separate secondary launch script.
+        official = {
+            "name": "@opencode/cli",
+            "version": version,
+            "bin": {"opencode": "bin/opencode.exe", "opencode2": "bin/opencode2.cjs"},
+            "optionalDependencies": {package: version},
+        }
+        wrapper.write_text(json.dumps(official))
+        owning, owning_probe, owning_settings = preflight._scripts(box, version)
+        standalone, probe, settings = preflight._scripts(
+            box, version, preflight._PRIMARY_STAGE
+        )
+        self.assertNotIn("def publish_primary(", owning)
+        self.assertEqual((probe, settings), (owning_probe, owning_settings))
+        scope = {"__name__": "fixture"}
+        exec(standalone, scope)
+
+        with self.assertRaises(ValueError):
+            scope["artifact"]["materialize"](str(self.prefix), version, self.digest)
+        stage = self.prefix / "scratch/runtime"
+        self.assertEqual(
+            scope["publish_primary"](str(self.prefix), stage, package, version),
+            self.digest,
+        )
+        self.assertEqual(scope["artifact"]["fingerprint"](str(stage)), self.digest)
+        self.assertEqual(
+            [path.name for path in (stage / "bin").iterdir()], ["opencode"]
+        )
+        self.assertEqual((stage / "bin/opencode").read_bytes(), self.native)
+        self.assertFalse(self.executable.exists())
+
+        refused = self.prefix / "refused"
+        for invalid in (
+            {"bin": {"opencode2": "bin/opencode.exe"}},
+            {"bin": {"opencode": "bin/opencode2.cjs"}},
+            {"opencodeSourceBinary": "opencode2"},
+            {"optionalDependencies": {package: "2.0.1"}},
+            {"name": "@opencode/other"},
+            {"version": "2.0.1"},
+        ):
+            with self.subTest(invalid=invalid):
+                wrapper.write_text(json.dumps({**official, **invalid}))
+                with self.assertRaises(ValueError):
+                    scope["publish_primary"](
+                        str(self.prefix), refused, package, version
+                    )
+                self.assertFalse(refused.exists())
+
+        wrapper.write_text(json.dumps(official))
+        program.write_bytes(b"#!/bin/sh\nexit 0\n".ljust(128, b"\n"))
+        with self.assertRaises(ValueError):
+            scope["publish_primary"](str(self.prefix), refused, package, version)
+        self.assertFalse(refused.exists())
+
     def test_missing_ambiguous_stale_or_linked_platform_package_refuses(self):
         package, program = self.install()
         extra = self.prefix / "lib/node_modules" / package
