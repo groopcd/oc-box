@@ -1,0 +1,664 @@
+"""Fixture-only staged config and readback for the installed Studio Send case.
+
+The pinned stock 2.4.1 config, provider and model routes expose the resolver's
+inputs. Only the independent provider child can attest its actual request.
+"""
+
+from contextlib import ExitStack, closing, contextmanager
+from hashlib import sha256
+import json
+import os
+import re
+import sqlite3
+import stat
+from time import monotonic
+
+from oc_box import private_memory, web_named_protocol
+from oc_box import web_manager_resident_sessions as sessions
+from oc_box import web_studio_conversation as conversation
+from oc_box import web_studio_guest_passive_stop as passive
+from oc_box import web_studio_guest_prepared_profile as prepared
+from oc_box import web_studio_guest_prepared_supervisor as supervisor
+from oc_box import web_studio_guest_prepared_work as work
+from oc_box.file_preview_io import _procfs
+from oc_box.web_manager_foreground import _ForegroundLaunch
+from oc_box.web_manager_native_pair import OriginalPairTransport
+from oc_box.web_studio_guest_binding import _ResidentLease
+from oc_box.web_studio_guest_prepared_carrier import Custody
+from oc_box.web_studio_guest_resident_producer import HeldResidentOwner
+
+from . import provider_role_wire as wire
+from .provider_bootstrap import CheckedFixtureProvider, _ENDPOINT, _PROFILE
+from .provider_receipts import ProviderEvidenceRefused, _require as require
+
+
+_ROOT = wire.legacy.GUEST_SESSION
+_PROVIDER = "fixture"
+_MODEL = wire.legacy.MODEL
+_MODEL_REF = {"providerID": _PROVIDER, "id": _MODEL, "variant": "default"}
+_CONFIG = ".config/opencode"
+_DETAIL = f"/api/session/{_ROOT}"
+_LOCALS = (
+    ".opencode",
+    ".agents",
+    ".claude",
+    "opencode.json",
+    "opencode.jsonc",
+    "config.json",
+)
+_AUTH = (
+    "auth.json",
+    "opencode.db",
+    "opencode.db-wal",
+    "opencode.db-shm",
+    "opencode.db-journal",
+)
+_GUEST_DIR = prepared._DIR | os.O_RDONLY
+_POLICY = {
+    "automations": False,
+    "snapshots": False,
+    "formatter": False,
+    "update": "disable",
+    "warming": False,
+    "policies": [
+        {"action": action, "resource": resource, "effect": effect}
+        for action, resource, effect in (
+            ("plugin.use", "*", "deny"),
+            ("provider.use", "*", "deny"),
+            ("tool.use", "*", "deny"),
+            ("provider.use", _PROVIDER, "allow"),
+        )
+    ],
+}
+
+
+def _require(ok):
+    require(ok, _PROFILE)
+
+
+def _json(value):
+    # Keep booleans and integers distinct in the closed config comparisons.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _config():
+    value = wire.legacy.guest_config({"policies": []})
+    del value["policies"]  # The ordinary prepared supervisor owns this policy.
+    value["model"] = {"providerID": _PROVIDER, "model": _MODEL, "variant": "default"}
+    model = value["providers"][_PROVIDER]["models"][_MODEL]
+    model["capabilities"]["reasoning"] = {"supported": False}
+    return value
+
+
+_CONFIG_BYTES = (_json(_config()) + "\n").encode("ascii")
+_CONFIG_SHA = sha256(_CONFIG_BYTES).digest()
+
+
+def planned_seed(directory, project):
+    """One exact synthetic import envelope for the runner's approved native store."""
+    conversation._directory(directory)
+    _require(type(project) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project))
+    location = {"directory": directory}
+    return {
+        "info": {
+            "id": _ROOT,
+            "projectID": project,
+            "title": "Synthetic Studio browser fixture",
+            "agent": "build",
+            "model": dict(_MODEL_REF),
+            "cost": 0,
+            "tokens": {
+                "input": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cache": {"read": 0, "write": 0},
+            },
+            "outcome": "succeeded",
+            "time": {"created": 1, "updated": 3, "busy": 1, "idle": 3},
+            "location": location,
+        },
+        "messages": [
+            {
+                "id": "msg_studio_seed_user",
+                "type": "user",
+                "text": "SYNTHETIC_" + _ROOT,
+                "time": {"created": 1},
+            },
+            {
+                "id": "msg_studio_seed_idle",
+                "type": "idle",
+                "outcome": "succeeded",
+                "time": {"created": 3},
+            },
+        ],
+        "location": dict(location),
+    }
+
+
+def _profile_file(stack, directory, mount):
+    # A previous scandir may have advanced the pinned directory's offset.
+    scan = prepared._open(stack, ".", _GUEST_DIR, directory)
+    with os.scandir(scan) as rows:
+        first = next(rows, None)
+        _require(
+            first is not None
+            and first.name == prepared._PROFILE
+            and next(rows, None) is None
+        )
+    fd, stamp = prepared._artifact(stack, directory, prepared._PROFILE, mount)
+    _require(
+        os.pread(fd, len(_CONFIG_BYTES) + 1, 0) == _CONFIG_BYTES
+        and prepared._file_stamp(os.fstat(fd)) == stamp
+        and stat.S_IMODE(stamp[2]) == 0o400
+    )
+    return fd, (*stamp, _CONFIG_SHA)
+
+
+@contextmanager
+def stage_profile(project, home, *, workspace_id, image_id, deadline):
+    """Only for the runner's independently admitted, stopped synthetic home.
+
+    The fixture has already created the private home/config roots. Hold the
+    original file across startup; an existing profile is never reused or
+    overwritten. No native command, workspace launch, or import occurs here.
+    """
+    with ExitStack() as stack:
+        try:
+            prepared._budget(deadline)
+            _require(
+                web_named_protocol._match(web_named_protocol._HEX64, image_id)
+                and web_named_protocol._match(web_named_protocol._HEX32, workspace_id)
+            )
+            project, home = prepared._locations(str(project), str(home), guest=False)
+            project_fd = prepared._absolute(stack, project, deadline)
+            home_fd = prepared._absolute(stack, home, deadline)
+            roots = tuple(
+                prepared._stamp(os.fstat(fd), directory=True)
+                for fd in (project_fd, home_fd)
+            )
+            mount = prepared._mount(home_fd)
+            cfg, _ = prepared._directory(stack, home_fd, ".config", mount)
+            cfg, _ = prepared._directory(stack, cfg, "opencode", mount)
+            with os.scandir(cfg) as rows:
+                _require(next(rows, None) is None)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+            with os.fdopen(
+                os.open(prepared._PROFILE, flags, 0o600, dir_fd=cfg), "wb"
+            ) as stream:
+                stream.write(_CONFIG_BYTES)
+                stream.flush()
+                os.fchmod(stream.fileno(), 0o400)
+                os.fsync(stream.fileno())
+            os.fsync(cfg)
+            profile_fd, stamp = _profile_file(stack, cfg, mount)
+            selection = _StagedProfile(
+                roots,
+                (str(project), str(home)),
+                workspace_id,
+                image_id,
+                profile_fd,
+                stamp,
+            )
+            prepared._budget(deadline)
+        except Exception:
+            raise ProviderEvidenceRefused(_PROFILE) from None
+        try:
+            yield selection
+        finally:
+            selection._open = False
+
+
+def _native_config(read, scope, project, identity):
+    def selected():
+        pid, directory, canonical, project_id, row = conversation._snapshot(
+            read, identity.endpoint, scope.cwd, _DETAIL, _ROOT
+        )
+        _require(
+            (pid, directory, canonical, project_id)
+            == (identity.native_pid, scope.cwd, scope.cwd, project)
+            and row.get("model") == _MODEL_REF
+            and row.get("agent") == "build"
+            and "parentID" not in row
+            and "subpath" not in row
+            and "archived" not in row["time"]
+        )
+        return row
+
+    before = selected()
+    directory = scope.home + "/" + _CONFIG
+    # Stock 2.4.1 Config.Service.entries() returns ordered, normalized
+    # documents for this exact Location, including the anonymous inline
+    # document. Refuse every additional source (and every extra field).
+    entries = [
+        {"type": "directory", "path": directory},
+        {
+            "type": "document",
+            "path": directory + "/" + prepared._PROFILE,
+            "info": _config(),
+        },
+        {"type": "document", "info": _POLICY},
+    ]
+    _require(_json(read("/api/config")) == _json(entries))
+
+    # Before comparing settings we have already refused competing paths,
+    # environment inputs and stored credentials. Nothing from these private
+    # GETs is retained or returned. Catalog IDs alone are not evidence.
+    fixture = _config()["providers"][_PROVIDER]
+    providers = read("/api/provider")
+    _require(
+        providers
+        == {
+            "location": {"directory": scope.cwd},
+            "data": [
+                {
+                    "id": _PROVIDER,
+                    "name": _PROVIDER,
+                    "activation": "enabled",
+                    "package": fixture["package"],
+                    "settings": fixture["settings"],
+                }
+            ],
+        }
+    )
+    model = fixture["models"][_MODEL]
+    cap = {key: model["capabilities"][key] for key in ("input", "output", "tools")}
+    expected = {
+        "id": _MODEL,
+        "modelID": _MODEL,
+        "providerID": _PROVIDER,
+        "name": model["name"],
+        # Model.snapshot merges the provider package/settings into the raw
+        # default-model response. A model-level overlay would appear here.
+        "package": fixture["package"],
+        "settings": fixture["settings"],
+        "capabilities": cap,
+        "variants": [],
+        "time": {"released": 0},
+        "cost": [],
+        "status": "active",
+        "enabled": True,
+        "limit": model["limit"],
+    }
+    _require(
+        _json(read("/api/model/default"))
+        == _json({"location": {"directory": scope.cwd}, "data": expected})
+    )
+    _require(selected() == before)
+
+
+def _no_stored_overrides(pins, deadline):
+    # The stock catalog can read its SQLite cache even with fetching disabled.
+    # Reuse the bounded committed-WAL projection; never open the live database
+    # with SQLite or query credential/settings values in the scratch image.
+    inputs = tuple(
+        None if fd is None else work._read(fd, stamp, limit, deadline)
+        for fd, stamp, limit in zip(
+            pins.sqlite,
+            pins.evidence.sqlite_stamps,
+            prepared._SQLITE_LIMITS,
+            strict=True,
+        )
+    )
+    image = work._committed(*inputs, deadline)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(bytes(image))
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        for table, columns in (("credential", 9), ("kv", 4)):
+            _require(
+                db.execute("PRAGMA main.table_list('" + table + "')").fetchall()
+                == [("main", table, "table", columns, 0, 0)]
+            )
+        _require(
+            db.execute("SELECT 1 FROM main.credential NOT INDEXED LIMIT 1").fetchone()
+            is None
+        )
+        _require(
+            db.execute(
+                "SELECT 1 FROM main.kv NOT INDEXED WHERE typeof(key) != 'text'"
+                " OR key GLOB 'wellknown:*'"
+                " OR key GLOB 'models-dev:*' LIMIT 1"
+            ).fetchone()
+            is None
+        )
+    pins.check(deadline)
+
+
+def _missing(directory, names):
+    for name in names:
+        try:
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        _require(False)
+
+
+def _guest_paths(stack, root, scope, deadline):
+    """Open exact guest paths without following competing config links."""
+    cwd, home = prepared._locations(scope.cwd, scope.home, guest=True)
+    held = {cwd.parents[-1]: root}
+    for path in (cwd, home):
+        chain = (*reversed(path.parents), path)
+        _require(len(chain) <= 64)
+        for parent, child in zip(chain, chain[1:]):
+            prepared._budget(deadline)
+            if child not in held:
+                ancestor = held[parent]
+                fd = held[child] = prepared._open(
+                    stack, child.name, _GUEST_DIR, ancestor
+                )
+                _require(
+                    (prepared._mount(fd) != prepared._mount(ancestor))
+                    == (child in (cwd, home))
+                )
+    for fd in held.values():
+        _missing(fd, _LOCALS)
+    etc = prepared._inside(stack, root, "etc", _GUEST_DIR, prepared._mount(root))
+    _missing(etc, ("opencode",))
+    project_fd, home_fd = held[cwd], held[home]
+    _require(
+        tuple(
+            prepared._stamp(os.fstat(fd), directory=True)
+            for fd in (project_fd, home_fd)
+        )
+        == scope.evidence.roots[:2]
+    )
+    mount = prepared._mount(home_fd)
+    cfg, a = prepared._directory(stack, home_fd, ".config", mount)
+    cfg, b = prepared._directory(stack, cfg, "opencode", mount)
+    _require((a, b) == scope.evidence.roots[2:4])
+    _, stamp = _profile_file(stack, cfg, mount)
+    _require(stamp == scope.evidence.profile)
+    store = home_fd
+    for index, name in ((4, ".local"), (5, "share"), (6, "opencode")):
+        store, stamp = prepared._directory(stack, store, name, mount)
+        _require(stamp == scope.evidence.roots[index])
+    _missing(store, _AUTH)
+    # Changes in the inspected ancestor directories are grounds for refusal,
+    # including a competing file added and removed between the two reads.
+    watched = (*held.values(), etc, cfg)
+    return (
+        project_fd,
+        mount,
+        tuple(
+            (
+                info.st_dev,
+                info.st_ino,
+                prepared._mount(fd),
+                info.st_ctime_ns,
+                info.st_mtime_ns,
+            )
+            for fd in watched
+            for info in (os.fstat(fd),)
+        ),
+    )
+
+
+def _native_store(stack, process, sqlite, mount, deadline):
+    """Reject replacement or missing SQLite files, including a detached WAL."""
+    expected = {stamp[:2]: stamp for stamp in sqlite if stamp is not None}
+    _require(len(expected) == len(prepared._SQLITE))
+    directory = prepared._open(stack, "fd", _GUEST_DIR, process)
+    observed = set()
+    with os.scandir(directory) as entries:
+        for count, entry in enumerate(entries, 1):
+            prepared._budget(deadline)
+            _require(count <= supervisor._MAX_NATIVE_FDS and entry.name.isdecimal())
+            try:
+                info = os.stat(entry.name, dir_fd=directory)
+            except FileNotFoundError:
+                continue  # An unrelated native descriptor can close during census.
+            key = info.st_dev, info.st_ino
+            if key in expected:
+                # Follow only the original process's kernel FD link. The
+                # cross-namespace spelling of its target is not authority.
+                fd = prepared._open(stack, entry.name, supervisor._PROC, directory)
+                _require(
+                    prepared._mount(fd) == mount
+                    and prepared._file_stamp(os.fstat(fd)) == expected[key]
+                )
+                observed.add(key)
+    _require(observed == expected.keys())
+
+
+def _native_process(stack, init, scope, identity, password, sqlite, deadline):
+    prepared._budget(deadline)
+    init.current()
+    source = init._directory
+    # The first hop is the verified init's kernel magic link; subsequent
+    # lookups use that guest's real procfs and the native guest PID.
+    root = prepared._open(
+        stack, "root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, source
+    )
+    proc = prepared._open(stack, "proc", _GUEST_DIR, root)
+    _require(_procfs(proc))
+    native = prepared._open(stack, str(identity.native_pid), _GUEST_DIR, proc)
+    exe = prepared._open(stack, "exe", os.O_RDONLY | os.O_CLOEXEC, native)
+    _require(
+        private_memory.is_sealed(exe, exact=True)
+        and os.readlink("exe", dir_fd=native)
+        == "/memfd:oc-box-resident-native (deleted)"
+        and all(
+            os.path.samestat(
+                os.stat(f"ns/{name}", dir_fd=native),
+                os.stat(f"ns/{name}", dir_fd=source),
+            )
+            for name in ("mnt", "pid", "net", "user")
+        )
+    )
+    interfaces = passive._read_proc(native, "net/dev").splitlines()
+    _require(len(interfaces) == 3 and interfaces[2].partition(b":")[0].strip() == b"lo")
+    native_root = prepared._open(
+        stack, "root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, native
+    )
+    cwd = prepared._open(
+        stack, "cwd", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, native
+    )
+    project, mount, paths = _guest_paths(stack, root, scope, deadline)
+    _require(
+        supervisor._same_fd(root, native_root) and supervisor._same_fd(cwd, project)
+    )
+    _native_store(stack, native, sqlite, mount, deadline)
+    argv = (supervisor.resident.NATIVE, *supervisor.resident.startup._ARGS)
+    _require(
+        passive._read_proc(native, "cmdline")
+        == b"\0".join(map(os.fsencode, argv)) + b"\0"
+    )
+    # Compare the complete exec environment, including all normal selectors
+    # and deny policy. In particular no proxy, model path, global/config
+    # override, provider credential, or ambient service credential is carried.
+    _check_environment(passive._read_proc(native, "environ"), scope, password)
+    init.current()
+    prepared._budget(deadline)
+    return os.fstat(native), os.fstat(exe), paths
+
+
+def _check_environment(raw, scope, password):
+    home = scope.home
+    environment = {
+        "HOME": home,
+        "PWD": scope.cwd,
+        "XDG_CONFIG_HOME": home + "/.config",
+        "XDG_DATA_HOME": home + "/.local/share",
+        "XDG_STATE_HOME": home + "/.local/state",
+        "XDG_CACHE_HOME": home + "/.cache",
+        "OPENCODE_CONFIG": home + "/" + _CONFIG + "/" + prepared._PROFILE,
+        "OPENCODE_DB": prepared._DB,
+        "OPENCODE_PASSWORD": password,
+        "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "OPENCODE_FLAGS": "-machines,-sqlite_fts",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_DISABLE_MODELS_FETCH": "1",
+        "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+        "OPENCODE_FILEWATCHER_DISABLE": "1",
+        "OPENCODE_CONFIG_CONTENT": json.dumps(_POLICY, separators=(",", ":")),
+    }
+    expected = sorted(
+        os.fsencode(f"{key}={value}") for key, value in environment.items()
+    )
+    _require(raw.endswith(b"\0") and sorted(raw[:-1].split(b"\0")) == expected)
+
+
+class _StagedProfile:
+    def __init__(self, roots, paths, workspace_id, image, fd, stamp):
+        self._roots, self._paths, self._workspace = roots, paths, workspace_id
+        self._image, self._fd, self._stamp = image, fd, stamp
+        self._open = True
+
+    def observe_profile(self, run):
+        """Bind one callback for ProviderBootstrap to the exact foreground."""
+        _require(type(run) is _ForegroundLaunch and self._open)
+        refused = False
+
+        def observe(identity, deadline):
+            nonlocal refused
+            _require(not refused)
+            refused = True
+            try:
+                result = self._observe(run, identity, deadline)
+            except Exception:
+                raise ProviderEvidenceRefused(_PROFILE) from None
+            refused = False
+            return result
+
+        return observe
+
+    def _observe(self, run, identity, deadline):
+        prepared._budget(deadline)
+        owner, source = run.owner, run.transport
+        _require(
+            self._open
+            and type(owner) is HeldResidentOwner
+            and type(owner.custody) is Custody
+            and owner.custody._fixture is None
+            and type(source) is OriginalPairTransport
+            and source.reviewed_send_ready()
+            and run._workspace_only is True
+            and run._send_only_chat is True
+        )
+        lease = sessions._source_binding(source)
+        custody = owner.custody
+        held = custody._held
+        scope, producer = held._scope, owner._producer
+        review, selection = owner.native_send_review, source._selected
+        project = source._selected_project
+        _require(
+            type(lease) is _ResidentLease
+            and type(review) is prepared.NativeSendReview
+            and lease.owner is owner
+            and owner.identity is run._identity is lease.identity is identity
+            and identity.version == "2.4.1"
+            and identity.workspace_id == self._workspace
+            and custody._native_send_granted is scope.native_send_review is review
+            and (review.root, review.provider_id, review.model_id)
+            == (_ROOT, _PROVIDER, _MODEL)
+            and selection is not None
+            and (selection.session, selection.directory) == (_ROOT, scope.cwd)
+            and type(project) is str
+            and run._terminal_pin is custody._first_terminal
+            and run._terminal_pin is not None
+            and run._terminal_pin.foreground is run
+            and run._terminal_pin.root == _ROOT
+            and held._pins._paths == self._paths
+            and scope.evidence.roots[:2] == self._roots
+            and scope.evidence.profile == self._stamp
+            and prepared._file_stamp(os.fstat(self._fd)) == self._stamp[:-1]
+        )
+
+        def live():
+            return (
+                self._open
+                and run.outcome is None
+                and not custody._terminal_uncertain
+                and run.owner is owner
+                and run.transport is source
+                and run._identity is identity
+                and source._selected is selection
+                and source._selected_project == project
+                and owner.native_send_review is review
+                and owner._control_withheld()
+            )
+
+        def inspect():
+            _require(live() and lease.current(deadline, inspect=True) is identity)
+            engine = producer._engine()
+            info = web_named_protocol._inspect_one(
+                producer._box,
+                "container",
+                identity.container_id,
+                env=dict(producer._plan.engine_environment),
+                engine=engine,
+                deadline=deadline,
+            )
+            state, host, network = (
+                info["State"],
+                info["HostConfig"],
+                info["NetworkSettings"],
+            )
+            _require(
+                info["Id"] == identity.container_id
+                and info["Image"].removeprefix("sha256:") == self._image
+                and state["StartedAt"] == identity.started_at
+                and state["Status"] == "running"
+                and state["Running"] is True
+                and state["Paused"] is False
+                and state["Restarting"] is False
+                and host["Privileged"] is False
+                and host["NetworkMode"] == "none"
+                and host["PublishAllPorts"] is False
+                and host["PortBindings"] in (None, {})
+                and network["Ports"] in (None, {})
+                and type(held._approved_init) is passive.CatatonitInit
+                and producer._engine() == engine
+                and live()
+            )
+            return state["Pid"]
+
+        with ExitStack() as pins:
+            pid = inspect()
+            init = passive._Init(pins, pid, approved_init=held._approved_init)
+            with held._pins.reopen(deadline=deadline) as store:
+                _require(
+                    store.evidence.profile == self._stamp
+                    and store.evidence.roots == scope.evidence.roots
+                    and store.evidence.database[:3] == scope.evidence.database[:3]
+                )
+                sqlite = store.evidence.sqlite_stamps
+                before = _native_process(
+                    pins, init, scope, identity, owner.ready.password, sqlite, deadline
+                )
+                _no_stored_overrides(store, deadline)
+                with sessions._borrow_paired(
+                    source, lease, _ROOT, deadline=deadline, use=None, live=live
+                ) as (peer, _):
+                    _require(peer.directory == scope.cwd)
+                    _native_config(
+                        lambda route: peer._get(route.encode("ascii"), 8192),
+                        scope,
+                        project,
+                        identity,
+                    )
+                store.check(deadline)
+                _require(inspect() == pid)
+                with ExitStack() as after:
+                    current = _native_process(
+                        after,
+                        init,
+                        scope,
+                        identity,
+                        owner.ready.password,
+                        sqlite,
+                        deadline,
+                    )
+                    _require(
+                        all(
+                            os.path.samestat(a, b)
+                            for a, b in zip(before[:2], current[:2], strict=True)
+                        )
+                        and before[2] == current[2]
+                    )
+            _require(source.mint_retired and live())
+        return CheckedFixtureProvider(identity, review, _ENDPOINT, True, True)
