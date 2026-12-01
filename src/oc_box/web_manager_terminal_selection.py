@@ -156,7 +156,13 @@ class _NativePeer:
 
     def create_first(self, route, directory, dispatch):
         body = json.dumps(
-            {"args": [], "cwd": directory, "title": "Terminal", "env": {}},
+            {
+                "args": [],
+                "cwd": directory,
+                "title": "Terminal",
+                "env": {},
+                "size": {"cols": 80, "rows": 24},
+            },
             separators=(",", ":"),
         ).encode("ascii")
         request = (

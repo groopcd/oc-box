@@ -811,7 +811,16 @@ class PumpTests(ContextTestCase):
             + [(b"GET", path, True) for path in (MINTED, TERMINALS, CURRENT, ROOT)],
         )
         self.assertEqual(
-            posts, [{"args": [], "cwd": "/fixture", "title": "Terminal", "env": {}}]
+            posts,
+            [
+                {
+                    "args": [],
+                    "cwd": "/fixture",
+                    "title": "Terminal",
+                    "env": {},
+                    "size": {"cols": 80, "rows": 24},
+                }
+            ],
         )
         self.assertIsNone(fixture.metadata[CURRENT])
         attempt = broker.prepared.native_attempt
