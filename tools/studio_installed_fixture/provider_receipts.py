@@ -53,6 +53,52 @@ def _digest(domain, value):
     return sha256(domain + b"\0" + payload.encode("ascii")).hexdigest()
 
 
+def _bootstrapped_receipt(slot, driver, observed, guest_reap):
+    series, plan = slot._sequence, slot.plan
+    persisted = series._witness._receipts.get(plan.role)
+    _require(
+        slot._current()
+        and driver.cleanup_confirmed
+        and slot._native is not None
+        and persisted is not None
+        and persisted[0] is slot._native
+        and monotonic() < driver._deadline
+    )
+    if plan._v1_matches():
+        _require(observed is None)
+        wire_digests = None  # The pinned v1 wire emits only counts.
+    else:
+        plan.check_witness(
+            observed,
+            admission_sha256=series._admission_sha,
+            child=driver._child,
+            owner=series._identity,
+        )
+        wire_digests = [observed.request_sha256, observed.reply_sha256]
+
+    identity = series._identity
+    digest = _digest(
+        b"oc-box/fixture-provider-receipt/serial-v1",
+        [
+            series._admission_sha,
+            series._browser,
+            plan.role,
+            identity.workspace_id,
+            identity.generation,
+            identity.container_id,
+            identity.started_at,
+            driver._pid,
+            driver._stamps,
+            guest_reap,
+            plan._request_digest(plan.transcript),
+            wire_digests,
+            slot._native.report_fields(),
+            1,
+        ],
+    )
+    return ProviderReceipt(plan.role, digest)
+
+
 @dataclass(frozen=True, repr=False, slots=True)
 class RequestPlan:
     """One exact text-only fixture projection, fixed before its Send."""
@@ -240,6 +286,7 @@ class _Slot:
     def __init__(self, sequence, plan):
         self._sequence, self.plan = sequence, plan
         self._driver = self._native = self._receipt = None
+        self._bootstrap = None
         self._spent = self._finishing = False
         self.verify_send = (
             self._verify_native
@@ -286,6 +333,7 @@ class _Slot:
         if (
             not self._current()
             or self._spent
+            or self._bootstrap is not None
             or witness._busy
             or self.plan.role in witness._receipts
         ):
