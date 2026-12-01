@@ -1,17 +1,20 @@
 """Synthetic offer/PTY and readback tests; no installed run or Podman."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 import os
 import signal
+import stat
+import struct
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from oc_box import entrypoint_migration as migration, history_recovery
+from oc_box import entrypoint_migration as migration, history_recovery, ui_state
 from tools.studio_installed_fixture import conversion_owner as conversion
 
 
@@ -30,7 +33,9 @@ class FixtureCase(unittest.TestCase):
         self.volume.mkdir()
         wid = "a" * 32
         self.box = SimpleNamespace(
-            LABEL="io.oc-box.workspace", container_project=lambda data: data["project"]
+            LABEL="io.oc-box.workspace",
+            container_project=lambda data: data["project"],
+            BoxError=RuntimeError,
         )
         self.data = {
             "id": wid,
@@ -80,9 +85,7 @@ class FixtureCase(unittest.TestCase):
         }
         self.target = conversion.StoppedLegacy.bind(self.box, self.data, self.row)
 
-
-class OwnerPTYTest(FixtureCase):
-    def owner(self, script, *, approve=False):
+    def owner(self, script, *, approve=False, env=None):
         # This is a local subprocess using the production prompt function in
         # isolation. It never enters the launcher or invokes any native code.
         source = Path(__file__).resolve().parents[1] / "src"
@@ -93,7 +96,7 @@ class OwnerPTYTest(FixtureCase):
             f"import sys; sys.path.insert(0, {str(source)!r})\n" + script,
         ]
         child = conversion._OwnerPTY(
-            argv, {"PATH": os.defpath}, self.target, approve=approve
+            argv, {"PATH": os.defpath, **(env or {})}, self.target, approve=approve
         )
         self.addCleanup(self.reap, child)
         return child
@@ -104,6 +107,8 @@ class OwnerPTYTest(FixtureCase):
         self.assertIsNotNone(result.exit_code)
         self.assertTrue(result.pty_eof)
 
+
+class OwnerPTYTest(FixtureCase):
     def test_exact_current_prompt_both_answers_and_real_exit(self):
         for approve, code in ((False, 37), (True, 0)):
             with self.subTest(approve=approve):
@@ -255,6 +260,306 @@ os._exit(19)
         final = child.wait(deadline=monotonic() + 1)
         self.assertTrue(final.pty_eof)
         self.assertEqual(final.exit_code, 19)
+
+
+class NativeReadbackTest(FixtureCase):
+    def setUp(self):
+        super().setUp()
+        self.state = self.root / "registry"
+        self.runtime = self.root / "runtime"
+        self.state.mkdir(mode=0o700)
+        (self.runtime / f"oc-box-live-{os.getuid()}").mkdir(mode=0o700, parents=True)
+        self.env = {
+            "OC_BOX_STATE_HOME": str(self.state),
+            "XDG_RUNTIME_DIR": str(self.runtime),
+        }
+        self.address, self.lock = conversion._native_paths(
+            self.state, self.runtime, self.data["id"]
+        )
+        self.lock.parent.mkdir(mode=0o700, parents=True)
+        self.lock.touch(mode=0o600)
+        self.release = self.root / "release"
+        self.selected = "ses_expected"
+        self.control = {
+            "url": "http://127.0.0.1:8888",
+            "password": "c" * 43,
+            "workspace": self.data["id"],
+            "version": "2.4.1",
+            "session": self.selected,
+            "ui_state": {
+                "available": True,
+                "generation": "d" * 32,
+                "ownerClient": "e" * 32,
+            },
+        }
+        self.report = {
+            "protocol": 1,
+            "status": "valid",
+            "epoch": "epoch",
+            "generation": "d" * 32,
+            "client": "e" * 32,
+            "seq": 1,
+            "routeType": "session",
+            "selected": self.selected,
+            "tabsEnabled": True,
+            "tabs": [self.selected],
+            "activeRoot": self.selected,
+            "focus": "focused",
+            "source": "owner-tui",
+        }
+        self.live = deepcopy(self.row)
+        self.live["State"].update(
+            Running=True,
+            Status="running",
+            Pid=123,
+            StartedAt="2026-01-01T00:00:02Z",
+        )
+        self.after = deepcopy(self.live)
+        self.after["State"].update(
+            Running=False,
+            Status="exited",
+            Pid=0,
+            FinishedAt="2026-01-01T00:00:03Z",
+        )
+
+    def controlled_owner(self, *, approve=False, raw=True):
+        review = self.target._review().replace(b"\r\n", b"\n")
+        expected = b"y\n" if approve else b"n\n"
+        child = self.owner(
+            f"""
+import fcntl, os, select, tty
+from pathlib import Path
+from time import monotonic
+with open({str(self.lock)!r}, 'a+') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.write(1, {review!r})
+    assert os.read(0, 8) == {expected!r}
+    if {raw!r}:
+        tty.setraw(0)
+    Path({str(self.root / "raw-checked")!r}).touch()
+    limit = monotonic() + 6
+    while monotonic() < limit and not Path({str(self.release)!r}).exists():
+        assert not select.select([0], [], [], 0.02)[0], 'unexpected TUI input'
+""",
+            env=self.env,
+            approve=approve,
+        )
+        self.assertTrue(child.answer_offer(deadline=monotonic() + 1).answer_written)
+        deadline = monotonic() + 1
+        while not (self.root / "raw-checked").exists() and monotonic() < deadline:
+            child.wait(deadline=monotonic() + 0.05)
+        self.assertTrue((self.root / "raw-checked").exists())
+        return child
+
+    def request(self, container, endpoint, method, route, body, *, deadline):
+        self.assertEqual(container, self.live["Id"])
+        self.assertEqual(endpoint["url"], self.control["url"])
+        self.assertLess(monotonic(), deadline)
+        if route == "/api/info":
+            self.assertEqual((method, body), ("GET", None))
+            return {
+                "version": "2.4.1",
+                "pid": 42,
+                "hostname": "fixture",
+                "urls": [self.control["url"]],
+                "paths": {"tmp": "/tmp/opencode"},
+                "capabilities": {"persistentPty": True},
+            }
+        if route == ui_state._target("snapshot", str(self.project)):
+            self.assertEqual(method, "POST")
+            return {"output": self.report}
+        self.assertEqual(
+            (method, route, body), ("GET", "/api/session/" + self.selected, None)
+        )
+        return {
+            "data": {
+                "id": self.selected,
+                "projectID": "fixture",
+                "location": {"directory": str(self.project)},
+            }
+        }
+
+    def observe(self, child, inspect=None, request=None):
+        with patch.object(conversion, "_owner_info", return_value=self.control) as info:
+            ready = child.observe_native_ready(
+                self.box,
+                self.selected,
+                inspect=inspect or (lambda **_: (self.data, self.live)),
+                request=request or self.request,
+                deadline=monotonic() + 2,
+            )
+        self.assertEqual(info.call_count, 2)
+        self.assertEqual(
+            info.call_args.args[:3], (self.address, self.data["id"], child._child.pid)
+        )
+        return ready
+
+    def test_selected_owner_and_same_generation_released_without_claiming_native_quit(
+        self,
+    ):
+        child = self.controlled_owner()
+        ready = self.observe(child)
+        self.assertEqual((ready.selected_root, ready.service_pid), (self.selected, 42))
+        with self.assertRaisesRegex(
+            conversion.ConversionRefused, "completion-unobserved"
+        ):
+            child.stopped_after_native(
+                self.box, inspect=Mock(), deadline=monotonic() + 1
+            )
+        self.release.touch()
+        result = child.wait(deadline=monotonic() + 2)
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(result.pty_eof)
+        substitute = deepcopy(self.after)
+        substitute["State"]["StartedAt"] = _STOPPED
+        with self.assertRaisesRegex(conversion.ConversionRefused, "stop-unverified"):
+            child.stopped_after_native(
+                self.box,
+                inspect=lambda **_: (self.data, substitute),
+                deadline=monotonic() + 1,
+            )
+        self.address.touch(mode=0o600)
+        with self.assertRaisesRegex(conversion.ConversionRefused, "stop-unverified"):
+            child.stopped_after_native(
+                self.box,
+                inspect=lambda **_: (self.data, self.after),
+                deadline=monotonic() + 1,
+            )
+        self.address.unlink()
+        self.assertEqual(
+            child.stopped_after_native(
+                self.box,
+                inspect=lambda **_: (self.data, self.after),
+                deadline=monotonic() + 1,
+            ),
+            result,
+        )
+        self.lock.rename(self.lock.with_suffix(".parked"))
+        self.lock.touch(mode=0o600)
+        with self.assertRaisesRegex(conversion.ConversionRefused, "lock-changed"):
+            child.stopped_after_native(
+                self.box,
+                inspect=Mock(),
+                deadline=monotonic() + 1,
+            )
+
+    def test_no_readiness_from_canonical_pty_or_different_native_client(self):
+        child = self.controlled_owner(raw=False)
+        request = Mock()
+        with self.assertRaisesRegex(
+            conversion.ConversionRefused, "foreground-unverified"
+        ):
+            child.observe_native_ready(
+                self.box,
+                self.selected,
+                inspect=Mock(),
+                request=request,
+                deadline=monotonic() + 1,
+            )
+        request.assert_not_called()
+        self.release.touch()
+        self.assertEqual(child.wait(deadline=monotonic() + 2).exit_code, 0)
+        self.release.unlink()
+        (self.root / "raw-checked").unlink()
+        child = self.controlled_owner()
+        self.report.update(source="single-tui", client="f" * 32)
+        with self.assertRaisesRegex(
+            conversion.ConversionRefused, "selection-unverified"
+        ):
+            self.observe(child)
+        self.release.touch()
+        self.assertEqual(child.wait(deadline=monotonic() + 2).exit_code, 0)
+
+    def test_approval_readiness_pins_replacement_and_rechecks_running_identity(self):
+        self.live["Id"] = "f" * 64
+        self.live["Image"] = self.data["image"] = "2" * 64
+        self.data[migration.RECEIPT] = {
+            "id": self.live["Id"],
+            "bootstrap": False,
+            "volume": migration.volume_stamp(self.volume),
+        }
+        self.live["HostConfig"]["Init"] = True
+        self.live["Config"].update(
+            Cmd=["-c", history_recovery.PASSIVE_COMMAND],
+            CreateCommand=["--volume", f"{self.data['home_volume']}:/root:rw,nocopy"],
+        )
+        self.control["_runtime_container"] = self.live["Id"]
+        self.control["_runtime_digest"] = "1" * 64
+        child = self.controlled_owner(approve=True)
+        changed = deepcopy(self.live)
+        changed["State"]["Pid"] += 1
+        inspect = Mock(side_effect=[(self.data, self.live), (self.data, changed)])
+        with self.assertRaisesRegex(conversion.ConversionRefused, "readiness-changed"):
+            self.observe(child, inspect)
+        self.assertEqual(self.observe(child).container.container, self.live["Id"])
+        self.release.touch()
+        self.assertEqual(child.wait(deadline=monotonic() + 2).exit_code, 0)
+
+    def test_native_service_change_during_selection_does_not_seal_readiness(self):
+        child = self.controlled_owner()
+        pids = iter((42, 43))
+
+        def rebind(container, endpoint, method, route, body, *, deadline):
+            value = self.request(
+                container, endpoint, method, route, body, deadline=deadline
+            )
+            if route == "/api/info":
+                value["pid"] = next(pids)
+            return value
+
+        with self.assertRaisesRegex(
+            conversion.ConversionRefused, "selection-unverified"
+        ):
+            self.observe(child, request=rebind)
+        self.assertIsNone(child._native)
+        self.release.touch()
+        self.assertEqual(child.wait(deadline=monotonic() + 2).exit_code, 0)
+
+    def test_controller_demands_exact_kernel_peer_and_single_complete_info_frame(self):
+        self.address.touch(mode=0o600)
+        physical = self.address.lstat()
+        sock = os.stat_result((stat.S_IFSOCK | 0o600, *physical[1:]))
+        for peer, frame in (
+            (34, b""),
+            (33, b'{"sentinel": true}\n{}\n'),
+            (33, json.dumps(self.control).encode() + b"\n"),
+        ):
+            with self.subTest(peer=peer, framed=frame.endswith(b"\n")):
+                stream = Mock()
+                stream.__enter__ = Mock(return_value=stream)
+                stream.__exit__ = Mock(return_value=None)
+                stream.getsockopt.return_value = struct.pack(
+                    "3i", peer, os.getuid(), os.getgid()
+                )
+                stream.recv.side_effect = [frame, b""]
+                with (
+                    patch.object(Path, "lstat", return_value=sock),
+                    patch.object(conversion.socket, "socket", return_value=stream),
+                ):
+                    if peer == 33 and frame.count(b"\n") == 1:
+                        self.assertEqual(
+                            conversion._owner_info(
+                                self.address,
+                                self.data["id"],
+                                33,
+                                monotonic() + 1,
+                            ),
+                            self.control,
+                        )
+                    else:
+                        with self.assertRaises(conversion.ConversionRefused):
+                            conversion._owner_info(
+                                self.address, self.data["id"], 33, monotonic() + 1
+                            )
+                if peer == 34:
+                    stream.sendall.assert_not_called()
+                else:
+                    stream.sendall.assert_called_once_with(
+                        (
+                            json.dumps({"action": "info", "workspace": self.data["id"]})
+                            + "\n"
+                        ).encode()
+                    )
 
 
 class InstalledInputTest(FixtureCase):

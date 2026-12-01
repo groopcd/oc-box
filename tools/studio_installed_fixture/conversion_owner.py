@@ -1,15 +1,17 @@
 """Private transport and readbacks for the installed Studio conversion offer.
 
 The batch must first admit the installed launcher, stock engine, boot and
-disposable store, and seed a stopped legacy workspace. This module does not
-provision a store or authorize a case. In particular, approval on this source
-still calls the production online runtime preflight, which the offline batch
-cannot satisfy. There is no case verdict or provider count here.
+disposable store, and seed a stopped legacy workspace. The production approval
+preflight and its egress belong to the batch. The optional native observations
+below do not authorize a Quit gesture or attest native server retirement.
+There is no case verdict or provider count here.
 """
 
 from dataclasses import dataclass, field
 import errno
 import fcntl
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import pty
@@ -17,13 +19,16 @@ import re
 import select
 import shutil
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import termios
 from threading import active_count
 from time import monotonic
 
-from oc_box import entrypoint_migration as migration, history_recovery
+from oc_box import entrypoint_migration as migration, history_recovery, ui_state
+from oc_box import web_named_native_profile as native, workspace_service
 
 
 _QUESTION = b"Convert now? [y/N] "
@@ -33,8 +38,10 @@ _RETIREMENT = (
 )
 _ID = re.compile(r"[0-9a-f]{64}")
 _WORKSPACE = re.compile(r"[0-9a-f]{32}")
+_ROOT = re.compile(r"ses[A-Za-z0-9_-]{1,125}")
 _MAX_PATH = 4096
 _MAX_WAIT = 720
+_NATIVE_OBSERVATION_SECONDS = 12
 # A buffered review must never be answered after the product's 45-second
 # input window. Bound from *before* spawn, even if the PTY was not serviced.
 _ANSWER_SECONDS = 40
@@ -239,6 +246,209 @@ class OwnerReadback:
         )
 
 
+@dataclass(frozen=True, repr=False, slots=True)
+class _ContainerGeneration:
+    workspace: str
+    container: str
+    image: str
+    started_at: str
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class NativeReady:
+    """Same-owner observation; native route state says nothing about a menu."""
+
+    container: _ContainerGeneration
+    selected_root: str
+    service_pid: int  # Native PID namespace; not a host PID or a reap receipt.
+    lock_identity: tuple[int, int]
+    runtime_identity: tuple[int, int]
+
+
+def _remaining(deadline):
+    remaining = deadline - monotonic()
+    _require(remaining > 0, "conversion-native-observation-expired")
+    return remaining
+
+
+def _native_paths(state, runtime, workspace):
+    _private(state, state, directory=True)
+    root = runtime / f"oc-box-live-{os.getuid()}"
+    _private(runtime, root, directory=True)
+    # Match the installed workspace_service.socket_path without reading the
+    # exercise process's ambient XDG directory or creating any path.
+    nick = sha256(f"{state}:{workspace}".encode()).hexdigest()[:24]
+    return root / (nick + ".sock"), state / "workspaces" / workspace / "lock"
+
+
+def _runtime_identity(address):
+    row = _private(address.parent.parent, address.parent, directory=True)
+    return row.st_dev, row.st_ino
+
+
+def _controller_absent(address):
+    try:
+        address.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _lock_identity(path, pinned):
+    _private(path.parent, path, directory=False)
+    _require(os.path.samestat(path.lstat(), pinned), "conversion-native-lock-changed")
+    return pinned.st_dev, pinned.st_ino
+
+
+def _owner_lock(path, pid, deadline):
+    """Read the actual owner's fdinfo; a busy lock alone cannot establish this."""
+    stamp = _lock_identity(path, path.lstat())
+    device, inode = stamp
+    record = [
+        b"FLOCK",
+        b"ADVISORY",
+        b"WRITE",
+        str(pid).encode(),
+        f"{os.major(device):02x}:{os.minor(device):02x}:{inode}".encode(),
+        b"0",
+        b"EOF",
+    ]
+    with os.scandir(f"/proc/{pid}/fd") as files:
+        for index, file in enumerate(files):
+            _remaining(deadline)
+            _require(index < 128, "conversion-native-lock-unverified")
+            try:
+                status = file.stat()
+                if (status.st_dev, status.st_ino) != stamp:
+                    continue
+                with open(f"/proc/{pid}/fdinfo/{file.name}", "rb") as stream:
+                    raw = stream.read(4097)
+            except FileNotFoundError:
+                continue
+            if (
+                len(raw) <= 4096
+                and any(
+                    line[:1] == [b"lock:"] and line[2:] == record
+                    for line in (line.split() for line in raw.splitlines())
+                )
+                and _lock_identity(path, file.stat()) == stamp
+            ):
+                return stamp
+    raise ConversionRefused("conversion-native-lock-unverified")
+
+
+def _owner_info(path, workspace, pid, deadline):
+    before = path.lstat()
+    _require(
+        path == path.resolve(strict=True)
+        and len(os.fsencode(path)) < 108
+        and stat.S_ISSOCK(before.st_mode)
+        and before.st_uid == os.getuid()
+        and stat.S_IMODE(before.st_mode) == 0o600,
+        "conversion-native-controller-unverified",
+    )
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(_remaining(deadline))
+        stream.connect(str(path))
+        creds = struct.Struct("3i")
+        peer, uid, _ = creds.unpack(
+            stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size)
+        )
+        _require(
+            peer == pid and uid == os.getuid(),
+            "conversion-native-controller-unverified",
+        )
+        stream.settimeout(_remaining(deadline))
+        stream.sendall(
+            (json.dumps({"action": "info", "workspace": workspace}) + "\n").encode()
+        )
+        raw = bytearray()
+        while True:
+            stream.settimeout(_remaining(deadline))
+            part = stream.recv(min(4096, workspace_service.MAX_CONTROL + 1 - len(raw)))
+            if not part:
+                break
+            raw.extend(part)
+            _require(
+                len(raw) <= workspace_service.MAX_CONTROL,
+                "conversion-native-controller-unverified",
+            )
+    _require(
+        raw.endswith(b"\n")
+        and raw.count(b"\n") == 1
+        and os.path.samestat(before, path.lstat()),
+        "conversion-native-controller-unverified",
+    )
+    row = native.named_native_json(raw)
+    _require(
+        type(row) is dict and row.get("workspace") == workspace and "error" not in row,
+        "conversion-native-controller-unverified",
+    )
+    return workspace_service.validate_endpoint(row)
+
+
+def _container_binding(box, target, data, row, *, approve):
+    ident = row["Id"]
+    _require(
+        _identity(data) == target.identity
+        and data.get("version") == 2
+        and data.get("opencode_version") == "2.4.1"
+        and data.get("ready") is True
+        and not any(
+            data.get(key) for key in ("restore_incomplete", "devices", "podman_args")
+        )
+        and _identifier(_ID, ident)
+        and row["Name"] == target.identity[2]
+        and row["Config"]["Labels"].get("io.oc-box.managed") == "true"
+        and row["HostConfig"].get("Init") is approve
+        and len(row["Mounts"]) == 2,
+        "conversion-native-container-unverified",
+    )
+    image = _image(row["Image"])
+    _require(_image(data["image"]) == image, "conversion-native-container-unverified")
+    if approve:
+        mounts = _mounts(box, data, row, original=False)
+        _require(
+            ident != target.original_id
+            and image != target.image
+            and not migration.in_progress(data)
+            and migration.replacement_matches(data, row)
+            and data[migration.RECEIPT]["bootstrap"] is False
+            and migration.no_copy_binding(data, row)
+            and migration.volume_matches(data, mounts[2]),
+            "conversion-native-container-unverified",
+        )
+    else:
+        mounts = (
+            history_recovery.live_attachment_mounts(box, data, row)
+            if row["State"]["Running"] is True
+            else _mounts(box, data, row, original=True)
+        )
+        _require(
+            ident == target.original_id
+            and image == target.image
+            and not migration.durable_registry(data),
+            "conversion-native-container-unverified",
+        )
+    started = row["State"]["StartedAt"]
+    _require(
+        mounts == target.mounts
+        and _directory_stamps(mounts) == target.directory_stamps
+        and migration._generation(started) >= migration._generation(target.finished_at),
+        "conversion-native-container-unverified",
+    )
+    return _ContainerGeneration(data["id"], ident, image, started)
+
+
+def _running_binding(box, target, data, row, *, approve):
+    _require(
+        migration.running_replacement(row), "conversion-native-container-unverified"
+    )
+    return _container_binding(box, target, data, row, approve=approve), row["State"][
+        "Pid"
+    ]
+
+
 def _controlling_terminal():
     # Same controlling-PTY setup as the installed read-only owner fixture.
     os.setsid()
@@ -267,8 +477,14 @@ class _OwnerPTY:
         )
         self._answer_attempted = False
         self._exit = None
+        self._native = None
+        self._target = target
+        self._approve = approve
+        self._state_root = env.get("OC_BOX_STATE_HOME")
+        self._runtime = env.get("XDG_RUNTIME_DIR")
         master, slave = pty.openpty()
         try:
+            self._slave = os.fstat(slave)
             os.set_blocking(master, False)
             termios.tcsetwinsize(slave, (32, 120))
             self._child = subprocess.Popen(
@@ -412,6 +628,197 @@ class _OwnerPTY:
         """Drain in bounded memory and report exit and EOF independently."""
         return self._advance(deadline, answer=False)
 
+    def _raw_foreground(self):
+        self._measure_exit()
+        pid = self._child.pid
+        _require(
+            self._written
+            and self._question_count == 1
+            and not (self._eof or self._interrupted or self._lost)
+            and self._exit is None
+            and os.tcgetpgrp(self._master) == os.getsid(pid) == pid
+            and all(
+                os.path.samestat(os.stat(f"/proc/{pid}/fd/{fd}"), self._slave)
+                for fd in (0, 1)
+            ),
+            "conversion-native-foreground-unverified",
+        )
+        inputs, _, _, local, *_ = termios.tcgetattr(self._master)
+        _require(
+            not local & (termios.ICANON | termios.ISIG | termios.ECHO | termios.IEXTEN)
+            and not inputs & (termios.IXON | termios.ICRNL),
+            "conversion-native-foreground-unverified",
+        )
+
+    def observe_native_ready(self, box, root, *, inspect, request, deadline):
+        """Read the exact installed owner's current selected native root.
+
+        ``inspect(deadline=...)`` must recheck the sealed private store and
+        return fresh registry and canonical container-inspect rows.
+        ``request(container, endpoint, method, route, body, deadline=...)``
+        must use that exact immutable container and bounded private native
+        transport without retaining the endpoint credential. No attach lease,
+        writes to the TUI or native mutations are admitted here. The caller
+        must continue servicing the PTY and may retry unobserved readiness
+        within the case deadline; this receipt is never authority for Enter.
+        """
+        _bounded(deadline)
+        _require(
+            self._native is None and _identifier(_ROOT, root),
+            "conversion-native-readiness-unverified",
+        )
+        until = min(deadline, monotonic() + _NATIVE_OBSERVATION_SECONDS)
+        try:
+            self._raw_foreground()
+            state = Path(self._state_root)
+            address, lock = _native_paths(
+                state, Path(self._runtime), self._target.identity[0]
+            )
+            runtime_identity = _runtime_identity(address)
+            data, row = inspect(deadline=until)
+            binding, init_pid = _running_binding(
+                box, self._target, data, row, approve=self._approve
+            )
+            pid = self._child.pid
+            stamp = _owner_lock(lock, pid, until)
+            control = _owner_info(address, binding.workspace, pid, until)
+            _require(
+                control.get("session") == root
+                and control.get("version") == "2.4.1"
+                and (
+                    control.get("_runtime_container") == binding.container
+                    and _identifier(_ID, control.get("_runtime_digest"))
+                    if self._approve
+                    else not {"_runtime_container", "_runtime_digest"} & control.keys()
+                ),
+                "conversion-native-controller-unverified",
+            )
+            meta = ui_state._metadata(control)
+            _require(meta is not None, "conversion-native-selection-unverified")
+            endpoint = {key: control[key] for key in ("url", "password")}
+
+            def read(method, route, body):
+                _remaining(until)
+                response = request(
+                    binding.container, endpoint, method, route, body, deadline=until
+                )
+                _remaining(until)
+                return response
+
+            def read_info():
+                return native.named_native_info(
+                    read("GET", "/api/info", None), "2.4.1", endpoint["url"]
+                )
+
+            info = read_info()
+            directory = box.container_project(data)
+            snapshot = ui_state.verified_snapshot(
+                {"metadata": meta, "directory": directory}, read
+            )
+            session = read("GET", "/api/session/" + root, None)["data"]
+            _require(
+                snapshot.status == "valid"
+                and snapshot.source == "owner-tui"
+                and snapshot.client == meta["ownerClient"]
+                and snapshot.selected == root
+                and snapshot.activeRoot in (None, root)
+                and session["id"] == root
+                and session.get("parentID") is None
+                and session["location"]["directory"] == directory
+                and read_info() == info,
+                "conversion-native-selection-unverified",
+            )
+            data, row = inspect(deadline=until)
+            self._raw_foreground()
+            _require(
+                _running_binding(box, self._target, data, row, approve=self._approve)
+                == (binding, init_pid)
+                and _owner_info(address, binding.workspace, pid, until) == control
+                and _owner_lock(lock, pid, until) == stamp
+                and _runtime_identity(address) == runtime_identity,
+                "conversion-native-readiness-changed",
+            )
+            self._raw_foreground()
+            _remaining(until)
+        except ConversionRefused:
+            raise
+        except (
+            AttributeError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+            subprocess.SubprocessError,
+            box.BoxError,
+        ):
+            raise ConversionRefused("conversion-native-readiness-unverified") from None
+        self._native = NativeReady(binding, root, info["pid"], stamp, runtime_identity)
+        return self._native
+
+    def stopped_after_native(self, box, *, inspect, deadline):
+        """Check release of the original foreground child and running generation.
+
+        A normal-looking launcher exit does not prove which native action
+        caused it or how the original native server was reaped. This readback
+        makes neither claim. ``inspect`` has the same custody as for readiness.
+        """
+        _bounded(deadline)
+        observed = self.readback()
+        ready = self._native
+        _require(
+            ready is not None and observed.ordinary_exit,
+            "conversion-native-completion-unobserved",
+        )
+        try:
+            address, lock = _native_paths(
+                Path(self._state_root), Path(self._runtime), ready.container.workspace
+            )
+            # Separate open description of the same regular lock, no creation
+            # or replacement. Keep the newly acquired lock through readback.
+            with os.fdopen(
+                os.open(
+                    lock, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+                ),
+                "rb",
+            ) as stream:
+                _require(
+                    _lock_identity(lock, os.fstat(stream.fileno()))
+                    == ready.lock_identity,
+                    "conversion-native-lock-changed",
+                )
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                data, row = inspect(deadline=deadline)
+                _require(
+                    migration._stopped(row, ("exited", "stopped"))
+                    and _container_binding(
+                        box, self._target, data, row, approve=self._approve
+                    )
+                    == ready.container
+                    and migration._generation(row["State"]["FinishedAt"])
+                    > migration._generation(ready.container.started_at)
+                    and _runtime_identity(address) == ready.runtime_identity
+                    and _controller_absent(address)
+                    and _lock_identity(lock, os.fstat(stream.fileno()))
+                    == ready.lock_identity,
+                    "conversion-native-stop-unverified",
+                )
+                _remaining(deadline)
+        except ConversionRefused:
+            raise
+        except (
+            AttributeError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+            subprocess.SubprocessError,
+            box.BoxError,
+        ):
+            raise ConversionRefused("conversion-native-stop-unverified") from None
+        return observed
+
     def interrupt(self):
         """One cleanup request; retain custody if completion is unconfirmed."""
         if self._interrupted:
@@ -437,8 +844,7 @@ class InstalledStart:
     private store/boot under that deadline and return a fresh StoppedLegacy
     for the same target. Keep the owner handle until both exact exit and EOF
     are observed; timeout cannot close the PTY.
-    This transport sends no native TUI quit, stops no container, and does not
-    establish that a normal native quit or the isolated preflight is available.
+    The private native readiness/readback methods do not send a Quit gesture.
     """
 
     fixture_root: Path
@@ -518,6 +924,7 @@ def _private(root, path, *, directory):
             else stat.S_ISREG(row.st_mode) and row.st_nlink == 1
         )
     )
+    return row
 
 
 @dataclass(frozen=True, slots=True)
