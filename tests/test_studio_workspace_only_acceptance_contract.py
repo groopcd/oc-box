@@ -497,6 +497,24 @@ class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         self.validate(partial)
 
+    def test_terminal_exit_no_force_stop_and_durable_release_are_distinct(self):
+        for index in (0, 1):
+            for check in (
+                "terminal_original_shell_exit_and_reap",
+                "terminal_original_daemon_reaped_after_owner_eof",
+                "original_container_stopped_without_force",
+                "durable_workspace_release_verified",
+            ):
+                with self.subTest(case=index, check=check):
+                    partial = copy.deepcopy(self.evidence)
+                    partial["cases"] = partial["cases"][: index + 1]
+                    checks = partial["cases"][-1]["checks"]
+                    del checks[check]
+                    with self.assertRaises(ValueError):
+                        self.validate(partial)
+                    checks[check] = None
+                    self.assertFalse(self.validate(partial)[1])
+
     def test_merge_requires_no_route_capability_and_both_preserving_refusals(self):
         for path, replacement in (
             (

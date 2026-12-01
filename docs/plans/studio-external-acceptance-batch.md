@@ -37,6 +37,13 @@ the decline case must perform no external egress. Staged packages, a
 substituted registry, or a previous preflight result do not establish this
 case. No other workspace, provider, or browser traffic is admitted.
 
+For each browser's primary owner, verify four separate results: voluntary
+exit on the exact native attachment and original shell reap; reap of the
+original terminal daemon after the same OpenCode owner's normal EOF; stop of
+the same container without force; and durable workspace release. A terminal
+client disconnect, an exit code for a different child, or an unlocked
+workspace alone cannot satisfy these observations.
+
 ## One invocation per frozen release channel
 
 Use a disposable non-root x86-64 Linux guest with working loopback as its sole
@@ -212,7 +219,8 @@ reports disposal separately, never counts it as successful owner completion.
 
 For each independent case verify the fresh private store and boot, including
 the empty-store helper immediately before local image load. Retain the same
-engine and canonical immutable resource IDs; only loopback, no pulls, real
+engine and canonical immutable resource IDs; except for the scoped v2
+conversion preflight described above, use only loopback. No pulls, real
 credentials/projects, host services/mounts, or published ports. Use the existing
 installed foreground entry for the original selected root, not the demo,
 ordinary `web`, a named login, or a second owner that substitutes for it.

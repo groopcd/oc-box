@@ -168,7 +168,14 @@ WORKSPACE_ONLY_CASES = _workspace_only_cases(
 WORKSPACE_ONLY_V2_CASES = {
     **_workspace_only_cases(
         _WORKSPACE_ONLY_BROWSER
-        + ("studio_no_host_history_mirror_access", "browser_case_loopback_only"),
+        + (
+            "studio_no_host_history_mirror_access",
+            "browser_case_loopback_only",
+            "terminal_original_shell_exit_and_reap",
+            "terminal_original_daemon_reaped_after_owner_eof",
+            "original_container_stopped_without_force",
+            "durable_workspace_release_verified",
+        ),
         dict.fromkeys(("primary", "backup", "restore", "session_backup"), 0),
     ),
     "conversion-decline": (
