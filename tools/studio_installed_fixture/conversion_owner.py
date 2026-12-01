@@ -2,9 +2,9 @@
 
 The batch must first admit the installed launcher, stock engine, boot and
 disposable store, and seed a stopped legacy workspace. The production approval
-preflight and its egress belong to the batch. The optional native observations
-below do not authorize a Quit gesture or attest native server retirement.
-There is no case verdict or provider count here.
+preflight and its egress belong to the batch. Native Quit dispatch and release
+readback are separate; neither attests clean native server retirement. There
+is no case verdict or provider count here.
 """
 
 from dataclasses import dataclass, field
@@ -26,6 +26,7 @@ import subprocess
 import termios
 from threading import active_count
 from time import monotonic
+import unicodedata
 
 from oc_box import entrypoint_migration as migration, history_recovery, ui_state
 from oc_box import web_named_native_profile as native, workspace_service
@@ -42,6 +43,19 @@ _ROOT = re.compile(r"ses[A-Za-z0-9_-]{1,125}")
 _MAX_PATH = 4096
 _MAX_WAIT = 720
 _NATIVE_OBSERVATION_SECONDS = 12
+_QUIT_SECONDS = 30
+_ROWS, _COLUMNS = 32, 120
+_SYNC_START, _SYNC_END = b"\x1b[?2026h", b"\x1b[?2026l"
+_ANSI = re.compile(r"\x1b\[([?0-9;]{0,40})([Hhlm])")
+_PALETTE_LIMIT = 256 * 1024
+_QUIT_FILTER = b"Exit the ap"
+# Placeholder foreground, text foreground, dialog background, active-row
+# background. Observed on the pinned stock renderer with both color transports.
+_DIALOG_STYLES = (
+    ((128, 128, 128), (255, 255, 255), (20, 20, 20), (35, 52, 75)),
+    (8, 15, 233, 237),
+)
+_PALETTE_REFUSED = "conversion-native-quit-palette-unverified"
 # A buffered review must never be answered after the product's 45-second
 # input window. Bound from *before* spawn, even if the PTY was not serviced.
 _ANSWER_SECONDS = 40
@@ -229,6 +243,7 @@ class OwnerReadback:
     pty_eof: bool
     interrupt_attempted: bool
     observation_lost: bool
+    quit_dispatched: bool = False
 
     @property
     def ordinary_exit(self):
@@ -263,6 +278,142 @@ class NativeReady:
     service_pid: int  # Native PID namespace; not a host PID or a reap receipt.
     lock_identity: tuple[int, int]
     runtime_identity: tuple[int, int]
+    ui_identity: tuple[str, str, str]
+    init_pid: int
+
+
+class _QuitScreen:
+    """The reviewed 2.4.1 OpenTUI dialog frames, not a general VT terminal.
+
+    The pinned renderer paints an active dialog option with the focused action
+    background. The default Commands dialog and its active row use different
+    backgrounds, and the query and option occupy different cells. Unknown
+    controls, geometry, styling, and incomplete frames cannot authorize Enter.
+    """
+
+    def __init__(self):
+        self.pending = bytearray()
+        self.cells = {}
+        self.total = 0
+
+    def feed(self, chunk):
+        self.total += len(chunk)
+        _require(self.total <= _PALETTE_LIMIT, _PALETTE_REFUSED)
+        self.pending.extend(chunk)
+        while self.pending:
+            if len(self.pending) < len(_SYNC_START):
+                _require(_SYNC_START.startswith(self.pending), _PALETTE_REFUSED)
+                return
+            _require(self.pending.startswith(_SYNC_START), _PALETTE_REFUSED)
+            end = self.pending.find(_SYNC_END, len(_SYNC_START))
+            if end < 0:
+                return
+            body = self.pending[len(_SYNC_START) : end].decode("utf-8")
+            self._paint(body)
+            del self.pending[: end + len(_SYNC_END)]
+
+    def _paint(self, body):
+        index = 0
+        row = column = 0
+        positioned = False
+        fg = bg = None
+        while index < len(body):
+            char = body[index]
+            index += 1
+            if char == "\x1b":
+                match = _ANSI.match(body, index - 1)
+                _require(match is not None, _PALETTE_REFUSED)
+                index = match.end()
+                args, operation = match.groups()
+                if operation == "H":
+                    fields = args.split(";") if args else ["1", "1"]
+                    _require(
+                        len(fields) == 2 and all(value.isdecimal() for value in fields),
+                        _PALETTE_REFUSED,
+                    )
+                    row, column = map(int, fields)
+                    _require(
+                        1 <= row <= _ROWS and 1 <= column <= _COLUMNS, _PALETTE_REFUSED
+                    )
+                    positioned = True
+                elif operation == "m":
+                    if args == "0":
+                        fg = bg = None
+                    elif args not in ("1", "2", "3", "4", "9", "22", "23", "24", "29"):
+                        color = args.split(";")
+                        _require(
+                            len(color) >= 2
+                            and color[0] in ("38", "48")
+                            and (color[1], len(color)) in (("2", 5), ("5", 3))
+                            and all(
+                                value.isdecimal() and int(value) <= 255
+                                for value in color[2:]
+                            ),
+                            _PALETTE_REFUSED,
+                        )
+                        value = (
+                            tuple(map(int, color[2:]))
+                            if color[1] == "2"
+                            else int(color[2])
+                        )
+                        if color[0] == "38":
+                            fg = value
+                        else:
+                            bg = value
+                else:
+                    _require(
+                        args == "?25" and operation in ("h", "l"), _PALETTE_REFUSED
+                    )
+                continue
+            # The stock reviewed frames use absolute positions and printable
+            # cells. Unmodelled graphemes and line/wrap controls fail closed.
+            _require(
+                positioned
+                and char.isprintable()
+                and unicodedata.category(char) not in ("Mn", "Me")
+                and not (0x1F1E6 <= ord(char) <= 0x1F1FF),
+                _PALETTE_REFUSED,
+            )
+            width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+            _require(column + width - 1 <= _COLUMNS, _PALETTE_REFUSED)
+            self.cells[row, column] = (char if char.isascii() else None, fg, bg)
+            if width == 2:
+                self.cells[row, column + 1] = (None, fg, bg)
+            column += width
+
+    def _labels(self, label, fg, bg):
+        return [
+            (row, column)
+            for (row, column), cell in self.cells.items()
+            if cell == (label[0], fg, bg)
+            and all(
+                self.cells.get((row, column + offset)) == (char, fg, bg)
+                for offset, char in enumerate(label[1:], 1)
+            )
+            and self.cells.get((row, column + len(label)), (None, None, None))[0] == " "
+        ]
+
+    def palette(self):
+        matches = [
+            (row, column, style)
+            for style in _DIALOG_STYLES
+            for row, column in self._labels("Search commands", style[0], style[2])
+        ]
+        return matches[0] if not self.pending and len(matches) == 1 else None
+
+    def selected_exit(self, position):
+        if self.pending:
+            return False
+        row, column, style = position
+        return (
+            self._labels(_QUIT_FILTER.decode("ascii"), style[1], style[2])
+            == [(row, column)]
+            and self._labels("Exit the app", style[1], style[3]) == [(row + 2, column)]
+            and all(
+                self.cells.get((row + 2, prefix)) == (" ", style[1], style[3])
+                for prefix in range(column - 3, column)
+            )
+        )
 
 
 def _remaining(deadline):
@@ -478,6 +629,7 @@ class _OwnerPTY:
         self._answer_attempted = False
         self._exit = None
         self._native = None
+        self._quit_attempted = self._quit_dispatched = False
         self._target = target
         self._approve = approve
         self._state_root = env.get("OC_BOX_STATE_HOME")
@@ -486,7 +638,7 @@ class _OwnerPTY:
         try:
             self._slave = os.fstat(slave)
             os.set_blocking(master, False)
-            termios.tcsetwinsize(slave, (32, 120))
+            termios.tcsetwinsize(slave, (_ROWS, _COLUMNS))
             self._child = subprocess.Popen(
                 argv,
                 env=env,
@@ -516,6 +668,7 @@ class _OwnerPTY:
             self._eof,
             self._interrupted,
             self._lost,
+            self._quit_dispatched,
         )
 
     def _measure_exit(self):
@@ -559,7 +712,7 @@ class _OwnerPTY:
         self._tail = window[-(max(len(self._review), len(_RETIREMENT)) - 1) :]
         return current and not receipts
 
-    def _pump(self, until, *, answer=False):
+    def _pump(self, until, *, answer=False, screen=None):
         self._measure_exit()
         wait = min(0.05, max(0, until - monotonic()))
         if self._eof:
@@ -580,7 +733,10 @@ class _OwnerPTY:
             self._eof = True
             self._tail = b""
             os.close(self._master)
-        elif self._consume(part) and answer and not self._written:
+            return
+        if screen is not None:
+            screen.feed(part)
+        if self._consume(part) and answer and not self._written:
             self._measure_exit()
             if self._exit is None and monotonic() < until:
                 flags = termios.tcgetattr(self._master)[3]
@@ -663,10 +819,7 @@ class _OwnerPTY:
         within the case deadline; this receipt is never authority for Enter.
         """
         _bounded(deadline)
-        _require(
-            self._native is None and _identifier(_ROOT, root),
-            "conversion-native-readiness-unverified",
-        )
+        _require(_identifier(_ROOT, root), "conversion-native-readiness-unverified")
         until = min(deadline, monotonic() + _NATIVE_OBSERVATION_SECONDS)
         try:
             self._raw_foreground()
@@ -753,8 +906,102 @@ class _OwnerPTY:
             box.BoxError,
         ):
             raise ConversionRefused("conversion-native-readiness-unverified") from None
-        self._native = NativeReady(binding, root, info["pid"], stamp, runtime_identity)
+        identity = sha256(
+            (endpoint["url"] + "\0" + endpoint["password"]).encode()
+        ).hexdigest()
+        observed = NativeReady(
+            binding,
+            root,
+            info["pid"],
+            stamp,
+            runtime_identity,
+            (meta["generation"], meta["ownerClient"], identity),
+            init_pid,
+        )
+        if self._native is None:
+            self._native = observed
+        _require(observed == self._native, "conversion-native-readiness-changed")
         return self._native
+
+    def _quit_write(self, keys, deadline):
+        self._raw_foreground()
+        _require(
+            termios.tcgetwinsize(self._master) == (_ROWS, _COLUMNS)
+            and not select.select([self._master], [], [], 0)[0],
+            _PALETTE_REFUSED,
+        )
+        _remaining(deadline)
+        _require(
+            os.write(self._master, keys) == len(keys),
+            "conversion-native-quit-input-unverified",
+        )
+
+    def _wait_palette(self, screen, witness, deadline):
+        while monotonic() < deadline and not (self._eof or self._exit is not None):
+            self._pump(deadline, screen=screen)
+            if not self._eof and not select.select([self._master], [], [], 0)[0]:
+                if match := witness():
+                    return match
+        raise ConversionRefused(_PALETTE_REFUSED)
+
+    def dispatch_native_quit(self, box, ready, *, inspect, request, deadline):
+        """One reviewed Ctrl+P → filtered active option → Enter on this PTY.
+
+        The caller holds the stock native fixture and the same bounded
+        read-only transports used to establish readiness. A dispatch receipt
+        proves only delivery of Enter after the observed highlighted option.
+        No signal, retry, fallback gesture or shutdown result is supplied.
+        The fixture must own all input on this PTY; the terminal protocol
+        cannot atomically lock the native render/intent between read and key.
+        """
+        _bounded(deadline)
+        _require(
+            ready is not None and ready is self._native and not self._quit_attempted,
+            "conversion-native-quit-unavailable",
+        )
+        self._quit_attempted = True
+        until = min(deadline, monotonic() + _QUIT_SECONDS)
+
+        def recheck():
+            current = self.observe_native_ready(
+                box,
+                ready.selected_root,
+                inspect=inspect,
+                request=request,
+                deadline=until,
+            )
+            _require(current is ready, "conversion-native-readiness-changed")
+
+        try:
+            recheck()
+            # Discard output already in flight before opening Commands. Only
+            # fresh synchronized frames after the key can witness the palette.
+            while select.select([self._master], [], [], min(0.05, _remaining(until)))[
+                0
+            ]:
+                self._pump(until)
+                self._raw_foreground()
+            opened = _QuitScreen()
+            self._quit_write(b"\x10", until)  # Stock command.palette.show.
+            where = self._wait_palette(opened, opened.palette, until)
+            filtered = _QuitScreen()
+            self._quit_write(_QUIT_FILTER, until)
+            self._wait_palette(filtered, lambda: filtered.selected_exit(where), until)
+            recheck()
+            # A redraw while the independent native reads were in progress
+            # may supersede the selected row. Consume only bounded complete
+            # updates and then require the same current selection.
+            while select.select([self._master], [], [], 0)[0]:
+                _remaining(until)
+                self._pump(until, screen=filtered)
+                self._raw_foreground()
+            _require(filtered.selected_exit(where), _PALETTE_REFUSED)
+            self._quit_write(b"\r", until)  # Stock dialog.select.submit.
+            self._quit_dispatched = True
+        except ConversionRefused:
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise ConversionRefused("conversion-native-quit-unverified") from None
 
     def stopped_after_native(self, box, *, inspect, deadline):
         """Check release of the original foreground child and running generation.
@@ -844,7 +1091,7 @@ class InstalledStart:
     private store/boot under that deadline and return a fresh StoppedLegacy
     for the same target. Keep the owner handle until both exact exit and EOF
     are observed; timeout cannot close the PTY.
-    The private native readiness/readback methods do not send a Quit gesture.
+    Native Quit requires its own live palette and same-owner readiness checks.
     """
 
     fixture_root: Path

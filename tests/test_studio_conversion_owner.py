@@ -9,7 +9,8 @@ import stat
 import struct
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
+from textwrap import indent
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -20,6 +21,69 @@ from tools.studio_installed_fixture import conversion_owner as conversion
 
 _STARTED = "2026-01-01T00:00:00Z"
 _STOPPED = "2026-01-01T00:00:01Z"
+
+
+def _frame(*paints, end=True):
+    return (
+        conversion._SYNC_START
+        + b"".join(paints)
+        + (conversion._SYNC_END if end else b"")
+    )
+
+
+def _row(line, column, fg, bg, text):
+    def color(channel, value):
+        if isinstance(value, tuple):
+            return f"\x1b[{channel};2;" + ";".join(map(str, value)) + "m"
+        return f"\x1b[{channel};5;{value}m"
+
+    return (f"\x1b[{line};{column}H" + color(38, fg) + color(48, bg) + text).encode()
+
+
+class QuitScreenTest(unittest.TestCase):
+    def test_exact_focused_option_and_query_are_two_complete_rendered_rows(self):
+        for style in conversion._DIALOG_STYLES:
+            muted, white, dialog, focused = style
+            with self.subTest(style=style):
+                palette = conversion._QuitScreen()
+                for byte in _frame(_row(10, 35, muted, dialog, "Search commands ")):
+                    palette.feed(bytes((byte,)))
+                position = palette.palette()
+                self.assertEqual(position, (10, 35, style))
+                query = _row(10, 35, white, dialog, "Exit the ap ")
+                result = _row(12, 32, white, focused, "   Exit the app ")
+                filtered = conversion._QuitScreen()
+                filtered.feed(_frame(query, result, end=False))
+                self.assertFalse(filtered.selected_exit(position))
+                filtered.feed(conversion._SYNC_END)
+                self.assertTrue(filtered.selected_exit(position))
+                filtered.feed(_frame(_row(12, 32, white, dialog, "   Exit the app ")))
+                self.assertFalse(filtered.selected_exit(position))
+
+    def test_refuses_echo_unfocused_mispositioned_duplicate_and_control_string(self):
+        style = conversion._DIALOG_STYLES[1]
+        _, white, dialog, focused = style
+        query = _row(10, 35, white, dialog, "Exit the ap ")
+        for rendering in (
+            _frame(_row(10, 35, white, dialog, "Exit the app ")),
+            _frame(query, _row(12, 35, white, dialog, "Exit the app ")),
+            _frame(query, _row(13, 35, white, focused, "Exit the app ")),
+            _frame(query, _row(12, 35, white, focused, "Exit the apps ")),
+            _frame(
+                query,
+                _row(12, 32, white, focused, "No Exit the app "),
+                _row(14, 35, white, focused, "Exit the app "),
+            ),
+        ):
+            with self.subTest(length=len(rendering)):
+                screen = conversion._QuitScreen()
+                screen.feed(rendering)
+                self.assertFalse(screen.selected_exit((10, 35, style)))
+        screen = conversion._QuitScreen()
+        with self.assertRaises(conversion.ConversionRefused):
+            screen.feed(_frame(b"\x1b]title", query, b"\x07"))
+        with self.assertRaises(conversion.ConversionRefused):
+            conversion._QuitScreen().feed(b"x" * (conversion._PALETTE_LIMIT + 1))
 
 
 class FixtureCase(unittest.TestCase):
@@ -322,9 +386,17 @@ class NativeReadbackTest(FixtureCase):
             FinishedAt="2026-01-01T00:00:03Z",
         )
 
-    def controlled_owner(self, *, approve=False, raw=True):
+    def controlled_owner(self, *, approve=False, raw=True, interaction=None):
         review = self.target._review().replace(b"\r\n", b"\n")
         expected = b"y\n" if approve else b"n\n"
+        interaction = (
+            interaction
+            or f"""
+limit = monotonic() + 6
+while monotonic() < limit and not Path({str(self.release)!r}).exists():
+    assert not select.select([0], [], [], 0.02)[0], 'unexpected TUI input'
+"""
+        )
         child = self.owner(
             f"""
 import fcntl, os, select, tty
@@ -337,9 +409,7 @@ with open({str(self.lock)!r}, 'a+') as lock:
     if {raw!r}:
         tty.setraw(0)
     Path({str(self.root / "raw-checked")!r}).touch()
-    limit = monotonic() + 6
-    while monotonic() < limit and not Path({str(self.release)!r}).exists():
-        assert not select.select([0], [], [], 0.02)[0], 'unexpected TUI input'
+{indent(interaction, "    ")}
 """,
             env=self.env,
             approve=approve,
@@ -393,6 +463,102 @@ with open({str(self.lock)!r}, 'a+') as lock:
             info.call_args.args[:3], (self.address, self.data["id"], child._child.pid)
         )
         return ready
+
+    def palette_owner(self, result, *, expect_enter=False, redraw=b""):
+        palette = _frame(_row(10, 35, 8, 233, "Search commands "))
+        redraw_path = str(self.root / "redraw")
+        drawn_path = str(self.root / "redrawn")
+        interaction = f"""
+def consume(expected):
+    data = b''
+    assert select.select([0], [], [], 4)[0]
+    while len(data) < len(expected):
+        assert select.select([0], [], [], 1)[0]
+        data += os.read(0, len(expected) - len(data))
+    assert data == expected
+
+consume(b'\\x10')
+os.write(1, {palette!r})
+consume(b'Exit the ap')
+os.write(1, {result!r})
+if {expect_enter!r}:
+    consume(b'\\r')
+    assert not select.select([0], [], [], 0.05)[0]
+else:
+    limit = monotonic() + 5
+    while monotonic() < limit and not Path({str(self.release)!r}).exists():
+        if {bool(redraw)!r} and Path({redraw_path!r}).exists() and not Path({drawn_path!r}).exists():
+            os.write(1, {redraw!r})
+            Path({drawn_path!r}).touch()
+        assert not select.select([0], [], [], 0.01)[0], 'unverified Enter delivered'
+"""
+        return self.controlled_owner(interaction=interaction)
+
+    def dispatch(self, child, ready, *, request=None, seconds=2):
+        with patch.object(conversion, "_owner_info", return_value=self.control):
+            child.dispatch_native_quit(
+                self.box,
+                ready,
+                inspect=lambda **_: (self.data, self.live),
+                request=request or self.request,
+                deadline=monotonic() + seconds,
+            )
+
+    def test_one_exact_native_quit_dispatch_and_different_owner_refusal(self):
+        rendered = _frame(
+            _row(10, 35, 15, 233, "Exit the ap "),
+            _row(12, 32, 15, 237, "   Exit the app "),
+        )
+        child = self.palette_owner(rendered, expect_enter=True)
+        ready = self.observe(child)
+        with self.assertRaisesRegex(conversion.ConversionRefused, "quit-unavailable"):
+            self.dispatch(child, deepcopy(ready))
+        self.dispatch(child, ready)
+        with self.assertRaisesRegex(conversion.ConversionRefused, "quit-unavailable"):
+            self.dispatch(child, ready)
+        end = child.wait(deadline=monotonic() + 2)
+        self.assertTrue(end.quit_dispatched)
+        self.assertTrue(end.ordinary_exit)
+        self.assertEqual(end.exit_code, 0)
+
+    def test_inactive_or_superseded_option_never_sends_enter(self):
+        query = _row(10, 35, 15, 233, "Exit the ap ")
+        inactive = _row(12, 32, 15, 233, "   Exit the app ")
+        active = _row(12, 32, 15, 237, "   Exit the app ")
+        for selected in (False, True):
+            with self.subTest(initially_selected=selected):
+                child = self.palette_owner(
+                    _frame(query, active if selected else inactive),
+                    redraw=_frame(inactive) if selected else b"",
+                )
+                ready = self.observe(child)
+                calls = 0
+
+                def recheck(*args, deadline):
+                    nonlocal calls
+                    if args[3] == "/api/info":
+                        calls += 1
+                    if selected and calls == 3 and args[3] == "/api/info":
+                        (self.root / "redraw").touch()
+                        while not (self.root / "redrawn").exists():
+                            self.assertLess(monotonic(), deadline)
+                            sleep(0.01)
+                    return self.request(*args, deadline=deadline)
+
+                with self.assertRaisesRegex(
+                    conversion.ConversionRefused, "palette-unverified"
+                ):
+                    self.dispatch(child, ready, request=recheck, seconds=1)
+                with self.assertRaisesRegex(
+                    conversion.ConversionRefused, "quit-unavailable"
+                ):
+                    self.dispatch(child, ready)
+                self.release.touch()
+                end = child.wait(deadline=monotonic() + 2)
+                self.assertEqual(end.exit_code, 0)
+                self.assertFalse(end.quit_dispatched)
+                self.release.unlink()
+                (self.root / "raw-checked").unlink()
 
     def test_selected_owner_and_same_generation_released_without_claiming_native_quit(
         self,
