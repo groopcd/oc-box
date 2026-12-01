@@ -46,6 +46,9 @@ TERMINALS = b"/api/experimental/session/ses_exact/terminal"
 CURRENT = TERMINALS + b"/read"
 MINTED = b"/api/experimental/persistent-pty/pty_minted"
 ROOT = b"/api/session/ses_exact"
+ACTIVE = b"/api/session/active"
+JOBS = b"/api/experimental/job"
+INBOX = ROOT + b"/inbox"
 
 
 class PumpTests(ContextTestCase):
@@ -720,7 +723,9 @@ class PumpTests(ContextTestCase):
         binding = Mock(side_effect=bind_first)
         fixture, broker, nonce = self._broker_fixture(bind_first=binding)
         fixture.bind_first = binding
-        fixture.metadata.update({TERMINALS: [], CURRENT: None})
+        fixture.metadata.update(
+            {TERMINALS: [], CURRENT: None, ACTIVE: {}, JOBS: [], INBOX: []}
+        )
         minted = {
             "id": "pty_minted",
             "sessionID": "ses_exact",
@@ -806,7 +811,10 @@ class PumpTests(ContextTestCase):
         self.assertEqual(
             wire_calls,
             [(b"GET", path, False) for path in (ROOT, TERMINALS, CURRENT)]
-            + [(b"GET", path, True) for path in (ROOT, TERMINALS, CURRENT) * 2]
+            + [
+                (b"GET", path, True)
+                for path in (ACTIVE, JOBS, INBOX, ROOT, TERMINALS, CURRENT) * 2
+            ]
             + [(b"POST", TERMINALS, True)]
             + [(b"GET", path, True) for path in (MINTED, TERMINALS, CURRENT, ROOT)],
         )
@@ -1033,6 +1041,34 @@ class PumpTests(ContextTestCase):
         self.assertIs(
             fixture.coordinator.drain_review().verdict, worker.DrainReview.VERIFIED
         )
+
+    def test_first_terminal_refuses_active_or_queued_native_work(self):
+        for route, busy in (
+            (ACTIVE, {"ses_other": {"type": "running"}}),
+            (JOBS, [{"id": "job_other"}]),
+            (INBOX, [{"id": "msg_waiting"}]),
+        ):
+            with self.subTest(route=route):
+                fixture, broker, _, posts, calls = self._first_terminal_fixture()
+                fixture.metadata[route] = busy
+                self._review_on_foreground(
+                    fixture,
+                    broker,
+                    lambda **_: b"CREATE AND CONNECT TERMINAL\n",
+                    creating=True,
+                )
+                self.assertIs(
+                    type(fixture.replies.get(timeout=2)), resident.ResidentTerminalError
+                )
+                self.assertEqual(fixture.peer_stream.recv(1), b"")
+                self.assertIn((b"GET", route, True), calls)
+                self.assertEqual(posts, [])
+                fixture.bind_first.assert_not_called()
+                self.pty.connect.assert_not_called()
+                self.assertIs(
+                    fixture.coordinator.drain_review().verdict,
+                    worker.DrainReview.VERIFIED,
+                )
 
     def test_first_terminal_rechecks_stop_intent_immediately_before_dispatch(self):
         fixture, broker, _, posts, calls = self._first_terminal_fixture()

@@ -507,10 +507,23 @@ class TerminalSelection:
                         path, timeout=max(0, limit - monotonic())
                     ):
                         # Do not hold admission during the TTY review. Stock
-                        # create itself has no compare-and-create condition.
+                        # create has no compare-and-create condition. The
+                        # participating Send lanes share this admission gate.
                         for _ in range(2):
                             check()
-                            if not terminal._same_selection(reviewed, selected(limit)):
+                            reader.deadline = limit
+                            if (
+                                reader.get(b"/api/session/active", _SESSION_LIMIT) != {}
+                                or reader.get(b"/api/experimental/job", _SESSION_LIMIT)
+                                != []
+                                or reader.get(
+                                    profile.detail + b"/inbox", _SESSION_LIMIT
+                                )
+                                != []
+                                or not terminal._same_selection(
+                                    reviewed, selected(limit)
+                                )
+                            ):
                                 raise terminal.ResidentTerminalError()
                         reader.deadline = limit
                         created = reader.create_first(
