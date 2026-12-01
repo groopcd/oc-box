@@ -417,10 +417,10 @@ class PumpTests(ContextTestCase):
             fixture.coordinator.drain_review().verdict, worker.DrainReview.VERIFIED
         )
 
-    def _broker_fixture(self):
+    def _broker_fixture(self, *, bind_first=None):
         fixture = self._selection_fixture()
         fixture.reader._approval_reported = True
-        broker = selection.TerminalBroker(fixture.witness)
+        broker = selection.TerminalBroker(fixture.witness, bind_first=bind_first)
         proof = hmac.digest(fixture.reader._key, selection._CHALLENGE_DOMAIN, "sha256")
         nonce = fixture.dispatch(
             lambda use: broker.challenge(use, proof=proof, deadline=fixture.end)
@@ -705,7 +705,17 @@ class PumpTests(ContextTestCase):
         self.assertFalse(fixture.owner._terminal_claim.locked())
 
     def _first_terminal_fixture(self):
-        fixture, broker, nonce = self._broker_fixture()
+        def bind_first(terminal, *, deadline):
+            self.assertIs(current_thread(), fixture.coordinator._foreground)
+            self.assertGreater(deadline, monotonic())
+            self.assertFalse(held)
+            fixture.proc.retire.assert_called_once()
+            self.pty.connect.assert_not_called()
+            return terminal
+
+        binding = Mock(side_effect=bind_first)
+        fixture, broker, nonce = self._broker_fixture(bind_first=binding)
+        fixture.bind_first = binding
         fixture.metadata.update({TERMINALS: [], CURRENT: None})
         minted = {
             "id": "pty_minted",
@@ -801,6 +811,8 @@ class PumpTests(ContextTestCase):
         )
         self.assertIsNone(fixture.metadata[CURRENT])
         attempt = broker.prepared.native_attempt
+        fixture.bind_first.assert_called_once()
+        self.assertIs(fixture.bind_first.call_args.args[0], attempt.terminal)
         self.assertEqual(attempt.terminal.pty_id, "pty_minted")
         self.assertEqual(attempt.terminal.pty_pid, 71)
         self.assertEqual(
@@ -874,6 +886,43 @@ class PumpTests(ContextTestCase):
         fixture.native.create.assert_not_called()
         self.assertFalse(fixture.owner._terminal_claim.locked())
         self.pty.connect.assert_not_called()
+
+    def test_existing_only_broker_cannot_offer_first_creation_without_custody(self):
+        fixture, broker, nonce = self._broker_fixture()
+        fixture.metadata.update({TERMINALS: [], CURRENT: None})
+        fixture.native.create = Mock()
+        upgrade = fixture.upgrade(nonce)
+        result = fixture.dispatch(
+            lambda use: broker.serve(use, upgrade, deadline=fixture.end)
+        )
+        self.assertIs(type(result), resident.ResidentTerminalError)
+        self.assertIsNone(broker.prepared)
+        fixture.native.create.assert_not_called()
+        self.pty.connect.assert_not_called()
+
+    def test_first_terminal_cannot_attach_without_exact_foreground_binding(self):
+        fixture, broker, _, posts, _ = self._first_terminal_fixture()
+        bind = fixture.bind_first.side_effect
+
+        def different_mint(*args, **kwargs):
+            bind(*args, **kwargs)
+            return object()
+
+        fixture.bind_first.side_effect = different_mint
+        self._review_on_foreground(
+            fixture, broker, lambda **_: b"CREATE AND CONNECT TERMINAL\n", creating=True
+        )
+        self.assertIs(
+            type(fixture.replies.get(timeout=2)), resident.ResidentTerminalError
+        )
+        self.assertEqual(fixture.peer_stream.recv(1), b"")
+        self.assertEqual(len(posts), 1)
+        fixture.bind_first.assert_called_once()
+        self.assertIsNone(broker.prepared.native_attempt)
+        self.pty.connect.assert_not_called()
+        self.assertIs(
+            fixture.coordinator.drain_review().verdict, worker.DrainReview.UNCONFIRMED
+        )
 
     def test_first_terminal_second_empty_check_refuses_competing_terminal(self):
         fixture, broker, _, posts, calls = self._first_terminal_fixture()

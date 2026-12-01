@@ -377,7 +377,7 @@ class TerminalSelection:
             return nonce
 
     @contextmanager
-    def _exchange(self, use, upgrade, *, deadline, counted=None):
+    def _exchange(self, use, upgrade, *, deadline, counted=None, allow_create=False):
         """Spend the proof and open one original worker's counted tunnel."""
         if (
             type(use) is not workers.AcceptedWorker
@@ -456,7 +456,7 @@ class TerminalSelection:
                     self._profile,
                     self._project,
                     limit,
-                    allow_empty=counted is not None,
+                    allow_empty=allow_create and counted is not None,
                 )
                 if not self._owner_current(limit) or not current(limit):
                     raise terminal.ResidentTerminalError()
@@ -568,6 +568,7 @@ class _ReviewExchange:
         self.counted = counted
         self.changed = Condition()
         self.read = self.prepared = None
+        self.minted = self.bound = None
         self.claimed = self.finished = self.closed = False
 
     def read_selection(self, deadline):
@@ -609,6 +610,34 @@ class _ReviewExchange:
             self.closed = True
             self.changed.notify_all()
 
+    def _wait(self, ready):
+        while not self.closed and not ready():
+            remaining = self.review_until - monotonic()
+            if remaining <= 0:
+                break
+            self.changed.wait(remaining)
+        return not self.closed and monotonic() < self.review_until and ready()
+
+    def await_bind(self, minted):
+        """Publish the exact mint after the metadata exec retired."""
+        with self.changed:
+            if self.closed or self.minted is not None:
+                return False
+            self.minted = minted
+            self.changed.notify_all()
+            return self._wait(lambda: self.bound is not None) and self.bound is True
+
+    def await_mint(self):
+        with self.changed:
+            if self._wait(lambda: self.minted is not None):
+                return self.minted
+        return None
+
+    def complete_bind(self, accepted):
+        with self.changed:
+            self.bound = accepted
+            self.changed.notify_all()
+
 
 class TerminalBroker:
     """One exact upgrade, one foreground review, one worker-local serve.
@@ -619,13 +648,15 @@ class TerminalBroker:
     ``prepared`` receipt for the original owner's separate stop accounting.
     """
 
-    def __init__(self, selection):
+    def __init__(self, selection, *, bind_first=None):
         if (
             type(selection) is not TerminalSelection
             or current_thread() is not selection._scope.coordinator._foreground
+            or (bind_first is not None and not callable(bind_first))
         ):
             raise terminal.ResidentTerminalError()
         self._selection = selection
+        self._bind_first = bind_first
         self._lock = Lock()
         self._pending_review = self._prepared = None
 
@@ -655,7 +686,11 @@ class TerminalBroker:
         exchange = None
         try:
             with selection._exchange(
-                use, upgrade, deadline=deadline, counted=counted
+                use,
+                upgrade,
+                deadline=deadline,
+                counted=counted,
+                allow_create=self._bind_first is not None,
             ) as (
                 first,
                 select_pty,
@@ -676,23 +711,28 @@ class TerminalBroker:
                     raise
                 if prepared is None:
                     return None
-                if type(first.terminal) is terminal._EmptyTerminal:
+                creating = type(first.terminal) is terminal._EmptyTerminal
+                if creating:
                     rechecked = prepared._create_first(create, deadline=review_until)
                 else:
                     rechecked = select_pty(review_until)
                     if not terminal._same_terminal(first.terminal, rechecked):
                         raise terminal.ResidentTerminalError()
-            if monotonic() >= review_until:
+            if monotonic() >= review_until or (
+                creating and not exchange.await_bind(rechecked)
+            ):
                 raise terminal.ResidentTerminalError()
             return prepared.serve(rechecked=rechecked)
         finally:
             # If no attach attained its independently reaped local exec,
             # any dispatched creation remains an unconfirmed native effect.
-            counted.finish()
-            if exchange is not None:
-                exchange.close()
-                with self._lock:
-                    self._pending_review = None
+            try:
+                counted.finish()
+            finally:
+                if exchange is not None:
+                    exchange.close()
+                    with self._lock:
+                        self._pending_review = None
 
     def service(self, tty):
         """Review one proposal on the original controlling foreground."""
@@ -819,3 +859,29 @@ class TerminalBroker:
                 exchange.prepared = prepared
                 exchange.finished = True
                 exchange.changed.notify_all()
+
+        if creating and prepared is not None:
+            accepted = False
+            try:
+                minted = exchange.await_mint()
+                deadline = exchange.review_until
+
+                def bound_scope():
+                    return observe(
+                        first.document, first.worker, first.upgrade, deadline=deadline
+                    ) is first.document and selection._owner_current(deadline)
+
+                if (
+                    type(minted) is terminal.NativeTerminal
+                    and minted is prepared._created
+                    and bound_scope()
+                ):
+                    tty.check()
+                    accepted = (
+                        self._bind_first(minted, deadline=deadline) is minted
+                        and bound_scope()
+                    )
+            except (OSError, ValueError, EOFError):
+                pass
+            finally:
+                exchange.complete_bind(accepted)
