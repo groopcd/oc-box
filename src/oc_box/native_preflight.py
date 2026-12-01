@@ -1,5 +1,6 @@
 """Disposable local Podman compatibility probe for an exact native V2 artifact."""
 
+import base64
 import contextlib
 import json
 import os
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 if __package__:
     from . import lifecycle_output
@@ -1351,23 +1353,29 @@ class _Scratch:
             raise Refusal("backend")
 
 
-def _source(*modules):
-    """Embed shipped stdlib helpers; neither probe imports from a mounted project."""
-    return "".join(
+def _source(namespace, source, *, compact=False):
+    """Embed a shipped helper without importing it from a mounted project."""
+    header = ""
+    expression = repr(source)
+    if compact:
+        encoded = base64.b64encode(zlib.compress(source.encode("utf-8")))
+        header = "import base64, zlib\n"
+        expression = f"zlib.decompress(base64.b64decode({encoded!r}))"
+    return header + (
         f"{namespace} = {{'__name__': '_oc_box_preflight_{namespace}'}}\n"
-        f"exec({source!r}, {namespace})\n"
-        for namespace, source in modules
+        f"exec({expression}, {namespace})\n"
     )
 
 
 def _scripts(box, version):
     package = Path(__file__).parent
-    common = _source(
-        ("artifact", FINGERPRINT_SOURCE),
-        ("sdk", (package / "sync_config.py").read_text(encoding="utf-8")),
+    # Keep the complete SDK helper in both preflight phases while reserving
+    # room in the startup worker's single Linux command-line argument.
+    common = _source("artifact", FINGERPRINT_SOURCE) + _source(
+        "sdk", (package / "sync_config.py").read_text(encoding="utf-8"), compact=True
     )
     bridge = _source(
-        ("bridge", (package / "opencode_v2_io.py").read_text(encoding="utf-8"))
+        "bridge", (package / "opencode_v2_io.py").read_text(encoding="utf-8")
     )
     overlay = box.container_build_config(version, home=_HOME)
     profile = {

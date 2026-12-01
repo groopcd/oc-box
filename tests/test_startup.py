@@ -41,28 +41,40 @@ def archive(files):
 
 class ConfigCacheTests(unittest.TestCase):
     def test_hidden_npm_lock_cannot_hide_a_stale_managed_package(self):
-        with tempfile.TemporaryDirectory() as name:
-            config = Path(name)
-            sdk = "node_modules/@opencode/plugin"
-            glob = sdk + "/node_modules/glob"
-            packages = {sdk: {"version": "2.4.2"}, glob: {"version": "14.0.2"}}
-            for path, version in ((sdk, "2.4.2"), (glob, "13.0.5")):
-                folder = config / path
-                folder.mkdir(parents=True)
-                (folder / "package.json").write_text(json.dumps({"version": version}))
-            lock = config / "package-lock.json"
-            installed = config / "node_modules/.package-lock.json"
-            lock.write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
-            installed.write_text(
-                json.dumps({"lockfileVersion": 3, "packages": {sdk: packages[sdk]}})
-            )
-            self.assertFalse(sync.sdk_modules_match(config, "2.4.2"))
-            packages[glob]["optional"] = True
-            lock.write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
-            self.assertFalse(sync.sdk_modules_match(config, "2.4.2"))
-            (config / glob / "package.json").unlink()
-            (config / glob).rmdir()
-            self.assertTrue(sync.sdk_modules_match(config, "2.4.2"))
+        for package, fixed, stale in (
+            ("glob", "14.0.6", "14.0.2"),
+            ("cross-spawn", "7.1.0", "7.0.6"),
+        ):
+            with self.subTest(package=package), tempfile.TemporaryDirectory() as name:
+                config = Path(name)
+                sdk = "node_modules/@opencode/plugin"
+                dependency = f"{sdk}/node_modules/{package}"
+                packages = {sdk: {"version": "2.4.2"}, dependency: {"version": fixed}}
+                for path, version in ((sdk, "2.4.2"), (dependency, stale)):
+                    folder = config / path
+                    folder.mkdir(parents=True)
+                    (folder / "package.json").write_text(
+                        json.dumps({"version": version})
+                    )
+                lock = config / "package-lock.json"
+                installed = config / "node_modules/.package-lock.json"
+                lock.write_text(
+                    json.dumps({"lockfileVersion": 3, "packages": packages})
+                )
+                installed.write_bytes(lock.read_bytes())
+                self.assertFalse(sync.sdk_modules_match(config, "2.4.2"))
+                installed.write_text(
+                    json.dumps({"lockfileVersion": 3, "packages": {sdk: packages[sdk]}})
+                )
+                self.assertFalse(sync.sdk_modules_match(config, "2.4.2"))
+                packages[dependency]["optional"] = True
+                lock.write_text(
+                    json.dumps({"lockfileVersion": 3, "packages": packages})
+                )
+                self.assertFalse(sync.sdk_modules_match(config, "2.4.2"))
+                (config / dependency / "package.json").unlink()
+                (config / dependency).rmdir()
+                self.assertTrue(sync.sdk_modules_match(config, "2.4.2"))
 
     def test_sdk_remediation_includes_each_fixed_endpoint_only_in_the_selected_v2_sdk(
         self,
@@ -73,8 +85,10 @@ class ConfigCacheTests(unittest.TestCase):
                     sync.sdk_security_overrides(release),
                     {
                         f"@opencode/plugin@{release}": {
-                            "glob@>=9.0.0 <=14.0.2": "14.0.2",
+                            "glob@>=9.0.0 <=14.0.6": "14.0.6",
                             "minimatch@>=7.0.0 <=11.0.1": "11.0.1",
+                            "cross-spawn@>=0.0.0 <=6.0.7": "6.0.7",
+                            "cross-spawn@>=7.0.0 <=7.1.0": "7.1.0",
                         }
                     },
                 )
@@ -91,12 +105,25 @@ class ConfigCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             # Simulate the prior launcher preparing exactly the same host input.
-            with mock.patch.object(sync, "sdk_security_overrides", return_value={}):
+            prior_overrides = {
+                "@opencode/plugin@2.4.0": {
+                    "glob@>=9.0.0 <=14.0.2": "14.0.2",
+                    "minimatch@>=7.0.0 <=11.0.1": "11.0.1",
+                }
+            }
+            with mock.patch.object(
+                sync, "sdk_security_overrides", return_value=prior_overrides
+            ):
                 sync.sync_config(root, payload, "2.4.0")
             config = root / ".config/opencode"
+            state_file = config.parent / ".oc-box-dependencies.json"
+            prior_source_hash = sync.read_json(state_file)["source_hash"]
             modules = config / "node_modules"
             modules.mkdir()
             self.assertFalse(sync.sync_config(root, payload, "2.4.0"))
+            self.assertNotEqual(
+                sync.read_json(state_file)["source_hash"], prior_source_hash
+            )
             self.assertFalse(modules.exists())
             self.assertFalse((config / "package-lock.json").exists())
             installed = json.loads((config / "package.json").read_text())
@@ -128,13 +155,23 @@ class ConfigCacheTests(unittest.TestCase):
     def test_sdk_lock_refuses_nested_and_aliased_affected_packages(self):
         with tempfile.TemporaryDirectory() as name:
             path = Path(name) / "package-lock.json"
-            for entry, version, safe in (
-                ("node_modules/rimraf/node_modules/glob", "10.5.0", False),
-                ("node_modules/glob", "14.0.2", True),
-                ("node_modules/renamed", "10.5.0", False),
-                ("node_modules/renamed", "11.0.1", True),
+            for entry, alias, version, safe in (
+                ("node_modules/rimraf/node_modules/glob", None, "10.5.0", False),
+                ("node_modules/glob", None, "14.0.2", False),
+                ("node_modules/glob", None, "14.0.5", False),
+                ("node_modules/glob", None, "14.0.6", True),
+                ("node_modules/glob", None, "14.1.0", True),
+                ("node_modules/renamed", "minimatch", "10.5.0", False),
+                ("node_modules/renamed", "minimatch", "11.0.1", True),
+                ("node_modules/cross-spawn", None, "6.0.6", False),
+                ("node_modules/cross-spawn", None, "6.0.7", True),
+                ("node_modules/tool/node_modules/cross-spawn", None, "7.0.6", False),
+                ("node_modules/renamed", "cross-spawn", "7.0.6", False),
+                ("node_modules/renamed", "cross-spawn", "7.1.0-rc.1", False),
+                ("node_modules/renamed", "cross-spawn", "7.1.0", True),
+                ("node_modules/cross-spawn", None, "7.2.0", True),
             ):
-                with self.subTest(entry=entry, version=version):
+                with self.subTest(entry=entry, alias=alias, version=version):
                     path.write_text(
                         json.dumps(
                             {
@@ -145,11 +182,7 @@ class ConfigCacheTests(unittest.TestCase):
                                     },
                                     entry: {
                                         "version": version,
-                                        **(
-                                            {"name": "minimatch"}
-                                            if entry.endswith("renamed")
-                                            else {}
-                                        ),
+                                        **({"name": alias} if alias else {}),
                                     },
                                 },
                             }

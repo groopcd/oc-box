@@ -883,10 +883,18 @@ class EmbeddedCodeTests(unittest.TestCase):
             packages = {"": {}, "node_modules/@opencode/plugin": item}
             lock.write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
             self.assertTrue(scope["canonical_lock"](lock, VERSION))
-            packages["node_modules/glob"] = {**item, "version": "10.5.0"}
-            lock.write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
-            self.assertFalse(scope["canonical_lock"](lock, VERSION))
-            del packages["node_modules/glob"]
+            for name, releases in (
+                ("glob", (("10.5.0", False), ("14.0.5", False), ("14.0.6", True))),
+                ("cross-spawn", (("7.0.6", False), ("7.1.0", True))),
+            ):
+                for version, safe in releases:
+                    with self.subTest(name=name, version=version):
+                        packages[f"node_modules/{name}"] = {**item, "version": version}
+                        lock.write_text(
+                            json.dumps({"lockfileVersion": 3, "packages": packages})
+                        )
+                        self.assertIs(scope["canonical_lock"](lock, VERSION), safe)
+                del packages[f"node_modules/{name}"]
             item["resolved"] = "https://example.invalid/plugin.tgz"
             lock.write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
             self.assertFalse(scope["canonical_lock"](lock, VERSION))

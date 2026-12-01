@@ -16,6 +16,7 @@ from oc_box import (
     interrupted_repair,
     native_preflight,
     oc_box,
+    sync_config,
     web_named_account_assets,
 )
 from tools import check_package
@@ -40,6 +41,7 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("def interrupted_repair_probe(", repair)
         self.assertIn("interrupted_repair_probe.py", installation.RUNTIME_FILES)
 
+        staging = {"__name__": "_offline_stage", "__package__": None}
         ordinary = {"__name__": "_offline_startup", "__package__": None}
         purge = {"__name__": "_offline_guarded", "__package__": None}
         probe = {"__name__": "_offline_repair", "__package__": None}
@@ -54,7 +56,13 @@ class PackagingTests(unittest.TestCase):
                 sys.modules, {"purge_projection": None, "oc_box.purge_projection": None}
             ),
         ):
+            exec(stage, staging)
             exec(startup, ordinary)
+            for worker in (staging, ordinary):
+                self.assertEqual(
+                    worker["sdk"]["sdk_security_overrides"]("2.4.1"),
+                    sync_config.sdk_security_overrides("2.4.1"),
+                )
             self.assertEqual(
                 ordinary["bridge"]["session_inventory"](
                     lambda *_: {"data": [], "cursor": {"next": None}},
