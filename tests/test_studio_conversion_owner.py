@@ -1,12 +1,15 @@
 """Synthetic offer/PTY and readback tests; no installed run or Podman."""
 
+from contextlib import ExitStack
 from copy import deepcopy
 import json
 from pathlib import Path
 import os
+import select
 import signal
 import stat
 import struct
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from textwrap import indent
@@ -84,6 +87,243 @@ class QuitScreenTest(unittest.TestCase):
             screen.feed(_frame(b"\x1b]title", query, b"\x07"))
         with self.assertRaises(conversion.ConversionRefused):
             conversion._QuitScreen().feed(b"x" * (conversion._PALETTE_LIMIT + 1))
+
+
+class KernelReapTest(unittest.TestCase):
+    def require_kernel(self):
+        try:
+            conversion.require_native_reap_support()
+        except conversion.ConversionRefused:
+            self.skipTest("kernel does not expose the reviewed PIDFD_GET_INFO exit ABI")
+
+    def test_requires_positive_kernel_exit_capability(self):
+        def masked(fd, command, raw, mutate):
+            self.assertEqual(command, conversion._PIDFD_GET_INFO)
+            self.assertTrue(mutate)
+            struct.pack_into("=Q", raw, 0, conversion._PIDFD_PID)
+
+        with patch.object(conversion.fcntl, "ioctl", side_effect=masked):
+            with self.assertRaisesRegex(
+                conversion.ConversionRefused, "kernel-unavailable"
+            ):
+                conversion.require_native_reap_support()
+
+    def test_zombie_not_yet_reaped_is_not_completion(self):
+        self.require_kernel()
+        with subprocess.Popen(
+            [sys.executable, "-IBS", "-c", "import os; os.read(0, 1); os._exit(0)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as child:
+            fd = os.pidfd_open(child.pid)
+            try:
+                child.stdin.close()
+                poll = select.poll()
+                poll.register(fd, select.POLLIN)
+                self.assertEqual(poll.poll(2000), [(fd, select.POLLIN)])
+                with self.assertRaises(conversion.ConversionRefused):
+                    conversion._clean_kernel_reap(fd)
+                self.assertEqual(child.wait(timeout=2), 0)
+                conversion._clean_kernel_reap(fd)
+            finally:
+                os.close(fd)
+
+    def test_real_nonchild_reap_status_cannot_be_substituted_by_clean_worker(self):
+        self.require_kernel()
+        # A local synthetic server is the worker's child, never test Python's
+        # child. A clean worker imitates the stock ordinary lease's masking.
+        worker_code = """
+import os, signal, sys
+read_end, write_end = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(write_end)
+    os.read(read_end, 1)
+    if sys.argv[1] == "signal":
+        os.kill(os.getpid(), signal.SIGKILL)
+    os._exit(int(sys.argv[1]))
+os.close(read_end)
+print(child, flush=True)
+os.read(0, 1)
+os.close(write_end)
+assert os.waitpid(child, 0)[0] == child
+"""
+        for result in ("0", "19", "signal"):
+            with self.subTest(result=result), ExitStack() as stack:
+                init = stack.enter_context(
+                    subprocess.Popen(
+                        [sys.executable, "-IBS", "-c", "import os; os.read(0, 1)"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                )
+                stack.callback(init.stdin.close)
+                worker = stack.enter_context(
+                    subprocess.Popen(
+                        [sys.executable, "-IBS", "-c", worker_code, result],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                    )
+                )
+                stack.callback(worker.stdin.close)
+                self.assertTrue(select.select([worker.stdout], [], [], 2)[0])
+                server_pid = int(worker.stdout.readline(32))
+                proc = conversion.process._open_proc(stack)
+                tasks = [
+                    conversion.process._pin(stack, proc, pid)
+                    for pid in (init.pid, worker.pid, server_pid)
+                ]
+                bindings = tuple((task, task.live()) for task in tasks)
+                for task, snap in bindings:
+                    conversion._live_info(task, snap)
+                read_end, write_end = os.pipe()
+                stack.callback(os.close, read_end)
+                stack.callback(os.close, write_end)
+                owner = SimpleNamespace(
+                    _master=read_end, _interrupted=False, _lost=False, _eof=False
+                )
+                ready = object()
+                witness = conversion._NativeReapWitness(ready, bindings, None)
+                worker.stdin.close()
+                # The actual lease worker's output/exit cannot tell these
+                # cases apart. Reap only the direct synthetic worker here.
+                self.assertEqual(worker.wait(timeout=2), 0)
+                if result == "0":
+                    receipt = witness.collect(owner, monotonic() + 2)
+                    self.assertIs(receipt.ready, ready)
+                else:
+                    with self.assertRaises(conversion.ConversionRefused):
+                        witness.collect(owner, monotonic() + 2)
+                with self.assertRaises(ChildProcessError):
+                    os.waitid(os.P_PIDFD, tasks[-1].pidfd, os.WEXITED | os.WNOHANG)
+
+    def test_exact_lease_argv_guarded_and_ordinary(self):
+        def native_argv(arg):
+            return b"\0".join((arg, b"serve", b"--stdio", b"--port", b"0", b""))
+
+        for guarded, argument, prefix, expected in (
+            (False, b"/native", b"python3", None),
+            (True, b"/proc/4/fd/13", b"/usr/bin/python3\0-I\0-S\0-B", 13),
+        ):
+            worker = b"\0".join((prefix, b"-c", b"script", b"lease", argument, b""))
+            options = dict(
+                script=b"script",
+                native_binary=b"/native",
+                guarded=guarded,
+                worker_pid=4,
+            )
+            with self.subTest(guarded=guarded):
+                self.assertEqual(
+                    conversion._exact_service_argv(
+                        worker, native_argv(argument), **options
+                    ),
+                    expected,
+                )
+                for wrong, server in (
+                    (
+                        worker.replace(b"lease\0", b"guest-proof-lease\0"),
+                        native_argv(argument),
+                    ),
+                    (worker, native_argv(argument).replace(b"--stdio\0", b"--help\0")),
+                ):
+                    with self.assertRaises(conversion.ConversionRefused):
+                        conversion._exact_service_argv(wrong, server, **options)
+                if guarded:
+                    with self.assertRaises(conversion.ConversionRefused):
+                        conversion._exact_service_argv(
+                            worker,
+                            native_argv(argument),
+                            **(options | {"worker_pid": 5}),
+                        )
+
+    def test_native_reap_cannot_be_credited_when_init_has_already_exited(self):
+        tasks = [SimpleNamespace(pidfd=fd) for fd in (10, 11, 12)]
+        witness = conversion._NativeReapWitness(
+            object(), tuple((task, ()) for task in tasks), None
+        )
+        owner = SimpleNamespace(_master=13, _interrupted=False, _lost=False, _eof=False)
+        poll = Mock()
+        poll.poll.return_value = [
+            (11, select.POLLHUP),
+            (12, select.POLLHUP),
+            (10, select.POLLIN),
+        ]
+        with (
+            patch.object(conversion.select, "poll", return_value=poll),
+            patch.object(conversion, "_clean_kernel_reap") as read,
+        ):
+            with self.assertRaises(conversion.ConversionRefused):
+                witness.collect(owner, monotonic() + 1)
+            read.assert_not_called()
+
+    def test_authenticated_native_pid_is_bound_to_exact_lease_parent_and_namespace(
+        self,
+    ):
+        with TemporaryDirectory() as root:
+            package = Path(root)
+            (package / "opencode_v2_io.py").write_bytes(b"fixture")
+            box = SimpleNamespace(PACKAGE=package, CONTAINER_OPENCODE="/native")
+            ready = SimpleNamespace(init_pid=11, service_pid=42, guarded_digest=None)
+            other, inside = (101, 102), (201, 202)
+
+            def pinned(hpid, snapshot):
+                return Mock(
+                    host_pid=hpid, directory=hpid, **{"live.return_value": snapshot}
+                )
+
+            available = {
+                os.getpid(): pinned(os.getpid(), ((1, 120), (os.getpid(),), other)),
+                11: pinned(11, ((1, 121), (11, 1), inside)),
+                12: pinned(12, ((11, 122), (12, 3), inside)),
+                13: pinned(13, ((12, 123), (13, 42), inside)),
+            }
+            argv = {
+                12: b"python3\0-c\0fixture\0lease\0/native\0",
+                13: b"/native\0serve\0--stdio\0--port\0" + b"0\0",
+            }
+            top = b" PID HPID\n 1 11\n 3 12\n 42 13\n"
+            with (
+                patch.object(conversion.process, "_open_proc", return_value=7),
+                patch.object(
+                    conversion.process,
+                    "_pin",
+                    side_effect=lambda stack, proc, pid: available[pid],
+                ),
+                patch.object(
+                    conversion.process, "_pin_namespaces", return_value=inside
+                ),
+                patch.object(
+                    conversion.process,
+                    "_read_leaf",
+                    side_effect=lambda fd, name, maximum: argv[fd],
+                ),
+                patch.object(conversion, "_pin_server_file", return_value=(17, ())),
+                patch.object(conversion._NativeReapWitness, "current"),
+                ExitStack() as stack,
+            ):
+                witness = conversion._pin_native_lease(
+                    stack, box, ready, top, monotonic() + 1
+                )
+                self.assertIs(witness.ready, ready)
+                self.assertEqual(
+                    [task.host_pid for task, _ in witness.bindings], [11, 12, 13]
+                )
+                with self.assertRaises(conversion.ConversionRefused):
+                    conversion._pin_native_lease(
+                        stack,
+                        box,
+                        ready,
+                        b" PID HPID\n 1 11\n 42 13\n",
+                        monotonic() + 1,
+                    )
+                available[12].live.return_value = ((11, 122), (12, 3), other)
+                with self.assertRaises(conversion.ConversionRefused):
+                    conversion._pin_native_lease(
+                        stack, box, ready, top, monotonic() + 1
+                    )
 
 
 class FixtureCase(unittest.TestCase):
@@ -520,6 +760,79 @@ else:
         self.assertTrue(end.quit_dispatched)
         self.assertTrue(end.ordinary_exit)
         self.assertEqual(end.exit_code, 0)
+
+    def test_native_reap_custody_is_armed_before_quit_and_consumed_once(self):
+        rendered = _frame(
+            _row(10, 35, 15, 233, "Exit the ap "),
+            _row(12, 32, 15, 237, "   Exit the app "),
+        )
+        child = self.palette_owner(rendered, expect_enter=True)
+        ready = self.observe(child)
+        witness = Mock(ready=ready, attempted=False)
+        witness.collect.return_value = conversion.NativeServiceReap(ready)
+        raw = b" PID HPID\n 1 123\n 42 345\n"
+        top = Mock(return_value=raw)
+        with (
+            patch.object(conversion, "_owner_info", return_value=self.control),
+            patch.object(conversion, "require_native_reap_support"),
+            patch.object(conversion, "_pin_native_lease", return_value=witness) as pin,
+            child.arm_native_reap(
+                self.box,
+                ready,
+                top=top,
+                inspect=lambda **_: (self.data, self.live),
+                request=self.request,
+                deadline=monotonic() + 2,
+            ) as held,
+        ):
+            self.assertIs(held, witness)
+            self.assertEqual(top.call_args.args, (self.live["Id"],))
+            self.assertEqual(
+                top.call_args.kwargs["maximum"], conversion.process.MAX_TOP_BYTES
+            )
+            self.assertEqual(pin.call_args.args[1:4], (self.box, ready, raw))
+            with self.assertRaises(conversion.ConversionRefused):
+                child.observe_native_reap(held, deadline=monotonic() + 2)
+            self.dispatch(child, ready)
+            self.assertGreaterEqual(witness.current.call_count, 4)
+            receipt = child.observe_native_reap(held, deadline=monotonic() + 2)
+            self.assertIs(receipt.ready, ready)
+            with self.assertRaises(conversion.ConversionRefused):
+                child.observe_native_reap(held, deadline=monotonic() + 2)
+            witness.collect.assert_called_once()
+        self.assertIsNone(child._native_reap)
+        self.assertTrue(child.wait(deadline=monotonic() + 2).quit_dispatched)
+
+    def test_unavailable_kernel_witness_never_falls_through_to_quit(self):
+        child = self.controlled_owner()
+        ready = self.observe(child)
+        with patch.object(
+            conversion,
+            "require_native_reap_support",
+            side_effect=conversion.ConversionRefused(
+                "conversion-native-reap-kernel-unavailable"
+            ),
+        ):
+            with self.assertRaisesRegex(
+                conversion.ConversionRefused, "kernel-unavailable"
+            ):
+                with child.arm_native_reap(
+                    self.box,
+                    ready,
+                    top=Mock(),
+                    inspect=Mock(),
+                    request=Mock(),
+                    deadline=monotonic() + 2,
+                ):
+                    self.fail("unsupported kernel armed a native reap")
+        with self.assertRaisesRegex(
+            conversion.ConversionRefused, "native-reap-unverified"
+        ):
+            self.dispatch(child, ready)
+        self.release.touch()
+        end = child.wait(deadline=monotonic() + 2)
+        self.assertEqual(end.exit_code, 0)
+        self.assertFalse(end.quit_dispatched)
 
     def test_inactive_or_superseded_option_never_sends_enter(self):
         query = _row(10, 35, 15, 233, "Exit the ap ")

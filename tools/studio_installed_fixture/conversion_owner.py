@@ -2,11 +2,12 @@
 
 The batch must first admit the installed launcher, stock engine, boot and
 disposable store, and seed a stopped legacy workspace. The production approval
-preflight and its egress belong to the batch. Native Quit dispatch and release
-readback are separate; neither attests clean native server retirement. There
-is no case verdict or provider count here.
+preflight and its egress belong to the batch. Native Quit dispatch, exact
+kernel-native reap, and final workspace release are separate observations.
+There is no case verdict or provider count here.
 """
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 import errno
 import fcntl
@@ -29,6 +30,8 @@ from time import monotonic
 import unicodedata
 
 from oc_box import entrypoint_migration as migration, history_recovery, ui_state
+from oc_box import history_overlap_remote as process
+from oc_box import history_overlap_writer
 from oc_box import web_named_native_profile as native, workspace_service
 
 
@@ -44,6 +47,18 @@ _MAX_PATH = 4096
 _MAX_WAIT = 720
 _NATIVE_OBSERVATION_SECONDS = 12
 _QUIT_SECONDS = 30
+_REAP_ARM_SECONDS = 30
+_REAP_SECONDS = 120
+_REAP_REFUSED = "conversion-native-reap-unverified"
+# Linux UAPI pidfd.h, version-3 prefix, on asm-generic ioctl ABIs. Unlike
+# waitid, PIDFD_INFO_EXIT can read a non-child's retained raw wait status.
+_PIDFD_INFO = struct.Struct("=QQ11IiIIIIQ")
+_PIDFD_GET_INFO = 0xC058FF0B
+_PIDFD_PID = 1 << 0
+_PIDFD_EXIT = 1 << 3
+_PIDFD_SUPPORTED = 1 << 5
+_MAX_NATIVE_BYTES = 512 * 1024 * 1024
+_MAX_WORKER_SOURCE = 128 * 1024
 _ROWS, _COLUMNS = 32, 120
 _SYNC_START, _SYNC_END = b"\x1b[?2026h", b"\x1b[?2026l"
 _ANSI = re.compile(r"\x1b\[([?0-9;]{0,40})([Hhlm])")
@@ -275,11 +290,249 @@ class NativeReady:
 
     container: _ContainerGeneration
     selected_root: str
-    service_pid: int  # Native PID namespace; not a host PID or a reap receipt.
+    service_pid: int  # Authenticated `/api/info`, in the native PID namespace.
     lock_identity: tuple[int, int]
     runtime_identity: tuple[int, int]
     ui_identity: tuple[str, str, str]
     init_pid: int
+    guarded_digest: str | None
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class NativeServiceReap:
+    """Zero kernel wait status of the pinned server and its lease parent."""
+
+    ready: NativeReady
+
+
+def _pidfd_info(fd):
+    _require(os.uname().machine in ("x86_64", "aarch64"), _REAP_REFUSED)
+    raw = bytearray(_PIDFD_INFO.size)
+    struct.pack_into("=Q", raw, 0, _PIDFD_EXIT | _PIDFD_SUPPORTED)
+    fcntl.ioctl(fd, _PIDFD_GET_INFO, raw, True)
+    fields = _PIDFD_INFO.unpack(raw)
+    _require(fields[0] & _PIDFD_SUPPORTED and fields[-1] & _PIDFD_EXIT, _REAP_REFUSED)
+    return fields[0], *fields[2:5], fields[13]
+
+
+def require_native_reap_support():
+    """Read-only pre-admission; require the kernel's real exit-status capability."""
+    try:
+        fd = os.pidfd_open(os.getpid())
+        try:
+            mask, pid, tgid, _, _ = _pidfd_info(fd)
+            _require(
+                mask & _PIDFD_PID
+                and not (mask & _PIDFD_EXIT)
+                and pid == tgid == os.getpid(),
+                _REAP_REFUSED,
+            )
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError, ValueError, struct.error):
+        raise ConversionRefused("conversion-native-reap-kernel-unavailable") from None
+
+
+def _live_info(task, snapshot):
+    mask, pid, tgid, parent, _ = _pidfd_info(task.pidfd)
+    _require(
+        mask & _PIDFD_PID
+        and not (mask & _PIDFD_EXIT)
+        and pid == tgid == task.host_pid
+        and parent == snapshot[0][0]
+        and task.live() == snapshot,
+        _REAP_REFUSED,
+    )
+
+
+def _clean_kernel_reap(fd):
+    """HUP from the held pidfd is reap; POLLIN alone is merely exit."""
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    _require(poll.poll(0) == [(fd, select.POLLIN | select.POLLHUP)], _REAP_REFUSED)
+    mask, pid, tgid, parent, status = _pidfd_info(fd)
+    _require(
+        mask & _PIDFD_EXIT
+        and not (mask & _PIDFD_PID)
+        and (pid, tgid, parent) == (0, 0, 0)
+        and status == 0,
+        _REAP_REFUSED,
+    )
+
+
+def _exact_service_argv(worker, server, *, script, native_binary, guarded, worker_pid):
+    # Guarded startup execs the same installed Python lease, substituting only
+    # the fixed parent-fd name for the already-pinned native executable.
+    prefix = b"/usr/bin/python3\0-I\0-S\0-B" if guarded else b"python3"
+    argument = server.split(b"\0", 1)[0]
+    _require(
+        worker == b"\0".join((prefix, b"-c", script, b"lease", argument, b""))
+        and server
+        == b"\0".join((argument, b"serve", b"--stdio", b"--port", b"0", b"")),
+        _REAP_REFUSED,
+    )
+    if not guarded:
+        _require(argument == native_binary, _REAP_REFUSED)
+        return None
+    fd = re.fullmatch(
+        rb"/proc/" + str(worker_pid).encode() + rb"/fd/([1-9][0-9]{0,9})", argument
+    )
+    _require(fd is not None, _REAP_REFUSED)
+    return int(fd[1])
+
+
+def _native_file_identity(fd):
+    row = os.fstat(fd)
+    _require(
+        stat.S_ISREG(row.st_mode)
+        and not row.st_mode & 0o6022
+        and 4 <= row.st_size <= _MAX_NATIVE_BYTES,
+        _REAP_REFUSED,
+    )
+    return (
+        row.st_dev,
+        row.st_ino,
+        row.st_mode,
+        row.st_size,
+        row.st_mtime_ns,
+        row.st_ctime_ns,
+    )
+
+
+def _pin_server_file(stack, server, worker, inherited_fd, expected, deadline):
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK
+    # Follow the kernel exe link only inside the pidfd-bound proc directory.
+    fd = os.open("exe", flags, dir_fd=server.directory)
+    stack.callback(os.close, fd)
+    stamp = _native_file_identity(fd)
+    left = stamp[3]
+    digest = sha256()
+    while left:
+        _remaining(deadline)
+        part = os.read(fd, min(left, 1024 * 1024))
+        _require(part, _REAP_REFUSED)
+        if left == stamp[3]:
+            _require(part.startswith(b"\x7fELF"), _REAP_REFUSED)
+        digest.update(part)
+        left -= len(part)
+    _require(
+        not os.read(fd, 1)
+        and _native_file_identity(fd) == stamp
+        and digest.hexdigest() == expected,
+        _REAP_REFUSED,
+    )
+    if inherited_fd is not None:
+        with os.fdopen(
+            os.open(f"fd/{inherited_fd}", flags, dir_fd=worker.directory), "rb"
+        ) as pinned:
+            _require(_native_file_identity(pinned.fileno()) == stamp, _REAP_REFUSED)
+    return fd, stamp
+
+
+def _pin_native_lease(stack, box, ready, output, deadline):
+    mapping = process._top(output)
+    expected = history_overlap_writer._STOCK["2.4.1"]
+    _require(
+        mapping.get(1) == ready.init_pid
+        and ready.service_pid in mapping
+        and ready.service_pid != 1
+        and ready.guarded_digest in (None, expected),
+        _REAP_REFUSED,
+    )
+    proc = process._open_proc(stack)
+    host = process._pin(stack, proc, os.getpid())
+    init = process._pin(stack, proc, ready.init_pid)
+    server = process._pin(stack, proc, mapping[ready.service_pid])
+    host_live, init_live, server_live = (item.live() for item in (host, init, server))
+    parent = server_live[0][0]
+    namespaces = init_live[2]
+    _require(
+        host_live[1] == (os.getpid(),)
+        and all(before != after for before, after in zip(host_live[2], namespaces))
+        and len(init_live[1]) > 1
+        and init_live[1][-1] == 1
+        and process._pin_namespaces(stack, init) == namespaces
+        and parent not in (0, ready.init_pid, server.host_pid)
+        and parent in mapping.values(),
+        _REAP_REFUSED,
+    )
+    worker = process._pin(stack, proc, parent)
+    worker_live = worker.live()
+    _require(
+        worker_live[2] == server_live[2] == namespaces
+        and len(worker_live[1]) == len(server_live[1]) == len(init_live[1])
+        and server_live[1][-1] == ready.service_pid
+        and worker_live[1][-1] != 1
+        and mapping.get(worker_live[1][-1]) == parent,
+        _REAP_REFUSED,
+    )
+    with (box.PACKAGE / "opencode_v2_io.py").open("rb") as installed:
+        script = installed.read(_MAX_WORKER_SOURCE + 1)
+    _require(0 < len(script) <= _MAX_WORKER_SOURCE, _REAP_REFUSED)
+    inherited = _exact_service_argv(
+        process._read_leaf(worker.directory, "cmdline", _MAX_WORKER_SOURCE + 1024),
+        process._read_leaf(server.directory, "cmdline", 4096),
+        script=script,
+        native_binary=box.CONTAINER_OPENCODE.encode("ascii"),
+        guarded=ready.guarded_digest is not None,
+        worker_pid=worker_live[1][-1],
+    )
+    executable = _pin_server_file(stack, server, worker, inherited, expected, deadline)
+    witness = _NativeReapWitness(
+        ready,
+        ((init, init_live), (worker, worker_live), (server, server_live)),
+        executable,
+    )
+    witness.current()
+    return witness
+
+
+class _NativeReapWitness:
+    def __init__(self, ready, bindings, executable):
+        self.ready = ready
+        self.bindings = bindings
+        self.executable = executable
+        self.attempted = False
+
+    def current(self):
+        for task, snapshot in self.bindings:
+            _live_info(task, snapshot)
+        server = self.bindings[2][0]
+        fd, stamp = self.executable
+        _require(_native_file_identity(fd) == stamp, _REAP_REFUSED)
+        _require(
+            os.path.samestat(os.stat("exe", dir_fd=server.directory), os.fstat(fd)),
+            _REAP_REFUSED,
+        )
+
+    def collect(self, owner, deadline):
+        ((init, init_snapshot), (worker, _), (server, _)) = self.bindings
+        pending = {server.pidfd, worker.pidfd}
+        poll = select.poll()
+        poll.register(init.pidfd, select.POLLIN)
+        poll.register(owner._master, select.POLLIN)
+        for fd in pending:
+            # Do not spin on an unreaped zombie's always-readable pidfd.
+            poll.register(fd, 0)  # POLLHUP is reported regardless of the mask.
+        while pending:
+            _require(
+                not (owner._interrupted or owner._lost or owner._eof), _REAP_REFUSED
+            )
+            events = dict(poll.poll(min(100, max(1, int(_remaining(deadline) * 1000)))))
+            _require(init.pidfd not in events, _REAP_REFUSED)
+            for fd in events.keys() & pending:
+                _require(events[fd] == select.POLLHUP, _REAP_REFUSED)
+                _clean_kernel_reap(fd)
+                poll.unregister(fd)
+                pending.remove(fd)
+            if owner._master in events:
+                owner._pump(deadline)
+        # Completion is witnessed while the same passive generation is still
+        # alive. Final container stop/owner exit/lock release remain separate.
+        _live_info(init, init_snapshot)
+        _require(not (owner._interrupted or owner._lost or owner._eof), _REAP_REFUSED)
+        _remaining(deadline)
+        return NativeServiceReap(self.ready)
 
 
 class _QuitScreen:
@@ -630,6 +883,8 @@ class _OwnerPTY:
         self._exit = None
         self._native = None
         self._quit_attempted = self._quit_dispatched = False
+        self._native_reap = None
+        self._reap_armed = False
         self._target = target
         self._approve = approve
         self._state_root = env.get("OC_BOX_STATE_HOME")
@@ -917,11 +1172,104 @@ class _OwnerPTY:
             runtime_identity,
             (meta["generation"], meta["ownerClient"], identity),
             init_pid,
+            control.get("_runtime_digest"),
         )
         if self._native is None:
             self._native = observed
         _require(observed == self._native, "conversion-native-readiness-changed")
         return self._native
+
+    @contextmanager
+    def arm_native_reap(self, box, ready, *, top, inspect, request, deadline):
+        """Pin the server and exact lease worker before the one native Quit.
+
+        ``top(container, deadline=..., maximum=...)`` must execute only the
+        fresh ``podman top <immutable-id> pid hpid`` through the already
+        admitted same local engine/boot and honor both bounds. The package,
+        private guest and transports have the same prerequisites as
+        ``observe_native_ready``. Closing this context only releases evidence
+        descriptors; it does not signal, stop, or reap on the owner's behalf.
+        """
+        _bounded(deadline)
+        _require(
+            ready is not None
+            and ready is self._native
+            and not self._quit_attempted
+            and not self._reap_armed,
+            _REAP_REFUSED,
+        )
+        self._reap_armed = True
+        until = min(deadline, monotonic() + _REAP_ARM_SECONDS)
+        require_native_reap_support()
+        with ExitStack() as stack:
+            try:
+                self.observe_native_ready(
+                    box,
+                    ready.selected_root,
+                    inspect=inspect,
+                    request=request,
+                    deadline=until,
+                )
+                output = top(
+                    ready.container.container,
+                    deadline=until,
+                    maximum=process.MAX_TOP_BYTES,
+                )
+                _remaining(until)
+                witness = _pin_native_lease(stack, box, ready, output, until)
+                self.observe_native_ready(
+                    box,
+                    ready.selected_root,
+                    inspect=inspect,
+                    request=request,
+                    deadline=until,
+                )
+                witness.current()
+                _remaining(until)
+            except ConversionRefused:
+                raise
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                TypeError,
+                LookupError,
+                AttributeError,
+                struct.error,
+                subprocess.SubprocessError,
+                box.BoxError,
+            ):
+                raise ConversionRefused(_REAP_REFUSED) from None
+            self._native_reap = witness
+            try:
+                yield witness
+            finally:
+                self._native_reap = None
+
+    def observe_native_reap(self, witness, *, deadline):
+        """Read exact terminal statuses before the pinned passive init exits."""
+        _bounded(deadline)
+        _require(
+            witness is not None
+            and witness is self._native_reap
+            and self._quit_dispatched
+            and not witness.attempted,
+            _REAP_REFUSED,
+        )
+        witness.attempted = True
+        try:
+            return witness.collect(self, min(deadline, monotonic() + _REAP_SECONDS))
+        except ConversionRefused:
+            raise
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            AttributeError,
+            struct.error,
+            subprocess.SubprocessError,
+        ):
+            raise ConversionRefused(_REAP_REFUSED) from None
 
     def _quit_write(self, keys, deadline):
         self._raw_foreground()
@@ -971,6 +1319,9 @@ class _OwnerPTY:
                 deadline=until,
             )
             _require(current is ready, "conversion-native-readiness-changed")
+            if self._reap_armed:
+                _require(self._native_reap is not None, _REAP_REFUSED)
+                self._native_reap.current()
 
         try:
             recheck()
@@ -996,11 +1347,19 @@ class _OwnerPTY:
                 self._pump(until, screen=filtered)
                 self._raw_foreground()
             _require(filtered.selected_exit(where), _PALETTE_REFUSED)
+            if self._native_reap is not None:
+                self._native_reap.current()
             self._quit_write(b"\r", until)  # Stock dialog.select.submit.
             self._quit_dispatched = True
         except ConversionRefused:
             raise
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            struct.error,
+            subprocess.SubprocessError,
+        ):
             raise ConversionRefused("conversion-native-quit-unverified") from None
 
     def stopped_after_native(self, box, *, inspect, deadline):
