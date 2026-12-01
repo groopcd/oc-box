@@ -707,12 +707,14 @@ class PumpTests(ContextTestCase):
         self.assertFalse(fixture.owner._terminal_claim.locked())
 
     def _first_terminal_fixture(self):
+        preceding_attempts = self.pty.connect.call_count
+
         def bind_first(terminal, *, deadline):
             self.assertIs(current_thread(), fixture.coordinator._foreground)
             self.assertGreater(deadline, monotonic())
             self.assertFalse(held)
             fixture.proc.retire.assert_called_once()
-            self.pty.connect.assert_not_called()
+            self.assertEqual(self.pty.connect.call_count, preceding_attempts)
             return terminal
 
         binding = Mock(side_effect=bind_first)
