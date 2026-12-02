@@ -1441,6 +1441,31 @@ class RuntimeSafeguardTests(unittest.TestCase):
                     scope.begin(box, self.data)
         self.assertEqual(native_runtime_guard.load(self.path), previous)
 
+    def test_stop_during_final_host_check_preserves_existing_floor(self):
+        self.record = replace(self.record, digest="a" * 64)
+        previous = self.seed()
+        stamp = guard.guard_stamp(box, self.path)
+
+        def verify_host(_box):
+            workspace_control.request_stop(self.path)
+            return "/pinned/native/opencode"
+
+        with (
+            self.synthetic_admission(),
+            patch.object(native_preflight, "check", return_value=DIGEST),
+            guard.admit(
+                box, self.path, self.data, self.args(runtime_guard=True), previous
+            ) as scope,
+            patch.object(guard.HostBinary, "command", side_effect=verify_host),
+            self.assertRaisesRegex(box.BoxError, "Stop was requested"),
+        ):
+            scope.begin(box, self.data)
+
+        self.assertFalse(workspace_control.unchanged(self.path, scope.stop_token))
+        workspace_control.require_certain(self.path)
+        self.assertEqual(native_runtime_guard.load(self.path), previous)
+        self.assertEqual(guard.guard_stamp(box, self.path), stamp)
+
     def test_explicit_stop_publishes_intent_before_reading_guard_state(self):
         baseline = self.seed()
         token = workspace_control.capture(self.path)

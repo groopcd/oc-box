@@ -739,7 +739,10 @@ class Admission:
                 # Retry a pending publication even when its bytes are visible:
                 # the previous writer may have failed the directory fsync.
                 if not self.record.ready:
-                    self._publish(box, self.previous, self.record)
+                    # Admission alone does not serialize stop-token publication.
+                    with workspace_control.retirement_gate(self.path):
+                        self._unchanged(box)
+                        self._publish(box, self.previous, self.record)
                 elif load(box, self.path) != self.record:
                     raise box.BoxError(
                         "The guarded runtime record changed before admission."
