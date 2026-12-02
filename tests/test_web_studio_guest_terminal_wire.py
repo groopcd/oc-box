@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from queue import Queue
 import select
+import socket
+import sys
 from threading import Thread
 from time import monotonic
 from types import SimpleNamespace
@@ -40,6 +42,33 @@ class _FixturePending:
 
 
 class TerminalWireTests(unittest.TestCase):
+    def test_terminal_tcp_census_requires_only_the_exact_loopback_listener(self):
+        prefix = b"  sl  local_address rem_address   st\n"
+        loopback = int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder)
+        endpoint = f"{loopback:08X}:3039".encode("ascii")
+        listener = b"0: " + endpoint + b" 00000000:0000 0A 0:0 00:0 0 42 0 123\n"
+        finished = b"1: " + endpoint + b" 0100007F:4567 06 0:0 00:0 0 0 0 0\n"
+
+        def verify(rows):
+            supervisor._check_terminal_tcp_table(rows, 12345, 42, 123, monotonic() + 1)
+
+        verify(prefix + listener + finished)
+        for rows in (
+            b"",
+            prefix + finished,
+            prefix + listener + listener,
+            prefix + listener.replace(endpoint, b"00000000:3039"),
+            prefix + listener.replace(b" 42 ", b" 7 "),
+            prefix + listener.replace(b" 123\n", b" 124\n"),
+            prefix + listener + finished.replace(b" 06 ", b" 01 "),
+            prefix + listener + b"2: truncated\n",
+        ):
+            with (
+                self.subTest(rows=rows),
+                self.assertRaises(supervisor.prepared.PreparedProfileError),
+            ):
+                verify(rows)
+
     def test_only_canonical_records_for_the_exact_seal_and_sequence(self):
         error = supervisor.prepared.PreparedProfileError
         records = (
@@ -295,6 +324,16 @@ class TerminalWireTests(unittest.TestCase):
 
             for source, name, value in (
                 (supervisor, "_child_alive", Mock()),
+                (
+                    supervisor,
+                    "_terminal_socket_census",
+                    Mock(
+                        side_effect=("listener", "changed listener")
+                        if case == "prepair-socket-drift"
+                        else None,
+                        return_value="listener",
+                    ),
+                ),
                 (supervisor.resident, "_no_system_config", Mock()),
                 (supervisor.history, "_exact_native", Mock()),
                 (supervisor.history, "observe_quiet", quiet),
@@ -405,10 +444,15 @@ class TerminalWireTests(unittest.TestCase):
                             "prepair-extra-task",
                             "prepair-bind-drift",
                             "prepair-bind-competing",
+                            "prepair-socket-drift",
                         )
                         self.assertEqual(custody._terminal_uncertain, uncertain)
                         self.assertEqual(
-                            len(posts), int(uncertain and case != "prepair-stop")
+                            len(posts),
+                            int(
+                                uncertain
+                                and case not in ("prepair-stop", "prepair-socket-drift")
+                            ),
                         )
                         self.assertEqual(
                             proof.capture.call_count, int(case == "prepair-extra-task")
@@ -420,6 +464,7 @@ class TerminalWireTests(unittest.TestCase):
                             "prepair-extra-task",
                             "prepair-bind-drift",
                             "prepair-bind-competing",
+                            "prepair-socket-drift",
                         ):
                             self.assertIsInstance(
                                 outcomes.get(timeout=3), (ValueError, OSError)
@@ -533,6 +578,7 @@ class TerminalWireTests(unittest.TestCase):
             "prepair-extra-task",
             "prepair-bind-drift",
             "prepair-bind-competing",
+            "prepair-socket-drift",
             "prepair-missing-exit",
         ):
             with self.subTest(case=case):

@@ -12,6 +12,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 from time import monotonic
 
 if __package__:
@@ -37,6 +38,7 @@ else:
 
 
 _MAX_NATIVE_FDS = 512
+_TCP_TABLE_LIMIT = 64 * 1024
 _PEEK = os.WEXITED | os.WNOHANG | os.WNOWAIT
 _PROC = os.O_PATH | os.O_CLOEXEC  # Only the original child's kernel magic links.
 _require = prepared._require
@@ -440,6 +442,71 @@ def _qualify_terminal_creator_exclusion(_owner, _identity, _root, _cwd, _deadlin
     return None
 
 
+def _check_terminal_tcp_table(raw, port, uid, inode, deadline):
+    _require(0 < len(raw) <= _TCP_TABLE_LIMIT)
+    lines = raw.splitlines()
+    _require(lines[0].split()[:4] == [b"sl", b"local_address", b"rem_address", b"st"])
+    loopback = int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder)
+    local = f"{loopback:08X}:{port:04X}".encode("ascii")
+    found = False
+    for line in lines[1:]:
+        prepared._budget(deadline)
+        row = line.split()
+        _require(len(row) >= 10)
+        if row[3] == b"06" and row[9] == b"0":  # Closed native HTTP probe.
+            continue
+        _require(
+            not found
+            and row[1:4] == [local, b"00000000:0000", b"0A"]
+            and row[7] == str(uid).encode("ascii")
+            and row[9] == str(inode).encode("ascii")
+        )
+        found = True
+    _require(found)
+
+
+def _terminal_socket_census(pid, port, deadline):
+    """Observe the original pre-pair listener and absence of other socket FDs."""
+    _require(
+        type(pid) is int
+        and 1 < pid <= 2**31 - 1
+        and type(port) is int
+        and 0 < port <= 65535
+    )
+    proc = Path("/proc") / str(pid)
+    namespace = os.stat(proc / "ns/net")
+    _require(
+        os.path.samestat(namespace, os.stat("/proc/self/ns/net"))
+        and os.path.samestat(namespace, os.stat("/proc/1/ns/net"))
+        and socket.if_nameindex() == [(1, "lo")]
+    )
+
+    def sockets():
+        found = []
+        with os.scandir(proc / "fd") as files:
+            for count, item in enumerate(files, 1):
+                prepared._budget(deadline)
+                _require(count <= _MAX_NATIVE_FDS)
+                info = os.stat(item.path)
+                if stat.S_ISSOCK(info.st_mode):
+                    _require(os.readlink(item.path) == f"socket:[{info.st_ino}]")
+                    found.append((item.name, info.st_ino))
+        _require(len(found) == 1)
+        return found[0]
+
+    listener = sockets()
+    with (proc / "net/tcp").open("rb") as table:
+        _check_terminal_tcp_table(
+            table.read(_TCP_TABLE_LIMIT + 1), port, os.geteuid(), listener[1], deadline
+        )
+    _require(
+        sockets() == listener
+        and os.path.samestat(namespace, os.stat(proc / "ns/net"))
+        and socket.if_nameindex() == [(1, "lo")]
+    )
+    return namespace.st_dev, namespace.st_ino, listener
+
+
 def _native_terminal_data(value):
     _require(type(value) is dict and value.keys() == {"data"})
     return value["data"]
@@ -824,6 +891,8 @@ class _Supervisor(resident._Supervisor):
         with ExitStack() as observed:
             if qualified():
                 try:
+                    port = history.native.named_native_port(identity.url)
+                    listener = _terminal_socket_census(identity.pid, port, deadline)
                     same, store, _, fenced = self._live_history_source()
                     _require(same is identity)
 
@@ -881,7 +950,10 @@ class _Supervisor(resident._Supervisor):
             current()
             # There is no replay or refusal result once the POST may have
             # reached native. Any later exception retains the original owner.
-            _require(qualified())
+            _require(
+                _terminal_socket_census(identity.pid, port, deadline) == listener
+                and qualified()
+            )
             created = _native_terminal_record(
                 _native_terminal_data(
                     request(

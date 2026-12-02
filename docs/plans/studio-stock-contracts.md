@@ -141,6 +141,13 @@ files and environment. The stock prepared owner does not yet seal those
 inputs. Empty process, job, and terminal observations cannot substitute for
 that proof, so the production create path still refuses.
 
+The candidate pre-pair check brackets its empty-inventory reads with the
+same expected TCP listener. It requires the original guest's loopback-only
+network namespace, a single socket descriptor on the native process, and
+the expected IPv4 listener in the kernel table. This can refuse an observed
+foreign connection or listener replacement; it cannot rule out in-process
+code or rapid changes between samples. It does not activate creation.
+
 Pre-pair ordering does not select an OpenCode release. The attach helper
 checks the exact release and PID supplied by the already-admitted owner,
 requires positive persistent PTY capability, and verifies the actual native
