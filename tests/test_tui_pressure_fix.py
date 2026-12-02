@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 AVAILABLE = all(importlib.util.find_spec(name) for name in ("textual", "pyte"))
 if AVAILABLE:
-    from textual.widgets import Button, Collapsible, Select, Static
+    from textual.widgets import Button, Collapsible, Input, Select, Static
 
     from oc_box import resource_fix
     from oc_box.tui import PressureDemoBackend
@@ -105,6 +105,9 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
     def review_text(self, screen):
         return "\n".join(widget.render().plain for widget in screen.query(Static))
 
+    def command_text(self, dialog):
+        return dialog.query_one("#fix-command", Static).render().plain
+
     async def test_demo_preview_is_reachable_and_keeps_stopped_and_running_reasons(
         self,
     ):
@@ -145,8 +148,56 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
                 "Its OS and private home are retained.",
             ):
                 self.assertIn(expected, self.review_text(dialog))
-            self.assertTrue(dialog.query_one("#fix-apply", Button).disabled)
+            choice = dialog.query_one("#fix-choice", Select)
+            choice.value = 1
+            await pilot.pause()
+            self.assertIn(
+                f"oc-box reset --workspace {STOPPED} --memory 9g",
+                self.command_text(dialog),
+            )
+            self.assertNotIn("after stopping", self.command_text(dialog))
+            apply = dialog.query_one("#fix-apply", Button)
+            field = dialog.query_one("#fix-value", Input)
+            self.assertEqual(field.value, "9g")
+            field.value = "10g"
+            await pilot.pause()
+            self.assertIn("--memory 10g", self.command_text(dialog))
+            self.assertTrue(apply.disabled)
             self.assertTrue(await pilot.click(dialog.query_one("#fix-cancel")))
+
+            picker.value = CRITICAL
+            await pilot.pause()
+            dialog = await self.open_fix(app, pilot)
+            apply = dialog.query_one("#fix-apply", Button)
+            choice = dialog.query_one("#fix-choice", Select)
+            choice.value = 0
+            await pilot.pause()
+            field = dialog.query_one("#fix-value", Input)
+            self.assertEqual(field.value, "4608")
+            self.assertIn(
+                f"podman --remote=false update --pids-limit=4608 -- {dialog.review.container_id}",
+                self.command_text(dialog),
+            )
+            field.value = "5120"
+            await pilot.pause()
+            self.assertIn("--pids-limit=5120", self.command_text(dialog))
+            command = dialog.find_widget(dialog.query_one("#fix-command"))
+            self.assertEqual(command.region.intersection(command.clip), command.region)
+            self.assertTrue(apply.disabled)
+
+            choice.value = 1
+            await pilot.pause()
+            self.assertEqual(field.value, "4608")
+            self.assertIn("after stopping", self.command_text(dialog))
+            self.assertIn(
+                f"oc-box reset --workspace {CRITICAL} --pids-limit 4608",
+                self.command_text(dialog),
+            )
+            self.assertTrue(apply.disabled)
+            with patch.object(app, "_write_clipboard") as write:
+                await pilot.press("ctrl+shift+y")
+                write.assert_not_called()
+            await pilot.press("escape")
             self.assertEqual(
                 (backend.calls, backend.collect_count, backend.log_count), ([], 1, 1)
             )
@@ -162,14 +213,26 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
                     backend, selected=WARNING, read_only=read_only
                 ) as (app, pilot):
                     dialog = await self.open_fix(app, pilot)
-                    self.assertTrue(dialog.query_one("#fix-apply", Button).disabled)
-                    self.assertFalse(dialog.query("#fix-choice"))
+                    apply = dialog.query_one("#fix-apply", Button)
+                    dialog.query_one("#fix-choice", Select).value = 0
+                    await pilot.pause()
+                    self.assertTrue(apply.disabled)
                     self.assertIn(
                         "Read-only preview"
                         if read_only
                         else "increase exceeds verified host or parent cgroup headroom",
                         self.review_text(dialog),
                     )
+                    if read_only:
+                        field = dialog.query_one("#fix-value", Input)
+                        field.value = "10g"
+                        await pilot.pause()
+                        self.assertIn(
+                            f"podman --remote=false update --memory={10 * GIB} "
+                            f"--memory-swap={12 * GIB} -- {dialog.review.container_id}",
+                            self.command_text(dialog),
+                        )
+                        self.assertTrue(apply.disabled)
                     await pilot.press("escape")
                     self.assertEqual(backend.calls, [])
 
@@ -177,13 +240,32 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
         backend = FixBackend()
         async with self.dashboard(backend) as (app, pilot):
             dialog = await self.open_fix(app, pilot)
-            proposal = dialog.review.proposals[0]
-            await self.choose(dialog, pilot, 0)
+            base = dialog.review.proposals[0]
+            proposal = resource_fix.edit(dialog.review, base, "5000")
+            self.assertTrue(resource_fix.valid_choice(dialog.review, proposal))
+            apply = await self.choose(dialog, pilot, 0)
+            field = dialog.query_one("#fix-value", Input)
+            for invalid in ("4096", "5121", "5000 extra"):
+                field.value = invalid
+                await pilot.pause()
+                self.assertTrue(apply.disabled)
+                self.assertEqual(self.command_text(dialog), "")
+                self.assertIn("Enter a valid increase", self.review_text(dialog))
+            field.value = "5000"
+            await pilot.pause()
+            self.assertFalse(apply.disabled)
+            self.assertIn("--pids-limit=5000", self.command_text(dialog))
             self.assertTrue(await pilot.click(dialog.query_one("#fix-cancel")))
             self.assertEqual(backend.calls, [])
 
             dialog = await self.open_fix(app, pilot)
             apply = await self.choose(dialog, pilot, 0)
+            field = dialog.query_one("#fix-value", Input)
+            self.assertEqual(field.value, "4608")
+            field.value = "5000"
+            await pilot.pause()
+            self.assertIn("4096 tasks → 5000 tasks", self.review_text(dialog))
+            self.assertIn("--pids-limit=5000", self.command_text(dialog))
             apply.press()
             apply.press()
             await pilot.pause()
@@ -200,13 +282,13 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
 
             # A poll can see a mutation before the worker has verified its result.
             early = deepcopy(backend.report)
-            early["workspaces"][0]["effective_limits"]["pids"] = 4608
+            early["workspaces"][0]["effective_limits"]["pids"] = 5000
             app._apply_report(early, False, app._limit_revision)
             self.assertEqual(app._workspace()["effective_limits"]["pids"], 4096)
 
             backend.release.set()
             await self.settle(app, pilot)
-            self.assertEqual(app._workspace()["effective_limits"]["pids"], 4608)
+            self.assertEqual(app._workspace()["effective_limits"]["pids"], 5000)
             self.assertEqual(app._workspace()["configured_limits"]["pids"], 2048)
             self.assertEqual(len(backend.calls), 1)
             self.assertIn(
@@ -225,7 +307,7 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(apply.disabled)
             choice = dialog.query_one("#fix-choice", Select)
             choice.focus()
-            await pilot.press("enter", "down", "enter")
+            await pilot.press("enter", "down", "down", "enter")
             self.assertEqual(choice.value, 1)
             self.assertFalse(apply.disabled)
             self.assertTrue(await pilot.click(apply))
