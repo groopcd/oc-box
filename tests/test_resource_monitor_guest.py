@@ -77,6 +77,8 @@ class GuestResourceTests(unittest.TestCase):
         bad["action"]["outcome"] = "arbitrary text"
         feed.feed(frame(bad), 100)
         self.assertIsNone(feed.latest)
+        feed.feed(frame({**snapshot(100), "writer": guest._writer_identity()}), 100)
+        self.assertIsNone(feed.latest)
         feed.feed(b"invalid \r suffix\n" + frame(snapshot(100)), 100)
         self.assertEqual(feed.latest["status"], "critical")
 
@@ -160,6 +162,16 @@ class GuestResourceTests(unittest.TestCase):
                                 break
                             time.sleep(0.01)
                         self.assertEqual(record["generation"], GENERATION)
+                        ticks = Path(f"/proc/{worker.pid}/stat").read_bytes()
+                        self.assertEqual(
+                            record["writer"],
+                            {
+                                "pid": worker.pid,
+                                "start_ticks": int(
+                                    ticks.rsplit(b") ", 1)[1].split()[19]
+                                ),
+                            },
+                        )
                         self.assertEqual(
                             record["resources"]["tasks"]["level"], "critical"
                         )
@@ -180,6 +192,62 @@ class GuestResourceTests(unittest.TestCase):
                             worker.wait(timeout=3)
 
     @unittest.skipUnless(Path("/dev/shm").is_dir(), "Linux shared memory required")
+    def test_future_writer_recovers_a_complete_stage_after_sigkill(self):
+        source = Path(guest.__file__).read_text()
+        with tempfile.TemporaryDirectory(
+            prefix="oc-box-pressure-test-", dir="/dev/shm"
+        ) as temp:
+            root = Path(temp)
+            program = source.replace(
+                'DIRECTORY = "oc-box-pressure"', f"DIRECTORY = {root.name!r}", 1
+            ).replace(
+                'if __name__ == "__main__":',
+                "os.replace = lambda *args, **kwargs: os.kill(os.getpid(), signal.SIGKILL)\n"
+                'if __name__ == "__main__":',
+                1,
+            )
+            previous_staging = root / ".status-next"
+            previous_staging.touch(mode=0o600)
+            with subprocess.Popen(
+                [sys.executable, "-I", "-S", "-B", "-c", program, GENERATION],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ) as worker:
+                try:
+                    self.assertEqual(worker.wait(timeout=3), -signal.SIGKILL)
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
+                        worker.wait(timeout=3)
+                stage = root / guest.STAGING
+                abandoned = json.loads(stage.read_bytes())
+                self.assertEqual(abandoned["generation"], GENERATION)
+                self.assertEqual(abandoned["writer"]["pid"], worker.pid)
+
+            next_generation = "c" * 32
+            with patch.object(guest, "DIRECTORY", root.name):
+                with guest.StatusStore.open(next_generation) as store:
+                    self.assertFalse(stage.exists())
+                    store.write(
+                        guest._snapshot(
+                            guest.CgroupSampler(None), guest.HostFrames(), 100, 0
+                        )
+                    )
+                    record = json.loads((root / guest.STATUS).read_bytes())
+                    self.assertEqual(record["generation"], next_generation)
+                    self.assertEqual(record["writer"]["pid"], os.getpid())
+                self.assertEqual(list(root.iterdir()), [previous_staging])
+
+                stage.symlink_to(previous_staging)
+                with (
+                    self.assertRaises(OSError),
+                    guest.StatusStore.open(next_generation),
+                ):
+                    self.fail("An unrelated staging entry was adopted.")
+                self.assertTrue(stage.is_symlink())
+
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "Linux shared memory required")
     def test_status_directory_and_cleanup_are_pinned_to_exact_inode(self):
         with tempfile.TemporaryDirectory(
             prefix="oc-box-pressure-test-", dir="/dev/shm"
@@ -192,7 +260,7 @@ class GuestResourceTests(unittest.TestCase):
                     store.write(record)
                     original = root / guest.STATUS
                     replacement = root / "replacement"
-                    replacement.write_bytes(frame({**record, "generation": GENERATION}))
+                    replacement.write_bytes(original.read_bytes())
                     replacement.chmod(0o600)
                     replacement.replace(original)
                 self.assertTrue(original.exists())

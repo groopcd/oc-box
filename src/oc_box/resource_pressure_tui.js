@@ -1,4 +1,4 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs"
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, statfsSync } from "node:fs"
 
 const RESOURCES = {
   tasks: "Tasks",
@@ -15,8 +15,12 @@ const ACTIONS = {
 }
 const LEVELS = ["unavailable", "healthy", "warning", "critical"]
 const COUNTS = ["used", "limit", "headroom", "peak", "denials"]
-const FIELDS = new Set(["version", "generation", "observed_at", "status", "resources", "container", "started_at", "action"])
+const FIELDS = new Set([
+  "version", "generation", "writer", "observed_at", "status", "resources", "container", "started_at", "action",
+])
 const MAX_FILE = 4096
+const MAX_PID = 0x7fffffff
+const PROC_SUPER_MAGIC = 0x9fa0
 const FRESH_SECONDS = 10
 const INTERVAL_MS = 2000
 const NOTICE_INTERVAL_MS = 20000
@@ -29,11 +33,18 @@ function count(value) {
   return value === null || (Number.isSafeInteger(value) && value >= 0)
 }
 
+function validWriter(writer) {
+  return object(writer) && Object.keys(writer).length === 2 &&
+    Number.isInteger(writer.pid) && writer.pid > 0 && writer.pid <= MAX_PID &&
+    Number.isSafeInteger(writer.start_ticks) && writer.start_ticks > 0
+}
+
 function parseStatus(raw, now) {
   const data = JSON.parse(raw)
   if (!object(data) || data.version !== 1 ||
       !Object.keys(data).every(key => FIELDS.has(key)) ||
       typeof data.generation !== "string" || !/^[0-9a-f]{32}$/.test(data.generation) ||
+      !validWriter(data.writer) ||
       ("container" in data && (typeof data.container !== "string" || !/^[0-9a-f]{64}$/.test(data.container))) ||
       ("started_at" in data && (typeof data.started_at !== "string" || !/^[A-Za-z0-9_.:+ -]{1,64}$/.test(data.started_at))) ||
       !Number.isFinite(data.observed_at) || data.observed_at <= 0 ||
@@ -68,10 +79,45 @@ function privateFile(info, parent, uid) {
     info.size > 0 && info.size <= MAX_FILE
 }
 
+function boundedRead(file) {
+  const buffer = Buffer.alloc(MAX_FILE + 1)
+  let length = 0
+  while (length < buffer.length) {
+    const read = readSync(file, buffer, length, buffer.length - length, null)
+    if (read === 0) break
+    length += read
+  }
+  if (length <= MAX_FILE) return buffer.subarray(0, length)
+}
+
+// Node does not expose openat. Use only magic links for our own pinned FDs.
+const beneath = (fd, name) => `/proc/self/fd/${fd}/${name}`
+
+function currentWriter(writer, open, directoryFlags, readFlags, owner) {
+  const proc = open("/proc", directoryFlags)
+  if (statfsSync(`/proc/self/fd/${proc}`).type !== PROC_SUPER_MAGIC) return false
+  const process = open(beneath(proc, String(writer.pid)), directoryFlags)
+  const processInfo = fstatSync(process, { bigint: true })
+  if (processInfo.uid !== owner || processInfo.dev !== fstatSync(proc, { bigint: true }).dev) return false
+  const file = open(beneath(process, "stat"), readFlags)
+  const info = fstatSync(file, { bigint: true })
+  if (!info.isFile() || info.dev !== processInfo.dev) return false
+  const raw = boundedRead(file)?.toString("utf8")
+  const end = raw?.lastIndexOf(") ")
+  // comm may itself contain spaces and closing parentheses. Use the final
+  // delimiter, and reject zombie/dead states even while procfs retains the PID.
+  if (!(end > 0) || !raw.startsWith(`${writer.pid} (`)) return false
+  const fields = raw.substring(end + 2).trimEnd().split(" ")
+  const start = fields[19]
+  return /^[RSDTtKWPI]$/.test(fields[0]) &&
+    typeof start === "string" && /^[0-9]{1,16}$/.test(start) && Number(start) === writer.start_ticks
+}
+
 export function readStatus(now = Date.now() / 1000, devDirectory = "/dev") {
   const { O_RDONLY, O_NOFOLLOW, O_DIRECTORY, O_NONBLOCK } = constants
   if (!O_NOFOLLOW || !O_DIRECTORY || !O_NONBLOCK || typeof process.geteuid !== "function") return
   const directoryFlags = O_RDONLY | O_NOFOLLOW | O_DIRECTORY
+  const readFlags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK
   const uid = process.geteuid()
   const fds = []
   function open(path, flags) {
@@ -79,9 +125,6 @@ export function readStatus(now = Date.now() / 1000, devDirectory = "/dev") {
     fds.push(fd)
     return fd
   }
-  // Node's file APIs do not expose openat. These traversals use only magic
-  // links for our own pinned directory FDs, never from the status payload.
-  const beneath = (fd, name) => `/proc/self/fd/${fd}/${name}`
   try {
     const dev = open(devDirectory, directoryFlags)
     const shmPath = beneath(dev, "shm")
@@ -96,20 +139,15 @@ export function readStatus(now = Date.now() / 1000, devDirectory = "/dev") {
     const path = beneath(parent, "status.json")
     const named = lstatSync(path, { bigint: true })
     if (!privateFile(named, parentInfo, owner)) return
-    const file = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    const file = open(path, readFlags)
     const info = fstatSync(file, { bigint: true })
     if (!same(named, info) || !privateFile(info, parentInfo, owner)) return
-    const buffer = Buffer.alloc(MAX_FILE + 1)
-    let length = 0
-    while (length < buffer.length) {
-      const read = readSync(file, buffer, length, buffer.length - length, null)
-      if (read === 0) break
-      length += read
-    }
-    if (length !== Number(info.size) || !same(shmInfo, lstatSync(shmPath, { bigint: true }))) return
+    const buffer = boundedRead(file)
+    if (buffer?.length !== Number(info.size) || !same(shmInfo, lstatSync(shmPath, { bigint: true }))) return
     const currentParent = lstatSync(parentPath, { bigint: true })
     if (!same(parentInfo, currentParent) || !privateDirectory(currentParent, shmInfo, owner)) return
-    return parseStatus(buffer.toString("utf8", 0, length), now)
+    const status = parseStatus(buffer.toString("utf8"), now)
+    if (status && currentWriter(status.writer, open, directoryFlags, readFlags, owner)) return status
   } catch {
     return undefined
   } finally {
