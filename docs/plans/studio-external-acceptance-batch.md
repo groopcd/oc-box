@@ -66,7 +66,9 @@ with offline `venv`/`ensurepip`, and the repository's normal offline test tools
 parent outside both checkouts and the account's normal home. Both checkouts
 must be clean, separate, and full-history; build the artifacts outside them.
 The workspace-only-v2 runner allows up to 40 minutes for full source test
-discovery. This does not change the live case deadlines.
+discovery. Its offline unit and native probes use short private scratch
+directories under `/tmp` so their synthetic Unix sockets can bind. Live case
+deadlines and disk-backed placement are unchanged.
 
 Require vendor-provenance Brave and Firefox installs (canonical, root-owned
 ELF executables below `/opt` or `/usr`). Use an approved unattended graphical

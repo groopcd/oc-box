@@ -8,7 +8,7 @@ no preflight-only fallback, browser substitute, publication, or outer VM control
 
 import argparse
 import configparser
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from email.parser import BytesParser
 import hashlib
 import io
@@ -698,6 +698,17 @@ def source_test_python(
     return python
 
 
+@contextmanager
+def source_probe_environment(env, *, workspace_v2):
+    if not workspace_v2:
+        yield env
+        return
+    # Unit and native fixtures both use TMPDIR descendants as real AF_UNIX
+    # addresses. The disk-backed batch parent may exceed that address budget.
+    with tempfile.TemporaryDirectory(prefix="ocb-n-", dir="/tmp") as scratch:
+        yield {**env, "TMPDIR": scratch}
+
+
 _UNIT = """
 import importlib.util
 import json
@@ -1283,24 +1294,25 @@ def main(argv=None):
             staged=workspace_v2,
             app_wheel=copies["wheel"] if workspace_v2 else None,
         )
-        unit = contract.load_json(
-            command(
-                [
-                    test_python,
-                    "-I",
-                    "-B",
-                    "-X",
-                    f"pycache_prefix={pycache}",
-                    "-c",
-                    _UNIT,
+        with source_probe_environment(env, workspace_v2=workspace_v2) as probe_env:
+            unit = contract.load_json(
+                command(
+                    [
+                        test_python,
+                        "-I",
+                        "-B",
+                        "-X",
+                        f"pycache_prefix={pycache}",
+                        "-c",
+                        _UNIT,
+                        source,
+                    ],
+                    probe_env,
                     source,
-                ],
-                env,
-                source,
-                # Full source discovery took about 26 minutes in development.
-                seconds=2400 if workspace_v2 else 900,
+                    # Full source discovery took about 26 minutes in development.
+                    seconds=2400 if workspace_v2 else 900,
+                )
             )
-        )
         require(
             type(unit) is dict
             and unit.keys() == {"ran", "skipped"}
@@ -1319,15 +1331,7 @@ def main(argv=None):
         result["checks"]["manuals_and_completion"] = "passed"
         phase = "stock-native-regressions"
         read_pin(copies["opencode_v2"], maximum=512 * _MIB, expected=native_sha)
-        # The synthetic owner uses its temporary directory in a real AF_UNIX
-        # address. The disk-backed batch parent can be much longer than that
-        # address permits; only these offline probes need a short scratch path.
-        with (
-            tempfile.TemporaryDirectory(prefix="ocb-n-", dir="/tmp")
-            if workspace_v2
-            else nullcontext()
-        ) as native_tmp:
-            native_env = {**env, "TMPDIR": native_tmp} if workspace_v2 else env
+        with source_probe_environment(env, workspace_v2=workspace_v2) as probe_env:
             for checkpoint, relative in _NATIVE_TESTS.items():
                 native_args = ["--opencode", copies["opencode_v2"]]
                 if checkpoint == "native-stopped-history":
@@ -1337,7 +1341,7 @@ def main(argv=None):
                     source,
                     relative,
                     pycache,
-                    native_env,
+                    probe_env,
                     *native_args,
                     seconds=240,
                     source_imports=workspace_v2,
