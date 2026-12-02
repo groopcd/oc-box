@@ -40,6 +40,7 @@ _FIELDS = (
     "used",
     "limit",
     "headroom",
+    "increase_room",
     "peak",
     "denials",
     "new_denials",
@@ -170,6 +171,9 @@ def _public(value, container, started_at):
         kind = item.get("limit_kind")
         if kind in _LIMIT_KINDS:
             resources[name]["limit_kind"] = kind
+        scope = item.get("denial_scope")
+        if scope in ("local", "unattributed", "unavailable"):
+            resources[name]["denial_scope"] = scope
         resources[name]["mode"] = "auto" if item.get("mode") == "auto" else "off"
     result = {
         "version": 1,

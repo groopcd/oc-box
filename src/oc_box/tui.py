@@ -224,6 +224,8 @@ class PressureDemoBackend(DemoBackend):
                         ),
                         "denials": 75,
                         "new_denials": 3,
+                        "denial_scope": "local",
+                        "increase_room": 1024,
                     },
                     "cpu": reading(2750, 4000, saved=3500, ceiling=6000),
                     "memory": reading(5 * gib, 8 * gib, peak=6 * gib),
@@ -240,7 +242,8 @@ class PressureDemoBackend(DemoBackend):
                     "cpu": reading(1850, 4000),
                     "memory": reading(
                         7 * gib, 8 * gib, "warning", peak=7 * gib, ceiling=12 * gib
-                    ),
+                    )
+                    | {"increase_room": 2 * gib},
                     "swap": reading(gib // 2, 2 * gib),
                 },
                 None,
@@ -258,7 +261,18 @@ class PressureDemoBackend(DemoBackend):
                 None,
             ),
             ("gpu-worker", "ubuntu", "unavailable", None, None),
-            ("archived-job", "debian", None, None, None),
+            (
+                "archived-job",
+                "debian",
+                None,
+                {
+                    "tasks": reading(64, 2048),
+                    "cpu": reading(980, 4000),
+                    "memory": reading(7 * gib, 8 * gib, "warning", peak=7 * gib),
+                    "swap": reading(0, gib),
+                },
+                None,
+            ),
         )
         for index, (name, distro, level, resources, action) in enumerate(samples, 1):
             item = deepcopy(template)
@@ -289,17 +303,18 @@ class PressureDemoBackend(DemoBackend):
                         "memory_bytes": memory[field],
                         "pids": tasks[field],
                     }
-                item["metrics"] = {
-                    "cpu_percent": cpu["used"] / 10,
-                    "memory_bytes": memory["used"],
-                    "pids": tasks["used"],
-                }
-                item["pressure"] = {
+                if level:
+                    item["metrics"] = {
+                        "cpu_percent": cpu["used"] / 10,
+                        "memory_bytes": memory["used"],
+                        "pids": tasks["used"],
+                    }
+                item["pressure" if level else "last_pressure"] = {
                     "version": 1,
                     "container": item["container_id"],
                     "started_at": started,
                     "observed_at": observed_at,
-                    "status": level,
+                    "status": level or "warning",
                     "resources": resources,
                     **({"action": action} if action else {}),
                 }
