@@ -84,11 +84,19 @@ Stage the separately reviewed offline inputs before isolating the guest:
   Include the tools required for the frozen fixture. Do not provision by
   pulling, fetching a plugin, using a host profile, or enabling a network
   adapter as a fallback.
+- For the v2 conversion-approval case, also preload the stock preflight image
+  selected by `STAGE_IMAGES` in `src/oc_box/native_preflight.py`. Verify its
+  platform manifest, config and layers before transfer, and recheck its
+  identity in the exact disposable store used by native preflight. Loading
+  this image is preparation; the approval must still run the real package
+  preflight within its scoped npm egress window.
 - In `test-deps-dir`, a reviewed `wheels.json` mapping exact wheel basenames to
   their SHA-256 digests, and those resolved local wheels. Include the
   cryptography, Textual, pyte and Pillow test dependencies and their needed
   dependencies. No requirements expressions, index configuration, or direct
-  URLs. Install into a separate test environment, not the live wheel's venv.
+  URLs. Install into a separate test environment. For v2 only, also stage
+  the independently audited and hash-checked Python members of the pyte and
+  wcwidth wheels in the live test installation so the real viewport can run.
 - In `security-dir`, the exact separately retained CodeQL outputs for Actions,
   JavaScript, and Python, and the pip-audit report for the reviewed resolved
   release build/test dependencies. `security.json` has format
