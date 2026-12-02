@@ -214,8 +214,24 @@ class KernelHandoffTests(TestCase):
                     self.assertEqual(process_list.read_bytes(), b"")
                     close.assert_called_once()
 
-    def exercise(self, ack, changed=False, *, captured_pid=0, mismatch=None):
+    def exercise(
+        self,
+        *,
+        held="valid",
+        listener="valid",
+        stage_lost_at=None,
+        bad_policy=False,
+        captured_pid=0,
+        mismatch=None,
+        replay=False,
+    ):
+        if not hasattr(os, "pidfd_open"):
+            self.skipTest("Linux pidfds")
         events = []
+        token = bytes(range(fence._TOKEN_BYTES))
+        now = monotonic_ns()
+        clock = [now]
+        hold_until = now + 4 * fence._NS
         with ExitStack() as stack:
             with open(__file__, "rb") as source:
                 fd = os.dup(source.fileno())
@@ -223,10 +239,17 @@ class KernelHandoffTests(TestCase):
             parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             stack.enter_context(parent)
             stack.enter_context(child)
+            parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             child.setblocking(False)
-            if ack:
-                child.send(ack)
+            if held != "missing":
+                deadline = now if held == "expired" else hold_until
+                packet = fence._TIMED.pack(b"H", deadline)
+                child.send(packet + b"x" if held == "oversized" else packet)
+            if held == "prequeued":
+                child.send(b"L" + b"x" * fence._TOKEN_BYTES)
             task = egress.HeldProcess(10, fd)
+            pidfd = os.pidfd_open(os.getpid())
+            stack.callback(os.close, pidfd)
             lease = fence._Fence(
                 stack,
                 _LEAF,
@@ -234,9 +257,9 @@ class KernelHandoffTests(TestCase):
                 40,
                 41,
                 5,
-                monotonic_ns() + 10 * fence._NS,
+                now + 10 * fence._NS,
                 parent,
-                task,
+                egress.HeldProcess(os.getpid(), pidfd),
             )
             lease._expected = replace(_STAGE, init_pid=captured_pid)
             lease._attach = task
@@ -265,14 +288,74 @@ class KernelHandoffTests(TestCase):
 
             def recheck(*_):
                 events.append("stage")
-                if changed and events.count("stage") == 2:
+                if events.count("stage") == stage_lost_at:
                     raise egress.StageEgressUnverified()
+
+            def set_policy(**opts):
+                events.append(opts)
+                # The guardian cannot publish its held DNS answer yet.
+                with self.assertRaises(BlockingIOError):
+                    child.recv(32)
+                if bad_policy:
+                    raise fence.FenceUnverified()
+
+            wait_for_listener = lease._wait_for_listener
+
+            def deliver_listener(sent_token, until):
+                self.assertEqual(sent_token, token)
+                self.assertEqual(until, hold_until)
+                self.assertFalse(
+                    any(isinstance(s, dict) and "tls" in s for s in events)
+                )
+                packet, rights, flags, _ = child.recvmsg(32, socket.CMSG_SPACE(16))
+                with ExitStack() as rights_files:
+                    for _, _, data in rights:
+                        for (passed,) in struct.iter_unpack("=i", data):
+                            rights_files.callback(os.close, passed)
+                    self.assertEqual(len(rights), 1)
+                    self.assertEqual(len(rights[0][2]), 16)
+                    self.assertEqual(packet, b"G" + token)
+                    self.assertEqual(flags, 0)
+                events.append("prepare")
+                if listener == "missing":
+                    with patch.object(
+                        fence.select, "select", return_value=([], [], [])
+                    ):
+                        wait_for_listener(token, until)
+                    self.fail("missing listener receipt admitted")
+                if listener == "closed":
+                    child.shutdown(socket.SHUT_WR)
+                else:
+                    if listener == "wrong process":
+                        lease._guardian = egress.HeldProcess(os.getpid() + 1, pidfd)
+                    value = b"x" * len(token) if listener == "wrong token" else token
+                    child.send(b"L" + value)
+                    if listener == "duplicate":
+                        child.send(b"L" + token)
+                    if listener == "late":
+                        clock[0] = until
+                    if listener == "short budget":
+                        clock[0] = until - fence._NS
+                    if listener == "guardian exited":
+                        with patch.object(
+                            fence.select,
+                            "select",
+                            return_value=([parent, pidfd], [], []),
+                        ):
+                            wait_for_listener(token, until)
+                        self.fail("exited guardian receipt admitted")
+                wait_for_listener(token, until)
+                events.append("listener")
 
             stack.enter_context(
                 patch.object(
                     egress.HeldProcess, "_live", lambda p: Path(f"/proc/{p.pid}")
                 )
             )
+            stack.enter_context(
+                patch.object(fence, "monotonic_ns", side_effect=lambda: clock[0])
+            )
+            stack.enter_context(patch.object(fence.os, "urandom", return_value=token))
             stack.enter_context(
                 patch.object(egress, "_net_identity", lambda item: item)
             )
@@ -283,25 +366,31 @@ class KernelHandoffTests(TestCase):
                     lease, "_readback", side_effect=lambda **opts: events.append(opts)
                 )
             )
-            stack.enter_context(
-                patch.object(
-                    lease, "_set", side_effect=lambda **opts: events.append(opts)
-                )
-            )
+            stack.enter_context(patch.object(lease, "_set", side_effect=set_policy))
             stack.enter_context(patch.object(lease, "_seconds", return_value=4))
+            stack.enter_context(
+                patch.object(lease, "_wait_for_listener", side_effect=deliver_listener)
+            )
             stack.enter_context(
                 patch.object(
                     lease, "close", side_effect=lambda: events.append("revoke")
                 )
             )
-            if ack == b"H" and not changed and not mismatch and captured_pid in (0, 13):
+            if (
+                held == listener == "valid"
+                and stage_lost_at is None
+                and not bad_policy
+                and not mismatch
+                and captured_pid in (0, 13)
+            ):
                 lease.activate(binding, pasta)
-                payload, rights, _, _ = child.recvmsg(2, socket.CMSG_SPACE(16))
-                self.assertEqual(payload, b"G")
-                for _, _, data in rights:
-                    for (passed,) in struct.iter_unpack("=i", data):
-                        stack.callback(os.close, passed)
-                self.assertEqual(len(rights[0][2]), 16)
+                self.assertEqual(child.recv(32), b"C" + token)
+                if replay:
+                    child.send(fence._TIMED.pack(b"H", hold_until))
+                    with self.assertRaises(fence.FenceUnverified):
+                        lease.activate(binding, pasta)
+                    with self.assertRaises(BlockingIOError):
+                        child.recv(32)
             else:
                 with self.assertRaises(fence.FenceUnverified):
                     lease.activate(binding, pasta)
@@ -310,20 +399,96 @@ class KernelHandoffTests(TestCase):
         return events
 
     def test_no_tls_without_the_held_lookup(self):
-        self.assertEqual(self.exercise(b""), ["revoke"])
-        self.assertEqual(self.exercise(b"HH"), ["revoke"])
+        for held in ("missing", "oversized", "expired"):
+            with self.subTest(held=held):
+                self.assertEqual(self.exercise(held=held), ["revoke"])
+        self.assertEqual(
+            self.exercise(held="prequeued"), [{"dns": 3}, "stage", "revoke"]
+        )
+
+    def test_tls_requires_one_current_receipt_from_the_exact_guardian(self):
+        prefix = [{"dns": 3}, "stage", "prepare"]
+        for listener in (
+            "missing",
+            "closed",
+            "wrong token",
+            "wrong process",
+            "late",
+            "guardian exited",
+        ):
+            with self.subTest(listener=listener):
+                self.assertEqual(self.exercise(listener=listener), prefix + ["revoke"])
+        for listener in ("duplicate", "short budget"):
+            with self.subTest(listener=listener):
+                self.assertEqual(
+                    self.exercise(listener=listener),
+                    prefix + ["listener", "stage", "revoke"],
+                )
 
     def test_receipt_rechecks_the_stage_before_and_after_the_kernel_transaction(self):
-        steps = ["stage", {"dns": 3}, {"dns": 4, "tls": 4}, "stage"]
-        self.assertEqual(self.exercise(b"H"), steps)
-        self.assertEqual(self.exercise(b"H", captured_pid=13), steps)
-        self.assertEqual(self.exercise(b"H", changed=True), steps + ["revoke"])
+        ready = [{"dns": 3}, "stage", "prepare", "listener", "stage"]
+        steps = ready + [{"dns": 4, "tls": 4}, "stage"]
+        self.assertEqual(self.exercise(), steps)
+        self.assertEqual(self.exercise(captured_pid=13), steps)
+        self.assertEqual(self.exercise(stage_lost_at=2), ready + ["revoke"])
+        self.assertEqual(self.exercise(stage_lost_at=3), steps + ["revoke"])
+        self.assertEqual(self.exercise(bad_policy=True), steps[:-1] + ["revoke"])
+        self.assertEqual(self.exercise(replay=True), steps + ["revoke"])
 
     def test_activation_cannot_change_attested_stage_inputs(self):
-        self.assertEqual(self.exercise(b"H", captured_pid=12), ["revoke"])
+        self.assertEqual(self.exercise(captured_pid=12), ["revoke"])
         for mismatch in ("script digest", "podman ELF"):
             with self.subTest(mismatch=mismatch):
-                self.assertEqual(self.exercise(b"H", mismatch=mismatch), ["revoke"])
+                self.assertEqual(self.exercise(mismatch=mismatch), ["revoke"])
+
+    def test_revocation_requires_empty_permissions_after_guardian_exit(self):
+        for confirmed in (True, False):
+            with self.subTest(confirmed=confirmed), ExitStack() as stack:
+                events = []
+                task = egress.HeldProcess(10, 99)
+                wire = Mock()
+                wire.shutdown.side_effect = lambda _: events.append("EOF")
+                fd = stack.enter_context(open(__file__, "rb")).fileno()
+                lease = fence._Fence(
+                    stack, _LEAF, fd, 40, 41, 5, monotonic_ns(), wire, task
+                )
+
+                def verify_empty():
+                    events.append("empty policy")
+                    if not confirmed:
+                        raise fence.FenceUnverified()
+
+                stack.enter_context(patch.object(lease, "_scope"))
+                stack.enter_context(
+                    patch.object(
+                        lease, "_set", side_effect=lambda: events.append("flush")
+                    )
+                )
+                stack.enter_context(
+                    patch.object(lease, "_readback", side_effect=verify_empty)
+                )
+                stack.enter_context(
+                    patch.object(
+                        fence.select, "select", return_value=([task.pidfd], [], [])
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        egress.HeldProcess,
+                        "_exited",
+                        side_effect=lambda: events.append("guardian exited") or True,
+                    )
+                )
+                if confirmed:
+                    lease.close()
+                    lease.close()
+                else:
+                    with self.assertRaises(fence.FenceUnverified):
+                        lease.close()
+                self.assertEqual(
+                    events, ["EOF", "flush", "guardian exited", "empty policy"]
+                )
+                self.assertIs(lease._revoked, confirmed)
 
     def test_guardian_signal_failure_still_withdraws_the_private_grant(self):
         task = egress.HeldProcess(10, 99)
@@ -334,7 +499,6 @@ class KernelHandoffTests(TestCase):
             lease = fence._Fence(
                 stack, _LEAF, fd, 40, 41, 5, monotonic_ns(), wire, task
             )
-            lease._active = True
             with (
                 patch.object(lease, "_scope"),
                 patch.object(lease, "_set") as revoke,
