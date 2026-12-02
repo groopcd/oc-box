@@ -1466,6 +1466,46 @@ class RuntimeSafeguardTests(unittest.TestCase):
         self.assertEqual(native_runtime_guard.load(self.path), previous)
         self.assertEqual(guard.guard_stamp(box, self.path), stamp)
 
+    def test_stop_cannot_publish_while_pending_floor_is_written(self):
+        self.record = replace(self.record, digest="a" * 64)
+        previous = self.seed()
+        publish = native_runtime_guard.publish
+        retirement_gate = workspace_control.retirement_gate
+
+        def publish_with_competing_stop(path, old, pending):
+            # Use a second lock descriptor and a zero deadline so this
+            # competing stop cannot wait for the publication callback.
+            with (
+                patch.object(
+                    workspace_control,
+                    "retirement_gate",
+                    side_effect=lambda path: retirement_gate(path, timeout=0),
+                ),
+                self.assertRaises(workspace_control.ControlError) as refused,
+            ):
+                workspace_control.request_stop(path)
+            self.assertEqual(refused.exception.category, "control-timeout")
+            publish(path, old, pending)
+
+        with (
+            self.synthetic_admission(),
+            patch.object(native_preflight, "check", return_value=DIGEST),
+            guard.admit(
+                box, self.path, self.data, self.args(runtime_guard=True), previous
+            ) as scope,
+            patch.object(
+                native_runtime_guard, "publish", side_effect=publish_with_competing_stop
+            ) as publication,
+        ):
+            scope.begin(box, self.data)
+            publication.assert_called_once_with(self.path, previous, scope.record)
+            self.assertFalse(scope.record.ready)
+            self.assertTrue(workspace_control.unchanged(self.path, scope.stop_token))
+            self.assertNotEqual(
+                workspace_control.request_stop(self.path), scope.stop_token
+            )
+        self.assertEqual(native_runtime_guard.load(self.path), scope.record)
+
     def test_explicit_stop_publishes_intent_before_reading_guard_state(self):
         baseline = self.seed()
         token = workspace_control.capture(self.path)
