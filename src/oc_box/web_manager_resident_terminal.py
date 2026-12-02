@@ -82,28 +82,6 @@ def _same_terminal(original, observed):
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _EmptyTerminal:
-    """Positive evidence of an empty native list and no current PTY."""
-
-    identity: GuestOwnerIdentity
-    session_id: str
-    directory: str
-    project: str
-
-
-def _same_selection(original, observed):
-    if type(original) is _EmptyTerminal:
-        return (
-            type(observed) is _EmptyTerminal
-            and observed.identity is original.identity
-            and observed.session_id == original.session_id
-            and observed.directory == original.directory
-            and observed.project == original.project
-        )
-    return _same_terminal(original, observed)
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class NativeAttempt:
     """Nonsecret correlation for this remote client, not native evidence."""
 
@@ -121,7 +99,8 @@ class ResidentTerminalWitness:
     hot-path checks, never poll/reap the resident child or acquire admission.
     ``selected(owner, session_id, *, deadline)`` independently authenticates
     the same service and validates that session's working directory and current
-    running PTY without creating or changing it.
+    running PTY without creating or changing it. The prepared first-terminal
+    witness verifies the exact unattached PTY before it becomes current.
     ``retired(owner, attempt, *, deadline)`` returns that exact attempt only
     after the original remote exec cannot attach/re-attach and its exact
     native attachment has retired. Missing/ambiguous observation is None,
@@ -141,7 +120,7 @@ class TerminalReview:
     scope: access.ResidentTerminalScope
     document: object
     project: str
-    terminal: NativeTerminal | _EmptyTerminal
+    terminal: NativeTerminal
     single_lifetime: bool = False
 
 
@@ -242,43 +221,18 @@ def _command(scope, attempt):
 
 
 class _PreparedTerminal:
-    def __init__(self, review, witness, admission, observe_exchange, counted=None):
+    def __init__(
+        self, review, witness, admission, observe_exchange, *, counted, minted_project
+    ):
         self._review = review
         self._witness = witness
         self._admission = admission
         self._observe_exchange = observe_exchange
         self._counted = counted
+        self._minted_project = minted_project
         self._spent = Lock()
-        self._created = None
         self._native_attempt = None
         self._native_exit = None
-
-    def _create_first(self, create, *, deadline):
-        reviewed = self._review.terminal
-        scope, counted = self._review.scope, self._counted
-        if (
-            type(reviewed) is not _EmptyTerminal
-            or counted is None
-            or counted.dispatched
-            or not counted.workers.current(counted.use)
-            or not scope.owner._terminal_claim.locked()
-        ):
-            raise ResidentTerminalError()
-        created = create(reviewed, deadline)
-        if (
-            not counted.dispatched
-            or type(created) is not NativeTerminal
-            or created.identity is not reviewed.identity
-            or created.session_id != reviewed.session_id
-            or created.directory != reviewed.directory
-            or type(created.pty_id) is not str
-            or _PTY.fullmatch(created.pty_id) is None
-            or type(created.pty_pid) is not int
-            or not 0 < created.pty_pid <= 2**31 - 1
-        ):
-            raise ResidentTerminalError()
-        self._created = created
-        return created
 
     @property
     def native_attempt(self) -> NativeAttempt | None:
@@ -372,9 +326,8 @@ class _PreparedTerminal:
         retired; its counted terminal activity continues through this attach.
         """
         admission = self._admission
-        scope, reviewed = self._review.scope, self._review.terminal
-        minted = type(reviewed) is _EmptyTerminal
-        target = self._created if minted else reviewed
+        scope, target = self._review.scope, self._review.terminal
+        minted = self._minted_project is not None
         owner, coordinator = scope.owner, scope.coordinator
         use, site = admission.use, scope._listening.prelisten.manager
         witness = self._witness
@@ -397,7 +350,7 @@ class _PreparedTerminal:
         if not self._spent.acquire(blocking=False):
             raise ResidentTerminalError()
         try:
-            if minted and (target is None or rechecked is not target):
+            if minted and rechecked is not target:
                 raise ResidentTerminalError()
             if rechecked is not None and (
                 not single_lifetime
@@ -467,7 +420,7 @@ class _PreparedTerminal:
             if not _same_terminal(target, latest) or not exact(deadline):
                 raise ResidentTerminalError()
             attempt = NativeAttempt(
-                target, secrets.token_urlsafe(18), reviewed.project if minted else None
+                target, secrets.token_urlsafe(18), self._minted_project
             )
             command = _command(scope, attempt)
             issued = tui_backend.TerminalHandle(
@@ -577,10 +530,10 @@ def _review_terminal(
     observe_exchange,
     confirm_local,
     single_lifetime,
-    first=None,
+    minted_project=None,
     counted=None,
 ):
-    """The broker may additionally review a positively empty original root."""
+    """Review attachment to an exact existing or already prepared native PTY."""
     if __package__:
         from .web_manager_possession import DocumentPossession
     else:
@@ -610,15 +563,12 @@ def _review_terminal(
             )
         )
         or (
-            first is not None
+            minted_project is not None
             and (
                 counted is None
-                or type(first) is not _EmptyTerminal
-                or first.identity is not scope.identity
-                or first.session_id != session_id
-                or first.directory != scope.owner.custody._scope.workdir
-                or type(first.project) is not str
-                or _PROJECT.fullmatch(first.project) is None
+                or not counted.dispatched
+                or type(minted_project) is not str
+                or _PROJECT.fullmatch(minted_project) is None
             )
         )
         or (
@@ -664,9 +614,9 @@ def _review_terminal(
 
         if not current():
             raise ResidentTerminalError()
-        target = (
-            _selected(scope, witness, session_id, deadline) if first is None else first
-        )
+        target = _selected(scope, witness, session_id, deadline)
+        if minted_project is not None and target.pty_pid is None:
+            raise ResidentTerminalError()
         review = TerminalReview(
             scope,
             document,
@@ -680,11 +630,8 @@ def _review_terminal(
             is not review
             or not scope.owner._control_withheld()
             or not current()
-            or (
-                first is None
-                and not _same_terminal(
-                    target, _selected(scope, witness, session_id, deadline)
-                )
+            or not _same_terminal(
+                target, _selected(scope, witness, session_id, deadline)
             )
             or not current()
         ):
@@ -713,7 +660,12 @@ def _review_terminal(
             **({"_claim": counted.claim} if counted is not None else {}),
         )
         prepared = _PreparedTerminal(
-            review, witness, admission, observe_exchange, counted=counted
+            review,
+            witness,
+            admission,
+            observe_exchange,
+            counted=counted,
+            minted_project=minted_project,
         )
         return prepared
     finally:

@@ -46,9 +46,7 @@ TERMINALS = b"/api/experimental/session/ses_exact/terminal"
 CURRENT = TERMINALS + b"/read"
 MINTED = b"/api/experimental/persistent-pty/pty_minted"
 ROOT = b"/api/session/ses_exact"
-ACTIVE = b"/api/session/active"
-JOBS = b"/api/experimental/job"
-INBOX = ROOT + b"/inbox"
+PREPARED_READS = [ROOT, MINTED, TERMINALS, CURRENT, ROOT]
 
 
 class PumpTests(ContextTestCase):
@@ -104,7 +102,7 @@ class PumpTests(ContextTestCase):
         self.target = frames.TerminalTarget(self.scope, "ses_fixture")
         self.approval = frames.TerminalApproval(self.grant, self.target)
 
-    def _selection_fixture(self):
+    def _selection_fixture(self, *, prepared=False):
         identity = GuestOwnerIdentity(
             "1" * 32,
             "2" * 32,
@@ -175,6 +173,7 @@ class PumpTests(ContextTestCase):
         transport = pairing.OriginalPairTransport.__new__(pairing.OriginalPairTransport)
         transport._owner, transport._pair = owner, pair
         transport._listening, transport._coordinator = listening, coordinator
+        transport._workspace_only = prepared
         lease = transport._resident_lease = bindings._ResidentLease(
             transport, owner, identity
         )
@@ -230,7 +229,14 @@ class PumpTests(ContextTestCase):
         transport._state = SimpleNamespace(
             _reads=reader, _selected_session=transport._selected
         )
-        witness = selection.TerminalSelection(scope, transport, reader, grant)
+        prepared_terminal = (
+            resident.NativeTerminal(identity, "ses_exact", "pty_minted", "/fixture", 71)
+            if prepared
+            else None
+        )
+        witness = selection.TerminalSelection(
+            scope, transport, reader, grant, prepared_terminal=prepared_terminal
+        )
 
         native_requests = []
         metadata_thread = None
@@ -253,30 +259,27 @@ class PumpTests(ContextTestCase):
             ],
             CURRENT: {"ptyID": "pty_reviewed"},
         }
-        native = SimpleNamespace(on_request=None, create=None)
+        if prepared:
+            row = {
+                "id": "pty_minted",
+                "sessionID": "ses_exact",
+                "cwd": "/fixture",
+                "pid": 71,
+                "status": "running",
+            }
+            metadata.update({MINTED: row, TERMINALS: [dict(row)], CURRENT: None})
+        native = SimpleNamespace(on_request=None)
 
         def send(raw):
             self.assertIs(current_thread(), metadata_thread)
             method, path, _ = raw.split(b"\r\n", 1)[0].split(b" ")
+            self.assertEqual(method, b"GET")
+            self.assertEqual(raw.split(b"\r\n\r\n", 1)[1], b"")
             native_requests.append(path)
             if native.on_request is not None:
-                native.on_request(method, path)
-            if method == b"POST":
-                self.assertEqual(path, TERMINALS)
-                head, body = raw.split(b"\r\n\r\n", 1)
-                self.assertIn(b"\r\nContent-Type: application/json\r\n", head)
-                self.assertTrue(
-                    head.endswith(f"\r\nContent-Length: {len(body)}".encode())
-                )
-                data = native.create(json.loads(body))
-                if (
-                    data is None
-                ):  # May have reached native; no acknowledgment available.
+                if native.on_request(path) is False:
                     return False
-            else:
-                self.assertEqual(method, b"GET")
-                data = metadata[path]
-            body = json.dumps({"data": data}).encode("ascii")
+            body = json.dumps({"data": metadata[path]}).encode("ascii")
             peer.reply = (
                 b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Type: application/json\r\n"
                 + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
@@ -373,6 +376,7 @@ class PumpTests(ContextTestCase):
             owner=owner,
             reader=reader,
             witness=witness,
+            prepared_terminal=prepared_terminal,
             document=document,
             end=end,
             native_requests=native_requests,
@@ -422,10 +426,10 @@ class PumpTests(ContextTestCase):
             fixture.coordinator.drain_review().verdict, worker.DrainReview.VERIFIED
         )
 
-    def _broker_fixture(self, *, bind_first=None):
-        fixture = self._selection_fixture()
+    def _broker_fixture(self, *, prepared=False):
+        fixture = self._selection_fixture(prepared=prepared)
         fixture.reader._approval_reported = True
-        broker = selection.TerminalBroker(fixture.witness, bind_first=bind_first)
+        broker = selection.TerminalBroker(fixture.witness)
         proof = hmac.digest(fixture.reader._key, selection._CHALLENGE_DOMAIN, "sha256")
         nonce = fixture.dispatch(
             lambda use: broker.challenge(use, proof=proof, deadline=fixture.end)
@@ -433,7 +437,7 @@ class PumpTests(ContextTestCase):
         self.assertIs(type(nonce), bytes)
         return fixture, broker, nonce
 
-    def _review_on_foreground(self, fixture, broker, decision, *, creating=False):
+    def _review_on_foreground(self, fixture, broker, decision):
         tty = foreground._Terminal(-1)
         with (
             patch.object(foreground._Terminal, "check"),
@@ -464,18 +468,18 @@ class PumpTests(ContextTestCase):
             self.assertEqual(value, b"\n")
             flushed.assert_called_once()
             review_text = prompt.call_args.args[0]
+            self.assertIn("Project: '/fixture'\n", review_text)
             self.assertIn("Root session: ses_exact\n", review_text)
-            if creating:
-                self.assertIn("first native persistent terminal", review_text)
-                self.assertIn("control it once", review_text)
-                self.assertIn("Type CREATE AND CONNECT TERMINAL", review_text)
-            else:
-                self.assertIn("Existing terminal: pty_reviewed\n", review_text)
+            target = fixture.prepared_terminal
+            pty_id = target.pty_id if target is not None else "pty_reviewed"
+            self.assertIn(f"Existing terminal: {pty_id}\n", review_text)
+            self.assertIn("Type CONNECT TERMINAL", review_text)
+            self.assertNotIn("CREATE AND CONNECT", review_text)
 
     def test_broker_keeps_native_read_on_worker_across_foreground_and_records_local_reap(
         self,
     ):
-        fixture = self._selection_fixture()
+        fixture = self._selection_fixture(prepared=True)
         coordinator = fixture.coordinator
         listening = coordinator._listening
         site = listening.prelisten.manager
@@ -567,7 +571,7 @@ class PumpTests(ContextTestCase):
 
         def approve(*, deadline, cancelled):
             self.assertFalse(cancelled())
-            self.assertEqual(fixture.native_requests, list(fixture.metadata) * 2)
+            self.assertEqual(fixture.native_requests, PREPARED_READS * 2)
             self.pty.connect.assert_not_called()
             fixture.proc.retire.assert_not_called()
             peer.settimeout(0.02)
@@ -587,17 +591,25 @@ class PumpTests(ContextTestCase):
             b"\x82\x09"
             + stream._HEADER.pack(b"OMS\x01", stream.Record.LOCAL_CLIENT, 0),
         )
-        self.assertEqual(fixture.native_requests, list(fixture.metadata) * 4)
+        self.assertEqual(fixture.native_requests, PREPARED_READS * 4)
         fixture.proc.start.assert_called_once()
         fixture.proc.retire.assert_called_once()
         fixture.peer.open.assert_called_once()
         self.pty.connect.assert_called_once()
         attempt = broker.prepared.native_attempt
-        self.assertIs(attempt.terminal.identity, fixture.identity)
-        self.assertEqual(attempt.terminal.pty_pid, 42)
+        self.assertIs(attempt.terminal, fixture.prepared_terminal)
+        self.assertEqual(attempt.minted_project, "project_exact")
         command = self.pty.connect.call_args.args[0]
         self.assertEqual(
-            command[-4:], ["pty_reviewed", "123", attempt.attachment_id, "42"]
+            command[-6:],
+            [
+                resident.session_terminal.RESIDENT_MINTED_ARGUMENT,
+                "pty_minted",
+                "123",
+                attempt.attachment_id,
+                "71",
+                "project_exact",
+            ],
         )
         peer.close()
         self.assertIsNone(fixture.replies.get(timeout=2))
@@ -709,57 +721,24 @@ class PumpTests(ContextTestCase):
         self.assertIsNone(broker.prepared)
         self.assertFalse(fixture.owner._terminal_claim.locked())
 
-    def _first_terminal_fixture(self):
-        preceding_attempts = self.pty.connect.call_count
-
-        def bind_first(terminal, *, deadline):
-            self.assertIs(current_thread(), fixture.coordinator._foreground)
-            self.assertGreater(deadline, monotonic())
-            self.assertFalse(held)
-            fixture.proc.retire.assert_called_once()
-            self.assertEqual(self.pty.connect.call_count, preceding_attempts)
-            return terminal
-
-        binding = Mock(side_effect=bind_first)
-        fixture, broker, nonce = self._broker_fixture(bind_first=binding)
-        fixture.bind_first = binding
-        fixture.metadata.update(
-            {TERMINALS: [], CURRENT: None, ACTIVE: {}, JOBS: [], INBOX: []}
-        )
-        minted = {
-            "id": "pty_minted",
-            "sessionID": "ses_exact",
-            "cwd": "/fixture",
-            "pid": 71,
-            "status": "running",
-        }
-        posts, wire_calls = [], []
+    def _prepared_terminal_fixture(self):
+        fixture, broker, nonce = self._broker_fixture(prepared=True)
         held = False
 
         @contextmanager
         def admission(path, *, timeout):
             nonlocal held
             self.assertFalse(held)
+            self.assertIsNot(current_thread(), fixture.coordinator._foreground)
             self.assertEqual(path, "/synthetic/workspace.json")
             self.assertGreater(timeout, 0)
+            fixture.proc.retire.assert_called_once()
             held = True
             try:
                 yield
             finally:
                 held = False
 
-        def create(body):
-            self.assertTrue(held)
-            self.assertTrue(fixture.owner._terminal_claim.locked())
-            self.assertIsNotNone(broker.prepared)
-            posts.append(body)
-            fixture.metadata.update({MINTED: dict(minted), TERMINALS: [dict(minted)]})
-            return dict(minted)
-
-        fixture.native.create = create
-        fixture.native.on_request = lambda method, route: wire_calls.append(
-            (method, route, held)
-        )
         self.enter_context(
             patch.object(resident.workspace_control, "admission", side_effect=admission)
         )
@@ -771,27 +750,24 @@ class PumpTests(ContextTestCase):
             lambda use: broker.serve(use, upgrade, deadline=fixture.end)
         )
         self.addCleanup(fixture.peer_stream.close)
-        return fixture, broker, upgrade, posts, wire_calls
+        return fixture, broker, upgrade
 
-    def test_broker_mints_only_after_typed_review_and_keeps_that_shell_for_resize(self):
-        fixture, broker, upgrade, posts, wire_calls = self._first_terminal_fixture()
+    def test_broker_only_attaches_to_the_prepared_pty_after_typed_connect_review(self):
+        fixture, broker, upgrade = self._prepared_terminal_fixture()
 
         def approve(*, deadline, cancelled):
             self.assertFalse(cancelled())
-            self.assertEqual(
-                wire_calls,
-                [(b"GET", path, False) for path in (ROOT, TERMINALS, CURRENT)],
-            )
-            self.assertEqual(posts, [])
+            self.assertEqual(fixture.native_requests, PREPARED_READS * 2)
+            fixture.proc.retire.assert_not_called()
             self.pty.connect.assert_not_called()
-            return b"CREATE AND CONNECT TERMINAL\n"
+            return b"CONNECT TERMINAL\n"
 
         def reaped():
             self.pty.returncode = 0
             self.pty.fd = self.pty.process = None
 
         self.pty.disconnect.side_effect = reaped
-        self._review_on_foreground(fixture, broker, approve, creating=True)
+        self._review_on_foreground(fixture, broker, approve)
         peer = fixture.peer_stream
         self.assertEqual(self.read_exact(peer, len(upgrade.reply)), upgrade.reply)
 
@@ -808,34 +784,11 @@ class PumpTests(ContextTestCase):
 
         self.assertEqual(record(), (stream.Record.LOCAL_CLIENT, b""))
         self.assertEqual(record()[0], stream.Record.VIEWPORT)
-        self.assertEqual(
-            wire_calls,
-            [(b"GET", path, False) for path in (ROOT, TERMINALS, CURRENT)]
-            + [
-                (b"GET", path, True)
-                for path in (ACTIVE, JOBS, INBOX, ROOT, TERMINALS, CURRENT) * 2
-            ]
-            + [(b"POST", TERMINALS, True)]
-            + [(b"GET", path, True) for path in (MINTED, TERMINALS, CURRENT, ROOT)],
-        )
-        self.assertEqual(
-            posts,
-            [
-                {
-                    "args": [],
-                    "cwd": "/fixture",
-                    "title": "Terminal",
-                    "env": {},
-                    "size": {"cols": 80, "rows": 24},
-                }
-            ],
-        )
+        self.assertEqual(fixture.native_requests, PREPARED_READS * 4)
         self.assertIsNone(fixture.metadata[CURRENT])
         attempt = broker.prepared.native_attempt
-        fixture.bind_first.assert_called_once()
-        self.assertIs(fixture.bind_first.call_args.args[0], attempt.terminal)
-        self.assertEqual(attempt.terminal.pty_id, "pty_minted")
-        self.assertEqual(attempt.terminal.pty_pid, 71)
+        self.assertIs(attempt.terminal, fixture.prepared_terminal)
+        self.assertEqual(attempt.minted_project, "project_exact")
         self.assertEqual(
             self.pty.connect.call_args.args[0][-6:],
             [
@@ -882,8 +835,11 @@ class PumpTests(ContextTestCase):
         )
         self.assertIs(pending.attempt, attempt)
         self.assertIsNone(pending.native_exit)
+        with self.assertRaises(resident.ResidentTerminalError):
+            broker.prepared.serve(rechecked=fixture.prepared_terminal)
+        self.pty.connect.assert_called_once()
 
-    def test_minted_exit_receipt_is_bound_to_attempt_and_original_worker_drain(self):
+    def test_prepared_exit_receipt_is_bound_to_attempt_and_original_worker_drain(self):
         for case, verified, cleanup in (
             ("exact", True, True),
             ("status without passive proof", False, True),
@@ -893,7 +849,7 @@ class PumpTests(ContextTestCase):
                 self.pty.state = "connected"
                 self.pty.cleanup_confirmed = True
                 self.pty.native_exit_verified = False
-                fixture, broker, upgrade, _, _ = self._first_terminal_fixture()
+                fixture, broker, upgrade = self._prepared_terminal_fixture()
                 exited = Event()
 
                 def read(_limit):
@@ -909,10 +865,7 @@ class PumpTests(ContextTestCase):
 
                 self.pty.read.side_effect = read
                 self._review_on_foreground(
-                    fixture,
-                    broker,
-                    lambda **_: b"CREATE AND CONNECT TERMINAL\n",
-                    creating=True,
+                    fixture, broker, lambda **_: b"CONNECT TERMINAL\n"
                 )
                 peer = fixture.peer_stream
                 self.assertEqual(
@@ -924,6 +877,7 @@ class PumpTests(ContextTestCase):
                     + stream._HEADER.pack(b"OMS\x01", stream.Record.LOCAL_CLIENT, 0),
                 )
                 attempt = broker.prepared.native_attempt
+                self.assertIs(attempt.terminal, fixture.prepared_terminal)
 
                 def pending_for_stop():
                     return broker.prepared.pending_for_stop(
@@ -958,187 +912,207 @@ class PumpTests(ContextTestCase):
                 ):
                     self.assertIsNone(pending_for_stop())
 
-    def test_connect_phrase_never_approves_creation(self):
-        fixture, broker, _, posts, _ = self._first_terminal_fixture()
+    def test_prepared_terminal_requires_connect_phrase_and_never_retries(self):
+        fixture, broker, _ = self._prepared_terminal_fixture()
         self._review_on_foreground(
-            fixture, broker, lambda **_: b"CONNECT TERMINAL\n", creating=True
+            fixture, broker, lambda **_: b"CREATE AND CONNECT TERMINAL\n"
         )
         self.assertIsNone(fixture.replies.get(timeout=2))
         self.assertEqual(fixture.peer_stream.recv(1), b"")
+        self.assertIsNone(broker.prepared)
         self.assertFalse(fixture.owner._terminal_claim.locked())
-        self.assertEqual(posts, [])
+        self.assertTrue(fixture.witness._spent)
+        self.assertEqual(fixture.native_requests, PREPARED_READS * 2)
+        fixture.proc.start.assert_called_once()
+        fixture.proc.retire.assert_called_once()
         self.pty.connect.assert_not_called()
+        self.assertIs(
+            fixture.coordinator.drain_review().verdict, worker.DrainReview.UNCONFIRMED
+        )
 
     def test_existing_only_observation_does_not_authorize_an_empty_terminal(self):
         fixture, _, nonce = self._broker_fixture()
         fixture.metadata.update({TERMINALS: [], CURRENT: None})
-        fixture.native.create = Mock()
         upgrade = fixture.upgrade(nonce)
         result = fixture.dispatch(
             lambda use: fixture.witness.observe(use, upgrade, deadline=fixture.end)
         )
         self.assertIs(type(result), resident.ResidentTerminalError)
-        fixture.native.create.assert_not_called()
+        self.assertEqual(fixture.native_requests, [ROOT, TERMINALS, CURRENT])
         self.assertFalse(fixture.owner._terminal_claim.locked())
         self.pty.connect.assert_not_called()
 
-    def test_existing_only_broker_cannot_offer_first_creation_without_custody(self):
+    def test_broker_cannot_offer_connection_to_an_empty_terminal(self):
         fixture, broker, nonce = self._broker_fixture()
         fixture.metadata.update({TERMINALS: [], CURRENT: None})
-        fixture.native.create = Mock()
         upgrade = fixture.upgrade(nonce)
         result = fixture.dispatch(
             lambda use: broker.serve(use, upgrade, deadline=fixture.end)
         )
         self.assertIs(type(result), resident.ResidentTerminalError)
         self.assertIsNone(broker.prepared)
-        fixture.native.create.assert_not_called()
+        self.assertEqual(fixture.native_requests, [ROOT, TERMINALS, CURRENT])
+        self.pty.connect.assert_not_called()
+        self.assertIs(
+            fixture.coordinator.drain_review().verdict, worker.DrainReview.VERIFIED
+        )
+
+    def test_workspace_only_selection_refuses_missing_prepared_receipt(self):
+        fixture = self._selection_fixture(prepared=True)
+        witness = fixture.witness
+        with self.assertRaises(resident.ResidentTerminalError):
+            selection.TerminalSelection(
+                witness._scope, witness._transport, fixture.reader, witness._grant
+            )
+        self.assertEqual(fixture.native_requests, [])
+        fixture.proc.start.assert_not_called()
         self.pty.connect.assert_not_called()
 
-    def test_first_terminal_cannot_attach_without_exact_foreground_binding(self):
-        fixture, broker, _, posts, _ = self._first_terminal_fixture()
-        bind = fixture.bind_first.side_effect
+    def test_prepared_terminal_requires_the_original_identity_root_directory_and_pid(
+        self,
+    ):
+        fixture = self._selection_fixture(prepared=True)
+        witness = fixture.witness
+        for changes in (
+            {"identity": replace(fixture.identity)},
+            {"session_id": "ses_other"},
+            {"directory": "/other"},
+            {"pty_id": "pty_other/metadata"},
+            {"pty_pid": None},
+            {"pty_pid": True},
+            {"pty_pid": 0},
+        ):
+            with self.subTest(changes=changes):
+                prepared = replace(fixture.prepared_terminal, **changes)
+                with self.assertRaises(resident.ResidentTerminalError):
+                    selection.TerminalSelection(
+                        witness._scope,
+                        witness._transport,
+                        fixture.reader,
+                        witness._grant,
+                        prepared_terminal=prepared,
+                    )
+        self.assertEqual(fixture.native_requests, [])
+        fixture.proc.start.assert_not_called()
+        self.pty.connect.assert_not_called()
 
-        def different_mint(*args, **kwargs):
-            bind(*args, **kwargs)
-            return object()
+    def test_prepared_terminal_final_read_refuses_a_competing_terminal(self):
+        fixture, broker, _ = self._prepared_terminal_fixture()
 
-        fixture.bind_first.side_effect = different_mint
-        self._review_on_foreground(
-            fixture, broker, lambda **_: b"CREATE AND CONNECT TERMINAL\n", creating=True
-        )
+        def competing_terminal(path):
+            if path == TERMINALS and fixture.native_requests.count(TERMINALS) == 4:
+                fixture.metadata[TERMINALS].append(
+                    {"id": "pty_other", "status": "exited"}
+                )
+
+        fixture.native.on_request = competing_terminal
+        self._review_on_foreground(fixture, broker, lambda **_: b"CONNECT TERMINAL\n")
         self.assertIs(
             type(fixture.replies.get(timeout=2)), resident.ResidentTerminalError
         )
         self.assertEqual(fixture.peer_stream.recv(1), b"")
-        self.assertEqual(len(posts), 1)
-        fixture.bind_first.assert_called_once()
+        self.assertEqual(fixture.native_requests, PREPARED_READS * 4)
         self.assertIsNone(broker.prepared.native_attempt)
+        self.assertTrue(fixture.owner._terminal_claim.locked())
         self.pty.connect.assert_not_called()
         self.assertIs(
             fixture.coordinator.drain_review().verdict, worker.DrainReview.UNCONFIRMED
         )
 
-    def test_first_terminal_second_empty_check_refuses_competing_terminal(self):
-        fixture, broker, _, posts, calls = self._first_terminal_fixture()
-        on_request = fixture.native.on_request
+    def test_prepared_terminal_requires_exact_receipt_after_final_read(self):
+        fixture, broker, _ = self._prepared_terminal_fixture()
+        selected = selection._selected
 
-        def competing_terminal(method, path):
-            on_request(method, path)
-            if calls.count((b"GET", TERMINALS, True)) == 2:
-                fixture.metadata[TERMINALS] = [{"id": "pty_other", "status": "exited"}]
+        def substitute(*args, **kwargs):
+            target = selected(*args, **kwargs)
+            if fixture.native_requests == PREPARED_READS * 4:
+                # Matching fields are insufficient at the counted attach boundary.
+                return replace(target)
+            return target
 
-        fixture.native.on_request = competing_terminal
-        self._review_on_foreground(
-            fixture, broker, lambda **_: b"CREATE AND CONNECT TERMINAL\n", creating=True
-        )
-        self.assertIs(
-            type(fixture.replies.get(timeout=2)), resident.ResidentTerminalError
-        )
+        with patch.object(selection, "_selected", side_effect=substitute):
+            self._review_on_foreground(
+                fixture, broker, lambda **_: b"CONNECT TERMINAL\n"
+            )
+            self.assertIsInstance(
+                fixture.replies.get(timeout=2), resident.ResidentTerminalError
+            )
         self.assertEqual(fixture.peer_stream.recv(1), b"")
-        self.assertEqual(posts, [])
+        self.assertIsNone(broker.prepared.native_attempt)
+        fixture.proc.retire.assert_called_once()
         self.pty.connect.assert_not_called()
         self.assertIs(
-            fixture.coordinator.drain_review().verdict, worker.DrainReview.VERIFIED
+            fixture.coordinator.drain_review().verdict, worker.DrainReview.UNCONFIRMED
         )
 
-    def test_first_terminal_refuses_active_or_queued_native_work(self):
-        for route, busy in (
-            (ACTIVE, {"ses_other": {"type": "running"}}),
-            (JOBS, [{"id": "job_other"}]),
-            (INBOX, [{"id": "msg_waiting"}]),
-        ):
-            with self.subTest(route=route):
-                fixture, broker, _, posts, calls = self._first_terminal_fixture()
-                fixture.metadata[route] = busy
-                self._review_on_foreground(
-                    fixture,
-                    broker,
-                    lambda **_: b"CREATE AND CONNECT TERMINAL\n",
-                    creating=True,
-                )
-                self.assertIs(
-                    type(fixture.replies.get(timeout=2)), resident.ResidentTerminalError
-                )
-                self.assertEqual(fixture.peer_stream.recv(1), b"")
-                self.assertIn((b"GET", route, True), calls)
-                self.assertEqual(posts, [])
-                fixture.bind_first.assert_not_called()
-                self.pty.connect.assert_not_called()
-                self.assertIs(
-                    fixture.coordinator.drain_review().verdict,
-                    worker.DrainReview.VERIFIED,
-                )
+    def test_prepared_terminal_rechecks_stop_intent_before_attach_spawn(self):
+        fixture, broker, upgrade = self._prepared_terminal_fixture()
 
-    def test_first_terminal_rechecks_stop_intent_immediately_before_dispatch(self):
-        fixture, broker, _, posts, calls = self._first_terminal_fixture()
-        on_request = fixture.native.on_request
-
-        def publish_stop(method, path):
-            on_request(method, path)
-            if calls.count((b"GET", CURRENT, True)) == 2:
+        def publish_stop(path):
+            if path == ROOT and fixture.native_requests == PREPARED_READS * 4:
                 fixture.unchanged.return_value = False
 
         fixture.native.on_request = publish_stop
-        self._review_on_foreground(
-            fixture, broker, lambda **_: b"CREATE AND CONNECT TERMINAL\n", creating=True
-        )
-        self.assertIs(
-            type(fixture.replies.get(timeout=2)), resident.ResidentTerminalError
-        )
-        self.assertEqual(fixture.peer_stream.recv(1), b"")
-        self.assertEqual(posts, [])
+        self._review_on_foreground(fixture, broker, lambda **_: b"CONNECT TERMINAL\n")
+        peer = fixture.peer_stream
+        self.assertEqual(self.read_exact(peer, len(upgrade.reply)), upgrade.reply)
+        result = fixture.replies.get(timeout=2)
+        self.assertIs(type(result), stream.StreamResult)
+        self.assertEqual(result.status.reason, "client-launch")
+        self.assertIsNone(broker.prepared.native_attempt)
+        self.assertEqual(fixture.native_requests, PREPARED_READS * 4)
+        fixture.unchanged.assert_called_once()
         self.pty.connect.assert_not_called()
         self.assertIs(
-            fixture.coordinator.drain_review().verdict, worker.DrainReview.VERIFIED
+            fixture.coordinator.drain_review().verdict, worker.DrainReview.UNCONFIRMED
         )
 
-    def test_ambiguous_mint_fences_the_original_claim_without_fallback(self):
-        for case in ("missing reply", "wrong get PID", "extra PTY", "non-null current"):
+    def test_changed_prepared_pty_or_root_refuses_connect_without_fallback(self):
+        for case in (
+            "missing reply",
+            "wrong metadata PID",
+            "wrong list PID",
+            "disappeared PTY",
+            "current PTY already selected",
+            "wrong root project",
+            "child session",
+        ):
             with self.subTest(case=case):
-                fixture, broker, _, posts, wire_calls = self._first_terminal_fixture()
-                create = fixture.native.create
+                fixture, broker, _ = self._prepared_terminal_fixture()
 
-                def ambiguous(body):
-                    result = create(body)
+                def approve(**_):
                     if case == "missing reply":
-                        return None
-                    if case == "wrong get PID":
+                        fixture.native.on_request = lambda path: path != MINTED
+                    elif case == "wrong metadata PID":
                         fixture.metadata[MINTED]["pid"] += 1
-                    if case == "extra PTY":
-                        fixture.metadata[TERMINALS].append({"id": "pty_other"})
-                    if case == "non-null current":
+                    elif case == "wrong list PID":
+                        fixture.metadata[TERMINALS][0]["pid"] += 1
+                    elif case == "disappeared PTY":
+                        fixture.metadata[TERMINALS].clear()
+                    elif case == "current PTY already selected":
                         fixture.metadata[CURRENT] = {"ptyID": "pty_minted"}
-                    return result
+                    elif case == "wrong root project":
+                        fixture.metadata[ROOT]["projectID"] = "project_other"
+                    else:
+                        fixture.metadata[ROOT]["parentID"] = "ses_other"
+                    return b"CONNECT TERMINAL\n"
 
-                fixture.native.create = ambiguous
-                self._review_on_foreground(
-                    fixture,
-                    broker,
-                    lambda **_: b"CREATE AND CONNECT TERMINAL\n",
-                    creating=True,
-                )
-                self.assertIs(
-                    type(fixture.replies.get(timeout=2)), resident.ResidentTerminalError
-                )
+                self._review_on_foreground(fixture, broker, approve)
+                self.assertIsInstance(fixture.replies.get(timeout=2), ValueError)
                 self.assertEqual(fixture.peer_stream.recv(1), b"")
-                self.assertEqual(len(posts), 1)
-                self.assertEqual(wire_calls.count((b"POST", TERMINALS, True)), 1)
-                self.assertTrue(fixture.owner._terminal_claim.locked())
-                self.assertIsNone(broker.prepared.native_attempt)
+                self.assertTrue(fixture.witness._spent)
+                fixture.proc.start.assert_called_once()
+                fixture.proc.retire.assert_called_once()
+                self.assertFalse(fixture.owner._terminal_claim.locked())
+                self.assertIsNone(broker.prepared)
                 self.pty.connect.assert_not_called()
                 self.assertIs(
                     fixture.coordinator.drain_review().verdict,
                     worker.DrainReview.UNCONFIRMED,
                 )
-                self.assertIsNone(
-                    broker.prepared.pending_for_stop(
-                        owner=fixture.owner, coordinator=fixture.coordinator
-                    )
-                )
 
-    def test_verified_mint_without_an_attach_still_fences_normal_drain(self):
-        fixture, broker, _, posts, _ = self._first_terminal_fixture()
+    def test_prepared_terminal_without_an_attach_still_fences_normal_drain(self):
+        fixture, broker, _ = self._prepared_terminal_fixture()
         retire = fixture.proc.retire.side_effect
 
         def lose_original_document():
@@ -1146,48 +1120,59 @@ class PumpTests(ContextTestCase):
             return retire()
 
         fixture.proc.retire.side_effect = lose_original_document
-        self._review_on_foreground(
-            fixture, broker, lambda **_: b"CREATE AND CONNECT TERMINAL\n", creating=True
-        )
+        self._review_on_foreground(fixture, broker, lambda **_: b"CONNECT TERMINAL\n")
         self.assertIs(
             type(fixture.replies.get(timeout=2)), resident.ResidentTerminalError
         )
         self.assertEqual(fixture.peer_stream.recv(1), b"")
-        self.assertEqual(len(posts), 1)
+        self.assertEqual(fixture.native_requests, PREPARED_READS * 4)
         self.pty.connect.assert_not_called()
         self.assertIsNone(broker.prepared.native_attempt)
         self.assertTrue(fixture.owner._terminal_claim.locked())
         self.assertIs(
             fixture.coordinator.drain_review().verdict, worker.DrainReview.UNCONFIRMED
         )
+        self.assertIsNone(
+            broker.prepared.pending_for_stop(
+                owner=fixture.owner, coordinator=fixture.coordinator
+            )
+        )
 
-    def test_minted_terminal_refuses_peer_loss_after_metadata_or_during_bind(self):
-        for stage in ("metadata retirement", "foreground bind"):
+    def test_prepared_terminal_refuses_peer_loss_before_and_after_metadata_retirement(
+        self,
+    ):
+        for stage in ("final metadata read", "metadata retirement"):
             for loss in ("early bytes", "half close"):
                 with self.subTest(stage=stage, loss=loss):
-                    fixture, broker, _, posts, _ = self._first_terminal_fixture()
+                    fixture, broker, _ = self._prepared_terminal_fixture()
                     peer = fixture.peer_stream
-                    hook = (
-                        fixture.proc.retire
-                        if stage == "metadata retirement"
-                        else fixture.bind_first
-                    )
-                    original = hook.side_effect
+                    retire = fixture.proc.retire.side_effect
 
-                    def lose_peer(*args, **kwargs):
-                        result = original(*args, **kwargs)
+                    def lose_peer():
                         if loss == "early bytes":
                             peer.sendall(b"before upgrade")
                         else:
                             peer.shutdown(socket.SHUT_WR)
-                        return result
 
-                    hook.side_effect = lose_peer
+                    def finishing_read(path):
+                        if (
+                            path == ROOT
+                            and fixture.native_requests == PREPARED_READS * 4
+                        ):
+                            lose_peer()
+
+                    def retiring():
+                        confirmed = retire()
+                        lose_peer()
+                        return confirmed
+
+                    if stage == "final metadata read":
+                        fixture.native.on_request = finishing_read
+                    else:
+                        fixture.proc.retire.side_effect = retiring
+
                     self._review_on_foreground(
-                        fixture,
-                        broker,
-                        lambda **_: b"CREATE AND CONNECT TERMINAL\n",
-                        creating=True,
+                        fixture, broker, lambda **_: b"CONNECT TERMINAL\n"
                     )
                     self.assertIs(
                         type(fixture.replies.get(timeout=2)),
@@ -1197,10 +1182,8 @@ class PumpTests(ContextTestCase):
                         self.assertEqual(peer.recv(1), b"")
                     except ConnectionResetError:
                         self.assertEqual(loss, "early bytes")
-                    self.assertEqual(len(posts), 1)
-                    self.assertEqual(
-                        fixture.bind_first.call_count, int(stage == "foreground bind")
-                    )
+                    self.assertEqual(fixture.native_requests, PREPARED_READS * 4)
+                    fixture.proc.retire.assert_called_once()
                     self.assertIsNone(broker.prepared.native_attempt)
                     self.pty.connect.assert_not_called()
                     self.assertIs(
