@@ -157,6 +157,9 @@ class FixReviewDialog(ModalScreen):
             resource = base.resource
             hint = f"{RESOURCE_LABELS[resource]} target ({_TARGET_HINTS[resource]})"
             maximum = getattr(base, "maximum", None)
+            minimum = getattr(base, "minimum", None)
+            if type(minimum) is int and minimum > base.current:
+                hint += f" · above saved {_quantity(resource, minimum)}"
             if type(maximum) is int and maximum > base.current:
                 hint += f" · max {_quantity(resource, maximum)}"
             self.query_one("#fix-value-label", Label).update(hint)

@@ -3,7 +3,7 @@
 from dataclasses import replace
 import unittest
 
-from oc_box import resource_fix
+from oc_box import resource_fix, tui_resource_fix
 from oc_box.tui import PressureDemoBackend
 
 
@@ -146,4 +146,24 @@ class ResourceFixPlanTests(unittest.TestCase):
             resource_fix.command(swap, edited_swap),
             f"podman --remote=false update --memory={8 * gib} "
             f"--memory-swap={12 * gib} -- {swap.container_id}",
+        )
+
+    def test_permanent_preview_cannot_lower_a_higher_saved_limit(self):
+        stopped = self.items[-1]
+        stopped["configured_limits"]["memory_bytes"] = 17 * 1024**3 // 2
+        review = resource_fix.plan(stopped)
+        _, permanent = review.proposals
+        self.assertIsNone(resource_fix.edit(review, permanent, "8.25g"))
+        self.assertIsNone(resource_fix.edit(review, permanent, "8.5g"))
+        edited = resource_fix.edit(review, permanent, "8.75g")
+        self.assertTrue(resource_fix.valid_choice(review, edited))
+        self.assertTrue(resource_fix.command(review, edited).endswith("--memory 8960m"))
+
+    def test_pending_guidance_uses_all_retained_values(self):
+        intent = {"limits": {"cpus": 4500, "memory": 9 * 1024**3, "pids": 4608}}
+        workspace = self.items[-1]["workspace_id"]
+        error = tui_resource_fix._pending_stopped_error(workspace, intent)
+        self.assertIn(
+            f"oc-box reset --workspace {workspace} --pids-limit 4608 --cpus 4.5 --memory 9g",
+            str(error),
         )

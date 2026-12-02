@@ -52,6 +52,21 @@ class PendingFixError(FixError):
         self.args = (message,)
 
 
+def _pending_stopped_error(workspace_id, intent):
+    detail = workspace_reset.PENDING_MESSAGE
+    if intent is not None:
+        command = resource_fix.fixed_command(
+            workspace_id,
+            {
+                workspace_reset._ENGINE_LIMITS[name]: value
+                for name, value in intent["limits"].items()
+            },
+        )
+        if command is not None:
+            detail += "\nVerify it with: " + command
+    return PendingFixError(detail)
+
+
 def observe_stop_epoch(path, data):
     """Read the issuance epoch without creating or changing any control files."""
     try:
@@ -129,8 +144,9 @@ def _live(box, path, target, review, proposal):
     with monitor._budget(path) as admitted:
         if not admitted:
             raise FixError("busy")
-        if workspace_reset.pending(box, path, data) is not None:
-            raise PendingFixError(workspace_reset.PENDING_MESSAGE)
+        pending = workspace_reset.pending(box, path, data)
+        if pending is not None:
+            raise _pending_stopped_error(review.workspace_id, pending)
         if monitor.manual_update_pending(path, review.container_id, review.started_at):
             raise PendingFixError(LIVE_PENDING_MESSAGE)
         pressure = _read_pressure(path, review)
@@ -203,8 +219,9 @@ def _permanent(box, path, target, review, proposal):
         if type(saved) is not int or not minimum <= saved < proposal.target:
             raise FixError("stale")
     with _lifetime(path):
-        if workspace_reset.pending(box, path, data) is not None:
-            raise workspace_reset.PendingUpdateError()
+        pending = workspace_reset.pending(box, path, data)
+        if pending is not None:
+            raise _pending_stopped_error(review.workspace_id, pending)
         pressure = _read_pressure(path, review)
         if pressure is None or pressure["observed_at"] != review.observed_at:
             raise FixError("stale")
@@ -251,11 +268,11 @@ def apply(box, review, proposal, *, epoch):
     except FixError:
         raise
     except workspace_reset.PendingUpdateError:
-        command = resource_fix.command(review, proposal)
-        detail = workspace_reset.PENDING_MESSAGE
-        if command is not None:
-            detail += "\nVerify it with: " + command
-        raise PendingFixError(detail) from None
+        try:
+            pending = workspace_reset.pending(box, path, data)
+        except (OSError, ValueError, box.BoxError):
+            pending = None
+        raise _pending_stopped_error(review.workspace_id, pending) from None
     except actuator.ReserveError:
         raise FixError("reserve") from None
     except actuator.LimitError as exc:

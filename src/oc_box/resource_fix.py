@@ -63,6 +63,7 @@ class FixProposal:
     available: bool
     reason: str
     maximum: int | None = None
+    minimum: int | None = None
 
 
 @dataclass(frozen=True)
@@ -105,7 +106,7 @@ def _saved_limit(configured, resource):
             return None
         try:
             units = tui_limits._cpu_units(float(saved))
-            return units / 100 if units is not None else None
+            return (units + 99) // 100 if units is not None else None
         except (ValueError, TypeError, OverflowError):
             return None
     key = {"tasks": "pids", "memory": "memory_bytes", "swap": "swap_bytes"}[resource]
@@ -180,6 +181,7 @@ def _proposals(resources, configured, running):
                 permanent_reason
                 or "Apply and save a fixed limit on the stopped container. Its OS and private home are retained.",
                 _CAPS[resource],
+                saved if saved is not None and saved > limit else None,
             )
 
 
@@ -263,11 +265,14 @@ def _template(review, proposal):
 
 def _bounded(template, target):
     maximum = template.maximum if template.maximum is not None else template.target
+    minimum = template.minimum if template.minimum is not None else template.current
     return (
         type(template.current) is int
         and type(target) is int
         and type(maximum) is int
+        and type(minimum) is int
         and 0 <= template.current < target <= min(maximum, _CAPS[template.resource])
+        and target > minimum
         and (
             template.resource not in ("memory", "swap")
             or target % _MEMORY_ALIGNMENT == 0
@@ -295,11 +300,14 @@ def valid_choice(review, proposal):
 
 def text_value(proposal):
     """Render a typed target using the same units as the corresponding CLI."""
-    value = proposal.target
-    if proposal.resource == "cpu":
+    return _cli_value(proposal.resource, proposal.target)
+
+
+def _cli_value(resource, value):
+    if resource == "cpu":
         whole, fraction = divmod(value, 1000)
         return f"{whole}.{fraction:03d}".rstrip("0").rstrip(".")
-    if proposal.resource in ("memory", "swap"):
+    if resource in ("memory", "swap"):
         for suffix, unit in (("g", 1024**3), ("m", 1024**2), ("k", 1024)):
             if value and value % unit == 0:
                 return f"{value // unit}{suffix}"
@@ -321,6 +329,27 @@ def edit(review, proposal, text):
     return replace(template, target=target) if _bounded(template, target) else None
 
 
+def fixed_command(workspace, limits):
+    """Render a stopped-limit command from verified, typed resource values."""
+    if (
+        not isinstance(workspace, str)
+        or not re.fullmatch(r"[a-f0-9]{32}", workspace)
+        or not isinstance(limits, dict)
+        or not limits
+        or limits.keys() - _CAPS.keys()
+        or any(
+            type(value) is not int or not 0 <= value <= _CAPS[key]
+            for key, value in limits.items()
+        )
+    ):
+        return None
+    args = ["oc-box", "reset", "--workspace", workspace]
+    for kind, flag in _RESET_FLAGS.items():
+        if kind in limits:
+            args.extend((flag, _cli_value(kind, limits[kind])))
+    return shlex.join(args)
+
+
 def command(review, proposal):
     """Describe the corresponding command; this function never runs it."""
     template = _template(review, proposal)
@@ -336,16 +365,7 @@ def command(review, proposal):
     if proposal.kind == "permanent":
         if not template.available and template.reason != _STOP_FIRST:
             return None
-        return shlex.join(
-            (
-                "oc-box",
-                "reset",
-                "--workspace",
-                review.workspace_id,
-                _RESET_FLAGS[name],
-                text_value(proposal),
-            )
-        )
+        return fixed_command(review.workspace_id, {name: proposal.target})
     if not valid_choice(review, proposal):
         return None
     target = proposal.target
