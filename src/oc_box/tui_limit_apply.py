@@ -180,8 +180,8 @@ def _engine(box, deadline):
         yield engine, scope
 
 
-def _registration(box, target):
-    record = tui_storage.read_workspace_action(box, target.workspace)
+def _workspace_record(box, workspace):
+    record = tui_storage.read_workspace_action(box, workspace)
     _require(
         record.project_condition == "present"
         and record.data.get("ready") is True
@@ -189,6 +189,11 @@ def _registration(box, target):
         and not entrypoint_migration.in_progress(record.data),
         "stale",
     )
+    return record
+
+
+def _registration(box, target):
+    record = _workspace_record(box, target.workspace)
     guard = runtime_safeguard.load(box, record.row.record_path)
     if guard is not None:
         _require(
@@ -213,11 +218,14 @@ def _serialize(record):
 
 
 @contextmanager
-def _admission(record):
-    if opencode_compat.major(record.data.get("opencode_version", "1.0.0")) != 2:
+def _admission(record, *, include_v1_control=False):
+    path = record.row.record_path
+    version = record.data.get("opencode_version", "1.0.0")
+    if opencode_compat.major(version) != 2 and not (
+        include_v1_control and os.path.lexists(path.with_name("control"))
+    ):
         yield lambda: None
         return
-    path = record.row.record_path
     try:
         token, uncertain = workspace_control.disposal_observation(path)
         _require(not uncertain, "busy")
@@ -267,6 +275,7 @@ class _Live:
     cpu: tuple | None
     memory: int | None
     swap: int | None
+    tasks: int | None = None
 
     def cpu_units(self):
         if self.cpu is None:
@@ -275,7 +284,7 @@ class _Live:
         return tui_limits._cpu_units(quota / period)
 
 
-def _cgroup(pid, path, ident):
+def _cgroup(pid, path, ident, *, tasks=False):
     _require(
         type(path) is str
         and path.startswith("/")
@@ -323,6 +332,7 @@ def _cgroup(pid, path, ident):
             cpu,
             _ceiling(directory, "memory.max"),
             _ceiling(directory, "memory.swap.max"),
+            _ceiling(directory, "pids.max") if tasks else None,
         )
         recheck()
         return result
@@ -365,19 +375,20 @@ def _configured_limits(live, limits):
     return cpu, tui_limits._memory_bytes(memory), combined
 
 
-def _snapshot(engine, box, record, target):
-    data = record.data
+def _owned_container(engine, record):
     info = _check(
         "container-inspect", engine.inspect, "container", record.row.container
     )
     _require(
-        info["Id"] == target.container
-        and info["Name"] == record.row.container
-        and info["Config"]["Labels"][status_report.LABEL] == target.workspace
-        and entrypoint_migration.running_replacement(info)
-        and info["State"]["StartedAt"] == target.started_at,
+        info["Name"] == record.row.container
+        and info["Config"]["Labels"][status_report.LABEL] == record.row.workspace_id,
         "stale",
     )
+    return info
+
+
+def _owned_volume(engine, box, record, info):
+    data = record.data
     mounts = info["Mounts"]
     project, home = box.container_project(data), data["home"]
     project_mounts, home_mounts = (
@@ -397,12 +408,24 @@ def _snapshot(engine, box, record, target):
     _require(
         volume["Name"] == record.row.home_volume
         and volume["Driver"] == "local"
-        and volume["Labels"][status_report.LABEL] == target.workspace
+        and volume["Labels"][status_report.LABEL] == record.row.workspace_id
         and type(volume["Mountpoint"]) is str
         and volume["Mountpoint"].startswith("/")
         and volume["Mountpoint"] == home_mounts[0].get("Source"),
         "stale",
     )
+    return volume
+
+
+def _snapshot(engine, box, record, target):
+    info = _owned_container(engine, record)
+    _require(
+        info["Id"] == target.container
+        and entrypoint_migration.running_replacement(info)
+        and info["State"]["StartedAt"] == target.started_at,
+        "stale",
+    )
+    _owned_volume(engine, box, record, info)
     state = info["State"]
     live = _check(
         "cgroup-access",
