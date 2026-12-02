@@ -44,6 +44,7 @@ class TerminalWireTests(unittest.TestCase):
         error = supervisor.prepared.PreparedProfileError
         records = (
             wire.TerminalPin(_ROOT),
+            wire.TerminalCreate(_ROOT),
             wire.TerminalBind("pty_fixture", 7),
             wire.TerminalExit("pty_fixture", 7),
         )
@@ -71,6 +72,29 @@ class TerminalWireTests(unittest.TestCase):
             with self.assertRaises(error):
                 wire.terminal_frame(record, _SEAL, 4)
 
+    def test_create_result_is_bound_to_the_exact_request_and_sequence(self):
+        error = supervisor.prepared.PreparedProfileError
+        request = wire.terminal_frame(wire.TerminalCreate(_ROOT), _SEAL, 4)
+        other = wire.terminal_frame(wire.TerminalCreate("ses_other"), _SEAL, 4)
+        wrong_kind = wire.terminal_frame(wire.TerminalPin(_ROOT), _SEAL, 4)
+        for outcome in (None, wire.TerminalBind("pty_fixture", 47)):
+            reply = wire.terminal_create_result(request, _SEAL, 4, outcome)
+            self.assertEqual(len(reply), wire.TERMINAL_CREATE_RESULT_SIZE)
+            self.assertEqual(
+                wire.parse_terminal_create_result(reply, request, _SEAL, 4), outcome
+            )
+            for frame, ask, seal, sequence in (
+                (reply, other, _SEAL, 4),
+                (reply, wrong_kind, _SEAL, 4),
+                (reply, request, b"x" * 16, 4),
+                (reply, request, _SEAL, 5),
+                (reply[:-1], request, _SEAL, 4),
+                (reply + b"\0", request, _SEAL, 4),
+                (reply[:-1] + b"X", request, _SEAL, 4),
+            ):
+                with self.assertRaises(error):
+                    wire.parse_terminal_create_result(frame, ask, seal, sequence)
+
     def exchange(self, case):
         outcomes = Queue()
         proof = Mock()
@@ -81,28 +105,87 @@ class TerminalWireTests(unittest.TestCase):
         selected = terminal.NativeTerminal(identity, _ROOT, "pty_fixture", _DIR, 47)
         scope = SimpleNamespace(native_send_review=review, cwd=_DIR)
         pinned = False
+        stopped = False
+        posts = []
+        prepair = case.startswith("prepair-")
+        route_base = f"/api/experimental/session/{_ROOT}/terminal"
+        detail = f"/api/session/{_ROOT}"
+        row = {
+            "id": selected.pty_id,
+            "sessionID": _ROOT,
+            "cwd": _DIR,
+            "pid": 48 if case == "foreign-bind" else selected.pty_pid,
+            "status": "running",
+        }
 
-        def native(method, route, *, deadline, max_body):
-            nonlocal pinned
-            self.assertEqual((method, max_body), ("GET", 8192))
-            self.assertEqual(route, f"/api/experimental/session/{_ROOT}/terminal")
+        def native(method, route, data=None, *, deadline, max_body=8192):
+            nonlocal pinned, stopped
+            self.assertEqual(max_body, 8192)
+            if method == "POST":
+                self.assertTrue(prepair)
+                self.assertEqual(route, route_base)
+                self.assertEqual(
+                    data,
+                    {
+                        "args": [],
+                        "cwd": _DIR,
+                        "title": "Terminal",
+                        "env": {},
+                        "size": {"cols": 80, "rows": 24},
+                    },
+                )
+                posts.append(data)
+                self.assertEqual(len(posts), 1)
+                if case == "prepair-lost-reply":
+                    raise OSError
+                return {"data": row}
+            self.assertEqual(method, "GET")
+            if route == detail:
+                return {
+                    "data": {
+                        "id": _ROOT,
+                        "projectID": "project",
+                        "location": {
+                            "directory": "/different"
+                            if case == "prepair-root"
+                            else _DIR
+                        },
+                        "time": {"created": 1, "updated": 2},
+                    }
+                }
+            if route == "/api/session/active":
+                return {"data": {_ROOT: "running"} if case == "prepair-busy" else {}}
+            if route == "/api/experimental/job":
+                return {"data": []}
+            if route == detail + "/inbox":
+                return {"data": [{}] if case == "prepair-inbox" else []}
+            if route == route_base + "/read":
+                if case == "prepair-stop" and not posts:
+                    stopped = True
+                return {"data": None}
+            if route == "/api/experimental/persistent-pty/" + selected.pty_id:
+                return {"data": {**row, "pid": 48} if case == "prepair-pid" else row}
+            self.assertEqual(route, route_base)
             if not pinned:
                 pinned = True
                 return {"data": []}
-            row = {
-                "id": selected.pty_id,
-                "sessionID": _ROOT,
-                "cwd": _DIR,
-                "pid": 48 if case == "foreign-bind" else selected.pty_pid,
-                "status": "running",
-            }
+            if prepair and not posts:
+                return {"data": [row] if case == "prepair-existing" else []}
             if case == "extra-task":
                 proof.capture.side_effect = supervisor.prepared.PreparedProfileError()
             return {
                 "data": [row, {**row, "id": "pty_other"}]
-                if case == "competing"
+                if case in ("competing", "prepair-competing")
                 else [row]
             }
+
+        def quiet(candidate, endpoint, store, *, fenced, deadline, during, _retain):
+            self.assertIs(candidate, identity)
+            self.assertIs(fenced(identity, deadline), identity)
+            during(native)
+            db = Mock()
+            db.execute.return_value.fetchone.return_value = (1,)
+            return supervisor.history._DataVersion(db)
 
         with ExitStack() as stack:
             if not hasattr(drain, "_NativeTerminalExit"):
@@ -133,6 +216,12 @@ class TerminalWireTests(unittest.TestCase):
                     state = supervisor._Supervisor(authority, scope)
                     state.child, state.native = object(), 27
                     state.entry = Mock(verified=True)
+                    state._live_history_source = lambda: (
+                        identity,
+                        Path("/synthetic/data"),
+                        None,
+                        lambda candidate, until: identity,
+                    )
                     try:
                         outcomes.put(state._history_request("synthetic"))
                     except Exception as error:
@@ -152,9 +241,15 @@ class TerminalWireTests(unittest.TestCase):
             launch.owner, launch._identity = owner, identity
             launch._workspace_only = launch._send_only_chat = True
             launch.outcome = None
+            launch.allocation = launch.pair = launch.transport = launch.state = None
+            launch.sockets = launch.browser = launch._terminal_broker = None
+            launch._first_terminal_review = _ROOT
             custody._held = SimpleNamespace(
                 _owner=SimpleNamespace(
-                    _prepared_owner=owner, _path=Path("/synthetic/registry")
+                    _prepared_owner=owner,
+                    _path=Path("/synthetic/registry"),
+                    _managed_gateway=None,
+                    _reviewed_gateway=None,
                 ),
                 _scope=scope,
             )
@@ -170,12 +265,18 @@ class TerminalWireTests(unittest.TestCase):
             custody._history_attempted = custody._restore_attempted = (
                 custody._retirement_attempted
             ) = False
-            custody._terminal_uncertain = False
+            custody._terminal_create_attempted = custody._terminal_uncertain = False
             custody._native_send_granted = review
             custody._on_owner_thread = Mock(return_value=True)
             custody._check_outer = custody._check_handles = Mock()
             custody._wait = Mock(return_value=None)
             gated = False
+
+            def live(*args, **kwargs):
+                if stopped:
+                    raise carrier.host.CustodyError()
+
+            custody._run.check_live_borrow.side_effect = live
 
             @contextmanager
             def admission(*args, **kwargs):
@@ -191,6 +292,7 @@ class TerminalWireTests(unittest.TestCase):
                 (supervisor, "_child_alive", Mock()),
                 (supervisor.resident, "_no_system_config", Mock()),
                 (supervisor.history, "_exact_native", Mock()),
+                (supervisor.history, "observe_quiet", quiet),
                 (
                     supervisor.history.native,
                     "endpoint_request",
@@ -213,6 +315,17 @@ class TerminalWireTests(unittest.TestCase):
                 ),
             ):
                 stack.enter_context(patch.object(source, name, value))
+            if prepair and case != "prepair-unqualified":
+                observation = (
+                    Mock(side_effect=(identity, None))
+                    if case == "prepair-proof-lost"
+                    else Mock(return_value=identity)
+                )
+                stack.enter_context(
+                    patch.object(
+                        supervisor, "_qualify_terminal_creator_exclusion", observation
+                    )
+                )
             worker = Thread(target=serve, daemon=True)
             worker.start()
             try:
@@ -222,8 +335,83 @@ class TerminalWireTests(unittest.TestCase):
                     writer.close()
                     self.assertIsInstance(outcomes.get(timeout=3), ValueError)
                     return
-                pin = custody.pin_first_terminal(launch, _ROOT, deadline=deadline())
-                self.assertIsNotNone(pin)
+                if prepair:
+                    if case == "prepair-no-review":
+                        launch._first_terminal_review = None
+                    if case == "prepair-allocated":
+                        launch.allocation = object()
+                    if case == "prepair-before-bind":
+                        exchange = custody._terminal_exchange
+
+                        def interrupt_before_bind(launch, record, **kwargs):
+                            if type(record) is wire.TerminalBind:
+                                raise KeyboardInterrupt
+                            return exchange(launch, record, **kwargs)
+
+                        custody._terminal_exchange = interrupt_before_bind
+                    binding = custody.prepare_first_terminal(
+                        launch, _ROOT, deadline=deadline()
+                    )
+                    self.assertIsNone(
+                        custody.prepare_first_terminal(
+                            launch, _ROOT, deadline=deadline()
+                        )
+                    )
+                    if case in ("prepair-complete", "prepair-replay"):
+                        self.assertIs(type(binding), carrier._TerminalBinding)
+                        self.assertIs(type(binding.created), terminal.NativeTerminal)
+                        self.assertTrue(
+                            terminal._same_terminal(selected, binding.created)
+                        )
+                        self.assertFalse(custody._terminal_uncertain)
+                        self.assertEqual(len(posts), 1)
+                        proof.capture.assert_called_once()
+                        selected = binding.created
+                        if case == "prepair-replay":
+                            os.write(
+                                host_out,
+                                wire.terminal_frame(
+                                    wire.TerminalCreate(_ROOT),
+                                    _SEAL,
+                                    custody._sequence + 1,
+                                ),
+                            )
+                            self.assertIsInstance(outcomes.get(timeout=3), ValueError)
+                            self.assertEqual(len(posts), 1)
+                            return
+                    else:
+                        self.assertIsNone(binding)
+                        uncertain = case in (
+                            "prepair-stop",
+                            "prepair-lost-reply",
+                            "prepair-competing",
+                            "prepair-pid",
+                            "prepair-before-bind",
+                        )
+                        self.assertEqual(custody._terminal_uncertain, uncertain)
+                        self.assertEqual(
+                            len(posts), int(uncertain and case != "prepair-stop")
+                        )
+                        proof.capture.assert_not_called()
+                        if case in (
+                            "prepair-lost-reply",
+                            "prepair-competing",
+                            "prepair-pid",
+                        ):
+                            self.assertIsInstance(
+                                outcomes.get(timeout=3), (ValueError, OSError)
+                            )
+                        elif case != "prepair-stop":
+                            os.write(host_out, wire.SETTLE + _SEAL)
+                            result = outcomes.get(timeout=3)
+                            if case == "prepair-before-bind":
+                                self.assertIsInstance(result, ValueError)
+                            else:
+                                self.assertIsNone(result)
+                        return
+                else:
+                    pin = custody.pin_first_terminal(launch, _ROOT, deadline=deadline())
+                    self.assertIsNotNone(pin)
                 if case == "duplicate":
                     with self.assertRaises(carrier.host.CustodyError):
                         custody._terminal_exchange(
@@ -232,7 +420,7 @@ class TerminalWireTests(unittest.TestCase):
                     self.assertTrue(custody._terminal_uncertain)
                     self.assertIsInstance(outcomes.get(timeout=3), ValueError)
                     return
-                if case != "unused":
+                if case != "unused" and not prepair:
                     binding = custody.bind_first_terminal(
                         pin, selected, deadline=deadline()
                     )
@@ -243,7 +431,7 @@ class TerminalWireTests(unittest.TestCase):
                         return
                     self.assertIsNotNone(binding)
                     proof.capture.assert_called_once()
-                if case == "complete":
+                if case in ("complete", "prepair-complete"):
                     attempt = terminal.NativeAttempt(
                         selected, "private-attachment", "project"
                     )
@@ -266,7 +454,7 @@ class TerminalWireTests(unittest.TestCase):
                     )
                 os.write(host_out, wire.SETTLE + _SEAL)
                 outcome = outcomes.get(timeout=3)
-                if case == "complete":
+                if case in ("complete", "prepair-complete"):
                     self.assertIs(outcome, proof)
                     self.assertEqual(
                         proof.observe_normal_exit.call_args.args,
@@ -293,6 +481,27 @@ class TerminalWireTests(unittest.TestCase):
             "extra-task",
             "duplicate",
             "partial",
+        ):
+            with self.subTest(case=case):
+                self.exchange(case)
+
+    def test_pre_pair_review_and_guest_exclusion_over_original_pipes(self):
+        for case in (
+            "prepair-unqualified",
+            "prepair-complete",
+            "prepair-replay",
+            "prepair-proof-lost",
+            "prepair-no-review",
+            "prepair-allocated",
+            "prepair-root",
+            "prepair-busy",
+            "prepair-inbox",
+            "prepair-existing",
+            "prepair-stop",
+            "prepair-lost-reply",
+            "prepair-competing",
+            "prepair-pid",
+            "prepair-before-bind",
         ):
             with self.subTest(case=case):
                 self.exchange(case)

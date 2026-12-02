@@ -34,8 +34,13 @@ TERMINAL_PIN = b"\xc1OGA\x01"
 TERMINAL_BIND = b"\xc2OGA\x01"
 TERMINAL_EXIT = b"\xc3OGA\x01"
 TERMINAL_ACK = b"\xc4OGA\x01"
+TERMINAL_CREATE = b"\xc5OGA\x01"
+TERMINAL_CREATE_RESULT = b"\xc6OGA\x01"
 TERMINAL_SIZE = 384
 TERMINAL_ACK_SIZE = len(TERMINAL_ACK) + SEAL_SIZE + 32
+TERMINAL_CREATE_RESULT_SIZE = (
+    len(TERMINAL_CREATE_RESULT) + SEAL_SIZE + 32 + TERMINAL_SIZE
+)
 TERMINAL_SECONDS = 5
 TREE_SECONDS = 5
 TREE_ROOT_SIZE = 128
@@ -65,6 +70,11 @@ class TerminalPin:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class TerminalCreate:
+    root: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class TerminalBind:
     pty: str
     pid: int
@@ -78,6 +88,7 @@ class TerminalExit:
 
 _TERMINAL_TYPES = {
     TERMINAL_PIN: TerminalPin,
+    TERMINAL_CREATE: TerminalCreate,
     TERMINAL_BIND: TerminalBind,
     TERMINAL_EXIT: TerminalExit,
 }
@@ -91,12 +102,13 @@ def terminal_frame(record, seal, sequence):
         and 1 <= sequence <= MAX_SEQUENCE
     )
     kind = type(record)
-    if kind is TerminalPin:
+    if kind in (TerminalPin, TerminalCreate):
         _require(
             type(record.root) is str
             and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", record.root)
         )
-        tag, values = TERMINAL_PIN, (record.root,)
+        tag = TERMINAL_PIN if kind is TerminalPin else TERMINAL_CREATE
+        values = (record.root,)
     else:
         _require(
             kind in (TerminalBind, TerminalExit)
@@ -133,6 +145,35 @@ def terminal_ack(seal, frame):
     _require(type(seal) is bytes and len(seal) == SEAL_SIZE)
     _require(type(frame) is bytes and len(frame) == TERMINAL_SIZE)
     return TERMINAL_ACK + seal + hashlib.sha256(frame).digest()
+
+
+def _terminal_create_prefix(request, seal, sequence):
+    _require(type(parse_terminal_frame(request, seal, sequence)) is TerminalCreate)
+    return TERMINAL_CREATE_RESULT + seal + hashlib.sha256(request).digest()
+
+
+def terminal_create_result(request, seal, sequence, created):
+    """Report a checked PTY or a positive refusal before dispatch."""
+    prefix = _terminal_create_prefix(request, seal, sequence)
+    if created is None:
+        return prefix + bytes(TERMINAL_SIZE)
+    _require(type(created) is TerminalBind)
+    return prefix + terminal_frame(created, seal, sequence)
+
+
+def parse_terminal_create_result(frame, request, seal, sequence):
+    prefix = _terminal_create_prefix(request, seal, sequence)
+    _require(
+        type(frame) is bytes
+        and len(frame) == TERMINAL_CREATE_RESULT_SIZE
+        and frame.startswith(prefix)
+    )
+    body = frame[len(prefix) :]
+    if body == bytes(TERMINAL_SIZE):
+        return None
+    created = parse_terminal_frame(body, seal, sequence)
+    _require(type(created) is TerminalBind)
+    return created
 
 
 class TreePathKind(Enum):

@@ -35,9 +35,9 @@ else:
     from web_guest_worker_drain import _PendingTerminal
 
 
-_PAYLOAD_SHA256 = "6f222dbf8ec2de5bdd341f650c53f81c2344d25072d8594df8d8539945f19fd6"
+_PAYLOAD_SHA256 = "e36c4e72b37289f1240f030761ecdb0e2191cbbff0e224c9ee56c17a539de2ee"
 _FIXTURE_PAYLOAD_SHA256 = (
-    "973c30d9e3ce170e7c82a5c017e15912dc904097fb32a134aecd086936193a35"
+    "e21d710f596e94ddab36179f0c1a34d276249f037f1a2560383c3d24d66e8d5d"
 )
 _PACKED_LOADER = """\
 def _prepared_code():
@@ -379,6 +379,7 @@ class Custody(host.ResidentExecCustody):
         self._checked = None
         self._workspace_receipt = None
         self._first_terminal = None
+        self._terminal_create_attempted = False
         self._terminal_uncertain = False
         super().__init__(
             child,
@@ -504,15 +505,55 @@ class Custody(host.ResidentExecCustody):
         self._ready_until = deadline
         return super().ready(deadline=deadline)
 
-    def _terminal_exchange(self, foreground, record, *, deadline, pending=None):
+    def _terminal_prepair(self, foreground, root):
+        _require(
+            type(root) is str
+            and root == self._native_send_granted.root
+            and foreground._first_terminal_review == root
+            and foreground.allocation is None
+            and foreground.pair is None
+            and foreground.transport is None
+            and foreground.state is None
+            and foreground.sockets is None
+            and foreground.browser is None
+            and foreground._terminal_broker is None
+            and self._held._owner._managed_gateway is None
+            and self._held._owner._reviewed_gateway is None
+        )
+
+    def _terminal_exchange(
+        self, foreground, record, *, deadline, pending=None, prepair_root=None
+    ):
         if __package__:
             from .web_manager_foreground import _ForegroundLaunch
         else:
             from web_manager_foreground import _ForegroundLaunch
 
+        kind = type(record)
+        first = self._first_terminal
+        pending_bind = (
+            prepair_root is not None
+            and kind is prepared_wire.TerminalBind
+            and self._terminal_create_attempted
+            and type(first) is _TerminalBinding
+            and first.pin.foreground is foreground
+            and first.pin.root == prepair_root
+            and (record.pty, record.pid)
+            == (first.created.pty_id, first.created.pty_pid)
+        )
         _require(
             self._on_owner_thread()
-            and not self._terminal_uncertain
+            and (not self._terminal_uncertain or pending_bind)
+            and (
+                kind is not prepared_wire.TerminalCreate
+                or (
+                    prepair_root == record.root
+                    and self._terminal_create_attempted
+                    and type(first) is _TerminalPin
+                    and first.foreground is foreground
+                    and first.root == record.root
+                )
+            )
             and not (
                 self._history_attempted
                 or self._restore_attempted
@@ -541,6 +582,8 @@ class Custody(host.ResidentExecCustody):
 
         def recheck():
             _require(retained._resident_launch is foreground)
+            if prepair_root is not None:
+                self._terminal_prepair(foreground, prepair_root)
             if pending is None:
                 _require(
                     foreground.outcome is None and foreground.owner._control_withheld()
@@ -590,12 +633,66 @@ class Custody(host.ResidentExecCustody):
         _require(self._read_history(len(query), deadline) == query)
         with admitted():
             self._write_grant(sequence, authority.SETTLING, deadline)
-        _require(
-            self._read_history(prepared_wire.TERMINAL_ACK_SIZE, deadline)
-            == prepared_wire.terminal_ack(self._seal, frame)
-        )
+        created = None
+        if kind is prepared_wire.TerminalCreate:
+            result = self._read_history(
+                prepared_wire.TERMINAL_CREATE_RESULT_SIZE, deadline
+            )
+            created = prepared_wire.parse_terminal_create_result(
+                result, frame, self._seal, sequence
+            )
+        else:
+            _require(
+                self._read_history(prepared_wire.TERMINAL_ACK_SIZE, deadline)
+                == prepared_wire.terminal_ack(self._seal, frame)
+            )
         checkpoint()
-        self._terminal_uncertain = False
+        # A successful CREATE still needs the original guest's BIND/capture.
+        # Keep the fence even if the foreground is interrupted between stages.
+        self._terminal_uncertain = created is not None
+        return created
+
+    def prepare_first_terminal(
+        self, foreground, root, *, deadline
+    ) -> _TerminalBinding | None:
+        """One reviewed pre-pair create on the original authenticated pipes."""
+        if __package__:
+            from .web_manager_resident_terminal import NativeTerminal
+        else:
+            from web_manager_resident_terminal import NativeTerminal
+
+        try:
+            _require(
+                self._on_owner_thread()
+                and not self._terminal_create_attempted
+                and self._first_terminal is None
+                and not self._terminal_uncertain
+            )
+            self._terminal_prepair(foreground, root)
+            self._terminal_create_attempted = True
+            options = {"deadline": deadline, "prepair_root": root}
+            pin = _TerminalPin(foreground, root)
+            self._terminal_exchange(
+                foreground, prepared_wire.TerminalPin(root), **options
+            )
+            self._first_terminal = pin
+            created = self._terminal_exchange(
+                foreground, prepared_wire.TerminalCreate(root), **options
+            )
+            if created is None:
+                return None
+            exact = NativeTerminal(
+                self._ready.identity,
+                root,
+                created.pty,
+                self._held._scope.cwd,
+                created.pid,
+            )
+            binding = self._first_terminal = _TerminalBinding(pin, exact)
+            self._terminal_exchange(foreground, created, **options)
+            return binding
+        except (KeyboardInterrupt, Exception):
+            return None
 
     def pin_first_terminal(self, foreground, root, *, deadline):
         """Foreground baseline pin before browser invitation; grants no create."""
@@ -621,6 +718,7 @@ class Custody(host.ResidentExecCustody):
 
         if not (
             self._on_owner_thread()
+            and not self._terminal_create_attempted
             and type(pin) is _TerminalPin
             and pin is self._first_terminal
         ):

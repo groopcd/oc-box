@@ -429,6 +429,36 @@ def _write_history_body(authority, payload, deadline, *, current=None):
         pending = pending[sent:]
 
 
+def _qualify_terminal_creator_exclusion(_owner, _identity, _root, _cwd, _deadline):
+    """Return the exact native identity only with continuous creator exclusion.
+
+    The pinned stock create is unconditional. Loopback authentication, a
+    process census and an empty native inventory are earlier observations,
+    not exclusion of other native creators at that write. No prepared
+    runtime currently establishes the required exclusion through dispatch.
+    """
+    return None
+
+
+def _native_terminal_data(value):
+    _require(type(value) is dict and value.keys() == {"data"})
+    return value["data"]
+
+
+def _native_terminal_record(row, root, cwd):
+    _require(
+        type(row) is dict
+        and type(pty := row.get("id")) is str
+        and re.fullmatch(r"pty[A-Za-z0-9_-]{1,200}", pty) is not None
+        and row.get("sessionID") == root
+        and row.get("cwd") == cwd
+        and type(pid := row.get("pid")) is int
+        and 1 < pid <= 2**31 - 1
+        and row.get("status") == "running"
+    )
+    return prepared_wire.TerminalBind(pty, pid)
+
+
 class _Supervisor(resident._Supervisor):
     def __init__(self, authority, scope, *, fixture=False):
         super().__init__(authority)
@@ -743,18 +773,170 @@ class _Supervisor(resident._Supervisor):
         current()
         _require(os.write(tx[0], end) == len(end))
 
+    def _first_terminal_create(self, password, root, deadline):
+        authority, scope = self.authority, self._scope
+        identity, directory = authority._identity, scope.cwd
+        endpoint = {"url": identity.url, "password": password}
+        session = f"/api/session/{root}"
+        route = f"/api/experimental/session/{root}/terminal"
+
+        def qualified():
+            return (
+                _qualify_terminal_creator_exclusion(
+                    self, identity, root, directory, deadline
+                )
+                is identity
+            )
+
+        def current():
+            _require(
+                identity is authority._identity
+                and self._scope is scope
+                and self.entry.verified
+                and self.entry._outer_live(deadline, quiet=True)
+                and not authority._events(deadline)
+            )
+            _child_alive(self.child, identity.pid, deadline)
+            resident._no_system_config()
+
+        def root_project(read):
+            row = _native_terminal_data(read("GET", session, deadline=deadline))
+            _require(
+                type(row) is dict
+                and row.get("id") == root
+                and "parentID" not in row
+                and "subpath" not in row
+                and row.get("location") == {"directory": directory}
+                and type(project := row.get("projectID")) is str
+                and _PROJECT_ID.fullmatch(project) is not None
+                and type(times := row.get("time")) is dict
+                and "archived" not in times
+                and all(
+                    type(times.get(key)) in (int, float)
+                    and 0 <= times[key] <= 2**53 - 1
+                    for key in ("created", "updated")
+                )
+            )
+            return project
+
+        current()
+        project = quiet = None
+        with ExitStack() as observed:
+            if qualified():
+                try:
+                    same, store, _, fenced = self._live_history_source()
+                    _require(same is identity)
+
+                    def check_empty(read):
+                        nonlocal project
+                        history.native.history_source_quiet(
+                            read, deadline=deadline, exact=True
+                        )
+                        project = root_project(read)
+                        for path, empty in (
+                            (session + "/inbox", []),
+                            (route, []),
+                            (route + "/read", None),
+                        ):
+                            _require(
+                                _native_terminal_data(
+                                    read("GET", path, deadline=deadline)
+                                )
+                                == empty
+                            )
+
+                    quiet = history.observe_quiet(
+                        identity,
+                        endpoint,
+                        store,
+                        fenced=fenced,
+                        deadline=deadline,
+                        during=check_empty,
+                        _retain=observed,
+                    )
+                except Exception:
+                    pass  # All native work so far was read-only.
+
+            # Keep the final host stop-intent check after the guest's reads.
+            # A matching grant cannot replace guest-local creator exclusion.
+            grant = object()
+            _require(authority._ask(SETTLING, grant, deadline) is grant)
+            current()
+            if (
+                type(quiet) is not history._DataVersion
+                or project is None
+                or not qualified()
+            ):
+                return None
+            quiet(deadline)
+            _require(fenced(identity, deadline) is identity)
+            request = history.native.endpoint_request(endpoint)
+
+            def read(method, path, *, deadline):
+                current()
+                value = request(method, path, deadline=deadline, max_body=8192)
+                current()
+                return value
+
+            current()
+            # There is no replay or refusal result once the POST may have
+            # reached native. Any later exception retains the original owner.
+            _require(qualified())
+            created = _native_terminal_record(
+                _native_terminal_data(
+                    request(
+                        "POST",
+                        route,
+                        {
+                            "args": [],
+                            "cwd": directory,
+                            "title": "Terminal",
+                            "env": {},
+                            "size": {"cols": 80, "rows": 24},
+                        },
+                        deadline=deadline,
+                        max_body=8192,
+                    )
+                ),
+                root,
+                directory,
+            )
+            current()
+            history._exact_native(identity, read, deadline)
+            table = _native_terminal_data(read("GET", route, deadline=deadline))
+            detail = _native_terminal_data(
+                read(
+                    "GET",
+                    "/api/experimental/persistent-pty/" + created.pty,
+                    deadline=deadline,
+                )
+            )
+            _require(
+                type(table) is list
+                and len(table) == 1
+                and _native_terminal_record(table[0], root, directory) == created
+                and _native_terminal_record(detail, root, directory) == created
+                and _native_terminal_data(
+                    read("GET", route + "/read", deadline=deadline)
+                )
+                is None
+                and root_project(read) == project
+            )
+            current()
+            return created
+
     def _history_request(self, password):
         authority = self.authority
         seal, identity = authority._seal, authority._identity
-        terminal = bound = None
-        exited = False
+        terminal = created = bound = None
+        create_attempted = exited = False
         while True:
             authority.wait_for_retirement()
             deadline = monotonic() + prepared_wire.TERMINAL_SECONDS
             prefix = os.read(authority._rx[0], 1)
             if prefix == prepared_wire.SETTLE[:1]:
                 # An unused pin has no effect on the strict legacy census.
-                _require(bound is None or exited)
+                _require((created is None and bound is None) or exited)
                 return terminal if exited else None
             _require(
                 not self._fixture
@@ -764,6 +946,7 @@ class _Supervisor(resident._Supervisor):
                 and prefix
                 in (
                     prepared_wire.TERMINAL_PIN[:1],
+                    prepared_wire.TERMINAL_CREATE[:1],
                     prepared_wire.TERMINAL_BIND[:1],
                     prepared_wire.TERMINAL_EXIT[:1],
                 )
@@ -775,8 +958,27 @@ class _Supervisor(resident._Supervisor):
             kind = type(record)
             if kind is prepared_wire.TerminalPin:
                 _require(terminal is None and record.root == review.root)
+            elif kind is prepared_wire.TerminalCreate:
+                _require(
+                    terminal is not None
+                    and bound is None
+                    and not create_attempted
+                    and record.root == review.root
+                )
+                create_attempted = True
+                created = self._first_terminal_create(password, review.root, deadline)
+                result = prepared_wire.terminal_create_result(
+                    frame, seal, authority._sequence, created
+                )
+                _require(not authority._events(deadline))
+                _require(os.write(authority._tx[0], result) == len(result))
+                continue
             elif kind is prepared_wire.TerminalBind:
-                _require(terminal is not None and bound is None)
+                _require(
+                    terminal is not None
+                    and bound is None
+                    and (not create_attempted or record == created)
+                )
             else:
                 _require(
                     bound is not None
@@ -806,19 +1008,19 @@ class _Supervisor(resident._Supervisor):
                     )
                 )
             elif kind is prepared_wire.TerminalBind:
-                native = read("GET", root, deadline=deadline)
+                rows = _native_terminal_data(read("GET", root, deadline=deadline))
                 _require(
-                    type(native) is dict
-                    and native.keys() == {"data"}
-                    and type(rows := native["data"]) is list
+                    type(rows) is list
                     and len(rows) == 1
-                    and type(row := rows[0]) is dict
-                    and row.get("id") == record.pty
-                    and row.get("sessionID") == review.root
-                    and row.get("cwd") == self._scope.cwd
-                    and type(row.get("pid")) is int
-                    and row["pid"] == record.pid
-                    and row.get("status") == "running"
+                    and _native_terminal_record(rows[0], review.root, self._scope.cwd)
+                    == record
+                    and (
+                        not create_attempted
+                        or _native_terminal_data(
+                            read("GET", root + "/read", deadline=deadline)
+                        )
+                        is None
+                    )
                 )
                 terminal.capture(record.pid, deadline=deadline)
                 bound = record
