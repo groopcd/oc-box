@@ -141,6 +141,13 @@ files and environment. The stock prepared owner does not yet seal those
 inputs. Empty process, job, and terminal observations cannot substitute for
 that proof, so the production create path still refuses.
 
+The local account that owns the rootless Podman engine and store is trusted.
+Qualify competing callers from the workspace with its ordinary guest
+credentials and capabilities, including access attempts through the native
+HTTP listener, the daemon's pathname socket, and inherited descriptors.
+The host account's direct control of its engine is outside that guest
+boundary.
+
 The candidate pre-pair check brackets its empty-inventory reads with the
 same expected TCP listener. It requires the original guest's loopback-only
 network namespace, a single socket descriptor on the native process, and
