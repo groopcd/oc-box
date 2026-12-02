@@ -1237,7 +1237,8 @@ def _installed_child(
                     observation=observation,
                 )
             return
-        require(handoff.profile != "studio-workspace-only-v2")
+        # A reviewed archive owner uses the original console without a Send
+        # witness. Only launches with Send role loans require a case plan.
         _console(
             args.oc_box, handoff.runner, handoff.receipt["launcher_sha256"], arguments
         )

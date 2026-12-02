@@ -71,7 +71,7 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
     _, launcher_sha = (batch / "pins").read_text().split()
     assert not os.path.exists(f"/proc/self/fd/{sys.argv[1]}")
     arguments = entry.studio_arguments(workspace, root)
-    if command[5] in ("controls-case", "controls-case-empty"):
+    if command[5] in ("controls-case", "controls-case-empty", "archive-case"):
         (batch / "checks-started").touch(exist_ok=False)
         scope = entry._installed_child.__globals__
         scope["host_identity"] = lambda: None
@@ -228,7 +228,7 @@ def parent():
     if mode in ("controls-primary", "controls-repeat", "controls-case", "controls-case-empty"):
         control_parent(entry, mode, original)
         return
-    if mode in ("exact", "changed-child-command"):
+    if mode in ("exact", "changed-child-command", "archive-case"):
         # Exercise the real Popen custody and permit with the synthetic
         # contents above. The real live-driver guard is separately tested.
         mount = object()
@@ -481,6 +481,9 @@ class InstalledForegroundTests(unittest.TestCase):
         self.assertEqual(
             self.run_process("controls-case-empty"), (b"1\n", False, False)
         )
+
+    def test_archive_only_v2_console_does_not_require_a_send_loan(self):
+        self.assertEqual(self.run_process("archive-case"), (b"17\n", True))
 
     def test_bad_role_descriptors_refuse_before_loading_child_code(self):
         for reason in (
