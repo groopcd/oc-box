@@ -124,3 +124,26 @@ class ResourceFixPlanTests(unittest.TestCase):
         live, _ = review.proposals
         self.assertTrue(resource_fix.valid_choice(review, live))
         self.assertEqual((live.target, live.maximum), (4192, 4192))
+
+    def test_cpu_cores_and_swap_only_edits_use_podmans_units(self):
+        gib = 1024**3
+        item = self.items[1]
+        resources = item["pressure"]["resources"]
+        resources["memory"]["level"] = "healthy"
+        resources["cpu"].update(level="warning", increase_room=1000)
+        cpu = resource_fix.plan(item)
+        edited_cpu = resource_fix.edit(cpu, cpu.proposals[0], "4.750")
+        self.assertEqual(
+            resource_fix.command(cpu, edited_cpu),
+            f"podman --remote=false update --cpus 4.75 -- {cpu.container_id}",
+        )
+
+        resources["cpu"]["level"] = "healthy"
+        resources["swap"].update(level="warning", increase_room=3 * gib)
+        swap = resource_fix.plan(item)
+        edited_swap = resource_fix.edit(swap, swap.proposals[0], "4g")
+        self.assertEqual(
+            resource_fix.command(swap, edited_swap),
+            f"podman --remote=false update --memory={8 * gib} "
+            f"--memory-swap={12 * gib} -- {swap.container_id}",
+        )

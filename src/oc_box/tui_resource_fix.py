@@ -251,7 +251,11 @@ def apply(box, review, proposal, *, epoch):
     except FixError:
         raise
     except workspace_reset.PendingUpdateError:
-        raise PendingFixError(workspace_reset.PENDING_MESSAGE) from None
+        command = resource_fix.command(review, proposal)
+        detail = workspace_reset.PENDING_MESSAGE
+        if command is not None:
+            detail += "\nVerify it with: " + command
+        raise PendingFixError(detail) from None
     except actuator.ReserveError:
         raise FixError("reserve") from None
     except actuator.LimitError as exc:

@@ -2076,6 +2076,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     @work(thread=True, group="pressure-fix", exit_on_error=False)
     def _apply_fix_worker(self, review, proposal):
         reason = "readonly" if self.read_only or self.demo else None
+        detail = None
         if reason is None:
             try:
                 self.backend.apply_fix(
@@ -2083,12 +2084,13 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 )
             except resource_fix.FixError as error:
                 reason = error.reason
+                detail = str(error)
             except Exception:
                 reason = "unverified"
         if self.is_running:
-            self.call_from_thread(self._finish_fix, review, proposal, reason)
+            self.call_from_thread(self._finish_fix, review, proposal, reason, detail)
 
-    def _finish_fix(self, review, proposal, reason):
+    def _finish_fix(self, review, proposal, reason, detail=None):
         self._fix_attempt = None
         self._limit_revision += 1
         self._limit_recheck = True
@@ -2110,7 +2112,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 if reason == "unverified"
                 else "Pressure fix not applied"
             )
-            detail = str(resource_fix.FixError(reason))
+            detail = detail or str(resource_fix.FixError(reason))
             self._show_failure_notice(FailureNotice(title, detail))
             message = f"{title}: {detail}"
         self.refresh_report(after_fix=message)
