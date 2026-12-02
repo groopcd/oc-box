@@ -102,7 +102,7 @@ class PumpTests(ContextTestCase):
         self.target = frames.TerminalTarget(self.scope, "ses_fixture")
         self.approval = frames.TerminalApproval(self.grant, self.target)
 
-    def _selection_fixture(self, *, prepared=False):
+    def _selection_fixture(self, *, prepared=False, version="2.4.1"):
         identity = GuestOwnerIdentity(
             "1" * 32,
             "2" * 32,
@@ -110,7 +110,7 @@ class PumpTests(ContextTestCase):
             "synthetic",
             "http://127.0.0.1:8126",
             123,
-            "2.4.1",
+            version,
         )
         allocation = ports.DualReservations()
         self.addCleanup(allocation.close)
@@ -426,8 +426,8 @@ class PumpTests(ContextTestCase):
             fixture.coordinator.drain_review().verdict, worker.DrainReview.VERIFIED
         )
 
-    def _broker_fixture(self, *, prepared=False):
-        fixture = self._selection_fixture(prepared=prepared)
+    def _broker_fixture(self, *, prepared=False, version="2.4.1"):
+        fixture = self._selection_fixture(prepared=prepared, version=version)
         fixture.reader._approval_reported = True
         broker = selection.TerminalBroker(fixture.witness)
         proof = hmac.digest(fixture.reader._key, selection._CHALLENGE_DOMAIN, "sha256")
@@ -722,8 +722,8 @@ class PumpTests(ContextTestCase):
         self.assertIsNone(broker.prepared)
         self.assertFalse(fixture.owner._terminal_claim.locked())
 
-    def _prepared_terminal_fixture(self):
-        fixture, broker, nonce = self._broker_fixture(prepared=True)
+    def _prepared_terminal_fixture(self, *, version="2.4.1"):
+        fixture, broker, nonce = self._broker_fixture(prepared=True, version=version)
         held = False
 
         @contextmanager
@@ -754,7 +754,9 @@ class PumpTests(ContextTestCase):
         return fixture, broker, upgrade
 
     def test_broker_only_attaches_to_the_prepared_pty_after_typed_connect_review(self):
-        fixture, broker, upgrade = self._prepared_terminal_fixture()
+        # Owner admission is synthetic. The terminal must preserve that
+        # exact identity rather than repeat a release choice downstream.
+        fixture, broker, upgrade = self._prepared_terminal_fixture(version="2.4.3")
 
         def approve(*, deadline, cancelled):
             self.assertFalse(cancelled())

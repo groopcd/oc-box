@@ -120,7 +120,6 @@ class ResidentTerminalScope:
         identity = owner.identity
         if (
             type(identity) is not GuestOwnerIdentity
-            or identity.version != "2.4.1"
             or not _id(identity.workspace_id, 32)
             or not _id(identity.generation, 32)
             or not _id(identity.container_id, 64)

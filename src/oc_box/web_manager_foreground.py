@@ -705,7 +705,6 @@ class _ForegroundLaunch:
             and self.browser.manager_acceptor is DrainReview.VERIFIED
             and self._resident_browser_closed()
             and self.owner.identity is self._identity
-            and self._identity.version == "2.4.1"
             and self.state._terminal_broker is self._terminal_broker
         ):
             pending = self.pending_terminal_for_stop()
