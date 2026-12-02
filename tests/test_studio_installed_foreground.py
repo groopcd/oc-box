@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -78,7 +79,10 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
         scope["exercise_parser"] = lambda: SimpleNamespace(
             parse_args=lambda _: handoff.args,
         )
-        scope["admit_exercise"] = lambda *a, **k: (handoff, None)
+        def admit(*args, stock_send, **kwargs):
+            assert stock_send is (frame is not None)
+            return handoff, None
+        scope["admit_exercise"] = admit
         scope["__file__"] = str(batch / "inputs/exercise.py")
         handoff.runner_parent = entry.process_parent(parent)
         handoff.receipt["launcher_sha256"] = launcher_sha
@@ -769,6 +773,62 @@ class InstalledForegroundTests(unittest.TestCase):
                     deadline=None,
                 )
         spawn.assert_not_called()
+
+    def test_setup_still_requires_the_live_driver_gate(self):
+        handoff = SimpleNamespace(
+            profile="studio-workspace-only-v2", parent=os.getppid()
+        )
+        with patch.object(exercise, "_admitted_handoff", handoff):
+            with self.assertRaises(exercise.LiveDriversUnavailable):
+                with exercise.prepare_installed_send_case(
+                    handoff, "brave", artifacts=None, deadline=None
+                ):
+                    self.fail("prepared an installed case without a live driver")
+
+    def test_stock_foreground_does_not_inherit_build_home_or_redirect_engine(self):
+        batch = Path("/synthetic-batch")
+        runtime = Path("/run/user/1500")
+        home = exercise._STOCK_HOMES / "studio-brave"
+        account = SimpleNamespace(
+            pw_uid=1500, pw_gid=1600, pw_name=home.name, pw_dir=str(home)
+        )
+        nodes = {
+            exercise._STOCK_HOMES: SimpleNamespace(
+                st_uid=0, st_mode=stat.S_IFDIR | 0o755
+            ),
+            runtime / "bus": SimpleNamespace(st_uid=1500, st_mode=stat.S_IFSOCK),
+        }
+        with (
+            patch.object(exercise.os, "getuid", return_value=1500),
+            patch.object(exercise.os, "geteuid", return_value=1500),
+            patch.object(exercise.os, "getgid", return_value=1600),
+            patch.object(exercise.os, "getegid", return_value=1600),
+            patch.object(exercise.pwd, "getpwuid", return_value=account),
+            patch.object(exercise, "canonical", side_effect=lambda path: path),
+            patch.object(exercise, "private") as private,
+            patch.object(Path, "lstat", autospec=True, side_effect=nodes.__getitem__),
+        ):
+            expected = {
+                **runner._ENV,
+                "PATH": "/usr/bin",
+                "HOME": str(home),
+                "USER": home.name,
+                "LOGNAME": home.name,
+                "XDG_RUNTIME_DIR": str(runtime),
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+                "OC_BOX_STATE_HOME": "/synthetic-batch/send-workspace/registry",
+            }
+            self.assertEqual(
+                exercise.stock_send_environment(runner, batch, browser="brave"),
+                expected,
+            )
+            private.assert_any_call(home, directory=True)
+            private.assert_any_call(runtime, directory=True)
+            with self.assertRaises(ValueError):
+                exercise.stock_send_environment(runner, batch, browser="firefox")
+            nodes[runtime / "bus"].st_mode = stat.S_IFLNK
+            with self.assertRaises(ValueError):
+                exercise.stock_send_environment(runner, batch)
 
     def test_mismatched_source_refuses_before_loading_runner_code(self):
         args = SimpleNamespace(
