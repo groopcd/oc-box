@@ -1,8 +1,10 @@
 """Pure evidence-shape tests; do not make or retain any live observations."""
 
 import copy
+from hashlib import sha256
 import json
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -13,6 +15,7 @@ from tools import check_studio_manager_browser_acceptance as oracle
 from tools import exercise_studio_installed_podman as exercise
 from tools import run_studio_external_acceptance as runner
 from tools import studio_external_acceptance_contract as contract
+from tools.studio_installed_fixture import case_worker_coordination as workers
 
 
 _PROFILE = contract.WORKSPACE_ONLY_PROFILE
@@ -510,6 +513,209 @@ class WorkspaceOnlyEvidenceTests(unittest.TestCase):
         summary["cases"][0]["session_restore"]["fresh_tree_matches_review"] = 1
         with self.assertRaises(ValueError):
             verify(result)
+
+
+class OrderedWorkerObservationsTests(unittest.TestCase):
+    def setUp(self):
+        self.admission = admission(_V2_PROFILE)
+        self.record = synthetic_records(self.admission)
+        self.admissions = []
+        self.reports = []
+        self.stores = {}
+        self.launchers = {}
+        for case in copy.deepcopy(self.record["cases"]):
+            name = case["name"]
+            launcher = self.launchers[name] = sha(f"{name} installed launcher")
+            self.stores[name] = case["store_sha256"]
+            self.admissions.append({**self.admission, "launcher_sha256": launcher})
+            if "manager" in case:
+                manager = case["manager"]
+                manager["fixture"]["launcher_sha256"] = launcher
+                manager["observation"]["binding"]["launcher_sha256"] = launcher
+            self.reports.append({**self.record, "cases": [case]})
+
+    def coordinator(self, *, count=4, operator=None):
+        inputs = workers.BatchInputs(
+            source_commit=self.admission["source"]["commit"],
+            runner_commit=_RUNNER,
+            worker_sha256=sha("worker"),
+            **{
+                key: self.admission[key]
+                for key in (
+                    "exercise_sha256",
+                    "wheel_sha256",
+                    "sdist_sha256",
+                    "native_sha256",
+                    "podman_executable_sha256",
+                    "image_archive_sha256",
+                    "preflight_image_archive_sha256",
+                )
+            },
+        )
+        boot = b"11223344-2233-4455-6677-8899aabbccdd\n"
+        plan = []
+        snapshots = []
+        results = []
+        for index, (name, handoff, report) in enumerate(
+            zip(self.stores, self.admissions, self.reports, strict=True)
+        ):
+            account = 61001 + index % 2
+            handoff_bytes = json.dumps(handoff).encode()
+            handoff_sha = sha256(handoff_bytes).hexdigest()
+            data = json.dumps({**report, "admission_sha256": handoff_sha}).encode()
+            snapshots.append((handoff_bytes, data))
+            plan.append(
+                workers.CaseBinding(
+                    name, account, account, handoff_sha, self.launchers[name]
+                )
+            )
+            stock = None
+            if index < 2:
+                stock = workers._StockIdentity(
+                    boot, tuple((1, index * 6 + inode) for inode in range(1, 7))
+                )
+            results.append(
+                workers._Observation(
+                    sha256(data).hexdigest(),
+                    self.stores[name],
+                    self.record["podman_version"],
+                    0,
+                    0,
+                    False,
+                    stock,
+                    None
+                    if operator is None
+                    else operator(handoff_sha, report["cases"][0]),
+                )
+            )
+        coordinator = workers.OrderedCaseWorkers(
+            inputs, tuple(plan), boot=boot, deadline=monotonic() + 10
+        )
+        with patch.object(workers, "_exchange", side_effect=results):
+            for _ in range(count):
+                coordinator.accept_next(None)
+        return coordinator, tuple(snapshots)
+
+    def intake(self, coordinator, snapshots):
+        return contract.workspace_only_v2_worker_observations(
+            coordinator, snapshots, oracle, coordination=workers
+        )
+
+    def test_completed_coordinator_binds_and_adjudicates_exact_case_bytes(self):
+        coordinator, snapshots = self.coordinator()
+        pairs = self.intake(coordinator, snapshots)
+        expected, complete = contract.workspace_only_observations(
+            json.dumps(self.record).encode(),
+            self.admission,
+            _ADMISSION_SHA,
+            oracle,
+            profile=_V2_PROFILE,
+        )
+        self.assertTrue(complete)
+        self.assertEqual(
+            pairs, tuple(zip(coordinator.complete_receipts(), expected["cases"]))
+        )
+        for substitute in (
+            snapshots[:-1],
+            snapshots[::-1],
+            ((snapshots[0][0], snapshots[0][1] + b"\n"), *snapshots[1:]),
+            (
+                (snapshots[0][0], json.dumps(expected["cases"][0]).encode()),
+                *snapshots[1:],
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                self.intake(coordinator, substitute)
+        with self.assertRaises(ValueError):
+            self.intake(coordinator.complete_receipts(), snapshots)
+        with self.assertRaises(workers.CaseWorkerRefused):
+            self.intake(*self.coordinator(count=3))
+
+    def test_digest_match_does_not_replace_case_or_admission_bindings(self):
+        case = self.reports[1]["cases"][0]
+        for row, key, wrong in (
+            (case, "name", "brave"),
+            (case, "store_sha256", sha("different store")),
+            (self.reports[1], "podman_version", "6.2.0"),
+            (self.admissions[1], "launcher_sha256", self.launchers["brave"]),
+            (self.admissions[1], "wheel_sha256", sha("different wheel")),
+        ):
+            original = row[key]
+            with self.subTest(key=key):
+                row[key] = wrong
+                with self.assertRaises(ValueError):
+                    self.intake(*self.coordinator())
+                row[key] = original
+
+    def test_cross_worker_reuse_is_refused_even_when_bound_to_receipts(self):
+        brave, firefox = (row["cases"][0] for row in self.reports[:2])
+        first, second = (row["send_attempts"]["primary"] for row in (brave, firefox))
+        for key in ("provider_receipt_sha256", "target_sha256"):
+            first_row, second_row = (
+                (first["gesture"], second["gesture"])
+                if key == "target_sha256"
+                else (first, second)
+            )
+            original = second_row[key]
+            with self.subTest(key=key):
+                second_row[key] = first_row[key]
+                with self.assertRaises(ValueError):
+                    self.intake(*self.coordinator())
+                second_row[key] = original
+        second["native"]["assistant_id_sha256"] = first["native"]["assistant_id_sha256"]
+        firefox["history"]["primary_stopped_turns_sha256"] = (
+            contract.workspace_only_turns_digest(
+                [attempt["native"] for attempt in firefox["send_attempts"].values()]
+            )
+        )
+        with self.assertRaises(ValueError):
+            self.intake(*self.coordinator())
+
+    def test_operator_gesture_cannot_be_vouched_for_by_the_observation_digest(self):
+        for handoff in self.admissions:
+            handoff["allow_operator_original_send"] = True
+        original = self.reports[0]["cases"][0]["send_attempts"][
+            "primary_original_open_code"
+        ]
+        original["gesture"].update(
+            source="operator-observed", fallback_reason="delivery-witness-unavailable"
+        )
+        with self.assertRaises(ValueError):
+            self.intake(*self.coordinator())
+
+    def test_authenticated_operator_receipt_cannot_replace_visible_original_roles(self):
+        role = "primary_original_open_code"
+        case = self.reports[0]["cases"][0]
+        attempt = case["send_attempts"][role]
+        attempt["gesture"].update(
+            source="operator-observed", fallback_reason="delivery-witness-unavailable"
+        )
+
+        def proof(handoff_sha, row):
+            if row["name"] == "brave":
+                return contract.operator_send_digest(
+                    handoff_sha,
+                    row["name"],
+                    role,
+                    row["store_sha256"],
+                    sha(row["manager"]["fixture"]["selected_root"]),
+                    attempt,
+                )
+            return None
+
+        with self.assertRaises(ValueError):
+            self.intake(*self.coordinator(operator=proof))
+        for handoff in self.admissions:
+            handoff["allow_operator_original_send"] = True
+        with self.assertRaises(ValueError):
+            self.intake(*self.coordinator(operator=lambda sha_, _: sha_))
+        (_, row), *_ = self.intake(*self.coordinator(operator=proof))
+        self.assertTrue(
+            row["send_attempts"][role]["gesture"]["fixture_receipt_matches"]
+        )
+        attempt["views"]["original_open_code"] = None
+        with self.assertRaises(ValueError):
+            self.intake(*self.coordinator(operator=proof))
 
 
 class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):

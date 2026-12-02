@@ -38,11 +38,11 @@ _COMMIT = re.compile(r"[a-f0-9]{40}")
 _VERSION = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
 _CRED = struct.Struct("=iII")
 _FD = struct.Struct("=i")
-_CHALLENGE = b"OSC1"
-_RESULT = b"OSR1"
+_CHALLENGE = b"OSC2"
+_RESULT = b"OSR2"
 _TOKEN_BYTES = 32
 _BIND_SIZE = len(_CHALLENGE) + 2 * _TOKEN_BYTES
-_BODY = struct.Struct("!BBB11s32s32s")
+_BODY = struct.Struct("!BBB11s32s32sB32s")
 _DIRECTORIES = 6  # home, login runtime, graphroot, runroot, volumes, libpod/tmp
 _STORE = struct.Struct("!37s" + "QQ" * _DIRECTORIES)
 _LIMIT = _BIND_SIZE + _BODY.size + _STORE.size
@@ -155,7 +155,7 @@ def _binding(inputs, case, boot):
         type(inputs) is BatchInputs and type(case) is CaseBinding and _boot_id(boot)
     )
     return sha256(
-        b"oc-box/installed-studio-workspace-only-v2/case-worker/v1\0"
+        b"oc-box/installed-studio-workspace-only-v2/case-worker/v2\0"
         + inputs._bytes()
         + boot
         + struct.pack("!BII", _ORDER.index(case.name), case.uid, case.gid)
@@ -196,8 +196,10 @@ class _Observation:
     exercise_exit: int
     cancelled: bool
     stock: _StockIdentity | None
+    operator_original_receipt_sha256: str | None = None
 
     def _bytes(self, name, boot):
+        operator = self.operator_original_receipt_sha256
         _require(
             _hex(self.observation_sha256)
             and _hex(self.store_sha256)
@@ -207,7 +209,8 @@ class _Observation:
             and self.runner_exit == 0
             and type(self.exercise_exit) is int
             and self.exercise_exit == 0
-            and self.cancelled is False,
+            and self.cancelled is False
+            and (operator is None or (name in _BROWSERS and _hex(operator))),
             "case-worker-observations-incomplete",
         )
         if name in _BROWSERS:
@@ -224,6 +227,8 @@ class _Observation:
             self.podman_version.encode("ascii"),
             bytes.fromhex(self.observation_sha256),
             bytes.fromhex(self.store_sha256),
+            operator is not None,
+            bytes(32) if operator is None else bytes.fromhex(operator),
         )
         return body if self.stock is None else body + self.stock._bytes()
 
@@ -233,12 +238,14 @@ def _observation(packet, challenge, name, boot):
     size = _BODY.size + (_STORE.size if name in _BROWSERS else 0)
     _require(packet.startswith(start) and len(packet) == len(start) + size)
     body = packet[len(start) :]
-    runner, exercise, cancelled, version, observation, store = _BODY.unpack_from(body)
+    runner, exercise, cancelled, version, observation, store, present, operator = (
+        _BODY.unpack_from(body)
+    )
     stock = None
     if name in _BROWSERS:
         stock_boot, *stamps = _STORE.unpack_from(body, _BODY.size)
         stock = _StockIdentity(stock_boot, tuple(zip(stamps[::2], stamps[1::2])))
-    _require(cancelled in (0, 1))
+    _require(cancelled in (0, 1) and present in (0, 1))
     result = _Observation(
         observation.hex(),
         store.hex(),
@@ -247,6 +254,7 @@ def _observation(packet, challenge, name, boot):
         exercise,
         bool(cancelled),
         stock,
+        operator.hex() if present else None,
     )
     _require(result._bytes(name, boot) == body)
     return result
@@ -417,8 +425,9 @@ class _WorkerChannel:
         exercise_exit,
         cancelled,
         stock_proof=None,
+        operator_original_receipt_sha256=None,
     ):
-        """Only for the pinned worker's actual checked, complete local result."""
+        """Publish the complete local result and any separate live Original gesture receipt."""
         self._owned()
         _require(not self._spent)
         self._spent = True
@@ -456,6 +465,7 @@ class _WorkerChannel:
                 exercise_exit,
                 cancelled,
                 stock,
+                operator_original_receipt_sha256,
             )
             packet = (
                 _RESULT
@@ -490,6 +500,7 @@ class CaseWorkerReceipt:
     runner_exit: int
     exercise_exit: int
     worker_exit: int
+    operator_original_receipt_sha256: str | None = None
 
 
 class OrderedCaseWorkers:
@@ -567,6 +578,7 @@ class OrderedCaseWorkers:
                 result.runner_exit,
                 result.exercise_exit,
                 0,  # independently measured direct worker reap
+                result.operator_original_receipt_sha256,
             )
             _remaining(self._deadline)
             self._receipts.append(receipt)

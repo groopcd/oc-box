@@ -164,6 +164,9 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
         exercise_exit=2 if mode == "exercise-error" else 0,
         cancelled=mode == "cancelled",
         stock_proof=proof,
+        operator_original_receipt_sha256=(
+            _digest("separate Original gesture") if mode == "operator" else None
+        ),
     )
     try:
         with workers._WorkerChannel(
@@ -240,6 +243,29 @@ class OrderTests(unittest.TestCase):
                 (receipt.worker_exit, receipt.runner_exit, receipt.exercise_exit),
                 (0, 0, 0),
             )
+
+    def test_operator_gesture_field_is_canonical_and_browser_only(self):
+        digest = _digest("separate Original gesture")
+        for case in ("brave", "conversion-approve"):
+            result = replace(
+                _worker_result(case), operator_original_receipt_sha256=digest
+            )
+            if case == "brave":
+                challenge = workers._CHALLENGE + b"p" * (workers._BIND_SIZE - 4)
+                response = workers._RESULT + challenge[4:]
+                body = result._bytes(case, _BOOT)
+                self.assertEqual(
+                    workers._observation(response + body, challenge, case, _BOOT),
+                    result,
+                )
+                present = workers._BODY.size - 33
+                for invalid in (0, 2):
+                    mutated = body[:present] + bytes([invalid]) + body[present + 1 :]
+                    with self.assertRaises(_REFUSED):
+                        workers._observation(response + mutated, challenge, case, _BOOT)
+            else:
+                with self.assertRaises(_REFUSED):
+                    result._bytes(case, _BOOT)
 
     def test_store_alias_or_incomplete_decline_closes_batch_permanently(self):
         brave, firefox, *_ = _CASES
@@ -347,6 +373,10 @@ class WorkerProcessTests(unittest.TestCase):
 
     def test_verified_direct_worker_packet_eof_and_reap(self):
         self.assertEqual(self.exchange("good"), _worker_result("brave"))
+        self.assertEqual(
+            self.exchange("operator").operator_original_receipt_sha256,
+            _digest("separate Original gesture"),
+        )
         self.assertEqual(self.processes[-1].returncode, 0)
 
     def test_refuses_missing_extra_replayed_unbound_or_incomplete_result(self):
