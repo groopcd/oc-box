@@ -172,6 +172,8 @@ def _command(scope, attempt):
         or _PASSWORD.fullmatch(password) is None
         or endpoint is None
         or int(endpoint[1]) > 65535
+        or type(identity.version) is not str
+        or session_terminal._STABLE_V2.fullmatch(identity.version) is None
         or type(identity.native_pid) is not int
         or not 0 < identity.native_pid <= 2**31 - 1
     ):
@@ -215,6 +217,7 @@ def _command(scope, attempt):
             attempt.attachment_id,
             *(() if terminal.pty_pid is None else (str(terminal.pty_pid),)),
             *(() if attempt.minted_project is None else (attempt.minted_project,)),
+            identity.version,
         ],
         environment,
     )
@@ -222,7 +225,14 @@ def _command(scope, attempt):
 
 class _PreparedTerminal:
     def __init__(
-        self, review, witness, admission, observe_exchange, *, counted, minted_project
+        self,
+        review,
+        witness,
+        admission,
+        observe_exchange,
+        *,
+        counted=None,
+        minted_project=None,
     ):
         self._review = review
         self._witness = witness

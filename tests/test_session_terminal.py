@@ -241,6 +241,8 @@ class SessionTerminalTests(unittest.TestCase):
                 [attached, b"shell output"],
                 [b"checkpoint", b"shell output"],
             ),
+            ("changed service version", 42, info, [attached], []),
+            ("missing persistent PTY", 42, info, [attached], []),
             ("new inventory pid", 43, info, [attached], []),
             ("new snapshot pid", 42, {**info, "pid": 43}, [attached], []),
             ("observer", 42, info, [{**attached, "role": "observer"}], []),
@@ -277,10 +279,19 @@ class SessionTerminalTests(unittest.TestCase):
             with self.subTest(case=case):
                 responses = [
                     {
-                        "version": "2.4.1",
+                        "version": (
+                            "2.4.1" if case == "changed service version" else "2.4.3"
+                        ),
                         "pid": 135,
                         "urls": [address],
-                        "capabilities": {"persistentPty": True},
+                        "capabilities": {
+                            "otherCapability": True,
+                            **(
+                                {}
+                                if case == "missing persistent PTY"
+                                else {"persistentPty": True}
+                            ),
+                        },
                     },
                     {"data": {"id": session, "location": {"directory": cwd}}},
                     {"data": [{**info, "pid": selected_pid}]},
@@ -321,12 +332,18 @@ class SessionTerminalTests(unittest.TestCase):
                     kwargs = {
                         "existing_only": True,
                         "resident": (pty_id, 135, attachment, 42),
+                        "resident_version": "2.4.3",
                     }
                     if case == "exact":
                         self.assertEqual(terminal.run(*args, **kwargs), 0)
                     else:
                         with self.assertRaises(ValueError):
                             terminal.run(*args, **kwargs)
+                get_count = {
+                    "changed service version": 1,
+                    "missing persistent PTY": 1,
+                    "new inventory pid": 4,
+                }.get(case, 5)
                 self.assertEqual(
                     output.call_args_list, [call(data) for data in emitted]
                 )
@@ -335,9 +352,14 @@ class SessionTerminalTests(unittest.TestCase):
                         entry.args[0].get_method()
                         for entry in opener.open.call_args_list
                     ],
-                    ["GET"] * (4 if case == "new inventory pid" else 5),
+                    ["GET"] * get_count,
                 )
-                if case in ("new inventory pid", "new snapshot pid"):
+                if case in (
+                    "changed service version",
+                    "missing persistent PTY",
+                    "new inventory pid",
+                    "new snapshot pid",
+                ):
                     websocket.assert_not_called()
                     peer.close.assert_not_called()
                 else:

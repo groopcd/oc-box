@@ -601,7 +601,7 @@ class PumpTests(ContextTestCase):
         self.assertEqual(attempt.minted_project, "project_exact")
         command = self.pty.connect.call_args.args[0]
         self.assertEqual(
-            command[-6:],
+            command[-7:],
             [
                 resident.session_terminal.RESIDENT_MINTED_ARGUMENT,
                 "pty_minted",
@@ -609,6 +609,7 @@ class PumpTests(ContextTestCase):
                 attempt.attachment_id,
                 "71",
                 "project_exact",
+                fixture.identity.version,
             ],
         )
         peer.close()
@@ -790,7 +791,7 @@ class PumpTests(ContextTestCase):
         self.assertIs(attempt.terminal, fixture.prepared_terminal)
         self.assertEqual(attempt.minted_project, "project_exact")
         self.assertEqual(
-            self.pty.connect.call_args.args[0][-6:],
+            self.pty.connect.call_args.args[0][-7:],
             [
                 resident.session_terminal.RESIDENT_MINTED_ARGUMENT,
                 "pty_minted",
@@ -798,6 +799,7 @@ class PumpTests(ContextTestCase):
                 attempt.attachment_id,
                 "71",
                 "project_exact",
+                fixture.identity.version,
             ],
         )
         # A popout/redock changes renderer geometry via the same stream.
@@ -1807,7 +1809,7 @@ class PumpTests(ContextTestCase):
             ],
         )
         self.assertEqual(
-            command[-7:],
+            command[-8:],
             [
                 identity.endpoint,
                 selected.session_id,
@@ -1816,6 +1818,7 @@ class PumpTests(ContextTestCase):
                 selected.pty_id,
                 str(identity.native_pid),
                 attempt.attachment_id,
+                identity.version,
             ],
         )
         self.assertNotIn(owner.ready.password, " ".join(command))

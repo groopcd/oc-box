@@ -31,7 +31,8 @@ RESIDENT_MINTED_ARGUMENT = "resident-minted-pty"
 # Internal to the exact minted helper exec. Disjoint from its error status (1)
 # and Podman's exec errors (125–127) or signal-derived statuses (128+).
 RESIDENT_MINTED_EXITED_ZERO = 42
-_RESIDENT_VERSION = "2.4.1"
+_LEGACY_RESIDENT_VERSION = "2.4.1"
+_STABLE_V2 = re.compile(r"2\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})")
 _NORMAL_CLOSE = struct.pack("!H", 1000)
 
 
@@ -285,6 +286,7 @@ def run(
     existing_only: bool = False,
     resident=None,
     minted_project=None,
+    resident_version=_LEGACY_RESIDENT_VERSION,
 ):
     if minted_project is not None and (
         type(resident) is not tuple
@@ -295,6 +297,8 @@ def run(
         raise ValueError("Invalid reviewed resident terminal identity.")
     if resident is not None and (
         not existing_only
+        or type(resident_version) is not str
+        or _STABLE_V2.fullmatch(resident_version) is None
         or type(resident) is not tuple
         or len(resident) not in (3, 4)
         or not re.fullmatch(r"pty[A-Za-z0-9_-]{1,200}", resident[0])
@@ -354,19 +358,21 @@ def run(
             return json.load(response)
 
     info = request("GET", "/api/info")
-    if info.get("capabilities", {}).get("persistentPty") is False:
+    capabilities = info.get("capabilities", {})
+    if type(capabilities) is not dict:
+        raise ValueError("Invalid native session terminal capabilities.")
+    if capabilities.get("persistentPty") is False:
         raise ValueError(
             "This OpenCode service does not support session shell terminals."
         )
     if resident is not None:
         expected_pty, expected_pid, attachment = resident[:3]
         if (
-            info.get("version") != _RESIDENT_VERSION
+            info.get("version") != resident_version
             or type(info.get("pid")) is not int
             or info["pid"] != expected_pid
             or info.get("urls") != [address]
-            or info.get("capabilities") != {"persistentPty": True}
-            or info["capabilities"]["persistentPty"] is not True
+            or capabilities.get("persistentPty") is not True
         ):
             raise ValueError("Original resident terminal service unavailable.")
         details = request("GET", "/api/session/" + session)
@@ -609,6 +615,14 @@ def _main(arguments):
         return run(*arguments)
     if len(arguments) == 4 and arguments[3] == EXISTING_ONLY_ARGUMENT:
         return run(*arguments[:3], existing_only=True)
+    resident_version = _LEGACY_RESIDENT_VERSION
+    if (
+        len(arguments) >= 8
+        and arguments[3] in (RESIDENT_ARGUMENT, RESIDENT_MINTED_ARGUMENT)
+        and _STABLE_V2.fullmatch(arguments[-1])
+    ):
+        # New owners send the exact admitted release, not a feature claim.
+        *arguments, resident_version = arguments
     if (
         len(arguments) in (7, 8)
         and arguments[3] == RESIDENT_ARGUMENT
@@ -624,6 +638,7 @@ def _main(arguments):
                 arguments[6],
                 *map(int, arguments[7:]),
             ),
+            resident_version=resident_version,
         )
     if (
         len(arguments) == 9
@@ -636,6 +651,7 @@ def _main(arguments):
             existing_only=True,
             resident=(arguments[4], int(arguments[5]), arguments[6], int(arguments[7])),
             minted_project=arguments[8],
+            resident_version=resident_version,
         )
     raise ValueError("Invalid native session terminal arguments.")
 

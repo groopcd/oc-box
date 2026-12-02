@@ -141,6 +141,15 @@ files and environment. The stock prepared owner does not yet seal those
 inputs. Empty process, job, and terminal observations cannot substitute for
 that proof, so the production create path still refuses.
 
+Pre-pair ordering does not select an OpenCode release. The attach helper
+checks the exact release and PID supplied by the already-admitted owner,
+requires positive persistent PTY capability, and verifies the actual native
+metadata, no-takeover attachment, and retirement behavior. A matching version
+or capability flag alone does not qualify creation or shutdown. An OpenCode
+release without this contract has no Studio terminal route. Keep the existing
+audited native executable, storage, and recovery profiles until equivalent
+proof is available for additional releases.
+
 Normal shutdown of that newly created terminal requires the shell's voluntary
 `exit 0` verified on its original native attachment. Verify shell and client
 reap before checking history. Only the pinned native terminal daemon may
