@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -25,6 +26,7 @@ _SOURCE, _CANDIDATE, _FOREIGN = ("a" * 64, "b" * 64, "c" * 64)
 _BASE, _SNAPSHOT = ("d" * 64, "e" * 64)
 _CONVERSION_LABEL = "io.oc-box.entrypoint-conversion"
 _CUTOVER = ["commit", "create", "park", "publish"]
+_STARTED, _FINISHED = "2026-11-25T01:02:03.123Z", "2026-11-25T01:02:04.123Z"
 _HOST_CONFIG = {
     "Privileged": False,
     "AutoRemove": False,
@@ -208,6 +210,10 @@ class FixturePodman:
             action = "publish" if args[-1] == self.name else "park"
         elif args[:2] == ("container", "rm"):
             action = "rm"
+        elif args == ("start", _CANDIDATE):
+            action = "start-staged"
+        elif args == ("container", "kill", "--signal=TERM", _CANDIDATE):
+            action = "term-staged"
         else:
             # Includes start, exec, volume creation/removal, and image pulls.
             raise AssertionError(f"Unexpected synthetic engine command: {args!r}")
@@ -260,6 +266,28 @@ class FixturePodman:
             _, ident, name = args
             assert not self.lookup("container", name)
             self.containers[ident]["Name"] = name
+        elif action in ("start-staged", "term-staged"):
+            source, staged = self.containers[_SOURCE], self.containers[_CANDIDATE]
+            assert source["Name"].endswith("-old") and not source["State"]["Running"]
+            assert staged["Name"].endswith("-new")
+            if action == "start-staged":
+                staged["State"].update(
+                    Status="running",
+                    Running=True,
+                    Pid=10,
+                    ConmonPid=11,
+                    StartedAt=_STARTED,
+                )
+            else:
+                staged["State"].update(
+                    Status="exited",
+                    Running=False,
+                    Pid=0,
+                    ConmonPid=0,
+                    FinishedAt=_FINISHED,
+                    OOMKilled=False,
+                    ExitCode=143,
+                )
         else:
             assert args == ("container", "rm", _SOURCE)  # No --force or --volumes.
             self.removal = deepcopy(self.containers), box.read_json(self.path)
@@ -271,6 +299,197 @@ class FixturePodman:
 
 
 class EntrypointMigrationTests(unittest.TestCase):
+    def test_graceful_target_requires_typed_staged_stop_before_cutover(self):
+        for variant in (
+            "unqualified",
+            "review-only",
+            "changed-source",
+            "interrupted-proof",
+            "truthy-proof",
+            "matching-proof",
+        ):
+            with (
+                self.subTest(variant=variant),
+                self.fixture(),
+                patch.dict(os.environ, {"OC_BOX_CONTAINER": "0"}),
+            ):
+                source = self.engine.containers[_SOURCE]
+                source["HostConfig"]["Init"] = False
+                source["Config"]["Cmd"] = ["-c", "exec /bin/sleep infinity"]
+                helpers = []
+
+                def run(*argv, check, timeout):
+                    return self.engine(
+                        *argv,
+                        capture=True,
+                        private=True,
+                        check=check,
+                        timeout=timeout,
+                        stdin=subprocess.DEVNULL,
+                    )
+
+                def qualify(witness, *, deadline):
+                    self.assertGreater(deadline, monotonic())
+                    return None if variant == "unqualified" else witness
+
+                def prove(pending, *, deadline):
+                    helpers.append(pending)
+                    self.assertIs(type(pending), migration.PendingGracefulInit)
+                    self.assertEqual(pending.candidate_id, _CANDIDATE)
+                    self.assertEqual(pending.source_id, _SOURCE)
+                    self.assertEqual(
+                        pending.mounts[::2], (str(self.project), str(self.home))
+                    )
+                    saved = box.read_json(self.path)
+                    self.assertTrue(migration.graceful_pending(saved))
+                    self.assertEqual(
+                        self.engine.lookup("container", self.engine.name), None
+                    )
+                    self.assertIn(
+                        "--init-path",
+                        self.engine.containers[_CANDIDATE]["Config"]["CreateCommand"],
+                    )
+                    run(
+                        "--remote=false",
+                        "start",
+                        pending.candidate_id,
+                        check=True,
+                        timeout=1,
+                    )
+                    state = pending.recheck("running", deadline=deadline)
+                    if variant == "interrupted-proof":
+                        raise KeyboardInterrupt
+                    run(
+                        "--remote=false",
+                        "container",
+                        "kill",
+                        "--signal=TERM",
+                        pending.candidate_id,
+                        check=True,
+                        timeout=1,
+                    )
+                    return (
+                        True
+                        if variant == "truthy-proof"
+                        else migration.GracefulInitProof(
+                            pending, state["StartedAt"], _FINISHED
+                        )
+                    )
+
+                witness = migration.GracefulInit(
+                    "/pinned/test-init", run, qualify, prove
+                )
+
+                def invoke():
+                    with box.workspace_lock(self.path):
+                        data = box.read_json(self.path)
+                        deadline = monotonic() + 10
+                        review = None
+                        token = self.token
+                        if variant != "unqualified":
+                            review = migration.review_graceful(
+                                box, self.path, data, witness, deadline=deadline
+                            )
+                            self.assertIs(type(review), migration.GracefulReview)
+                            self.assertEqual(review.container_id, _SOURCE)
+                            if variant == "review-only":
+                                again = migration.review_graceful(
+                                    box, self.path, data, witness, deadline=deadline
+                                )
+                                self.assertIs(type(again), migration.GracefulReview)
+                                self.assertIsNot(again, review)
+                                return
+                            if variant == "changed-source":
+                                source["State"]["StartedAt"] = _FINISHED
+                                with self.assertRaises(migration.Unverified):
+                                    migration.accept_graceful(review)
+                                return
+                            token = migration.accept_graceful(review)
+                        migration.convert(
+                            box,
+                            self.path,
+                            data,
+                            token,
+                            _SOURCE,
+                            graceful=witness,
+                            deadline=deadline,
+                            review=review,
+                        )
+
+                if variant == "unqualified":
+                    with self.assertRaisesRegex(box.BoxError, "Cannot verify"):
+                        invoke()
+                    self.assertEqual(self.engine.calls, [])
+                    self.assertEqual(box.read_json(self.path), self.original)
+                elif variant in ("review-only", "changed-source"):
+                    invoke()
+                    self.assertEqual(self.engine.mutations, [])
+                    self.assertEqual(box.read_json(self.path), self.original)
+                elif variant == "interrupted-proof":
+                    with self.assertRaises(KeyboardInterrupt):
+                        invoke()
+                    self.assertEqual(
+                        self.engine.mutations,
+                        ["commit", "create", "park", "start-staged"],
+                    )
+                    self.assertTrue(
+                        migration.graceful_pending(box.read_json(self.path))
+                    )
+                    self.assertIn(_SOURCE, self.engine.containers)
+                elif variant == "truthy-proof":
+                    with self.assertRaisesRegex(box.BoxError, "not confirmed"):
+                        invoke()
+                    self.assertEqual(
+                        self.engine.mutations,
+                        [
+                            "commit",
+                            "create",
+                            "park",
+                            "start-staged",
+                            "term-staged",
+                        ],
+                    )
+                    self.assertTrue(
+                        migration.graceful_pending(box.read_json(self.path))
+                    )
+                    self.assert_refused(migration.GRACEFUL_PENDING)
+                    self.assert_refused(migration.GRACEFUL_PENDING, rebuild=True)
+                    self.assertIn(_SOURCE, self.engine.containers)
+                else:
+                    invoke()
+                    self.assertEqual(
+                        self.engine.mutations,
+                        [
+                            "commit",
+                            "create",
+                            "park",
+                            "start-staged",
+                            "term-staged",
+                            "publish",
+                            "rm",
+                        ],
+                    )
+                    data = box.read_json(self.path)
+                    self.assertFalse(migration.in_progress(data))
+                    self.assertTrue(
+                        migration.replacement_matches(data, {"Id": _CANDIDATE})
+                    )
+                    self.assertNotIn(_SOURCE, self.engine.containers)
+                    self.assertEqual(
+                        self.engine.containers[_CANDIDATE]["Name"], data["container"]
+                    )
+                    self.assertEqual(
+                        self.engine.containers[_CANDIDATE]["State"]["Status"], "exited"
+                    )
+                self.assertEqual(
+                    len(helpers),
+                    int(
+                        variant
+                        in ("interrupted-proof", "truthy-proof", "matching-proof")
+                    ),
+                )
+                self.assert_preserved()
+
     @contextlib.contextmanager
     def fixture(self):
         with contextlib.ExitStack() as stack:

@@ -77,6 +77,7 @@ class AnnouncementWorkflowTests(unittest.TestCase):
             "inputs.release_tag": "",
             "inputs.skip_linkedin": False,
             "vars.LINKEDIN_ANNOUNCEMENTS": "true",
+            "needs.candidate.outputs.route": "legacy",
             "needs.publish.result": "success",
             "needs.build.outputs.publish_validated": "true",
             "secrets.BUFFER_API_KEY": "synthetic-only",
@@ -190,6 +191,17 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                     **{
                         "inputs.release_tag": tag,
                         "needs.build.outputs.publish_validated": validated,
+                    }
+                )
+                self.assertFalse(evaluate(condition(self.hook), context))
+
+    def test_studio_routes_do_not_preview_or_announce(self):
+        for route in ("studio", "hold"):
+            for tag in ("v1.6.99", "v1.7.250.dev0"):
+                context = self.context(
+                    **{
+                        "needs.candidate.outputs.route": route,
+                        "inputs.release_tag": tag,
                     }
                 )
                 self.assertFalse(evaluate(condition(self.hook), context))
@@ -434,6 +446,36 @@ class SelectedDevelToolFenceTests(unittest.TestCase):
             EXPECTED_IMAGE_SHA256="",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_marked_release_refused_before_preview_or_announcement_dependencies(self):
+        self.selected_tool(self.current_tool)
+        marker = self.root / ".github/studio-release-policy"
+        marker.parent.mkdir()
+        marker.write_text("studio-v1\n")
+        for marked in (False, True):
+            if marked:
+                self.git("add", ".github/studio-release-policy")
+                self.git("commit", "-m", "Select Studio publication")
+            for job_name in ("inspect", "announcement"):
+                source = job(
+                    APP.joinpath(".github/workflows/linkedin.yml").read_text(), job_name
+                )
+                guard = source.split("name: Refuse marked Studio releases\n", 1)[1]
+                script = textwrap.dedent(
+                    guard.split("run: |\n", 1)[1].split("\n      - ", 1)[0]
+                )
+                self.assertNotIn(
+                    "BUFFER_API_KEY",
+                    source.split("name: Refuse marked Studio releases", 1)[0],
+                )
+                result = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=self.root,
+                    env=self.env,
+                    capture_output=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, not marked)
 
     def test_current_policy_tool_passes_read_only_canonical_byte_check(self):
         self.selected_tool(self.current_tool)

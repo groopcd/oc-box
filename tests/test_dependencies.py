@@ -229,6 +229,13 @@ class DependencyTests(unittest.TestCase):
     def test_purge_checks_history_tools_before_confirmation_or_stopping(self):
         from types import SimpleNamespace
 
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        ident = "a" * 32
+        path = Path(temporary.name) / "workspaces" / ident / "workspace.json"
+        path.parent.mkdir(parents=True, mode=0o700)
+        data = {"id": ident, "version": 2}
+        box.atomic_json(path, data)
         with (
             patch.object(
                 deps, "probe", side_effect=lambda key: (key != "opencode", key)
@@ -238,8 +245,8 @@ class DependencyTests(unittest.TestCase):
             self.assertRaisesRegex(box.BoxError, "History-preserving purge"),
         ):
             box.purge(
-                Path("/tmp/example-registry"),
-                {},
+                path,
+                data,
                 SimpleNamespace(all=False, delete_sessions=False),
             )
         stop.assert_not_called()

@@ -89,6 +89,7 @@ def run_tui(
     file_drops=None,
     preview_relay=None,
     preview_open=None,
+    cwd=None,
 ):
     """Preserve terminal queries/input/resize; stop drawing at first UI text.
 
@@ -141,6 +142,7 @@ def run_tui(
                 stdout=slave,
                 stderr=slave,
                 env=env,
+                **({"cwd": cwd} if cwd is not None else {}),
             )
             os.close(slave)
             slave = None
@@ -148,7 +150,9 @@ def run_tui(
             tty.setraw(input_fd)
             handlers[signal.SIGWINCH] = signal.signal(signal.SIGWINCH, resize)
         else:
-            process = subprocess.Popen(command, env=env)
+            process = subprocess.Popen(
+                command, env=env, **({"cwd": cwd} if cwd is not None else {})
+            )
         handlers[signal.SIGINT] = signal.signal(signal.SIGINT, signal.SIG_IGN)
         handlers[signal.SIGTERM] = signal.signal(
             signal.SIGTERM, lambda *_: process.terminate()

@@ -1176,8 +1176,11 @@ def _dispose_verified(
                 remove_marker()
 
 
-def purge(box, path, selected, args):
+def purge(box, path, selected, args, *, before_effects=None):
     """Guarded plain purge dispatch, separate from discard and stale cleanup."""
+    if before_effects is None:
+        with box._ordinary_workspace_route(path, selected, "purge") as recheck:
+            return purge(box, path, selected, args, before_effects=recheck)
     stage = None
 
     def record(value):
@@ -1225,6 +1228,7 @@ def purge(box, path, selected, args):
 
             def recheck():
                 check_lock()
+                before_effects()
                 marker[0]()
 
             recheck()
@@ -1242,6 +1246,7 @@ def purge(box, path, selected, args):
                 != ident[:8]
             ):
                 raise disposal.Refused("Guarded purge cancelled.")
+            recheck()
             with (
                 stale_cleanup._retirement(
                     root, registration, create=True

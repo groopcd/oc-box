@@ -229,8 +229,8 @@ def admit():
             ADMITTED.reset(token)
 
 
-def _bounded_exchange(child, data, timeout, limits):
-    """Drain private output within hard byte limits, also bounding inherited EOF."""
+def _bounded_exchange(child, data, timeout, limits, *, reap=None):
+    """Drain bounded pipes through EOF, optionally requiring exact child reap."""
     deadline = time.monotonic() + timeout
     buffers = [bytearray(), bytearray()]
     sent = 0
@@ -279,7 +279,14 @@ def _bounded_exchange(child, data, timeout, limits):
                     if index >= 0:
                         raise
                     finish(key.fileobj)
-    if child.wait(timeout=left()) == 0 and sent != len(data):
+    if reap is None:
+        child.wait(timeout=left())
+    else:
+        left()
+        if reap(deadline) is not True:
+            raise RecoveryError("local-cleanup-unverified")
+        left()
+    if child.returncode == 0 and sent != len(data):
         raise RecoveryError("input-incomplete")
     return tuple(bytes(value) for value in buffers)
 

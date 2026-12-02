@@ -354,26 +354,70 @@ class DashboardBackendTests(unittest.TestCase):
         self.backend.selected = Mock(
             return_value=(Path("/private/workspace.json"), data)
         )
-        with (
-            patch.object(backend.workspace_service, "attach", return_value=lease),
-            patch.object(
-                backend.workspace_service,
-                "api",
-                return_value={
-                    "data": {"id": "ses_demo", "location": {"directory": "/project"}}
-                },
-            ),
+        source = (box.PACKAGE / "session_terminal.py").read_text()
+        for session in (None, "ses_selected"):
+            target = session or "ses_demo"
+            tail = [
+                "python3",
+                "-c",
+                source,
+                "http://127.0.0.1:1234",
+                target,
+                "/project",
+            ]
+            if session:
+                tail.append(backend.session_terminal.EXISTING_ONLY_ARGUMENT)
+            lease.__exit__.reset_mock()
+            with (
+                self.subTest(session=session),
+                patch.object(backend.workspace_service, "attach", return_value=lease),
+                patch.object(
+                    backend.workspace_service,
+                    "api",
+                    return_value={
+                        "data": {"id": target, "location": {"directory": "/project"}}
+                    },
+                ) as api,
+            ):
+                if session is None:
+                    handle = self.backend.terminal(data["id"])
+                else:
+                    handle = self.backend.terminal(
+                        data["id"], session, existing_only=True
+                    )
+                self.assertEqual(
+                    api.call_args.args[-2:], ("GET", "/api/session/" + target)
+                )
+                self.assertEqual(handle.command[:4], ["podman", "exec", "-i", "-t"])
+                self.assertEqual(handle.command[-len(tail) :], tail)
+                self.assertNotIn("synthetic-private-control", " ".join(handle.command))
+                self.assertNotIn("synthetic-private-control", repr(handle))
+                self.assertEqual(
+                    handle.environment["OPENCODE_PASSWORD"], "synthetic-private-control"
+                )
+                self.assertEqual(handle.session_id, target)
+                self.assertIs(handle.existing_only, session is not None)
+                handle.close()
+                lease.__exit__.assert_called_once()
+
+    def test_existing_only_requires_exact_session_and_literal_mode_before_attach(self):
+        self.box.valid_session_id = box.valid_session_id
+        self.backend.selected = Mock()
+        for session, mode, reason in (
+            (None, True, "invalid-session"),
+            ("", True, "invalid-session"),
+            ("ses_../other", True, "invalid-session"),
+            ("ses_" + "x" * 200, True, "invalid-session"),
+            ("ses_demo", 1, "invalid-mode"),
+            ("ses_demo", "existing-only", "invalid-mode"),
         ):
-            handle = self.backend.terminal(data["id"])
-        self.assertEqual(handle.command[:4], ["podman", "exec", "-i", "-t"])
-        self.assertNotIn("synthetic-private-control", " ".join(handle.command))
-        self.assertNotIn("synthetic-private-control", repr(handle))
-        self.assertEqual(
-            handle.environment["OPENCODE_PASSWORD"], "synthetic-private-control"
-        )
-        self.assertEqual(handle.session_id, "ses_demo")
-        handle.close()
-        lease.__exit__.assert_called_once()
+            with (
+                self.subTest(session=session, mode=mode),
+                self.assertRaises(backend.TerminalAttachmentError) as caught,
+            ):
+                self.backend.terminal("a" * 32, session, existing_only=mode)
+            self.assertEqual(caught.exception.reason, reason)
+        self.backend.selected.assert_not_called()
 
     def test_terminal_refusals_are_fixed_categories_not_private_exception_text(self):
         cases = (

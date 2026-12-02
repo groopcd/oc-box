@@ -90,6 +90,8 @@ class DuplexHost:
         self._input = bytearray()
         self._header = None
         self._open_queued = self._opened = self.ready = self.ended = False
+        self._native_identity = None
+        self._native_borrow_available = False
         self._queued_data = self._rx_data = self._rx_credit = None
         self._expected_ack = None
         self._send_serial = self._receive_serial = 0
@@ -141,9 +143,28 @@ class DuplexHost:
     def open(self):
         self._usable()
         if self._open_queued:
+            if self._native_borrow_available and self.ready and not self.ended:
+                # The fixed /api/info exchange already opened this original
+                # stream. Consume its single handoff, never issue another OPEN.
+                self._native_borrow_available = False
+                return
             raise DuplexHostError()
         self._open_queued = True
         self._append(wire.Op.OPEN, self._tag)
+
+    def _seal_native_borrow(self, identity):
+        self._usable()
+        if (
+            self._native_identity is not None
+            or identity is None
+            or not self.ready
+            or self.ended
+            or self._queued_data is not None
+            or self._rx_credit is not None
+        ):
+            raise DuplexHostError()
+        self._native_identity = identity
+        self._native_borrow_available = True
 
     def _append(self, op, payload):
         if len(self._out) >= 2:
@@ -496,7 +517,9 @@ _PUMP_STALL = 10  # Try cancellation before the guest's 15-second credit timeout
 _PEER_GONE = select.POLLHUP | select.POLLERR | select.POLLNVAL | select.POLLRDHUP
 
 
-def pump_worker(workers, use, tunnel, initial, *, pairing_path=None, deadline=None):
+def pump_worker(
+    workers, use, tunnel, initial, *, pairing_path=None, deadline=None, identity=None
+):
     """Unwired relay for a preclassified request on its registered worker.
 
     The caller pre-registers the exact native helper and supplies its fresh,
@@ -546,7 +569,11 @@ def pump_worker(workers, use, tunnel, initial, *, pairing_path=None, deadline=No
     ):
         raise DuplexHostError()
     tunnel._usable()
-    if tunnel._open_queued:
+    if tunnel._open_queued and not (
+        identity is not None
+        and tunnel._native_identity is identity
+        and tunnel._native_borrow_available
+    ):
         raise DuplexHostError()
     headers = NativeResponseHeaders(
         None if pairing_path is None else lambda: pairing_path

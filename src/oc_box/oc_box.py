@@ -505,6 +505,7 @@ def run_tui(command, *, file_drops=None):
     return relay(
         command,
         env=getattr(command, "environment", None),
+        **getattr(command, "engine_spawn_options", {}),
         **({"file_drops": file_drops} if file_drops is not None else {}),
         **preview_options,
     )
@@ -1115,6 +1116,10 @@ def run(
             else subprocess.run
         )
         guarded = runtime_safeguard.current()
+        reviewed_engine = runtime_safeguard.reviewed_engine()
+        command_engine = getattr(argv, "reviewed_engine", None)
+        if command_engine is not None and command_engine is not reviewed_engine:
+            raise BoxError("Guarded Podman command lost its reviewed engine.")
         if _bound_overlap() is not None and _history_overlap_engine_conflict():
             raise BoxError(
                 "The bound history source cannot share another runtime engine."
@@ -1127,7 +1132,26 @@ def run(
             raise BoxError(
                 "Ambient Podman is not available during guarded purge history."
             )
-        if (
+        if reviewed_engine is not None and (
+            command[:1] == ["podman"] or command_engine is not None
+        ):
+            box = sys.modules[__name__]
+            if kwargs.get("cwd") not in (None, "/") or "executable" in kwargs:
+                raise BoxError("Conflicting reviewed Podman engine selection.")
+            if isinstance(argv, ContainerCommand):
+                if command_engine is None:
+                    raise BoxError("Guarded Podman command lost its reviewed engine.")
+                kwargs.update(argv.engine_spawn_options)
+                environment = kwargs.get("env") or {}
+                if any(
+                    environment.get(key) != value
+                    for key, value in reviewed_engine.environment
+                ):
+                    raise BoxError("Guarded Podman command lost its local environment.")
+            else:
+                command = reviewed_engine.command(box, command)
+                kwargs.update(cwd="/", env=dict(reviewed_engine.environment))
+        elif (
             guarded
             and guarded.engine_env is not None
             and command
@@ -1305,6 +1329,7 @@ def _bound_overlap():
 def _history_overlap_engine_conflict():
     return (
         runtime_safeguard.current() is not None
+        or runtime_safeguard.reviewed_engine() is not None
         or history_reader.current() is not None
         or history_recovery.FENCE.get() is not None
         or workspace_service._DEVICE_LEASE.get() is not None
@@ -1473,6 +1498,21 @@ def validate_project(path):
     return project
 
 
+class _InvalidWorkspaceRegistration(BoxError):
+    def __init__(self, path):
+        self.path = path
+        super().__init__("The selected workspace registration is invalid.")
+
+
+def _read_workspace_selection(path, *, require_project=False):
+    data = read_json(path)
+    if type(data) is not dict or (
+        require_project and type(data.get("project")) is not str
+    ):
+        raise _InvalidWorkspaceRegistration(path)
+    return data
+
+
 def find_workspace(project=None, workspace_id=None, *, allow_identity_change=False):
     if workspace_id:
         if not re.fullmatch(r"[0-9a-f]{32}", workspace_id):
@@ -1480,7 +1520,7 @@ def find_workspace(project=None, workspace_id=None, *, allow_identity_change=Fal
         path = state_root() / "workspaces" / workspace_id / "workspace.json"
         if not path.exists():
             raise BoxError(f"Workspace not found: {workspace_id}")
-        return path, read_json(path)
+        return path, _read_workspace_selection(path)
     project = Path(project or Path.cwd()).resolve()
     marker = project / MARKER
     if marker.is_symlink():
@@ -1505,7 +1545,7 @@ def find_workspace(project=None, workspace_id=None, *, allow_identity_change=Fal
             f"Workspace marker has no matching host registry at {path}. "
             "Restore the registry or check OC_BOX_STATE_HOME/XDG_STATE_HOME before creating a new workspace."
         )
-    data = read_json(path)
+    data = _read_workspace_selection(path, require_project=True)
     if data["project"] != str(project):
         raise BoxError(
             "Workspace marker belongs to another directory; copied markers cannot authorize mounts."
@@ -1570,11 +1610,8 @@ def workspace_lock(path):
             raise BoxError(
                 "This workspace already has an active oc-box process. Exit it before changing its environment."
             ) from exc
-        held = workspace_service.LIFECYCLE_LOCK.set((path, stream))
-        try:
+        with workspace_service._hold_lifecycle_scope(path, stream):
             yield
-        finally:
-            workspace_service.LIFECYCLE_LOCK.reset(held)
 
 
 def repair_workspace(path, data):
@@ -2409,8 +2446,30 @@ class ContainerCommand(list):
     """Keep forwarded values out of argv/process listings and error messages."""
 
     def __init__(self, arguments, environment):
+        self.reviewed_engine = runtime_safeguard.reviewed_engine()
+        if self.reviewed_engine is not None:
+            if arguments[:2] != ["podman", "--remote=false"] or any(
+                environment.get(key) != value
+                for key, value in self.reviewed_engine.environment
+            ):
+                raise BoxError("Guarded Podman command lost its reviewed engine.")
+            arguments = self.reviewed_engine.command(sys.modules[__name__], arguments)
         super().__init__(arguments)
         self.environment = environment
+
+    @property
+    def engine_spawn_options(self):
+        if self.reviewed_engine is None:
+            return {}
+        if self.reviewed_engine is not runtime_safeguard.reviewed_engine():
+            raise BoxError("Guarded Podman command lost its reviewed engine.")
+        prefix = self.reviewed_engine.prefix(sys.modules[__name__])
+        if tuple(self[: len(prefix)]) != prefix or any(
+            self.environment.get(key) != value
+            for key, value in self.reviewed_engine.environment
+        ):
+            raise BoxError("Guarded Podman command lost its reviewed engine.")
+        return {"cwd": "/"}
 
 
 def maintenance_host_env():
@@ -3212,6 +3271,7 @@ def prepare_runtime(
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "timeout": 60,
+            **getattr(copy_command, "engine_spawn_options", {}),
         }
         proc = (
             history_recovery.run_admitted(
@@ -6176,7 +6236,7 @@ _GUARDED_PURGE_RESELECT = (
 )
 
 
-def purge(path, data, args):
+def purge(path, data, args, *, before_effects=None):
     # This legacy removal path is only for unguarded workspaces. In particular
     # a caller must never use it after a successful guarded history read.
     if (
@@ -6185,6 +6245,19 @@ def purge(path, data, args):
         or runtime_safeguard.entrypoint_migration.durable_registry(data)
     ):
         raise BoxError(_GUARDED_PURGE_RESELECT)
+    if before_effects is None:
+        catalog = _bulk_purge_route(path) if args.all else contextlib.nullcontext()
+        with (
+            catalog as check_catalog,
+            _ordinary_workspace_route(path, data, "purge") as check_route,
+        ):
+
+            def recheck():
+                check_route()
+                if check_catalog is not None:
+                    check_catalog()
+
+            return purge(path, data, args, before_effects=recheck)
     if not data.get("restore_incomplete") or args.all or args.delete_sessions:
         try:
             dependencies.require("history")
@@ -6226,6 +6299,8 @@ def purge(path, data, args):
         answer = input(f"Delete {summary}? Type {data['id'][:8]} to confirm: ")
         if answer != data["id"][:8]:
             raise BoxError("Purge cancelled.")
+    # Refusal here must not enter the ordinary stop in the finally below.
+    before_effects()
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
     try:
@@ -6938,6 +7013,98 @@ def _has_launcher_logging_flag(arguments):
     return False
 
 
+def _review_web_studio(web):
+    # An ID lookup alone does not check the project marker or VFS identity.
+    # Bind both selectors to the original registration, never a new workspace.
+    requested = web.workspace
+    if requested is not None and not re.fullmatch(r"[a-f0-9]{32}", requested):
+        raise ValueError
+    original = find_workspace(workspace_id=requested) if requested is not None else None
+    project = validate_project(
+        original[1]["project"] if original is not None else web.project or Path.cwd()
+    )
+
+    def select_project():
+        if not stat.S_ISREG((project / MARKER).lstat().st_mode):
+            raise ValueError
+        return find_workspace(project)
+
+    selected = select_project()
+    if original is not None and original != selected:
+        raise ValueError
+    path, data = original if original is not None else selected
+    if (
+        path is None
+        or type(data) is not dict
+        or type(data.get("version")) is not int
+        or data["version"] != 2
+        or data.get("id") != path.parent.name
+    ):
+        raise ValueError
+    reviewed_stop = workspace_control.observe(path)
+    if reviewed_stop is None:
+        # A partial control directory also reports missing-control; do not
+        # pass it on as reviewed absence. The owner rechecks under its gate.
+        try:
+            path.with_name(workspace_control._DIRECTORY).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError
+    if select_project() != (path, data):
+        raise ValueError
+    return path, data, reviewed_stop
+
+
+def _web_studio(web):
+    if __package__:
+        from . import studio_init_offer, web_studio_installed, web_studio_guest_owner
+        from .web_manager_stock_session import valid_session
+    else:
+        import studio_init_offer
+        import web_studio_installed
+        import web_studio_guest_owner
+        from web_manager_stock_session import valid_session
+
+    if not valid_session(web.session):
+        raise BoxError("--session must be a valid native root session ID.")
+    step = web_studio_installed.Step
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or not web_studio_guest_owner._regular_host()
+    ):
+        raise BoxError(step.FOREGROUND_REQUIRED.value)
+    try:
+        with studio_init_offer.terminal() as foreground:
+            if foreground is None:
+                raise BoxError(step.FOREGROUND_REQUIRED.value)
+            try:
+                path, data, reviewed_stop = _review_web_studio(web)
+            except (
+                BoxError,
+                OSError,
+                ValueError,
+                TypeError,
+                LookupError,
+                RuntimeError,
+            ):
+                raise BoxError(step.SCOPE_UNVERIFIED.value) from None
+            foreground.check()
+    except (OSError, ValueError):
+        raise BoxError(step.FOREGROUND_REQUIRED.value) from None
+    result = web_studio_installed.run_workspace(
+        sys.modules[__name__],
+        path,
+        data,
+        web.session,
+        reviewed_stop=reviewed_stop,
+        read_only=web.read_only,
+        send_only=web.send_only,
+    )
+    print(f"oc-box: {result.diagnostic}", file=sys.stderr)
+    return result.exit_code
+
+
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] == "--uninstall":
@@ -7002,7 +7169,9 @@ def main(argv=None):
     if arguments and arguments[0] == "secrets":
         return secrets_command(arguments[1:])
     if arguments and arguments[0] == "web":
-        web = workspace_service.web_parser().parse_args(arguments[1:])
+        web = workspace_service.parse_web_args(arguments[1:])
+        if web.studio:
+            return _web_studio(web)
         if os.environ.get("OC_BOX_CONTAINER") == "1":
             raise BoxError(
                 "Run 'oc-box web' from a host terminal; host workspace services are not exposed inside containers."
@@ -7082,6 +7251,8 @@ def _stop_selected(path, data, *, admitted=False, guard_binding=None):
         and _stop_guard_binding(path, current) != guard_binding
     ):
         raise BoxError(changed)
+    if migration.graceful_pending(current) is True:
+        raise BoxError(migration.GRACEFUL_PENDING)
     if migration.FIELD in current:
         raise BoxError(migration.PENDING)
     data = current
@@ -7154,7 +7325,101 @@ def _stop_selected(path, data, *, admitted=False, guard_binding=None):
         stop_container(data)
 
 
-def _stop_v2(path, data):
+@contextlib.contextmanager
+def _ordinary_registry_route(
+    path, workspace_id, command, *, registration=None, selected=None, read_only=False
+):
+    if __package__:
+        from . import web_studio_guest_durable_fence as guest_fence
+    else:
+        import web_studio_guest_durable_fence as guest_fence
+
+    def refusal():
+        route = "start/stop" if command in ("start", "stop") else command
+        return BoxError(
+            f"Ordinary {route} refused: the managed Studio guest fence is "
+            "present or workspace identity could not be verified. "
+            "Keep the original owner and state; inspect the workspace on the host."
+        )
+
+    try:
+        with guest_fence.ordinary_route(
+            path,
+            workspace_id,
+            registration=registration,
+            allow_equal_registration_replacement=(
+                command == "stop" and registration is not None
+            ),
+            read_only=read_only,
+        ) as check_route:
+            if selected is not None and selected() is not True:
+                raise guest_fence.GuestFenceError()
+
+            def recheck():
+                try:
+                    check_route()
+                except guest_fence.GuestFenceError:
+                    raise refusal() from None
+
+            recheck()
+            yield recheck
+    except guest_fence.GuestFenceError:
+        raise refusal() from None
+
+
+def _ordinary_workspace_route(path, data, command, *, read_only=False):
+    return _ordinary_registry_route(
+        path, data.get("id"), command, registration=data, read_only=read_only
+    )
+
+
+@contextlib.contextmanager
+def _bulk_purge_route(path):
+    if __package__:
+        from . import web_studio_guest_durable_fence as guest_fence
+    else:
+        import web_studio_guest_durable_fence as guest_fence
+
+    def require_selected_registry():
+        if path.parent.parent != state_root() / "workspaces":
+            raise guest_fence.GuestFenceError()
+
+    try:
+        require_selected_registry()
+        with guest_fence.bulk_purge_route(path) as check_catalog:
+
+            def recheck():
+                try:
+                    require_selected_registry()
+                    check_catalog()
+                except guest_fence.GuestFenceError:
+                    raise _bulk_purge_refusal() from None
+
+            yield recheck
+    except guest_fence.GuestFenceError:
+        raise _bulk_purge_refusal() from None
+
+
+def _bulk_purge_refusal():
+    return BoxError(
+        "Ordinary purge refused: --all requires a verified registry with no "
+        "managed Studio guest fence. Keep the original owner and state; "
+        "inspect the workspaces on the host."
+    )
+
+
+def _same_invalid_registration(path, select):
+    try:
+        select()
+    except _InvalidWorkspaceRegistration as error:
+        return error.path == path
+    return False
+
+
+def _stop_v2(path, data, *, before_effects=None):
+    if before_effects is None:
+        with _ordinary_workspace_route(path, data, "stop") as recheck:
+            return _stop_v2(path, data, before_effects=recheck)
     binding = _stop_guard_binding(path, data)
     guarded = bool(binding[0]) or binding[1] is not None
     if not guarded:
@@ -7164,14 +7429,17 @@ def _stop_v2(path, data):
     try:
         # Publish before reading the independent runtime sidecar. A pending
         # replacement must never cancel a stop request.
+        before_effects()
         workspace_control.request_stop(path)
         with workspace_control.admission(path, timeout=45):
+            before_effects()
             _stop_selected(path, data, admitted=True, guard_binding=binding)
             stopped = True
             workspace_control.require_certain(path)
     except workspace_control.ControlError as exc:
         # Best effort remains available only for a still-ordinary target.
         if not stopped and not guarded:
+            before_effects()
             _stop_selected(path, data, guard_binding=binding)
         raise BoxError(str(exc)) from None
 
@@ -7746,22 +8014,104 @@ def _main_command(args, argv):
         return 0
     if args.command != "purge" and (args.all or args.delete_sessions or args.yes):
         raise BoxError("--all, --delete-sessions, and --yes apply only to purge.")
+    with contextlib.ExitStack() as routing:
+        return _workspace_command(
+            args, argv, routing, owning_start_option=owning_start_option
+        )
+
+
+def _workspace_command(args, argv, routing, *, owning_start_option):
+    selection = None
     reset_selection = None
     backend_checked = False
+    recheck_route = None
+    recheck_bulk = None
+    invalid_registration = None
+    bulk = args.command == "purge" and args.all
+    gated = args.command in (
+        "start",
+        "stop",
+        "web",
+        "reset",
+        "terminal",
+        "sync",
+        "purge",
+        "repair",
+    )
+    if gated:
+
+        def select():
+            if args.command == "repair":
+                return find_workspace(
+                    args.project, args.workspace, allow_identity_change=True
+                )
+            return find_workspace(args.project, args.workspace)
+
+        try:
+            selection = select()
+            path, data = selection
+        except _InvalidWorkspaceRegistration as error:
+            if bulk:
+                # The single-record diagnostic exception cannot certify
+                # the whole registry for recursive project removal.
+                raise _bulk_purge_refusal() from None
+            if args.command == "reset" and args.reset_plan:
+                raise
+            # Keep the existing backend diagnostic order for an identified
+            # malformed legacy row only after proving this exact registry has
+            # no managed fence. It is not a candidate for update or launch.
+            invalid_registration, path = error, error.path
+            recheck_route = routing.enter_context(
+                _ordinary_registry_route(
+                    path,
+                    path.parent.name,
+                    args.command,
+                    selected=lambda: _same_invalid_registration(path, select),
+                )
+            )
+            if args.command == "web":
+                raise
+        else:
+            if data is not None:
+                if bulk:
+                    recheck_bulk = routing.enter_context(_bulk_purge_route(path))
+                if args.command != "reset":
+                    recheck_route = routing.enter_context(
+                        _ordinary_workspace_route(path, data, args.command)
+                    )
+            elif bulk:
+                raise BoxError(
+                    "No oc-box workspace registered here. Use 'oc-box list' or '--workspace ID'."
+                )
+    if args.command in ("start", "reset"):
+        startup_output.configure(lambda: _startup_logo_choice(args))
     if args.command == "reset":
-        # Preserve early launch-dependency diagnostics for the legacy invocation.
+        # Keep legacy launch diagnostics after the exact registry has been
+        # checked for a managed Studio fence.
         if not args.reset_plan and workspace_reset.legacy(args):
-            startup_output.configure(lambda: _startup_logo_choice(args))
+            if selection is not None and selection[1] is not None:
+                recheck_route = routing.enter_context(
+                    _ordinary_workspace_route(*selection, args.command)
+                )
+            if recheck_route is not None:
+                recheck_route()
             with loading_stage("Checking rootless Podman", stage="backend"):
                 check_backend(feature="launch")
             backend_checked = True
-        reset_selection = find_workspace(args.project, args.workspace)
+        if invalid_registration is not None:
+            recheck_route()
+            raise invalid_registration
+        reset_selection = selection
         path, data = reset_selection
         if not data:
             raise BoxError(
                 "No oc-box workspace registered here. Use 'oc-box list' or '--workspace ID'."
             )
-        request, intent = _reset_request(path, data, args)
+        with _ordinary_workspace_route(
+            path, data, args.command, read_only=True
+        ) as check_preview:
+            request, intent = _reset_request(path, data, args)
+            check_preview()
         if args.reset_plan:
             return workspace_reset.preview(request, intent)
         if request.mode == "recreate-required":
@@ -7773,16 +8123,23 @@ def _main_command(args, argv):
                 "Requested creation settings already match the registration; no rebuild."
             )
             return 0
+        if recheck_route is None:
+            recheck_route = routing.enter_context(
+                _ordinary_workspace_route(path, data, args.command)
+            )
         if request.mode in ("preferences", "policy", "fixed"):
+            recheck_route()
             return _reset_without_launch(path, data, args, request)
         args._reset_request = request
         validate_host_file_open(args, data=data)
         if args.host_drop is True:
             validate_host_drop()
         configure_host_clipboard(args)
-    if args.command in ("start", "reset") and not backend_checked:
-        startup_output.configure(lambda: _startup_logo_choice(args))
-    if args.command == "start" and os.environ.get("OC_BOX_CONTAINER") != "1":
+    if (
+        args.command == "start"
+        and invalid_registration is None
+        and os.environ.get("OC_BOX_CONTAINER") != "1"
+    ):
         if __package__:
             from .updater import UpdateError, automatic_upgrade
         else:
@@ -7795,43 +8152,49 @@ def _main_command(args, argv):
                 f"oc-box: automatic update unavailable: {str(exc).rstrip('.')}; continuing with the installed version.",
                 file=sys.stderr,
             )
-    web_selection = None
     web_attach_only = False
-    stop_selection = None
-    stop_v2 = False
-    purge_selection = None
-    if args.command == "purge":
-        purge_selection = find_workspace(args.project, args.workspace)
-        purge_path, selected = purge_selection
+    if args.command == "purge" and selection is not None:
+        purge_path, selected = selection
         if selected and runtime_safeguard.load(sys.modules[__name__], purge_path):
             # The separately locked route never queries an ambient engine or
             # reuses the ordinary label-wide purge.
+            if recheck_route is not None:
+                recheck_route()
             if __package__:
                 from . import guarded_purge
             else:
                 import guarded_purge
 
             return guarded_purge.purge(
-                sys.modules[__name__], purge_path, selected, args
+                sys.modules[__name__],
+                purge_path,
+                selected,
+                args,
+                before_effects=recheck_route,
             )
-    if args.command == "stop":
-        stop_selection = find_workspace(args.project, args.workspace)
-        _, selected = stop_selection
+    stop_v2 = False
+    if args.command == "stop" and selection is not None:
+        _, selected = selection
         stop_v2 = bool(
             selected
             and opencode_compat.major(selected.get("opencode_version", "1.0.0")) == 2
         )
     if args.command == "web":
-        web_selection = find_workspace(args.project, args.workspace)
-        _, selected = web_selection
+        _, selected = selection
         web_attach_only = bool(
             selected
             and opencode_compat.major(selected.get("opencode_version", "1.0.0")) == 2
             and workspace_service.controller_running(sys.modules[__name__], selected)
         )
         if not web_attach_only:
+            if recheck_route is not None:
+                recheck_route()
             args._opencode_release = detect_opencode_release(isolated=True)
             _validate_web_release(args, args._opencode_release)
+    if recheck_route is not None:
+        recheck_route()
+    if recheck_bulk is not None:
+        recheck_bulk()
     if not args.repair_private_home and not stop_v2 and not backend_checked:
         with loading_stage("Checking rootless Podman", stage="backend"):
             check_backend(
@@ -7846,18 +8209,15 @@ def _main_command(args, argv):
                     else {}
                 ),
             )
+    if invalid_registration is not None:
+        recheck_route()
+        raise invalid_registration
     image_preview_snapshot = None
     if not getattr(args, "persisted", False):
         state_root().mkdir(parents=True, exist_ok=True, mode=0o700)
     path, data = (
-        reset_selection
-        if reset_selection is not None
-        else web_selection
-        if web_selection is not None
-        else stop_selection
-        if stop_selection is not None
-        else purge_selection
-        if purge_selection is not None
+        selection
+        if selection is not None
         else find_workspace(
             args.project, args.workspace, allow_identity_change=args.command == "repair"
         )
@@ -7894,6 +8254,14 @@ def _main_command(args, argv):
         path, data = create_workspace(
             project, distro_name(args.distro or host_default())
         )
+    if gated and recheck_route is None:
+        # A fresh registration still needs the same gate before launch.
+        # Do not rescan and switch to another workspace after preflight.
+        recheck_route = routing.enter_context(
+            _ordinary_workspace_route(path, data, args.command)
+        )
+    if recheck_route is not None:
+        recheck_route()
     if data.get("version") != 2:
         raise BoxError(
             "This workspace uses the retired experimental tool-routing design. Purge it with the older launcher before creating a new environment."
@@ -7910,9 +8278,10 @@ def _main_command(args, argv):
     # never auto-restart a stopped container; the running TUI can then be exited.
     if args.command == "stop":
         if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 1:
+            recheck_route()
             _stop_selected(path, data)
         else:
-            _stop_v2(path, data)
+            _stop_v2(path, data, before_effects=recheck_route)
         print("Container stopped; files, packages, and conversations retained.")
         return 0
     if (
@@ -7924,6 +8293,7 @@ def _main_command(args, argv):
         and not runtime_safeguard.entrypoint_migration.in_progress(data)
     ):
         if args.command == "terminal" and not args.maintenance:
+            recheck_route()
             with workspace_service.attach(
                 sys.modules[__name__], path, data
             ) as connection:
@@ -7962,6 +8332,7 @@ def _main_command(args, argv):
         if args.command in ("start", "reset") and workspace_service.controller_running(
             sys.modules[__name__], data
         ):
+            recheck_route()
             if any(
                 (
                     args.new,
@@ -8056,13 +8427,11 @@ def _main_command(args, argv):
                         else {}
                     ),
                 )
-        if args.command == "web" and (
-            web_attach_only
-            or workspace_service.controller_running(sys.modules[__name__], data)
-        ):
+        if args.command == "web" and web_attach_only:
             # A request that observed an existing controller is attach-only.
             # Losing it before the actual attach must not turn this request
             # into an owner launch, native probe or vault unlock.
+            recheck_route()
             if args.no_vault:
                 raise BoxError(
                     "An attached web client cannot change vault use; exit the owning launcher before a --no-vault launch."
@@ -8074,23 +8443,48 @@ def _main_command(args, argv):
                 return workspace_service.web_session(
                     sys.modules[__name__], data, connection, args
                 )
+    if recheck_route is not None:
+        recheck_route()
     with workspace_lock(path), contextlib.ExitStack() as launch_context:
-        rechecked_path, data = find_workspace(None, data["id"])
-        if rechecked_path != path or not data or data.get("version") != 2:
-            raise BoxError(
-                "The workspace registration changed; retry with the intended workspace."
+        if recheck_route is not None:
+            recheck_route()
+        elif args.command != "repair":
+            rechecked_path, data = find_workspace(None, data["id"])
+            if rechecked_path != path or not data or data.get("version") != 2:
+                raise BoxError(
+                    "The workspace registration changed; retry with the intended workspace."
+                )
+        if args.command == "purge":
+
+            def before_purge():
+                recheck_route()
+                if recheck_bulk is not None:
+                    recheck_bulk()
+
+            before_purge()
+            return _locked_workspace_command(
+                path,
+                data,
+                args,
+                launch_context,
+                image_preview_snapshot,
+                before_purge=before_purge,
             )
         return _locked_workspace_command(
             path, data, args, launch_context, image_preview_snapshot
         )
 
 
-def _locked_workspace_command(path, data, args, launch_context, image_preview_snapshot):
+def _locked_workspace_command(
+    path, data, args, launch_context, image_preview_snapshot, *, before_purge=None
+):
     if data.get("restore_incomplete") and args.command != "purge":
         raise BoxError(
             "This workspace restore did not finish. Do not start it; inspect backup recovery staging and use plain purge by ID before retrying into a new destination."
         )
     migration = runtime_safeguard.entrypoint_migration
+    if migration.graceful_pending(data) is True:
+        raise BoxError(migration.GRACEFUL_PENDING)
     pending = migration.FIELD in data
     explicit = getattr(args, "convert_legacy_container", False) or getattr(
         args, "rebuild_legacy_container", False
@@ -8152,6 +8546,28 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             and args.command in ("start", "reset", "sync", "web", "terminal", "purge")
         )
     )
+    studio_options = {}
+    if (
+        not guard
+        and args.command == "start"
+        and data.get("ready") is True
+        and data.get("opencode_version") == "2.4.1"
+    ):
+        if __package__:
+            from . import studio_init_offer
+        else:
+            import studio_init_offer
+
+        review = launch_context.enter_context(
+            studio_init_offer.owning_review(sys.modules[__name__], path, data, args)
+        )
+        if review is not None:
+            studio_review, studio_engine = review
+            studio_options = {
+                "studio_review": studio_review,
+                "engine_env": studio_engine,
+            }
+            guard = True
     credentials_open = False
 
     def open_credentials():
@@ -8173,6 +8589,7 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
                 args,
                 record,
                 prepare_replacement=open_credentials,
+                **studio_options,
             )
         )
     if args.command == "web":
@@ -8327,7 +8744,10 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             ),
         )
     if args.command == "purge":
-        purge(path, data, args)
+        if before_purge is None:
+            purge(path, data, args)
+        else:
+            purge(path, data, args, before_effects=before_purge)
     return 0
 
 
@@ -8362,7 +8782,14 @@ def entrypoint():
     launch_options = None
     try:
         if command == "web":
-            launch_options = workspace_service.web_parser().parse_args(arguments[1:])
+            launch_options = workspace_service.parse_web_args(arguments[1:])
+            if launch_options.studio:
+                # This distinct request must never append ordinary launcher
+                # activity or consult its logging policy before admission.
+                try:
+                    return _web_studio(launch_options)
+                except KeyboardInterrupt:
+                    return 130
             launch_options.command = command
         elif command in _LOGGING_COMMANDS:
             # A selector-first command may be read-only. Use the actual parser

@@ -131,9 +131,9 @@ def _remaining(deadline):
     return remaining
 
 
-def _reply(raw):
+def _reply(raw, *, max_body=_MAX_BODY):
     head, separator, body = raw.partition(b"\r\n\r\n")
-    if not separator or len(head) > _MAX_HEAD or len(body) > _MAX_BODY:
+    if not separator or len(head) > _MAX_HEAD or len(body) > max_body:
         _refuse()
     status, *fields = head.split(b"\r\n")
     match = re.fullmatch(rb"HTTP/1\.[01] ([1-5][0-9]{2})(?: [\x20-\x7e]*)?", status)

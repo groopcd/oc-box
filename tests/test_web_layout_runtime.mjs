@@ -213,19 +213,26 @@ function boot({ failInitialRoute = false, initialWidth = 1200 } = {}) {
   }
   const switchView = view => get("workspace-layouts").children.find(b => b.dataset.view === view).click();
   const showSection = section => get("workspace-manager-nav").children.find(b => b.dataset.section === section).click();
-  const document = {
+  const document = Object.assign(new Events(), {
+    hidden: false,
     getElementById: get,
     createElementNS() { return new Element(); },
     createElement(tag) { assert.notEqual(tag, "iframe"); return new Element(); },
-  };
+  });
   const window = new Events();
   window.location = new URL("/auth/oc-box-sessions", origin);
   window.history = { replaceState(_state, _title, url) {
     if (failInitialRoute) throw new Error("Synthetic history API refusal");
     window.location = new URL(url, origin);
   } };
-  let observe;
-  window.setInterval = fn => { observe = fn; return 1; };
+  const timers = new Map();
+  let nextTimer = 1;
+  window.setInterval = (fn, delay) => {
+    const id = nextTimer++;
+    timers.set(id, { fn, delay });
+    return id;
+  };
+  window.clearInterval = id => timers.delete(id);
   for (const name of ["localStorage", "indexedDB", "sessionStorage"])
     Object.defineProperty(window, name, { get() { assert.fail("shell read browser state"); } });
   const wide = new Events(), roomy = new Events();
@@ -247,9 +254,10 @@ function boot({ failInitialRoute = false, initialWidth = 1200 } = {}) {
   resize(initialWidth, initialWidth >= 1001);
   const generations = [];
   window.addEventListener("oc-box:selection-changed", event => generations.push(event.detail?.sessionID ?? null));
-  const network = { calls: [], catalog: bootstrap, selected: bravo, pending: null, history: null };
+  const network = { calls: [], signals: [], catalog: bootstrap, selected: bravo, pending: null, history: null };
   const fetch = async (url, options) => {
     network.calls.push(url);
+    network.signals.push(options.signal);
     assert.equal(options.method, undefined);
     assert.equal(options.credentials, "same-origin");
     assert.equal(options.body, undefined);
@@ -266,14 +274,36 @@ function boot({ failInitialRoute = false, initialWidth = 1200 } = {}) {
   vm.runInNewContext(source, { document, window, URL, fetch, AbortController, CustomEvent: class {
     constructor(type, options) { Object.assign(this, { type, ...options }); }
   } });
-  return { get, root, frame, window, switchView, showSection, resize, generations, network,
-    shell: window.ocBoxWebShell, tick: () => observe() };
+  return { get, root, frame, window, document, switchView, showSection, resize, generations, network, timers,
+    shell: window.ocBoxWebShell, tick: () => timers.get(1)?.fn() };
 }
 const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const rowTitle = row => row.children[1].children[0].textContent;
 const rowDetails = row => row.children[1].children[1].textContent;
 const manageRows = get => get("workspace-manager-session-rows").children;
 const rowAction = row => row.children[0].children[0];
+
+{
+  const f = boot();
+  const { get, frame, network } = f;
+  f.switchView("manager");
+  f.showSection("sessions");
+  const favorite = () => manageRows(get)[0].children[3].children[0];
+  assert.equal(favorite().getAttribute("aria-pressed"), "false");
+  favorite().click();
+  assert.equal(favorite().getAttribute("aria-pressed"), "true");
+  const only = get("workspace-manager-favorites-only");
+  only.checked = true;
+  only.emit("change");
+  assert.equal(manageRows(get).length, 1);
+  favorite().click();
+  assert.equal(manageRows(get).length, 0);
+  assert.match(get("workspace-manager-session-count").textContent, /No favorites/);
+  assert.equal(only.focused, true);
+  assert.deepEqual(network.calls, []);
+  assert.equal(frame.srcWrites, 0);
+  assert.equal(frame.draft, "synthetic unsent draft");
+}
 
 {
   const f = boot({ failInitialRoute: true, initialWidth: 390 });
@@ -489,6 +519,70 @@ const rowAction = row => row.children[0].children[0];
   get("workspace-manager-status-refresh").click();
   await settle();
   assert.deepEqual(f.network.calls, ["/auth/oc-box-sessions/catalog"]);
+}
+
+{
+  const f = boot();
+  const { get, frame, network, timers, document, window } = f;
+  const state = get("workspace-manager-follow-status");
+  const followTimer = () => [...timers.values()].find(record => record.delay === 7000)?.fn;
+  f.switchView("manager");
+  assert.equal(state.textContent, "Automatic refresh off.");
+  assert.equal(timers.size, 1); // Only the pre-existing in-page navigation observer.
+  f.showSection("settings");
+  get("workspace-manager-follow").checked = true;
+  const seconds = get("workspace-manager-refresh-seconds");
+  seconds.value = "0";
+  get("workspace-settings-apply").click();
+  assert.match(get("workspace-settings-notice").textContent, /1 to 60/);
+  f.showSection("status");
+  assert.equal(state.textContent, "Automatic refresh off.");
+  f.showSection("settings");
+  seconds.value = "7";
+  get("workspace-settings-apply").click();
+  assert.equal(timers.size, 1); // Never follow while Settings is visible.
+  f.showSection("status");
+  assert.equal(state.textContent, "Checking TUI membership every 7s.");
+  assert.deepEqual(network.calls, []);
+  let release;
+  network.pending = new Promise(resolve => { release = resolve; });
+  const tick = followTimer();
+  tick();
+  tick();
+  get("workspace-manager-status-refresh").click();
+  assert.deepEqual(network.calls, ["/auth/oc-box-sessions/catalog"]);
+  const cancelled = network.signals[0];
+  assert.equal(cancelled.aborted, false);
+  f.showSection("sessions");
+  assert.equal(cancelled.aborted, true);
+  assert.equal(followTimer(), undefined);
+  network.catalog = null; // A late reply cannot replace verified data with a failure.
+  tick(); // A retired timer callback cannot issue a request.
+  release();
+  network.pending = null;
+  await settle();
+  assert.match(get("workspace-manager-membership-status").textContent, /2 verified open/);
+  f.showSection("status");
+  tick();
+  assert.equal(network.calls.length, 1); // Away and back does not revive the old timer.
+  document.hidden = true;
+  document.emit("visibilitychange");
+  assert.equal(followTimer(), undefined);
+  document.hidden = false;
+  document.emit("visibilitychange");
+  followTimer()();
+  await settle();
+  assert.match(state.textContent, /paused after a failed check/);
+  assert.equal(followTimer(), undefined);
+  network.catalog = bootstrap;
+  get("workspace-manager-status-refresh").click();
+  await settle();
+  assert.equal(typeof followTimer(), "function"); // A successful explicit check resumes follow.
+  window.emit("pagehide");
+  assert.equal(timers.size, 0);
+  assert(network.calls.every(url => url === "/auth/oc-box-sessions/catalog"));
+  assert.equal(frame.srcWrites, 0);
+  assert.equal(frame.draft, "synthetic unsent draft");
 }
 
 {

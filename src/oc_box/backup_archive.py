@@ -7,6 +7,8 @@ copied; SELinux is relabeled by Podman when a restored project is mounted.
 """
 
 import argparse
+import io
+import json
 import os
 from pathlib import Path, PurePosixPath
 import stat
@@ -178,6 +180,99 @@ def create(root, *, excluded_inode=None):
         os.close(root_fd)
 
 
+def _safe_name(name):
+    path = PurePosixPath(name)
+    if (
+        not name
+        or path.is_absolute()
+        or any(part in ("", ".", "..") for part in name.split("/"))
+        or "\0" in name
+        or "\\" in name
+    ):
+        raise ValueError("Unsafe archive path")
+    return path
+
+
+def _member_size(member):
+    if member.sparse is not None:
+        raise ValueError("Sparse archive extensions are not accepted")
+    if not member.isreg() and member.size != 0:
+        raise ValueError("Nonregular archive entries cannot carry payload data")
+    if member.size < 0:
+        raise ValueError("Invalid archive size")
+    return member.size
+
+
+def registry_payload(workspace, project):
+    """Create the registry component from reviewed identity fields in memory."""
+    data = json.dumps({"id": workspace, "project": project}, sort_keys=True).encode()
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        entry = tarfile.TarInfo("workspace.json")
+        entry.mode, entry.size = 0o600, len(data)
+        archive.addfile(entry, io.BytesIO(data))
+    return stream.getvalue()
+
+
+def verify_registry(stream, limit, record_limit, workspace, project):
+    """Check a registry component without writing any archived evidence."""
+    seen = set()
+    types = {}
+    matched = False
+    total = 0
+    with tarfile.open(fileobj=stream, mode="r|", tarinfo=BoundedTarInfo) as archive:
+        for member in archive:
+            if member.name == ".":
+                if seen or not member.isdir() or member.size != 0:
+                    raise ValueError("Invalid root directory archive entry")
+                seen.add(".")
+                continue
+            name = member.name.rstrip("/") if member.isdir() else member.name
+            path = _safe_name(name)
+            total += _member_size(member)
+            if total > limit or name in seen:
+                raise ValueError("Registry archive exceeds its bounds")
+            for parent in path.parents:
+                if types.setdefault(parent, tarfile.DIRTYPE) != tarfile.DIRTYPE:
+                    raise ValueError("Archive would traverse a symlink/non-directory")
+                if len(types) >= 2_000_000:
+                    raise ValueError("Registry archive exceeds its bounds")
+            seen.add(name)
+            if not member.isdir() and path in types:
+                raise ValueError("Archive entry collides with an ancestor directory")
+            if member.isreg():
+                types[path] = tarfile.REGTYPE
+            elif member.islnk():
+                if types.get(_safe_name(member.linkname)) != tarfile.REGTYPE:
+                    raise ValueError("Hardlink must name a prior regular archive entry")
+                types[path] = tarfile.REGTYPE
+            elif member.issym():
+                if "\0" in member.linkname:
+                    raise ValueError("Invalid link target")
+                types[path] = tarfile.SYMTYPE
+            elif member.isdir():
+                types[path] = tarfile.DIRTYPE
+            else:
+                raise ValueError("Device nodes, sockets, and FIFOs are not restored")
+            if name == "workspace.json":
+                if not member.isreg() or member.size > record_limit:
+                    raise ValueError(
+                        "Recovered registry must be a bounded regular file"
+                    )
+                with archive.extractfile(member) as record:
+                    value = json.load(record)
+                matched = (
+                    type(value) is dict
+                    and value.get("id") == workspace
+                    and value.get("project") == project
+                )
+    # Even discarded bytes must pass age's final authentication check.
+    while stream.read(1024 * 1024):
+        pass
+    if not matched:
+        raise ValueError("Recovered registry does not match manifest")
+
+
 def extract(root, limit, owners=False, *, stream=None):
     root = Path(root)
     if root.is_symlink() or not root.is_dir() or any(root.iterdir()):
@@ -188,20 +283,8 @@ def extract(root, limit, owners=False, *, stream=None):
     directories = []
     total = 0
 
-    def safe_name(name):
-        path = PurePosixPath(name)
-        if (
-            not name
-            or path.is_absolute()
-            or any(part in ("", ".", "..") for part in name.split("/"))
-            or "\0" in name
-            or "\\" in name
-        ):
-            raise ValueError("Unsafe archive path")
-        return path
-
     def destination(name):
-        path = safe_name(name)
+        path = _safe_name(name)
         current = root
         for part in path.parts[:-1]:
             current = current / part
@@ -221,17 +304,12 @@ def extract(root, limit, owners=False, *, stream=None):
                 directories.append((root, member))
                 continue
             name = member.name.rstrip("/") if member.isdir() else member.name
-            if member.sparse is not None:
-                raise ValueError("Sparse archive extensions are not accepted")
-            if not member.isreg() and member.size != 0:
-                raise ValueError("Nonregular archive entries cannot carry payload data")
+            size = _member_size(member)
             path = destination(name)
             if name in seen or len(seen) >= 2_000_000:
                 raise ValueError("Duplicate/excessive archive entries")
             seen.add(name)
-            if member.size < 0:
-                raise ValueError("Invalid archive size")
-            total += member.size
+            total += size
             if total > limit:
                 raise ValueError("Archive expanded beyond its bound")
             if member.isdir():
@@ -262,7 +340,7 @@ def extract(root, limit, owners=False, *, stream=None):
                     raise ValueError("Invalid link target")
                 os.symlink(member.linkname, path)
             elif member.islnk():
-                target = str(safe_name(member.linkname))
+                target = str(_safe_name(member.linkname))
                 if target not in regular:
                     raise ValueError("Hardlink must name a prior regular archive entry")
                 os.link(root / target, path, follow_symlinks=False)
@@ -297,18 +375,36 @@ def apply_metadata(path, member, owners):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("create", "extract"))
-    parser.add_argument("root", type=Path)
-    parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--owners", action="store_true")
-    parser.add_argument("--exclude-inode", type=int, nargs=2)
+    actions = parser.add_subparsers(dest="action", required=True)
+    create_parser = actions.add_parser("create")
+    create_parser.add_argument("root", type=Path)
+    create_parser.add_argument("--exclude-inode", type=int, nargs=2)
+    extract_parser = actions.add_parser("extract")
+    extract_parser.add_argument("root", type=Path)
+    extract_parser.add_argument("--limit", type=int, required=True)
+    extract_parser.add_argument("--owners", action="store_true")
+    verify_parser = actions.add_parser("verify-registry")
+    verify_parser.add_argument("workspace")
+    verify_parser.add_argument("project")
+    verify_parser.add_argument("--limit", type=int, required=True)
+    verify_parser.add_argument("--record-limit", type=int, required=True)
     args = parser.parse_args()
     if args.action == "create":
         create(
             args.root,
             excluded_inode=tuple(args.exclude_inode) if args.exclude_inode else None,
         )
-    else:
-        if args.limit < 1 or args.exclude_inode is not None:
+    elif args.action == "extract":
+        if args.limit < 1:
             raise ValueError("A positive extraction bound is required")
         extract(args.root, args.limit, args.owners)
+    else:
+        if args.limit < 1 or args.record_limit < 1:
+            raise ValueError("Positive registry verification bounds are required")
+        verify_registry(
+            sys.stdin.buffer,
+            args.limit,
+            args.record_limit,
+            args.workspace,
+            args.project,
+        )

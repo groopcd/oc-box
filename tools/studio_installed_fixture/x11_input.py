@@ -1,0 +1,433 @@
+"""Fixture-only XTEST gestures for three fixed first-party Studio controls.
+
+The caller owns disposable-guest admission and the explicit Send approval.
+The pointer must already be on the approved control. XTEST routes through
+the current seat, so the final samples and dispatch are not atomic.
+"""
+
+from contextlib import contextmanager, ExitStack
+from enum import Enum
+import os
+from pathlib import Path
+import re
+from struct import pack, unpack_from
+from time import monotonic
+from weakref import WeakSet
+
+from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
+
+
+_ACTIVE = WeakSet()
+_CORE_BUTTONS = (1 << 2) | (1 << 3)
+# web_manager_page.chat_html: the enclosing layout div can flatten in AX.
+_CHAT_CHOICE = stock_window.MarkupStep(
+    "div", stock_window._STRUCTURE, ("id", "studio-chat-choice"), may_flatten=True
+)
+
+
+class _ViewButton(Enum):
+    ORIGINAL = ("studio-open-stock", "Original OpenCode", "toggle button")
+    REFRESH = ("studio-refresh-chat", "Refresh transcript", "push button")
+
+
+class ClickUnconfirmed(RuntimeError):
+    """A dispatch may have taken effect. Never retry this action."""
+
+
+def _xtest_version(wire, opcode, deadline):
+    request = pack("<BBHBxH", opcode, 0, 2, 2, 2)
+    reply = wire.exchange(request, deadline).reply
+    delivery._require(
+        len(reply) == 32 and (reply[1], unpack_from("<H", reply, 8)[0]) == (2, 2),
+        "x11-xtest-version-unverified",
+    )
+
+
+def _primary_mapping(wire, deadline):
+    reply = wire.exchange(b"\x75\x00\x01\x00", deadline).reply  # GetPointerMapping
+    count = reply[1]
+    delivery._require(
+        count > 0
+        and len(reply) == 32 + ((count + 3) & ~3)
+        and reply[32] == 1
+        and reply[32 : 32 + count].count(1) == 1,
+        "x11-primary-button-mapping-unverified",
+    )
+
+
+def _core_window(wire, target, deadline):
+    request = pack("<BBHI", 3, 0, 2, target.window)  # GetWindowAttributes
+    reply = wire.exchange(request, deadline).reply
+    delivery._require(
+        len(reply) == 44
+        and unpack_from("<H", reply, 12)[0] == 1  # InputOutput
+        and reply[26] == 2  # Viewable
+        and (unpack_from("<I", reply, 32)[0] & _CORE_BUTTONS) == _CORE_BUTTONS,
+        "x11-core-button-target-unverified",
+    )
+    # allEventMasks shows core selection on the window, not which client will
+    # receive an event. The separate RECORD verifier still refuses XI2.
+
+
+def _hit(binding, control, target, deadline, *, path=None, enabled):
+    """Check the exact Chat button hit without invoking accessible actions."""
+    category = "x11-chat-send-hit-unverified"
+    anchors = binding._anchors
+    delivery._require(
+        (control.socket_path, control.bus_id, control.document)
+        == (binding._bus[0], anchors.bus_id, anchors.document),
+        category,
+    )
+    with binding._pinned_read(deadline=deadline) as read:
+        delivery._require(read.bus_id() == anchors.bus_id, category)
+        if enabled:
+            current = stock_window._chat_send_path(read, anchors.document)
+            delivery._require(
+                current[-1] == control.button and (path is None or current == path),
+                category,
+            )
+            path = current
+        else:
+            # A real Send can disable the same button. Require its same shown
+            # ancestry and hit, without requiring that it can be clicked again.
+            parent = anchors.document
+            for node in path:
+                delivery._require(
+                    node in read.children(parent) and stock_window._shown(read, node),
+                    category,
+                )
+                parent = node
+            button = control.button
+            markup = read.markup(button)
+            delivery._require(
+                read.role(button) == "push button"
+                and read.name(button) == "Send"
+                and markup.get("tag") == "button"
+                and markup.get("class") == "send",
+                category,
+            )
+        hit = read._query(
+            "call",
+            anchors.document,
+            "org.a11y.atspi.Component",
+            "GetAccessibleAtPoint",
+            b"(so)",
+            "iiu",
+            str(target.root_x),
+            str(target.root_y),
+            "0",
+        )
+        expected = f'"{control.button[0]}" "{control.button[1]}"'.encode("ascii")
+        delivery._require(hit == expected, category)
+    binding.recheck(deadline=deadline)
+    return path
+
+
+def _view_hit(binding, control, target, deadline, *, enabled):
+    category = "x11-studio-view-hit-unverified"
+    anchors = binding._anchors
+    with binding._pinned_read(deadline=deadline) as read:
+        delivery._require(read.bus_id() == anchors.bus_id, category)
+        document = anchors.document
+        tree = stock_window._TurnTree(read, document)
+        if enabled or control is _ViewButton.REFRESH:
+            path = stock_window._studio_view_path(tree, document, None)
+        else:
+            # Opening Original may immediately hide Chat and disable Original.
+            # The first-party toggle itself must still be shown at the same hit.
+            path = tree.path(document, (stock_window._MAIN,))
+
+        def button(parent, node_id, label, role, *, enabled):
+            matches = [
+                (node, actual_role, markup)
+                for node, actual_role in tree.children(parent)
+                if (markup := read.markup(node)).get("id") == node_id
+            ]
+            delivery._require(len(matches) == 1, category)
+            node, actual_role, markup = matches[0]
+            state = read.state(node)
+            required = (stock_window._SHOWING, stock_window._VISIBLE)
+            if enabled:
+                required += (stock_window._ENABLED, stock_window._SENSITIVE)
+            delivery._require(
+                actual_role == role
+                and markup == {"tag": "button", "id": node_id}
+                and read.name(node) == label
+                and stock_window._has(state, *required)
+                and not stock_window._has(state, stock_window._EDITABLE),
+                category,
+            )
+            return node
+
+        if control is _ViewButton.ORIGINAL:
+            path = (document, *tree.path(path[1], (_CHAT_CHOICE,)))
+            button(path[-1], "studio-open-chat", "Chat", "toggle button", enabled=False)
+        hit = button(path[-1], *control.value, enabled=enabled)
+        delivery._require(
+            read.at_point(document, (target.root_x, target.root_y)) == hit, category
+        )
+    binding.recheck(deadline=deadline)
+    return (*path, hit)
+
+
+def _press_release(wire, opcode, deadline):
+    # XTEST 2.2 FakeInput (36 bytes each): CurrentTime, core device, and no
+    # destination window, delay, or pointer motion. Send both events and the
+    # ordered error-checking round trip in one bounded write.
+    press = pack("<BBHBB30x", opcode, 2, 9, 4, 1)
+    release = pack("<BBHBB30x", opcode, 2, 9, 5, 1)
+    wire._send(press + release + x11._FOCUS, deadline)
+    wire.sequence = (wire.sequence + 3) & 0xFFFF
+    reply = wire.reply(wire.sequence, deadline)
+    delivery._require(
+        len(reply) == 32 and reply[1] <= 2, "x11-xtest-barrier-unverified"
+    )
+
+
+@contextmanager
+def arm_chat_send(browser, binding, control, *, session, window, point, deadline):
+    """Prepare a scoped, one-use ``dispatch()``; leaving the context closes it.
+
+    The sealed driver must have the exact enrolled StockBrowser binding and
+    its ``acquire_send_control()`` result. No pointer placement, refocus,
+    keyboard entry, navigation or invitation handling is provided. For a live
+    acceptance case, call ``dispatch()`` within the independently armed
+    ``collect_click()`` with the same browser, binding, session, XID and point.
+    An error or interruption after writing leaves the action uncertain.
+    """
+    delivery._require(
+        type(control) is stock_window.SendControl, "x11-xtest-admission-unverified"
+    )
+    with _arm_button(
+        browser,
+        binding,
+        control,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+    ) as (dispatch, _):
+        yield dispatch
+
+
+def click_original_open_code(browser, tab, *, session, window, point, deadline):
+    """Deliver one click on the outer page's Original OpenCode toggle from Chat.
+
+    Use the original manually enrolled tab and reviewed XID with the pointer
+    already on the toggle. Success covers Xorg delivery, not iframe readiness.
+    On an unconfirmed click, end this attempt; do not reissue it.
+    """
+    _click_view(
+        browser,
+        tab,
+        _ViewButton.ORIGINAL,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+    )
+
+
+def click_chat_refresh_transcript(browser, tab, *, session, window, point, deadline):
+    """Deliver one click on the shown first-party Chat's Refresh transcript.
+
+    Use the original manually enrolled tab and reviewed XID with the pointer
+    already on Refresh. Observe the settled transcript separately.
+    On an unconfirmed click, end this attempt; do not reissue it.
+    """
+    _click_view(
+        browser,
+        tab,
+        _ViewButton.REFRESH,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+    )
+
+
+def _click_view(browser, tab, control, *, session, window, point, deadline):
+    delivery._require(
+        type(control) is _ViewButton
+        and type(tab) is stock_window._ExistingTab
+        and tab._armed
+        and tab._spent
+        and tab._child is not None
+        and type(tab._manager) is stock_window._WindowBinding
+        and tab._manager._child is tab._child,
+        "x11-studio-view-tab-unverified",
+    )
+    binding = tab._manager
+    attempted = False
+    try:
+        with _arm_button(
+            browser,
+            binding,
+            control,
+            session=session,
+            window=window,
+            point=point,
+            deadline=deadline,
+        ) as (dispatch, target):
+            with x11.collect_click(
+                browser,
+                binding,
+                session=session,
+                window=window,
+                point=point,
+                deadline=deadline,
+            ) as observed:
+                dispatch()
+                attempted = True
+            pair = observed.receipt
+            delivery._require(
+                type(pair) is delivery.DeliveredPair and pair.target == target,
+                "x11-studio-view-delivery-unverified",
+            )
+    except delivery.DeliveryUnverified:
+        if attempted:
+            raise ClickUnconfirmed("x11-xtest-click-unconfirmed") from None
+        raise
+
+
+@contextmanager
+def _arm_button(browser, binding, control, *, session, window, point, deadline):
+    now = monotonic()
+    delivery._require(
+        type(browser) is stock_browser.StockBrowser
+        and type(binding) is stock_window._WindowBinding
+        and type(control) in (stock_window.SendControl, _ViewButton)
+        and browser._binding
+        and browser._navigation_started
+        and browser not in _ACTIVE
+        and type(window) is int
+        and 0 < window <= delivery._CARD32
+        and type(point) is tuple
+        and len(point) == 2
+        and all(type(n) is int and 0 <= n <= 32767 for n in point)
+        and type(deadline) in (float, int)
+        and now < deadline < float("inf"),
+        "x11-xtest-admission-unverified",
+    )
+    deadline = min(deadline, now + x11._MAX_SECONDS)
+    spent = attempted = False
+    _ACTIVE.add(browser)
+    try:
+        env = stock_browser._environment(browser._home, browser._desktop)
+        display, auth = env.get("DISPLAY"), env.get("XAUTHORITY")
+        delivery._require(
+            env.get("XDG_SESSION_TYPE") == "x11"
+            and "WAYLAND_DISPLAY" not in env
+            and isinstance(display, str)
+            and re.fullmatch(r":(?:0|[1-9][0-9]{0,2})", display)
+            and auth is not None,
+            "x11-xtest-desktop-unverified",
+        )
+        pid = browser.check_current()
+        seat = x11._login_session(session, display, deadline)
+        with ExitStack() as files:
+            display_number = display[1:]
+            socket_path = x11._X_SOCKETS / ("X" + display_number)
+            raw = x11._connect(files, socket_path, deadline)
+            server = x11._Server(files, socket_path, raw)
+
+            def same_session(bound):
+                x11._remaining(bound)
+                delivery._require(
+                    x11._login_session(
+                        session, display, bound, server_pid=server.peer[0]
+                    )
+                    == seat,
+                    "x11-xtest-seat-changed",
+                )
+                server.current()
+
+            same_session(deadline)
+            cookie, authority = x11._authority(files, Path(auth), display_number)
+            wire = x11._Wire(raw, cookie, deadline)
+            del cookie
+            delivery._require(wire.root != window, "x11-xtest-recipient-unverified")
+            xres, record = x11._versions(wire, deadline)
+            xtest = x11._extension(wire, b"XTEST", deadline)
+            delivery._require(
+                xtest not in (xres, record), "x11-xtest-opcode-unverified"
+            )
+            _xtest_version(wire, xtest, deadline)
+            base = x11._recipient(wire, xres, window, pid, deadline)
+            target = delivery.Target(pid, base, window, wire.root, *point)
+            auth_path, fd, stamp = authority
+
+            def sample(bound, *, expected=None, enabled):
+                same_session(bound)
+                delivery._require(
+                    x11._stamp(auth_path)
+                    == stock_window._file_stamp(os.fstat(fd))
+                    == stamp,
+                    "x11-xtest-authority-changed",
+                )
+                rect = x11._browser_point(browser, binding, target, bound)
+                if type(control) is stock_window.SendControl:
+                    path = _hit(
+                        binding,
+                        control,
+                        target,
+                        bound,
+                        path=None if expected is None else expected[1],
+                        enabled=enabled,
+                    )
+                else:
+                    path = _view_hit(binding, control, target, bound, enabled=enabled)
+                delivery._require(
+                    expected is None or (rect, path) == expected,
+                    "x11-xtest-target-changed",
+                )
+                delivery._require(
+                    x11._recipient(wire, xres, window, pid, bound) == base,
+                    "x11-xtest-recipient-changed",
+                )
+                _core_window(wire, target, bound)
+                _primary_mapping(wire, bound)
+                x11._covers_document(wire, target, rect, bound)
+                x11._pointer(wire, target, bound)
+                server.current()
+                wire.quiet(bound)
+                return rect, path
+
+            initial = sample(deadline, enabled=True)
+
+            def dispatch():
+                nonlocal spent, attempted
+                delivery._require(not spent, "x11-xtest-action-unavailable")
+                spent = True
+                bound = min(deadline, monotonic() + x11._WIRE_SECONDS)
+                try:
+                    sample(bound, expected=initial, enabled=True)
+                    x11._remaining(bound)
+                except (
+                    OSError,
+                    stock_browser.BrowserUnverified,
+                    stock_window.WindowUnverified,
+                ):
+                    raise delivery.DeliveryUnverified(
+                        "x11-xtest-target-unverified"
+                    ) from None
+                attempted = True
+                try:
+                    _press_release(wire, xtest, bound)
+                    sample(bound, expected=initial, enabled=False)
+                except (
+                    OSError,
+                    delivery.DeliveryUnverified,
+                    stock_browser.BrowserUnverified,
+                    stock_window.WindowUnverified,
+                ):
+                    raise ClickUnconfirmed("x11-xtest-click-unconfirmed") from None
+
+            yield dispatch, target
+    except (OSError, stock_browser.BrowserUnverified, stock_window.WindowUnverified):
+        if attempted:
+            raise ClickUnconfirmed("x11-xtest-click-unconfirmed") from None
+        raise delivery.DeliveryUnverified("x11-xtest-transport-unverified") from None
+    finally:
+        spent = True
+        _ACTIVE.remove(browser)

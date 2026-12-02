@@ -278,7 +278,13 @@ class LinuxPrivateMemoryTests(unittest.TestCase):
                 )
                 try:
                     self.assertFalse(memory.is_sealed(fd))
-                    os.write(fd, b"bytes")
+                    os.ftruncate(fd, 5)
+                    memory.seal_size(fd)
+                    for size in (4, 6):
+                        with self.assertRaises(PermissionError) as caught:
+                            os.ftruncate(fd, size)
+                        self.assertEqual(caught.exception.errno, errno.EPERM)
+                    self.assertEqual(os.write(fd, b"bytes"), 5)
                     memory.seal(fd)
                     self.assertTrue(memory.is_sealed(fd))
                     for operation, args in (
@@ -293,6 +299,11 @@ class LinuxPrivateMemoryTests(unittest.TestCase):
                     self.assertEqual(os.pread(fd, 6, 0), b"bytes")
                 finally:
                     os.close(fd)
+
+    def test_exact_seal_readback_refuses_additional_bits(self):
+        with patch.object(memory, "_seal_fcntl", return_value=0x001F):
+            self.assertTrue(memory.is_sealed(73))
+            self.assertFalse(memory.is_sealed(73, exact=True))
 
     def test_memfd_with_only_the_seal_lock_is_not_immutable(self):
         fd = memory.create("oc-box-test-seal-lock-only")

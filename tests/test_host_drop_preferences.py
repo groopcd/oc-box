@@ -17,8 +17,9 @@ class HostDropPreferenceLaunchTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="host-drop-preferences-")
         self.addCleanup(temporary.cleanup)
         self.ident = "a" * 32
-        self.path = Path(temporary.name) / self.ident / "workspace.json"
-        self.path.parent.mkdir(mode=0o700)
+        self.state = Path(temporary.name)
+        self.path = self.state / "workspaces" / self.ident / "workspace.json"
+        self.path.parent.mkdir(mode=0o700, parents=True)
         self.data = {
             "id": self.ident,
             "version": 2,
@@ -127,7 +128,7 @@ class HostDropPreferenceLaunchTests(unittest.TestCase):
         with (
             patch.dict(box.os.environ, {"OC_BOX_CONTAINER": "1"}),
             patch.object(box, "check_backend"),
-            patch.object(box, "state_root", return_value=self.path.parent.parent),
+            patch.object(box, "state_root", return_value=self.state),
             patch.object(box, "find_workspace", return_value=(self.path, self.data)),
             patch.object(box, "validate_host_drop", return_value="konsole"),
             patch.object(
@@ -167,7 +168,7 @@ class HostDropPreferenceLaunchTests(unittest.TestCase):
         policy.chmod(0o600)
         with (
             patch.object(box, "check_backend"),
-            patch.object(box, "state_root", return_value=self.path.parent.parent),
+            patch.object(box, "state_root", return_value=self.state),
             patch.object(box, "find_workspace", return_value=(self.path, self.data)),
             patch.object(box, "launch_credentials") as unlock,
             patch.object(box, "remove_resources") as remove,

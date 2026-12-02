@@ -8,6 +8,7 @@ as informational requirements and are never automatically reactivated.
 import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
 import ctypes
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
@@ -25,6 +26,7 @@ import uuid
 
 if __package__:
     from . import (
+        backup_archive,
         backup_crypto as crypto,
         credentials,
         entrypoint_migration,
@@ -32,6 +34,7 @@ if __package__:
     )
     from .version_info import get_version_info
 else:
+    import backup_archive
     import backup_crypto as crypto
     import credentials
     import entrypoint_migration
@@ -39,6 +42,32 @@ else:
     from version_info import get_version_info
 
 BackupError = crypto.BackupError
+_HOST_HINTS_UNAVAILABLE = "not-captured"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _StudioWorkspaceScope:
+    """Local projection of a verified workspace-history handoff, not a CLI option."""
+
+    workspace: str
+    container: str
+    started_at: str
+
+    def __post_init__(self):
+        if __package__:
+            from . import web_named_protocol as named
+        else:
+            import web_named_protocol as named
+        if not (
+            named._match(named._HEX32, self.workspace)
+            and named._match(named._HEX64, self.container)
+            and named._match(named._STARTED, self.started_at)
+        ):
+            raise BackupError("Invalid Studio workspace archive scope.")
+
+    @property
+    def stopped(self):
+        return (self.container, self.started_at)
 
 
 def host_payload():
@@ -222,21 +251,27 @@ def _apply_host_restore(plan, include_opencode, *, prepared_auth=None):
 @contextmanager
 def _archive_publication(output, reviewed_parent):
     with crypto.reviewed_directory(output.parent, reviewed_parent) as parent:
-        # No source pathname to substitute (or inadvertently unlink). Require
-        # Linux O_TMPFILE and procfs linkat support on the output filesystem
-        # rather than falling back to a racy named temporary file.
-        try:
-            fd = os.open(
-                ".", os.O_WRONLY | os.O_TMPFILE | os.O_CLOEXEC, 0o600, dir_fd=parent
-            )
-        except OSError:
-            raise BackupError(
-                "Choose an output directory on a filesystem that supports unnamed temporary files."
-            ) from None
-        try:
+        with _unnamed_archive(parent) as fd:
             yield parent, fd
-        finally:
-            os.close(fd)
+
+
+@contextmanager
+def _unnamed_archive(parent):
+    # No source pathname to substitute (or inadvertently unlink). Require
+    # Linux O_TMPFILE and procfs linkat support on the output filesystem
+    # rather than falling back to a racy named temporary file.
+    try:
+        fd = os.open(
+            ".", os.O_WRONLY | os.O_TMPFILE | os.O_CLOEXEC, 0o600, dir_fd=parent
+        )
+    except OSError:
+        raise BackupError(
+            "Choose an output directory on a filesystem that supports unnamed temporary files."
+        ) from None
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def _byte_progress(interaction):
@@ -248,6 +283,21 @@ def _checksum(path, interaction):
     if interaction is not None:
         interaction.stage("checksum")
     return crypto.digest(path, progress=_byte_progress(interaction))
+
+
+def _link_archive(fd, parent, name):
+    try:
+        # dir_fd selects linkat, with AT_SYMLINK_FOLLOW on the procfs
+        # descriptor reference. The output name is never replaced.
+        os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=parent, follow_symlinks=True)
+    except FileExistsError:
+        raise BackupError(
+            "Backup output already exists; choose a new filename (backups never overwrite)."
+        ) from None
+    except OSError:
+        raise BackupError(
+            "Cannot publish the encrypted archive from its open file; choose an output directory with Linux procfs hard-link support."
+        ) from None
 
 
 def _publish_archive(
@@ -271,23 +321,7 @@ def _publish_archive(
         if interaction is not None:
             interaction.dispatched()
         _check_reviewed_parent(output.parent, expected)
-        try:
-            # dir_fd selects linkat, with AT_SYMLINK_FOLLOW on the procfs
-            # descriptor reference. The output name is never replaced.
-            os.link(
-                f"/proc/self/fd/{fd}",
-                output.name,
-                dst_dir_fd=parent,
-                follow_symlinks=True,
-            )
-        except FileExistsError:
-            raise BackupError(
-                "Backup output already exists; choose a new filename (backups never overwrite)."
-            ) from None
-        except OSError:
-            raise BackupError(
-                "Cannot publish the encrypted archive from its open file; choose an output directory with Linux procfs hard-link support."
-            ) from None
+        _link_archive(fd, parent, output.name)
         # Never unlink the public name on failure: it may already have
         # been observed, or since replaced by an unrelated entry.
         try:
@@ -412,6 +446,62 @@ def owned_container(box, data):
     if (info.get("Config", {}).get("Labels") or {}).get(box.LABEL) != data["id"]:
         raise BackupError("Container backup ownership mismatch.")
     return info
+
+
+def _require_stopped(info, *, original=None, created=False):
+    """Positive stopped evidence, not merely a falsey Running field."""
+    state = info.get("State") if type(info) is dict else None
+    ident = info.get("Id") if type(info) is dict else None
+    if (
+        type(state) is not dict
+        or type(ident) is not str
+        or re.fullmatch(r"[a-f0-9]{64}", ident) is None
+        or state.get("Running") is not False
+        or state.get("Paused") is not False
+        or state.get("Restarting") is not False
+        or type(state.get("Pid")) is not int
+        or state["Pid"] != 0
+        or state.get("ConmonPid", 0) != 0
+        or state.get("Status")
+        not in (("configured", "created") if created else ("exited", "stopped"))
+        or (created and state.get("StartedAt") != "0001-01-01T00:00:00Z")
+        or (original is not None and (ident, state.get("StartedAt")) != original)
+    ):
+        raise BackupError("Exact stopped workspace evidence is unavailable.")
+
+
+def _require_studio_home(info, data, mountpoint):
+    mounts = info.get("Mounts")
+    if type(mounts) is list and all(type(mount) is dict for mount in mounts):
+        home = [mount for mount in mounts if mount.get("Destination") == data["home"]]
+        if len(home) == 1 and (
+            home[0].get("Type"),
+            home[0].get("Name"),
+            home[0].get("Source"),
+        ) == ("volume", data["home_volume"], mountpoint):
+            return
+    raise BackupError("Exact stopped Studio home mount could not be verified.")
+
+
+def _verify_created_stopped(box, data):
+    info = owned_container(box, data)
+    _require_stopped(info, created=True)
+    volume = owned_volume(box, data)
+    mounts = info.get("Mounts")
+    if (
+        type(mounts) is not list
+        or len(mounts) != 2
+        or any(type(mount) is not dict for mount in mounts)
+        or {
+            (mount.get("Type"), mount.get("Source"), mount.get("Destination"))
+            for mount in mounts
+        }
+        != {
+            ("bind", data["project"], box.container_project(data)),
+            ("volume", volume["Mountpoint"], data["home"]),
+        }
+    ):
+        raise BackupError("New stopped workspace mounts could not be verified.")
 
 
 def archive_command(
@@ -611,12 +701,52 @@ def _check_stage_entry(path, identity):
         raise BackupError("Reviewed project staging changed; it cannot be activated.")
 
 
-def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
+@contextmanager
+def _workspace_backup_route(path, data, *, allow_identity_refresh):
+    if __package__:
+        from . import web_studio_guest_durable_fence as guest_fence
+    else:
+        import web_studio_guest_durable_fence as guest_fence
+
+    try:
+        with guest_fence.ordinary_route(
+            path,
+            data.get("id"),
+            registration=data,
+            allow_identity_refresh=allow_identity_refresh,
+        ) as recheck:
+            yield recheck
+    except guest_fence.GuestFenceError:
+        raise BackupError(
+            "Workspace backup refused: the managed Studio guest fence is "
+            "present or the source registration could not be verified. "
+            "Keep the original owner and state; inspect the workspace on the host."
+        ) from None
+
+
+def make_backup(
+    box,
+    args,
+    *,
+    interaction=None,
+    reviewed_workspace=None,
+    reviewed_stopped=None,
+    studio_scope=None,
+):
     crypto.validate_recipients(args.recipient or [])
     minimum = crypto.passphrase_minimum(
         args.recipient or [], getattr(args, "min_passphrase_length", None)
     )
     include_host = getattr(args, "host", False)
+    if studio_scope is not None and (
+        type(studio_scope) is not _StudioWorkspaceScope
+        or interaction is None
+        or reviewed_workspace is None
+        or args.workspace != studio_scope.workspace
+        or reviewed_stopped != studio_scope.stopped
+        or include_host
+    ):
+        raise BackupError("Studio backup requires the reviewed stopped workspace only.")
     if getattr(args, "opencode_auth_export", None) is not None and not include_host:
         raise BackupError("--opencode-auth-export requires --host.")
     if include_host and not (args.project or args.workspace or args.portable):
@@ -629,6 +759,40 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
         raise BackupError(
             "No registered workspace to back up; select an existing project or workspace ID."
         )
+    if studio_scope is not None and data.get("id") != studio_scope.workspace:
+        raise BackupError("Studio backup workspace does not match the reviewed scope.")
+    with _workspace_backup_route(
+        path, data, allow_identity_refresh=reviewed_workspace is None
+    ) as recheck_source:
+        return _make_workspace_backup(
+            box,
+            args,
+            path,
+            data,
+            minimum,
+            include_host=include_host,
+            interaction=interaction,
+            reviewed_workspace=reviewed_workspace,
+            recheck_source=recheck_source,
+            **({"reviewed_stopped": reviewed_stopped} if reviewed_stopped else {}),
+            **({"studio_scope": studio_scope} if studio_scope is not None else {}),
+        )
+
+
+def _make_workspace_backup(
+    box,
+    args,
+    path,
+    data,
+    minimum,
+    *,
+    include_host,
+    interaction,
+    reviewed_workspace,
+    recheck_source,
+    reviewed_stopped=None,
+    studio_scope=None,
+):
     output = Path(args.output).expanduser().absolute()
     if not output.parent.is_dir() or output.parent.is_symlink():
         raise BackupError(
@@ -649,23 +813,41 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
     if include_host:
         _exclude_captured_export(args, data["project"], box.state_root(), path.parent)
 
+    home_mountpoint = None
+
     def revalidate_review():
         if reviewed_workspace is not None:
             current_path, current_data = reviewed_workspace()
             if current_path != path or current_data != data:
                 raise BackupError("Reviewed workspace changed; open a new review.")
+        recheck_source()
+        if reviewed_stopped is not None:
+            info = owned_container(box, data)
+            _require_stopped(info, original=reviewed_stopped)
+            if studio_scope is not None and home_mountpoint is not None:
+                _require_studio_home(info, data, home_mountpoint)
+                if owned_volume(box, data)["Mountpoint"] != home_mountpoint:
+                    raise BackupError("Reviewed Studio home volume mountpoint changed.")
 
     if reviewed_workspace is None:
+        recheck_source()
         box.check_backend(env=crypto.environment(), feature="backup")
     crypto.tools()
     with box.workspace_lock(path), ExitStack() as stack:
+        recheck_source()
         if reviewed_workspace is None:
             verified_path, current_data = box.find_workspace(None, data["id"])
             if verified_path != path or current_data != data:
                 raise BackupError(
                     "Workspace changed before backup; retry with the intended workspace."
                 )
+            fields = ("project_identity", workspace_identity.STABLE_IDENTITY_KEY)
+            before = tuple(data.get(key) for key in fields)
             box.refresh_workspace_identity(path, data)
+            if tuple(data.get(key) for key in fields) != before:
+                recheck_source(refreshed_identity=data)
+            else:
+                recheck_source()
         else:
             revalidate_review()
             # Keep the reviewed fingerprint stable. The ordinary CLI's
@@ -673,6 +855,7 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
             current_path, current_data = box.find_workspace(data["project"])
             if current_path != path or current_data != data:
                 raise BackupError("Reviewed workspace changed; open a new review.")
+            recheck_source()
             box.check_backend(env=crypto.environment(), feature="backup")
             revalidate_review()
         if entrypoint_migration.in_progress(
@@ -689,9 +872,15 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
             )
         if info["State"].get("Paused"):
             raise BackupError("Container is paused; stop it from the host first.")
+        if reviewed_stopped is not None:
+            _require_stopped(info, original=reviewed_stopped)
         volume = owned_volume(box, data)
+        if studio_scope is not None:
+            home_mountpoint = volume["Mountpoint"]
+            _require_studio_home(info, data, home_mountpoint)
         if output.is_relative_to(Path(volume["Mountpoint"]).resolve()):
             raise BackupError("Backup output cannot be inside the private home volume.")
+        recheck_source()
         # Check filesystem support and keep the exact file and parent pinned
         # before stopping the source or capturing any data.
         publication = stack.enter_context(_archive_publication(output, reviewed_parent))
@@ -700,6 +889,7 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
             _exclude_captured_export(args, volume["Mountpoint"])
             if interaction is not None:
                 interaction.stage("host-settings")
+            recheck_source()
             host = _capture_host(args, output)
         else:
             host = None
@@ -733,10 +923,15 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
                 "This container has additional bind mounts/volumes. Back up those separately and remove them from a dedicated backup fixture first; implicit capture of outside host data is refused."
             )
         if info["State"]["Running"]:
+            # A reviewed Studio backup has no implicit lifecycle authority.
+            if reviewed_stopped is not None:
+                raise BackupError("Studio backup does not stop a workspace.")
             revalidate_review()
             _check_reviewed_parent(output.parent, expected_parent)
             if interaction is not None:
                 interaction.stage("stopping")
+            recheck_source()
+            if interaction is not None:
                 interaction.dispatched()
             print(
                 "Stopping the existing container for a consistent backup. It will remain stopped; host editors/builds must also stay idle.",
@@ -748,14 +943,20 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
             raise BackupError(
                 "Container did not stop; refusing a live database backup."
             )
+        if reviewed_stopped is not None:
+            _require_stopped(stopped, original=reviewed_stopped)
         image_id = None
         image_tag = None
         try:
+            recheck_source()
+            if reviewed_stopped is not None:
+                revalidate_review()
             with _ciphertext_staging(
                 output, expected_parent, "oc-box-backup-ciphertext-"
             ) as staging:
                 if interaction is not None:
                     interaction.stage("backup-key")
+                recheck_source()
                 _, recipient = crypto.generate_key(
                     args.recipient or [], staging / "key.age", minimum=minimum
                 )
@@ -769,34 +970,53 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
                 ):
                     if interaction is not None:
                         interaction.stage(name.split(".")[0])
+                    if studio_scope is not None:
+                        revalidate_review()
+                    else:
+                        recheck_source()
                     with box.loading_stage(
                         "Encrypting " + name.split(".")[0] + " backup"
                     ):
-                        crypto.encrypt_stream(
-                            archive_command(
-                                box,
-                                "create",
-                                root,
-                                private=mapped,
-                                excluded_inode=getattr(
-                                    args, "_captured_export_inode", None
+                        if studio_scope is not None and name == "registry.age":
+                            crypto.encrypt_bytes(
+                                backup_archive.registry_payload(
+                                    data["id"], data["project"]
                                 ),
-                            ),
-                            recipient,
-                            staging / name,
-                            progress=_byte_progress(interaction),
-                        )
+                                recipient,
+                                staging / name,
+                            )
+                        else:
+                            crypto.encrypt_stream(
+                                archive_command(
+                                    box,
+                                    "create",
+                                    root,
+                                    private=mapped,
+                                    excluded_inode=getattr(
+                                        args, "_captured_export_inode", None
+                                    ),
+                                ),
+                                recipient,
+                                staging / name,
+                                progress=_byte_progress(interaction),
+                            )
                     parts[name] = _checksum(staging / name, interaction)
                 if not args.portable:
                     with box.loading_stage("Capturing and encrypting container OS"):
                         image_tag = "localhost/oc-box-backup-" + uuid.uuid4().hex
                         if interaction is not None:
                             interaction.stage("image-commit")
+                        recheck_source()
+                        if reviewed_stopped is not None:
+                            revalidate_review()
+                            interaction.dispatched()
                         image_id = command(
                             box,
                             "commit",
                             "--quiet",
-                            data["container"],
+                            reviewed_stopped[0]
+                            if reviewed_stopped
+                            else data["container"],
                             image_tag,
                             timeout=600,
                         ).stdout.strip()
@@ -806,6 +1026,7 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
                             )
                         if interaction is not None:
                             interaction.stage("image")
+                        recheck_source()
                         crypto.encrypt_stream(
                             ["podman", "save", "--format", "oci-archive", image_id],
                             recipient,
@@ -830,7 +1051,11 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
                     "project": data["project"],
                     "container_project": box.container_project(data),
                     "configuration": safe_config(data),
-                    "sessions": box.session_state(path),
+                    "sessions": (
+                        {"host_hints": _HOST_HINTS_UNAVAILABLE}
+                        if studio_scope is not None
+                        else box.session_state(path)
+                    ),
                     "image_id": image_id,
                     "components": parts,
                     "expanded_byte_limit": crypto.MAX_BACKUP,
@@ -846,17 +1071,26 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
                         "no ACL/xattr/SELinux label restore",
                     ],
                 }
+                if studio_scope is not None:
+                    manifest["limitations"].append(
+                        "native history is captured in the private home; host session hints are unavailable"
+                    )
                 crypto.encrypt_bytes(
                     json.dumps(manifest, sort_keys=True).encode(),
                     recipient,
                     staging / "manifest.age",
                 )
+                recheck_source()
+                if reviewed_stopped is not None:
+                    revalidate_review()
                 _publish_archive(
                     staging,
                     output,
                     interaction=interaction,
                     publication=publication,
                 )
+                if reviewed_stopped is not None:
+                    revalidate_review()
                 print(
                     f"Encrypted {'portable' if args.portable else 'full'} backup saved: {output}"
                 )
@@ -864,7 +1098,31 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
                     "The source container remains stopped. Its files, sessions, and host vault were not altered."
                 )
         finally:
-            if image_id is not None and re.fullmatch(
+            if reviewed_stopped is not None and image_tag is not None:
+                # Clean this operation's unique tag only; never prune images.
+                # Verify absence even if commit failed after creating the tag.
+                exists = command(box, "image", "exists", image_tag, check=False)
+                if exists.returncode == 0:
+                    response = json.loads(
+                        command(box, "image", "inspect", image_tag).stdout
+                    )
+                    if (
+                        image_id is None
+                        or type(response) is not list
+                        or len(response) != 1
+                        or response[0].get("Id", "").removeprefix("sha256:")
+                        != image_id.removeprefix("sha256:")
+                    ):
+                        raise BackupError(
+                            "Temporary backup image identity is unverified."
+                        )
+                    command(box, "image", "rm", image_tag, check=False)
+                    exists = command(box, "image", "exists", image_tag, check=False)
+                if exists.returncode != 1:
+                    raise BackupError(
+                        "Could not verify removal of the temporary backup image tag."
+                    )
+            elif image_id is not None and re.fullmatch(
                 r"(?:sha256:)?[0-9a-f]{64}", image_id
             ):
                 command(box, "image", "rm", image_tag, check=False)
@@ -988,7 +1246,7 @@ def validate_manifest(box, value):
         raise BackupError("Invalid extraction bound.")
 
 
-def dashboard_summary(manifest):
+def dashboard_summary(manifest, *, show_session_hints=True):
     """Explicit metadata projection; unknown manifest/config fields stay private."""
     host_components = (
         {
@@ -1015,7 +1273,12 @@ def dashboard_summary(manifest):
             )
         },
         "distro": manifest["configuration"]["distro"],
-        "session_count": len(manifest["sessions"].get("sessions", [])),
+        **(
+            {"session_count": len(manifest["sessions"].get("sessions", []))}
+            if show_session_hints
+            and manifest["sessions"].get("host_hints") != _HOST_HINTS_UNAVAILABLE
+            else {}
+        ),
     }
 
 
@@ -1116,10 +1379,13 @@ def _workspace_info_table(manifest, masked_options):
         },
     }
     sessions = manifest["sessions"]
-    summary["sessions"] = {
-        "sessions": _info_table_list(sessions.get("sessions", [])),
-        **_info_table_scalars(sessions, {"last": str}, nullable=("last",)),
-    }
+    if sessions.get("host_hints") == _HOST_HINTS_UNAVAILABLE:
+        summary["sessions"] = {"host_hints": _HOST_HINTS_UNAVAILABLE}
+    else:
+        summary["sessions"] = {
+            "sessions": _info_table_list(sessions.get("sessions", [])),
+            **_info_table_scalars(sessions, {"last": str}, nullable=("last",)),
+        }
     if "image_id" in manifest:
         summary["image_id"] = (
             manifest["image_id"] if manifest["kind"] == "full" else None
@@ -1173,9 +1439,19 @@ def inspect_backup(box, args, *, interaction=None):
             print(json.dumps(summary, indent=2))
 
 
-def restore_backup(box, args, *, interaction=None):
+def restore_backup(
+    box, args, *, interaction=None, reviewed_restore=False, studio_scope=None
+):
     host = getattr(args, "host", False)
     native = getattr(args, "include_opencode", False)
+    if studio_scope is not None and (
+        type(studio_scope) is not _StudioWorkspaceScope
+        or interaction is None
+        or reviewed_restore is not True
+        or host
+        or native
+    ):
+        raise BackupError("Studio restore requires a reviewed workspace destination.")
     if native and not host:
         raise BackupError("--include-opencode requires --host.")
     if not host and args.project is None:
@@ -1250,6 +1526,8 @@ def restore_backup(box, args, *, interaction=None):
                 interaction=interaction,
                 host=host,
                 reviewed_parent=_reviewed_paths(args).get("destination_parent"),
+                **({"reviewed_restore": True} if reviewed_restore else {}),
+                **({"studio_scope": studio_scope} if studio_scope is not None else {}),
             )
         if host:
             try:
@@ -1437,8 +1715,48 @@ def _rollback_restore(
             pass  # never mask the original failure to report UI metadata
 
 
+def _recover_registry(box, directory, manifest, encrypted, private, interaction):
+    """Keep archived registry bytes as legacy recovery evidence only."""
+    registry_stage = directory / "recovered-registry"
+    registry_stage.mkdir(mode=0o700)
+    if interaction is not None:
+        interaction.stage("registry")
+    crypto.decrypt_stream(
+        encrypted / "registry.age",
+        private,
+        archive_command(
+            box,
+            "extract",
+            registry_stage,
+            limit=manifest["expanded_byte_limit"],
+        ),
+    )
+    original_record = registry_stage / "workspace.json"
+    if (
+        original_record.is_symlink()
+        or not original_record.is_file()
+        or original_record.stat().st_size > crypto.MAX_SMALL
+    ):
+        raise BackupError("Recovered registry metadata must be a bounded regular file.")
+    old = box.read_json(original_record)
+    if (
+        not isinstance(old, dict)
+        or old.get("id") != manifest["source_workspace_id"]
+        or old.get("project") != manifest["project"]
+    ):
+        raise BackupError("Recovered registry does not match manifest.")
+
+
 def _restore_workspace(
-    box, destination, opened, *, interaction=None, host=False, reviewed_parent=None
+    box,
+    destination,
+    opened,
+    *,
+    interaction=None,
+    host=False,
+    reviewed_parent=None,
+    reviewed_restore=False,
+    studio_scope=None,
 ):
     with nullcontext(opened) as (manifest, encrypted, private), ExitStack() as stack:
         validate_manifest(box, manifest)
@@ -1447,17 +1765,46 @@ def _restore_workspace(
                 "Backup CPU architecture differs from this host. Native home/OS binaries cannot be restored safely here."
             )
         config = manifest["configuration"]
+        if studio_scope is not None and (
+            manifest["source_workspace_id"] != studio_scope.workspace
+            or "host.age" in manifest["components"]
+        ):
+            raise BackupError("Archive does not match the reviewed Studio workspace.")
         if (
             interaction is not None
             and not host
             and not interaction.review(
                 {
-                    **dashboard_summary(manifest),
+                    **dashboard_summary(
+                        manifest, show_session_hints=studio_scope is None
+                    ),
                     "destination": str(destination),
                 }
             )
         ):
             raise KeyboardInterrupt
+        if studio_scope is not None:
+            interaction.stage("registry")
+            # Authenticate and verify old evidence without installing even an
+            # inactive plaintext copy of host-session or controller files.
+            crypto.decrypt_stream(
+                encrypted / "registry.age",
+                private,
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(box.PACKAGE / "backup_archive.py"),
+                    "verify-registry",
+                    "--limit",
+                    str(manifest["expanded_byte_limit"]),
+                    "--record-limit",
+                    str(crypto.MAX_SMALL),
+                    "--",
+                    manifest["source_workspace_id"],
+                    manifest["project"],
+                ],
+            )
         print(
             "Restore keeps original in-container project/home paths to preserve session and tool references. It creates fresh host workspace IDs and leaves the container stopped."
         )
@@ -1639,41 +1986,10 @@ def _restore_workspace(
                             limit=manifest["expanded_byte_limit"],
                         ),
                     )
-                # Only registry JSON/control metadata used by oc-box is needed
-                # for resume; old absolute imports/host-archive associations are
-                # evidence below, not active control data for this new ID.
-                registry_stage = directory / "recovered-registry"
-                registry_stage.mkdir(mode=0o700)
-                if interaction is not None:
-                    interaction.stage("registry")
-                crypto.decrypt_stream(
-                    encrypted / "registry.age",
-                    private,
-                    archive_command(
-                        box,
-                        "extract",
-                        registry_stage,
-                        limit=manifest["expanded_byte_limit"],
-                    ),
-                )
-                # Retain registry bytes as evidence only, never activate archived
-                # paths, permissions, hooks, archive associations or lock files.
-                original_record = registry_stage / "workspace.json"
-                if (
-                    original_record.is_symlink()
-                    or not original_record.is_file()
-                    or original_record.stat().st_size > crypto.MAX_SMALL
-                ):
-                    raise BackupError(
-                        "Recovered registry metadata must be a bounded regular file."
+                if studio_scope is None:
+                    _recover_registry(
+                        box, directory, manifest, encrypted, private, interaction
                     )
-                old = box.read_json(original_record)
-                if (
-                    not isinstance(old, dict)
-                    or old.get("id") != manifest["source_workspace_id"]
-                    or old.get("project") != manifest["project"]
-                ):
-                    raise BackupError("Recovered registry does not match manifest.")
                 if manifest["kind"] == "full":
                     if interaction is not None:
                         interaction.stage("image")
@@ -1710,11 +2026,15 @@ def _restore_workspace(
                 activate_project(project_stage, destination, parent_fd=parent_fd)
                 _check_reviewed_parent(destination.parent, expected_parent)
                 _check_stage_entry(activated_target, stage_identity)
-                saved = manifest["sessions"]
-                box.atomic_json(
-                    box.session_file(record_path),
-                    {"sessions": saved.get("sessions", []), "last": saved.get("last")},
-                )
+                if studio_scope is None:
+                    saved = manifest["sessions"]
+                    box.atomic_json(
+                        box.session_file(record_path),
+                        {
+                            "sessions": saved.get("sessions", []),
+                            "last": saved.get("last"),
+                        },
+                    )
                 # create_container adds only standard known limits/mounts and
                 # overrides the image entrypoint; it does not start image code.
                 _check_reviewed_parent(destination.parent, expected_parent)
@@ -1737,6 +2057,8 @@ def _restore_workspace(
                     "restore_container_create_attempted",
                 ):
                     completed.pop(key)
+                if reviewed_restore:
+                    _verify_created_stopped(box, completed)
                 box.atomic_json(record_path, completed)
                 _check_reviewed_parent(destination.parent, expected_parent)
                 _check_stage_entry(activated_target, stage_identity)
@@ -1896,8 +2218,25 @@ def cli(
     reviewed_auth_export=None,
     reviewed_paths=None,
     reviewed_workspace=None,
+    reviewed_stopped=None,
+    reviewed_restore=False,
+    studio_scope=None,
 ):
     action = arguments[0]
+    if (
+        (
+            reviewed_stopped is not None
+            and (
+                action != "backup" or interaction is None or reviewed_workspace is None
+            )
+        )
+        or (reviewed_restore and (action != "restore" or interaction is None))
+        or (
+            studio_scope is not None
+            and (action not in ("backup", "restore") or interaction is None)
+        )
+    ):
+        raise BackupError("Reviewed workspace executor context is unavailable.")
     parser = parser_for(action)
     args = parser.parse_args(arguments[1:])
     if reviewed_paths is not None:
@@ -1937,11 +2276,19 @@ def cli(
                 if interaction is None and reviewed_workspace is None:
                     make_backup(box, args)
                 else:
+                    reviewed = (
+                        {"reviewed_stopped": reviewed_stopped}
+                        if reviewed_stopped is not None
+                        else {}
+                    )
+                    if studio_scope is not None:
+                        reviewed["studio_scope"] = studio_scope
                     make_backup(
                         box,
                         args,
                         interaction=interaction,
                         reviewed_workspace=reviewed_workspace,
+                        **reviewed,
                     )
             elif action == "backup-info":
                 if interaction is None:
@@ -1952,7 +2299,10 @@ def cli(
                 if interaction is None:
                     restore_backup(box, args)
                 else:
-                    restore_backup(box, args, interaction=interaction)
+                    reviewed = {"reviewed_restore": True} if reviewed_restore else {}
+                    if studio_scope is not None:
+                        reviewed["studio_scope"] = studio_scope
+                    restore_backup(box, args, interaction=interaction, **reviewed)
         except (KeyError, TypeError, IndexError, UnicodeError) as exc:
             raise BackupError(
                 "Invalid backup metadata or resource response; no existing workspace was overwritten."

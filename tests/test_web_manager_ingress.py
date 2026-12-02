@@ -1,0 +1,658 @@
+"""Loopback HTTP framing through the original owner-bound registered workers."""
+
+import base64
+from contextlib import ExitStack, suppress
+from dataclasses import replace
+import socket
+from threading import Event
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from oc_box import web_manager_ingress as ingress
+from oc_box import web_manager_reservations as ports
+from oc_box import web_manager_stock_session as stock_session
+from oc_box import web_native_pair as native
+from oc_box import workspace_control
+from oc_box.web_guest_worker_drain import DrainReview
+from test_web_studio_guest_owner import GuestOwnerFixture
+
+
+_VALUE = bytes(range(32))
+_WORD = base64.urlsafe_b64encode(_VALUE).rstrip(b"=")
+_ENROLL = b"invite=" + _WORD + b"&key=" + _WORD
+_PIN = b"slot=" + _WORD + b"&commitment=" + _WORD + b"&proof=" + _WORD
+_REDEEM = b"binding=" + _WORD + b"&opening=" + _WORD
+
+
+def wire(site, method, path, *, origin=None, body=b"", headers=()):
+    fields = [b"Host: " + site.authority.encode("ascii")]
+    if origin is not None:
+        fields.append(b"Origin: " + origin.encode("ascii"))
+    if body:
+        fields.extend(
+            (
+                b"Content-Type: " + ingress._FORM,
+                b"Content-Length: " + str(len(body)).encode(),
+            )
+        )
+    fields.extend(headers)
+    return (
+        b"\r\n".join([b" ".join((method, path, b"HTTP/1.1")), *fields, b"", b""]) + body
+    )
+
+
+class IngressTests(GuestOwnerFixture, unittest.TestCase):
+    def test_selected_send_only_frames_both_sends_and_only_its_model_prelude(self):
+        manager = SimpleNamespace(
+            role=ports.Role.MANAGER,
+            origin="http://manager." + "a" * 32 + ".localhost:13456",
+        )
+        original = SimpleNamespace(
+            role=ports.Role.NATIVE,
+            origin="http://native." + "a" * 32 + ".localhost:13457",
+        )
+        for site in (manager, original):
+            site.authority = site.origin.removeprefix("http://")
+        selected = stock_session.selected_session(
+            original.origin, "ses_fixture", "/synthetic/project"
+        )
+        page = ingress.page.load(
+            SimpleNamespace(manager=manager, native=original),
+            selected=selected,
+            chat=True,
+            send_only_chat=True,
+        )
+        self.assertIn(b"Studio browser: Send-only milestone.", page.html)
+        self.assertIn(b'data-send-only="true"', page.html)
+        self.assertIn(b'id="workspace-studio-composer"', page.html)
+        self.assertNotIn(b'id="studio-workspace-actions"', page.html)
+        self.assertIsNone(page.settings_panel)
+        self.assertIsNotNone(page.chat_composer)
+        workspace_page = ingress.page.load(
+            SimpleNamespace(manager=manager, native=original),
+            selected=selected,
+            chat=True,
+            send_only_chat=True,
+            settings=True,
+            workspace_only=True,
+        )
+        self.assertIn(b"Studio browser: reviewed workspace.", workspace_page.html)
+        self.assertIn(b'data-send-only="true"', workspace_page.html)
+        self.assertIn(b'id="studio-workspace-actions"', workspace_page.html)
+        self.assertIsNotNone(workspace_page.settings_panel)
+        self.assertIsNotNone(workspace_page.chat_composer)
+        self.assertIsNone(workspace_page.terminal_assets)
+        self.assertNotIn(b'id="studio-terminal"', workspace_page.html)
+        self.assertNotIn(b"ws://", workspace_page.html)
+        terminal_page = ingress.page.load(
+            SimpleNamespace(manager=manager, native=original),
+            selected=selected,
+            chat=True,
+            send_only_chat=True,
+            settings=True,
+            workspace_only=True,
+            terminal=True,
+            archive_result="ws://result." + "a" * 32 + ".localhost:13458",
+        )
+        self.assertIn(b'id="studio-terminal" hidden', terminal_page.html)
+        self.assertEqual(
+            tuple(terminal_page.terminal_assets), ingress.page.TERMINAL_PATHS
+        )
+        self.assertIn(
+            b"connect-src 'self' ws://result."
+            + b"a" * 32
+            + b".localhost:13458 ws://"
+            + manager.authority.encode()
+            + b";",
+            terminal_page.html,
+        )
+        self.assertNotIn(b"ws://", terminal_page.frame_policy)
+        with self.assertRaises(ValueError):
+            ingress.page.load(
+                SimpleNamespace(manager=manager, native=original),
+                selected=selected,
+                chat=True,
+                send_only_chat=True,
+                terminal=True,
+            )
+        cookie = (
+            "Cookie: "
+            + native._cookie_name(original.authority)
+            + "="
+            + "r" * 10
+            + "."
+            + "s" * 43
+        ).encode()
+
+        def frame(site, method, path, *, body=b"", content_type=None, **options):
+            headers = (cookie,) if site is original else ()
+            if content_type is not None:
+                headers += (
+                    b"Content-Type: " + content_type,
+                    b"Content-Length: " + str(len(body)).encode(),
+                )
+                body = b""  # The head classifier validates framing, not body contents.
+            raw = wire(
+                site, method, path, origin=site.origin, body=body, headers=headers
+            )
+            return ingress._head(raw.partition(b"\r\n\r\n")[0], site, **options)
+
+        send_only = dict(send_only_chat=True, chat=True, manager_reads=True)
+        for path, operation in (
+            (
+                ingress.page.SETTINGS_PANEL_PATH,
+                ingress.Operation.MANAGER_SETTINGS_PANEL,
+            ),
+            *(
+                (path, ingress.Operation.MANAGER_TERMINAL_ASSET)
+                for path in ingress.page.TERMINAL_PATHS
+            ),
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(ingress.IngressError):
+                    frame(manager, b"GET", path, **send_only, terminal_enabled=True)
+                self.assertIs(
+                    frame(
+                        manager,
+                        b"GET",
+                        path,
+                        **send_only,
+                        workspace_only=True,
+                        terminal_enabled=True,
+                        manager_settings=True,
+                    )[0],
+                    operation,
+                )
+                with self.assertRaises(ingress.IngressError):
+                    frame(
+                        original,
+                        b"GET",
+                        path,
+                        **send_only,
+                        workspace_only=True,
+                        terminal_enabled=True,
+                    )
+        operation, *_ = frame(
+            manager,
+            b"POST",
+            ingress.CHAT_PATH,
+            body=b"x" * (ingress._CHAT_HEADER + 1),
+            content_type=b"application/octet-stream",
+            **send_only,
+        )
+        self.assertIs(operation, ingress.Operation.CHAT)
+        operation, *_ = frame(
+            manager, b"POST", ingress.READ_CHALLENGE_PREFIX + b"approval", **send_only
+        )
+        self.assertIs(operation, ingress.Operation.APPROVAL_CHALLENGE)
+        stock = dict(selected=selected, composer_enabled=True, send_enabled=True)
+        operation, *_ = frame(
+            original,
+            b"POST",
+            ingress.stock_send.target(selected),
+            body=b"{}",
+            content_type=b"application/json",
+            **send_only,
+            **stock,
+        )
+        self.assertIs(operation, ingress.Operation.STOCK_SEND)
+        for kind in ("provider", "model", "agent"):
+            operation, *_ = frame(
+                original,
+                b"GET",
+                ingress.composer.target(selected, kind),
+                **send_only,
+                **stock,
+            )
+            self.assertIs(operation, ingress.Operation.STOCK_COMPOSER)
+        mount_body = b"challenge=" + _WORD + b"&proof=" + _WORD
+        operation, phases, *_ = frame(
+            original, b"POST", selected.mount, body=mount_body, **send_only, **stock
+        )
+        self.assertIs(operation, ingress.Operation.ORIGINAL_MOUNT)
+        self.assertEqual(phases, (ingress.Phase.DOCUMENT_PROVED,))
+        body = b'{"model":{"id":"fixture","providerID":"test"}}'
+        model = ingress.composer.target(selected, "model", mutation=True)
+        operation, phases, _, size, *_ = frame(
+            original,
+            b"POST",
+            model,
+            body=body,
+            content_type=b"application/json",
+            **send_only,
+            **stock,
+        )
+        self.assertIs(operation, ingress.Operation.STOCK_CHOICE)
+        self.assertEqual(phases, (ingress.Phase.DOCUMENT_PROVED,))
+        self.assertEqual(size, len(body))
+        for site, path, mode in (
+            (original, model, {"read_only_chat": True}),
+            (original, b"/api/session/ses_foreign/model", send_only),
+            (
+                original,
+                ingress.composer.target(selected, "agent", mutation=True),
+                send_only,
+            ),
+            (manager, model, send_only),
+        ):
+            with (
+                self.subTest(role=site.role, path=path, mode=mode),
+                self.assertRaises(ingress.IngressError),
+            ):
+                frame(
+                    site,
+                    b"POST",
+                    path,
+                    body=body,
+                    content_type=b"application/json",
+                    **mode,
+                    **stock,
+                )
+        for path, body, expected in (
+            (
+                ingress.SETTINGS_CHALLENGE_PATH,
+                b"",
+                ingress.Operation.SETTINGS_CHALLENGE,
+            ),
+            (
+                ingress.SESSION_ACTION_PROPOSE_PATH,
+                b"catalog=" + _WORD + b"&word=" + _WORD + b"&proof=" + _WORD,
+                ingress.Operation.SESSION_ACTION_PROPOSE,
+            ),
+            (
+                ingress.WORKSPACE_ACTION_PROPOSE_PATH,
+                b"ticket=" + _WORD + b"&word=" + _WORD + b"&proof=" + _WORD,
+                ingress.Operation.WORKSPACE_ACTION_PROPOSE,
+            ),
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(ingress.IngressError):
+                    frame(
+                        manager,
+                        b"POST",
+                        path,
+                        body=body,
+                        manager_settings=True,
+                        **send_only,
+                    )
+                operation, *_ = frame(
+                    manager,
+                    b"POST",
+                    path,
+                    body=body,
+                    manager_settings=workspace_page.settings_panel is not None,
+                    workspace_only=workspace_page.workspace_only,
+                    send_only_chat=workspace_page.send_only_chat,
+                    chat=True,
+                    manager_reads=True,
+                )
+                self.assertIs(operation, expected)
+                with self.assertRaises(ingress.IngressError):
+                    frame(
+                        original,
+                        b"POST",
+                        path,
+                        body=body,
+                        manager_settings=True,
+                        workspace_only=True,
+                        **send_only,
+                        **stock,
+                    )
+        with self.assertRaises(ingress.IngressError):
+            frame(
+                original,
+                b"POST",
+                ingress.composer.target(selected, "agent", mutation=True),
+                body=body,
+                content_type=b"application/json",
+                manager_settings=True,
+                workspace_only=True,
+                **send_only,
+                **stock,
+            )
+        with self.assertRaises(ingress.IngressError):
+            frame(
+                original,
+                b"GET",
+                b"/api/experimental/session/"
+                + selected.session.encode()
+                + b"/terminal",
+                **send_only,
+                **stock,
+            )
+
+    def run_pair(self, stack, phase, *, when_observed=None, native=True):
+        proof = self.seal(stack)
+        allocation = ports.DualReservations()
+        stack.callback(allocation.close)
+        pair = allocation.take()
+        received, state = [], []
+
+        def observe(listening, *, deadline):
+            snapshot = state[0]
+            if when_observed is not None:
+                when_observed()
+            return snapshot
+
+        def handler(request, *, deadline, current):
+            received.append((request, current, current()))
+
+        coordinator = ingress.bind_ingress(
+            proof,
+            allocation,
+            pair,
+            observe_phase=observe,
+            manager=handler,
+            native=handler if native else None,
+        )
+        state.append(ingress.PhaseSnapshot(coordinator._listening, phase))
+        stack.callback(coordinator.drain_review)
+        self.assertTrue(coordinator.start())
+        return coordinator, pair, received, state
+
+    def peer(self, site):
+        return socket.create_connection(site.address, timeout=4)
+
+    def ended(self, peer):
+        try:
+            self.assertEqual(peer.recv(1), b"")
+        except ConnectionResetError:
+            pass  # Closing an unread invalid request may reset instead of EOF.
+
+    def send(self, site, raw):
+        with self.peer(site) as peer:
+            peer.sendall(raw)
+            self.ended(peer)
+
+    def test_exact_bootstrap_actions_and_firefox_form_origin(self):
+        with ExitStack() as stack:
+            coordinator, pair, received, state = self.run_pair(
+                stack, ingress.Phase.INVITED
+            )
+            tests = (
+                (
+                    ingress.Phase.INVITED,
+                    pair.manager,
+                    b"GET",
+                    ingress.MANAGER_PATH,
+                    None,
+                    b"",
+                    ingress.Operation.MANAGER_DOCUMENT,
+                    0,
+                ),
+                (
+                    ingress.Phase.INVITED,
+                    pair.manager,
+                    b"POST",
+                    ingress.MANAGER_PATH,
+                    pair.manager.origin,
+                    _ENROLL,
+                    ingress.Operation.ENROLL,
+                    2,
+                ),
+                (
+                    ingress.Phase.REGISTERED,
+                    pair.native,
+                    b"GET",
+                    ingress.NATIVE_PATH,
+                    None,
+                    b"",
+                    ingress.Operation.NATIVE_DOCUMENT,
+                    0,
+                ),
+                (
+                    ingress.Phase.REGISTERED,
+                    pair.manager,
+                    b"POST",
+                    ingress.MANAGER_PATH,
+                    pair.manager.origin,
+                    _PIN,
+                    ingress.Operation.PIN,
+                    3,
+                ),
+                (
+                    ingress.Phase.PINNED,
+                    pair.native,
+                    b"GET",
+                    ingress.NATIVE_PATH,
+                    pair.native.origin,
+                    b"",
+                    ingress.Operation.NATIVE_DOCUMENT,
+                    0,
+                ),
+                (
+                    ingress.Phase.PINNED,
+                    pair.native,
+                    b"POST",
+                    ingress.NATIVE_PATH,
+                    pair.native.origin,
+                    _REDEEM,
+                    ingress.Operation.REDEEM,
+                    2,
+                ),
+            )
+            for phase, site, method, path, origin, body, operation, count in tests:
+                with self.subTest(operation=operation):
+                    state[0] = replace(state[0], phase=phase)
+                    self.send(
+                        site,
+                        wire(
+                            site,
+                            method,
+                            path,
+                            origin=origin,
+                            body=body,
+                            headers=(b"Sec-Fetch-Dest: iframe",),
+                        ),
+                    )
+                    [(request, current, worker_current)] = received
+                    received.clear()
+                    self.assertIs(request.operation, operation)
+                    self.assertIs(request.role, site.role)
+                    self.assertEqual(request.fields, (_VALUE,) * count)
+                    self.assertEqual(request.origin, origin)
+                    self.assertTrue(worker_current)
+                    self.assertFalse(current())  # Not transferable out of its worker.
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_wrong_role_host_origin_and_unsupported_framing_never_dispatch(self):
+        with ExitStack() as stack:
+            coordinator, pair, received, state = self.run_pair(
+                stack, ingress.Phase.PINNED
+            )
+            site = pair.native
+            valid = wire(
+                site, b"POST", ingress.NATIVE_PATH, origin=site.origin, body=_REDEEM
+            )
+            get = wire(site, b"GET", ingress.NATIVE_PATH)
+            bad = {
+                "manager Host": valid.replace(
+                    site.authority.encode(), pair.manager.authority.encode(), 1
+                ),
+                "manager Origin": wire(
+                    site,
+                    b"POST",
+                    ingress.NATIVE_PATH,
+                    origin=pair.manager.origin,
+                    body=_REDEEM,
+                ),
+                "missing Origin despite metadata": wire(
+                    site,
+                    b"POST",
+                    ingress.NATIVE_PATH,
+                    body=_REDEEM,
+                    headers=(b"Sec-Fetch-Site: same-origin",),
+                ),
+                "null Origin": wire(
+                    site, b"POST", ingress.NATIVE_PATH, origin="null", body=_REDEEM
+                ),
+                "sibling GET Origin": wire(
+                    site, b"GET", ingress.NATIVE_PATH, origin=pair.manager.origin
+                ),
+                "duplicate Origin": wire(
+                    site,
+                    b"POST",
+                    ingress.NATIVE_PATH,
+                    origin=site.origin,
+                    body=_REDEEM,
+                    headers=(b"origin: " + site.origin.encode(),),
+                ),
+                "other role method/target": wire(site, b"GET", ingress.MANAGER_PATH),
+                "native code": wire(site, b"GET", b"/auth/connect/synthetic"),
+                "native fallback": wire(site, b"GET", b"/api/info"),
+                "query": wire(site, b"GET", ingress.NATIVE_PATH + b"?a=b"),
+                "absolute target": wire(
+                    site, b"GET", site.origin.encode() + ingress.NATIVE_PATH
+                ),
+                "HTTP/1.0": get.replace(b"HTTP/1.1", b"HTTP/1.0"),
+                "upgrade": wire(
+                    site, b"GET", ingress.NATIVE_PATH, headers=(b"Upgrade: websocket",)
+                ),
+                "proxy": wire(
+                    site,
+                    b"GET",
+                    ingress.NATIVE_PATH,
+                    headers=(b"X-Forwarded-Host: synthetic",),
+                ),
+                "credential": wire(
+                    site, b"GET", ingress.NATIVE_PATH, headers=(b"Cookie: synthetic=1",)
+                ),
+                "authorization": wire(
+                    site,
+                    b"GET",
+                    ingress.NATIVE_PATH,
+                    headers=(b"Authorization: synthetic",),
+                ),
+                "chunked": wire(
+                    site,
+                    b"GET",
+                    ingress.NATIVE_PATH,
+                    headers=(b"Transfer-Encoding: chunked",),
+                ),
+                "duplicate length": wire(
+                    site,
+                    b"POST",
+                    ingress.NATIVE_PATH,
+                    origin=site.origin,
+                    body=_REDEEM,
+                    headers=(b"content-length: 1",),
+                ),
+                "oversize length": valid.replace(
+                    b"Content-Length: ", b"Content-Length: 9"
+                ),
+                "noncanonical form": valid[:-1] + b"B",
+                "oversize head": wire(
+                    site,
+                    b"GET",
+                    ingress.NATIVE_PATH,
+                    headers=(b"X-Pad: " + b"a" * ingress._HEAD_LIMIT,),
+                ),
+                "coalesced GET": get + get,
+                "coalesced form": valid + get,
+            }
+            for case, raw in bad.items():
+                with self.subTest(case=case):
+                    self.send(site, raw)
+                    self.assertEqual(received, [])
+            self.send(pair.manager, wire(pair.manager, b"GET", ingress.NATIVE_PATH))
+            self.assertEqual(received, [])
+            state[0] = replace(state[0], phase=ingress.Phase.INVITED)
+            self.send(site, get)
+            self.assertEqual(received, [])
+            state[0] = replace(
+                state[0],
+                listening=replace(state[0].listening),
+                phase=ingress.Phase.PINNED,
+            )
+            self.send(site, get)
+            self.assertEqual(received, [])
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_revocation_phase_replacement_and_surplus_while_request_is_pending(self):
+        for scenario in ("phase", "stop", "queued surplus"):
+            with self.subTest(scenario=scenario), ExitStack() as stack:
+                if scenario != "phase":
+                    # The prior owner spent its one-shot binding. Use a new
+                    # original proof in a new lifecycle scope for this trial.
+                    self.owner = type(self.owner)(
+                        self.owner.box,
+                        self.path,
+                        self.data,
+                        guest_stop_token=self.token,
+                    )
+                entered, proceed = Event(), Event()
+                calls = []
+
+                def observe():
+                    calls.append(None)
+                    if len(calls) == (2 if scenario == "queued surplus" else 1):
+                        entered.set()
+                        proceed.wait(3)
+
+                coordinator, pair, received, state = self.run_pair(
+                    stack, ingress.Phase.PINNED, when_observed=observe
+                )
+                site = pair.native
+                raw = wire(
+                    site, b"POST", ingress.NATIVE_PATH, origin=site.origin, body=_REDEEM
+                )
+                try:
+                    with self.peer(site) as peer:
+                        peer.sendall(raw if scenario == "queued surplus" else raw[:-1])
+                        self.assertTrue(entered.wait(2))
+                        if scenario == "phase":
+                            state[0] = replace(
+                                state[0]
+                            )  # Same phase value, new record.
+                        elif scenario == "stop":
+                            workspace_control.request_stop(self.path)
+                        with suppress(BrokenPipeError, ConnectionResetError):
+                            peer.sendall(
+                                b"x" if scenario == "queued surplus" else raw[-1:]
+                            )
+                        proceed.set()
+                        self.ended(peer)
+                finally:
+                    proceed.set()
+                self.assertEqual(received, [])
+                if scenario == "stop":
+                    self.assertTrue(coordinator._fenced.is_set())
+                    self.token = workspace_control.capture(self.path)
+                self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_unclaimed_and_substituted_worker_do_not_read_or_dispatch(self):
+        with ExitStack() as stack:
+            coordinator, pair, received, _ = self.run_pair(
+                stack, ingress.Phase.INVITED, native=False
+            )
+            self.send(pair.native, wire(pair.native, b"GET", ingress.NATIVE_PATH))
+            exchange = ingress._exchange
+            checked = Event()
+
+            def substitution(bound, site, use, observe, handle):
+                self.assertFalse(bound._worker_current(pair.native, use))
+                self.assertFalse(bound._worker_current(site, replace(use)))
+                exchange(bound, pair.native, use, observe, handle)
+                exchange(bound, site, replace(use), observe, handle)
+                checked.set()
+
+            with patch.object(ingress, "_exchange", side_effect=substitution):
+                self.send(
+                    pair.manager, wire(pair.manager, b"GET", ingress.MANAGER_PATH)
+                )
+            self.assertTrue(checked.is_set())
+            self.assertEqual(received, [])
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)
+
+    def test_incomplete_head_is_bounded_without_revoking_the_pair(self):
+        with ExitStack() as stack:
+            coordinator, pair, received, _ = self.run_pair(stack, ingress.Phase.INVITED)
+            raw = wire(pair.manager, b"GET", ingress.MANAGER_PATH)
+            with patch.object(ingress, "_REQUEST_SECONDS", 0.25):
+                self.send(pair.manager, raw[:-1])
+            self.assertEqual(received, [])
+            self.assertFalse(coordinator._fenced.is_set())
+            self.send(pair.manager, raw)
+            self.assertEqual(len(received), 1)
+            self.assertIs(coordinator.drain_review().verdict, DrainReview.VERIFIED)

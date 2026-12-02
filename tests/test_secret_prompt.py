@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import secret_prompt
+from oc_box.tui_operation_io import CoreDumpPolicyError
 
 APP = Path(__file__).resolve().parents[1]
 VALUE = "synthetic-PromptValue-0987"
@@ -69,6 +70,37 @@ class PassphrasePolicyTests(unittest.TestCase):
 
 
 class EditorTests(unittest.TestCase):
+    def test_before_accept_policy_refusal_cancels_masked_prompt(self):
+        attributes = [0, 0, 0, termios.ECHO, 0, 0, [0] * termios.NCCS]
+
+        def refuse():
+            raise CoreDumpPolicyError()
+
+        with (
+            patch.object(os, "open", return_value=7),
+            patch.object(os, "close") as close,
+            patch.object(os, "isatty", return_value=True),
+            patch.object(
+                os, "get_terminal_size", return_value=os.terminal_size((80, 24))
+            ),
+            patch.object(os, "read", return_value=VALUE.encode() + b"\n"),
+            patch.object(termios, "tcgetattr", return_value=attributes),
+            patch.object(termios, "tcsetattr") as set_tty,
+            patch.object(signal, "signal"),
+            patch.object(select, "select", return_value=([7], [], [])),
+            patch.object(secret_prompt, "write") as render,
+            self.assertRaises(CoreDumpPolicyError) as caught,
+        ):
+            secret_prompt.read_secret("Backup passphrase: ", before_accept=refuse)
+
+        self.assertEqual(caught.exception.reason, "core-dump-policy")
+        rendered = "".join(call.args[1] for call in render.call_args_list)
+        self.assertIn("[cancelled]", rendered)
+        self.assertNotIn("[accepted]", rendered)
+        self.assertNotIn(VALUE, rendered)
+        set_tty.assert_called_with(7, termios.TCSAFLUSH, attributes)
+        close.assert_called_once_with(7)
+
     def test_masked_count_and_explicit_reveal_never_change_input(self):
         editor = secret_prompt.Editor(65536, True)
         editor.insert(VALUE)

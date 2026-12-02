@@ -199,6 +199,47 @@ class BackupArchiveTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "prior regular"):
                     backup_archive.extract(Path(destination), 100, stream=data)
 
+    def test_scoped_registry_verifier_validates_skipped_evidence(self):
+        project, workspace = "/synthetic/project", "a" * 32
+        record = (
+            "workspace.json",
+            tarfile.REGTYPE,
+            '{"id":"' + workspace + '","project":"' + project + '"}',
+        )
+        backup_archive.verify_registry(
+            io.BytesIO(backup_archive.registry_payload(workspace, project)),
+            1024,
+            1024,
+            workspace,
+            project,
+        )
+        for fault, entries in {
+            "missing record": [("sessions.json", tarfile.REGTYPE, "old")],
+            "wrong workspace": [("workspace.json", tarfile.REGTYPE, '{"id":"other"}')],
+            "traversal": [record, ("../escape", tarfile.REGTYPE, "invalid")],
+            "duplicate": [record, record],
+            "symlink ancestor": [
+                record,
+                ("controller", tarfile.SYMTYPE, "/outside"),
+                ("controller/checkpoint", tarfile.REGTYPE, "bad"),
+            ],
+            "implicit directory collision": [
+                record,
+                ("controller/checkpoint", tarfile.REGTYPE, "bad"),
+                ("controller", tarfile.SYMTYPE, "/outside"),
+            ],
+            "nonliteral record": [
+                ("copy", tarfile.REGTYPE, record[2]),
+                ("workspace.json", tarfile.LNKTYPE, "copy"),
+            ],
+            "expanded bound": [record, ("large", tarfile.REGTYPE, "X" * 1024)],
+        }.items():
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                backup_archive.verify_registry(
+                    archive(entries), 1024, 1024, workspace, project
+                )
+        self.assertEqual(list(self.destination.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

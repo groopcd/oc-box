@@ -229,8 +229,9 @@ def _worker_reply(command, settings, environment):
 class Owner:
     """Reuse the ordinary local owner, pinning its container and native PID."""
 
-    def __init__(self, box, path, data):
+    def __init__(self, box, path, data, *, recheck_route=None):
         self.box, self.path, self.data = box, path, data
+        self.recheck_route = recheck_route
         self.directory = box.container_project(data)
         self.environment = box.maintenance_host_env()
         info = self.inspect(data)
@@ -291,6 +292,8 @@ class Owner:
             ) from None
 
     def recheck(self):
+        if self.recheck_route is not None:
+            self.recheck_route()
         self.lease_ok()
         info = self.inspect(self.pinned)
         if info["Id"] != self.container or info["State"]["StartedAt"] != self.started:
@@ -554,13 +557,17 @@ def guide(box, args):
         raise box.BoxError(
             "Guided repair requires an ordinary, existing OpenCode 2.4.2 workspace on local Podman."
         )
+    routing = contextlib.ExitStack()
     try:
         _require_foreground()
+        recheck_route = routing.enter_context(
+            box._ordinary_workspace_route(path, data, "sync")
+        )
         if not workspace_service.controller_running(box, data, create_runtime=False):
             raise Unverified(
                 "Open the same workspace normally before running guided repair."
             )
-        owner = Owner(box, path, data)
+        owner = Owner(box, path, data, recheck_route=recheck_route)
         with (
             _close_on_suspend(),
             workspace_service._attach_control(
@@ -623,3 +630,5 @@ def guide(box, args):
     except (EOFError, KeyboardInterrupt):
         print("Guided repair review ended. No additional sync was run.")
         return 1
+    finally:
+        routing.close()

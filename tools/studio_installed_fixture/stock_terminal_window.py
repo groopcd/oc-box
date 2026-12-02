@@ -1,0 +1,398 @@
+"""Source-only, read-only AX witness for one Studio terminal window excursion.
+
+The frozen desktop driver supplies the already-owned browser, original tab,
+and owner-bound native origin/root. First sample the Original view's exact
+route, then the dock, one actual pop-out, and the same manager redocked. This
+observer neither causes those transitions nor authorizes any action. AX
+showing/visible states do not prove compositor visibility, opener or DOM
+identity, gesture delivery, native PTY continuity, or physical closure.
+
+Only the source-reviewed control and layout tokens below are admissible.
+Stock Brave/Firefox popup AX layouts have not been qualified; in particular
+we cannot infer a unique selected tab from a frame with no exposed tab strip.
+An absent popup says nothing about the browser's default blocking policy.
+The caller still needs the actual bounded stock run, separate gesture/close
+evidence, and independent exact owner, PTY and attachment readbacks.
+"""
+
+from contextlib import contextmanager
+import os
+from threading import current_thread
+from time import monotonic
+from weakref import WeakSet
+
+from . import stock_browser
+from . import stock_window as ax
+
+
+_ACTIVE = WeakSet()
+_TITLE = "Studio session terminal"
+_OPEN = "Open in new window"
+_RETURN = "Return to dock and close window"
+_INPUT = "Terminal input"
+_VIEWPORT = "Terminal viewport"
+_WINDOW_NOTICE = "The same terminal is in a separate window. Return there to dock it."
+_RETIRED_NOTICE = (
+    "The old terminal surface is retired. The same terminal is back in the dock."
+)
+_MAX_SECONDS = 90
+_SHOWN = (ax._SHOWING, ax._VISIBLE)
+_ENABLED = (*_SHOWN, ax._ENABLED, ax._SENSITIVE)
+_SCOPE = "stock-terminal-window-scope-unverified"
+_PANEL = "stock-terminal-panel-unverified"
+_POPUP = "stock-terminal-popup-unverified"
+
+
+def _shown(read, ref):
+    return ref is not None and ax._has(read.state(ref), *_SHOWN)
+
+
+def _selected_document(read, anchors, url):
+    return (
+        _shown(read, anchors.tab_list)
+        and ax._has(read.state(anchors.tab), ax._SELECTED, *_SHOWN)
+        and _shown(read, anchors.document)
+        and read.document_url(anchors.document) == url
+    )
+
+
+def _frames(read, anchors, pid, labels, count):
+    registry = (ax._REGISTRY, ax._ROOT)
+    apps = [
+        ref
+        for ref in read.children(registry)
+        if read.peer("GetConnectionUnixProcessID", ref[0]) == pid
+    ]
+    app = anchors.app
+    ax._require(
+        read.bus_id() == anchors.bus_id
+        and apps == [app]
+        and read.peer("GetConnectionUnixUser", app[0]) == os.getuid()
+        and read.role(app) == "application"
+        and read.name(app) in labels[0],
+        _SCOPE,
+    )
+    frames = read.children(app)
+    ax._require(
+        len(frames) == len(set(frames)) == count
+        and anchors.frame in frames
+        and all(frame[0] == app[0] and frame != app for frame in frames),
+        "stock-terminal-window-count-unverified",
+    )
+    return frozenset(frames)
+
+
+def _chrome(read, anchors, frame, url, title):
+    """Bounded chrome-only walk, allowing the other observed frame to be active."""
+    app = anchors.app
+    ax._require(read.role(frame) == "frame", _SCOPE)
+    seen = {app, frame}
+    todo = [(node, 1, None) for node in read.children(frame)]
+    lists, tabs, documents = [], [], []
+    while todo:
+        node, depth, tab_list = todo.pop()
+        ax._require(
+            node[0] == app[0]
+            and node not in seen
+            and len(seen) < ax._NODES
+            and depth <= ax._DEPTH,
+            _SCOPE,
+        )
+        seen.add(node)
+        role = read.role(node)
+        if role.startswith("document"):
+            # Include hidden documents in the count; never visit page contents.
+            ax._require(role == "document web", _SCOPE)
+            documents.append(node)
+            continue
+        if role in ("dialog", "alert", "file chooser"):
+            ax._require(not _shown(read, node), _SCOPE)
+        if role == "page tab list":
+            lists.append(node)
+            tab_list = node
+        elif role == "page tab":
+            tabs.append((tab_list, node))
+            continue
+        todo.extend((ref, depth + 1, tab_list) for ref in read.children(node))
+    ax._require(
+        len(lists) == len(tabs) == 1 and tabs[0][0] == lists[0],
+        "stock-terminal-window-tab-unverified",
+    )
+    ax._require(len(documents) == 1, _SCOPE)
+    window = ax._WindowAnchors(
+        anchors.bus_id, app, frame, lists[0], tabs[0][1], documents[0]
+    )
+    ax._require(
+        _selected_document(read, window, url)
+        and read.name(window.tab) == title
+        and read.name(window.document) == title,
+        _SCOPE,
+    )
+    return window
+
+
+def _named(read, node, text, state=_SHOWN):
+    return (
+        node is not None
+        and ax._has(read.state(node), *state)
+        and read.name(node) == text
+    )
+
+
+def _manager_panel(read, document, *, phase):
+    tree = ax._TurnTree(read, document)  # Structural reads only; never .body().
+    structure = ax._STRUCTURE
+    mount = ax.MarkupStep("div", structure, ("id", "studio-terminal"))
+    card = ax.MarkupStep("section", structure, ("class", "workspace-manager-card"))
+    path = tree.path(document, (ax._MAIN, mount, card))
+    panel = path[-1]
+
+    def locate(parent, tag, role, css_class=None):
+        key = ("class", css_class) if css_class is not None else None
+        return tree.locate(parent, ax.MarkupStep(tag, role, key))
+
+    dock = locate(panel, "div", structure, "workspace-manager-terminal-dock")
+    input_slot = locate(panel, "div", structure, "workspace-manager-terminal-input")
+    toolbar = locate(panel, "div", structure, "workspace-manager-toolbar")
+    ax._require(_shown(read, toolbar), _PANEL)
+    open_button = locate(
+        toolbar, "button", {"push button"}, "workspace-manager-terminal-popout"
+    )
+    notice = locate(
+        panel, "p", {"status bar"}, "workspace-manager-terminal-window-status"
+    )
+    line = tree.children(notice) if _shown(read, notice) else ()
+    copy = {"popup": _WINDOW_NOTICE, "passive": _RETIRED_NOTICE}.get(phase)
+    if copy is None:
+        ax._require(not line, _PANEL)
+    else:
+        ax._require(
+            len(line) == 1
+            and line[0][1] in ("static", "text")
+            and _named(read, line[0][0], copy),
+            _PANEL,
+        )
+    if phase == "popup":
+        ax._require(
+            not any(_shown(read, ref) for ref in (dock, input_slot, open_button)),
+            _PANEL,
+        )
+        return path, ()
+    ax._require(
+        _shown(read, dock)
+        and _shown(read, input_slot)
+        and _named(read, open_button, _OPEN),
+        _PANEL,
+    )
+    open_state = read.state(open_button)
+    if phase == "passive":
+        ax._require(
+            not any(ax._has(open_state, bit) for bit in (ax._ENABLED, ax._SENSITIVE)),
+            _PANEL,
+        )
+    else:
+        ax._require(ax._has(open_state, ax._ENABLED, ax._SENSITIVE), _PANEL)
+    input_ = locate(input_slot, "textarea", {"entry", "text"})
+    # The anonymous screen slot and the adopted mount are direct DOM divs.
+    # Require the known chain; don't look through unrelated layout subtrees.
+    slot = locate(dock, "div", structure)
+    ax._require(_shown(read, slot), _PANEL)
+    surface = locate(slot, "div", structure)
+    ax._require(_shown(read, surface), _PANEL)
+    viewport = locate(
+        surface, "div", {"landmark", "region"}, "workspace-manager-terminal-viewport"
+    )
+    ax._require(
+        _named(read, input_, _INPUT, (*_ENABLED, ax._EDITABLE))
+        and _named(read, viewport, _VIEWPORT),
+        _PANEL,
+    )
+    return path, (open_button, input_, viewport)
+
+
+def _popup_controls(read, document):
+    # Source: makeChild() creates the toolbar (Return, input), slot (the
+    # adopted viewport), and hidden span ruler. Chrome may flatten divs.
+    tree = ax._TurnTree(read, document)
+    todo = [(document, 0)]
+    found = {}
+    while todo:
+        parent, depth = todo.pop()
+        ax._require(depth <= 4, _POPUP)
+        branches = tree.children(parent)
+        ax._require(len(tree.seen) <= 16, _POPUP)
+        for node, role in branches:
+            markup = read.markup(node)
+            if role in ax._STRUCTURE and markup in ({"tag": "div"}, {"tag": "body"}):
+                todo.append((node, depth + 1))
+                continue
+            if markup == {"tag": "span"} and not _shown(read, node):
+                continue  # Hidden layout ruler; never read its name.
+            if role == "push button" and markup == {"tag": "button"}:
+                label, state = _RETURN, _ENABLED
+            elif role in ("entry", "text") and markup == {"tag": "textarea"}:
+                label, state = _INPUT, (*_ENABLED, ax._EDITABLE)
+            elif role in ("landmark", "region") and markup == {
+                "tag": "div",
+                "class": "workspace-manager-terminal-viewport",
+            }:
+                label, state = _VIEWPORT, _SHOWN
+            else:
+                raise ax.WindowUnverified(_POPUP)
+            # Stop at the control/surface. In particular, never enumerate
+            # cells, read an editor value, or query accessible Text.
+            ax._require(label not in found and _named(read, node, label, state), _POPUP)
+            found[label] = node
+    ax._require(found.keys() == {_RETURN, _INPUT, _VIEWPORT}, _POPUP)
+    return tuple(found[label] for label in (_RETURN, _INPUT, _VIEWPORT))
+
+
+class _TerminalWindow:
+    def __init__(self, browser, tab, deadline):
+        self._browser, self._tab, self._binding = browser, tab, tab._manager
+        self._anchors = self._binding._anchors
+        self._thread, self._deadline = current_thread(), deadline
+        self._phase = "original"
+        self._panel = self._popup = None
+
+    def _current(self):
+        browser, tab, binding = self._browser, self._tab, self._binding
+        ax._require(
+            current_thread() is self._thread
+            and monotonic() < self._deadline
+            and browser._binding
+            and browser._navigation_started
+            and tab._armed
+            and tab._spent
+            and tab._manager is binding
+            and type(tab._child) is ax._Owned
+            and tab._child is binding._child
+            and binding._anchors is self._anchors
+            and tab._child.binary == browser._pins[-1][0]
+            and tab._child.pid == browser.check_current(),
+            _SCOPE,
+        )
+
+    def _pair(self, phase):
+        binding, anchors = self._binding, self._anchors
+        popped = phase == "popup"
+        count = 2 if popped else 1
+        pid = self._tab._child.pid
+        with binding._pinned_read(deadline=self._deadline) as read:
+            frames = _frames(read, anchors, pid, binding._labels, count)
+            ax._require(
+                read.name(anchors.frame) in binding._labels[1]
+                and _chrome(read, anchors, anchors.frame, binding._url, ax._STUDIO)
+                == anchors,
+                _SCOPE,
+            )
+            extra = None
+            if popped:
+                (frame,) = frames - {anchors.frame}
+                child = _chrome(read, anchors, frame, ax._BLANK_URL, _TITLE)
+                ax._require(
+                    not {child.tab_list, child.tab, child.document, frame}
+                    & {anchors.tab_list, anchors.tab, anchors.document, anchors.frame},
+                    _POPUP,
+                )
+                extra = child, _popup_controls(read, child.document)
+            panel = _manager_panel(read, anchors.document, phase=phase)
+            states = [read.state(frame) for frame in frames]
+            ax._require(
+                all(
+                    ax._has(state, *_SHOWN) and not ax._has(state, ax._ICONIFIED)
+                    for state in states
+                )
+                and sum(ax._has(state, ax._ACTIVE) for state in states) == 1
+                and _selected_document(read, anchors, binding._url)
+                and (extra is None or _selected_document(read, extra[0], ax._BLANK_URL))
+                and _frames(read, anchors, pid, binding._labels, count) == frames,
+                _SCOPE,
+            )
+            return panel, extra
+
+    def _settled(self, phase, probe):
+        try:
+            ax._require(self._phase in phase, _SCOPE)
+            self._current()
+            before = probe()
+            self._current()
+            after = probe()
+            self._current()
+            ax._require(before == after, "stock-terminal-window-sample-changed")
+            return before
+        except (AttributeError, OSError, ValueError, stock_browser.BrowserUnverified):
+            raise ax.WindowUnverified(_SCOPE) from None
+
+    def _sample(self, required, next_phase, observed):
+        try:
+            (panel, _), extra = self._settled(required, lambda: self._pair(observed))
+            ax._require(self._panel is None or self._panel == panel, _PANEL)
+            ax._require(
+                observed != "popup" or self._popup is None or self._popup == extra,
+                _POPUP,
+            )
+            self._panel, self._popup, self._phase = panel, extra, next_phase
+        except BaseException:
+            self._phase = "closed"
+            raise
+
+    def observe_dock(self):
+        """Check the ready dock before the separate trusted pop-out gesture."""
+        self._sample(("original",), "dock", "dock")
+
+    def observe_popout(self):
+        """Check both frames and only the exact previously seen popup on recheck."""
+        self._sample(("dock", "popup"), "popup", "popup")
+
+    def observe_redock(self, *, passive=False):
+        """Check redock after separate evidence of Return or browser close.
+
+        A passive return leaves a retirement notice and a disabled Open control.
+        That state alone is also compatible with navigation/replacement.
+        """
+        ax._require(type(passive) is bool, _SCOPE)
+        self._sample(("popup",), "closed", "passive" if passive else "dock")
+
+
+@contextmanager
+def bind_terminal_window(browser, tab, *, native_origin, root, deadline):
+    """Use only the original already-enrolled tab and an independently bound root.
+
+    Call with Original OpenCode showing the expected root before opening the
+    terminal panel. Only bounded structural AX evidence stays in memory. An
+    unobserved, blocked, or unfamiliar popup cannot yield a redock observation.
+    """
+    now = monotonic()
+    ax._require(
+        type(browser) is stock_browser.StockBrowser
+        and type(tab) is ax._ExistingTab
+        and browser._binding
+        and browser._navigation_started
+        and tab._armed
+        and tab._spent
+        and type(tab._manager) is ax._WindowBinding
+        and type(deadline) in (float, int)
+        and now < deadline < float("inf")
+        and browser not in _ACTIVE,
+        _SCOPE,
+    )
+    original = ax._original_session_url(tab._manager._url, native_origin, root)
+    ax._require(original is not None, _SCOPE)
+    witness = _TerminalWindow(browser, tab, min(deadline, now + _MAX_SECONDS))
+
+    def root_path():
+        binding = witness._binding
+        with binding._observation(deadline=witness._deadline) as read:
+            document = witness._anchors.document
+            return ax._studio_view_path(
+                ax._TurnTree(read, document), document, original
+            )
+
+    _ACTIVE.add(browser)
+    try:
+        witness._settled(("original",), root_path)
+        yield witness
+    finally:
+        witness._phase = "closed"
+        _ACTIVE.remove(browser)

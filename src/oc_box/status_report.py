@@ -88,7 +88,7 @@ def uptime(started, now):
     return None
 
 
-def directory_bytes(path, *, private=False):
+def directory_bytes(path, *, private=False, run=None):
     """du counts allocated blocks, never follows symlinks or crosses mounts.
 
     Enter the rootless user namespace for a private home: packages installed as
@@ -109,7 +109,9 @@ def directory_bytes(path, *, private=False):
     if private:
         command = ["podman", "unshare", *command]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        result = (subprocess.run if run is None else run)(
+            command, capture_output=True, text=True, timeout=15
+        )
         if result.returncode:
             return (
                 None,
@@ -188,7 +190,20 @@ def inspect_resource(podman, kind, name, owner, notes, *, size=False):
     return value
 
 
-def collect_workspace(path, data, *, podman, session_state, now, scan_storage=True):
+def collect_workspace(
+    path,
+    data,
+    *,
+    podman,
+    session_state,
+    now,
+    scan_storage=True,
+    include_storage=True,
+    include_filesystems=True,
+    measure_directory=None,
+):
+    if measure_directory is None:
+        measure_directory = directory_bytes
     notes = []
     state = session_state(path)
     report = {
@@ -251,10 +266,11 @@ def collect_workspace(path, data, *, podman, session_state, now, scan_storage=Tr
     report["project_status"] = condition
     report["project_marker_workspace"] = selected
     report["related_workspace_ids"] = []
-    if condition == "present":
-        report["storage"]["project_filesystem"] = filesystem_usage(project)
+    if condition == "present" and include_storage:
+        if include_filesystems:
+            report["storage"]["project_filesystem"] = filesystem_usage(project)
         if scan_storage:
-            size, error = directory_bytes(project)
+            size, error = measure_directory(project)
             report["storage"]["project_bytes"] = size
             if error:
                 notes.append("Project: " + error)
@@ -266,7 +282,7 @@ def collect_workspace(path, data, *, podman, session_state, now, scan_storage=Tr
         notes.append(
             f"Project marker selects workspace {selected}; this entry may be stale. Review its sessions before plain 'oc-box purge --workspace {data['id']}' to retain project files and host history. Do not use --all or --delete-sessions for duplicate cleanup."
         )
-    elif condition not in ("missing directory",):
+    elif condition not in ("present", "missing directory"):
         notes.append(
             "Project identity/marker cannot be trusted; directory not measured. Check the original project and registry before repair."
         )
@@ -278,7 +294,7 @@ def collect_workspace(path, data, *, podman, session_state, now, scan_storage=Tr
             data["container"],
             data["id"],
             notes,
-            size=scan_storage,
+            size=scan_storage and include_storage,
         )
         if info:
             current = info.get("State", {})
@@ -355,27 +371,39 @@ def collect_workspace(path, data, *, podman, session_state, now, scan_storage=Tr
         report["state"] = "unavailable"
         notes.append(str(exc))
 
-    try:
-        volume = inspect_resource(
-            podman, "volume", data["home_volume"], data["id"], notes
-        )
-        if volume:
-            report["storage"]["private_home_state"] = "present"
-            mount = volume.get("Mountpoint")
-            if mount:
-                report["storage"]["home_filesystem"] = filesystem_usage(mount)
-                if scan_storage:
-                    size, error = directory_bytes(mount, private=True)
-                    report["storage"]["private_home_bytes"] = size
-                    if error:
-                        notes.append("Private home: " + error)
-    except (RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
-        report["storage"]["private_home_state"] = "unavailable"
-        notes.append(str(exc))
+    if include_storage:
+        try:
+            volume = inspect_resource(
+                podman, "volume", data["home_volume"], data["id"], notes
+            )
+            if volume:
+                report["storage"]["private_home_state"] = "present"
+                mount = volume.get("Mountpoint")
+                if mount:
+                    if include_filesystems:
+                        report["storage"]["home_filesystem"] = filesystem_usage(mount)
+                    if scan_storage:
+                        size, error = measure_directory(mount, private=True)
+                        report["storage"]["private_home_bytes"] = size
+                        if error:
+                            notes.append("Private home: " + error)
+        except (RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
+            report["storage"]["private_home_state"] = "unavailable"
+            notes.append(str(exc))
     return report
 
 
-def collect_reports(workspaces, *, podman, session_state, scan_storage=True):
+def collect_reports(
+    workspaces,
+    *,
+    podman,
+    session_state,
+    scan_storage=True,
+    include_storage=True,
+    include_filesystems=True,
+    measure_directory=None,
+    sample_metrics=True,
+):
     now = datetime.now(timezone.utc)
     reports = [
         collect_workspace(
@@ -385,6 +413,9 @@ def collect_reports(workspaces, *, podman, session_state, scan_storage=True):
             session_state=session_state,
             now=now,
             scan_storage=scan_storage,
+            include_storage=include_storage,
+            include_filesystems=include_filesystems,
+            measure_directory=measure_directory,
         )
         for path, data in workspaces
     ]
@@ -405,7 +436,9 @@ def collect_reports(workspaces, *, podman, session_state, scan_storage=True):
                 + "; no entries were automatically deleted."
             )
     running = [
-        item for item in reports if item["state"] == "running" and item["container_id"]
+        item
+        for item in reports
+        if sample_metrics and item["state"] == "running" and item["container_id"]
     ]
     if running:
         try:

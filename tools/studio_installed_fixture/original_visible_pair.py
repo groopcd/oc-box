@@ -1,0 +1,543 @@
+"""Standalone v2 candidate for one visible Original OpenCode pair.
+
+No absolute timeline ordinal, input authority, or accepted report row is
+produced. This literal 2.4.1 shape still needs qualification in the pinned
+stock browser and with a separately verified on-screen capture adapter.
+"""
+
+from dataclasses import dataclass
+from functools import cache
+from time import monotonic
+
+from . import stock_window as ax
+
+
+_UNVERIFIED = "stock-original-visible-pair-unverified"
+_PARENT_LIMIT = 24
+_ROW_LIMIT = 12
+_SCREEN_LIMIT = 32767
+_CROP_WIDTH = 512
+_CROP_HEIGHT = 56
+
+# route-C828EcrQ.js MC: vC -> Ju scroll view -> gC -> absolute row rail.
+_TIMELINE = "relative w-full h-full min-w-0"
+_SCROLL = "scroll-view relative min-w-0 w-full h-full"
+_VIEWPORT = "scroll-view__viewport"
+_RAIL = "absolute inset-y-0"
+_SPACER = "absolute top-0 left-0 w-full"
+_HEADER = "pointer-events-none absolute inset-x-0 top-0 z-30"
+_TITLE = (
+    "session-title-rename w-fit text-[13px] font-[530] leading-4 "
+    "tracking-[-0.04px] text-v2-text-text-base"
+)
+# Default timeline only. J_ gives the assistant content row the additional
+# pt-4; the experimental timeline does not. No native message IDs are used.
+_ROW = "min-w-0 w-full max-w-full"
+_CENTERED = " md:max-w-session md:mx-auto"
+_TURN = "min-w-0 w-full relative"
+_BODY = "w-full px-4 md:px-6"
+_STATIC = frozenset({"static", "text"})
+_REGION = ax._STRUCTURE | {"scroll pane"}
+
+_WHITE = (255, 255, 255)
+_SENT = (242, 242, 242)  # Default light theme, layer-02; layer-01 is pending.
+# icon-CNRPQ4ZN.js copy paths. 16x16 viewBox displayed at 14x14 centered
+# inside the 20x20 ghost-muted control. Values are SVG path endpoints.
+_COPY_STROKES = (
+    (9.5, 3.5, 9.5, 1.5),
+    (9.5, 1.5, 1.5, 1.5),
+    (1.5, 1.5, 1.5, 10.5),
+    (1.5, 10.5, 4.5, 10.5),
+    (6.5, 14.5, 6.5, 5.5),
+    (6.5, 5.5, 14.5, 5.5),
+    (14.5, 5.5, 14.5, 14.5),
+    (14.5, 14.5, 6.5, 14.5),
+)
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class VisiblePair:
+    """Only deterministic v2 fields; not an acceptance record."""
+
+    owner_tab_sha256: str
+    root_sha256: str
+    prompt_sha256: str
+    reply_sha256: str
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class _Rect:
+    x: int
+    y: int
+    width: int
+    height: int
+
+    @property
+    def right(self):
+        return self.x + self.width
+
+    @property
+    def bottom(self):
+        return self.y + self.height
+
+    def contains(self, inner, margin=0):
+        return (
+            self.x + margin <= inner.x < inner.right <= self.right - margin
+            and self.y + margin <= inner.y < inner.bottom <= self.bottom - margin
+        )
+
+    def contains_point(self, point):
+        x, y = point
+        return self.x <= x < self.right and self.y <= y < self.bottom
+
+    def crop(self):
+        return self.x, self.y, self.width, self.height
+
+
+class _ShapeRead:
+    def __init__(self, read):
+        # A parent path and its source shape share a few immutable readbacks
+        # within a bracket. Construct anew on the other side of every crop.
+        self.children = cache(read.children)
+        self.role = cache(read.role)
+        self.markup = cache(read.markup)
+        self.state = cache(read.state)
+        self.parent = read.parent
+        self.at_point = read.at_point
+        self.extents = read.extents
+        self.name = read.name
+        self.document_url = read.document_url
+
+
+def _require(condition):
+    ax._require(condition, _UNVERIFIED)
+
+
+def _rect(read, node):
+    rect = _Rect(*read.extents(node))
+    _require(
+        0 <= rect.x < rect.right <= _SCREEN_LIMIT
+        and 0 <= rect.y < rect.bottom <= _SCREEN_LIMIT
+    )
+    return rect
+
+
+def _path_to(tree, document, point):
+    read = tree.read
+    reverse = []
+    node = read.at_point(document, point)
+    while node != document:
+        _require(
+            node[0] == document[0]
+            and node not in reverse
+            and len(reverse) < _PARENT_LIMIT
+        )
+        reverse.append(node)
+        node = read.parent(node)
+    path = (document, *reversed(reverse))
+    for parent, child in zip(path[:-1], path[1:], strict=True):
+        _require(child in read.children(parent) and ax._shown(read, child))
+    return path
+
+
+def _markup(tree, node, tag, roles, classes=()):
+    read = tree.read
+    markup = read.markup(node)
+    _require(
+        read.role(node) in roles
+        and markup.get("tag") == tag
+        and markup.get("class", "") in (classes or ("",))
+        and ax._shown(read, node)
+    )
+    return node
+
+
+def _div(tree, node, *classes):
+    return _markup(tree, node, "div", _REGION, classes)
+
+
+def _children(tree, parent, count):
+    children = tree.children(parent)
+    _require(len(children) == count)
+    return tuple(node for node, _ in children)
+
+
+def _div_chain(tree, node, *classes):
+    path = [node]
+    for choices in classes:
+        (child,) = _children(tree, path[-1], 1)
+        path.append(_div(tree, child, *choices))
+    return tuple(path)
+
+
+def _one_with_unshown_tail(tree, parent, tag):
+    children = tree.children(parent)
+    _require(1 <= len(children) <= 2)
+    if len(children) == 2:
+        optional = children[1][0]
+        _require(
+            tree.read.markup(optional) == {"tag": tag}
+            and not ax._shown(tree.read, optional)
+        )
+    return children[0][0]
+
+
+def _leaf(tree, parent, *, tail=None):
+    if tail is None:
+        (node,) = _children(tree, parent, 1)
+    else:
+        node = _one_with_unshown_tail(tree, parent, tail)
+    read = tree.read
+    _require(
+        read.role(node) in _STATIC and ax._shown(read, node) and not tree.children(node)
+    )
+    return node
+
+
+def _seed_path(tree, document, point, timeline):
+    path = _path_to(tree, document, point)
+    _require(timeline in path)
+    read = tree.read
+    start = path.index(timeline) + 1
+    _require(len(path) > start)
+    _div(tree, path[start], _HEADER)
+    headings = [
+        node for node in path[start + 1 :] if read.markup(node).get("class") == _TITLE
+    ]
+    _require(len(headings) == 1)
+    heading = _markup(tree, headings[0], "h1", {"heading"}, (_TITLE,))
+    (title_button,) = _children(tree, heading, 1)
+    _markup(
+        tree,
+        title_button,
+        "button",
+        {"push button"},
+        ("truncate hover:bg-v2-overlay-simple-overlay-hover",),
+    )
+    _require(path[-1] in (heading, title_button) or title_button in path)
+    return path, heading, title_button
+
+
+def _row_part(tree, row, *, assistant):
+    suffix = " pt-4" if assistant else ""
+    _div(tree, row)
+    return _div_chain(
+        tree,
+        row,
+        (),
+        (_ROW + suffix, _ROW + _CENTERED + suffix),
+        (_TURN,),
+        (_BODY,),
+        (),
+        (),
+    )
+
+
+def _user(tree, row):
+    path = _row_part(tree, row, assistant=False)
+    # The last singleton is the user-message component. Its first branch
+    # is the plain text bubble; an exposed second metadata branch must be
+    # unshown. Attachments, /goal, folds and mixed leaves are unsupported.
+    body = _div(tree, _one_with_unshown_tail(tree, path[-1], "div"))
+    (_, bubble) = _div_chain(tree, body, ())
+    # Wu may retain the unshown More actions span after the text.
+    return (*path, body, bubble, _leaf(tree, bubble, tail="span"))
+
+
+def _assistant(tree, row, hit):
+    path = _row_part(tree, row, assistant=True)
+    part = path[-1]
+    # Tu in rd has two separate branches, in this order, only in the
+    # no-sources plain-text case. Keep their common AX parent mandatory.
+    body, copy = (_div(tree, node) for node in _children(tree, part, 2))
+    (_, markdown) = _div_chain(tree, body, ())
+    (paragraph,) = _children(tree, markdown, 1)
+    _markup(tree, paragraph, "p", {"paragraph"})
+    # Mu may retain an unshown text-part-meta span after the tooltip.
+    tip = _one_with_unshown_tail(tree, copy, "span")
+    _div(tree, tip)
+    (button,) = _children(tree, tip, 1)
+    _markup(tree, button, "button", {"push button"})
+    _require(button == hit and tree.read.name(button) == "Copy response")
+    return (*path, body, markdown, paragraph, _leaf(tree, paragraph)), (
+        copy,
+        tip,
+        button,
+    )
+
+
+def _shape(tree, view, seed_point, copy_point):
+    document = view[-1]
+    read = tree.read
+    hit_path = _path_to(tree, document, copy_point)
+    rails = [node for node in hit_path[1:] if read.markup(node).get("class") == _RAIL]
+    _require(len(rails) == 1)
+    rail = rails[0]
+    i = hit_path.index(rail)
+    _require(i >= 5 and len(hit_path) > i + 1)
+    timeline, scroll, viewport, content, _ = hit_path[i - 4 : i + 1]
+    for node, signature in (
+        (timeline, _TIMELINE),
+        (scroll, _SCROLL),
+        (viewport, _VIEWPORT),
+        (rail, _RAIL),
+    ):
+        _div(tree, node, signature)
+    _require(read.name(viewport) == "scrollable content")
+    _div(tree, content)
+    found_rail, spacer = _children(tree, content, 2)
+    _require(found_rail == rail)
+    # The spacer may be invisible. Only its role/markup defines this edge.
+    _require(read.markup(spacer) == {"tag": "div", "class": _SPACER})
+    rows = tuple(node for node, _ in tree.children(rail))
+    assistant_row = hit_path[i + 1]
+    _require(2 <= len(rows) <= _ROW_LIMIT and assistant_row in rows[1:])
+    index = rows.index(assistant_row)
+    user_row = rows[index - 1]
+    user = _user(tree, user_row)
+    assistant, copy = _assistant(tree, assistant_row, hit_path[-1])
+    seed = _seed_path(tree, document, seed_point, timeline)
+    return seed, viewport, rows, user, assistant, copy, index
+
+
+def _geometry(read, view, shape, seed_point, copy_point):
+    seed, viewport, rows, user, assistant, copy, index = shape
+    frame, document = (_rect(read, node) for node in view[-2:])
+    visible = _rect(read, viewport)
+    _, heading, title = seed
+    header = _rect(read, heading)
+    _require(frame.contains(document) and document.contains(visible))
+    title_rect = _rect(read, title)
+    _require(
+        document.contains(header, 1)
+        and header.contains(title_rect)
+        and title_rect.contains_point(seed_point)
+    )
+
+    row_rects = tuple(_rect(read, row) for row in rows)
+    upper, lower = row_rects[index - 1 : index + 1]
+    _require(
+        upper.bottom <= lower.y
+        and header.bottom <= upper.y
+        and visible.contains(upper, 1)
+        and visible.contains(lower, 1)
+        # MC permits a 5px overflow-clip margin on the mounted row wrapper.
+        and all(row.bottom + 5 <= upper.y for row in row_rects[: index - 1])
+        and all(lower.bottom + 5 <= row.y for row in row_rects[index + 1 :])
+    )
+    bubble, user_text = (_rect(read, node) for node in user[-2:])
+    body, paragraph, assistant_text = (_rect(read, assistant[i]) for i in (-4, -2, -1))
+    button = _rect(read, copy[-1])
+    # The source div at path[4] in both rows is the local padded lane.
+    upper_lane, lower_lane = _rect(read, user[4]), _rect(read, assistant[4])
+    _require(
+        upper.contains(upper_lane)
+        and lower.contains(lower_lane)
+        and upper_lane.contains(bubble)
+        and bubble.right == upper_lane.right - 24
+        and bubble.x > upper_lane.x + upper_lane.width // 4
+        and user_text.x == bubble.x + 12
+        and user_text.right == bubble.right - 12
+        and user_text.y == bubble.y + 8
+        and user_text.bottom == bubble.bottom - 8
+        and lower_lane.contains(body)
+        and body.x == lower_lane.x + 24
+        and body.contains(paragraph)
+        and paragraph.contains(assistant_text)
+        and lower_lane.contains(button, 1)
+        and button.x == body.x - 2
+        and button.y == body.bottom + 8
+        and button.width == button.height == 20
+        and button.contains_point(copy_point)
+    )
+    bubble_crop = _Rect(bubble.x - 1, bubble.y - 1, bubble.width + 2, bubble.height + 2)
+    _require(visible.contains(bubble_crop, 1))
+    for text, nodes in ((user_text, user[-2:]), (assistant_text, assistant[-2:])):
+        # Demand the scoped body at both ends of a full text extent. An
+        # overlay, another leaf, or fall-through onto a parent refuses.
+        y = text.y + text.height // 2
+        for x in (text.x, text.right - 1):
+            _require(read.at_point(view[-1], (x, y)) in nodes)
+    bounds = (
+        frame,
+        document,
+        visible,
+        header,
+        row_rects,
+        upper_lane,
+        lower_lane,
+        body,
+        paragraph,
+    )
+    return bounds, (bubble_crop, assistant_text, button), user_text
+
+
+def _pixel(pixels, width, x, y):
+    offset = 3 * (y * width + x)
+    return tuple(pixels[offset : offset + 3])
+
+
+def _sent_bubble(rect, text, pixels):
+    # The perimeter must be unobscured base color. Require the exact
+    # padding and corner silhouette away from the antialiased boundary.
+    w, h = rect.width, rect.height
+    _require(w >= 46 and h >= 26)
+    for x in range(w):
+        _require(_pixel(pixels, w, x, 0) == _pixel(pixels, w, x, h - 1) == _WHITE)
+    for y in range(h):
+        _require(_pixel(pixels, w, 0, y) == _pixel(pixels, w, w - 1, y) == _WHITE)
+    colors = set()
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            color = _pixel(pixels, w, x, y)
+            if text.x <= rect.x + x < text.right and text.y <= rect.y + y < text.bottom:
+                colors.add(color)
+                continue
+            dx = max(10.5 - x, x - (w - 11.5), 0)
+            dy = max(10.5 - y, y - (h - 11.5), 0)
+            squared = dx * dx + dy * dy
+            if squared <= 9**2:
+                _require(color == _SENT)
+            elif squared >= 11**2:
+                _require(color == _WHITE)
+    _require(_SENT in colors and any(r == g == b <= 128 for r, g, b in colors))
+
+
+def _stroke_distance(x, y, stroke):
+    x1, y1, x2, y2 = (3 + n * 7 / 8 for n in stroke)
+    dx = x - min(max(x, min(x1, x2)), max(x1, x2))
+    dy = y - min(max(y, min(y1, y2)), max(y1, y2))
+    return dx * dx + dy * dy
+
+
+def _copy_glyph(pixels):
+    ink = []
+    for i in range(20 * 20):
+        color = tuple(pixels[i * 3 : i * 3 + 3])
+        if color == _WHITE:
+            continue
+        _require(color[0] == color[1] == color[2])
+        distances = tuple(
+            _stroke_distance(i % 20 + 0.5, i // 20 + 0.5, stroke)
+            for stroke in _COPY_STROKES
+        )
+        _require(min(distances) <= 1.4**2)
+        if color[0] <= 230:
+            ink.append((i % 20 + 0.5, i // 20 + 0.5))
+    for stroke in _COPY_STROKES:
+        x1, y1, x2, y2 = (3 + n * 7 / 8 for n in stroke)
+        for amount in (0.25, 0.5, 0.75):
+            x = x1 + amount * (x2 - x1)
+            y = y1 + amount * (y2 - y1)
+            _require(any((x - ix) ** 2 + (y - iy) ** 2 <= 0.9**2 for ix, iy in ink))
+
+
+def _pixels(capture, rects, user_text, deadline):
+    _require(
+        all(
+            1 <= r.width <= _CROP_WIDTH and 1 <= r.height <= _CROP_HEIGHT for r in rects
+        )
+        and monotonic() < deadline
+    )
+    try:
+        data = capture(tuple(r.crop() for r in rects), deadline=deadline)
+    except Exception:
+        raise ax.WindowUnverified("stock-original-pixel-capture-unverified") from None
+    _require(
+        type(data) is tuple
+        and len(data) == len(rects)
+        and all(
+            type(p) is bytes and len(p) == r.width * r.height * 3
+            for r, p in zip(rects, data)
+        )
+        and monotonic() < deadline
+    )
+    bubble, text, button = data
+    _sent_bubble(rects[0], user_text, bubble)
+    _copy_glyph(button)
+    # Text equality comes only from the scoped AX leaves, after all roles
+    # are established. The body crop must also contain positive painted ink.
+    colors = set(zip(text[0::3], text[1::3], text[2::3]))
+    _require(_WHITE in colors and any(r == g == b <= 128 for r, g, b in colors))
+
+
+def _sample(read, outer, url, seed_point, copy_point):
+    shaped = _ShapeRead(read)
+    tree = ax._TurnTree(shaped, outer)
+    view = ax._studio_view_path(tree, outer, url)
+    shape = _shape(tree, view, seed_point, copy_point)
+    return view, shape, _geometry(shaped, view, shape, seed_point, copy_point)
+
+
+def observe_visible_pair(
+    tab,
+    *,
+    native_origin,
+    root,
+    owner_tab_sha256,
+    seed_title,
+    prompt,
+    reply,
+    seed_point,
+    copy_point,
+    capture,
+    deadline,
+):
+    """Compare two fully shown, source-scoped rows in the existing approved tab.
+
+    Points are proposed single screen hits, not role attestations. No scan
+    for alternative points is made. The sealed driver must independently
+    bind the supplied Xorg capture to this exact seat, browser and window;
+    capture(rects, deadline=...) returns tightly packed immutable RGB24
+    crops in order, or refuses. This function doesn't admit capture
+    adapters or supply live acceptance evidence.
+    """
+    _require(type(tab) is ax._ExistingTab)
+    binding = tab._manager
+    url = ax._original_session_url(tab._url, native_origin, root)
+    _require(
+        binding is not None
+        and binding._child is not None
+        and url is not None
+        and type(owner_tab_sha256) is str
+        and ax._SHA.fullmatch(owner_tab_sha256) is not None
+        and all(ax._fixture_line(line) for line in (seed_title, prompt, reply))
+        and len({seed_title, prompt, reply}) == 3
+        and all(
+            type(point) is tuple
+            and len(point) == 2
+            and all(
+                type(value) is int and 0 <= value <= _SCREEN_LIMIT for value in point
+            )
+            for point in (seed_point, copy_point)
+        )
+        and callable(capture)
+        and type(deadline) in (float, int)
+        and monotonic() < deadline < float("inf")
+    )
+    outer = binding._anchors.document
+    samples = []
+    for _ in range(2):
+        with binding._observation(deadline=deadline) as read:
+            view, shape, geometry = _sample(read, outer, url, seed_point, copy_point)
+            _, crops, user_text = geometry
+            _pixels(capture, crops, user_text, read.deadline)
+        # Reacquire the association after capture, on a fresh bounded read,
+        # before comparing any expected text.
+        with binding._observation(deadline=deadline) as read:
+            sample = (view, shape, geometry)
+            _require(_sample(read, outer, url, seed_point, copy_point) == sample)
+            seed, _, _, user, assistant, _, _ = shape
+            _require(
+                read.name(seed[-1]) == seed_title
+                and read.name(user[-1]) == prompt
+                and read.name(assistant[-1]) == reply
+            )
+            _require(
+                ax._studio_view_path(ax._TurnTree(read, outer), outer, url) == view
+            )
+            samples.append(sample)
+    _require(samples[0] == samples[1])
+    return VisiblePair(
+        owner_tab_sha256, ax._digest(root), ax._digest(prompt), ax._digest(reply)
+    )

@@ -253,8 +253,10 @@ class Editor:
         return prefix + field + suffix, max(0, position)
 
 
-def read_secret(prompt, *, allow_reveal=False, maximum=1024, purpose=None):
-    """Mask input with a count; Ctrl+R toggles values only when allowed."""
+def read_secret(
+    prompt, *, allow_reveal=False, maximum=1024, purpose=None, before_accept=None
+):
+    """Mask input. Run the optional guard before accepting, without passing input."""
     fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
     attributes = None
     handlers = {}
@@ -387,6 +389,8 @@ def read_secret(prompt, *, allow_reveal=False, maximum=1024, purpose=None):
                         draw()
                         pending.clear()
                         break  # require correcting/retyping rejected input
+                    if before_accept is not None:
+                        before_accept()
                     success = True
                     return "".join(editor.chars)
                 if char in (

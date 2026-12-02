@@ -713,9 +713,14 @@ def exercise_one_use_entry(browser, expect):
         assert not errors and not wire.unexpected
 
         for path, method, headers, body in wire.calls:
-            assert "authorization" not in headers and "referer" not in headers
+            assert "authorization" not in headers
+            if path in (confirm, CHANGE, SEND):
+                assert method == "POST" and headers["origin"] == origin
+                assert headers.get("referer") == origin + "/"
+            else:
+                assert method == "GET" and "referer" not in headers
             if path == confirm:
-                assert method == "POST" and body == challenge
+                assert body == challenge
                 assert headers["content-type"] == "text/plain"
                 assert (
                     "x-oc-box-studio-app" not in headers

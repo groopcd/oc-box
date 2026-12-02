@@ -179,7 +179,10 @@ function createStudioController(root, bootstrap, guest) {
         method: body === undefined ? "GET" : "POST", body,
         headers: body === undefined ? headers : { ...headers, "Content-Type": json },
         credentials: "same-origin", mode: "same-origin", redirect: "error",
-        cache: "no-store", referrerPolicy: "no-referrer", signal: abort.signal,
+        // Guest POSTs must keep the actual browser Origin in Firefox too.
+        // Origin-only referrer discloses no page path or grant.
+        cache: "no-store", referrerPolicy: guest && body !== undefined ? "origin" : "no-referrer",
+        signal: abort.signal,
       });
       if (!Object.hasOwn(statuses, response.status)) throw new TypeError();
       const value = await readStudioJSON(response, url, replyType, limit, live);

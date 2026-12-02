@@ -460,7 +460,8 @@ body { margin: 0; }
 .workspace-manager-card summary { cursor: pointer; }
 .workspace-manager-fields { display: grid; gap: 10px; margin-top: 10px; }
 .workspace-manager-field { display: grid; gap: 4px; min-width: 0; color: var(--workspace-muted); }
-.workspace-manager-field select {
+.workspace-manager-field select,
+.workspace-manager-field input[type="number"] {
   width: 100%;
   min-width: 0;
   padding: 7px 9px;

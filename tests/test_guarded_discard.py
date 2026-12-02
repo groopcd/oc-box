@@ -21,6 +21,7 @@ from oc_box import (
     native_runtime_guard,
     oc_box as box,
     opencode_v2_io,
+    web_studio_guest_durable_fence as guest_fence,
     workspace_control,
 )
 
@@ -280,6 +281,20 @@ class GuardedDiscardTests(unittest.TestCase):
         self.assertEqual(self.engine.removals, [])
         self.assertTrue(self.path.is_file())
         self.assertFalse(self.retired.exists())
+        self.assert_original_evidence()
+
+    def test_torn_studio_release_refuses_before_engine_or_confirmation(self):
+        pending = self.path.with_name("managed-guest-release-pending.json")
+        pending.touch(mode=0o600)
+        original = self.path.read_bytes()
+        with patch.object(discard, "Engine") as engine:
+            with self.assertRaisesRegex(box.BoxError, "Managed Studio custody"):
+                self.run_discard()
+        engine.assert_not_called()
+        self.confirm.assert_not_called()
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(pending.read_bytes(), b"")
         self.assert_original_evidence()
 
     def test_empty_store_cannot_authorize_disposal_or_change_registration(self):
@@ -1174,6 +1189,54 @@ class GuardedDiscardTests(unittest.TestCase):
 
     def run_plain_purge(self, *args):
         return box.main(["purge", "--workspace", self.ident, "--yes", *args])
+
+    def test_guarded_purge_rechecks_studio_custody_after_confirmation(self):
+        guard, events, _ = self.plain_purge_fixture()
+        original = self.path.read_bytes()
+
+        def confirm(_message):
+            self.path.with_name(guest_fence._SLOT).mkdir(mode=0o700)
+            return self.ident[:8]
+
+        with (
+            patch("builtins.input", side_effect=confirm),
+            patch.object(guarded_purge, "sync_and_stop") as sync,
+            self.assertRaisesRegex(
+                box.BoxError, "Guarded purge verification did not complete"
+            ),
+        ):
+            box.main(["purge", "--workspace", self.ident])
+        sync.assert_not_called()
+        self.assertEqual(events, [])
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assert_original_evidence()
+
+    def test_direct_guarded_purge_and_stop_refuse_studio_custody(self):
+        guard, events, _ = self.plain_purge_fixture()
+        original = self.path.read_bytes()
+        stop = workspace_control.disposal_observation(self.path)
+        self.path.with_name(guest_fence._SLOT).mkdir(mode=0o700)
+        args = box.parser().parse_args(["purge", "--yes"])
+        with (
+            patch.object(box, "check_backend") as backend,
+            patch.object(guarded_purge, "sync_and_stop") as sync,
+        ):
+            for operation in (
+                lambda: guarded_purge.purge(box, self.path, self.data, args),
+                lambda: box._stop_v2(self.path, self.data),
+            ):
+                with self.assertRaisesRegex(box.BoxError, "managed Studio guest fence"):
+                    operation()
+        backend.assert_not_called()
+        sync.assert_not_called()
+        self.assertEqual(workspace_control.disposal_observation(self.path), stop)
+        self.assertEqual(events, [])
+        self.assertEqual(self.engine.removals, [])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(native_runtime_guard.load(self.path), guard)
+        self.assert_original_evidence()
 
     def test_guarded_start_dispatch_orders_stop_publication_without_waiting(self):
         guard, events, _ = self.plain_purge_fixture()

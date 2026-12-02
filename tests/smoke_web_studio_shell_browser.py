@@ -576,6 +576,16 @@ def exercise(browser, expect):
         assert not deliver()
         expect(native).to_be_visible()
         grant("ses_beta")
+        # A newer explicit selection can finish while the former read is
+        # still retiring. Serialize reads without dropping that selection.
+        page.evaluate(
+            "window.oldPresentation = fixture.presented(); fixture.invalidate()"
+        )
+        grant("ses_beta")
+        assert len(page.evaluate("fixture.reads()")) == 7
+        page.evaluate("fixture.deliver(true)")
+        assert not page.evaluate("window.oldPresentation")
+        page.wait_for_function("fixture.reads().length === 8")
         assert deliver()
         expect(center).to_be_visible()
         page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide'))")

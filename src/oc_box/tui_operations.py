@@ -8,6 +8,8 @@ not a container shell or an alternate workspace controller.
 import copy
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from enum import Enum
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +19,8 @@ import signal
 import stat
 import subprocess
 import sys
+import termios
+from threading import current_thread, main_thread
 
 if __package__:
     from . import (
@@ -820,8 +824,7 @@ def _foreground_child_interrupts():
         signal.signal(signal.SIGINT, previous)
 
 
-def handoff(runtime, request, *, on_result=None):
-    """Caller suspends Textual; native foreground prompts own the actual TTY."""
+def _foreground_handoff(runtime, request):
     value = json.dumps(request, ensure_ascii=True).encode()
     if len(value) > MAX_REQUEST:
         fail("request-too-large")
@@ -847,10 +850,355 @@ def handoff(runtime, request, *, on_result=None):
                 pass_fds=(stream.fileno(), result.fileno()),
                 cwd=Path.home(),
             )
-        notice = _result_notice(result, code)
-        if notice is not None and on_result is not None:
-            on_result(notice)
-        return code
+        try:
+            result.seek(0)
+            content = result.read(MAX_RESULT + 1)
+        except OSError:
+            content = b""
+        return code, content
+
+
+def handoff(runtime, request, *, on_result=None):
+    """Caller suspends Textual; native foreground prompts own the actual TTY."""
+    code, content = _foreground_handoff(runtime, request)
+    notice = _result_notice(io.BytesIO(content), code)
+    if notice is not None and on_result is not None:
+        on_result(notice)
+    return code
+
+
+_FOREGROUND_INSPECT = "reviewed-workspace-inspection"
+_FOREGROUND_EFFECT = "reviewed-workspace-effect"
+
+
+class InspectionOutcome(Enum):
+    VERIFIED = "verified"
+    REFUSED = "refused"
+    UNCONFIRMED = "unconfirmed"
+
+
+def _require_foreground():
+    if current_thread() is not main_thread():
+        fail("host-terminal-required")
+    try:
+        group = os.getpgrp()
+        if not all(
+            os.tcgetpgrp(stream.fileno()) == group
+            for stream in (sys.stdin, sys.stdout, sys.stderr)
+        ):
+            fail("host-terminal-required")
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+        try:
+            if os.tcgetpgrp(fd) == group:
+                return
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        pass
+    fail("host-terminal-required")
+
+
+def _inspection_outcome(code, content):
+    if type(code) is int and code in (0, 1, 130) and len(content) <= MAX_RESULT:
+        # Exact closed acknowledgement; no display content or child output.
+        completed = code == 0
+        expected = json.dumps({"code": code, "inspected": completed}).encode("ascii")
+        if content == expected:
+            return (
+                InspectionOutcome.VERIFIED if completed else InspectionOutcome.REFUSED
+            )
+    return InspectionOutcome.UNCONFIRMED
+
+
+def handoff_reviewed_workspace_inspection(runtime, request):
+    """Use the existing pinned foreground child, never a secret-input adapter."""
+    try:
+        _host_guard()
+        _require_foreground()
+    except OperationError:
+        return InspectionOutcome.REFUSED
+    code, content = _foreground_handoff(runtime, {_FOREGROUND_INSPECT: request})
+    return _inspection_outcome(code, content)
+
+
+def _effect_response(code, outcome):
+    return json.dumps({"code": code, "outcome": outcome.value}).encode("ascii")
+
+
+def handoff_reviewed_workspace_effect(
+    runtime, request, *, original=None, studio_scope=None
+):
+    """Run only the checked workspace writer in the pinned controlling TTY."""
+    try:
+        _host_guard()
+        _require_foreground()
+    except OperationError:
+        return InspectionOutcome.REFUSED
+    effect = {"request": request, "original": original}
+    if studio_scope is not None:
+        if __package__:
+            from .backups import _StudioWorkspaceScope
+        else:
+            from backups import _StudioWorkspaceScope
+        if type(studio_scope) is not _StudioWorkspaceScope:
+            return InspectionOutcome.REFUSED
+        # Only the existing local request memfd receives these identifiers.
+        # The receipt, its digest, and its native history stay with the owner.
+        effect["workspace_history"] = [studio_scope.workspace, *studio_scope.stopped]
+    code, content = _foreground_handoff(runtime, {_FOREGROUND_EFFECT: effect})
+    if type(code) is int:
+        if code == 0 and content == _effect_response(code, InspectionOutcome.VERIFIED):
+            return InspectionOutcome.VERIFIED
+        if code in (1, 130) and content == _effect_response(
+            code, InspectionOutcome.REFUSED
+        ):
+            return InspectionOutcome.REFUSED
+    return InspectionOutcome.UNCONFIRMED
+
+
+class _WorkspaceInspection:
+    """Local-only summary from the existing authenticated workspace inspector."""
+
+    def __init__(self, request, directory):
+        self.request = request
+        self.directory = directory
+        self.summary = None
+
+    def stage(self, _stage):
+        pass
+
+    def _checked_summary(self, value):
+        if __package__:
+            from .tui_operation_io import metadata
+        else:
+            from tui_operation_io import metadata
+        checked = metadata(value)
+        if (
+            self.summary is not None
+            or checked.keys() - {"session_count"}
+            != {
+                "format",
+                "kind",
+                "created_at",
+                "architecture",
+                "source_workspace_id",
+                "project",
+                "container_project",
+                "distro",
+            }
+            or checked.get("format") != "workspace"
+            or checked.get("kind") not in {"full", "portable"}
+            or checked.get("source_workspace_id") != self.request["workspace"]
+            or checked.get("project") != self.request["project"]
+            or checked.get("container_project") != self.directory
+        ):
+            fail("selection-changed")
+        return checked
+
+    def inspection(self, value):
+        self.summary = self._checked_summary(value)
+
+
+def _reviewed_workspace_inspection(runtime, request):
+    if __package__:
+        from .tui_operation_io import disable_core_dumps
+    else:
+        from tui_operation_io import disable_core_dumps
+    _require_foreground()
+    if (
+        type(request) is not dict
+        or request.get("action") != "workspace-inspect"
+        or type(request.get("workspace")) is not str
+        or re.fullmatch(r"[a-f0-9]{32}", request["workspace"]) is None
+        or {"host", "include_opencode", "auth_export"} & request.keys()
+        or request.get("identities") != []
+        or request.get("recipients") != []
+        or request.get("portable") is not False
+        or any(
+            request.get(field) is not None
+            for field in ("destination", "origin", "store", "session")
+        )
+        or type(request.get("bindings")) is not dict
+        or request["bindings"].get("backup_file") is None
+    ):
+        fail("invalid-request")
+    _, registration = _selected_workspace(runtime, request["workspace"], request)
+    if (
+        archive_kind(request["backup"], expected=request["bindings"]["backup_file"])
+        != "workspace"
+    ):
+        fail("unsupported-backup-file")
+    disable_core_dumps()
+    inspection = _WorkspaceInspection(request, runtime.container_project(registration))
+    code = execute(runtime, request, interaction=inspection)
+    if type(code) is not int or code != 0 or inspection.summary is None:
+        fail("request-failed")
+    _selected_workspace(runtime, request["workspace"], request)
+    # No summary, path or prompt bytes go to the parent result channel.
+    print(json.dumps(inspection.summary, ensure_ascii=True, indent=2), flush=True)
+    return 0
+
+
+class _WorkspaceEffect(_WorkspaceInspection):
+    """Foreground-only effects and authenticated restore review, never UI IPC."""
+
+    def __init__(self, runtime, request, registration, track):
+        super().__init__(request, runtime.container_project(registration))
+        self.runtime, self.track = runtime, track
+        self.restored = False
+
+    def dispatched(self):
+        self.track["dispatched"] = True
+
+    def review(self, value):
+        _require_foreground()
+        if (
+            type(value) is not dict
+            or value.get("destination") != self.request["destination"]
+        ):
+            fail("selection-changed")
+        self.summary = self._checked_summary(
+            {key: item for key, item in value.items() if key != "destination"}
+        )
+        _selected_workspace(self.runtime, self.request["workspace"], self.request)
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+        try:
+            flags = termios.tcgetattr(fd)[3]
+            if os.tcgetpgrp(fd) != os.getpgrp() or not (
+                flags & termios.ICANON and flags & termios.ISIG
+            ):
+                fail("host-terminal-required")
+            termios.tcflush(fd, termios.TCIFLUSH)
+            # A controlling TTY is not a seekable buffered update stream.
+            # Authenticated, bounded, escaped, and written only to this TTY.
+            message = memoryview(
+                (
+                    json.dumps(value, ensure_ascii=True, indent=2)
+                    + "\nType RESTORE and press Enter to approve this authenticated archive: "
+                ).encode("ascii")
+            )
+            while message:
+                written = os.write(fd, message)
+                if written <= 0:
+                    fail("host-terminal-required")
+                message = message[written:]
+            approved = os.read(fd, 16) in (b"RESTORE\n", b"RESTORE\r\n")
+        finally:
+            os.close(fd)
+        if approved:
+            _selected_workspace(self.runtime, self.request["workspace"], self.request)
+        return approved
+
+    def inspection(self, value):
+        if (
+            self.summary is None
+            or self.restored
+            or type(value) is not dict
+            or value.keys()
+            != {"format", "workspace_id", "destination", "kind", "status"}
+            or value["format"] != "workspace"
+            or value["destination"] != self.request["destination"]
+            or value["kind"] != self.summary["kind"]
+            or value["status"] != "stopped"
+            or type(value["workspace_id"]) is not str
+            or re.fullmatch(r"[a-f0-9]{32}", value["workspace_id"]) is None
+            or value["workspace_id"] == self.request["workspace"]
+        ):
+            fail("restore-completion-unverified")
+        self.restored = True
+
+
+def _reviewed_workspace_effect(runtime, value, track):
+    if __package__:
+        from . import web_named_protocol
+        from .backups import BackupError, _StudioWorkspaceScope
+        from .tui_operation_io import disable_core_dumps
+    else:
+        import web_named_protocol
+        from backups import BackupError, _StudioWorkspaceScope
+        from tui_operation_io import disable_core_dumps
+    _require_foreground()
+    if type(value) is not dict or value.keys() - {"workspace_history"} != {
+        "request",
+        "original",
+    }:
+        fail("invalid-request")
+    request, original = value["request"], value["original"]
+    if (
+        type(request) is not dict
+        or request.get("action") not in {"workspace-backup", "workspace-restore"}
+        or type(request.get("workspace")) is not str
+        or re.fullmatch(r"[a-f0-9]{32}", request["workspace"]) is None
+        or type(request.get("project")) is not str
+        or {"host", "include_opencode", "auth_export"} & request.keys()
+        or request.get("identities") != []
+        or request.get("recipients") != []
+        or any(
+            request.get(field) is not None for field in ("origin", "store", "session")
+        )
+        or type(request.get("bindings")) is not dict
+    ):
+        fail("invalid-request")
+    restore = request["action"] == "workspace-restore"
+    if restore:
+        if (
+            original is not None
+            or request.get("portable") is not False
+            or type(request.get("destination")) is not str
+            or request["bindings"].get("backup_file") is None
+        ):
+            fail("invalid-request")
+        project, target = Path(request["project"]), real_path(request["destination"])
+        if target.is_relative_to(project) or project.is_relative_to(target):
+            fail("protected-destination-path")
+        if (
+            archive_kind(request["backup"], expected=request["bindings"]["backup_file"])
+            != "workspace"
+        ):
+            fail("unsupported-backup-file")
+    elif (
+        request.get("destination") is not None
+        or type(request.get("portable")) is not bool
+        or type(original) is not list
+        or len(original) != 2
+        or not web_named_protocol._match(web_named_protocol._HEX64, original[0])
+        or not web_named_protocol._match(web_named_protocol._STARTED, original[1])
+    ):
+        fail("invalid-request")
+    scoped = {}
+    if "workspace_history" in value:
+        source = value["workspace_history"]
+        if type(source) is not list or len(source) != 3:
+            fail("invalid-request")
+        try:
+            scope = _StudioWorkspaceScope(*source)
+        except BackupError:
+            fail("invalid-request")
+        if scope.workspace != request["workspace"] or (
+            not restore and scope.stopped != tuple(original)
+        ):
+            fail("selection-changed")
+        scoped["studio_scope"] = scope
+    _, registration = _selected_workspace(runtime, request["workspace"], request)
+    disable_core_dumps()
+    interaction = _WorkspaceEffect(runtime, request, registration, track)
+    code = execute(
+        runtime,
+        request,
+        interaction=interaction,
+        reviewed_stopped=tuple(original) if not restore else None,
+        reviewed_restore=restore,
+        **scoped,
+    )
+    if (
+        type(code) is not int
+        or code != 0
+        or not track["dispatched"]
+        or (restore and not interaction.restored)
+    ):
+        fail("request-failed")
+    _selected_workspace(runtime, request["workspace"], request)
+    return 0
 
 
 def _session_summary(value):
@@ -875,7 +1223,16 @@ def _session_summary(value):
     return summary
 
 
-def execute(runtime, request, *, progress=None, interaction=None):
+def execute(
+    runtime,
+    request,
+    *,
+    progress=None,
+    interaction=None,
+    reviewed_stopped=None,
+    reviewed_restore=False,
+    studio_scope=None,
+):
     def report(**fields):
         if progress is not None:
             progress(**fields)
@@ -942,6 +1299,12 @@ def execute(runtime, request, *, progress=None, interaction=None):
     archive = request["backup"]
     if action.startswith("workspace-"):
         cli_options = {}
+        if reviewed_stopped is not None:
+            cli_options["reviewed_stopped"] = reviewed_stopped
+        if reviewed_restore:
+            cli_options["reviewed_restore"] = True
+        if studio_scope is not None:
+            cli_options["studio_scope"] = studio_scope
         if interaction is not None:
             cli_options["reviewed_paths"] = {
                 name: request["bindings"][name]
@@ -998,7 +1361,12 @@ def execute(runtime, request, *, progress=None, interaction=None):
         import session_backups
         from tui_sessions import SessionCatalog
     if action == "session-inspect":
-        metadata = session_backups.inspect(archive, identities=request["identities"])
+        metadata = session_backups.inspect(
+            archive,
+            identities=request["identities"],
+            reviewed_parent=request["bindings"]["backup_parent"],
+            reviewed_file=request["bindings"]["backup_file"],
+        )
         if interaction is None:
             print(json.dumps(metadata, indent=2, ensure_ascii=True))
         else:
@@ -1047,6 +1415,8 @@ def execute(runtime, request, *, progress=None, interaction=None):
                 archive,
                 request["destination"],
                 identities=request["identities"],
+                reviewed_parent=request["bindings"]["backup_parent"],
+                reviewed_file=request["bindings"]["backup_file"],
             )
             try:
                 if interaction is None:
@@ -1147,6 +1517,26 @@ def _publish_result(descriptor, code, notice):
         stream.write(content)
 
 
+def _publish_inspection_result(descriptor, code):
+    _checked_memory_fd(descriptor, "oc-box-dashboard-result")
+    content = json.dumps({"code": code, "inspected": code == 0}).encode("ascii")
+    with os.fdopen(os.dup(descriptor), "wb") as stream:
+        stream.write(content)
+
+
+def _publish_effect_result(descriptor, code, *, dispatched):
+    _checked_memory_fd(descriptor, "oc-box-dashboard-result")
+    outcome = (
+        InspectionOutcome.VERIFIED
+        if code == 0
+        else InspectionOutcome.UNCONFIRMED
+        if dispatched
+        else InspectionOutcome.REFUSED
+    )
+    with os.fdopen(os.dup(descriptor), "wb") as stream:
+        stream.write(_effect_response(code, outcome))
+
+
 def _host_guard():
     if (
         os.geteuid() == 0
@@ -1171,6 +1561,7 @@ def main(argv=None):
         "cancelled": False,
     }
     result_fd, notice, error, code = None, None, None, 1
+    foreground_inspection = foreground_effect = False
     try:
         if len(argv) == 8 and argv[::2] == [
             "--request-fd",
@@ -1215,7 +1606,25 @@ def main(argv=None):
             content = stream.read(MAX_REQUEST + 1)
         if len(content) > MAX_REQUEST:
             fail("request-too-large")
-        code = execute(box, json.loads(content), progress=state.update)
+        request = json.loads(content)
+        if type(request) is dict and request.keys() == {_FOREGROUND_INSPECT}:
+            if result_fd is None:
+                fail("invalid-options")
+            foreground_inspection = True
+            state["operation"] = "inspection"
+            code = _reviewed_workspace_inspection(box, request[_FOREGROUND_INSPECT])
+        elif type(request) is dict and request.keys() == {_FOREGROUND_EFFECT}:
+            if result_fd is None:
+                fail("invalid-options")
+            foreground_effect = True
+            effect = request[_FOREGROUND_EFFECT]
+            if type(effect) is dict and type(effect.get("request")) is dict:
+                action = effect["request"].get("action")
+                if action in ("workspace-backup", "workspace-restore"):
+                    state["operation"] = operation_tag(action)
+            code = _reviewed_workspace_effect(box, effect, state)
+        else:
+            code = execute(box, request, progress=state.update)
         if type(code) is not int:
             code = 0 if code is None else 1
     except KeyboardInterrupt:
@@ -1244,7 +1653,12 @@ def main(argv=None):
         print(f"{notice.title}: {notice.message}")
     if result_fd is not None:
         try:
-            _publish_result(result_fd, code, notice)
+            if foreground_inspection:
+                _publish_inspection_result(result_fd, code)
+            elif foreground_effect:
+                _publish_effect_result(result_fd, code, dispatched=state["dispatched"])
+            else:
+                _publish_result(result_fd, code, notice)
         except Exception:
             print(
                 "Dashboard result notification unavailable; inspect the explicit target before any retry."

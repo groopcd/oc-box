@@ -1,0 +1,1447 @@
+"""Read-only AT-SPI window/tab binding and observations for the Studio fixture.
+
+This is not an input driver, a full browser oracle, or a runnable tool. A
+successful sample does not certify trusted input or authorize any action.
+"""
+
+from base64 import urlsafe_b64encode
+from codecs import escape_decode
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
+from hashlib import sha256
+import os
+from pathlib import Path
+import re
+import select
+import stat
+import subprocess
+from time import monotonic
+
+
+_BUSCTL = Path("/usr/bin/busctl")
+_DBUS = "org.freedesktop.DBus"
+_REGISTRY = "org.a11y.atspi.Registry"
+_AX = "org.a11y.atspi.Accessible"
+_DOCUMENT = "org.a11y.atspi.Document"
+_ROOT = "/org/a11y/atspi/accessible/root"
+_NAME = re.compile(rb":[0-9]{1,10}\.[0-9]{1,10}")
+_PATH = re.compile(rb"/org/a11y/atspi/accessible/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+")
+_NUMBER = re.compile(rb"(?:0|[1-9][0-9]{0,9})")
+# busctl's terse, typed output. Refuse escape forms outside the needed subset.
+_STRING = re.compile(
+    rb'"((?:[^"\\\r\n]|\\(?:[\\\"abfnrtv]|x[0-9a-fA-F]{2}|[0-3][0-7]{2}))*)"'
+)
+_STUDIO = "Studio manager"
+_BLANK_URL = "about:blank"
+_MANAGER_URL = re.compile(
+    r"http://manager\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})/studio"
+)
+_NATIVE_ORIGIN = re.compile(
+    r"http://native\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})"
+)
+_SESSION_ID = re.compile(r"ses[A-Za-z0-9_-]{1,125}")
+_SHA = re.compile(r"[0-9a-f]{64}")
+# Document URL attribute and window labels for the admitted stock browser.
+_BROWSERS = {
+    "brave": (
+        "URI",
+        (
+            ("Brave", "Brave Browser", "brave", "brave-browser"),
+            ("Studio manager - Brave", "Studio manager - Brave Browser"),
+        ),
+    ),
+    "firefox": (
+        "DocURL",
+        (
+            ("Firefox", "Mozilla Firefox", "firefox"),
+            ("Studio manager — Mozilla Firefox", "Studio manager — Firefox"),
+        ),
+    ),
+}
+# Debian Mozilla package 161.0~build1. The first ELF execs the second in the
+# same PID with the original argv. This is not a generic wrapper allowance.
+_DEBIAN_FIREFOX_LAUNCH = (
+    (
+        Path("/usr/lib/firefox/firefox"),
+        "87032e80d53e57ae469ee15cbb789db6927cc103b0f89e498d713a79ef3a38f5",
+    ),
+    (
+        Path("/usr/lib/firefox/firefox-bin"),
+        "81f388e02eb47d67331b0ebb5f5569b43fe65cf9fc65564c40656bcf76ed12d0",
+    ),
+)
+_LAUNCH_BYTES = 1024 * 1024
+_LIMIT = 8192
+_CALLS = 256
+_NODES = 96
+_CHILDREN = 32
+_DEPTH = 14
+_SNAPSHOT_SECONDS = 5
+_CALL_SECONDS = 0.6
+_NAVIGATION_SECONDS = 60
+# Only fixed first-party structure from web_manager_page and web_studio_composer.
+_STRUCTURE = frozenset(
+    ("landmark", "section", "panel", "filler", "grouping", "redundant object")
+)
+_COMPOSER_DIVS = (
+    ("id", "workspace-studio-composer"),
+    ("class", "compose"),
+    ("class", "compose-foot"),
+)
+_MARKUP_KEYS = {b"tag", b"id", b"class"}
+_SEND_NODES = 64
+_TURN_NODES = 96
+_TURN_ROWS = 16  # A small pre-seeded fixture, never a partial history scan.
+# Public AtspiStateType bit indices in Accessible.GetState's two uint32s.
+(
+    _ACTIVE,
+    _DEFUNCT,
+    _EDITABLE,
+    _ENABLED,
+    _ICONIFIED,
+    _SELECTED,
+    _SENSITIVE,
+    _SHOWING,
+    _STALE,
+    _VISIBLE,
+) = (
+    1,
+    6,
+    7,
+    8,
+    15,
+    23,
+    24,
+    25,
+    27,
+    30,
+)
+
+
+class WindowUnverified(Exception):
+    """Fixed refusal category, never browser/desktop data."""
+
+
+def _require(ok, category):
+    if not ok:
+        raise WindowUnverified(category)
+
+
+def _safe_system_file(path):
+    _require(
+        isinstance(path, Path)
+        and any(path.is_relative_to(base) for base in ("/usr", "/opt"))
+        and path.resolve(strict=True) == path,
+        "stock-executable-unverified",
+    )
+    for member in (path, *path.parents):
+        info = member.lstat()
+        _require(
+            info.st_uid == 0 and not info.st_mode & 0o022, "stock-executable-unverified"
+        )
+    _require(path.is_file() and os.access(path, os.X_OK), "stock-executable-unverified")
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _file_stamp(info):
+    return (
+        *_identity(info),
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+@contextmanager
+def _launch_files(browser, command, binary):
+    if command in (binary, str(binary)):
+        yield ()
+        return
+    launcher, executable = _DEBIAN_FIREFOX_LAUNCH
+    _require(
+        browser == "firefox"
+        and command in (launcher[0], str(launcher[0]))
+        and binary == executable[0],
+        "stock-window-admission-unverified",
+    )
+    with ExitStack() as stack:
+        pins = []
+        try:
+            for path, digest in (launcher, executable):
+                initial = _file_stamp(path.lstat())
+                _safe_system_file(path)
+                source = stack.enter_context(
+                    os.fdopen(
+                        os.open(
+                            path,
+                            os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        ),
+                        "rb",
+                    )
+                )
+                fd = source.fileno()
+                info = os.fstat(fd)
+                _require(
+                    _file_stamp(info) == initial and 0 < info.st_size <= _LAUNCH_BYTES,
+                    "stock-launch-files-unverified",
+                )
+                data = source.read(_LAUNCH_BYTES + 1)
+                _require(
+                    len(data) == info.st_size
+                    and sha256(data).hexdigest() == digest
+                    and _file_stamp(os.fstat(fd))
+                    == _file_stamp(path.lstat())
+                    == initial,
+                    "stock-launch-files-unverified",
+                )
+                pins.append((path, fd, initial))
+        except OSError:
+            raise WindowUnverified("stock-launch-files-unverified") from None
+        yield tuple(pins)
+
+
+class _Owned:
+    def __init__(self, process, binary, executable, pidfd, launch=()):
+        self.pid = process.pid
+        self.exe = executable
+        self.binary = binary
+        self.pidfd = pidfd
+        self.launch = launch
+
+    def check(self):
+        for path, fd, stamp in self.launch:
+            _safe_system_file(path)
+            _require(
+                _file_stamp(os.fstat(fd)) == _file_stamp(path.lstat()) == stamp,
+                "stock-launch-files-changed",
+            )
+        if self.launch:
+            _require(
+                _file_stamp(os.fstat(self.exe)) == self.launch[-1][2],
+                "stock-launch-files-changed",
+            )
+        # WNOWAIT leaves exit custody with the owning driver. ECHILD refuses
+        # unrelated/reaped processes. The pidfd identifies the original child
+        # independently of the numeric PID used for /proc and D-Bus checks.
+        _require(
+            os.waitid(os.P_PIDFD, self.pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            is None,
+            "stock-child-unverified",
+        )
+        proc = Path("/proc") / str(self.pid)
+        expected = _identity(os.fstat(self.exe))
+        _require(
+            proc.stat().st_uid == os.getuid()
+            and _identity((proc / "exe").stat()) == expected
+            and _identity(self.binary.lstat()) == expected,
+            "stock-child-unverified",
+        )
+
+
+def _socket_path():
+    # This profile needs a pre-existing, pathname-based a11y bus. Do not use
+    # ambient bus selectors or call org.a11y.Bus.GetAddress (which can start it).
+    root = Path("/run/user") / str(os.getuid())
+    directory = root / "at-spi"
+    paths = [p for name in ("bus", "bus_0") if os.path.lexists(p := directory / name)]
+    _require(
+        len(paths) == 1 and paths[0].resolve(strict=True) == paths[0],
+        "stock-local-accessibility-bus-unverified",
+    )
+    path = paths[0]
+    for member in (root, directory):
+        info = member.lstat()
+        _require(
+            stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.getuid()
+            and not info.st_mode & (0o077 if member == root else 0o022),
+            "stock-local-accessibility-bus-unverified",
+        )
+    info = path.lstat()
+    _require(
+        stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid(),
+        "stock-local-accessibility-bus-unverified",
+    )
+    return path, _identity(info)
+
+
+def _output(command, deadline):
+    # This helper only owns the busctl reader, never signals the browser or
+    # the accessibility service. Don't collect stderr or unbounded stdout.
+    reader = subprocess.Popen(
+        command,
+        cwd="/",
+        env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        data = bytearray()
+        fd = reader.stdout.fileno()
+        while select.select([fd], [], [], max(0, deadline - monotonic()))[0]:
+            _require(monotonic() < deadline, "stock-accessibility-read-timeout")
+            part = os.read(fd, _LIMIT + 1 - len(data))
+            if not part:
+                _require(
+                    reader.wait(timeout=max(0, deadline - monotonic())) == 0
+                    and monotonic() < deadline
+                    and data.endswith(b"\n")
+                    and b"\n" not in data[:-1],
+                    "stock-accessibility-read-unverified",
+                )
+                return bytes(data[:-1])
+            data.extend(part)
+            _require(len(data) <= _LIMIT, "stock-accessibility-read-limit")
+        raise WindowUnverified("stock-accessibility-read-timeout")
+    finally:
+        reader.stdout.close()
+        if reader.poll() is None:
+            try:
+                reader.kill()
+                reader.wait(timeout=0.25)
+            except (OSError, subprocess.SubprocessError):
+                raise WindowUnverified(
+                    "stock-accessibility-reader-cleanup-unverified"
+                ) from None
+
+
+def _number(raw):
+    _require(_NUMBER.fullmatch(raw) is not None, "stock-accessibility-reply-unverified")
+    value = int(raw)
+    _require(value < 2**32, "stock-accessibility-reply-unverified")
+    return value
+
+
+def _text(raw):
+    match = _STRING.fullmatch(raw)
+    _require(
+        match is not None and len(raw) <= 1024, "stock-accessibility-reply-unverified"
+    )
+    text = escape_decode(match[1])[0].decode("utf-8")
+    _require(text.isprintable(), "stock-accessibility-reply-unverified")
+    return text
+
+
+def _reference(parts):
+    _require(len(parts) == 2, "stock-accessibility-tree-unverified")
+    bus, path = parts
+    _require(
+        bus.startswith(b'"')
+        and bus.endswith(b'"')
+        and _NAME.fullmatch(bus[1:-1])
+        and path.startswith(b'"')
+        and path.endswith(b'"')
+        and _PATH.fullmatch(path[1:-1])
+        and not path.endswith(b'/null"'),
+        "stock-accessibility-tree-unverified",
+    )
+    return bus[1:-1].decode("ascii"), path[1:-1].decode("ascii")
+
+
+def _markup(raw):
+    """Keep only structural tokens from the bounded AT-SPI attribute map."""
+    header, _, _ = raw.partition(b" ")
+    count = _number(header)
+    _require(count <= 48, "stock-markup-unverified")
+    offset = len(header)
+    seen, markup = set(), {}
+    for _ in range(count):
+        pair = []
+        for _ in range(2):
+            token = _STRING.match(raw, offset + 1)
+            _require(
+                raw[offset : offset + 1] == b" " and token is not None,
+                "stock-markup-unverified",
+            )
+            pair.append(token)
+            offset = token.end()
+        key, value = pair
+        # Attribute keys in this profile are literal ASCII tokens; reject
+        # aliases/duplicates rather than allowing an escaped key to shadow one.
+        key = key[1]
+        _require(
+            re.fullmatch(rb"[A-Za-z0-9_-]{1,64}", key) and key not in seen,
+            "stock-markup-unverified",
+        )
+        seen.add(key)
+        if key in _MARKUP_KEYS and value[1]:
+            markup[key.decode("ascii")] = _text(value[0])
+    _require(offset == len(raw), "stock-markup-unverified")
+    return markup
+
+
+class _Read:
+    def __init__(self, path, document_url_attribute, deadline=float("inf")):
+        self.address = "unix:path=" + str(path)
+        self.deadline = min(deadline, monotonic() + _SNAPSHOT_SECONDS)
+        self.left = _CALLS
+        self._document_url_attribute = document_url_attribute
+
+    def _query(self, operation, ref, interface, name, signature, *args):
+        deadline = min(self.deadline, monotonic() + _CALL_SECONDS)
+        self.left -= 1
+        _require(
+            self.left >= 0 and monotonic() < deadline, "stock-accessibility-read-limit"
+        )
+        raw = _output(
+            [
+                _BUSCTL,
+                "--address=" + self.address,
+                "--no-pager",
+                "--auto-start=no",
+                "--timeout=600ms",
+                operation,
+                *ref,
+                interface,
+                name,
+                *args,
+            ],
+            deadline,
+        )
+        actual, sep, body = raw.partition(b" ")
+        _require(sep and actual == signature, "stock-accessibility-reply-unverified")
+        return body
+
+    def children(self, ref):
+        pieces = self._query("call", ref, _AX, "GetChildren", b"a(so)").split(b" ")
+        size = _number(pieces[0])
+        _require(
+            size <= _CHILDREN and len(pieces) == 1 + 2 * size,
+            "stock-accessibility-tree-unverified",
+        )
+        refs = [_reference(pieces[i : i + 2]) for i in range(1, len(pieces), 2)]
+        _require(len(set(refs)) == size, "stock-accessibility-tree-unverified")
+        return refs
+
+    def parent(self, ref):
+        body = self._query("get-property", ref, _AX, "Parent", b"(so)")
+        return _reference(body.split(b" "))
+
+    def at_point(self, ref, point):
+        body = self._query(
+            "call",
+            ref,
+            "org.a11y.atspi.Component",
+            "GetAccessibleAtPoint",
+            b"(so)",
+            "iiu",
+            str(point[0]),
+            str(point[1]),
+            "0",  # Screen coordinates.
+        )
+        return _reference(body.split(b" "))
+
+    def extents(self, ref):
+        body = self._query(
+            "call",
+            ref,
+            "org.a11y.atspi.Component",
+            "GetExtents",
+            b"(iiii)",
+            "u",
+            "0",
+        )
+        values = body.split(b" ")
+        _require(
+            len(values) == 4 and all(re.fullmatch(rb"-?[0-9]{1,6}", v) for v in values),
+            "stock-accessibility-geometry-unverified",
+        )
+        return tuple(map(int, values))
+
+    def peer(self, method, name):
+        return _number(
+            self._query(
+                "call", (_DBUS, "/org/freedesktop/DBus"), _DBUS, method, b"u", "s", name
+            )
+        )
+
+    def bus_id(self):
+        value = _text(
+            self._query("call", (_DBUS, "/org/freedesktop/DBus"), _DBUS, "GetId", b"s")
+        )
+        _require(
+            re.fullmatch(r"[a-f0-9]{32}", value),
+            "stock-local-accessibility-bus-unverified",
+        )
+        return value
+
+    def name(self, ref):
+        return _text(self._query("get-property", ref, _AX, "Name", b"s"))
+
+    def role(self, ref):
+        return _text(self._query("call", ref, _AX, "GetRoleName", b"s"))
+
+    def markup(self, ref):
+        return _markup(self._query("call", ref, _AX, "GetAttributes", b"a{ss}"))
+
+    def state(self, ref):
+        data = self._query("call", ref, _AX, "GetState", b"au").split(b" ")
+        _require(
+            len(data) == 3 and data[0] == b"2", "stock-accessibility-state-unverified"
+        )
+        state = _number(data[1])
+        _number(data[2])
+        _require(
+            not any(state & (1 << bit) for bit in (_DEFUNCT, _STALE)),
+            "stock-accessibility-state-unverified",
+        )
+        return state
+
+    def document_url(self, ref):
+        return _text(
+            self._query(
+                "call",
+                ref,
+                _DOCUMENT,
+                "GetAttributeValue",
+                b"s",
+                "s",
+                self._document_url_attribute,
+            )
+        )
+
+
+def _has(state, *bits):
+    return all(state & (1 << bit) for bit in bits)
+
+
+_Ref = tuple[str, str]  # Unique D-Bus name and accessible object path.
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class _WindowAnchors:
+    bus_id: str
+    app: _Ref
+    frame: _Ref
+    tab_list: _Ref
+    tab: _Ref
+    document: _Ref
+
+    @property
+    def chrome(self):
+        return self.bus_id, self.app, self.frame, self.tab_list, self.tab
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class SendControl:
+    """In-memory AT-SPI reference, not a gesture receipt or authority to act."""
+
+    socket_path: Path
+    bus_id: str
+    document: _Ref
+    button: _Ref
+
+
+def _window(read, child, labels, expected_url):
+    blank = expected_url == _BLANK_URL
+    bus_id = read.bus_id()
+    matches = [
+        ref
+        for ref in read.children((_REGISTRY, _ROOT))
+        if read.peer("GetConnectionUnixProcessID", ref[0]) == child.pid
+    ]
+    _require(
+        len(matches) == 1 and matches[0][1] == _ROOT, "stock-application-unverified"
+    )
+    app = matches[0]
+    _require(
+        read.peer("GetConnectionUnixUser", app[0]) == os.getuid()
+        and read.role(app) == "application"
+        and read.name(app) in labels[0],
+        "stock-application-unverified",
+    )
+    frames = read.children(app)
+    _require(len(frames) == 1 and frames[0][0] == app[0], "stock-frame-unverified")
+    frame = frames[0]
+    _require(
+        read.role(frame) == "frame" and (blank or read.name(frame) in labels[1]),
+        "stock-frame-unverified",
+    )
+    state = read.state(frame)
+    _require(
+        _has(state, _ACTIVE, _SHOWING, _VISIBLE) and not _has(state, _ICONIFIED),
+        "stock-frame-not-active",
+    )
+
+    # Traverse only the browser chrome; never enter a page, native iframe or
+    # foreign object tree. The one shown outer web document is identified below.
+    todo = [(node, 1, False) for node in read.children(frame)]
+    seen = {app, frame}
+    lists, tabs, documents = [], [], []
+    while todo:
+        node, depth, in_tabs = todo.pop()
+        _require(
+            node[0] == app[0]
+            and node not in seen
+            and len(seen) < _NODES
+            and depth <= _DEPTH,
+            "stock-accessibility-tree-unverified",
+        )
+        seen.add(node)
+        role = read.role(node)
+        if blank and role in ("dialog", "alert", "file chooser"):
+            _require(not _has(read.state(node), _SHOWING), "stock-browser-modal-shown")
+        if role.startswith("document"):
+            if role == "document web" and _has(read.state(node), _SHOWING, _VISIBLE):
+                documents.append(node)
+            continue
+        if role == "page tab list":
+            lists.append(node)
+            in_tabs = True
+        elif role == "page tab":
+            _require(in_tabs, "stock-tab-unverified")
+            tabs.append(node)
+            continue
+        todo.extend((ref, depth + 1, in_tabs) for ref in read.children(node))
+    _require(len(lists) == len(tabs) == 1, "stock-tab-unverified")
+    tab_list, tab = lists[0], tabs[0]
+    _require(
+        _has(read.state(tab_list), _SHOWING, _VISIBLE)
+        and _has(read.state(tab), _SELECTED, _SHOWING, _VISIBLE)
+        and (blank or read.name(tab) == _STUDIO),
+        "stock-tab-unverified",
+    )
+    _require(
+        len(documents) == 1
+        and (blank or read.name(documents[0]) == _STUDIO)
+        and read.document_url(documents[0]) == expected_url,
+        "stock-current-document-unverified",
+    )
+    document = documents[0]
+    # Reread the critical state at the end of the bounded chrome walk.
+    state = read.state(frame)
+    _require(
+        _has(state, _ACTIVE, _SHOWING, _VISIBLE)
+        and not _has(state, _ICONIFIED)
+        and _has(read.state(tab_list), _SHOWING, _VISIBLE)
+        and _has(read.state(tab), _SELECTED, _SHOWING, _VISIBLE)
+        and _has(read.state(document), _SHOWING, _VISIBLE)
+        and read.document_url(document) == expected_url
+        and read.peer("GetConnectionUnixProcessID", app[0]) == child.pid,
+        "stock-window-changed-during-read",
+    )
+    _require(bus_id == read.bus_id(), "stock-local-accessibility-bus-changed")
+    return _WindowAnchors(bus_id, app, frame, tab_list, tab, document)
+
+
+def _chat_send_path(read, document):
+    """Find one shown Send in the fixed Chat branch, not in a generic tree walk."""
+    seen = {document}
+
+    def children(parent):
+        for node in read.children(parent):
+            # Foreign or repeated objects are never followed, even if they
+            # purport to be structural elements inside this document.
+            _require(
+                node[0] == document[0] and node not in seen and len(seen) < _SEND_NODES,
+                "stock-chat-tree-unverified",
+            )
+            seen.add(node)
+            yield node, read.role(node)
+
+    def structure(parent, tag, node_id=None):
+        matches = []
+        for node, role in children(parent):
+            if role in _STRUCTURE:
+                markup = read.markup(node)
+                if markup.get("tag") == tag and (
+                    node_id is None or markup.get("id") == node_id
+                ):
+                    matches.append(node)
+        _require(
+            len(matches) == 1 and _has(read.state(matches[0]), _SHOWING, _VISIBLE),
+            "stock-chat-scope-unverified",
+        )
+        return matches[0]
+
+    main = structure(document, "main")
+    chat = structure(main, "section", "studio-chat")
+    _require(read.name(chat) == "Chat", "stock-chat-scope-unverified")
+    pending = [((main, chat), -1)]
+    visible = []
+    while pending:
+        path, preceding = pending.pop()
+        for node, role in children(path[-1]):
+            if role == "push button":
+                # Only read names/states on controls, not on editable text or
+                # transcript content. Never ask for Accessible Text or Value.
+                if read.name(node) == "Send":
+                    state = read.state(node)
+                    if _has(state, _SHOWING, _VISIBLE):
+                        visible.append((*path, node))
+            elif role in _STRUCTURE:
+                markup = read.markup(node)
+                if markup.get("tag") != "div":
+                    continue
+                for index, (key, value) in enumerate(_COMPOSER_DIVS):
+                    if markup.get(key) == value:
+                        _require(index > preceding, "stock-chat-tree-unverified")
+                        if _has(read.state(node), _SHOWING, _VISIBLE):
+                            # A browser can flatten the layout divs. The
+                            # exposed subset must still match in source order.
+                            pending.append(((*path, node), index))
+                        break
+    _require(len(visible) == 1, "stock-chat-send-not-unique")
+    path = visible[0]
+    markup = read.markup(path[-1])
+    _require(
+        markup.get("tag") == "button"
+        and markup.get("class") == "send"
+        and read.name(path[-1]) == "Send",
+        "stock-chat-send-unverified",
+    )
+    _require(
+        _has(read.state(path[-1]), _SHOWING, _VISIBLE, _ENABLED, _SENSITIVE),
+        "stock-chat-send-not-enabled",
+    )
+    return path
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class MarkupStep:
+    """One direct child in a source-reviewed transcript path."""
+
+    tag: str
+    roles: frozenset[str]
+    id_or_class: tuple[str, str] | None = None
+    may_flatten: bool = False
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class TranscriptLayout:
+    """Source-reviewed AX shape; never construct it from observed page data.
+
+    Title and rows are paths from the admitted native document (Chat uses its
+    section). Rows must have ordered direct children. The final two paths lead
+    from separate rows through distinct, mandatory first-step role markers to
+    their plain-text bodies.
+    """
+
+    title: tuple[MarkupStep, ...]
+    rows: tuple[MarkupStep, ...]
+    user_body: tuple[MarkupStep, ...]
+    assistant_body: tuple[MarkupStep, ...]
+
+
+_MAIN = MarkupStep("main", _STRUCTURE)
+_CHAT = MarkupStep("section", _STRUCTURE, ("id", "studio-chat"))
+_FRAME_HOST = MarkupStep("div", _STRUCTURE, ("id", "studio-frame"))
+_ORIGINAL_FRAME = MarkupStep("iframe", frozenset({"internal frame", "embedded"}))
+# Exact DOM literals from the manifest-checked stock 2.4.1 assets. These are
+# required if exposed; missing/flattened structural markers are unavailable.
+# route-C828EcrQ.js QF is the ready session dock, not the preparing dock LB.
+_ORIGINAL_DOCK = MarkupStep(
+    "div",
+    _STRUCTURE,
+    (
+        "class",
+        "w-full shrink-0 flex flex-col justify-center items-center pb-3 pointer-events-none",
+    ),
+)
+# dropzone-B3eq3GUn.js du -> toolbar -> uu -> td (normal only) and nd (Send).
+_ORIGINAL_FORM = MarkupStep(
+    "form",
+    _STRUCTURE | {"form"},
+    (
+        "class",
+        "group/composer relative w-full overflow-clip rounded-xl bg-v2-background-bg-base",
+    ),
+)
+_ORIGINAL_TOOLBAR = MarkupStep(
+    "div", _STRUCTURE, ("class", "flex h-11 shrink-0 items-center px-2")
+)
+_ORIGINAL_ACTIONS = "flex shrink-0 items-center"
+_ORIGINAL_ALTERNATE = "me-3 gap-1.5 px-1.5 ![font-weight:530]"
+_ORIGINAL_SEND = "size-7 rounded-md p-[6px]"
+_ORIGINAL_SEND_DEPTH = 24
+_ORIGINAL_SEND_UNVERIFIED = "stock-original-send-structure-unverified"
+_CHAT_MOUNT = MarkupStep("div", _STRUCTURE, ("id", "workspace-studio-transcript"), True)
+_CHAT_SECTION = MarkupStep("section", _STRUCTURE)
+_CHAT_LAYOUT = TranscriptLayout(
+    title=(
+        _CHAT_MOUNT,
+        _CHAT_SECTION,
+        MarkupStep("header", _STRUCTURE, ("class", "chat-head"), True),
+        MarkupStep("div", _STRUCTURE, may_flatten=True),
+        MarkupStep(
+            "h2", frozenset({"heading"}), ("id", "workspace-studio-transcript-title")
+        ),
+    ),
+    rows=(
+        _CHAT_MOUNT,
+        _CHAT_SECTION,
+        MarkupStep("div", _STRUCTURE, ("class", "chat-body"), True),
+        MarkupStep("ol", frozenset({"list"}), ("class", "transcript")),
+    ),
+    user_body=(
+        MarkupStep("article", frozenset({"article"}), ("class", "message you")),
+        MarkupStep("p", frozenset({"paragraph"})),
+    ),
+    assistant_body=(
+        MarkupStep("article", frozenset({"article"}), ("class", "message")),
+        MarkupStep("p", frozenset({"paragraph"})),
+    ),
+)
+_READ_ONLY_ROLES = _STRUCTURE | {"heading", "list", "list item", "article", "paragraph"}
+_ROW_ROLES = _STRUCTURE | {"list item", "article"}
+_TRANSCRIPT_TAGS = {
+    "main",
+    "section",
+    "header",
+    "div",
+    "h1",
+    "h2",
+    "h3",
+    "ol",
+    "ul",
+    "li",
+    "article",
+    "p",
+}
+
+
+def _reviewed_layout(layout):
+    """Reject open-ended selectors and any path that could name an editor."""
+    if type(layout) is not TranscriptLayout:
+        return False
+    for path in (layout.title, layout.rows, layout.user_body, layout.assistant_body):
+        if type(path) is not tuple or not 1 <= len(path) <= 8:
+            return False
+        for step in path:
+            if (
+                type(step) is not MarkupStep
+                or type(step.tag) is not str
+                or step.tag not in _TRANSCRIPT_TAGS
+                or type(step.roles) is not frozenset
+                or not step.roles
+                or not step.roles <= _READ_ONLY_ROLES
+                or type(step.may_flatten) is not bool
+                or (
+                    step.id_or_class is not None
+                    and (
+                        type(step.id_or_class) is not tuple
+                        or len(step.id_or_class) != 2
+                        or type(step.id_or_class[0]) is not str
+                        or step.id_or_class[0] not in ("id", "class")
+                        or type(step.id_or_class[1]) is not str
+                        or not 1 <= len(step.id_or_class[1]) <= 192
+                        or not step.id_or_class[1].isprintable()
+                    )
+                )
+            ):
+                return False
+        if path[-1].may_flatten:
+            return False
+    user, assistant = layout.user_body[0], layout.assistant_body[0]
+    return (
+        layout.title[-1].roles == {"heading"}
+        and layout.rows[-1].id_or_class is not None
+        and user.id_or_class is not None
+        and assistant.id_or_class is not None
+        and user.id_or_class != assistant.id_or_class
+        and not user.may_flatten
+        and not assistant.may_flatten
+    )
+
+
+def _shown(read, node):
+    state = read.state(node)
+    _require(not _has(state, _EDITABLE), "stock-transcript-editable-node")
+    return _has(state, _SHOWING, _VISIBLE)
+
+
+class _TurnTree:
+    def __init__(self, read, document):
+        self.read = read
+        self.bus = document[0]
+        self.seen = {document}
+        self.branches = {}
+
+    def children(self, parent):
+        if parent not in self.branches:
+            refs = self.read.children(parent)
+            _require(
+                len(self.seen) + len(refs) <= _TURN_NODES
+                and all(node[0] == self.bus and node not in self.seen for node in refs),
+                "stock-transcript-tree-unverified",
+            )
+            self.seen.update(refs)
+            self.branches[parent] = tuple((ref, self.read.role(ref)) for ref in refs)
+        return self.branches[parent]
+
+    def locate(self, parent, step):
+        matches = []
+        for node, role in self.children(parent):
+            if role in step.roles:
+                markup = self.read.markup(node)
+                if markup.get("tag") == step.tag and (
+                    step.id_or_class is None
+                    or markup.get(step.id_or_class[0]) == step.id_or_class[1]
+                ):
+                    matches.append(node)
+        _require(len(matches) <= 1, "stock-transcript-scope-unverified")
+        return matches[0] if matches else None
+
+    def path(self, parent, steps):
+        path = [parent]
+        for step in steps:
+            node = self.locate(path[-1], step)
+            if node is None and step.may_flatten:
+                continue
+            _require(
+                node is not None and _shown(self.read, node),
+                "stock-transcript-scope-unverified",
+            )
+            path.append(node)
+        return tuple(path)
+
+    def body(self, path, expected):
+        children = self.children(path[-1])
+        _require(len(children) == 1, "stock-transcript-body-unverified")
+        leaf, role = children[0]
+        _require(
+            role in ("static", "text")
+            and _shown(self.read, leaf)
+            and not self.children(leaf),
+            "stock-transcript-body-unverified",
+        )
+        observed = self.read.name(leaf)
+        _require(bool(observed), "stock-transcript-body-unverified")
+        return (*path, leaf), _digest(observed) if observed == expected else None
+
+
+def _digest(text):
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
+def _fixture_line(value):
+    return (
+        type(value) is str
+        and value.startswith("Synthetic ")
+        and len(value) <= 256
+        and value.isprintable()
+        and value == value.strip()
+        and len(value.encode("utf-8")) <= 256
+    )
+
+
+def _original_document(tree, frame_host, url):
+    read = tree.read
+    # The first-party host contains exactly the one iframe it mounted.
+    _require(len(tree.children(frame_host)) == 1, "stock-original-frame-unverified")
+    frame = tree.path(frame_host, (_ORIGINAL_FRAME,))[-1]
+    _require(read.name(frame) == "Original OpenCode", "stock-original-frame-unverified")
+    children = tree.children(frame)
+    _require(len(children) == 1, "stock-original-document-unverified")
+    document, role = children[0]
+    _require(
+        role == "document web"
+        and _shown(read, document)
+        and read.document_url(document) == url,
+        "stock-original-document-unverified",
+    )
+    return frame, document
+
+
+def _studio_view_path(tree, document, original_url):
+    """Return the exact shown branch from the bound outer document."""
+    read = tree.read
+    path = tree.path(document, (_MAIN,))
+    main = path[-1]
+    chat, frame_host = tree.locate(main, _CHAT), tree.locate(main, _FRAME_HOST)
+    chat_shown = chat is not None and _shown(read, chat)
+    # A shown frame flattened directly under main cannot establish the expected
+    # ancestry and makes either view ambiguous.
+    direct_frame = tree.locate(main, _ORIGINAL_FRAME)
+    _require(
+        direct_frame is None or not _shown(read, direct_frame),
+        "stock-original-frame-unverified",
+    )
+    frame_shown = frame_host is not None and _shown(read, frame_host)
+    if original_url is None:
+        _require(
+            chat_shown and not frame_shown and read.name(chat) == "Chat",
+            "stock-chat-view-unverified",
+        )
+        return (*path, chat)
+    _require(frame_shown and not chat_shown, "stock-original-view-unverified")
+    return (*path, frame_host, *_original_document(tree, frame_host, original_url))
+
+
+def _original_session_url(manager_url, native_origin, root):
+    manager = _MANAGER_URL.fullmatch(manager_url)
+    native = (
+        _NATIVE_ORIGIN.fullmatch(native_origin) if type(native_origin) is str else None
+    )
+    if (
+        manager is None
+        or native is None
+        or native[1] != manager[1]
+        or native[2] == manager[2]
+        or int(native[2]) > 65535
+        or type(root) is not str
+        or _SESSION_ID.fullmatch(root) is None
+    ):
+        return None
+    key = urlsafe_b64encode(native_origin.encode("ascii")).rstrip(b"=").decode("ascii")
+    return f"{native_origin}/server/{key}/session/{root}"
+
+
+def _original_button(tree, node, role, css_class):
+    read = tree.read
+    path = (node,)
+    if role in _STRUCTURE:
+        # tooltip--HUhoILt.js wraps just its button in an unclassed div when
+        # active. The inactive tooltip and an AX-flattened tooltip are direct.
+        _require(
+            read.markup(node) == {"tag": "div"} and _shown(read, node),
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        children = tree.children(node)
+        _require(len(children) == 1, _ORIGINAL_SEND_UNVERIFIED)
+        node, role = children[0]
+        path = (*path, node)
+    _require(
+        role == "push button"
+        and read.markup(node) == {"tag": "button", "class": css_class},
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    state = read.state(node)
+    _require(
+        _has(state, _SHOWING, _VISIBLE, _ENABLED, _SENSITIVE)
+        and not _has(state, _EDITABLE),
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    return path
+
+
+def _original_send_path(read, outer, url, point):
+    tree = _TurnTree(read, outer)
+    view = _studio_view_path(tree, outer, url)
+    document = view[-1]
+    target = read.at_point(document, point)
+    # Follow only the single proposed hit's parents. No search of rendered
+    # labels, transcripts, or unrelated native branches for a replacement.
+    reverse_path = []
+    node = target
+    while node != document:
+        _require(
+            node[0] == document[0]
+            and node not in reverse_path
+            and len(reverse_path) < _ORIGINAL_SEND_DEPTH,
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        reverse_path.append(node)
+        node = read.parent(node)
+    path = (document, *reversed(reverse_path))
+    for parent, child in zip(path[:-1], path[1:], strict=True):
+        _require(child in read.children(parent), _ORIGINAL_SEND_UNVERIFIED)
+    scopes = []
+    for i, node in enumerate(path[1:-1], 1):
+        role = read.role(node)
+        _require(
+            role in _STRUCTURE | {"form", "scroll pane"} and _shown(read, node),
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        markup = read.markup(node)
+        _require(
+            markup.get("tag") in ("div", "main", "section", "form"),
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        for marker in (_ORIGINAL_DOCK, _ORIGINAL_FORM):
+            if markup.get("class") == marker.id_or_class[1]:
+                _require(
+                    tree.locate(path[i - 1], marker) == node, _ORIGINAL_SEND_UNVERIFIED
+                )
+                scopes.append((marker, i))
+    _require(
+        tuple(marker for marker, _ in scopes) == (_ORIGINAL_DOCK, _ORIGINAL_FORM),
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    form_index = scopes[-1][1]
+    _require(form_index + 3 < len(path), _ORIGINAL_SEND_UNVERIFIED)
+    form, toolbar, actions = path[form_index : form_index + 3]
+    toolbar_children = tree.children(toolbar)
+    _require(
+        tree.locate(form, _ORIGINAL_TOOLBAR) == toolbar
+        and toolbar_children
+        and toolbar_children[-1][0] == actions
+        and read.markup(actions) == {"tag": "div", "class": _ORIGINAL_ACTIONS},
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    controls = tree.children(actions)
+    _require(len(controls) == 2, "stock-original-send-normal-mode-unverified")
+    # td's alternate-delivery button is only inserted when V() === normal.
+    # It can be absent while idle. The same Send label/class in shell mode
+    # cannot qualify without this positive sibling.
+    normal = _original_button(tree, *controls[0], _ORIGINAL_ALTERNATE)
+    send = _original_button(tree, *controls[1], _ORIGINAL_SEND)
+    _require(
+        send == path[form_index + 3 :] and read.name(target) == "Send",
+        _ORIGINAL_SEND_UNVERIFIED,
+    )
+    _require(
+        _studio_view_path(_TurnTree(read, outer), outer, url) == view,
+        "stock-original-send-binding-changed",
+    )
+    return view, path, normal
+
+
+def _rendered_turn(
+    read, document, original_url, layout, seed_title, prompt_index, prompt, reply
+):
+    tree = _TurnTree(read, document)
+    view = _studio_view_path(tree, document, original_url)
+    scope = view[-1]
+    title = tree.path(scope, layout.title)
+    _require(read.name(title[-1]) == seed_title, "stock-transcript-seed-unverified")
+    rows = tree.path(scope, layout.rows)
+    if original_url is None:
+        _require(
+            read.name(rows[-1]) == "Conversation messages", "stock-chat-list-unverified"
+        )
+    children = tree.children(rows[-1])
+    _require(
+        prompt_index + 1 < len(children) <= _TURN_ROWS,
+        "stock-transcript-rows-unverified",
+    )
+    user_row, user_role = children[prompt_index]
+    assistant_row, assistant_role = children[prompt_index + 1]
+    roles = {"list item"} if original_url is None else _ROW_ROLES
+    _require(
+        user_role in roles
+        and assistant_role in roles
+        and _shown(read, user_row)
+        and _shown(read, assistant_row)
+        and tree.locate(user_row, layout.assistant_body[0]) is None
+        and tree.locate(assistant_row, layout.user_body[0]) is None,
+        "stock-transcript-rows-unverified",
+    )
+    user = tree.path(user_row, layout.user_body)
+    assistant = tree.path(assistant_row, layout.assistant_body)
+    user, prompt_sha = tree.body(user, prompt)
+    assistant, reply_sha = tree.body(assistant, reply)
+    return (view, title, rows, user, assistant), (prompt_sha, reply_sha)
+
+
+class _WindowBinding:
+    def __init__(self, child, browser, url, bus, *, deadline=float("inf")):
+        self._child, self._url, self._bus = child, url, bus
+        self._document_url_attribute, self._labels = _BROWSERS[browser]
+        self._anchors = self._sample(deadline=deadline)
+
+    @contextmanager
+    def _pinned_read(self, *, deadline=float("inf")):
+        try:
+            _require(self._child is not None, "stock-window-binding-closed")
+            _require(monotonic() < deadline, "stock-accessibility-read-timeout")
+            _require(
+                _socket_path() == self._bus, "stock-local-accessibility-bus-changed"
+            )
+            self._child.check()
+            yield _Read(self._bus[0], self._document_url_attribute, deadline)
+            _require(
+                _socket_path() == self._bus, "stock-local-accessibility-bus-changed"
+            )
+            self._child.check()
+            _require(monotonic() < deadline, "stock-accessibility-read-timeout")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise WindowUnverified("stock-accessibility-sample-unverified") from None
+
+    def _sample(self, *, deadline=float("inf")):
+        with self._pinned_read(deadline=deadline) as read:
+            return _window(read, self._child, self._labels, self._url)
+
+    def recheck(self, *, deadline=float("inf")):
+        """Repeat the single-tab proof against the original AX anchors."""
+        try:
+            _require(
+                self._sample(deadline=deadline) == self._anchors,
+                "stock-window-binding-changed",
+            )
+        except WindowUnverified:
+            self._child = None
+            raise
+
+    @contextmanager
+    def _observation(self, *, deadline=float("inf")):
+        # A selected pinned tab can remain selected while another tab opens.
+        # Rewalk chrome on both sides, with the usual per-read bounds separate
+        # from the document query. A failed view read still gets the final check.
+        self.recheck(deadline=deadline)
+        try:
+            with self._pinned_read(deadline=deadline) as read:
+                _require(
+                    read.bus_id() == self._anchors.bus_id,
+                    "stock-local-accessibility-bus-changed",
+                )
+                yield read
+        finally:
+            self.recheck(deadline=deadline)
+
+    def observe_rendered_turn(
+        self,
+        view,
+        *,
+        owner_tab_sha256,
+        root,
+        seed_title,
+        prompt_index,
+        prompt,
+        reply,
+        native_origin=None,
+        native_layout=None,
+    ):
+        """Check already-shown fixture rows; never switch, refresh or focus a view.
+
+        The pinned driver supplies the same pre-bound owner/tab digest and exact
+        root as for input, a unique title seeded for that root, and the known
+        adjacent prompt/reply positions and text, all independently of browser
+        content. Original requires a separately reviewed stock AX layout from
+        fixture code and the owner's pre-bound native sibling origin.
+        """
+        _require(
+            type(view) is str
+            and view in ("chat", "original_open_code")
+            and type(owner_tab_sha256) is str
+            and _SHA.fullmatch(owner_tab_sha256) is not None
+            and type(root) is str
+            and _SESSION_ID.fullmatch(root) is not None
+            and type(prompt_index) is int
+            and 0 <= prompt_index < _TURN_ROWS - 1
+            and all(_fixture_line(text) for text in (seed_title, prompt, reply))
+            and len({seed_title, prompt, reply}) == 3,
+            "stock-transcript-expectation-unverified",
+        )
+        original_url, layout = None, _CHAT_LAYOUT
+        if view == "original_open_code":
+            original_url = _original_session_url(self._url, native_origin, root)
+            if original_url is None or not _reviewed_layout(native_layout):
+                return None
+            layout = native_layout
+
+        samples = []
+        for _ in range(2):
+            with self._observation() as read:
+                try:
+                    samples.append(
+                        _rendered_turn(
+                            read,
+                            self._anchors.document,
+                            original_url,
+                            layout,
+                            seed_title,
+                            prompt_index,
+                            prompt,
+                            reply,
+                        )
+                    )
+                except WindowUnverified:
+                    return None
+        if samples[0] != samples[1]:
+            return None
+        prompt_sha, reply_sha = samples[0][1]
+        if prompt_sha is None or reply_sha is None:
+            return False
+        return {
+            "owner_tab_sha256": owner_tab_sha256,
+            "root_sha256": _digest(root),
+            "prompt_sha256": prompt_sha,
+            "reply_sha256": reply_sha,
+        }
+
+    def acquire_send_control(self):
+        """Return the repeatedly observed first-party Send endpoint; never invoke it."""
+        try:
+            anchors = self._anchors
+            with self._observation() as read:
+                path = _chat_send_path(read, anchors.document)
+            with self._observation() as read:
+                _require(
+                    _chat_send_path(read, anchors.document) == path,
+                    "stock-chat-send-binding-changed",
+                )
+            return SendControl(self._bus[0], anchors.bus_id, anchors.document, path[-1])
+        except WindowUnverified:
+            self._child = None
+            raise
+
+
+class _ExistingTab:
+    def __init__(self, child, browser, manager_url, bus, deadline):
+        self._child, self._browser, self._url = child, browser, manager_url
+        self._bus, self._deadline = bus, deadline
+        self._blank = _WindowBinding(child, browser, _BLANK_URL, bus, deadline=deadline)
+        self._manager = None
+        self._armed = self._spent = False
+
+    def arm_navigation(self):
+        """Repeat the blank-tab proof immediately before separate GUI input."""
+        try:
+            _require(
+                self._child is not None and not (self._armed or self._spent),
+                "stock-tab-navigation-unavailable",
+            )
+            self._blank.recheck(deadline=self._deadline)
+            self._armed = True
+        except WindowUnverified:
+            self._close()
+            raise
+
+    def bind_manager(self):
+        """Observe the settled manager in that tab once, after owner acknowledgement."""
+        try:
+            _require(
+                self._child is not None and self._armed and not self._spent,
+                "stock-tab-navigation-unavailable",
+            )
+            self._spent = True
+            self._manager = _WindowBinding(
+                self._child,
+                self._browser,
+                self._url,
+                self._bus,
+                deadline=self._deadline,
+            )
+            before, after = self._blank._anchors, self._manager._anchors
+            _require(
+                before.chrome == after.chrome and before.document != after.document,
+                "stock-tab-navigation-changed",
+            )
+            return self._manager
+        except WindowUnverified:
+            self._close()
+            raise
+
+    def qualify_original_send(self, *, native_origin, root, point, deadline):
+        """Check the source-reviewed candidate on an already approved tab.
+
+        The fixture supplies the pinned stock 2.4.1 instance's sibling origin,
+        root and a previously selected screen point independently of these
+        reads. A normal return only means two scoped AX samples agreed. It
+        carries no target reference, input authority, or acceptance evidence.
+        """
+        binding = self._manager
+        url = _original_session_url(self._url, native_origin, root)
+        _require(
+            binding is not None
+            and binding._child is not None
+            and url is not None
+            and type(point) is tuple
+            and len(point) == 2
+            and all(type(value) is int and 0 <= value <= 32767 for value in point)
+            and type(deadline) in (float, int)
+            and monotonic() < deadline < float("inf"),
+            "stock-original-send-qualification-unavailable",
+        )
+        document = binding._anchors.document
+        with binding._observation(deadline=deadline) as read:
+            first = _original_send_path(read, document, url, point)
+        with binding._observation(deadline=deadline) as read:
+            _require(
+                _original_send_path(read, document, url, point) == first,
+                "stock-original-send-binding-changed",
+            )
+
+    def _close(self):
+        self._child = self._blank._child = None
+        if self._manager is not None:
+            self._manager._child = None
+
+
+@contextmanager
+def _admit_window(browser, process, admitted_elf, expected_url, *, operand_free=False):
+    match = _MANAGER_URL.fullmatch(expected_url) if type(expected_url) is str else None
+    _require(
+        os.getuid() == os.geteuid() != 0
+        and type(browser) is str
+        and browser in _BROWSERS
+        and type(process) is subprocess.Popen
+        and type(process.args) in (tuple, list)
+        and process.args
+        and (not operand_free or len(process.args) == 1)
+        and isinstance(admitted_elf, Path)
+        and match is not None
+        and int(match[2]) <= 65535
+        and hasattr(os, "pidfd_open")
+        and hasattr(os, "P_PIDFD")
+        and hasattr(os, "O_PATH"),
+        "stock-window-admission-unverified",
+    )
+    with _launch_files(browser, process.args[0], admitted_elf) as launch:
+        with _owned_window_input(process, admitted_elf, launch) as owned:
+            yield owned
+
+
+@contextmanager
+def bind_window(browser, process, admitted_elf, *, expected_url):
+    """Bind the driver's already-launched direct child and settled manager tab.
+
+    The frozen driver must supply its real Popen, the already hash-verified stock
+    executable from the admission, and the planned fragment-free manager URL
+    from the original owner, never from browser output. Hold this context across
+    a separate observation and recheck afterward; this is not an atomic grant.
+    """
+    with _admit_window(browser, process, admitted_elf, expected_url) as (child, bus):
+        binding = _WindowBinding(child, browser, expected_url, bus)
+        try:
+            yield binding
+        finally:
+            binding._child = None
+
+
+@contextmanager
+def bind_existing_tab(browser, process, admitted_elf, *, expected_url, deadline):
+    """Bracket external GUI navigation from one existing about:blank tab.
+
+    StockBrowser owns the hash-verified launch and one attempt per child. The
+    caller prepares the blank tab through the normal browser UI and owns input,
+    browser focus and owner acknowledgement. This reader never receives the
+    one-use invitation, dispatches input, or exposes a pre-navigation URL or
+    title. It compares sampled AX references; it cannot certify input, occlusion
+    or continuous tab/focus identity.
+    """
+    now = monotonic()
+    _require(
+        type(deadline) in (int, float) and now < deadline < float("inf"),
+        "stock-tab-navigation-unavailable",
+    )
+    with _admit_window(
+        browser, process, admitted_elf, expected_url, operand_free=True
+    ) as (child, bus):
+        tab = _ExistingTab(
+            child, browser, expected_url, bus, min(deadline, now + _NAVIGATION_SECONDS)
+        )
+        try:
+            yield tab
+        finally:
+            tab._close()
+
+
+@contextmanager
+def _owned_window_input(process, binary, launch=()):
+    exe = pidfd = None
+    try:
+        try:
+            _safe_system_file(_BUSCTL)
+            _safe_system_file(binary)
+            exe = os.open(binary, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
+            pidfd = os.pidfd_open(process.pid)
+            child = _Owned(process, binary, exe, pidfd, launch)
+            bus = _socket_path()
+            child.check()
+        except OSError:
+            raise WindowUnverified("stock-window-admission-unverified") from None
+        yield child, bus
+    finally:
+        for fd in (pidfd, exe):
+            if fd is not None:
+                os.close(fd)

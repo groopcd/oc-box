@@ -184,16 +184,17 @@ def _identity(fd):
     return info.st_dev, info.st_ino
 
 
-def _require_flock(fd, category):
+def _require_flock(fd, category, *, exclusive=True):
     """Verify this open description holds our kernel lock, without acquiring it."""
     device, inode = _identity(fd)
     identity = f"{os.major(device):02x}:{os.minor(device):02x}:{inode}".encode()
     pid = str(os.getpid()).encode()
+    access = b"WRITE" if exclusive else b"READ"
     with open(f"/proc/self/fdinfo/{fd}", "rb") as stream:
         raw = stream.read(4097)
     if len(raw) > 4096 or not any(
         fields[:1] == [b"lock:"]
-        and fields[2:6] == [b"FLOCK", b"ADVISORY", b"WRITE", pid]
+        and fields[2:6] == [b"FLOCK", b"ADVISORY", access, pid]
         and fields[6:] == [identity, b"0", b"EOF"]
         for fields in (line.split() for line in raw.splitlines())
     ):

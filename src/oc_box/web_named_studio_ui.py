@@ -25,16 +25,19 @@ else:
 
 _CSS = "text/css; charset=utf-8"
 _JS = "text/javascript; charset=utf-8"
+_SHELL_SCRIPT = "web_sessions.js"
+_SHELL_SCRIPT_SIZE = 53_100
+_SHELL_SCRIPT_PATH = web_sessions.NAMED_STUDIO_ASSET_PREFIX + _SHELL_SCRIPT
 _PINNED = (
     (
         "web_sessions.css",
-        18842,
-        "a5f53d5601106bccf5a5acca1614c724d727fbda4d160b9c2ce18e0622175c91",
+        18889,
+        "b736b72e078bea890dc15f8aaabf80fe957de8e539af55efd03a9c2edc07b425",
     ),
     (
-        "web_sessions.js",
-        48526,
-        "2f29caee6b997c09f4832dbd4a4a7a685a7e8a9f804f66a47f1f7a789035aa69",
+        _SHELL_SCRIPT,
+        _SHELL_SCRIPT_SIZE,
+        "8eaa60b569b94309d3997c5e61733393e981cba29c108dfbbd831445c85c91a6",
     ),
     (
         "web_studio_shell.css",
@@ -43,8 +46,8 @@ _PINNED = (
     ),
     (
         "web_studio_shell.mjs",
-        7157,
-        "fdd6f95eb34df8f9c93b269fb77b22242ec4e95db6d5f810481d8526e9ffc16b",
+        9812,
+        "fa982428489bff94331ad95a8f782364df17989de7ea3ba9447170aa34c97619",
     ),
     (
         "web_studio_transcript.css",
@@ -63,18 +66,18 @@ _PINNED = (
     ),
     (
         "web_studio_composer.mjs",
-        8696,
-        "dd31d81b1ee7e79ca370b3cd573a300e03c9baa0d05efa1366bd31fee359593b",
+        9804,
+        "e77706b7ed5671c2dc1e805f06b2a9bac47b6eb150384b63dc0de720c6feee8d",
     ),
     (
         "web_named_studio_client.mjs",
-        13828,
-        "eae1f1b72ff61354adb72685f22f5998c545d2371f7574050b78bb4395e3a8f5",
+        14017,
+        "cc6f4bc1bd99c32dfc676c7926470f4ad3aa9c95181cb2867e01ba7c509b89e4",
     ),
     (
         "web_named_studio_entry.mjs",
-        7160,
-        "2d58412b40174dfb0e174044b27e153c409ac3f8fd9b758c523ab561d14c3e77",
+        7305,
+        "699a250d0c4d12c18df0ca77403e3041869ad0a6333b36bafe9fda9e987b1012",
     ),
 )
 ASSET_PATHS = frozenset(
@@ -217,7 +220,13 @@ class NamedStudioUI:
                     body = self._assets[request.target]
                     mime = _CSS if css else _JS
                     policy = "default-src 'none'; frame-ancestors 'none'"
-                if not 0 < len(body) <= web_named_transport._DOCUMENT_LIMIT:
+                # Only this exact size- and digest-pinned asset exceeds the document limit.
+                body_limit = (
+                    _SHELL_SCRIPT_SIZE
+                    if request.target == _SHELL_SCRIPT_PATH
+                    else web_named_transport._DOCUMENT_LIMIT
+                )
+                if not 0 < len(body) <= body_limit:
                     _refuse()
                 wire = (
                     b"HTTP/1.1 200 OK\r\nConnection: close\r\n"

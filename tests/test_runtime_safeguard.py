@@ -1,4 +1,5 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import replace
 import hashlib
@@ -14,7 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from oc_box import native_preflight, native_runtime_guard
+from oc_box import native_preflight, native_runtime_guard, native_tabs
 from oc_box import oc_box as box
 from oc_box import runtime_safeguard as guard
 from oc_box import uninstall_tty, workspace_control, workspace_service
@@ -31,8 +32,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name) / ("3" * 32)
-        self.root.mkdir()
+        self.root = Path(temporary.name)
         environment = patch.dict(
             os.environ,
             {
@@ -43,7 +43,8 @@ class RuntimeSafeguardTests(unittest.TestCase):
         )
         environment.start()
         self.addCleanup(environment.stop)
-        self.path = self.root / "workspace.json"
+        self.path = self.root / "workspaces" / ("3" * 32) / "workspace.json"
+        self.path.parent.mkdir(mode=0o700, parents=True)
         self.project = self.root / "synthetic-project"
         self.project.mkdir()
         self.data = {
@@ -67,11 +68,11 @@ class RuntimeSafeguardTests(unittest.TestCase):
         )
 
     @contextlib.contextmanager
-    def synthetic_admission(self, version=NEW):
+    def synthetic_admission(self, version=NEW, *, mock_inspect=True):
         with (
-            patch.object(
-                guard, "_inspect", return_value=(CONTAINER, ("fixed-mounts",))
-            ),
+            patch.object(guard, "_inspect", return_value=(CONTAINER, ("fixed-mounts",)))
+            if mock_inspect
+            else contextlib.nullcontext(),
             patch.object(
                 guard, "pinned_host", return_value=contextlib.nullcontext(self.binary)
             ),
@@ -90,6 +91,179 @@ class RuntimeSafeguardTests(unittest.TestCase):
             native_runtime_guard.publish(self.path, pending, self.record)
             return self.record
         return pending
+
+    def test_studio_review_keeps_the_exact_engine_after_retirement(self):
+        data = {**self.data, "opencode_version": "2.4.1"}
+        migration = guard.entrypoint_migration
+        token = workspace_control.capture(self.path)
+        env = {"PATH": "/usr/bin"}
+        roots = []
+        for name in ("graph", "run", "volumes"):
+            path = self.root / name
+            path.mkdir()
+            info = path.stat()
+            roots.append((path, info.st_dev, info.st_ino))
+        prefix = ("/proc/123/fd/7", "--remote=false")
+        engine = guard.ReviewedEngine(tuple(env.items()), lambda: prefix, tuple(roots))
+        expected = [
+            *prefix,
+            f"--root={roots[0][0]}",
+            f"--runroot={roots[1][0]}",
+            f"--volumepath={roots[2][0]}",
+        ]
+        attempt = migration.Conversion(
+            box,
+            self.path,
+            data,
+            token,
+            deadline=123,
+            graceful=migration.GracefulInit("/pinned/init", None, None, None, engine),
+        )
+        review = migration.GracefulReview(
+            data["id"], data["project"], CONTAINER, attempt, "", (), token
+        )
+        order = []
+        calls = []
+        running = False
+
+        def unlock():
+            order.append("validated credentials")
+
+        def convert(*args, **kwargs):
+            # The graceful path completes retirement before yielding to the
+            # ordinary guard; the marker can no longer select local Podman.
+            self.assertEqual(order, ["validated credentials"])
+            self.assertEqual(args, (box, self.path, data, token, CONTAINER))
+            self.assertIs(kwargs["review"], review)
+            self.assertIs(kwargs["graceful"], attempt.graceful)
+            self.assertEqual(kwargs["deadline"], attempt.deadline)
+            order.append("shared converter")
+
+        def invoke(command, **options):
+            nonlocal running
+            self.assertEqual(command[: len(expected)], expected)
+            self.assertEqual(options["cwd"], "/")
+            args = command[len(expected) :]
+            calls.append(tuple(args[:2]))
+            payload = None
+            if args[:2] == ["container", "inspect"]:
+                payload = [
+                    {
+                        "Id": CONTAINER,
+                        "State": {
+                            "Running": running,
+                            "Status": "running" if running else "exited",
+                            "Pid": 42 if running else 0,
+                        },
+                        "Mounts": [{}, {}],
+                        "Config": {"Labels": {box.LABEL: data["id"]}},
+                    }
+                ]
+            elif args[:2] == ["volume", "inspect"]:
+                payload = [
+                    {
+                        "Name": VOLUME,
+                        "Mountpoint": "/fixture/home",
+                        "Driver": "local",
+                        "Labels": {box.LABEL: data["id"]},
+                    }
+                ]
+            elif args[0] == "start":
+                running = True
+            elif args[0] == "stop":
+                running = False
+            elif args[:2] == ["exec", "-i"]:
+                self.assertEqual(options["env"], {**env, "OPENCODE_PASSWORD": "fake"})
+            if args[:2] != ["exec", "-i"]:
+                self.assertEqual(options["env"], env)
+            if payload is not None:
+                options["stdout"].write(json.dumps(payload).encode())
+            return subprocess.CompletedProcess(command, 0)
+
+        def admitted(command, gate, **options):
+            with gate():
+                return invoke(command, **options)
+
+        def tab_probe(box, data, *, connection, engine_env):
+            self.assertIsNone(guard.current())
+            self.assertIs(guard.reviewed_engine(), engine)
+            command = workspace_service.client_command(
+                box, data, connection, ["python3", "-c", "pass"], engine_env=engine_env
+            )
+            box.run(command, capture=True, private=True)
+            return native_tabs.Snapshot("missing")
+
+        with (
+            self.synthetic_admission(version="2.4.1", mock_inspect=False),
+            patch.object(guard, "_candidate_digest", return_value=DIGEST),
+            patch.object(migration, "engine_environment") as rediscover,
+            patch.object(migration, "accept_graceful", return_value=token) as accept,
+            patch.object(migration, "consent") as old_prompt,
+            patch.object(migration, "convert", side_effect=convert),
+            patch.object(box, "find_workspace", return_value=(self.path, data)),
+            patch.object(box.workspace_identity, "same_project", return_value=True),
+            patch.object(
+                guard.history_recovery,
+                "passive_workspace_mounts",
+                return_value=("project", "workdir", "/fixture/home", "home"),
+            ),
+            patch.object(box, "check_resource_controllers"),
+            patch.object(subprocess, "run", side_effect=invoke),
+            patch.object(guard.history_recovery, "run_admitted", side_effect=admitted),
+            patch.object(native_tabs, "AUTO_RESUME_RELEASES", {"2.4.1"}),
+            patch.object(native_tabs, "inspect", side_effect=tab_probe),
+            patch.object(workspace_service, "tab_inventory", return_value=[]),
+            patch.object(
+                workspace_service,
+                "socket_path",
+                return_value=self.root / "control.sock",
+            ),
+        ):
+            with guard.admit(
+                box,
+                self.path,
+                data,
+                self.args(),
+                None,
+                prepare_replacement=unlock,
+                engine_env=env,
+                studio_review=review,
+            ) as admission:
+                self.assertEqual(admission.record.container, CONTAINER)
+                self.assertEqual(admission.engine_env, env)
+                self.assertNotIn(migration.RETIRE, data)
+                admission.begin(box, data)
+                admission.start(box, data)
+                admission.ready(box, data)
+                admission.launching = False
+                owner = workspace_service.Owner(box, self.path, data)
+                owner._engine_env = env
+                owner._reviewed_engine = admission.owning_engine
+                owner.connection = {
+                    "_runtime_container": CONTAINER,
+                    "_runtime_digest": DIGEST,
+                    "password": "fake",
+                }
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    worker.submit(owner.default_session).result(timeout=2)
+                box.stop_container(data)
+                old_graph = roots[0][0]
+                old_graph.rename(old_graph.with_name("former-graph"))
+                old_graph.mkdir()
+                with self.assertRaisesRegex(
+                    box.BoxError, "executable or store changed"
+                ):
+                    box.podman("container", "inspect", CONTAINER)
+            accept.assert_called_once_with(review)
+            old_prompt.assert_not_called()
+            rediscover.assert_not_called()
+        self.assertEqual(order, ["validated credentials", "shared converter"])
+        self.assertIn(("volume", "inspect"), calls)
+        self.assertIn(("start", CONTAINER), calls)
+        self.assertIn(("exec", "--workdir"), calls)
+        self.assertIn(("exec", "-i"), calls)
+        self.assertEqual(calls[-1], ("stop", "--time"))
+        self.assertIsNone(guard.reviewed_engine())
 
     def test_resource_refusals_identify_the_specific_fix_before_engine_access(self):
         cases = (
@@ -683,6 +857,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
 
     def test_v2_staged_stop_does_not_dispatch_without_admission(self):
         data = {**self.data, guard.entrypoint_migration.RETIRE: {}}
+        box.atomic_json(self.path, data)
         with (
             patch.object(box, "find_workspace", return_value=(self.path, data)),
             patch.object(guard, "load", return_value=None),
@@ -699,6 +874,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
 
     def test_v2_staged_stop_does_not_repeat_when_uncertainty_remains(self):
         data = {**self.data, guard.entrypoint_migration.RETIRE: {}}
+        box.atomic_json(self.path, data)
         workspace_control.capture(self.path)
         workspace_control.mark_uncertain(self.path)
         with (
@@ -736,6 +912,21 @@ class RuntimeSafeguardTests(unittest.TestCase):
                 box._stop_v2(self.path, self.data)
             for operation in (backend, load, engine):
                 operation.assert_not_called()
+
+    def test_explicit_stop_survives_equal_registration_replacement(self):
+        baseline = workspace_control.capture(self.path)
+        with (
+            patch.object(box, "find_workspace", return_value=(self.path, self.data)),
+            patch.object(
+                box,
+                "check_backend",
+                side_effect=lambda: box.atomic_json(self.path, self.data),
+            ),
+            patch.object(box, "stop_container") as stop,
+        ):
+            self.assertEqual(box.main(["stop", "--workspace", self.data["id"]]), 0)
+        self.assertFalse(workspace_control.unchanged(self.path, baseline))
+        stop.assert_called_once_with(self.data, timeout=30)
 
     def test_v2_guard_binding_changes_do_not_use_the_ordinary_stop_path(self):
         sidecar = self.path.with_name("native-runtime-guard.json")
@@ -803,6 +994,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
                 "volume": [1, 2],
             },
         }
+        box.atomic_json(self.path, data)
         token = workspace_control.capture(self.path)
         with (
             patch.object(box, "find_workspace", return_value=(self.path, data)),
@@ -1025,6 +1217,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
     def test_ordinary_start_with_new_runtime_does_not_enroll_or_require_probe(self):
         for devices in ([], ["/dev/kvm:rw"], ["/dev/accel/accel0"]):
             data = {**self.data, "devices": devices}
+            box.atomic_json(self.path, data)
             with (
                 self.subTest(devices=devices),
                 patch.object(box, "check_backend"),

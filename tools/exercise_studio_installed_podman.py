@@ -1,0 +1,1591 @@
+#!/usr/bin/env python3
+"""Installed Studio exercise: frozen handoff and private empty-store boundary.
+
+Run only as the external batch runner's child. The live case drivers are not
+yet enabled. An admitted handoff by itself is always INCOMPLETE.
+"""
+
+import argparse
+from contextlib import contextmanager, nullcontext
+import fcntl
+import hashlib
+from importlib import import_module
+from importlib.machinery import (
+    EXTENSION_SUFFIXES,
+    SOURCE_SUFFIXES,
+    BuiltinImporter,
+    ExtensionFileLoader,
+    FileFinder,
+    FrozenImporter,
+    ModuleSpec,
+    SourceFileLoader,
+)
+import json
+import os
+from pathlib import Path
+import pty
+import pwd
+import re
+import resource
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+from types import ModuleType, SimpleNamespace
+
+
+_MIB = 1024**2
+_COMMIT = re.compile(r"[a-f0-9]{40}")
+_RUNNER = "tools/run_studio_external_acceptance.py"
+_EXERCISE = "tools/exercise_studio_installed_podman.py"
+_FIXTURE_PACKAGE = "_installed_studio_fixture"
+_FOREGROUND_CONTROLS = _FIXTURE_PACKAGE + ".foreground_controls"
+_FOREGROUND_CASE = _FIXTURE_PACKAGE + ".foreground_case"
+_BROWSERS = ("brave", "firefox")
+_COMPANIONS = (
+    "preflight_web_studio_guest_podman.py",
+    "test_session_sync_podman.py",
+    "studio_external_acceptance_contract.py",
+    "check_security_scan.py",
+)
+_STORE_DONORS = (
+    "test_v2_podman.py",
+    "native_host_profile.py",
+    "test_global_vault_podman.py",
+)
+_BLOCKERS = (
+    "stock-graphical-trusted-input-adapter-unavailable",
+    "installed-foreground-caller-unavailable",
+    "production-provider-admission-unavailable",
+    "terminal-host-lease-and-native-retirement-unavailable",
+    "storage-removal-executor-unavailable",
+    "live-case-drivers-unavailable",
+)
+_WORKSPACE_ONLY_COMMON_BLOCKERS = (
+    "stock-graphical-trusted-input-adapter-unavailable",
+    "installed-foreground-caller-unavailable",
+    "production-provider-admission-unavailable",
+    "terminal-single-attachment-owner-close-unavailable",
+)
+_WORKSPACE_ONLY_ARCHIVE_BLOCKERS = (
+    "workspace-only-archive-writers-unavailable",
+    "live-case-drivers-unavailable",
+)
+_WORKSPACE_ONLY_BLOCKERS = (
+    *_WORKSPACE_ONLY_COMMON_BLOCKERS,
+    "stopped-session-restore-writer-unavailable",
+    *_WORKSPACE_ONLY_ARCHIVE_BLOCKERS,
+)
+_WORKSPACE_ONLY_V2_BLOCKERS = (
+    *_WORKSPACE_ONLY_COMMON_BLOCKERS,
+    "session-merge-no-effect-trials-unavailable",
+    "conversion-registry-egress-proof-unavailable",
+    *_WORKSPACE_ONLY_ARCHIVE_BLOCKERS,
+)
+_admitted_handoff = None
+
+# The only code run before examining the inherited permission. It is an inline
+# stdlib-only program, so there is no mutable child-script path to execute.
+_FOREGROUND_BOOTSTRAP = """\
+import hashlib
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import struct
+import sys
+from time import monotonic_ns
+from types import ModuleType
+
+PIN_SIZE = 196
+PLAN_SIZE = struct.calcsize("!BQ32s")
+CASE_MAX = 16384
+CRED_SIZE = struct.calcsize("=iII")
+LOAN_SIZE = struct.calcsize("=3i")
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+def command(proc):
+    with (proc / "cmdline").open("rb") as stream:
+        raw = stream.read(16385)
+    require(len(raw) <= 16384 and raw.endswith(b"\\0"))
+    return [os.fsdecode(arg) for arg in raw[:-1].split(b"\\0")]
+
+def packet(wire, loans):
+    data, controls, flags, _ = wire.recvmsg(
+        PIN_SIZE + PLAN_SIZE + CASE_MAX,
+        socket.CMSG_SPACE(CRED_SIZE) + socket.CMSG_SPACE(LOAN_SIZE),
+        socket.MSG_CMSG_CLOEXEC,
+    )
+    credentials = []
+    rights = 0
+    for level, kind, value in controls:
+        if (level, kind) != (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            credentials.append((level, kind, value))
+            continue
+        rights += 1
+        loans.extend(fd for (fd,) in struct.iter_unpack("=i", value))
+    require(rights <= 1 and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+    return data, credentials
+
+def verify_loans(loans, wire, credentials):
+    info = os.fstat(wire.fileno())
+    seen = {(info.st_dev, info.st_ino)}
+    for fd in loans:
+        info = os.fstat(fd)
+        key = info.st_dev, info.st_ino
+        require(fd >= 3 and not os.get_inheritable(fd) and key not in seen
+                and stat.S_ISSOCK(info.st_mode))
+        seen.add(key)
+        with socket.socket(fileno=os.dup(fd)) as loan:
+            require(loan.family == socket.AF_UNIX and loan.type == socket.SOCK_SEQPACKET
+                    and loan.getsockname() == loan.getpeername() == ""
+                    and loan.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+                    and loan.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CRED_SIZE)
+                        == credentials)
+
+def stamp(info):
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+            info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+def bootstrap(loans):
+    require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+    require(os.getuid() == os.geteuid() and os.getgid() == os.getegid())
+    fd = int(sys.argv[1])
+    require(3 <= fd and os.get_inheritable(fd))
+    os.set_inheritable(fd, False)
+    parent = os.getppid()
+    require(parent > 1)
+    peer = Path("/proc") / str(parent)
+    credentials = struct.pack("=iII", parent, os.getuid(), os.getgid())
+    with socket.socket(fileno=fd) as wire:
+        require(wire.family == socket.AF_UNIX and wire.type == socket.SOCK_SEQPACKET
+                and wire.getsockname() == wire.getpeername() == ""
+                and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+                and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CRED_SIZE)
+                    == credentials)
+        batch = Path.cwd()
+        exercise = batch / "inputs/exercise.py"
+        python = batch / "installation/bin/python"
+        cmd = command(peer)
+        require(len(cmd) > 5 and cmd[1:5] == ["-I", "-S", "-B", str(exercise)]
+                and Path(sys.executable) == python and sys.orig_argv[0] == str(python)
+                and os.path.samefile(peer / "cwd", batch)
+                and os.path.samefile(peer / "exe", "/proc/self/exe")
+                and os.path.samefile(python, "/proc/self/exe"))
+        wire.settimeout(6)
+        require(wire.send(b"OSFR") == 4)
+        data, controls = packet(wire, loans)
+        require(controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
+                and re.fullmatch(rb"OSF[12][a-f0-9]{192}", data[:PIN_SIZE]))
+        frame = data[PIN_SIZE:PIN_SIZE + PLAN_SIZE]
+        case_plan = data[PIN_SIZE + PLAN_SIZE:]
+        if data[:4] == b"OSF1":
+            require(not (frame or case_plan or loans))
+        else:
+            require(len(frame) == PLAN_SIZE)
+            role, expires, _ = struct.unpack("!BQ32s", frame)
+            now = monotonic_ns()
+            require(role in (1, 2) and len(loans) == (3 if role == 1 else 2)
+                    and now < expires <= now + 600_000_000_000)
+            verify_loans(loans, wire, credentials)
+        count = len(loans)
+        require(packet(wire, loans) == (b"", []) and len(loans) == count
+                and os.getppid() == parent)
+    exercise_sha, runner_sha, receipt_sha = (
+        data[offset:offset + 64].decode("ascii") for offset in (4, 68, 132)
+    )
+    require(exercise.resolve(strict=True) == exercise)
+    with os.fdopen(os.open(exercise, os.O_RDONLY | os.O_NOFOLLOW
+                           | os.O_CLOEXEC | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) in (0o400, 0o500)
+                and info.st_nlink == 1 and 0 < info.st_size <= 1048576)
+        code = stream.read(info.st_size + 1)
+        require(len(code) == info.st_size
+                and stamp(info) == stamp(os.fstat(stream.fileno())) == stamp(exercise.lstat())
+                and hashlib.sha256(code).hexdigest() == exercise_sha
+                and os.getppid() == parent and command(peer) == cmd)
+    module = ModuleType("_installed_studio_child")
+    module.__file__ = str(exercise)
+    exec(compile(code, str(exercise), "exec"), vars(module))
+    if frame:
+        module._installed_child(
+            parent, cmd, exercise_sha, runner_sha, receipt_sha, frame=frame, loans=loans,
+            case_plan=case_plan,
+        )
+    else:
+        module._installed_child(parent, cmd, exercise_sha, runner_sha, receipt_sha)
+
+loans = []
+try:
+    bootstrap(loans)
+except (Exception, KeyboardInterrupt):
+    sys.exit(1)
+finally:
+    for fd in loans:
+        os.close(fd)
+"""
+
+
+class LiveDriversUnavailable(Exception):
+    """No reviewed adapter and production case drivers are wired yet."""
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("Unverified installed Studio handoff.")
+
+
+def canonical(path):
+    require(path.is_absolute() and path.resolve(strict=True) == path)
+    return path
+
+
+def private(path, *, directory=False, read_only=False):
+    info = canonical(path).lstat()
+    require(
+        info.st_uid == os.getuid()
+        and not info.st_mode & 0o7077
+        and (not read_only or stat.S_IMODE(info.st_mode) in (0o400, 0o500))
+        and (
+            stat.S_ISDIR(info.st_mode)
+            if directory
+            else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        )
+    )
+    return info
+
+
+def host_identity():
+    # Do this before reading a receipt or importing code from either checkout.
+    require(
+        sys.platform == "linux"
+        and os.uname().machine == "x86_64"
+        and os.getuid() == os.geteuid() != 0
+        and os.getgid() == os.getegid()
+        and os.environ.get("OC_BOX_CONTAINER") != "1"
+        and "container" not in os.environ
+        and not any(os.path.lexists(p) for p in ("/.dockerenv", "/run/.containerenv"))
+        and sys.flags.isolated
+        and sys.flags.no_site
+        and sys.dont_write_bytecode
+        and os.getsid(0) == os.getpid()
+    )
+
+
+def host_process():
+    host_identity()
+    null = os.stat("/dev/null")
+    require(
+        all(
+            stat.S_ISCHR(info.st_mode) and info.st_rdev == null.st_rdev
+            for info in (os.fstat(fd) for fd in (0, 1, 2))
+        )
+    )
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.umask(0o077)
+
+
+def process_command(pid):
+    with (Path("/proc") / str(pid) / "cmdline").open("rb") as stream:
+        raw = stream.read(16 * 1024 + 1)
+    require(len(raw) <= 16 * 1024 and raw.endswith(b"\0"))
+    return [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
+
+
+def process_parent(pid):
+    with (Path("/proc") / str(pid) / "status").open("rb") as stream:
+        raw = stream.read(16 * 1024 + 1)
+    match = re.search(rb"^PPid:\t([0-9]{1,10})$", raw, re.MULTILINE)
+    require(len(raw) <= 16 * 1024 and match is not None)
+    return int(match[1])
+
+
+def parent_options(runner_path, *, exercise=None):
+    """Bind the receipt to the documented live runner, not a standalone CLI."""
+
+    def current():
+        return os.getppid() if exercise is None else process_parent(exercise)
+
+    pid = current()
+    peer = Path("/proc") / str(pid)
+    require(
+        peer.stat().st_uid == os.getuid()
+        and (peer / "exe").resolve(strict=True)
+        == Path(sys.executable).resolve(strict=True)
+    )
+    command = process_command(pid)
+    require(command[1:5] == ["-I", "-S", "-B", str(runner_path)] and current() == pid)
+    confirms = {"--confirm-disposable-host", "--confirm-frozen-candidate"}
+    opts = {}
+    args = iter(command[5:])
+    for name in args:
+        require(re.fullmatch(r"--[a-z][a-z0-9-]*", name) and name not in opts)
+        opts[name] = True if name in confirms else next(args)
+    require(confirms <= opts.keys())
+    return pid, opts
+
+
+def bootstrap_runner(path, commit, *, expected=None):
+    """Load verified Git bytes, with no checkout on sys.path."""
+    require(_COMMIT.fullmatch(commit))
+    data = subprocess.run(
+        [
+            "/usr/bin/git",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            path.parents[1],
+            "show",
+            f"{commit}:{_RUNNER}",
+        ],
+        env={
+            "PATH": os.defpath,
+            "LC_ALL": "C.UTF-8",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_OPTIONAL_LOCKS": "0",
+        },
+        cwd="/",
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=True,
+    ).stdout
+    require(0 < len(data) <= _MIB)
+    digest = hashlib.sha256(data).hexdigest()
+    require(expected is None or digest == expected)
+    if expected is not None:
+        # The foreground child starts no runner code before checking its pin.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as stream:
+            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
+            original = stream.read(_MIB + 1)
+        require(data == original)
+    runner = ModuleType("_installed_studio_runner")
+    runner.__file__ = str(path)
+    exec(compile(data, str(path), "exec"), runner.__dict__)
+    runner.read_pin(path, maximum=_MIB, expected=digest)
+    return runner, digest
+
+
+def disk_mount(path):
+    """Require local block-backed fixture storage, not a volatile/overlay path."""
+
+    def unescape(value):
+        return re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), value)
+
+    with Path("/proc/self/mountinfo").open("rb") as stream:
+        data = stream.read(_MIB + 1)
+    require(len(data) <= _MIB)
+    parts = [
+        (line.split(), rest.split())
+        for line, rest in (record.split(b" - ", 1) for record in data.splitlines())
+    ]
+    matches = [
+        (len(where.parts), attrs[0], attrs[2], fs[0], unescape(fs[1]))
+        for attrs, fs in parts
+        if path.is_relative_to(where := Path(os.fsdecode(unescape(attrs[4]))))
+    ]
+    depth, mount_id, dev, kind, device = max(matches)
+    require(
+        sum(row[0] == depth for row in matches) == 1
+        and kind in (b"btrfs", b"ext4", b"xfs")
+        and device.startswith(b"/dev/")
+        and stat.S_ISBLK(os.stat(device).st_mode)
+    )
+    info = path.stat()
+    require(dev == f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}".encode())
+    return mount_id
+
+
+def admit_placement(args, runner, prerequisite, history, opts):
+    prerequisite._host_guard()
+    for flag, exit_code in (("--container", 1), ("--vm", 0)):
+        probe = subprocess.run(
+            ["/usr/bin/systemd-detect-virt", flag, "--quiet"],
+            env=runner._ENV,
+            cwd="/",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=10,
+        )
+        require(probe.returncode == exit_code)
+    parent = prerequisite._private_parent(
+        history, Path(opts["--work-dir"]), args.source, args.runner
+    )
+    account = pwd.getpwuid(os.getuid())
+    batch = args.batch
+    require(
+        batch.parent == parent
+        and re.fullmatch(r"studio-external-[a-z0-9_]{8}", batch.name)
+        and not any(c in str(batch) for c in " \t,:\\\n\r")
+        and batch == Path.cwd()
+        and not parent.is_relative_to(Path(account.pw_dir).resolve())
+        and not any(
+            checkout.is_relative_to(parent) or parent.is_relative_to(checkout)
+            for checkout in (args.source, args.runner)
+        )
+    )
+    private(batch, directory=True)
+    mount = disk_mount(batch)
+    home, inputs, dist, install = (
+        batch / name for name in ("home", "inputs", "dist", "installation")
+    )
+    env = {
+        **runner._ENV,
+        "HOME": str(home),
+        "TMPDIR": str(batch),
+        "PIP_CONFIG_FILE": "/dev/null",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "USER": account.pw_name,
+        "LOGNAME": account.pw_name,
+    }
+    for key in ("CONFIG", "DATA", "CACHE", "STATE"):
+        directory = home / key.lower()
+        private(directory, directory=True)
+        env[f"XDG_{key}_HOME"] = str(directory)
+    require(os.environ == env)
+    for directory in (
+        home,
+        inputs,
+        dist,
+        install,
+        args.fixture_dir,
+        inputs / "provider-fixtures",
+    ):
+        private(directory, directory=True)
+        require(disk_mount(directory) == mount)
+    require(
+        args.admission == batch / "admission.json"
+        and args.fixture_dir == inputs / "live-fixtures"
+        and args.oc_box == install / "bin/oc-box"
+        and args.opencode_v2 == inputs / "opencode"
+        and args.image_archive == inputs / "image.archive"
+        and Path(__file__) == inputs / "exercise.py"
+    )
+    return mount
+
+
+def admission(args, runner, contract, opts, runner_pins, *, profile=None):
+    private(args.admission, read_only=True)
+    digest, receipt = runner.checked_json(
+        contract, args.admission, maximum=runner._ADMISSION_MAX
+    )
+    expected_hashes = {
+        "exercise_sha256": "--expect-exercise-sha256",
+        "manager_oracle_sha256": "--expect-manager-oracle-sha256",
+        "image_archive_sha256": "--expect-image-sha256",
+        **{
+            name + "_sha256": "--expect-" + name.replace("_", "-") + "-sha256"
+            for name in ("wheel", "sdist", "test_deps", "security")
+        },
+    }
+    workspace_v2 = profile == contract.WORKSPACE_ONLY_V2_PROFILE
+    require(
+        (args.preflight_image_archive is not None) == workspace_v2
+        and ("--preflight-image-archive" in opts) == workspace_v2
+        and ("--expect-preflight-image-sha256" in opts) == workspace_v2
+    )
+    if workspace_v2:
+        require(
+            args.preflight_image_archive
+            == args.batch / "inputs/preflight-image.archive"
+        )
+        expected_hashes[contract.PREFLIGHT_IMAGE_PIN] = (
+            "--expect-preflight-image-sha256"
+        )
+    if profile is not None:
+        contract.require_workspace_only_handoff(receipt, profile=profile)
+    else:
+        require(
+            type(receipt) is dict
+            and receipt.keys() == contract.HANDOFF_FIELDS
+            and receipt["format"] == runner._FORMAT
+            and receipt["scope"] == "admission-only"
+            and receipt["external_acceptance_established"] is False
+            and receipt["browser_order"] == list(_BROWSERS)
+        )
+    require(
+        receipt["runner"]
+        == {"commit": opts["--expect-runner-commit"], "sha256": runner_pins}
+        and all(
+            runner._SHA.fullmatch(receipt[key]) and receipt[key] == opts[option]
+            for key, option in expected_hashes.items()
+        )
+        and all(
+            runner._SHA.fullmatch(receipt[key])
+            for key in (
+                "launcher_sha256",
+                "retained_wrapper_sha256",
+                "native_sha256",
+                "podman_executable_sha256",
+            )
+        )
+    )
+    return digest, receipt
+
+
+def installed_site(batch):
+    return (
+        batch
+        / f"installation/lib/python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+
+
+def installed_identity(args, runner, source_git, identity, receipt, contract):
+    public = identity["version"].split("+", 1)[0]
+    dist = args.batch / "dist"
+    wheel = dist / f"oc_box-{public}-py3-none-any.whl"
+    sdist = dist / f"oc_box-{public}.tar.gz"
+    for path, key, limit in ((wheel, "wheel", 48 * _MIB), (sdist, "sdist", 64 * _MIB)):
+        private(path, read_only=True)
+        runner.read_pin(path, maximum=limit, expected=receipt[key + "_sha256"])
+    package, data = runner.wheel_members(wheel, identity, source_git)
+    require(
+        package == receipt["installation_package_sha256"]
+        and data == receipt["installation_data_sha256"]
+        and package.get("web_studio_installed.py") == receipt["retained_wrapper_sha256"]
+    )
+    runner.read_pin(wheel, maximum=48 * _MIB, expected=receipt["wheel_sha256"])
+
+    venv = args.batch / "installation"
+    python = venv / "bin/python"
+    private(python.parent, directory=True)
+    require(python.resolve(strict=True) == Path(sys.executable).resolve(strict=True))
+    cfg = venv / "pyvenv.cfg"
+    private(cfg)
+    _, raw = runner.read_pin(cfg, maximum=8192, read=True)
+    values = [
+        value.strip().lower()
+        for line in raw.splitlines()
+        for key, sep, value in (line.partition(b"="),)
+        if sep and key.strip().lower() == b"include-system-site-packages"
+    ]
+    require(values == [b"false"])
+    site = installed_site(args.batch)
+    private(site, directory=True)
+    for member in site.iterdir():
+        require(
+            not member.is_symlink()
+            and not member.name.startswith(
+                ("__editable__", "sitecustomize", "usercustomize")
+            )
+            and not member.name.endswith(".egg-link")
+        )
+        if member.name.endswith(".pth"):
+            # The standard ensurepip/setuptools shim is not an editable
+            # redirect. Refuse all other injected Python startup hooks.
+            require(member.name == "distutils-precedence.pth")
+            _, shim = runner.read_pin(member, maximum=1024, read=True)
+            require(
+                shim == b"import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = "
+                b"os.environ.get(var, 'local') == 'local'; "
+                b"enabled and __import__('_distutils_hack').add_shim();\n"
+            )
+    require(
+        not any(
+            p.name.startswith(("oc_box", "sitecustomize", "usercustomize"))
+            for p in python.parent.iterdir()
+        )
+    )
+    root = site / "oc_box"
+    private(root, directory=True)
+    actual = set()
+    for member in root.rglob("*"):
+        info = member.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            private(member, directory=True)
+            continue
+        private(member)
+        relative = member.relative_to(root).as_posix()
+        require(relative in package)
+        runner.read_pin(member, maximum=48 * _MIB, expected=package[relative])
+        actual.add(relative)
+    require(actual == package.keys())
+    for name, sha in data.items():
+        path = venv / name
+        private(path)
+        runner.read_pin(path, maximum=6 * _MIB, expected=sha)
+    private(args.oc_box)
+    _, launcher = runner.read_pin(
+        args.oc_box, maximum=8192, expected=receipt["launcher_sha256"], read=True
+    )
+    require(
+        launcher.startswith(b"#!" + os.fsencode(python) + b"\n")
+        and os.access(args.oc_box, os.X_OK)
+    )
+    if receipt.get("profile") == contract.WORKSPACE_ONLY_V2_PROFILE:
+        _, _, dependencies = runner.viewport_dependencies(
+            contract, args.batch, receipt["test_deps_sha256"]
+        )
+        require(dependencies == receipt[contract.VIEWPORT_DEPENDENCY_PINS])
+        runner.verify_viewport_install(site, dependencies)
+    return site
+
+
+def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
+    engine = prerequisite._system_podman()
+    require(engine == args.podman)
+    runner.system_elf(engine, receipt["podman_executable_sha256"])
+    private(args.opencode_v2, read_only=True)
+    require(prerequisite._native_digest(args.opencode_v2) == receipt["native_sha256"])
+    private(args.image_archive, read_only=True)
+    runner.read_pin(
+        args.image_archive,
+        maximum=4096 * _MIB,
+        expected=receipt["image_archive_sha256"],
+    )
+    if args.preflight_image_archive is not None:
+        private(args.preflight_image_archive, read_only=True)
+        runner.read_pin(
+            args.preflight_image_archive,
+            maximum=4096 * _MIB,
+            expected=receipt["preflight_image_archive_sha256"],
+        )
+    exercise = Path(__file__)
+    private(exercise, read_only=True)
+    runner.read_pin(exercise, maximum=_MIB, expected=receipt["exercise_sha256"])
+    runner.source_file(
+        source_git, args.source, _EXERCISE, expected=receipt["exercise_sha256"]
+    )
+    fixtures = receipt["exercise_fixtures_sha256"]
+    require(type(fixtures) is dict and len(fixtures) <= 64)
+    tracked = source_git(
+        "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", runner._FIXTURES
+    ).split(b"\0")
+    require(
+        {record.decode("ascii") for record in tracked if record}
+        == {f"{runner._FIXTURES}/{name}" for name in fixtures}
+        and {path.name for path in args.fixture_dir.iterdir()} == fixtures.keys()
+    )
+    for name, digest in fixtures.items():
+        require(
+            re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,100}", name)
+            and name not in runner._PROVIDER_DONORS
+            and type(digest) is str
+            and runner._SHA.fullmatch(digest)
+        )
+        path = args.fixture_dir / name
+        private(path, read_only=True)
+        runner.read_pin(path, maximum=_MIB, expected=digest)
+        runner.source_file(
+            source_git, args.source, f"{runner._FIXTURES}/{name}", expected=digest
+        )
+    runner.check_provider_inputs(
+        source_git,
+        args.source,
+        args.batch / "inputs/provider-fixtures",
+        receipt["exercise_provider_donors_sha256"],
+    )
+
+    require(
+        type(receipt["browsers"]) is dict
+        and receipt["browsers"].keys() == set(_BROWSERS)
+    )
+    browser_ids = set()
+    for name in _BROWSERS:
+        path = getattr(args, name)
+        row = receipt["browsers"][name]
+        require(
+            Path(opts["--" + name]) == path
+            and type(row) is dict
+            and row.keys() == {"version", "executable_sha256"}
+            and row["executable_sha256"] == opts[f"--expect-{name}-sha256"]
+        )
+        prefix, suffix = {
+            "brave": ("Brave Browser", r"(?: Chromium: [0-9]+(?:\.[0-9]+){1,4})?"),
+            "firefox": ("Mozilla Firefox", r"(?:esr)?"),
+        }[name]
+        require(
+            re.fullmatch(rf"{prefix} [0-9]+(?:\.[0-9]+){{1,4}}{suffix}", row["version"])
+        )
+        runner.system_elf(path, row["executable_sha256"])
+        info = path.stat()
+        browser_ids.add((info.st_dev, info.st_ino))
+    require(len(browser_ids) == len(_BROWSERS))
+
+
+class _FixtureImports:
+    """Resolve reviewed Python bytes without using a checkout or venv search path."""
+
+    def __init__(self, handoff, stdlib):
+        self.handoff = handoff
+        self.runner, self.stdlib = handoff.runner, stdlib
+        self.standard_paths = (stdlib, canonical(stdlib / "lib-dynload"))
+        self._standard_finders = {}
+        self.members = {}
+        self.providers = frozenset(
+            Path(name).stem for name in self.runner._PROVIDER_DONORS
+        )
+        self.fixtures = set()
+        receipt, args = handoff.receipt, handoff.args
+
+        def add(name, path, digest, *, package=False, installed=False):
+            require(name not in self.members and self.runner._SHA.fullmatch(digest))
+            self.members[name] = (path, digest, package, installed)
+
+        donors = receipt["exercise_provider_donors_sha256"]
+        require(donors.keys() == set(self.runner._PROVIDER_DONORS))
+        for name, digest in donors.items():
+            add(Path(name).stem, args.batch / "inputs/provider-fixtures" / name, digest)
+        for name, digest in receipt["exercise_fixtures_sha256"].items():
+            source = Path(name)
+            if source.suffix != ".py":
+                continue
+            require(source.stem.isidentifier() and source.stem != "__init__")
+            full = _FIXTURE_PACKAGE + "." + source.stem
+            add(full, args.fixture_dir / name, digest)
+            self.fixtures.add(full)
+        root = handoff.site / "oc_box"
+        for name, digest in receipt["installation_package_sha256"].items():
+            source = Path(name)
+            if source.suffix != ".py":
+                continue
+            parts = source.with_suffix("").parts
+            if not all(part.isidentifier() for part in parts):
+                continue  # Installed resource, not a Python import name.
+            package = parts[-1] == "__init__"
+            full = ".".join(("oc_box", *(parts[:-1] if package else parts)))
+            add(full, root / source, digest, package=package, installed=True)
+        require("oc_box" in self.members and self.members["oc_box"][2])
+        self.owned_roots = self.providers | {"oc_box", _FIXTURE_PACKAGE}
+        for name, digest in receipt.get("installation_dependencies_sha256", {}).items():
+            source = Path(name)
+            parts = source.with_suffix("").parts
+            package = parts[-1] == "__init__"
+            full = ".".join(parts[:-1] if package else parts)
+            add(full, handoff.site / source, digest, package=package, installed=True)
+            self.owned_roots |= {parts[0]}
+
+    def trusted_stdlib_path(self, value):
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            return False
+        path = Path(value)
+        excluded = {"site-packages", "dist-packages"}
+        resolved = path.resolve(strict=True)
+        return (
+            resolved.is_relative_to(self.stdlib)
+            and not excluded.intersection(path.parts)
+            and not excluded.intersection(resolved.parts)
+        )
+
+    def cached_stdlib(self, name, module):
+        spec = getattr(module, "__spec__", None)
+        if getattr(spec, "origin", None) in (
+            "built-in",
+            "frozen",
+        ) or self.trusted_stdlib_path(getattr(module, "__file__", None)):
+            return True
+        # Older supported CPython exposes these synthetic children of typing.
+        if name in ("typing.io", "typing.re"):
+            parent = sys.modules.get("typing")
+            return (
+                module is not None
+                and parent is not None
+                and vars(parent).get(name.split(".")[1]) is module
+                and self.trusted_stdlib_path(getattr(parent, "__file__", None))
+            )
+        return False
+
+    def find_spec(self, fullname, path=None, target=None):
+        if target is not None:
+            raise ImportError("Reload is unavailable in the installed Studio fixture.")
+        if fullname == _FIXTURE_PACKAGE:
+            return ModuleSpec(fullname, self, is_package=True)
+        if entry := self.members.get(fullname):
+            file, _, package, _ = entry
+            spec = ModuleSpec(fullname, self, origin=str(file), is_package=package)
+            spec.has_location = True
+            return spec
+        if fullname.partition(".")[0] in sys.stdlib_module_names:
+            spec = BuiltinImporter.find_spec(fullname) or FrozenImporter.find_spec(
+                fullname
+            )
+            if spec is not None:
+                return spec
+            for directory in (
+                path if path is not None else map(str, self.standard_paths)
+            ):
+                if not self.trusted_stdlib_path(directory):
+                    break
+                finder = self._standard_finders.get(directory)
+                if finder is None:
+                    finder = self._standard_finders[directory] = FileFinder(
+                        directory,
+                        (ExtensionFileLoader, EXTENSION_SUFFIXES),
+                        (SourceFileLoader, SOURCE_SUFFIXES),
+                    )
+                spec = finder.find_spec(fullname)
+                if spec is not None and self.trusted_stdlib_path(spec.origin):
+                    return spec
+        raise ImportError("Import is not in the installed Studio fixture provenance.")
+
+    def create_module(self, spec):
+        return None  # Let Python register the exact identity before execution.
+
+    def exec_module(self, module):
+        name = module.__name__
+        if name == _FIXTURE_PACKAGE:
+            return  # Synthetic package; no __init__ or ordinary filesystem search.
+        path, digest, _, installed = self.members[name]
+        private(path, read_only=not installed)
+        _, code = self.runner.read_pin(path, maximum=_MIB, expected=digest, read=True)
+        exec(compile(code, str(path), "exec"), module.__dict__)
+
+    def load(self, name):
+        require(sys.meta_path == [self] and name in self.fixtures | self.providers)
+        return import_module(name)
+
+
+@contextmanager
+def fixture_modules(handoff):
+    """Reserve the sealed import lifetime for an admitted process."""
+    require(
+        sys.flags.isolated
+        and sys.flags.no_site
+        and sys.dont_write_bytecode
+        and os.getppid() == handoff.parent
+        and disk_mount(handoff.args.batch) == handoff.mount
+        and handoff.recheck_inputs() == handoff.site
+    )
+    loader = _FixtureImports(handoff, Path(os.__file__).resolve(strict=True).parent)
+    for name, module in tuple(sys.modules.items()):
+        root = name.partition(".")[0]
+        require(root not in loader.owned_roots | {"tools"})
+        if name == "__main__":
+            continue
+        require(loader.cached_stdlib(name, module))
+    previous_path, previous_meta = sys.path[:], sys.meta_path[:]
+    sys.path[:] = list(map(str, loader.standard_paths))
+    sys.meta_path[:] = [loader]
+    try:
+        yield loader.load
+    finally:
+        sys.meta_path[:] = previous_meta
+        sys.path[:] = previous_path
+        for name in tuple(sys.modules):
+            if name.partition(".")[0] in loader.owned_roots:
+                del sys.modules[name]
+
+
+def studio_arguments(workspace, root):
+    require(re.fullmatch(r"[a-f0-9]{32}", workspace))
+    require(re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", root))
+    return ["web", "--studio", "--workspace", workspace, "--session", root]
+
+
+class InstalledForeground:
+    """Hold the exact direct Popen and its private PTY, even on refusal.
+
+    The gated caller owns the PTY and exclusive waits from spawn through real
+    shutdown. Admission loans one descriptor, consumed before installed code
+    loads. It is not a readiness acknowledgement or an exit measurement.
+    """
+
+    def __init__(self, handoff, workspace, root, *, controls=None, case_plan=b""):
+        require(
+            handoff is not None
+            and handoff is _admitted_handoff
+            and threading.current_thread() is threading.main_thread()
+        )
+        require_live_drivers(handoff)
+        require(
+            os.getppid() == handoff.parent
+            and disk_mount(handoff.args.batch) == handoff.mount
+            and handoff.recheck_inputs() == handoff.site
+        )
+        args = handoff.args
+        python = args.oc_box.with_name("python")
+        require(os.path.samefile(python, "/proc/self/exe"))
+        self._parent = os.getpid()
+        self._runner = handoff.parent
+        self._permit = b"OSF1" + "".join(
+            (
+                handoff.receipt["exercise_sha256"],
+                handoff.receipt["runner"]["sha256"][_RUNNER],
+                handoff.receipt_sha,
+            )
+        ).encode("ascii")
+        require(re.fullmatch(rb"OSF1[a-f0-9]{192}", self._permit))
+        arguments = studio_arguments(workspace, root)
+        self._controls = controls
+        self._case_plan = case_plan
+        require(type(case_plan) is bytes and (not case_plan or controls is not None))
+        if controls is not None:
+            require(handoff.profile == "studio-workspace-only-v2")
+            (loader,) = sys.meta_path
+            require(type(loader) is _FixtureImports and loader.handoff is handoff)
+            control_module = loader.load(_FOREGROUND_CONTROLS)
+            require(type(controls) is control_module.ParentForegroundControls)
+            require(len(case_plan) <= control_module._CASE_MAX)
+            controls.reserve(args.expect_commit, handoff.receipt_sha, workspace, root)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        master = None
+        try:
+            with child:
+                parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                child.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                self._command = (
+                    str(python),
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    _FOREGROUND_BOOTSTRAP,
+                    str(child.fileno()),
+                    *arguments,
+                )
+                master, slave = pty.openpty()
+                try:
+                    os.set_blocking(master, False)
+                    termios.tcsetwinsize(slave, (40, 120))
+                    self._process = subprocess.Popen(
+                        self._command,
+                        # The admitted venv's Python aliases this already
+                        # running interpreter. Pin exec against a path swap;
+                        # argv[0] still selects the admitted venv identity.
+                        executable="/proc/self/exe",
+                        cwd=args.batch,
+                        env=dict(os.environ),
+                        stdin=slave,
+                        stdout=slave,
+                        stderr=slave,
+                        start_new_session=True,
+                        pass_fds=(child.fileno(),),
+                    )
+                    self._pid = self._process.pid
+                finally:
+                    os.close(slave)
+        except BaseException:
+            parent.close()
+            if master is not None:
+                os.close(master)
+            raise
+        self.master = master
+        self._permission = parent
+
+    @property
+    def process(self):
+        return self._process
+
+    def authorize(self):
+        """Release one attempt; the Popen and PTY stay with the caller."""
+        require(
+            os.getpid() == self._parent
+            and threading.current_thread() is threading.main_thread()
+            and self._permission.fileno() >= 3
+        )
+        with self._permission as wire:
+            process = self.process
+            require(
+                os.getppid() == self._runner
+                and type(process) is subprocess.Popen
+                and process.pid == self._pid
+                and process.returncode is None
+            )
+            # Popen's exec notification can precede a readable /proc cmdline.
+            # Wait for one credentialed ready frame from the same Python child.
+            credentials = struct.pack("=iII", process.pid, os.getuid(), os.getgid())
+            wire.settimeout(3)
+            ready, ancillary, flags, _ = wire.recvmsg(
+                4, socket.CMSG_SPACE(len(credentials)), socket.MSG_CMSG_CLOEXEC
+            )
+            for level, kind, value in ancillary:
+                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    for (fd,) in struct.iter_unpack("=i", value):
+                        os.close(fd)
+            require(
+                ready == b"OSFR"
+                and ancillary
+                == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
+                and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                and os.getppid() == self._runner
+                and os.waitid(
+                    os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                )
+                is None
+                and tuple(process_command(process.pid)) == self._command
+                and os.path.samefile(f"/proc/{process.pid}/exe", "/proc/self/exe")
+                and os.path.samefile(self._command[0], "/proc/self/exe")
+                and os.getsid(process.pid) == process.pid
+            )
+            wire.settimeout(1)
+            if self._controls is None:
+                require(wire.send(self._permit) == len(self._permit))
+            else:
+                self._controls.grant(
+                    wire, process, self._permit[4:], case_plan=self._case_plan
+                )
+            wire.shutdown(socket.SHUT_WR)
+
+    def refuse(self):
+        """Withhold permission. The caller still owns direct-child cleanup."""
+        self._permission.close()
+
+
+class InstalledSendCase:
+    """One staged case; only Brave can hand history to a second foreground.
+
+    The live driver keeps the staged context until both children are done and
+    owns each returned PTY and exact child, including refused grants and
+    uncertain shutdown. It drives individual Send slots through
+    ``foreground._controls.attempts`` and provides the independent graphical
+    and terminal evidence. ``collect_primary`` owns the Brave primary's reap;
+    no caller may wait on or poll that Popen before collection.
+    """
+
+    def __init__(self, handoff, staged, *, browser, container_id, artifacts, deadline):
+        require(
+            handoff is not None
+            and handoff is _admitted_handoff
+            and threading.current_thread() is threading.main_thread()
+        )
+        require_live_drivers(handoff)
+        (loader,) = sys.meta_path
+        require(
+            handoff.profile == "studio-workspace-only-v2"
+            and type(loader) is _FixtureImports
+            and loader.handoff is handoff
+            and os.getppid() == handoff.parent
+            and re.fullmatch(r"[a-f0-9]{64}", container_id)
+        )
+        fixture = loader.load(_FOREGROUND_CASE)
+        self._control_module = loader.load(_FOREGROUND_CONTROLS)
+        self._plan, self._binding = fixture.claim_stage(
+            handoff, staged, browser=browser, artifacts=artifacts
+        )
+        self._handoff, self._staged, self._fixture = handoff, staged, fixture
+        self._browser, self._deadline = browser, deadline
+        self._workspace = staged._workspace
+        self._owner = os.getpid(), threading.current_thread()
+        scope = self._control_module.release_scope(
+            handoff.args.expect_commit,
+            handoff.receipt_sha,
+            self._workspace,
+            fixture.ROOT,
+            hashlib.sha256(container_id.encode("ascii")).hexdigest(),
+        )
+        self._relay = self._control_module.release.WorkspaceReleaseRelay(
+            scope, deadline=deadline
+        )
+        self._phase = "new"
+        self._plans = {}
+        self.primary = self.repeat = None
+
+    def _owned(self):
+        require(self._owner == (os.getpid(), threading.current_thread()))
+
+    def _advance(self, before, after):
+        self._owned()
+        require(self._phase == before)
+        self._phase = after
+
+    def _spawn(self, role):
+        self._fixture.verify_stage(self._staged, self._binding, deadline=self._deadline)
+        controls = self._plans[role] = self._control_module.ParentForegroundControls(
+            role, self._relay, deadline=self._deadline
+        )
+        return InstalledForeground(
+            self._handoff,
+            self._workspace,
+            self._fixture.ROOT,
+            controls=controls,
+            case_plan=self._plan,
+        )
+
+    def spawn_primary(self):
+        self._advance("new", "primary")
+        self.primary = self._spawn("primary")
+        return self.primary
+
+    def collect_primary(self):
+        require(self._browser == "brave")
+        self._advance("primary", "spent")
+        plan = self._plans["primary"]
+        self._relay.collect(plan.held, chat=plan.attempts[0], original=plan.attempts[1])
+        self._phase = "collected"
+
+    def spawn_repeat(self):
+        self._advance("collected", "repeat")
+        self.repeat = self._spawn("repeat")
+        return self.repeat
+
+    def deliver_repeat(self):
+        self._advance("repeat", "spent")
+        self._relay.deliver(self._plans["repeat"].held)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._owned()
+        self._phase = "spent"
+        for foreground in (self.primary, self.repeat):
+            if foreground is not None:
+                foreground.refuse()
+        for plan in self._plans.values():
+            plan.close()
+        self._relay.close()
+
+
+def _console(launcher, runner, expected, arguments, *, observation=None):
+    """Interpret the original console bytes, with their ordinary Python argv."""
+    private(launcher)
+    _, code = runner.read_pin(launcher, maximum=8192, expected=expected, read=True)
+    require(
+        code.startswith(b"#!" + os.fsencode(sys.executable) + b"\n")
+        and os.access(launcher, os.X_OK)
+        and os.ttyname(0).startswith("/dev/pts/")
+        and all(
+            os.isatty(fd) and os.path.samestat(os.fstat(fd), os.fstat(0))
+            for fd in (1, 2)
+        )
+    )
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    require(os.getpid() == os.getsid(0) == os.getpgrp() == os.tcgetpgrp(0))
+    console = ModuleType("__main__")
+    console.__file__ = str(launcher)
+    sys.modules["__main__"] = console
+    sys.argv[:] = [str(launcher), *arguments]
+    with nullcontext() if observation is None else observation:
+        exec(compile(code, str(launcher), "exec"), vars(console))
+
+
+def _installed_child(
+    parent,
+    parent_command,
+    exercise_sha,
+    runner_sha,
+    receipt_sha,
+    *,
+    frame=None,
+    loans=None,
+    case_plan=b"",
+):
+    """Rebuild the same sealed import scope after consuming parent permission."""
+    host_identity()
+    require(os.getppid() == parent and process_command(parent) == parent_command)
+    require(sys.orig_argv[1:6] == ["-I", "-S", "-B", "-c", _FOREGROUND_BOOTSTRAP])
+    arguments = sys.argv[2:]
+    require(
+        len(arguments) == 6
+        and arguments == studio_arguments(arguments[3], arguments[5])
+    )
+    args = exercise_parser().parse_args(parent_command[5:])
+    require(
+        args.batch == Path.cwd()
+        and args.batch / "inputs/exercise.py" == Path(__file__)
+        and args.oc_box == args.batch / "installation/bin/oc-box"
+        and args.oc_box.with_name("python") == Path(sys.executable)
+        and os.path.samefile(sys.executable, "/proc/self/exe")
+    )
+    handoff, _ = admit_exercise(
+        args,
+        exercise=parent,
+        expected=(exercise_sha, runner_sha, receipt_sha),
+    )
+    with fixture_modules(handoff) as load:
+        require(
+            os.getppid() == parent
+            and process_parent(parent) == handoff.runner_parent
+            and process_command(parent) == parent_command
+            and os.path.samefile(f"/proc/{parent}/exe", "/proc/self/exe")
+            and os.path.samefile(sys.executable, "/proc/self/exe")
+        )
+        if frame is not None:
+            require(handoff.profile == "studio-workspace-only-v2" and case_plan)
+            control_module = load(_FOREGROUND_CONTROLS)
+            with control_module.child_controls(
+                frame,
+                loans,
+                parent=parent,
+                commit=args.expect_commit,
+                admission=receipt_sha,
+                workspace=arguments[3],
+                root=arguments[5],
+            ) as controls:
+                case_module = load(_FOREGROUND_CASE)
+                observation = case_module.observe_console(
+                    handoff,
+                    controls,
+                    case_plan,
+                    workspace=arguments[3],
+                    root=arguments[5],
+                )
+                _console(
+                    args.oc_box,
+                    handoff.runner,
+                    handoff.receipt["launcher_sha256"],
+                    arguments,
+                    observation=observation,
+                )
+            return
+        # A reviewed archive owner uses the original console without a Send
+        # witness. Only launches with Send role loans require a case plan.
+        _console(
+            args.oc_box, handoff.runner, handoff.receipt["launcher_sha256"], arguments
+        )
+
+
+@contextmanager
+def store_donor(handoff):
+    """Use the original Python fixture helpers with the installed wheel only."""
+    runner, args, identity = handoff.runner, handoff.args, handoff.identity
+    require(
+        not any(
+            name == "tools"
+            or name.startswith("tools.")
+            or name == "oc_box"
+            or name.startswith("oc_box.")
+            for name in sys.modules
+        )
+    )
+    previous_path = sys.path[:]
+    previous_cache = sys.pycache_prefix
+    inert = args.batch / "no-donor-import-tree"
+    require(not os.path.lexists(inert))
+    sys.pycache_prefix = str(inert / "cache")
+    sys.path.insert(0, str(handoff.site))  # -S: no .pth, checkout or editable import
+    package = ModuleType("tools")
+    package.__path__ = []  # Only individually loaded, hash-pinned donor modules.
+    sys.modules[package.__name__] = package
+    try:
+        for name in _STORE_DONORS:
+            relative = "tools/" + name
+            _, code = runner.read_pin(
+                canonical(args.source / relative),
+                maximum=_MIB,
+                expected=identity["sha256"][relative],
+                read=True,
+            )
+            module = ModuleType("tools." + Path(name).stem)
+            module.__file__ = str(inert / relative)
+            sys.modules[module.__name__] = module
+            try:
+                # The donors add their inferred checkout paths at import. Their
+                # __file__ here points into a nonexistent, batch-private tree.
+                exec(compile(code, relative, "exec"), module.__dict__)
+            finally:
+                sys.path[:] = [str(handoff.site), *previous_path]
+        require(
+            module.box.PACKAGE == handoff.site / "oc_box"
+            and all(
+                canonical(Path(loaded.__file__)).is_relative_to(handoff.site / "oc_box")
+                for name, loaded in tuple(sys.modules.items())
+                if name == "oc_box" or name.startswith("oc_box.")
+            )
+        )
+        yield module
+    finally:
+        sys.path[:] = previous_path
+        sys.pycache_prefix = previous_cache
+        for name in tuple(sys.modules):
+            if name in ("oc_box", "tools") or name.startswith(("oc_box.", "tools.")):
+                del sys.modules[name]
+
+
+def require_live_drivers(_handoff):
+    # Replace only with exact binding to a reviewed stock graphical adapter
+    # and production case drivers. A fixture manifest or a caller's boolean
+    # cannot authorize provision or grant fallback behavior.
+    raise LiveDriversUnavailable()
+
+
+def prepare_empty_store(handoff):
+    """Reserved for a reviewed live case, after its graphical/owner admission.
+
+    Never reuse a retained store. On refusal retain custody, not automatic
+    cleanup. This helper does not load an image or launch an owner.
+    """
+    require_live_drivers(handoff)
+    runner, args, prerequisite = handoff.runner, handoff.args, handoff.prerequisite
+    prerequisite._host_guard()
+    require(os.getppid() == handoff.parent and disk_mount(args.batch) == handoff.mount)
+    handoff.recheck_inputs()
+    with store_donor(handoff) as donor:
+        root = Path(tempfile.mkdtemp(prefix=donor.PREFIX + "studio-", dir=args.batch))
+        info = private(root, directory=True)
+        require(disk_mount(root) == handoff.mount)
+        donor.prepare_root(root, "tumbleweed", profiled=True)
+        (root / "runtime").mkdir(mode=0o700)
+        donor.prepare_podman_cli(root, args.podman)
+        prerequisite._verify_store(donor, root)
+        env = donor.isolated_env(
+            root, {"XDG_RUNTIME_DIR": str(root / "runtime"), "PATH": os.defpath}
+        )
+        # `_verify_store` checks native info, including the zero container and
+        # image counters. Check external containers and volumes explicitly too.
+        commands = (
+            ("ps", "--all", "--external", "--no-trunc", "--format", "{{.ID}}"),
+            ("volume", "ls", "--format", "{{.Name}}"),
+            ("image", "ls", "--all", "--no-trunc", "--format", "{{.ID}}"),
+        )
+        selector = [args.podman, "--remote=false"]
+        for command in commands:
+            donor.validate_fixture(root)
+            donor.require_runtime_boot(root)
+            require(
+                not runner.command([*selector, *command], env, root, seconds=30).strip()
+            )
+        donor.validate_fixture(root)
+        donor.require_runtime_boot(root)
+        value = json.loads(
+            runner.command(
+                [*selector, "info", "--format", "json"], env, root, seconds=30
+            )
+        )
+        donor.validate_store_info(root, value, root / "temporary")
+        prerequisite._store_empty(value)
+        version = value["version"]["Version"]
+        require(re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", version))
+        donor.validate_fixture(root)
+        donor.require_runtime_boot(root)
+        current = private(root, directory=True)
+        require(
+            (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino)
+            and disk_mount(root) == handoff.mount
+        )
+        paths = {
+            key: value["store"][key] for key in ("graphRoot", "runRoot", "volumePath")
+        }
+        entries = [root, root / "runtime", *(Path(path) for path in paths.values())]
+        stamps = [(entry.stat().st_dev, entry.stat().st_ino) for entry in entries]
+        store_sha = hashlib.sha256(
+            json.dumps([str(root), paths, stamps, version], sort_keys=True).encode()
+            + donor.system_boot_id()
+        ).hexdigest()
+    return root, version, store_sha
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, _message):
+        self.exit(2, "Installed Studio exercise INCOMPLETE: invalid-options\n")
+
+
+def exercise_parser():
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    for name in (
+        "source",
+        "runner",
+        "batch",
+        "admission",
+        "fixture-dir",
+        "oc-box",
+        "opencode-v2",
+        "image-archive",
+        "podman",
+        *_BROWSERS,
+    ):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--preflight-image-archive", type=Path)
+    parser.add_argument("--expect-commit", required=True)
+    return parser
+
+
+def admit_exercise(args, *, exercise=None, expected=None, phase=lambda _: None):
+    """Reconstruct the original runner-bound handoff without importing a checkout."""
+    require((exercise is None) == (expected is None))
+    runner_path = canonical(args.runner / _RUNNER)
+    runner_parent, opts = parent_options(runner_path, exercise=exercise)
+    parent = runner_parent if exercise is None else exercise
+    require(
+        os.getppid() == parent
+        and args.expect_commit == opts["--expect-commit"]
+        and args.source == Path(opts["--source"])
+        and not args.source.is_relative_to(args.runner)
+        and not args.runner.is_relative_to(args.source)
+        and (expected is None or expected[0] == opts["--expect-exercise-sha256"])
+    )
+    phase("runner-pin")
+    commit = opts["--expect-runner-commit"]
+    runner, runner_sha = bootstrap_runner(
+        runner_path, commit, expected=expected[1] if expected is not None else None
+    )
+    runner_git = runner.clean_git(args.runner, commit)
+    pins = {_RUNNER: runner_sha}
+    helpers = []
+    for name in _COMPANIONS:
+        if name == "check_security_scan.py":
+            pins["tools/" + name] = runner.source_file(
+                runner_git, args.runner, "tools/" + name
+            )
+            continue  # The exercise verifies the pin; it never runs the scanner.
+        helper, digest = runner.companion(
+            runner_path.with_name(name), runner_git, args.runner
+        )
+        helpers.append(helper)
+        pins["tools/" + name] = digest
+    prerequisite, history, contract = helpers
+    phase("private-placement")
+    mount = admit_placement(args, runner, prerequisite, history, opts)
+    phase("tracked-acceptance-profile")
+    source_git = runner.clean_git(canonical(args.source), args.expect_commit)
+    profile = runner.source_profile(source_git, contract)
+    phase("admission-pin")
+    receipt_sha, receipt = admission(
+        args, runner, contract, opts, pins, profile=profile
+    )
+    require(expected is None or receipt_sha == expected[2])
+    phase("frozen-source-and-wheel")
+    identity = runner.source_snapshot(
+        history, source_git, args.source, args.expect_commit
+    )
+    channel = "devel" if ".dev0+" in identity["version"] else "stable"
+    require(
+        channel == opts["--expect-channel"]
+        and receipt["source"]
+        == {
+            "commit": args.expect_commit,
+            "version": identity["version"],
+            "release_channel": channel,
+            "dirty": False,
+        }
+    )
+    phase("external-input-pin")
+
+    def recheck_inputs():
+        runner.read_pin(
+            args.admission, maximum=runner._ADMISSION_MAX, expected=receipt_sha
+        )
+        current_git = runner.clean_git(args.source, args.expect_commit)
+        require(
+            runner.source_snapshot(
+                history, current_git, args.source, args.expect_commit
+            )
+            == identity
+        )
+        site = installed_identity(
+            args, runner, current_git, identity, receipt, contract
+        )
+        require(disk_mount(site) == mount)
+        pinned_inputs(args, runner, prerequisite, opts, receipt, current_git)
+        return site
+
+    site = installed_site(args.batch)
+    oracle = None
+    # The foreground's fixture_modules entry runs the same recheck before
+    # loading any installed runtime. The exercise also verifies its oracle.
+    if exercise is None:
+        require(recheck_inputs() == site)
+        oracle, _ = runner.companion(
+            args.source / runner._MANAGER_ORACLE,
+            source_git,
+            args.source,
+            expected=receipt["manager_oracle_sha256"],
+        )
+        if profile:
+            contract.workspace_only_oracle(oracle, profile)
+        else:
+            require(callable(oracle.gaps))
+    require(os.getppid() == parent)
+    return SimpleNamespace(
+        args=args,
+        runner=runner,
+        prerequisite=prerequisite,
+        identity=identity,
+        receipt=receipt,
+        receipt_sha=receipt_sha,
+        site=site,
+        mount=mount,
+        parent=parent,
+        runner_parent=runner_parent,
+        oracle=oracle,
+        profile=profile,
+        recheck_inputs=recheck_inputs,
+    ), contract
+
+
+def main(argv=None):
+    global _admitted_handoff
+    args = exercise_parser().parse_args(argv)
+    phase = "disposable-runner-child"
+
+    def progress(value):
+        nonlocal phase
+        phase = value
+
+    try:
+        host_process()
+        handoff, contract = admit_exercise(args, phase=progress)
+        require(_admitted_handoff is None)
+        # No reviewed graphical adapter or production case driver has been
+        # integrated. Pinning stock browser bytes and having the browser oracle
+        # is NOT adapter verification. Never invoke prepare_empty_store here,
+        # or use a manual verdict, a smoke DOM, or the preflight as live evidence.
+        phase = "live-drivers-unavailable"
+        _admitted_handoff = handoff
+        try:
+            require_live_drivers(handoff)
+        except LiveDriversUnavailable:
+            report_refusal(handoff, contract, handoff.receipt_sha)
+        finally:
+            _admitted_handoff = None
+    except KeyboardInterrupt:
+        phase = "interrupted"
+    except Exception:
+        pass  # Only the closed phase is emitted; no raw paths or diagnostics.
+    print(f"Installed Studio exercise INCOMPLETE: {phase}", file=sys.stderr)
+    return 1
+
+
+def report_refusal(handoff, contract, receipt_sha):
+    args, runner = handoff.args, handoff.runner
+    profile = handoff.profile
+    profile_fields = {"profile": profile} if profile else {}
+    blockers = {
+        None: _BLOCKERS,
+        contract.WORKSPACE_ONLY_PROFILE: _WORKSPACE_ONLY_BLOCKERS,
+        contract.WORKSPACE_ONLY_V2_PROFILE: _WORKSPACE_ONLY_V2_BLOCKERS,
+    }[profile]
+    runner.read_pin(args.admission, maximum=runner._ADMISSION_MAX, expected=receipt_sha)
+    require(os.getppid() == handoff.parent and disk_mount(args.batch) == handoff.mount)
+    live = args.batch / contract.LIVE_REPORT
+    require(
+        not os.path.lexists(live) and not os.path.lexists(args.batch / "result.json")
+    )
+    runner.new_json(
+        args.batch / "exercise-incomplete.json",
+        {
+            "format": "oc-box-installed-studio-exercise-incomplete-v1",
+            **profile_fields,
+            "admission_sha256": receipt_sha,
+            "blockers": list(blockers),
+        },
+    )
+    runner.new_json(
+        live,
+        {
+            "format": (
+                contract.WORKSPACE_ONLY_FORMATS[profile]["observations"]
+                if profile
+                else contract.LIVE_FORMAT
+            ),
+            **profile_fields,
+            "admission_sha256": receipt_sha,
+            # Required schema label, not a claim that browser control was exercised.
+            "browser_control": "stock-graphical-trusted-input",
+            "podman_version": None,
+            "cases": [],
+        },
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
