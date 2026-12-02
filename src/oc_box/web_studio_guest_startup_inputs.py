@@ -4,20 +4,26 @@ These are pre-spawn snapshots in the original prepared guest. They are not an
 effective-config resolver, a filesystem seal, or terminal-create authority.
 """
 
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import json
 import os
+import sqlite3
 import stat
+from time import monotonic
 
 if __package__:
     from . import private_memory
+    from . import web_studio_guest_live_history as history
     from . import web_studio_guest_prepared_profile as prepared
+    from . import web_studio_guest_prepared_work as work
     from . import web_studio_guest_resident_supervisor as resident
     from . import web_studio_guest_static_config as static
 else:
     import private_memory
+    import web_studio_guest_live_history as history
     import web_studio_guest_prepared_profile as prepared
+    import web_studio_guest_prepared_work as work
     import web_studio_guest_resident_supervisor as resident
     import web_studio_guest_static_config as static
 
@@ -60,6 +66,17 @@ _INERT_FIELDS = {
     "warming": False,
 }
 
+# The exact bytes staged by studio_installed_fixture.provider_profile._config,
+# including its synthetic loopback settings and built-in OpenAI-compatible
+# package. Keep the fixture writer as the only generator of the document.
+_SEND_REVIEW = ("ses_managed_guest_fixture", "fixture", "gpt-studio-browser-fixture")
+_SEND_PROFILE_SHA256 = bytes.fromhex(
+    "387e5480922cb1d7e5bf699988e0df2cdd8cee2445d31a3e4312c334b03ae094"
+)
+# Stock 2.4.1 (6f05140), packages/core/src/provider.ts: the exact package specifier
+# selects a compiled-in import before the file/installed-package path.
+_SEND_NATIVE_SHA256 = "ec93043f18f8a6b4d8e71ec9260e292ba6f91b66b142782135d40f0b58b0c152"
+
 
 class StartupInputsRefusal(ValueError):
     def __init__(self):
@@ -99,7 +116,7 @@ def _only_entry(stack, fd, name):
             )
 
 
-def _profile(stack, fd, mount, evidence, deadline):
+def _profile(stack, fd, mount, evidence, deadline, *, staged_send):
     prepared._budget(deadline)
     _only_entry(stack, fd, prepared._PROFILE)
     pin = prepared._inside(stack, fd, prepared._PROFILE, prepared._PATH, mount)
@@ -117,7 +134,12 @@ def _profile(stack, fd, mount, evidence, deadline):
         and len(raw) == stamp[3]
         and hashlib.sha256(raw).digest() == evidence[-1]
     )
-    _inert_document(raw)
+    if staged_send:
+        _require(
+            stat.S_IMODE(stamp[2]) == 0o400 and evidence[-1] == _SEND_PROFILE_SHA256
+        )
+    else:
+        _inert_document(raw)
     return pin
 
 
@@ -136,6 +158,113 @@ def _native_stamp(fd):
         and private_memory.is_sealed(fd, exact=True)
     )
     return resident._snapshot(info)
+
+
+def _check_send_native(fd, stamp, deadline):
+    # Check the immutable exec image once. The repeated observation checks
+    # that the same sealed inode is still selected; a memfd name isn't proof.
+    size = stamp[5]
+    _require(0 < size <= resident._LIMIT and resident._SHA256 == _SEND_NATIVE_SHA256)
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < size:
+        prepared._budget(deadline)
+        chunk = os.pread(fd, min(1024 * 1024, size - offset), offset)
+        _require(chunk)
+        digest.update(chunk)
+        offset += len(chunk)
+    _require(digest.hexdigest() == _SEND_NATIVE_SHA256 and _native_stamp(fd) == stamp)
+    prepared._budget(deadline)
+
+
+def _no_stored_provider_overrides(db):
+    """Check stock provider inputs by presence only on a private committed image."""
+    for table, columns in (("credential", 9), ("kv", 4)):
+        _require(
+            db.execute("PRAGMA main.table_list('" + table + "')").fetchall()
+            == [("main", table, "table", columns, 0, 0)]
+        )
+    _require(
+        db.execute("SELECT 1 FROM main.credential NOT INDEXED LIMIT 1").fetchone()
+        is None
+    )
+    _require(
+        db.execute(
+            "SELECT 1 FROM main.kv NOT INDEXED WHERE typeof(key) != 'text'"
+            " OR key GLOB 'wellknown:*' OR key GLOB 'models-dev:*' LIMIT 1"
+        ).fetchone()
+        is None
+    )
+
+
+def _check_send_store(stack, startup, scope, deadline):
+    # Use the original bounded SQLite read/committed-WAL projection. No live
+    # SQLite connection, no fallback to main, and no credentials/cache values
+    # leave scratch memory. Compare the source bytes to the spawn snapshot.
+    pins = startup.pins
+    files = []
+    for fd, stamp, limit in zip(
+        pins.sqlite, pins.evidence.sqlite_stamps, prepared._SQLITE_LIMITS, strict=True
+    ):
+        prepared._budget(deadline)
+        if fd is None:
+            files.append(None)
+            continue
+        read_fd = prepared._open(
+            stack, f"/proc/self/fd/{fd}", prepared._READ | os.O_NOATIME
+        )
+        _require(prepared._mount(read_fd) == pins._mounts[1])
+        files.append(work._read(read_fd, stamp, limit, deadline))
+    _require(
+        tuple(None if raw is None else hashlib.sha256(raw).digest() for raw in files)
+        == startup.digests
+    )
+    prepared._budget(deadline)
+    image = work._committed(*files, deadline)
+    del files
+    prepared._budget(deadline)
+    with closing(sqlite3.connect(":memory:")) as db:
+        try:
+            db.deserialize(bytes(image))
+        except AttributeError:  # SQLite build without in-memory deserialization.
+            raise StartupInputsRefusal() from None
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
+        _no_stored_provider_overrides(db)
+        # Match the reviewed root and persisted model at its original
+        # location. Stock fromRow treats both NULL and empty path as no
+        # subpath. Do not select or return arbitrary session/model data.
+        layout = history._SESSION_LAYOUT
+        _require(
+            db.execute("PRAGMA main.table_list('session_v2')").fetchall()
+            == [("main", "session_v2", "table", len(layout), 0, 0)]
+        )
+        history.history._table_schema(db, "session_v2", layout, "execution-schema")
+        review = scope.native_send_review
+        _require(
+            db.execute(
+                "SELECT 1 FROM main.session_v2 NOT INDEXED"
+                " WHERE id = ? COLLATE BINARY AND directory = ? COLLATE BINARY"
+                " AND parent_id IS NULL AND workspace_id IS NULL"
+                " AND (path IS NULL OR path = '' COLLATE BINARY)"
+                " AND time_archived IS NULL AND revert IS NULL"
+                " AND fork_session_id IS NULL AND fork_boundary IS NULL"
+                " AND agent = 'build' COLLATE BINARY"
+                " AND CASE WHEN typeof(model) = 'text'"
+                " AND length(CAST(model AS BLOB)) <= 256 AND json_valid(model)"
+                " THEN json_type(model) = 'object'"
+                " AND (SELECT count(*) FROM json_each(model)) = 3"
+                " AND json_extract(model, '$.providerID') = ?"
+                " AND json_extract(model, '$.id') = ?"
+                " AND json_extract(model, '$.variant') = 'default'"
+                " ELSE 0 END LIMIT 1",
+                (review.root, scope.cwd, review.provider_id, review.model_id),
+            ).fetchone()
+            == (1,)
+        )
+    prepared._budget(deadline)
 
 
 def _store_selection(stack, store, pins, deadline):
@@ -166,7 +295,7 @@ def _service_selection(stack, state, deadline):
 
 
 class _PinnedStartupInputs:
-    def __init__(self, stack, ancestors, env, deadline):
+    def __init__(self, stack, ancestors, env, deadline, *, staged_send):
         self._ancestors = ancestors
         self._owner = owner = ancestors._owner
         self._pins = owner.profile
@@ -183,6 +312,15 @@ class _PinnedStartupInputs:
         self._env = env
         self._password = password
         self._executable = _native_stamp(self._native)
+        self._staged_send = staged_send
+        if staged_send:
+            scope = ancestors._scope
+            review = scope.native_send_review
+            _require(
+                type(review) is prepared.NativeSendReview
+                and (review.root, review.provider_id, review.model_id) == _SEND_REVIEW
+            )
+            _check_send_native(self._native, self._executable, deadline)
         self._until = deadline
         self._live = True
         self._dirs, self._snapshot = self._observe(stack, deadline)
@@ -259,7 +397,14 @@ class _PinnedStartupInputs:
 
         config = directory(home_fd, ".config", index=2)
         config = directory(config, "opencode", index=3)
-        profile = _profile(stack, config, home_mount, pins.evidence.profile, deadline)
+        profile = _profile(
+            stack,
+            config,
+            home_mount,
+            pins.evidence.profile,
+            deadline,
+            staged_send=self._staged_send,
+        )
         local = directory(home_fd, ".local", index=4)
         share = directory(local, "share", index=5)
         store = directory(share, "opencode", index=6)
@@ -284,6 +429,9 @@ class _PinnedStartupInputs:
                 static._absent_names(bin_dir, ("bash",), deadline)
 
         _store_selection(stack, store, pins, deadline)
+        if self._staged_send:
+            _check_send_store(stack, self._sqlite, self._ancestors._scope, deadline)
+            _store_selection(stack, store, pins, deadline)
         stamps = tuple(stamps)
         _require(self._stamps(directories, deadline) == stamps)
         _require(prepared._file_stamp(os.fstat(profile)) == pins.evidence.profile[:-1])
@@ -314,29 +462,33 @@ class _PinnedStartupInputs:
                     and self._stamps(self._dirs, deadline) == self._snapshot[1]
                 )
                 self._bound(deadline)
-        except (OSError, ValueError, OverflowError, RecursionError):
+        except (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error):
             raise StartupInputsRefusal() from None
         self._live = True
 
 
 @contextmanager
-def pin_startup_inputs(owner, *, env, deadline):
+def pin_startup_inputs(owner, *, env, deadline, staged_send=False):
     """Observe a closed subset after prepared adoption, cwd and exec setup.
 
     Recheck with the very same env immediately before the fixed Popen. The
-    caller owns the prepared work/recovery proof and sealed executable
-    provenance. A successful check cannot qualify terminal creation, including
-    after readiness: the named inputs are not held immutable and this does not
-    audit database-backed credentials, Git, the image shell/loader, or access
-    to the native API and daemon.
+    caller owns the prepared work/recovery proof and the original sealed
+    executable. The source-only staged_send option observes the exact installed
+    fixture's profile and persisted root without resolving effective config.
+    It is for a future Terminal-enabled path; it conveys no creator exclusion
+    or launch/Bind authority. Named inputs are not held immutable. Neither form
+    audits Git, the image shell/loader, or access to the native API and daemon.
     """
     with ExitStack() as stack:
         try:
+            _require(type(staged_send) is bool)
             ancestors = stack.enter_context(
                 static.pin_guest_ancestors(owner, deadline=deadline)
             )
-            observation = _PinnedStartupInputs(stack, ancestors, env, deadline)
-        except (OSError, ValueError, OverflowError, RecursionError):
+            observation = _PinnedStartupInputs(
+                stack, ancestors, env, deadline, staged_send=staged_send
+            )
+        except (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error):
             raise StartupInputsRefusal() from None
         try:
             yield observation
