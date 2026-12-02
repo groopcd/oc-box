@@ -38,8 +38,9 @@ from textual.widgets import (
 )
 
 if __package__:
-    from . import status_report, tui_clipboard, tui_limits
+    from . import resource_fix, status_report, tui_clipboard, tui_limits
     from .tui_backend import plain, TerminalAttachmentError
+    from .tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from .tui_logs import (
         JOURNAL_LIMIT,
         JOURNAL_SOURCE,
@@ -52,7 +53,7 @@ if __package__:
         sort_entries,
     )
     from .tui_sessions import FavoriteStore, SessionCatalog
-    from .tui_notifications import failure_notice
+    from .tui_notifications import FailureNotice, failure_notice
     from .tui_terminal import NativeTerminal
     from .tui_clipboard import (
         ClipboardActions,
@@ -81,10 +82,12 @@ if __package__:
     )
     from .tui_management import ManagementActions, StoragePanel, BackupPanel
 else:
+    import resource_fix
     import status_report
     import tui_clipboard
     import tui_limits
     from tui_backend import plain, TerminalAttachmentError
+    from tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from tui_logs import (
         JOURNAL_LIMIT,
         JOURNAL_SOURCE,
@@ -97,7 +100,7 @@ else:
         sort_entries,
     )
     from tui_sessions import FavoriteStore, SessionCatalog
-    from tui_notifications import failure_notice
+    from tui_notifications import FailureNotice, failure_notice
     from tui_terminal import NativeTerminal
     from tui_clipboard import (
         ClipboardActions,
@@ -153,6 +156,13 @@ LIMIT_STEPS = {
     for resource in ("cpu", "memory")
     for action, direction in (("less", -1), ("more", 1))
 }
+
+
+def _matches_fix_workspace(review, item):
+    return item is not None and all(
+        item.get(key) == getattr(review, key)
+        for key in ("workspace_id", "project", "container_id", "started_at", "state")
+    )
 
 
 class Confirm(ModalScreen):
@@ -398,6 +408,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
       height: 1; padding: 0; border: none; }
     #workspace-limit-card .limit-step-row Button:focus,
     #workspace-limit-card .limit-step-row Button:hover { background: $primary 30%; }
+    #fix-pressure { width: auto; margin: 0 1; }
     #workspace-limit-actions { height: 3; padding: 0 1; }
     #workspace-limit-actions Button { width: auto; min-width: 12; margin-right: 1; }
     #apply-live-limits.-style-default:disabled {
@@ -531,6 +542,8 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._limit_attempt = None
         self._limit_recheck = False
         self._limit_revision = 0
+        self._fix_attempt = None
+        self._workspace_selection_revision = 0
         self._last_report = self._last_logs = 0
         self._rendered_logs = None
         self._log_scope_versions = dict.fromkeys(
@@ -691,6 +704,13 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                                 )
                                                 button.active_effect_duration = 0
                                                 yield button
+                                fix = Button(
+                                    "Fix",
+                                    id="fix-pressure",
+                                    tooltip="Review fixes for the selected workspace’s resource pressure",
+                                )
+                                fix.display = False
+                                yield fix
                                 with Collapsible(
                                     title="Resource pressure", id="workspace-pressure"
                                 ):
@@ -1083,6 +1103,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         if target not in {row["workspace_id"] for row in rows}:
             return
         self._limit_draft = None
+        self._workspace_selection_revision += 1
         self.selected = target
         self._session_source_changed()
         table = self.query_one("#workspaces", DataTable)
@@ -1256,8 +1277,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             )
 
     @work(thread=True, group="status", exit_on_error=False)
-    def refresh_report(self, scan_storage=False):
-        if not self._status_lock.acquire(blocking=False):
+    def refresh_report(self, scan_storage=False, *, after_fix=None):
+        # A fix needs a new read even if polling was already in progress.
+        if not self._status_lock.acquire(blocking=after_fix is not None):
             return
         self._refreshing = True
         self._last_report = time.monotonic()
@@ -1270,9 +1292,12 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 )
         except Exception:
             if self.is_running:
+                message = "Status refresh unavailable; previous readings are stale."
                 self.call_from_thread(
                     self._message,
-                    "Status refresh unavailable; previous readings are stale. No recovery was attempted.",
+                    f"{after_fix} {message}"
+                    if after_fix
+                    else f"{message} No recovery was attempted.",
                 )
         finally:
             self._refreshing = False
@@ -1283,20 +1308,15 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             # A pre-Apply read cannot put the old verified limits back on screen.
             return
         self._limit_recheck = False
-        if self._limit_attempt is not None:
-            target = self._limit_attempt.target
-            previous_limits = next(
-                (item for item in self.report["workspaces"] if target.same_run(item)),
-                None,
+        if self._fix_attempt is not None:
+            review = self._fix_attempt
+            self._hold_limit_observations(
+                report,
+                lambda item: _matches_fix_workspace(review, item),
+                ("configured_limits", "last_pressure"),
             )
-            if previous_limits is not None:
-                for item in report["workspaces"]:
-                    if target.same_run(item):
-                        # Do not let polling display half of a multi-limit
-                        # update (or a new result before post-checks finish).
-                        for key in ("limits", "effective_limits", "pressure"):
-                            item[key] = previous_limits.get(key)
-                        break
+        elif self._limit_attempt is not None:
+            self._hold_limit_observations(report, self._limit_attempt.target.same_run)
         target = self.podman_workspace
         prior_target = (
             self._podman_status_binding(self.report, target) if target else None
@@ -1337,6 +1357,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         if self.selected not in {w["workspace_id"] for w in workspaces}:
             selected = workspaces[0]["workspace_id"] if workspaces else None
             if selected != self.selected:
+                self._workspace_selection_revision += 1
                 self._session_source_changed()
             self.selected = selected
         self._sync_workspace_picker()
@@ -1385,6 +1406,16 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             "#system-report", overview, self.cpu_history, self.ram_history
         )
         self._render_workspace()
+
+    def _hold_limit_observations(self, report, matches, extra_keys=()):
+        # Polling can see intermediate writes before the operation verifies them.
+        previous = next(
+            (item for item in self.report["workspaces"] if matches(item)), None
+        )
+        current = next((item for item in report["workspaces"] if matches(item)), None)
+        if previous is not None and current is not None:
+            for key in ("limits", "effective_limits", "pressure", *extra_keys):
+                current[key] = previous.get(key)
 
     @staticmethod
     def _workspace_cpu(item):
@@ -1614,6 +1645,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._update_monitor("#full-diagnostics", item)
         self._update_monitor("#workspace-pressure-report", item)
         self._render_limits(item)
+        self._render_fix(item)
         if not item:
             self._update_text(
                 "#status-summary",
@@ -1800,6 +1832,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 self.push_screen(FleetPressure(self.report["workspaces"]))
         elif action == "scan-storage":
             self.scan_storage(self.selected)
+        elif action == "fix-pressure":
+            event.stop()
+            self._open_fix(event.button)
         elif action in LIMIT_STEPS:
             self._stage_limit(*LIMIT_STEPS[action])
         elif action == "apply-live-limits":
@@ -1872,7 +1907,11 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             self._message(
                 "Staged limits cleared because the workspace or its limits changed."
             )
-        editable = target is not None and self._limit_attempt is None
+        editable = (
+            target is not None
+            and self._limit_attempt is None
+            and self._fix_attempt is None
+        )
         candidate = (draft or tui_limits.LimitDraft(target)) if editable else None
         for resource in ("cpu", "memory"):
             self.query_one(f"#limit-{resource}-controls", Horizontal).display = (
@@ -1891,12 +1930,18 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         if apply.label.plain != label:
             apply.label = label
 
+    def _status_controls_active(self):
+        return (
+            not self._clipboard_private()
+            and not isinstance(self.screen, ModalScreen)
+            and self.query_one("#content", TabbedContent).active == "status"
+        )
+
     def _allow_limit_press(self):
         return (
             self._limit_attempt is None
-            and not self._clipboard_private()
-            and not isinstance(self.screen, ModalScreen)
-            and self.query_one("#content", TabbedContent).active == "status"
+            and self._fix_attempt is None
+            and self._status_controls_active()
         )
 
     def _stage_limit(self, resource, direction):
@@ -1959,6 +2004,116 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 break
         self._render_workspace()
         self._message(tui_limits.LIMIT_MESSAGES[outcome])
+
+    def _render_fix(self, item):
+        button = self.query_one("#fix-pressure", Button)
+        button.display = resource_fix.plan(item) is not None
+        button.disabled = self._fix_attempt is not None
+        label = "Applying…" if button.disabled else "Fix"
+        if button.label.plain != label:
+            button.label = label
+
+    def _fix_block_reason(self):
+        if self.read_only:
+            return "Read-only preview: Apply is disabled."
+        if self.demo:
+            return "Demo preview: Apply is disabled."
+        if self._fix_attempt or self._limit_attempt or self._maintenance_busy:
+            return "Wait for the current operation to finish, then open a new review."
+        if self._limit_recheck:
+            return "Refresh Status before applying a fix."
+        if not callable(getattr(self.backend, "apply_fix", None)):
+            return "This backend cannot apply pressure fixes."
+        return None
+
+    def _open_fix(self, button):
+        if (
+            not button.is_attached
+            or button.screen is not self.screen
+            or button.disabled
+            or not self._status_controls_active()
+        ):
+            return
+        review = resource_fix.plan(self._workspace())
+        if review is None:
+            return
+        selection = self._workspace_selection_revision
+        self.push_screen(
+            FixReviewDialog(review, blocked=self._fix_block_reason()),
+            lambda proposal: self._confirm_fix(review, selection, proposal),
+        )
+
+    def _confirm_fix(self, review, selection, proposal):
+        if proposal is None or not self.is_running or not self.is_mounted:
+            return
+        item = self._workspace()
+        blocked = self._fix_block_reason()
+        if blocked:
+            self._show_failure_notice(
+                FailureNotice("Pressure fix not applied", blocked)
+            )
+            return
+        if (
+            not self._status_controls_active()
+            or selection != self._workspace_selection_revision
+            or review.workspace_id != self.query_one("#workspace-picker", Select).value
+            or not _matches_fix_workspace(review, item)
+            or not resource_fix.valid_choice(review, proposal)
+            or not resource_fix.valid_choice(resource_fix.plan(item), proposal)
+        ):
+            self._show_failure_notice(
+                FailureNotice(
+                    "Pressure fix not applied",
+                    "The workspace selection or proposed change is no longer current. "
+                    "Open a new Fix review.",
+                )
+            )
+            return
+        self._fix_attempt = review
+        self._render_workspace()
+        self._apply_fix_worker(review, proposal)
+
+    @work(thread=True, group="pressure-fix", exit_on_error=False)
+    def _apply_fix_worker(self, review, proposal):
+        reason = "readonly" if self.read_only or self.demo else None
+        if reason is None:
+            try:
+                self.backend.apply_fix(
+                    review, proposal, read_only=self.read_only, demo=self.demo
+                )
+            except resource_fix.FixError as error:
+                reason = error.reason
+            except Exception:
+                reason = "unverified"
+        if self.is_running:
+            self.call_from_thread(self._finish_fix, review, proposal, reason)
+
+    def _finish_fix(self, review, proposal, reason):
+        self._fix_attempt = None
+        self._limit_revision += 1
+        self._limit_recheck = True
+        self._render_workspace()
+        if reason is None:
+            effect = (
+                "updated and verified"
+                if proposal.kind == "live"
+                else "applied, saved, and verified"
+            )
+            message = (
+                f"{proposal.kind.title()} {RESOURCE_LABELS[proposal.resource]} limit "
+                f"{effect} for {plain(review.project, 120)}."
+            )
+            self._message(message)
+        else:
+            title = (
+                "Pressure fix unverified"
+                if reason == "unverified"
+                else "Pressure fix not applied"
+            )
+            detail = str(resource_fix.FixError(reason))
+            self._show_failure_notice(FailureNotice(title, detail))
+            message = f"{title}: {detail}"
+        self.refresh_report(after_fix=message)
 
     def _set_storage_scanning(self, scanning):
         self._storage_scanning = scanning
