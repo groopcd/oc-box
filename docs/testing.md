@@ -228,8 +228,9 @@ reusable source gate. The launcher scopes dependency overrides for affected
 ([additional advisory](https://github.com/advisories/GHSA-qxr8-q827-836c)),
 [minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249)
 ([additional advisories](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)
-and [literal escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4)), and
-[cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) versions to
+and [literal escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4)),
+[cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), and
+[tar](https://github.com/advisories/GHSA-7c32-79xj-j3jp) versions to
 the selected V2 SDK. Old SDK caches prepared without those fixes are not reused. Deprecation
 warnings are not the advisory check. Updating the managed overrides invalidates
 the old copied lock, so other ranges in a custom profile can also re-resolve.
@@ -244,6 +245,12 @@ The SDK-scoped selectors include each fixed endpoint so npm can match an
 edge whose spec was already rewritten to that pin. SDK dependencies whose
 requirements permit the endpoint can use it; requirements strictly above it
 are unaffected. The unmanaged install path keeps npm's ordinary strategy.
+The experimental development release supports the public plugin SDK and
+verified native plugin installation with `tar` 8. The `pacote` copy in the
+managed SDK tree fails when called directly to extract a package: it expects
+the Node stream API from `tar` 7. Native OpenCode uses a separate bundled
+installer for its registry plugin path. The audited dependency graph and
+native fixture therefore cover different parts of startup.
 The CI audit does not inspect dependencies
 bundled inside upstream executables, distro packages, or private/user plugin
 and MCP dependency graphs; no private dependency names are sent to npm audit.

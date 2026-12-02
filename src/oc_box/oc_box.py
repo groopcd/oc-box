@@ -3299,7 +3299,7 @@ def prepare_runtime(
                 if checked.returncode:
                     raise BoxError(
                         "Plugin dependencies contain a known unsafe glob, minimatch, "
-                        "or cross-spawn version or their resolution could not be "
+                        "cross-spawn, or tar version or their resolution could not be "
                         "verified. "
                         "Review your OpenCode plugin dependency overrides."
                     )
