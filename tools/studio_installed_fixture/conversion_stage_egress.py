@@ -76,6 +76,8 @@ private-link generation, then proves that generation governed the queued and
 active flows in the kernel. It also needs a supervisor-owned lifetime signal
 and verified revocation acknowledgement before the stage-to-probe boundary.
 Neither stock Podman nor the installed preflight exposes this exchange here.
+The registry fence and guardian modules exercise candidate policy and wire
+behavior offline; their entry points refuse without the missing supervisor.
 Until a disposable supervisor demonstrates it, retain default deny. This
 module provides only readback and cannot admit a public relay.
 """
