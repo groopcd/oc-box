@@ -4495,7 +4495,24 @@ Requires an interactive host terminal.  Only ‘--project PATH’ or
 ‘--persisted’ or other sync options.  See [Guided repair of an
 interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
-5.77 -cpus NUMBER
+5.77 -plan
+==========
+
+With ‘reset’ only, preview the action for the registered workspace and
+the requested options, including ‘--recreate’ if supplied.  The preview
+validates the registration and options without inspecting Podman,
+unlocking credentials, or writing state.
+
+5.78 -recreate
+==============
+
+With ‘reset’ only, explicitly rebuild the container OS and launch
+OpenCode.  Use it to change the distribution, device mappings, or
+additional Podman create options, or to apply fixed limits as part of a
+rebuild.  The project, private home, and session history are retained;
+OS-layer changes are discarded.
+
+5.79 -cpus NUMBER
 =================
 
 Set the CPU quota in core units; fractions such as ‘2.5’ are accepted by
@@ -4507,7 +4524,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --cpus 8
 
-5.78 -memory SIZE
+5.80 -memory SIZE
 =================
 
 Set the memory limit using Podman size syntax, such as ‘512m’, ‘8g’, or
@@ -4521,7 +4538,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --memory 16g
 
-5.79 -pids-limit NUMBER
+5.81 -pids-limit NUMBER
 =======================
 
 Set the container's task limit (threads included); default ‘2048’.
@@ -4531,7 +4548,7 @@ new value when recreating a missing container for a registered
 workspace.  Example: ‘oc-box reset --project ~/devel/demo --pids-limit
 4096’.
 
-5.80 -swap SIZE
+5.82 -swap SIZE
 ===============
 
 Reset-only.  Set the swap allowance independently of RAM. Use a
@@ -4540,7 +4557,38 @@ workspace needs a finite RAM limit, and the host must already support
 swap accounting.  Use ‘--auto-swap-max SIZE|off’ to control automatic
 increases separately.
 
-5.81 -device MAPPING
+5.83 -auto-pids-max N|off
+=========================
+
+With ‘reset’ only, save a host-side ceiling for automatic task
+increases.  Use a whole task count from 1 to 2147483647 (including
+threads), or ‘off’ to disable automatic task increases.  Automatic
+ceilings can be saved together, separately from other reset changes,
+without starting a client or changing the container.
+
+5.84 -auto-cpus-max N|off
+=========================
+
+With ‘reset’ only, save a host-side ceiling for automatic CPU quota
+increases.  Use a positive number of cores up to 1024, with up to three
+decimal places, or ‘off’ to disable automatic CPU increases.
+
+5.85 -auto-memory-max SIZE|off
+==============================
+
+With ‘reset’ only, save a host-side ceiling for automatic RAM increases.
+Use a positive binary size such as ‘16g’ that resolves to whole bytes,
+up to 1 PiB, or ‘off’ to disable automatic RAM increases.
+
+5.86 -auto-swap-max SIZE|off
+============================
+
+With ‘reset’ only, save a host-side ceiling for automatic swap increases
+independently of RAM. Use a positive binary size such as ‘4g’ that
+resolves to whole bytes, up to 1 PiB, or ‘off’ to disable automatic swap
+increases.
+
+5.87 -device MAPPING
 ====================
 
 Add a persistent Podman mapping, repeatable.  Supports
@@ -4554,7 +4602,7 @@ does not install an NPU/GPU SDK.
      oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
      oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 
-5.82 -podman-arg=-OPTION[=VALUE]
+5.88 -podman-arg=-OPTION[=VALUE]
 ================================
 
 Append one literal long-option token to the Podman create command before
@@ -4581,7 +4629,7 @@ options extend the default boundary as requested by the host operator.
 Podman and the host's rootless permissions determine which settings are
 available.
 
-5.83 -clear-devices
+5.89 -clear-devices
 ===================
 
 Clear all saved ‘--device’ mappings before adding any new ones on this
@@ -4592,7 +4640,7 @@ does not remove a device passed as a raw Podman option; use
      oc-box reset --project ~/devel/demo --recreate --clear-devices
      oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 
-5.84 -clear-podman-args
+5.90 -clear-podman-args
 =======================
 
 Clear saved additional Podman options before appending replacements.
@@ -4602,7 +4650,7 @@ dedicated device list unchanged.
      oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
        --podman-arg=--shm-size=2g
 
-5.85 -delete-sessions
+5.91 -delete-sessions
 =====================
 
 Purge-only.  Delete recorded host archive session copies as well as
@@ -4611,7 +4659,7 @@ never deletes an original host source conversation merely because that
 conversation was imported into this workspace.  Example: ‘oc-box purge
 --workspace WORKSPACE_ID --delete-sessions’.
 
-5.86 -all
+5.92 -all
 =========
 
 Purge-only.  Remove environment resources, recorded host session
@@ -4619,14 +4667,14 @@ archives, metadata, and the entire original project directory, including
 untracked files.  The directory identity and marker must still match.
 Example: ‘oc-box purge --project ~/devel/disposable --all’.
 
-5.87 -y, -yes
+5.93 -y, -yes
 =============
 
 Skip purge's ID-prefix confirmation.  Purge-only; it does not answer
 OpenCode questions or bypass permissions on other commands.  Example:
 ‘oc-box purge --workspace WORKSPACE_ID --all --yes’.
 
-5.88 -discard-guarded
+5.94 -discard-guarded
 =====================
 
 Purge-only.  With ‘--workspace WORKSPACE_ID’ and no other options,
@@ -4637,7 +4685,7 @@ may contain unsynced conversations; the project, host archives,
 registration and original fence are preserved.  See [purge](#purge) for
 the supported host profile and refusal conditions.
 
-5.89 -cleanup
+5.95 -cleanup
 =============
 
 Purge-only.  Review all registered workspaces with missing project
@@ -6015,19 +6063,19 @@ Node: Synopsis930
 Node: Description5765
 Node: Commands11745
 Node: Options184772
-Node: Lifecycle and persistence254639
-Node: Distribution images257058
-Node: Sessions and recovery262135
-Node: Devices and host permissions268821
-Node: Resource reports271178
-Node: Configuration and environment273289
-Node: Files284670
-Node: Exit status295580
-Node: Examples296988
-Node: Troubleshooting299156
-Node: Installation and manuals311823
-Node: Authors and license322013
-Node: See also322620
+Node: Lifecycle and persistence256482
+Node: Distribution images258901
+Node: Sessions and recovery263978
+Node: Devices and host permissions270664
+Node: Resource reports273021
+Node: Configuration and environment275132
+Node: Files286513
+Node: Exit status297423
+Node: Examples298831
+Node: Troubleshooting300999
+Node: Installation and manuals313666
+Node: Authors and license323856
+Node: See also324463
 
 End Tag Table
 

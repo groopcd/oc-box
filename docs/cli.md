@@ -4032,6 +4032,20 @@ terminal. Only `--project PATH` or `--workspace ID` may accompany the option;
 it cannot be combined with `--persisted` or other sync options. See
 [Guided repair of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
+### --plan
+
+With `reset` only, preview the action for the registered workspace and the
+requested options, including `--recreate` if supplied. The preview validates
+the registration and options without inspecting Podman, unlocking credentials,
+or writing state.
+
+### --recreate
+
+With `reset` only, explicitly rebuild the container OS and launch OpenCode.
+Use it to change the distribution, device mappings, or additional Podman
+create options, or to apply fixed limits as part of a rebuild. The project,
+private home, and session history are retained; OS-layer changes are discarded.
+
 ### --cpus NUMBER
 
 Set the CPU quota in core units; fractions such as `2.5` are accepted by Podman.
@@ -4072,6 +4086,32 @@ Reset-only. Set the swap allowance independently of RAM. Use a page-aligned
 binary size such as `2g`; `0` disables workspace swap. The workspace needs a
 finite RAM limit, and the host must already support swap accounting. Use
 `--auto-swap-max SIZE|off` to control automatic increases separately.
+
+### --auto-pids-max N|off
+
+With `reset` only, save a host-side ceiling for automatic task increases.
+Use a whole task count from 1 to 2147483647 (including threads), or `off` to
+disable automatic task increases. Automatic ceilings can be saved together,
+separately from other reset changes, without starting a client or changing
+the container.
+
+### --auto-cpus-max N|off
+
+With `reset` only, save a host-side ceiling for automatic CPU quota increases.
+Use a positive number of cores up to 1024, with up to three decimal places,
+or `off` to disable automatic CPU increases.
+
+### --auto-memory-max SIZE|off
+
+With `reset` only, save a host-side ceiling for automatic RAM increases.
+Use a positive binary size such as `16g` that resolves to whole bytes, up
+to 1 PiB, or `off` to disable automatic RAM increases.
+
+### --auto-swap-max SIZE|off
+
+With `reset` only, save a host-side ceiling for automatic swap increases
+independently of RAM. Use a positive binary size such as `4g` that resolves
+to whole bytes, up to 1 PiB, or `off` to disable automatic swap increases.
 
 ### --device MAPPING
 

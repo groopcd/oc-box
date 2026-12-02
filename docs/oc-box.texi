@@ -1472,6 +1472,14 @@ With @code{sync} only, attempt a guarded snapshot from an existing, verified sto
 
 With @code{sync} only, review one interrupted subagent through an already-running verified ordinary private OpenCode 2.4.2 owner. Requires an interactive host terminal. Only @code{--project PATH} or @code{--workspace ID} may accompany the option; it cannot be combined with @code{--persisted} or other sync options. See [Guided repair of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
+@section --plan
+
+With @code{reset} only, preview the action for the registered workspace and the requested options, including @code{--recreate} if supplied. The preview validates the registration and options without inspecting Podman, unlocking credentials, or writing state.
+
+@section --recreate
+
+With @code{reset} only, explicitly rebuild the container OS and launch OpenCode. Use it to change the distribution, device mappings, or additional Podman create options, or to apply fixed limits as part of a rebuild. The project, private home, and session history are retained; OS-layer changes are discarded.
+
 @section --cpus NUMBER
 
 Set the CPU quota in core units; fractions such as @code{2.5} are accepted by Podman. Default: @code{4}. On a supported stopped container, @code{reset --cpus} applies a finite quota in place and saves it. @code{0} requests no CPU quota at creation or with explicit @code{reset --recreate}, where supported. @code{sync} can save a new value when recreating a missing container for a registered workspace.
@@ -1495,6 +1503,22 @@ Set the container's task limit (threads included); default @code{2048}. oc-box r
 @section --swap SIZE
 
 Reset-only. Set the swap allowance independently of RAM. Use a page-aligned binary size such as @code{2g}; @code{0} disables workspace swap. The workspace needs a finite RAM limit, and the host must already support swap accounting. Use @code{--auto-swap-max SIZE|off} to control automatic increases separately.
+
+@section --auto-pids-max N|off
+
+With @code{reset} only, save a host-side ceiling for automatic task increases. Use a whole task count from 1 to 2147483647 (including threads), or @code{off} to disable automatic task increases. Automatic ceilings can be saved together, separately from other reset changes, without starting a client or changing the container.
+
+@section --auto-cpus-max N|off
+
+With @code{reset} only, save a host-side ceiling for automatic CPU quota increases. Use a positive number of cores up to 1024, with up to three decimal places, or @code{off} to disable automatic CPU increases.
+
+@section --auto-memory-max SIZE|off
+
+With @code{reset} only, save a host-side ceiling for automatic RAM increases. Use a positive binary size such as @code{16g} that resolves to whole bytes, up to 1 PiB, or @code{off} to disable automatic RAM increases.
+
+@section --auto-swap-max SIZE|off
+
+With @code{reset} only, save a host-side ceiling for automatic swap increases independently of RAM. Use a positive binary size such as @code{4g} that resolves to whole bytes, up to 1 PiB, or @code{off} to disable automatic swap increases.
 
 @section --device MAPPING
 

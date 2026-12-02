@@ -1422,6 +1422,12 @@ With \fBsync\fR only, attempt a guarded snapshot from an existing, verified stop
 .SS \-\-repair\-interrupted
 .PP
 With \fBsync\fR only, review one interrupted subagent through an already\-running verified ordinary private OpenCode 2.4.2 owner. Requires an interactive host terminal. Only \fB\-\-project PATH\fR or \fB\-\-workspace ID\fR may accompany the option; it cannot be combined with \fB\-\-persisted\fR or other sync options. See [Guided repair of an interrupted subagent](#guided\-repair\-of\-an\-interrupted\-subagent).
+.SS \-\-plan
+.PP
+With \fBreset\fR only, preview the action for the registered workspace and the requested options, including \fB\-\-recreate\fR if supplied. The preview validates the registration and options without inspecting Podman, unlocking credentials, or writing state.
+.SS \-\-recreate
+.PP
+With \fBreset\fR only, explicitly rebuild the container OS and launch OpenCode. Use it to change the distribution, device mappings, or additional Podman create options, or to apply fixed limits as part of a rebuild. The project, private home, and session history are retained; OS\-layer changes are discarded.
 .SS \-\-cpus NUMBER
 .PP
 Set the CPU quota in core units; fractions such as \fB2.5\fR are accepted by Podman. Default: \fB4\fR\&. On a supported stopped container, \fBreset \-\-cpus\fR applies a finite quota in place and saves it. \fB0\fR requests no CPU quota at creation or with explicit \fBreset \-\-recreate\fR, where supported. \fBsync\fR can save a new value when recreating a missing container for a registered workspace.
@@ -1446,6 +1452,18 @@ Set the container's task limit (threads included); default \fB2048\fR\&. oc\-box
 .SS \-\-swap SIZE
 .PP
 Reset\-only. Set the swap allowance independently of RAM. Use a page\-aligned binary size such as \fB2g\fR; \fB0\fR disables workspace swap. The workspace needs a finite RAM limit, and the host must already support swap accounting. Use \fB\-\-auto\-swap\-max SIZE|off\fR to control automatic increases separately.
+.SS \-\-auto\-pids\-max N|off
+.PP
+With \fBreset\fR only, save a host\-side ceiling for automatic task increases. Use a whole task count from 1 to 2147483647 (including threads), or \fBoff\fR to disable automatic task increases. Automatic ceilings can be saved together, separately from other reset changes, without starting a client or changing the container.
+.SS \-\-auto\-cpus\-max N|off
+.PP
+With \fBreset\fR only, save a host\-side ceiling for automatic CPU quota increases. Use a positive number of cores up to 1024, with up to three decimal places, or \fBoff\fR to disable automatic CPU increases.
+.SS \-\-auto\-memory\-max SIZE|off
+.PP
+With \fBreset\fR only, save a host\-side ceiling for automatic RAM increases. Use a positive binary size such as \fB16g\fR that resolves to whole bytes, up to 1 PiB, or \fBoff\fR to disable automatic RAM increases.
+.SS \-\-auto\-swap\-max SIZE|off
+.PP
+With \fBreset\fR only, save a host\-side ceiling for automatic swap increases independently of RAM. Use a positive binary size such as \fB4g\fR that resolves to whole bytes, up to 1 PiB, or \fBoff\fR to disable automatic swap increases.
 .SS \-\-device MAPPING
 .PP
 Add a persistent Podman mapping, repeatable. Supports \fB/\:host/\:device[:/\:container/\:device][:rwm]\fR and CDI \fBvendor/\:class=name\fR\&. New settings append to saved mappings; identical strings are deduplicated. Changing existing mappings requires \fBreset \-\-recreate\fR\&. Use \fB\-\-clear\-devices\fR to replace or remove them. Host permissions, SELinux, and installed driver userland still apply; device mapping alone does not install an NPU/GPU SDK.
