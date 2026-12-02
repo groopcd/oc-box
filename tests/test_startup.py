@@ -44,6 +44,7 @@ class ConfigCacheTests(unittest.TestCase):
         for package, fixed, stale in (
             ("glob", "14.0.6", "14.0.2"),
             ("cross-spawn", "7.1.0", "7.0.6"),
+            ("minimatch", "11.0.8", "11.0.7"),
         ):
             with self.subTest(package=package), tempfile.TemporaryDirectory() as name:
                 config = Path(name)
@@ -124,7 +125,7 @@ class ConfigCacheTests(unittest.TestCase):
                     {
                         f"@opencode/plugin@{release}": {
                             "glob@>=9.0.0 <=14.0.6": "14.0.6",
-                            "minimatch@>=7.0.0 <=11.0.1": "11.0.1",
+                            "minimatch@>=7.0.0 <=11.0.8": "11.0.8",
                             "cross-spawn@>=0.0.0 <=6.0.7": "6.0.7",
                             "cross-spawn@>=7.0.0 <=7.1.0": "7.1.0",
                         }
@@ -145,8 +146,10 @@ class ConfigCacheTests(unittest.TestCase):
             # Simulate the prior launcher preparing exactly the same host input.
             prior_overrides = {
                 "@opencode/plugin@2.4.0": {
-                    "glob@>=9.0.0 <=14.0.2": "14.0.2",
+                    "glob@>=9.0.0 <=14.0.6": "14.0.6",
                     "minimatch@>=7.0.0 <=11.0.1": "11.0.1",
+                    "cross-spawn@>=0.0.0 <=6.0.7": "6.0.7",
+                    "cross-spawn@>=7.0.0 <=7.1.0": "7.1.0",
                 }
             }
             with mock.patch.object(
@@ -155,12 +158,13 @@ class ConfigCacheTests(unittest.TestCase):
                 sync.sync_config(root, payload, "2.4.0")
             config = root / ".config/opencode"
             state_file = config.parent / ".oc-box-dependencies.json"
-            prior_source_hash = sync.read_json(state_file)["source_hash"]
+            prior_state = sync.read_json(state_file)
+            sync.write_cache_state(state_file, {**prior_state, "sdk_installed": True})
             modules = config / "node_modules"
             modules.mkdir()
             self.assertFalse(sync.sync_config(root, payload, "2.4.0"))
             self.assertNotEqual(
-                sync.read_json(state_file)["source_hash"], prior_source_hash
+                sync.read_json(state_file)["source_hash"], prior_state["source_hash"]
             )
             self.assertFalse(modules.exists())
             self.assertFalse((config / "package-lock.json").exists())
@@ -200,7 +204,10 @@ class ConfigCacheTests(unittest.TestCase):
                 ("node_modules/glob", None, "14.0.6", True),
                 ("node_modules/glob", None, "14.1.0", True),
                 ("node_modules/renamed", "minimatch", "10.5.0", False),
-                ("node_modules/renamed", "minimatch", "11.0.1", True),
+                ("node_modules/renamed", "minimatch", "11.0.1", False),
+                ("node_modules/renamed", "minimatch", "11.0.7", False),
+                ("node_modules/renamed", "minimatch", "11.0.8", True),
+                ("node_modules/minimatch", None, "11.0.10", True),
                 ("node_modules/cross-spawn", None, "6.0.6", False),
                 ("node_modules/cross-spawn", None, "6.0.7", True),
                 ("node_modules/tool/node_modules/cross-spawn", None, "7.0.6", False),

@@ -226,7 +226,9 @@ failed audit fails the job and therefore blocks PyPI publication through the
 reusable source gate. The launcher scopes dependency overrides for affected
 [glob](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4)
 ([additional advisory](https://github.com/advisories/GHSA-qxr8-q827-836c)),
-[minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249), and
+[minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249)
+([additional advisories](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)
+and [literal escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4)), and
 [cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) versions to
 the selected V2 SDK. Old SDK caches prepared without those fixes are not reused. Deprecation
 warnings are not the advisory check. Updating the managed overrides invalidates
