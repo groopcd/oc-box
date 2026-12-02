@@ -47,7 +47,11 @@ the decline case must perform no external egress. Staged packages, a
 substituted registry, or a previous preflight result do not establish this
 case. No other workspace, provider, or browser traffic is admitted.
 Qualify kernel exit-status support in the conversion guest before starting
-either case. The fixture pins the authenticated native server and its
+either case. An installer or distribution label does not establish this
+capability. If necessary, provision a signed distribution kernel with the
+verified interface before isolating the guest; rerun the capability check on
+the booted conversion guest. A kernel-only probe is not a conversion pass.
+The fixture pins the authenticated native server and its
 original lease parent before the stock Quit action. Both pidfds must show
 reap and retained kernel wait status zero while the exact container init is
 still alive. The same launcher's later EOF and exit, container stop, and
