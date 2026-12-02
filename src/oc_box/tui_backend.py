@@ -50,6 +50,8 @@ _ATTACH_REASONS = {
     "Workspace service is not ready; retry after startup.": "owner-unavailable",
     "Live service does not match this workspace/version/session.": "owner-mismatch",
 }
+_FIX_REVIEW_SECONDS = 60
+_FIX_REVIEW_REPORTS = 64
 
 
 class TerminalAttachmentError(DashboardError):
@@ -192,6 +194,7 @@ class DashboardBackend:
         self.box = box
         self._queries = _PrivateQueries(box)
         self.sampler = HostSampler()
+        self._fix_reviews = ()
 
     def inventory(self):
         result = []
@@ -303,7 +306,36 @@ class DashboardBackend:
 
         tui_limit_apply.apply(self.box, draft, read_only=read_only, demo=demo)
 
+    def apply_fix(self, review, proposal, *, read_only, demo):
+        if __package__:
+            from . import resource_fix
+        else:
+            import resource_fix
+
+        if read_only is not False or demo is not False:
+            raise resource_fix.FixError("readonly")
+        if not resource_fix.valid_choice(review, proposal):
+            raise resource_fix.FixError("unavailable")
+        now = time.monotonic()
+        if not any(
+            now - issued <= _FIX_REVIEW_SECONDS
+            and reviews.get(review.workspace_id) == review
+            for issued, reviews in self._fix_reviews
+        ):
+            raise resource_fix.FixError("stale")
+        if __package__:
+            from . import tui_resource_fix
+        else:
+            import tui_resource_fix
+
+        tui_resource_fix.apply(self.box, review, proposal)
+
     def collect(self, *, scan_storage=False):
+        if __package__:
+            from . import resource_fix
+        else:
+            import resource_fix
+
         workspaces = self.inventory()
 
         report = status_report.collect_reports(
@@ -320,6 +352,21 @@ class DashboardBackend:
         report["host"] = self.sampler.sample()
         report["inventory_skipped"] = getattr(self, "inventory_skipped", 0)
         report["host"]["filesystem"] = status_report.filesystem_usage(Path.home())
+        # A modal may outlast the next report. Keep recent exact displayed
+        # reviews, including their observation times, separate from fresh
+        # cgroup/registry authorization performed by apply_fix.
+        reviews = {
+            review.workspace_id: review
+            for item in report["workspaces"]
+            if (review := resource_fix.plan(item)) is not None
+        }
+        now = time.monotonic()
+        retained = tuple(
+            entry
+            for entry in self._fix_reviews
+            if now - entry[0] <= _FIX_REVIEW_SECONDS
+        )
+        self._fix_reviews = (*retained[-(_FIX_REVIEW_REPORTS - 1) :], (now, reviews))
         return report
 
     def host_request(self, method, target, value=None):

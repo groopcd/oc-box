@@ -312,7 +312,17 @@ def pending(box, path, data):
         ) from None
 
 
-def apply_fixed(box, path, data, request, intent):
+def saved_limits(data):
+    return {
+        "pids": data.get("pids"),
+        "cpus": _millicores(data.get("cpus")),
+        "memory": memory_bytes(data.get("memory")),
+        "swap": data.get("swap"),
+    }
+
+
+def apply_fixed(box, path, data, request, intent, *, reviewed=None):
+    """Apply and publish fixed limits; interactive callers get quiet fixed errors."""
     if __package__:
         from . import resource_limit_apply
     else:
@@ -347,10 +357,15 @@ def apply_fixed(box, path, data, request, intent):
             raise box.BoxError(PENDING_MESSAGE)
 
     try:
+        binding = {} if reviewed is None else {"reviewed": reviewed}
         verified = resource_limit_apply.offline(
-            box, path, data, changes, expected=expected, prepare=prepare
+            box, path, data, changes, expected=expected, prepare=prepare, **binding
         )
     except resource_limit_apply.LimitError as exc:
+        if reviewed is not None:
+            if prepared:
+                raise resource_limit_apply.LimitError("unverified") from None
+            raise
         reason = getattr(exc, "reason", None)
         explanation = {
             "busy": "The workspace is busy; exit clients and retry on the stopped container.",
@@ -365,6 +380,10 @@ def apply_fixed(box, path, data, request, intent):
         suffix = " " + PENDING_MESSAGE if prepared or intent is not None else ""
         raise box.BoxError(explanation + suffix) from None
     except OSError:
+        if reviewed is not None:
+            raise resource_limit_apply.LimitError(
+                "unverified" if prepared else "unsupported"
+            ) from None
         raise box.BoxError(
             "Stopped resource update could not be completed. " + PENDING_MESSAGE
         ) from None
@@ -372,35 +391,40 @@ def apply_fixed(box, path, data, request, intent):
         type(verified.get(name)) is not int or verified[name] != amount
         for name, amount in changes.items()
     ):
+        if reviewed is not None:
+            raise resource_limit_apply.LimitError("unverified")
         raise box.BoxError(
             "Stopped resource limits could not be verified. " + PENDING_MESSAGE
         )
 
     # A value already set in both Podman and the registry is a true no-op:
     # preserve the saved spelling, and make no registry write.
-    saved = {
-        "pids": data.get("pids"),
-        "cpus": _millicores(data.get("cpus")),
-        "memory": memory_bytes(data.get("memory")),
-        "swap": data.get("swap"),
-    }
+    saved = saved_limits(data)
     updates = {name: value for name, value in desired.items() if saved[name] != value}
     try:
+        if reviewed is not None:
+            reviewed.verify_stop()
         if updates:
             updated = {**data, **_saved_values(updates)}
             box.atomic_json(path, updated, durable=True)
             if box.read_json(path) != updated:
                 raise box.BoxError("The registry readback did not match.")
         if prepared or intent is not None:
+            if reviewed is not None:
+                reviewed.verify_stop()
             with workspace_preferences._directory(path, data["id"]) as directory:
                 os.unlink(_PENDING_FILE, dir_fd=directory.fd)
                 os.fsync(directory.fd)
     except (OSError, ValueError, box.BoxError):
+        if reviewed is not None:
+            raise resource_limit_apply.LimitError("unverified") from None
         raise box.BoxError(
             "Stopped limits were verified, but registry publication or cleanup was not confirmed. "
             + PENDING_MESSAGE
         ) from None
 
+    if reviewed is not None:
+        return 0
     if updates or prepared or intent is not None:
         print(
             "Verified stopped container limits and saved the requested workspace settings."

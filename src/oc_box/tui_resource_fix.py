@@ -1,0 +1,203 @@
+"""Apply one explicit dashboard resource increase on the host."""
+
+from contextlib import contextmanager
+import fcntl
+import os
+import time
+
+if __package__:
+    from . import (
+        entrypoint_migration,
+        opencode_compat,
+        resource_fix,
+        resource_limit_apply as actuator,
+        resource_monitor as monitor,
+        resource_sampler as sampler,
+        runtime_safeguard,
+        tui_limit_apply,
+        workspace_control as control,
+        workspace_reset,
+        workspace_service,
+    )
+else:
+    import entrypoint_migration
+    import opencode_compat
+    import resource_fix
+    import resource_limit_apply as actuator
+    import resource_monitor as monitor
+    import resource_sampler as sampler
+    import runtime_safeguard
+    import tui_limit_apply
+    import workspace_control as control
+    import workspace_reset
+    import workspace_service
+
+
+FixError = resource_fix.FixError
+_CPU_SAMPLE_INTERVAL = sampler._MIN_INTERVAL_NS / 10**9 + 0.025
+_RESET_LIMIT = {value: key for key, value in workspace_reset._ENGINE_LIMITS.items()}
+
+
+def _read_pressure(path, review):
+    return monitor.read_status(
+        path, review.container_id, review.started_at, allow_stale=True
+    )
+
+
+def _live(box, path, target, review, proposal):
+    sampled_at = None
+    data = target.record.data
+
+    def require_owner():
+        # A recovery Reader or quiet sync can use a running generation without
+        # an ordinary V2 controller. This liveness check takes no service lease.
+        if opencode_compat.major(
+            data.get("opencode_version", "1.0.0")
+        ) == 2 and not workspace_service.controller_running(
+            box, data, create_runtime=False
+        ):
+            raise actuator.LimitError("busy")
+
+    def admit_cgroup(identity):
+        nonlocal sampled_at
+        pid, start, cgroup, leaf = identity
+        args = (review.container_id, review.started_at, pid, cgroup)
+        observation = sampler.sample(*args)
+        sampled_identity = observation["state"]["identity"]
+        if sampled_identity[:2] != [pid, start] or tuple(sampled_identity[-2:]) != leaf:
+            raise actuator.LimitError("stale")
+        if proposal.resource == "cpu":
+            # Rate-based ancestor and host spare CPU need two samples. This is
+            # an explicit decision; sustained automatic throttling is not required.
+            time.sleep(_CPU_SAMPLE_INTERVAL)
+            observation = sampler.sample(*args, previous=observation)
+            if observation["state"]["identity"] != sampled_identity:
+                raise actuator.LimitError("stale")
+        row = observation["resources"][proposal.resource]
+        if row.get("limit_kind") != "finite" or row.get("limit") != proposal.current:
+            raise actuator.LimitError("stale")
+        room = row.get("increase_room")
+        if type(room) is not int or room < proposal.target - proposal.current:
+            raise actuator.ReserveError()
+        sampled_at = observation["state"]["monotonic_ns"]
+
+    def dispatch():
+        require_owner()
+        if sampled_at is None or not (
+            0 <= time.monotonic_ns() - sampled_at <= monitor._FRESH * 10**9
+        ):
+            raise actuator.ReserveError()
+
+    require_owner()
+    with monitor._budget(path) as admitted:
+        if not admitted or workspace_reset.pending(box, path, data) is not None:
+            raise FixError("busy")
+        pressure = _read_pressure(path, review)
+        if pressure is None or pressure["observed_at"] < review.observed_at:
+            raise FixError("stale")
+        if pressure.get("action", {}).get("outcome") == "unverified":
+            raise FixError("unverified")
+        changes = {proposal.resource: proposal.target}
+        verified = actuator.live(
+            box,
+            review.workspace_id,
+            review.container_id,
+            review.started_at,
+            changes,
+            reviewed=target,
+            admit_cgroup=admit_cgroup,
+            dispatch=dispatch,
+        )
+        if type(verified) is not dict or verified != changes:
+            raise FixError("unverified")
+
+
+@contextmanager
+def _lifetime(path):
+    # Use the same inode and nonblocking flock as the CLI lifetime lock. Open it
+    # via the pinned registration directory so a substituted symlink is refused.
+    with control._workspace_directory(path) as directory:
+        try:
+            fd = control._open_file(directory, "lock", write=True, private=False)
+        except FileNotFoundError:
+            try:
+                fd = control._open_file(directory, "lock", write=True, create=True)
+            except FileExistsError:
+                fd = control._open_file(directory, "lock", write=True, private=False)
+        with os.fdopen(fd, "r+") as stream:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise FixError("busy") from None
+            control._same_file(directory, "lock", fd, private=False)
+            held = workspace_service.LIFECYCLE_LOCK.set((path, stream))
+            try:
+                yield
+            finally:
+                workspace_service.LIFECYCLE_LOCK.reset(held)
+
+
+def _permanent(box, path, target, review, proposal):
+    data = target.record.data
+    name = _RESET_LIMIT[proposal.resource]
+    saved = workspace_reset.saved_limits(data)[name]
+    if not (name == "swap" and name not in data):
+        minimum = 0 if name == "swap" else 1
+        if type(saved) is not int or not minimum <= saved < proposal.target:
+            raise FixError("stale")
+    with _lifetime(path):
+        if workspace_reset.pending(box, path, data) is not None:
+            # Existing explicit reset retry is the reconciliation path.
+            raise FixError("busy")
+        pressure = _read_pressure(path, review)
+        if pressure is None or pressure["observed_at"] != review.observed_at:
+            raise FixError("stale")
+        request = workspace_reset.Request("fixed", limits={name: proposal.target})
+        result = workspace_reset.apply_fixed(
+            box, path, data, request, None, reviewed=target
+        )
+        if type(result) is not int or result != 0:
+            raise FixError("unverified")
+
+
+def apply(box, review, proposal):
+    """Revalidate an issued action and report only a verified single effect."""
+    if os.environ.get("OC_BOX_CONTAINER") == "1":
+        raise FixError("unavailable")
+    try:
+        record = tui_limit_apply._workspace_record(box, review.workspace_id)
+        if record.row.project != review.project:
+            raise FixError("stale")
+        path, data = record.row.record_path, record.data
+        if (
+            entrypoint_migration.durable_registry(data)
+            or runtime_safeguard.current() is not None
+            or runtime_safeguard.load(box, path) is not None
+        ):
+            raise FixError("unavailable")
+        target = actuator.ReviewedTarget(
+            record,
+            review.container_id,
+            review.state,
+            review.started_at,
+            proposal.resource,
+            proposal.current,
+            actuator.stop_observation(path, data),
+        )
+        if proposal.kind == "live":
+            _live(box, path, target, review, proposal)
+        else:
+            _permanent(box, path, target, review, proposal)
+    except FixError:
+        raise
+    except actuator.ReserveError:
+        raise FixError("reserve") from None
+    except actuator.LimitError as exc:
+        reason = exc.reason
+        raise FixError(
+            reason if reason in ("busy", "stale", "unverified") else "unavailable"
+        ) from None
+    except tui_limit_apply.tui_storage.StorageError:
+        raise FixError("stale") from None
+    except Exception:
+        raise FixError("unavailable") from None

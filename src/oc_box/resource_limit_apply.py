@@ -48,6 +48,49 @@ _OCI_LIMITS = {
 }
 
 
+class ReserveError(LimitError):
+    """The interactive increase exceeded the verified shared budget."""
+
+    def __init__(self):
+        super().__init__("unsupported")
+
+
+@dataclass(frozen=True)
+class ReviewedTarget:
+    """Bind an interactive update to the registration and its action epoch."""
+
+    record: verified.tui_storage.WorkspaceActionRecord
+    container: str
+    state: str
+    started_at: str
+    resource: str
+    current: int
+    stop_token: str | None
+
+    def verify_stop(self):
+        _require(
+            stop_observation(self.record.row.record_path, self.record.data)
+            == self.stop_token,
+            "stale",
+        )
+
+
+def stop_observation(path, data):
+    """Observe stop intent, including its absence for ordinary legacy V1."""
+    control = verified.workspace_control
+    version = data.get("opencode_version", "1.0.0")
+    if verified.opencode_compat.major(version) != 2 and not os.path.lexists(
+        path.with_name("control")
+    ):
+        return None
+    try:
+        token, uncertain = control.disposal_observation(path)
+    except control.ControlError:
+        raise LimitError("busy") from None
+    _require(not uncertain, "busy")
+    return token
+
+
 def _requested(changes):
     _require(type(changes) is dict and 0 < len(changes) <= len(_RANGES))
     _require(changes.keys() <= _RANGES.keys())
@@ -351,16 +394,35 @@ def _apply(
     admit=None,
     dispatch=None,
     prepare=None,
+    reviewed=None,
+    admit_cgroup=None,
 ):
     attempted = False
     try:
         deadline = time.monotonic() + verified._SECONDS
 
         def registration():
-            return _check("workspace-record", _registration, box, workspace, path, data)
+            current = _check(
+                "workspace-record", _registration, box, workspace, path, data
+            )
+            if reviewed is not None:
+                record, guard = current
+                _require(record == reviewed.record, "stale")
+                _require(
+                    guard is None
+                    and runtime_safeguard.current() is None
+                    and not entrypoint_migration.durable_registry(record.data)
+                )
+            return current
 
         original = registration()
         record, guard = original
+
+        def verify_stop():
+            if reviewed is not None:
+                reviewed.verify_stop()
+
+        verify_stop()
         with (
             verified._engine(box, deadline) as (engine, scope),
             verified._admission(record, include_v1_control=True) as allowed,
@@ -372,6 +434,7 @@ def _apply(
                 _require(_check("engine-info", engine.scope) == scope, "engine-scope")
                 allowed()
                 lock_current()
+                verify_stop()
 
             def snapshot():
                 return _check(
@@ -382,12 +445,22 @@ def _apply(
                     record,
                     guard,
                     scope,
-                    container,
+                    container if reviewed is None else reviewed.container,
                     started_at,
                 )
 
             recheck()
             before = snapshot()
+            if reviewed is not None:
+                # The stopped path additionally requires the exact reviewed
+                # state and start rather than accepting any verified stopped run.
+                _require(before.limits[reviewed.resource] == reviewed.current, "stale")
+                _require(
+                    started_at == reviewed.started_at and reviewed.state == "running"
+                    if started_at is not None
+                    else before.generation[:2] == (reviewed.state, reviewed.started_at),
+                    "stale",
+                )
             same = all(before.limits[name] == value for name, value in changes.items())
             if path is None:
                 _require(
@@ -430,12 +503,15 @@ def _apply(
                 prepare({**_binding(engine, scope, before), "post": post})
             if admit is not None:
                 admit()
+            if admit_cgroup is not None:
+                admit_cgroup(before.cgroup.identity)
             recheck()
             _require(snapshot() == before, "stale")
             if dispatch is not None:
                 dispatch()
             allowed()
             lock_current()
+            verify_stop()
             # A competing external Podman user still need not honor oc-box's
             # locks. Bind dispatch to the full ID and treat failed readback as
             # uncertain; never retry inside this pass.
@@ -455,8 +531,9 @@ def _apply(
             raise
         raise LimitError("unverified") from None
     except Exception as error:
-        reason = error.reason if isinstance(error, LimitError) else "unsupported"
-        raise LimitError("unverified" if attempted else reason) from None
+        if not attempted and isinstance(error, LimitError):
+            raise error from None
+        raise LimitError("unverified" if attempted else "unsupported") from None
 
 
 def live(
@@ -470,6 +547,8 @@ def live(
     expected_cgroup: tuple | None = None,
     admit=None,
     dispatch=None,
+    reviewed: ReviewedTarget | None = None,
+    admit_cgroup=None,
 ) -> dict[str, int]:
     """Verify live updates to one generation; CPU is millicores and swap is swap-only.
 
@@ -479,7 +558,9 @@ def live(
     this callback the actuator verifies the full snapshot again, then calls
     ``dispatch()`` for the caller's final owning-policy and stop checks. Both
     callbacks run inside the gates and raise to abort. ``LimitError`` reason
-    ``unverified`` means a dispatch may already have changed limits.
+    ``unverified`` means a dispatch may already have changed limits. An
+    interactive review pins the registration, old limit and stop observation;
+    ``admit_cgroup(identity)`` checks capacity for the verified live cgroup.
     """
     _require(tui_limits._identity(workspace_id, container, started_at))
     changes = _requested(changes)
@@ -505,11 +586,20 @@ def live(
         expected_cgroup=expected_cgroup,
         admit=admit,
         dispatch=dispatch,
+        reviewed=reviewed,
+        admit_cgroup=admit_cgroup,
     )
 
 
 def offline(
-    box, path, data, changes: dict[str, int], *, expected=None, prepare=None
+    box,
+    path,
+    data,
+    changes: dict[str, int],
+    *,
+    expected=None,
+    prepare=None,
+    reviewed: ReviewedTarget | None = None,
 ) -> dict[str, int]:
     """Verify persisted engine limits under the caller's lifetime workspace lock.
 
@@ -520,6 +610,8 @@ def offline(
     explicit retry; it never dispatches an update. The caller publishes registry
     changes only after the verified result. ``LimitError.reason`` is a fixed
     category; ``unverified`` means a dispatch may already have changed limits.
+    An interactive review additionally requires the exact stopped generation,
+    prior persisted cap and stop observation before preparing intent.
     """
     _require(type(data) is dict and type(data.get("id")) is str)
     _require(isinstance(path, (str, Path)))
@@ -544,4 +636,5 @@ def offline(
         data=data.copy(),
         expected=expected,
         prepare=prepare,
+        reviewed=reviewed,
     )
