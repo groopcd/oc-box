@@ -234,7 +234,8 @@ def _check_send_store(stack, startup, scope, deadline):
         db.execute("PRAGMA temp_store=MEMORY")
         _no_stored_provider_overrides(db)
         # Match the reviewed root and persisted model at its original
-        # location. Do not select or return arbitrary session/model data.
+        # location. Stock fromRow treats both NULL and empty path as no
+        # subpath. Do not select or return arbitrary session/model data.
         layout = history._SESSION_LAYOUT
         _require(
             db.execute("PRAGMA main.table_list('session_v2')").fetchall()
@@ -246,7 +247,8 @@ def _check_send_store(stack, startup, scope, deadline):
             db.execute(
                 "SELECT 1 FROM main.session_v2 NOT INDEXED"
                 " WHERE id = ? COLLATE BINARY AND directory = ? COLLATE BINARY"
-                " AND parent_id IS NULL AND workspace_id IS NULL AND path IS NULL"
+                " AND parent_id IS NULL AND workspace_id IS NULL"
+                " AND (path IS NULL OR path = '' COLLATE BINARY)"
                 " AND time_archived IS NULL AND revert IS NULL"
                 " AND fork_session_id IS NULL AND fork_boundary IS NULL"
                 " AND agent = 'build' COLLATE BINARY"

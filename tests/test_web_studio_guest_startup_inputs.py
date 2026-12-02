@@ -131,8 +131,9 @@ class GuestStartupInputsTests(GuestStaticConfigFixture, unittest.TestCase):
             for schema in (_CREDENTIAL_SCHEMA, KV_SCHEMA, _session_table()):
                 db.execute(schema)
             db.execute(
-                "INSERT INTO session_v2 (id, directory, agent, model) VALUES (?, ?, ?, ?)",
-                (provider._ROOT, cwd, "build", json.dumps(provider._MODEL_REF)),
+                "INSERT INTO session_v2 (id, directory, path, agent, model)"
+                " VALUES (?, ?, '', 'build', ?)",
+                (provider._ROOT, cwd, json.dumps(provider._MODEL_REF)),
             )
             db.commit()
             self.assertEqual(
@@ -216,6 +217,15 @@ class GuestStartupInputsTests(GuestStaticConfigFixture, unittest.TestCase):
                         self.fail("Accepted an unreviewed staged Send input.")
 
     def test_staged_send_uses_committed_wal_for_root_credentials_and_cache(self):
+        with (
+            self.send_startup(change="UPDATE session_v2 SET path = NULL") as (
+                owner,
+                env,
+            ),
+            self.pin(owner, env, staged_send=True) as observation,
+        ):
+            observation.check_before_spawn(env=env, deadline=self.deadline)
+
         for label, change in (
             (
                 "credential",
@@ -226,6 +236,8 @@ class GuestStartupInputsTests(GuestStaticConfigFixture, unittest.TestCase):
             ("unknown key", "INSERT INTO kv VALUES (X'01', '{}', 0, 0)"),
             ("child", "UPDATE session_v2 SET parent_id = 'ses_parent'"),
             ("location", "UPDATE session_v2 SET directory = '/foreign'"),
+            ("subpath", "UPDATE session_v2 SET path = 'nested'"),
+            ("blob path", "UPDATE session_v2 SET path = X''"),
             (
                 "model",
                 "UPDATE session_v2 SET model = json_set(model, '$.variant', 'other')",
