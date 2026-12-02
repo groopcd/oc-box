@@ -1729,18 +1729,20 @@ pressure** for live and saved limits, headroom, peaks, denials, policy
 ceilings, and the last update outcome.  Pausing the dashboard does not
 pause monitoring.  Disk size scans are still explicit.
 
-Select **Fix** on a warning or critical workspace to review one proposed
-limit increase at a time.  Edit the target within the stated bounds to
-preview the matching ‘podman update’ or ‘oc-box reset’ command.  The
-displayed command is for manual use; the dashboard does not execute it
-through a shell.  **Apply** changes only the chosen limit after
-rechecking the exact workspace and container; **Cancel** closes the
-review.  A live increase needs verified host and parent cgroup headroom
-and does not change the saved setting.  A permanent increase applies and
-saves a fixed limit only on the verified stopped container.  Stop the
-workspace normally first, then select it and use **Fix** on its retained
-warning.  The review does not start, stop, or rebuild the workspace.
-Demo and read-only mode show proposals with Apply disabled.
+**Fix** sits next to **Apply** and is greyed out unless the selected
+workspace has a warning or critical pressure reading.  Select it to
+review one proposed limit increase at a time.  Edit the target within
+the stated bounds to preview the matching ‘podman update’ or ‘oc-box
+reset’ command.  The displayed command is for manual use; the dashboard
+does not execute it through a shell.  **Apply** changes only the chosen
+limit after rechecking the exact workspace and container; **Cancel**
+closes the review.  A live increase needs verified host and parent
+cgroup headroom and does not change the saved setting.  A permanent
+increase applies and saves a fixed limit only on the verified stopped
+container.  Stop the workspace normally first, then select it and use
+**Fix** on its retained warning.  The review does not start, stop, or
+rebuild the workspace.  Demo and read-only mode show proposals with
+Apply disabled.
 
 The retained-activity card shows existing oc-box journal categories
 only; it does not load external logs, inspect agent calls or add
@@ -6008,20 +6010,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5765
 Node: Commands11745
-Node: Options184427
-Node: Lifecycle and persistence254294
-Node: Distribution images256713
-Node: Sessions and recovery261790
-Node: Devices and host permissions268476
-Node: Resource reports270833
-Node: Configuration and environment272944
-Node: Files284325
-Node: Exit status295235
-Node: Examples296643
-Node: Troubleshooting298811
-Node: Installation and manuals311478
-Node: Authors and license321668
-Node: See also322275
+Node: Options184512
+Node: Lifecycle and persistence254379
+Node: Distribution images256798
+Node: Sessions and recovery261875
+Node: Devices and host permissions268561
+Node: Resource reports270918
+Node: Configuration and environment273029
+Node: Files284410
+Node: Exit status295320
+Node: Examples296728
+Node: Troubleshooting298896
+Node: Installation and manuals311563
+Node: Authors and license321753
+Node: See also322360
 
 End Tag Table
 

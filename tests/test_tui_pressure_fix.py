@@ -87,6 +87,7 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
     async def open_fix(self, app, pilot):
         button = app.query_one("#fix-pressure", Button)
         self.assertTrue(button.display)
+        self.assertFalse(button.disabled)
         button.scroll_visible(animate=False)
         await pilot.pause()
         self.assertTrue(await pilot.click(button))
@@ -113,6 +114,13 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
     ):
         backend = FixBackend()
         async with self.dashboard(backend, demo=True) as (app, pilot):
+            await pilot.resize_terminal(118, 38)
+            await pilot.pause()
+            fix = app.query_one("#fix-pressure", Button)
+            apply = app.query_one("#apply-live-limits", Button)
+            self.assertEqual(list(fix.parent.children)[-2:], [apply, fix])
+            self.assertEqual(apply.region.y, fix.region.y)
+            self.assertLessEqual(fix.region.right, fix.parent.content_region.right)
             await pilot.resize_terminal(80, 24)
             app.query_one("#workspace-inspector", Collapsible).collapsed = False
             dialog = await self.open_fix(app, pilot)
@@ -135,7 +143,10 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
             for target in (HEALTHY, UNAVAILABLE):
                 picker.value = target
                 await pilot.pause()
-                self.assertFalse(app.query_one("#fix-pressure", Button).display)
+                self.assertTrue(fix.display)
+                self.assertTrue(fix.disabled)
+                self.assertEqual(fix.label.plain, "Fix")
+                self.assertEqual(fix.styles.border.top[0], "round")
             picker.value = STOPPED
             await pilot.pause()
             dialog = await self.open_fix(app, pilot)
