@@ -703,9 +703,9 @@ def source_probe_environment(env, *, workspace_v2):
     if not workspace_v2:
         yield env
         return
-    # Unit and native fixtures both use TMPDIR descendants as real AF_UNIX
-    # addresses. The disk-backed batch parent may exceed that address budget.
-    with tempfile.TemporaryDirectory(prefix="ocb-n-", dir="/tmp") as scratch:
+    # Keep both the synthetic Unix addresses and full flat-install review
+    # within their fixed bounds, independent of the disk-backed batch path.
+    with tempfile.TemporaryDirectory(prefix="", dir="/tmp") as scratch:
         yield {**env, "TMPDIR": scratch}
 
 
