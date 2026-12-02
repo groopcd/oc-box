@@ -94,9 +94,11 @@ Stage the separately reviewed offline inputs before isolating the guest:
   their SHA-256 digests, and those resolved local wheels. Include the
   cryptography, Textual, pyte and Pillow test dependencies and their needed
   dependencies. No requirements expressions, index configuration, or direct
-  URLs. Install into a separate test environment. For v2 only, also stage
-  the independently audited and hash-checked Python members of the pyte and
-  wcwidth wheels in the live test installation so the real viewport can run.
+  URLs. Install into a separate test environment. For v2, install the exact
+  reviewed oc-box wheel there so clean test subprocesses can import it;
+  discovery itself still imports checkout sources. Stage only the independently
+  audited and hash-checked Python members of the pyte and wcwidth wheels in
+  the live test installation so the real viewport can run.
 - In `security-dir`, the exact separately retained CodeQL outputs for Actions,
   JavaScript, and Python, and the pip-audit report for the reviewed resolved
   release build/test dependencies. `security.json` has format

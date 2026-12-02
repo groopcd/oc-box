@@ -664,7 +664,15 @@ def viewport_dependencies(contract, batch, expected):
 
 
 def source_test_python(
-    contract, interpreter, env, batch, directory, expected, *, staged=False
+    contract,
+    interpreter,
+    env,
+    batch,
+    directory,
+    expected,
+    *,
+    staged=False,
+    app_wheel=None,
 ):
     if not staged:
         stage_test_wheels(contract, batch, directory, expected)
@@ -677,7 +685,12 @@ def source_test_python(
         quiet=True,
     )
     python = test_venv / "bin/python"
-    pip_install(python, sorted((batch / "test-wheels").iterdir()), env, batch)
+    wheels = sorted((batch / "test-wheels").iterdir())
+    if app_wheel is not None:
+        # Discovery uses checkout sources, but clean Python subprocesses
+        # also need the exact noneditable package in this test environment.
+        wheels.append(app_wheel)
+    pip_install(python, wheels, env, batch)
     command(
         [python, "-I", "-B", "-m", "pip", "--isolated", "check"], env, batch, quiet=True
     )
@@ -718,13 +731,18 @@ _NATIVE_TESTS = {
 }
 
 
-def run_script(python, source, script, pycache, env, *args, seconds=120):
+def run_script(
+    python, source, script, pycache, env, *args, seconds=120, source_imports=False
+):
     # -I drops the script path. Restore just its tracked directory for
-    # explicit sibling imports (no cwd, user-site, or inherited PYTHONPATH).
+    # sibling imports and, for v2 native smoke checks, the tracked package.
+    imports = "str(pathlib.Path(script).parent)"
+    if source_imports:
+        imports = f"{str(source / 'src')!r},{imports}"
     code = (
         "import pathlib,runpy,sys;"
         "script=sys.argv[1];sys.argv=sys.argv[1:];"
-        "sys.path[:0]=[str(pathlib.Path(script).parent)];"
+        f"sys.path[:0]=[{imports}];"
         "runpy.run_path(script,run_name='__main__')"
     )
     command(
@@ -1240,6 +1258,10 @@ def main(argv=None):
                 for name in ("node", "makeinfo", "age")
             )
         )
+        if workspace_v2:
+            read_pin(
+                copies["wheel"], maximum=48 * _MIB, expected=args.expect_wheel_sha256
+            )
         test_python = source_test_python(
             contract,
             interpreter,
@@ -1248,6 +1270,7 @@ def main(argv=None):
             paths["test_deps_dir"],
             args.expect_test_deps_sha256,
             staged=workspace_v2,
+            app_wheel=copies["wheel"] if workspace_v2 else None,
         )
         unit = contract.load_json(
             command(
@@ -1290,7 +1313,14 @@ def main(argv=None):
             if checkpoint == "native-stopped-history":
                 native_args.extend(("--release", "2.4.1"))
             run_script(
-                test_python, source, relative, pycache, env, *native_args, seconds=240
+                test_python,
+                source,
+                relative,
+                pycache,
+                env,
+                *native_args,
+                seconds=240,
+                source_imports=workspace_v2,
             )
             result["checks"][checkpoint] = "passed"
 

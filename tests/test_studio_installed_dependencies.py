@@ -27,6 +27,31 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class StockNativeSourceImportTests(unittest.TestCase):
+    def test_explicit_source_imports_do_not_depend_on_the_test_venv(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, tests = root / "src", root / "tests"
+            source.mkdir()
+            tests.mkdir()
+            module = source / "studio_native_source_probe.py"
+            module.write_text("identity = 'approved source'\n")
+            (tests / "probe.py").write_text(
+                "import studio_native_source_probe as probe\n"
+                "assert probe.identity == 'approved source'\n"
+                f"assert probe.__file__ == {str(module)!r}\n"
+            )
+            env = {
+                "HOME": str(root),
+                "PATH": "/usr/bin:/bin",
+                "PYTHONPATH": str(source),
+            }
+            args = (Path(sys.executable), root, "tests/probe.py", root / "pycache", env)
+            with self.assertRaises(runner.Refused):
+                runner.run_script(*args)
+            runner.run_script(*args, source_imports=True)
+
+
 def wheel(path, *, requires=None, pure="true", extra=None):
     name, version, tag, _, _ = path.name.split("-")
     release = f"{name}-{version}.dist-info"
