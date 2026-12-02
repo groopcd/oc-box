@@ -1,0 +1,409 @@
+"""Offline tests: real inert sockets/pidfds, no perf, BPF load, or desktop."""
+
+from contextlib import ExitStack
+import ctypes
+from hashlib import sha256
+import os
+from pathlib import Path
+import shutil
+import socket
+from struct import pack
+from subprocess import Popen
+import subprocess
+import sys
+from time import monotonic_ns
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from tools.studio_installed_fixture import (
+    _xorg_click_kernel as kernel,
+    xorg_click_loader as loader,
+    xorg_click_trace as trace,
+)
+from tools.studio_installed_fixture.send_coordination import HeldSendChild
+from tools.studio_installed_fixture.x11_delivery import DeliveryUnverified
+
+
+_NONCE = bytes(range(16))
+_RESULT = trace._RESULT.pack(_NONCE, 2, 0, 0, 2) + bytes(2 * trace._EVENT.size)
+_OBJECT = b"inert BPF object"
+_CREDS = (os.getpid(), os.getuid(), os.getgid())
+
+
+def _due():
+    return monotonic_ns() + 2 * trace._NS
+
+
+def _plan(expiry, **overrides):
+    fields = dict(
+        expiry=expiry,
+        nonce=_NONCE,
+        pid=os.getpid(),
+        base=0x400000,
+        index=2,
+        xid=0x400020,
+        root=0x1001,
+        x=120 << 16,
+        y=54 << 16,
+        wx=20 << 16,
+        wy=24 << 16,
+        opcode=131,
+        device=2,
+        source=4,
+    )
+    fields.update(overrides)
+    return trace._CONFIG.pack(*fields.values())
+
+
+class ScopeTests(unittest.TestCase):
+    def test_unqualified_paths_refuse_before_obtaining_any_resources(self):
+        with patch.object(loader.socket, "socketpair", side_effect=AssertionError):
+            with self.assertRaisesRegex(DeliveryUnverified, "supervisor-unavailable"):
+                loader.arm_probe(None)
+            with self.assertRaisesRegex(DeliveryUnverified, "supervisor-unavailable"):
+                loader._worker_exchange(None, None, None)
+            with self.assertRaisesRegex(DeliveryUnverified, "supervisor-unavailable"):
+                with loader._supervisor_exchange(None, None, None, None, None, None):
+                    self.fail("unavailable adapter yielded")
+
+    def test_only_one_bounded_exact_plan_shape(self):
+        expiry = _due()
+        self.assertEqual(
+            loader._plan_values(_plan(expiry), 1000, 1000, expiry),
+            (expiry, _NONCE, os.getpid()),
+        )
+        for variant in (
+            {"nonce": bytes(16)},
+            {"pid": 1},
+            {"base": 3},
+            {"index": 3},
+            {"xid": 0x800010},
+            {"root": 0x400020},
+            {"x": (20 << 16) + 1},
+            {"wx": -65536},
+            {"opcode": 127},
+            {"source": 2},
+        ):
+            with self.subTest(variant=variant), self.assertRaises(DeliveryUnverified):
+                loader._plan_values(_plan(expiry, **variant), 1000, 1000, expiry)
+        for invalid in (
+            (_plan(expiry) + b"x", 1000, 1000, expiry),
+            (_plan(expiry), 0, 1000, expiry),
+            (_plan(expiry), 1000, 0, expiry),
+            (_plan(expiry), 1000, 1000, expiry - 1),
+            (_plan(1), 1000, 1000, expiry),
+        ):
+            with self.assertRaises(DeliveryUnverified):
+                loader._plan_values(*invalid)
+
+    def test_pidfd_identity_and_authenticated_ancillary_custody(self):
+        parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        original = os.pidfd_open(os.getpid())
+        with parent, worker, ExitStack() as held:
+            held.callback(os.close, original)
+            loader._pidinfo(original, os.getpid())
+            with self.assertRaises(DeliveryUnverified):
+                loader._pidinfo(original, os.getpid() + 1)
+            worker.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            descriptors = set(os.listdir("/proc/self/fd"))
+            for sender, payload, want_descriptor in (
+                ((_CREDS[0] + 1, *_CREDS[1:]), b"plan", True),
+                (_CREDS, b"x" * (loader._MAX_FRAME + 1), True),
+                (_CREDS, b"unexpected-fd", False),
+            ):
+                loader._send(parent, payload, original)
+                with self.assertRaises(DeliveryUnverified):
+                    loader._receive(
+                        worker,
+                        sender,
+                        descriptor_into=held if want_descriptor else None,
+                    )
+                self.assertEqual(set(os.listdir("/proc/self/fd")), descriptors)
+            loader._send(parent, b"plan", original)
+            raw, copy = loader._receive(worker, _CREDS, descriptor_into=held)
+            self.assertEqual(raw, b"plan")
+            self.assertFalse(os.get_inheritable(copy))
+            loader._pidinfo(copy, os.getpid())
+            parent.shutdown(socket.SHUT_WR)
+            self.assertEqual(loader._receive(worker, _CREDS), (b"", None))
+
+    def test_inert_task_requires_exact_binary_and_account_after_pidfd_binding(self):
+        executable = Path("/proc/self/exe").readlink()
+        with ExitStack() as held, patch.object(loader, "_XORG", executable):
+            pid = os.getpid()
+            original = os.pidfd_open(pid)
+            held.callback(os.close, original)
+            with (
+                ExitStack() as files,
+                self.assertRaisesRegex(DeliveryUnverified, "elf"),
+            ):
+                loader._PinnedTask(files, pid, os.getuid(), os.getgid(), original)
+            with ExitStack() as files, patch.object(trace, "_stock_elf"):
+                task = loader._PinnedTask(
+                    files, pid, os.getuid(), os.getgid(), original
+                )
+                self.assertIsNone(task.current())
+                task.uid += 1
+                with self.assertRaises(DeliveryUnverified):
+                    task.current()
+
+
+_INERT_WORKER = """
+import os, socket, sys
+from contextlib import ExitStack
+from tools.studio_installed_fixture import xorg_click_loader as m
+from tools.studio_installed_fixture import xorg_click_trace as t
+fd, deadline = map(int, sys.argv[1:3])
+mode = sys.argv[3]
+creds = (os.getppid(), os.getuid(), os.getgid())
+with socket.socket(fileno=fd) as wire, ExitStack() as fds:
+    assert wire.getsockname() == wire.getpeername() == ""
+    assert wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, m._CRED.size) == m._CRED.pack(*creds)
+    raw, original = m._expect(wire, creds, deadline, descriptor_into=fds)
+    assert raw.startswith(m._PLAN) and len(raw) == 84
+    _, nonce, pid, *rest = t._CONFIG.unpack(raw[12:])
+    m._pidinfo(original, pid)
+    m._send(wire, m._READY + nonce)
+    if m._expect(wire, creds, deadline) != (m._STOP + nonce, None):
+        sys.exit(9)
+    assert m._expect(wire, creds, deadline) == (b"", None)
+    fds.close()
+    m._send(wire, m._RESULT + t._RESULT.pack(nonce, 2, 0, 0, 2) + bytes(96))
+    if mode == "extra":
+        m._send(wire, b"surplus")
+    if mode == "exit":
+        sys.exit(4)
+"""
+
+
+class CustodyTests(unittest.TestCase):
+    def test_result_waits_for_exact_child_reap_and_eof(self):
+        for mode in ("ok", "cancel", "extra", "exit", "leak"):
+            processes = []
+
+            def spawn(fd, deadline):
+                if mode == "leak":
+                    files.callback(os.close, os.dup(fd))
+                process = Popen(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        _INERT_WORKER,
+                        str(fd),
+                        str(deadline),
+                        mode,
+                    ],
+                    pass_fds=(fd,),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                processes.append(process)
+                return HeldSendChild(process)
+
+            with (
+                self.subTest(mode=mode),
+                ExitStack() as files,
+                patch.object(loader, "_require_verified_supervisor"),
+            ):
+                original = os.pidfd_open(os.getpid())
+                files.callback(os.close, original)
+                expiry = _due()
+                plan = trace.ProbePlan(os.getpid(), -1, _plan(expiry))
+                manager = loader._supervisor_exchange(
+                    plan, original, 1000, 1000, expiry, spawn
+                )
+                if mode == "ok":
+                    with manager as take:
+                        with self.assertRaises(DeliveryUnverified):
+                            take()
+                    self.assertEqual(take(), _RESULT)
+                    with self.assertRaises(DeliveryUnverified):
+                        take()
+                elif mode == "cancel":
+                    with self.assertRaises(KeyboardInterrupt):
+                        with manager as take:
+                            raise KeyboardInterrupt
+                    with self.assertRaises(DeliveryUnverified):
+                        take()
+                else:
+                    with self.assertRaises(DeliveryUnverified):
+                        with manager as take:
+                            pass
+                    with self.assertRaises(DeliveryUnverified):
+                        take()
+                self.assertIsNotNone(processes[0].returncode)
+
+
+class _FakeBPF:
+    def __init__(self):
+        self.events = []
+        self.names = tuple(kernel._MAPS)
+        self.fds = [os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC) for _ in range(4)]
+        self.plan = bytes(trace._CONFIG.size)
+        self.result = bytes(trace.SNAPSHOT_SIZE)
+
+    def bpf_object__open_mem(self, *_):
+        return "object"
+
+    def libbpf_get_error(self, *_):
+        return 0
+
+    def bpf_object__next_program(self, _, previous):
+        return "program" if previous is None else None
+
+    def bpf_program__name(self, _):
+        return b"stock_click"
+
+    def bpf_program__type(self, _):
+        return 2
+
+    def bpf_object__load(self, _):
+        self.events.append("load")
+        return 0
+
+    def bpf_object__next_map(self, _, previous):
+        return {None: 0x100, 0x100: 0x101, 0x101: 0x102, 0x102: None}[previous]
+
+    def bpf_map__name(self, handle):
+        return self.names[handle - 0x100]
+
+    def bpf_map__fd(self, handle):
+        return self.fds[handle - 0x100]
+
+    def bpf_obj_get_info_by_fd(self, fd, output, _):
+        name = self.names[self.fds.index(fd)]
+        size, flags = kernel._MAPS[name]
+        data = pack("=IIIIII16s", 2, fd + 1, 4, size, 1, flags, name)
+        ctypes.memmove(output, data, len(data))
+        return 0
+
+    def bpf_program__fd(self, _):
+        return self.fds[3]
+
+    def bpf_map_update_elem(self, fd, _, plan, __):
+        self.events.append("write-plan")
+        self.plan = plan.raw
+        return 0
+
+    def bpf_map_freeze(self, fd):
+        self.events.append("freeze-plan")
+        return 0
+
+    def bpf_map_lookup_elem(self, fd, _, output):
+        if fd == self.fds[0]:
+            self.events.append("read-plan")
+            data = self.plan
+        elif fd == self.fds[1]:
+            self.events.append("read-result")
+            data = self.result
+        else:
+            raise AssertionError("private recipient state was read")
+        ctypes.memmove(output, data, len(data))
+        return 0
+
+    def bpf_object__close(self, _):
+        self.events.append("close-object")
+        for fd in self.fds:
+            os.close(fd)
+
+
+class KernelContractTests(unittest.TestCase):
+    def test_wrong_bpf_object_refuses_before_loading_library(self):
+        with (
+            patch.object(kernel, "_bpf_api", side_effect=AssertionError),
+            self.assertRaises(DeliveryUnverified),
+        ):
+            kernel._capture(None, b"", _OBJECT, None)
+
+    def test_frozen_plan_and_detach_before_snapshot_read(self):
+        for stop_failure in (False, True):
+            lib = _FakeBPF()
+            perf = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
+            task = SimpleNamespace(current=lambda: None)
+            plan = _plan(_due())
+
+            def ioctl(fd, code, argument):
+                self.assertEqual(fd, perf)
+                phase, expected = {
+                    kernel._SET_BPF: ("attach", lib.fds[3]),
+                    kernel._ENABLE: ("enable", 0),
+                    kernel._DISABLE: ("disable", 0),
+                }[code]
+                self.assertEqual(argument, expected)
+                lib.events.append(phase)
+                return 0
+
+            def stop():
+                lib.events.append("stop")
+                if stop_failure:
+                    raise InterruptedError
+                lib.result = _RESULT
+
+            with (
+                self.subTest(stop_failure=stop_failure),
+                patch.object(kernel, "_OBJECT_SHA256", sha256(_OBJECT).hexdigest()),
+                patch.object(kernel, "_bpf_api", return_value=lib),
+                patch.object(kernel, "_open_perf", return_value=perf),
+                patch.object(kernel.fcntl, "ioctl", side_effect=ioctl),
+            ):
+                if stop_failure:
+                    with self.assertRaises(InterruptedError):
+                        kernel._capture(task, plan, _OBJECT, stop)
+                else:
+                    self.assertEqual(
+                        kernel._capture(task, plan, _OBJECT, stop), _RESULT
+                    )
+            expected = [
+                "load",
+                "read-plan",
+                "write-plan",
+                "freeze-plan",
+                "read-plan",
+                "read-result",
+                "attach",
+                "enable",
+                "stop",
+                "disable",
+            ]
+            if not stop_failure:
+                expected.append("read-result")
+            self.assertEqual(lib.events, [*expected, "close-object"])
+            for fd in (*lib.fds, perf):
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+
+    @unittest.skipUnless(shutil.which("cc"), "offline UAPI check needs a C compiler")
+    def test_amd64_perf_snapshot_abi_matches_linux_headers(self):
+        staged_attr = kernel._perf_attr(7, 0xA00000)
+        self.assertEqual(
+            kernel._PERF_ATTR.unpack(staged_attr),
+            (7, 72, 0, 1, 0, 0, 1, 0, 0, 0xA00000, trace.PROBE_OFFSET),
+        )
+        source = f"""
+        #include <linux/bpf.h>
+        #include <linux/perf_event.h>
+        #include <stddef.h>
+        #include <sys/ioctl.h>
+        #include <sys/syscall.h>
+        _Static_assert(PERF_ATTR_SIZE_VER1 == {len(staged_attr)}, "perf length");
+        _Static_assert(offsetof(struct perf_event_attr, config1) == 56, "pathname");
+        _Static_assert(offsetof(struct perf_event_attr, config2) == 64, "offset");
+        _Static_assert(PERF_EVENT_IOC_SET_BPF == {kernel._SET_BPF}, "SET_BPF");
+        _Static_assert(PERF_EVENT_IOC_ENABLE == {kernel._ENABLE}, "ENABLE");
+        _Static_assert(PERF_EVENT_IOC_DISABLE == {kernel._DISABLE}, "DISABLE");
+        _Static_assert(PERF_FLAG_FD_CLOEXEC == 8 && SYS_perf_event_open == 298, "open");
+        _Static_assert(BPF_MAP_TYPE_ARRAY == 2 && BPF_PROG_TYPE_KPROBE == 2, "types");
+        _Static_assert(BPF_F_RDONLY == 8 && BPF_F_WRONLY == 16 &&
+                       BPF_F_RDONLY_PROG == 128, "map flags");
+        _Static_assert(offsetof(struct bpf_map_info, name) == 24, "map info");
+        """
+        subprocess.run(
+            ["cc", "-x", "c", "-fsyntax-only", "-"],
+            input=source,
+            text=True,
+            check=True,
+            timeout=10,
+        )
