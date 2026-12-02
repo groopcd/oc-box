@@ -1,6 +1,7 @@
 """Provider-free qualification checks with local subprocess/socket evidence."""
 
 from contextlib import ExitStack
+from dataclasses import replace
 import errno
 from hashlib import sha256
 import os
@@ -10,8 +11,9 @@ import sys
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, PropertyMock, patch
 
+from tools.studio_installed_fixture import provider_bootstrap as bootstrap
 from tools.studio_installed_fixture import provider_exec_qualification as qual
 from tools.studio_installed_fixture.provider_receipts import ProviderEvidenceRefused
 
@@ -142,6 +144,113 @@ class QualificationCases(unittest.TestCase):
         value.identity = object()
         value.generation = SimpleNamespace(prefix=object())
         return value
+
+    def test_terminal_binding_is_latched_and_pin_only_foreground_cannot_retry(self):
+        prefix = object.__new__(qual._EnginePin)
+        command = (f"/proc/{os.getpid()}/fd/44", "--remote=false")
+        reservation = object.__new__(qual._StartupReservation)
+        identity = SimpleNamespace(
+            workspace_id="1" * 32,
+            container_id="2" * 64,
+            started_at="synthetic-start",
+            native_pid=42,
+        )
+        root, cwd = "ses_qualification_root", "/synthetic"
+        review = bootstrap.NativeSendReview(root, "fixture", "model")
+        generation = qual.PassiveGeneration(
+            Path(cwd),
+            identity.workspace_id,
+            identity.container_id,
+            identity.started_at,
+            (),
+            (),
+            prefix,
+            "",
+            reservation=reservation,
+            init=qual.CatatonitInit((), "7" * 64),
+            native_send_review=review,
+        )
+        source = SimpleNamespace(_passive_generation=generation)
+        producer = SimpleNamespace(
+            _owner=SimpleNamespace(_retained_studio=source),
+            _proof=SimpleNamespace(_engine=prefix),
+            _plan=SimpleNamespace(engine_environment=()),
+            _startup=reservation,
+            _engine=prefix,
+            _path=Path(cwd),
+            _baseline="3" * 64,
+        )
+        artifacts = qual.ReviewedArtifacts(("a", ""), ("b", ""), ("c", ""))
+        with (
+            patch.object(qual._EnginePin, "__call__", return_value=command),
+            patch.object(
+                qual.HeldResidentOwner, "_control_withheld", return_value=True
+            ),
+            patch.object(
+                qual.HeldResidentOwner,
+                "native_send_review",
+                new_callable=PropertyMock,
+                return_value=review,
+            ),
+            patch.object(qual.workspace_control, "unchanged", return_value=True),
+            patch.object(
+                qual,
+                "_artifact",
+                side_effect=lambda _, item, __: SimpleNamespace(stamp=item),
+            ) as artifact,
+        ):
+            for bound in (False, True):
+                with self.subTest(bound=bound):
+                    custody = object.__new__(qual.Custody)
+                    custody._held = SimpleNamespace(_scope=SimpleNamespace(cwd=cwd))
+                    custody._fixture = None
+                    custody._terminal_uncertain = False
+                    owner = qual.HeldResidentOwner(
+                        SimpleNamespace(identity=identity), None, custody, producer
+                    )
+                    run = qual._ForegroundLaunch(
+                        owner, identity, (), workspace_only=True, send_only_chat=True
+                    )
+                    source._original_resident_launch = lambda: run
+                    pin = bootstrap._TerminalPin(run, root)
+                    original = bootstrap._TerminalBinding(
+                        pin,
+                        bootstrap.terminal.NativeTerminal(
+                            identity, root, "pty_original", cwd, 43
+                        ),
+                    )
+                    custody._first_terminal = pin
+                    observation = Mock(
+                        return_value=qual.CheckedFixtureProvider(
+                            identity, review, original, qual._ENDPOINT, True, True
+                        )
+                    )
+                    options = dict(image_id="4" * 64, observe_profile=observation)
+                    value = qual.PreservedFDQualification(run, artifacts, **options)
+                    deadline = monotonic() + 5
+                    if not bound:
+                        with self.assertRaises(ProviderEvidenceRefused):
+                            value._capture(deadline)
+                        observation.assert_not_called()
+                        artifact.assert_not_called()
+
+                    run._terminal_binding = custody._first_terminal = original
+                    if bound:
+                        with patch.object(value, "_current"):
+                            value._capture(deadline)
+                        self.assertIs(value.terminal, original)
+                        value._local()
+                        run._terminal_binding = custody._first_terminal = replace(
+                            original
+                        )
+                        with self.assertRaises(ProviderEvidenceRefused):
+                            value._local()
+                    else:
+                        with self.assertRaises(ProviderEvidenceRefused):
+                            qual.PreservedFDQualification(
+                                run, artifacts, **options
+                            )._capture(deadline)
+                        artifact.assert_not_called()
 
     def test_capability_is_issued_only_after_two_distinct_custody_results(self):
         for sessions in ((b"first", b"second"), (b"same", b"same"), (b"only",)):

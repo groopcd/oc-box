@@ -134,7 +134,8 @@ class SerialCases(unittest.TestCase):
         self.custody._fixture = None
         self.custody._terminal_uncertain = False
         self.custody._held = SimpleNamespace(
-            _approved_init=bootstrap.passive.CatatonitInit((), "7" * 64)
+            _scope=SimpleNamespace(cwd=str(cwd)),
+            _approved_init=bootstrap.passive.CatatonitInit((), "7" * 64),
         )
         owner = bootstrap.HeldResidentOwner(
             SimpleNamespace(identity=self.identity),
@@ -149,8 +150,13 @@ class SerialCases(unittest.TestCase):
             workspace_only=True,
             send_only_chat=True,
         )
-        self.run._terminal_pin = self.custody._first_terminal = bootstrap._TerminalPin(
-            self.run, _ROOT
+        self.terminal = self.run._terminal_binding = self.custody._first_terminal = (
+            bootstrap._TerminalBinding(
+                bootstrap._TerminalPin(self.run, _ROOT),
+                bootstrap.terminal.NativeTerminal(
+                    self.identity, _ROOT, "pty_original", str(cwd), 38
+                ),
+            )
         )
         self.witness = object.__new__(native.PreparedSendWitness)
         self.witness._root, self.witness._plan = _ROOT, (_CHAT, _ORIGINAL)
@@ -165,7 +171,12 @@ class SerialCases(unittest.TestCase):
         )
         self.profile = Mock(
             return_value=bootstrap.CheckedFixtureProvider(
-                self.identity, self.review, bootstrap._ENDPOINT, True, True
+                self.identity,
+                self.review,
+                self.terminal,
+                bootstrap._ENDPOINT,
+                True,
+                True,
             )
         )
         self.resolver = Mock(return_value=91)
@@ -414,9 +425,86 @@ class SerialCases(unittest.TestCase):
         self.custody._fixture = object()
         self.assert_refuses_before_spawn("bootstrap-unverified")
 
-    def test_reconstructed_terminal_pin_refuses_before_spawn(self):
-        self.run._terminal_pin = bootstrap._TerminalPin(self.run, _ROOT)
+    def test_pin_only_refuses_before_profile_read_or_spawn(self):
+        self.run._terminal_binding = None
+        self.custody._first_terminal = self.terminal.pin
         self.assert_refuses_before_spawn("bootstrap-unverified")
+        self.profile.assert_not_called()
+
+    def test_reconstructed_terminal_binding_refuses_before_spawn(self):
+        self.run._terminal_binding = replace(self.terminal)
+        self.assert_refuses_before_spawn("bootstrap-unverified")
+
+    def test_exact_terminal_types_root_and_pid_are_required(self):
+        created = self.terminal.created
+        for label, bound in (
+            (
+                "different foreground",
+                replace(
+                    self.terminal, pin=replace(self.terminal.pin, foreground=object())
+                ),
+            ),
+            (
+                "wrong root",
+                replace(
+                    self.terminal, created=replace(created, session_id="ses_other")
+                ),
+            ),
+            (
+                "wrong directory",
+                replace(self.terminal, created=replace(created, directory="/another")),
+            ),
+            (
+                "wrong owner",
+                replace(self.terminal, created=replace(created, identity=object())),
+            ),
+            (
+                "unknown id",
+                replace(self.terminal, created=replace(created, pty_id="unknown")),
+            ),
+            (
+                "unknown pid",
+                replace(self.terminal, created=replace(created, pty_pid=None)),
+            ),
+            (
+                "non-integer pid",
+                replace(self.terminal, created=replace(created, pty_pid=True)),
+            ),
+            (
+                "native server pid",
+                replace(
+                    self.terminal,
+                    created=replace(created, pty_pid=self.identity.native_pid),
+                ),
+            ),
+            ("not a NativeTerminal", replace(self.terminal, created=object())),
+        ):
+            with self.subTest(label=label):
+                self.run._terminal_binding = self.custody._first_terminal = bound
+                self.assertIsNone(
+                    bootstrap._bound_terminal(
+                        self.run, self.custody, self.identity, _ROOT
+                    )
+                )
+
+    def test_terminal_replaced_during_profile_check_cannot_start(self):
+        def changed(identity, deadline):
+            replacement = replace(self.terminal, created=replace(self.terminal.created))
+            self.run._terminal_binding = self.custody._first_terminal = replacement
+            return self.profile.return_value
+
+        self.profile.side_effect = changed
+        self.assert_refuses_before_spawn("effective-profile-unverified")
+        with self.assertRaisesRegex(
+            receipts.ProviderEvidenceRefused, "order-unverified"
+        ):
+            self.series.reserve("primary")
+
+    def test_profile_receipt_must_carry_the_original_bound_terminal(self):
+        self.profile.return_value = replace(
+            self.profile.return_value, terminal=replace(self.terminal)
+        )
+        self.assert_refuses_before_spawn("effective-profile-unverified")
 
     def test_published_port_refuses_before_spawn(self):
         self.info["HostConfig"]["PortBindings"] = {"synthetic": [{}]}

@@ -1,4 +1,4 @@
-"""Verify the preserved-FD ABI in the original, already PINned workspace."""
+"""Verify the preserved-FD ABI with the original workspace terminal bound."""
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -21,12 +21,18 @@ from oc_box.studio_init_offer import _store_roots
 from oc_box.web_manager_foreground import _ForegroundLaunch
 from oc_box.web_studio_guest_durable_fence import _StartupReservation
 from oc_box.web_studio_guest_passive_stop import CatatonitInit, _Init
-from oc_box.web_studio_guest_prepared_carrier import Custody, _TerminalPin
+from oc_box.web_studio_guest_prepared_carrier import Custody
 from oc_box.web_studio_guest_resident_producer import HeldResidentOwner, _EnginePin
 from oc_box.web_studio_installed import PassiveGeneration
 from studio_guest_provider_driver import _pipe_stamp
 
-from .provider_bootstrap import CheckedFixtureProvider, _ENDPOINT, _ENV, _PYTHON
+from .provider_bootstrap import (
+    CheckedFixtureProvider,
+    _ENDPOINT,
+    _ENV,
+    _PYTHON,
+    _bound_terminal,
+)
 from .provider_exec_fd import (
     CheckedPreservedFD,
     CredentialHandoff,
@@ -352,16 +358,14 @@ class PreservedFDQualification:
 
     def _capture(self, deadline):
         run = self.run
+        require(type(run) is _ForegroundLaunch and run not in _SPENT, _REFUSED)
+        _SPENT.add(run)
         require(
-            type(run) is _ForegroundLaunch
-            and run not in _SPENT
-            and type(owner := run.owner) is HeldResidentOwner
+            type(owner := run.owner) is HeldResidentOwner
             and type(custody := owner.custody) is Custody
             and custody._fixture is None
             and run._workspace_only is True
             and run._send_only_chat is True
-            and type(pin := run._terminal_pin) is _TerminalPin
-            and pin.foreground is run
             and type(self.artifacts) is ReviewedArtifacts
             and type(self.image) is str
             and re.fullmatch(r"[a-f0-9]{64}", self.image)
@@ -369,8 +373,7 @@ class PreservedFDQualification:
             and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL,
             _REFUSED,
         )
-        _SPENT.add(run)
-        self.owner, self.identity, self.pin = owner, owner.identity, pin
+        self.owner, self.identity = owner, owner.identity
         self.producer = producer = owner._producer
         self.scope = owner.owner._retained_studio
         self.generation = generation = self.scope._passive_generation
@@ -382,13 +385,19 @@ class PreservedFDQualification:
             and generation.reservation is producer._startup
             and generation.prefix is producer._engine is producer._proof._engine
             and generation.native_send_review is owner.native_send_review
-            and generation.native_send_review.root == pin.root
+            and (
+                bound := _bound_terminal(
+                    run, custody, self.identity, generation.native_send_review.root
+                )
+            )
+            is not None
             and generation.container_id == self.identity.container_id
             and generation.started_at == self.identity.started_at
             and generation.workspace == self.identity.workspace_id
             and generation.environment == producer._plan.engine_environment,
             _REFUSED,
         )
+        self.terminal = bound
         self.prefix = generation.prefix()
         self.env = dict(generation.environment)
         self.init = None
@@ -416,6 +425,7 @@ class PreservedFDQualification:
             type(profile) is CheckedFixtureProvider
             and profile.owner is self.identity
             and profile.review is generation.native_send_review
+            and profile.terminal is self.terminal
             and profile.endpoint == _ENDPOINT
             and profile.synthetic_text_only is True
             and profile.credential_free is True,
@@ -431,8 +441,13 @@ class PreservedFDQualification:
             and self.run.owner is self.owner
             and self.run.outcome is None
             and self.run._identity is self.owner.identity is self.identity
-            and self.run._terminal_pin is self.owner.custody._first_terminal is self.pin
-            and not self.owner.custody._terminal_uncertain
+            and _bound_terminal(
+                self.run,
+                self.owner.custody,
+                self.identity,
+                self.generation.native_send_review.root,
+            )
+            is self.terminal
             and self.owner.native_send_review is self.generation.native_send_review
             and self.producer._engine is self.generation.prefix
             and self.generation.prefix() == self.prefix

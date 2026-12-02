@@ -1,4 +1,4 @@
-"""Fixture-only launcher for one reserved synthetic provider, after terminal PIN."""
+"""Fixture-only launch of one reserved provider with the original terminal bound."""
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -13,8 +13,13 @@ from time import monotonic
 
 from oc_box import web_named_protocol, workspace_control
 from oc_box import web_studio_guest_passive_stop as passive
+from oc_box import web_manager_resident_terminal as terminal
 from oc_box.web_manager_foreground import _ForegroundLaunch
-from oc_box.web_studio_guest_prepared_carrier import Custody, _TerminalPin
+from oc_box.web_studio_guest_prepared_carrier import (
+    Custody,
+    _TerminalBinding,
+    _TerminalPin,
+)
 from oc_box.web_studio_guest_prepared_profile import NativeSendReview
 from oc_box.web_studio_guest_resident_producer import HeldResidentOwner, _EnginePin
 
@@ -146,9 +151,34 @@ class CheckedFixtureProvider:
 
     owner: object
     review: NativeSendReview
+    terminal: _TerminalBinding
     endpoint: str
     synthetic_text_only: bool
     credential_free: bool
+
+
+def _bound_terminal(run, custody, identity, root):
+    """Return original shared custody evidence, never adopt a native readback."""
+    binding = run._terminal_binding
+    if (
+        type(binding) is _TerminalBinding
+        and binding is custody._first_terminal
+        and custody._terminal_uncertain is False
+        and type(pin := binding.pin) is _TerminalPin
+        and pin.foreground is run
+        and pin.root == root
+        and type(created := binding.created) is terminal.NativeTerminal
+        and created.identity is run._identity is identity
+        and created.session_id == root
+        and created.directory == custody._held._scope.cwd
+        and type(created.pty_id) is str
+        and terminal._PTY.fullmatch(created.pty_id) is not None
+        and type(created.pty_pid) is int
+        and 1 < created.pty_pid <= 2**31 - 1
+        and created.pty_pid != identity.native_pid
+    ):
+        return binding
+    return None
 
 
 class ProviderBootstrap:
@@ -194,16 +224,16 @@ class ProviderBootstrap:
         )
 
     def _foreground_current(self):
-        run, owner, pin = self._run, self._owner, self._pin
+        run, owner, identity = self._run, self._owner, self._identity
         custody = owner.custody
         return (
             self._slot._current()
             and owner._control_withheld()
             and run.owner is owner
-            and run._identity is owner.identity is self._identity
+            and run._identity is owner.identity is identity
             and run.outcome is None
-            and run._terminal_pin is pin is custody._first_terminal
-            and not custody._terminal_uncertain
+            and _bound_terminal(run, custody, identity, self._slot.plan.root)
+            is self._terminal
             and owner.native_send_review is self._review
         )
 
@@ -275,6 +305,7 @@ class ProviderBootstrap:
             and type(observed) is CheckedFixtureProvider
             and observed.owner is self._identity
             and observed.review is self._review
+            and observed.terminal is self._terminal
             and observed.endpoint == _ENDPOINT
             and observed.synthetic_text_only is True
             and observed.credential_free is True
@@ -340,20 +371,19 @@ class ProviderBootstrap:
             and custody._fixture is None
             and run._workspace_only is True
             and run._send_only_chat is True
-            and type(pin := run._terminal_pin) is _TerminalPin
-            and pin.foreground is run
-            and pin.root == plan.root
+            and (bound := _bound_terminal(run, custody, identity, plan.root))
+            is not None
             and type(review := owner.native_send_review) is NativeSendReview
             and (review.root, review.provider_id, review.model_id)
             == (plan.root, "fixture", wire.legacy.MODEL)
             and type(custody._held._approved_init) is passive.CatatonitInit,
             _UNVERIFIED,
         )
-        self._run, self._owner, self._identity, self._pin, self._review = (
+        self._run, self._owner, self._identity, self._terminal, self._review = (
             run,
             owner,
             identity,
-            pin,
+            bound,
             review,
         )
         producer = owner._producer
@@ -516,7 +546,10 @@ class ProviderBootstrap:
                 self._driver.ready()
                 self._guest.endpoint_dropped()
                 yield self
-                _require(slot._receipt is not None and slot._current(), _UNVERIFIED)
+                _require(
+                    slot._receipt is not None and self._foreground_current(),
+                    _UNVERIFIED,
+                )
             _require(self.cleanup_confirmed, _UNVERIFIED)
             self._resources.close()
             completed = True

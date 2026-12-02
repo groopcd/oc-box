@@ -14,6 +14,8 @@ import unittest
 from unittest.mock import patch
 
 from tools.studio_installed_fixture import provider_profile as profile
+from oc_box.web_manager_resident_terminal import NativeTerminal
+from oc_box.web_studio_guest_prepared_carrier import _TerminalBinding, _TerminalPin
 
 
 _HOME = "/fixture/home"
@@ -109,8 +111,13 @@ class FixtureFiles(unittest.TestCase):
 
     def test_refused_foreground_observation_is_not_replayed(self):
         run = profile._ForegroundLaunch(None, None, ())
+        original = run._terminal_binding = _TerminalBinding(
+            _TerminalPin(run, _ROOT),
+            NativeTerminal(None, _ROOT, "pty_original", _CWD, 142),
+        )
         with self.stage() as staged:
             observe = staged.observe_profile(run)
+            run._terminal_binding = _TerminalBinding(original.pin, original.created)
             identity, deadline = object(), monotonic() + 5
             with patch.object(
                 staged, "_observe", side_effect=ValueError("private")
@@ -119,7 +126,7 @@ class FixtureFiles(unittest.TestCase):
                     with self.assertRaises(profile.ProviderEvidenceRefused) as refused:
                         observe(identity, deadline)
                     self.assertEqual(str(refused.exception), profile._PROFILE)
-                check.assert_called_once_with(run, identity, deadline)
+                check.assert_called_once_with(run, identity, original, deadline)
 
     def test_guest_scan_refuses_the_original_source_path_and_ancestor_overrides(self):
         def stamp(path):
@@ -421,6 +428,41 @@ class NativeReadback(unittest.TestCase):
 
         with self.assertRaises(profile.ProviderEvidenceRefused):
             self.readback(read)
+
+    def test_requires_running_singleton_for_exact_bound_terminal(self):
+        created = NativeTerminal(self.identity, _ROOT, "pty_original", _CWD, 142)
+        route = f"/api/experimental/session/{_ROOT}/terminal"
+        row = {
+            "id": created.pty_id,
+            "sessionID": created.session_id,
+            "cwd": created.directory,
+            "status": "running",
+            "pid": created.pty_pid,
+        }
+
+        def sample(value):
+            profile._native_terminal({route: value}.__getitem__, created)
+
+        sample({"data": [row]})
+        for label, value in (
+            ("unknown", {"data": None}),
+            ("not an envelope", [row]),
+            ("no terminal", {"data": []}),
+            ("extra terminal", {"data": [row, row | {"id": "pty_other"}]}),
+            ("wrong id", {"data": [row | {"id": "pty_other"}]}),
+            ("wrong root", {"data": [row | {"sessionID": "ses_other"}]}),
+            ("wrong directory", {"data": [row | {"cwd": "/another"}]}),
+            ("not running", {"data": [row | {"status": "exited"}]}),
+            ("changed pid", {"data": [row | {"pid": 143}]}),
+            ("wrong pid type", {"data": [row | {"pid": 142.0}]}),
+        ):
+            with (
+                self.subTest(label=label),
+                self.assertRaisesRegex(
+                    profile.ProviderEvidenceRefused, "effective-profile-unverified"
+                ),
+            ):
+                sample(value)
 
     def test_exact_native_selectors_deny_ambient_inputs(self):
         password = "synthetic-service-only"

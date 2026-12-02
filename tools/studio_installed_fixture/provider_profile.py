@@ -13,7 +13,7 @@ import sqlite3
 import stat
 from time import monotonic
 
-from oc_box import private_memory, web_named_protocol
+from oc_box import private_memory, session_terminal, web_named_protocol
 from oc_box import web_manager_resident_sessions as sessions
 from oc_box import web_manager_stock_composer as composer
 from oc_box import web_studio_conversation as conversation
@@ -29,7 +29,12 @@ from oc_box.web_studio_guest_prepared_carrier import Custody
 from oc_box.web_studio_guest_resident_producer import HeldResidentOwner
 
 from . import provider_role_wire as wire
-from .provider_bootstrap import CheckedFixtureProvider, _ENDPOINT, _PROFILE
+from .provider_bootstrap import (
+    CheckedFixtureProvider,
+    _ENDPOINT,
+    _PROFILE,
+    _bound_terminal,
+)
 from .provider_receipts import ProviderEvidenceRefused, _require as require
 
 
@@ -312,6 +317,24 @@ def _native_config(read, scope, project, identity, selection):
     _require(selected() == before)
 
 
+def _native_terminal(read, created):
+    """Check the selected root's running singleton against the original BIND."""
+    value = read(f"/api/experimental/session/{created.session_id}/terminal")
+    _require(
+        type(value) is dict
+        and value.keys() == {"data"}
+        and type(rows := value["data"]) is list
+        and len(rows) == 1
+    )
+    try:
+        pid = session_terminal._resident_pty(
+            rows[0], created.pty_id, created.session_id, created.directory
+        )
+    except ValueError:
+        raise ProviderEvidenceRefused(_PROFILE) from None
+    _require(pid == created.pty_pid)
+
+
 def _no_stored_overrides(pins, deadline):
     # The stock catalog can read its SQLite cache even with fetching disabled.
     # Reuse the bounded committed-WAL projection; never open the live database
@@ -556,6 +579,7 @@ class _StagedProfile:
     def observe_profile(self, run):
         """Bind one callback for ProviderBootstrap to the exact foreground."""
         _require(type(run) is _ForegroundLaunch and self._open)
+        terminal = run._terminal_binding
         refused = False
 
         def observe(identity, deadline):
@@ -563,7 +587,7 @@ class _StagedProfile:
             _require(not refused)
             refused = True
             try:
-                result = self._observe(run, identity, deadline)
+                result = self._observe(run, identity, terminal, deadline)
             except Exception:
                 raise ProviderEvidenceRefused(_PROFILE) from None
             refused = False
@@ -571,9 +595,9 @@ class _StagedProfile:
 
         return observe
 
-    def _observe(self, run, identity, deadline):
+    def _observe(self, run, identity, terminal, deadline):
         prepared._budget(deadline)
-        owner, source = run.owner, run.transport
+        owner, source, state = run.owner, run.transport, run.state
         _require(
             self._open
             and type(owner) is HeldResidentOwner
@@ -581,6 +605,8 @@ class _StagedProfile:
             and owner.custody._fixture is None
             and type(source) is OriginalPairTransport
             and source.reviewed_send_ready()
+            and state is not None
+            and state is source._state
             and run._workspace_only is True
             and run._send_only_chat is True
         )
@@ -603,10 +629,8 @@ class _StagedProfile:
             and selection is not None
             and (selection.session, selection.directory) == (_ROOT, scope.cwd)
             and type(project) is str
-            and run._terminal_pin is custody._first_terminal
-            and run._terminal_pin is not None
-            and run._terminal_pin.foreground is run
-            and run._terminal_pin.root == _ROOT
+            and terminal is not None
+            and _bound_terminal(run, custody, identity, _ROOT) is terminal
             and held._pins._paths == self._paths
             and scope.evidence.roots[:2] == self._roots
             and scope.evidence.profile == self._stamp
@@ -614,18 +638,26 @@ class _StagedProfile:
         )
 
         def live():
-            return (
+            if not (
                 self._open
                 and run.outcome is None
-                and not custody._terminal_uncertain
                 and run.owner is owner
                 and run.transport is source
+                and run.state is state is source._state
                 and run._identity is identity
-                and source._selected is selection
+                and _bound_terminal(run, custody, identity, _ROOT) is terminal
+                and source._selected is state._selected_session is selection
                 and source._selected_project == project
                 and owner.native_send_review is review
                 and owner._control_withheld()
-            )
+            ):
+                return False
+            with state._lock:
+                # The pre-pair Send readback does not approve provider startup.
+                return (
+                    state._chat_requires_read_grant is True
+                    and state._chat_reads_current()
+                )
 
         def inspect():
             _require(live() and lease.current(deadline, inspect=True) is identity)
@@ -680,13 +712,13 @@ class _StagedProfile:
                     source, lease, _ROOT, deadline=deadline, use=None, live=live
                 ) as (peer, _):
                     _require(peer.directory == scope.cwd)
-                    _native_config(
-                        lambda route: peer._get(route.encode("ascii"), 8192),
-                        scope,
-                        project,
-                        identity,
-                        selection,
-                    )
+
+                    def read(route):
+                        return peer._get(route.encode("ascii"), 8192)
+
+                    _native_terminal(read, terminal.created)
+                    _native_config(read, scope, project, identity, selection)
+                    _native_terminal(read, terminal.created)
                 store.check(deadline)
                 _require(inspect() == pid)
                 with ExitStack() as after:
@@ -707,4 +739,4 @@ class _StagedProfile:
                         and before[2] == current[2]
                     )
             _require(source.mint_retired and live())
-        return CheckedFixtureProvider(identity, review, _ENDPOINT, True, True)
+        return CheckedFixtureProvider(identity, review, terminal, _ENDPOINT, True, True)
