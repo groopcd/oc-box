@@ -57,3 +57,10 @@ class ResourceFixPlanTests(unittest.TestCase):
         live, _ = resource_fix.plan(self.items[1]).proposals
         self.assertFalse(live.available)
         self.assertIn("could not be verified", live.reason)
+
+    def test_retained_warning_does_not_offer_an_already_saved_change(self):
+        stopped = self.items[-1]
+        stopped["configured_limits"]["memory_bytes"] = 9 * 1024**3
+        _, permanent = resource_fix.plan(stopped).proposals
+        self.assertFalse(permanent.available)
+        self.assertIn("already saves", permanent.reason)

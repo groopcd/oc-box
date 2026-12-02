@@ -225,6 +225,7 @@ def collect_workspace(path, data, *, podman, session_state, now, scan_storage=Tr
             "cpu_cores": data.get("cpus"),
             "memory_bytes": memory_limit(data.get("memory", "")),
             "pids": data.get("pids"),
+            "swap_bytes": number(data.get("swap")),
         },
         "mounts": [],
         "storage": {

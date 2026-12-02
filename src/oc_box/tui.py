@@ -302,6 +302,7 @@ class PressureDemoBackend(DemoBackend):
                         "cpu_cores": cpu[field] / 1000,
                         "memory_bytes": memory[field],
                         "pids": tasks[field],
+                        "swap_bytes": resources["swap"][field],
                     }
                 if level:
                     item["metrics"] = {

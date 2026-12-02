@@ -1727,11 +1727,22 @@ inventory **Monitor** column and **Pressure details** cover the same
 running workspaces.  In **Selected workspace**, expand **Resource
 pressure** for live and saved limits, headroom, peaks, denials, policy
 ceilings, and the last update outcome.  Pausing the dashboard does not
-pause monitoring.  Disk size scans are still explicit.  The
-retained-activity card shows existing oc-box journal categories only; it
-does not load external logs, inspect agent calls or add GPU/token/cost
-telemetry.  Storage/Backup use scoped cards while retaining all explicit
-action reviews.
+pause monitoring.  Disk size scans are still explicit.
+
+Select **Fix** on a warning or critical workspace to review one proposed
+limit increase at a time.  **Apply** changes only the chosen limit after
+rechecking the exact workspace and container; **Cancel** closes the
+review.  A live increase needs verified host and parent cgroup headroom
+and does not change the saved setting.  A permanent increase applies and
+saves a fixed limit only on the verified stopped container.  Stop the
+workspace normally first, then select it and use **Fix** on its retained
+warning.  The review does not start, stop, or rebuild the workspace.
+Demo and read-only mode show proposals with Apply disabled.
+
+The retained-activity card shows existing oc-box journal categories
+only; it does not load external logs, inspect agent calls or add
+GPU/token/cost telemetry.  Storage/Backup use scoped cards while
+retaining all explicit action reviews.
 
 Status and followed logs share an adjustable **whole-number 1–60
 second** refresh interval, default **1 second**, and an auto-refresh
@@ -5994,20 +6005,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5765
 Node: Commands11745
-Node: Options183585
-Node: Lifecycle and persistence253452
-Node: Distribution images255871
-Node: Sessions and recovery260948
-Node: Devices and host permissions267634
-Node: Resource reports269991
-Node: Configuration and environment272102
-Node: Files283483
-Node: Exit status294393
-Node: Examples295801
-Node: Troubleshooting297969
-Node: Installation and manuals310636
-Node: Authors and license320826
-Node: See also321433
+Node: Options184217
+Node: Lifecycle and persistence254084
+Node: Distribution images256503
+Node: Sessions and recovery261580
+Node: Devices and host permissions268266
+Node: Resource reports270623
+Node: Configuration and environment272734
+Node: Files284115
+Node: Exit status295025
+Node: Examples296433
+Node: Troubleshooting298601
+Node: Installation and manuals311268
+Node: Authors and license321458
+Node: See also322065
 
 End Tag Table
 

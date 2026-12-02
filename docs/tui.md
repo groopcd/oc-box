@@ -355,6 +355,16 @@ the last automatic outcome. Missing or stale telemetry stays unavailable.
 These views work in read-only mode. Dashboard refresh does not drive the host
 monitor or authorize a limit change.
 
+On a warning or critical workspace, **Fix** opens a review with the current
+limit, the proposed value, and reasons a live or permanent change may be
+unavailable. Choose one proposal and select **Apply**, or close the review with
+**Cancel**. Live fixes need verified spare capacity; they leave the saved
+limit unchanged. To save a fixed limit in place, stop the workspace normally
+and select **Fix** from its retained warning. The review does not stop or
+recreate a container. The synthetic demo includes a running task-pressure
+example and a stopped workspace with a retained RAM warning. Both are
+inspectable; Apply stays disabled in demo and read-only mode.
+
 Host cards combine into a compact resource strip at narrow widths. The inspector
 folds beneath the table when entering compact layout; its title explicitly
 expands it. A manually expanded inspector remains open when resizing within

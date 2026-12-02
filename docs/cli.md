@@ -1537,6 +1537,17 @@ including unavailable observations. The inventory **Monitor** column and
 workspace**, expand **Resource pressure** for live and saved limits, headroom,
 peaks, denials, policy ceilings, and the last update outcome. Pausing the
 dashboard does not pause monitoring. Disk size scans are still explicit.
+
+Select **Fix** on a warning or critical workspace to review one proposed limit
+increase at a time. **Apply** changes only the chosen limit after rechecking
+the exact workspace and container; **Cancel** closes the review. A live
+increase needs verified host and parent cgroup headroom and does not change
+the saved setting. A permanent increase applies and saves a fixed limit only
+on the verified stopped container. Stop the workspace normally first, then
+select it and use **Fix** on its retained warning. The review does not start,
+stop, or rebuild the workspace. Demo and read-only mode show proposals with
+Apply disabled.
+
 The retained-activity card shows existing oc-box journal categories only; it does
 not load external logs, inspect agent calls or add GPU/token/cost telemetry.
 Storage/Backup use scoped cards while retaining all explicit action reviews.

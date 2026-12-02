@@ -80,7 +80,18 @@ def _blocked_by_parent(row, limit):
     )
 
 
-def _proposals(resources, running):
+def _saved_limit(configured, resource):
+    if resource == "cpu":
+        try:
+            units = tui_limits._cpu_units(float(configured.get("cpu_cores")))
+            return units / 100 if units is not None else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+    key = {"tasks": "pids", "memory": "memory_bytes", "swap": "swap_bytes"}[resource]
+    return _quantity(configured.get(key))
+
+
+def _proposals(resources, configured, running):
     # Put critical remedies first when more than one resource needs attention.
     for level in _PRESSURE:
         for resource, step in _STEPS.items():
@@ -107,7 +118,12 @@ def _proposals(resources, running):
                 live_reason = "The proposed increase exceeds verified host or parent cgroup headroom."
             else:
                 live_reason = ""
-            if parent:
+            saved = _saved_limit(configured, resource)
+            if saved is not None and saved >= target:
+                permanent_reason = (
+                    "This workspace already saves at least the proposed limit."
+                )
+            elif parent:
                 permanent_reason = live_reason
             elif running:
                 permanent_reason = "Stop the workspace normally, then review the retained warning. Fixed limits are applied only while stopped."
@@ -169,6 +185,7 @@ def plan(item):
         or not isinstance(resources, dict)
     ):
         return None
+    configured = item.get("configured_limits")
     return FixReview(
         workspace,
         project,
@@ -176,7 +193,11 @@ def plan(item):
         started,
         state,
         observed,
-        tuple(_proposals(resources, running)),
+        tuple(
+            _proposals(
+                resources, configured if isinstance(configured, dict) else {}, running
+            )
+        ),
     )
 
 
