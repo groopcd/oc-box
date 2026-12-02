@@ -6,7 +6,7 @@ yet enabled. An admitted handoff by itself is always INCOMPLETE.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 from importlib import import_module
@@ -44,6 +44,7 @@ _RUNNER = "tools/run_studio_external_acceptance.py"
 _EXERCISE = "tools/exercise_studio_installed_podman.py"
 _FIXTURE_PACKAGE = "_installed_studio_fixture"
 _FOREGROUND_CONTROLS = _FIXTURE_PACKAGE + ".foreground_controls"
+_FOREGROUND_CASE = _FIXTURE_PACKAGE + ".foreground_case"
 _BROWSERS = ("brave", "firefox")
 _COMPANIONS = (
     "preflight_web_studio_guest_podman.py",
@@ -103,6 +104,7 @@ from types import ModuleType
 
 PIN_SIZE = 196
 PLAN_SIZE = struct.calcsize("!BQ32s")
+CASE_MAX = 16384
 CRED_SIZE = struct.calcsize("=iII")
 LOAN_SIZE = struct.calcsize("=3i")
 
@@ -118,7 +120,7 @@ def command(proc):
 
 def packet(wire, loans):
     data, controls, flags, _ = wire.recvmsg(
-        PIN_SIZE + PLAN_SIZE,
+        PIN_SIZE + PLAN_SIZE + CASE_MAX,
         socket.CMSG_SPACE(CRED_SIZE) + socket.CMSG_SPACE(LOAN_SIZE),
         socket.MSG_CMSG_CLOEXEC,
     )
@@ -183,9 +185,10 @@ def bootstrap(loans):
         data, controls = packet(wire, loans)
         require(controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
                 and re.fullmatch(rb"OSF[12][a-f0-9]{192}", data[:PIN_SIZE]))
-        frame = data[PIN_SIZE:]
+        frame = data[PIN_SIZE:PIN_SIZE + PLAN_SIZE]
+        case_plan = data[PIN_SIZE + PLAN_SIZE:]
         if data[:4] == b"OSF1":
-            require(not (frame or loans))
+            require(not (frame or case_plan or loans))
         else:
             require(len(frame) == PLAN_SIZE)
             role, expires, _ = struct.unpack("!BQ32s", frame)
@@ -216,7 +219,8 @@ def bootstrap(loans):
     exec(compile(code, str(exercise), "exec"), vars(module))
     if frame:
         module._installed_child(
-            parent, cmd, exercise_sha, runner_sha, receipt_sha, frame=frame, loans=loans
+            parent, cmd, exercise_sha, runner_sha, receipt_sha, frame=frame, loans=loans,
+            case_plan=case_plan,
         )
     else:
         module._installed_child(parent, cmd, exercise_sha, runner_sha, receipt_sha)
@@ -895,7 +899,7 @@ class InstalledForeground:
     loads. It is not a readiness acknowledgement or an exit measurement.
     """
 
-    def __init__(self, handoff, workspace, root, *, controls=None):
+    def __init__(self, handoff, workspace, root, *, controls=None, case_plan=b""):
         require(
             handoff is not None
             and handoff is _admitted_handoff
@@ -922,12 +926,15 @@ class InstalledForeground:
         require(re.fullmatch(rb"OSF1[a-f0-9]{192}", self._permit))
         arguments = studio_arguments(workspace, root)
         self._controls = controls
+        self._case_plan = case_plan
+        require(type(case_plan) is bytes and (not case_plan or controls is not None))
         if controls is not None:
             require(handoff.profile == "studio-workspace-only-v2")
             (loader,) = sys.meta_path
             require(type(loader) is _FixtureImports and loader.handoff is handoff)
             control_module = loader.load(_FOREGROUND_CONTROLS)
             require(type(controls) is control_module.ParentForegroundControls)
+            require(len(case_plan) <= control_module._CASE_MAX)
             controls.reserve(args.expect_commit, handoff.receipt_sha, workspace, root)
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         master = None
@@ -1023,7 +1030,9 @@ class InstalledForeground:
             if self._controls is None:
                 require(wire.send(self._permit) == len(self._permit))
             else:
-                self._controls.grant(wire, process, self._permit[4:])
+                self._controls.grant(
+                    wire, process, self._permit[4:], case_plan=self._case_plan
+                )
             wire.shutdown(socket.SHUT_WR)
 
     def refuse(self):
@@ -1031,7 +1040,112 @@ class InstalledForeground:
         self._permission.close()
 
 
-def _console(launcher, runner, expected, arguments):
+class InstalledSendCase:
+    """One staged case; only Brave can hand history to a second foreground.
+
+    The live driver keeps the staged context until both children are done and
+    owns each returned PTY and exact child, including refused grants and
+    uncertain shutdown. It drives individual Send slots through
+    ``foreground._controls.attempts`` and provides the independent graphical
+    and terminal evidence. ``collect_primary`` owns the Brave primary's reap;
+    no caller may wait on or poll that Popen before collection.
+    """
+
+    def __init__(self, handoff, staged, *, browser, container_id, artifacts, deadline):
+        require(
+            handoff is not None
+            and handoff is _admitted_handoff
+            and threading.current_thread() is threading.main_thread()
+        )
+        require_live_drivers(handoff)
+        (loader,) = sys.meta_path
+        require(
+            handoff.profile == "studio-workspace-only-v2"
+            and type(loader) is _FixtureImports
+            and loader.handoff is handoff
+            and os.getppid() == handoff.parent
+            and re.fullmatch(r"[a-f0-9]{64}", container_id)
+        )
+        fixture = loader.load(_FOREGROUND_CASE)
+        self._control_module = loader.load(_FOREGROUND_CONTROLS)
+        self._plan, self._binding = fixture.claim_stage(
+            handoff, staged, browser=browser, artifacts=artifacts
+        )
+        self._handoff, self._staged, self._fixture = handoff, staged, fixture
+        self._browser, self._deadline = browser, deadline
+        self._workspace = staged._workspace
+        self._owner = os.getpid(), threading.current_thread()
+        scope = self._control_module.release_scope(
+            handoff.args.expect_commit,
+            handoff.receipt_sha,
+            self._workspace,
+            fixture.ROOT,
+            hashlib.sha256(container_id.encode("ascii")).hexdigest(),
+        )
+        self._relay = self._control_module.release.WorkspaceReleaseRelay(
+            scope, deadline=deadline
+        )
+        self._phase = "new"
+        self._plans = {}
+        self.primary = self.repeat = None
+
+    def _owned(self):
+        require(self._owner == (os.getpid(), threading.current_thread()))
+
+    def _advance(self, before, after):
+        self._owned()
+        require(self._phase == before)
+        self._phase = after
+
+    def _spawn(self, role):
+        self._fixture.verify_stage(self._staged, self._binding, deadline=self._deadline)
+        controls = self._plans[role] = self._control_module.ParentForegroundControls(
+            role, self._relay, deadline=self._deadline
+        )
+        return InstalledForeground(
+            self._handoff,
+            self._workspace,
+            self._fixture.ROOT,
+            controls=controls,
+            case_plan=self._plan,
+        )
+
+    def spawn_primary(self):
+        self._advance("new", "primary")
+        self.primary = self._spawn("primary")
+        return self.primary
+
+    def collect_primary(self):
+        require(self._browser == "brave")
+        self._advance("primary", "spent")
+        plan = self._plans["primary"]
+        self._relay.collect(plan.held, chat=plan.attempts[0], original=plan.attempts[1])
+        self._phase = "collected"
+
+    def spawn_repeat(self):
+        self._advance("collected", "repeat")
+        self.repeat = self._spawn("repeat")
+        return self.repeat
+
+    def deliver_repeat(self):
+        self._advance("repeat", "spent")
+        self._relay.deliver(self._plans["repeat"].held)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._owned()
+        self._phase = "spent"
+        for foreground in (self.primary, self.repeat):
+            if foreground is not None:
+                foreground.refuse()
+        for plan in self._plans.values():
+            plan.close()
+        self._relay.close()
+
+
+def _console(launcher, runner, expected, arguments, *, observation=None):
     """Interpret the original console bytes, with their ordinary Python argv."""
     private(launcher)
     _, code = runner.read_pin(launcher, maximum=8192, expected=expected, read=True)
@@ -1050,7 +1164,8 @@ def _console(launcher, runner, expected, arguments):
     console.__file__ = str(launcher)
     sys.modules["__main__"] = console
     sys.argv[:] = [str(launcher), *arguments]
-    exec(compile(code, str(launcher), "exec"), vars(console))
+    with nullcontext() if observation is None else observation:
+        exec(compile(code, str(launcher), "exec"), vars(console))
 
 
 def _installed_child(
@@ -1062,6 +1177,7 @@ def _installed_child(
     *,
     frame=None,
     loans=None,
+    case_plan=b"",
 ):
     """Rebuild the same sealed import scope after consuming parent permission."""
     host_identity()
@@ -1094,7 +1210,7 @@ def _installed_child(
             and os.path.samefile(sys.executable, "/proc/self/exe")
         )
         if frame is not None:
-            require(handoff.profile == "studio-workspace-only-v2")
+            require(handoff.profile == "studio-workspace-only-v2" and case_plan)
             control_module = load(_FOREGROUND_CONTROLS)
             with control_module.child_controls(
                 frame,
@@ -1104,11 +1220,24 @@ def _installed_child(
                 admission=receipt_sha,
                 workspace=arguments[3],
                 root=arguments[5],
-            ):
-                # The actual child service must supply the original witness
-                # and provider proofs. Until that is wired, a role loan alone
-                # cannot run the console or arm production observation.
-                raise LiveDriversUnavailable()
+            ) as controls:
+                case_module = load(_FOREGROUND_CASE)
+                observation = case_module.observe_console(
+                    handoff,
+                    controls,
+                    case_plan,
+                    workspace=arguments[3],
+                    root=arguments[5],
+                )
+                _console(
+                    args.oc_box,
+                    handoff.runner,
+                    handoff.receipt["launcher_sha256"],
+                    arguments,
+                    observation=observation,
+                )
+            return
+        require(handoff.profile != "studio-workspace-only-v2")
         _console(
             args.oc_box, handoff.runner, handoff.receipt["launcher_sha256"], arguments
         )

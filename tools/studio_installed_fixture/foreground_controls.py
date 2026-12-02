@@ -28,6 +28,7 @@ _ROLES = {
     "repeat": (2, ("repeat",)),
 }
 _PLAN = struct.Struct("!BQ32s")  # role, absolute monotonic ns, container digest
+_CASE_MAX = 16 * 1024
 _SECOND = 10**9
 _MAX_SECONDS = 600
 
@@ -97,10 +98,15 @@ class ParentForegroundControls:
         self._scope = scope
         self._reserved = True
 
-    def grant(self, wire, process, pins):
+    def grant(self, wire, process, pins, *, case_plan=b""):
         """Send the one frame with only the exact Popen's role sockets."""
         self._owned()
-        _require(self._reserved and not self._spent)
+        _require(
+            self._reserved
+            and not self._spent
+            and type(case_plan) is bytes
+            and len(case_plan) <= _CASE_MAX
+        )
         self._spent = True
         _fresh(self._expires)
         _require(self._relay._scope is self._scope)
@@ -113,6 +119,7 @@ class ParentForegroundControls:
             + _PLAN.pack(
                 role, self._expires, bytes.fromhex(self._scope.container_sha256)
             )
+            + case_plan
         )
         # The existing one-use loans close their sender copies even on failure.
         with ExitStack() as loans:

@@ -165,21 +165,9 @@ def stage_profile(project, home, *, workspace_id, image_id, deadline):
     """
     with ExitStack() as stack:
         try:
-            prepared._budget(deadline)
-            _require(
-                web_named_protocol._match(web_named_protocol._HEX64, image_id)
-                and web_named_protocol._match(web_named_protocol._HEX32, workspace_id)
+            roots, paths, cfg, mount = _host_profile(
+                stack, project, home, workspace_id, image_id, deadline
             )
-            project, home = prepared._locations(str(project), str(home), guest=False)
-            project_fd = prepared._absolute(stack, project, deadline)
-            home_fd = prepared._absolute(stack, home, deadline)
-            roots = tuple(
-                prepared._stamp(os.fstat(fd), directory=True)
-                for fd in (project_fd, home_fd)
-            )
-            mount = prepared._mount(home_fd)
-            cfg, _ = prepared._directory(stack, home_fd, ".config", mount)
-            cfg, _ = prepared._directory(stack, cfg, "opencode", mount)
             with os.scandir(cfg) as rows:
                 _require(next(rows, None) is None)
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
@@ -193,13 +181,46 @@ def stage_profile(project, home, *, workspace_id, image_id, deadline):
             os.fsync(cfg)
             profile_fd, stamp = _profile_file(stack, cfg, mount)
             selection = _StagedProfile(
-                roots,
-                (str(project), str(home)),
-                workspace_id,
-                image_id,
-                profile_fd,
-                stamp,
+                roots, paths, workspace_id, image_id, profile_fd, stamp, fresh=True
             )
+            prepared._budget(deadline)
+        except Exception:
+            raise ProviderEvidenceRefused(_PROFILE) from None
+        try:
+            yield selection
+        finally:
+            selection._open = False
+
+
+def _host_profile(stack, project, home, workspace_id, image_id, deadline):
+    prepared._budget(deadline)
+    _require(
+        web_named_protocol._match(web_named_protocol._HEX64, image_id)
+        and web_named_protocol._match(web_named_protocol._HEX32, workspace_id)
+    )
+    project, home = prepared._locations(str(project), str(home), guest=False)
+    project_fd = prepared._absolute(stack, project, deadline)
+    home_fd = prepared._absolute(stack, home, deadline)
+    roots = tuple(
+        prepared._stamp(os.fstat(fd), directory=True) for fd in (project_fd, home_fd)
+    )
+    mount = prepared._mount(home_fd)
+    cfg, _ = prepared._directory(stack, home_fd, ".config", mount)
+    cfg, _ = prepared._directory(stack, cfg, "opencode", mount)
+    return roots, (str(project), str(home)), cfg, mount
+
+
+@contextmanager
+def pin_staged_profile(project, home, *, workspace_id, image_id, expected, deadline):
+    """Reopen the original staged file read-only in a dedicated foreground."""
+    with ExitStack() as stack:
+        try:
+            roots, paths, cfg, mount = _host_profile(
+                stack, project, home, workspace_id, image_id, deadline
+            )
+            fd, stamp = _profile_file(stack, cfg, mount)
+            selection = _StagedProfile(roots, paths, workspace_id, image_id, fd, stamp)
+            _require(selection.binding() == expected)
             prepared._budget(deadline)
         except Exception:
             raise ProviderEvidenceRefused(_PROFILE) from None
@@ -508,10 +529,29 @@ def _check_environment(raw, scope, password):
 
 
 class _StagedProfile:
-    def __init__(self, roots, paths, workspace_id, image, fd, stamp):
+    def __init__(self, roots, paths, workspace_id, image, fd, stamp, *, fresh=False):
         self._roots, self._paths, self._workspace = roots, paths, workspace_id
         self._image, self._fd, self._stamp = image, fd, stamp
         self._open = True
+        self._unused_case = fresh
+
+    def binding(self):
+        _require(
+            self._open and prepared._file_stamp(os.fstat(self._fd)) == self._stamp[:-1]
+        )
+        return sha256(
+            _json(
+                [
+                    self._workspace,
+                    self._image,
+                    self._paths,
+                    self._roots,
+                    prepared._mount(self._fd),
+                    self._stamp[:-1],
+                    self._stamp[-1].hex(),
+                ]
+            ).encode("ascii")
+        ).hexdigest()
 
     def observe_profile(self, run):
         """Bind one callback for ProviderBootstrap to the exact foreground."""

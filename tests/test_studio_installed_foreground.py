@@ -65,18 +65,35 @@ def synthetic_scope(entry, parent):
     )
 
 def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
-                     *, frame=None, loans=None):
+                      *, frame=None, loans=None, case_plan=b""):
     entry = fixture("exercise_code.py")
     handoff = synthetic_scope(entry, parent)
     _, launcher_sha = (batch / "pins").read_text().split()
     assert not os.path.exists(f"/proc/self/fd/{sys.argv[1]}")
     arguments = entry.studio_arguments(workspace, root)
+    if command[5] in ("controls-case", "controls-case-empty"):
+        (batch / "checks-started").touch(exist_ok=False)
+        scope = entry._installed_child.__globals__
+        scope["host_identity"] = lambda: None
+        scope["exercise_parser"] = lambda: SimpleNamespace(
+            parse_args=lambda _: handoff.args,
+        )
+        scope["admit_exercise"] = lambda *a, **k: (handoff, None)
+        scope["__file__"] = str(batch / "inputs/exercise.py")
+        handoff.runner_parent = entry.process_parent(parent)
+        handoff.receipt["launcher_sha256"] = launcher_sha
+        # Substitute the unavailable disposable admission only.
+        return entry._installed_child(
+            parent, command, exercise_sha, runner_sha, receipt_sha,
+            frame=frame, loans=loans, case_plan=case_plan,
+        )
     with entry.fixture_modules(handoff) as load:
         if frame is not None:
             (batch / "checks-started").touch(exist_ok=False)
             mod = load(entry._FOREGROUND_CONTROLS)
             fds = tuple(loans)
             assert all(not os.get_inheritable(fd) for fd in fds)
+            assert not case_plan
             with mod.child_controls(
                 frame, loans, parent=parent, commit=commit, admission=admission,
                 workspace=workspace, root=root,
@@ -107,9 +124,44 @@ def control_parent(entry, mode, original):
     scope["require_live_drivers"] = lambda _: None  # The test process only.
     with entry.fixture_modules(handoff) as load:
         mod = load(entry._FOREGROUND_CONTROLS)
+        if mode == "controls-case":
+            with entry.InstalledSendCase(
+                handoff, SimpleNamespace(_workspace=workspace),
+                browser="brave", container_id="d" * 64, artifacts=None,
+                deadline=monotonic() + 8,
+            ) as case:
+                try:
+                    case.spawn_repeat()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("repeat without primary release")
+                held = case.spawn_primary()
+                try:
+                    held.authorize()
+                    plan = held._controls
+                    assert plan.held._process is held.process
+                    try:
+                        case.collect_primary()
+                    except mod.release.WorkspaceReleaseRefused:
+                        pass
+                    else:
+                        raise AssertionError("accepted a primary without retired Send slots")
+                    for launch in (case.spawn_primary, case.spawn_repeat):
+                        try:
+                            launch()
+                        except ValueError:
+                            pass
+                        else:
+                            raise AssertionError("a refused case launched another owner")
+                    assert case.primary is held and case.repeat is None
+                    print(plan.held.reap(deadline=monotonic() + 5))
+                finally:
+                    os.close(held.master)
+            return
         binding = mod.release_scope(commit, admission, workspace, root, "c" * 64)
         deadline = monotonic() + 8
-        role = mode.removeprefix("controls-")
+        role = "repeat" if mode == "controls-repeat" else "primary"
         with mod.release.WorkspaceReleaseRelay(binding, deadline=deadline) as relay:
             plan = mod.ParentForegroundControls(role, relay, deadline=deadline)
             try:
@@ -173,7 +225,7 @@ def invalid_control(out, permit, mode, slave):
 def parent():
     mode, original = sys.argv[1:]
     entry = fixture("exercise_code.py")
-    if mode in ("controls-primary", "controls-repeat"):
+    if mode in ("controls-primary", "controls-repeat", "controls-case", "controls-case-empty"):
         control_parent(entry, mode, original)
         return
     if mode in ("exact", "changed-child-command"):
@@ -286,6 +338,34 @@ def entrypoint():
     return 17
 """
 
+_CASE = b"""\
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import sys
+
+ROOT = "sesSynthetic"
+
+def claim_stage(handoff, staged, *, browser, artifacts):
+    assert browser == "brave" and staged._workspace == "a" * 32
+    return b"pinned-case-plan", b"pinned-stage"
+
+def verify_stage(staged, binding, *, deadline):
+    assert binding == b"pinned-stage"
+
+@contextmanager
+def observe_console(handoff, controls, plan, *, workspace, root):
+    assert plan == b"pinned-case-plan"
+    assert controls.role == "primary"
+    assert tuple(controls.sends) == ("primary", "primary_original_open_code")
+    assert workspace == "a" * 32 and root == "sesSynthetic"
+    assert os.getpid() == os.getsid(0) == os.getpgrp() == os.tcgetpgrp(0)
+    assert sys.modules["__main__"].__file__ == sys.argv[0] == str(handoff.args.oc_box)
+    assert "/fixtures/" in __file__
+    (Path.cwd() / "case-bound").touch(exist_ok=False)
+    yield
+"""
+
 
 def sha(code):
     return hashlib.sha256(code).hexdigest()
@@ -329,13 +409,20 @@ class InstalledForegroundTests(unittest.TestCase):
             staged_fixtures.mkdir()
             pins = {}
             for name in (
+                "foreground_case.py",
                 "foreground_controls.py",
                 "send_coordination.py",
                 "workspace_release_coordination.py",
             ):
                 code = (
-                    Path(exercise.__file__).parent / "studio_installed_fixture" / name
-                ).read_bytes()
+                    _CASE
+                    if name == "foreground_case.py"
+                    else (
+                        Path(exercise.__file__).parent
+                        / "studio_installed_fixture"
+                        / name
+                    ).read_bytes()
+                )
                 member = staged_fixtures / name
                 pins[name] = sha(code)
                 if mode == "controls-changed-pins" and name == "foreground_controls.py":
@@ -352,6 +439,12 @@ class InstalledForegroundTests(unittest.TestCase):
                 timeout=12,
             )
             self.assertEqual(output.stderr, b"")
+            if mode.startswith("controls-case"):
+                return (
+                    output.stdout,
+                    (batch / "case-bound").exists(),
+                    (batch / "entered").exists(),
+                )
             if mode.startswith("controls-"):
                 self.assertFalse((batch / "entered").exists())
                 return output.stdout, (batch / "checks-started").exists()
@@ -382,6 +475,12 @@ class InstalledForegroundTests(unittest.TestCase):
         for role in ("primary", "repeat"):
             with self.subTest(role=role):
                 self.assertEqual(self.run_process(f"controls-{role}"), (b"19\n", True))
+
+    def test_authenticated_case_plan_wraps_exact_installed_console(self):
+        self.assertEqual(self.run_process("controls-case"), (b"17\n", True, True))
+        self.assertEqual(
+            self.run_process("controls-case-empty"), (b"1\n", False, False)
+        )
 
     def test_bad_role_descriptors_refuse_before_loading_child_code(self):
         for reason in (
@@ -414,6 +513,15 @@ class InstalledForegroundTests(unittest.TestCase):
         ):
             with self.assertRaises(exercise.LiveDriversUnavailable):
                 exercise.InstalledForeground(handoff, "a" * 32, "sesSynthetic")
+            with self.assertRaises(exercise.LiveDriversUnavailable):
+                exercise.InstalledSendCase(
+                    handoff,
+                    None,
+                    browser="brave",
+                    container_id="c" * 64,
+                    artifacts=None,
+                    deadline=None,
+                )
         spawn.assert_not_called()
 
     def test_mismatched_source_refuses_before_loading_runner_code(self):

@@ -79,6 +79,34 @@ class FixtureFiles(unittest.TestCase):
         self.assertFalse(destination.exists())
         self.assertTrue(self.file.is_symlink())
 
+    def test_child_reopens_same_profile_and_refuses_a_byte_identical_replacement(self):
+        def reopen(binding):
+            return profile.pin_staged_profile(
+                self.project,
+                self.home,
+                workspace_id="a" * 32,
+                image_id="b" * 64,
+                expected=binding,
+                deadline=monotonic() + 5,
+            )
+
+        with self.stage() as staged:
+            binding = staged.binding()
+            for _ in range(2):
+                with reopen(binding) as observer:
+                    self.assertEqual(observer.binding(), binding)
+                    self.assertFalse(observer._unused_case)
+                    self.assertTrue(
+                        os.path.samestat(os.fstat(staged._fd), os.fstat(observer._fd))
+                    )
+            data = self.file.read_bytes()
+            self.file.unlink()
+            self.file.write_bytes(data)
+            self.file.chmod(0o400)
+            with self.assertRaises(profile.ProviderEvidenceRefused), reopen(binding):
+                self.fail("adopted a replacement profile")
+            self.assertEqual(self.file.read_bytes(), data)
+
     def test_refused_foreground_observation_is_not_replayed(self):
         run = profile._ForegroundLaunch(None, None, ())
         with self.stage() as staged:
