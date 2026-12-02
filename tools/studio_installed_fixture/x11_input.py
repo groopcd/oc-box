@@ -343,7 +343,14 @@ def _arm_button(browser, binding, control, *, session, window, point, deadline):
                 server.current()
 
             same_session(deadline)
-            cookie, authority = x11._authority(files, Path(auth), display_number)
+            cookie, authority = x11._authority(
+                files,
+                Path(auth),
+                display_number,
+                server=server,
+                vt=seat[1],
+                deadline=deadline,
+            )
             wire = x11._Wire(raw, cookie, deadline)
             del cookie
             delivery._require(wire.root != window, "x11-xtest-recipient-unverified")
@@ -355,16 +362,10 @@ def _arm_button(browser, binding, control, *, session, window, point, deadline):
             _xtest_version(wire, xtest, deadline)
             base = x11._recipient(wire, xres, window, pid, deadline)
             target = delivery.Target(pid, base, window, wire.root, *point)
-            auth_path, fd, stamp = authority
 
             def sample(bound, *, expected=None, enabled):
                 same_session(bound)
-                delivery._require(
-                    x11._stamp(auth_path)
-                    == stock_window._file_stamp(os.fstat(fd))
-                    == stamp,
-                    "x11-xtest-authority-changed",
-                )
+                x11._authority_current(authority, bound)
                 rect = x11._browser_point(browser, binding, target, bound)
                 if type(control) is stock_window.SendControl:
                     path = _hit(
