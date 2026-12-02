@@ -110,8 +110,8 @@ def _sources(handoff):
 
 
 @contextmanager
-def observe_console(handoff, controls, plan, *, workspace, root):
-    """Arm exactly one owner-thread observation around the normal console."""
+def observe_console(handoff, controls, plan, *, workspace, root, result):
+    """Run one owner-thread observation and publish its finalized fields."""
     browser, project, home, image, binding, artifacts = _decode(plan, _podman(handoff))
     send._require(root == ROOT and (browser == "brave" or controls.role == "primary"))
     path, data = box.find_workspace(workspace_id=workspace)
@@ -161,15 +161,15 @@ def observe_console(handoff, controls, plan, *, workspace, root):
                 service=service.service,
             ) as observation:
                 yield
-        except SystemExit as result:
+        except SystemExit as exit_status:
             # None, False, and integers truncated by wait status can also
             # exit zero. Only the exact installed integer result is evidence.
-            if type(result.code) is not int or not 0 <= result.code <= 255:
+            if type(exit_status.code) is not int or not 0 <= exit_status.code <= 255:
                 raise send.ForegroundSendRefused(
                     "installed-foreground-send-unverified"
                 ) from None
-            if result.code == 0:
-                service.finalize(observation)
+            if exit_status.code == 0:
+                result.publish(browser=browser, evidence=service.finalize(observation))
             raise
         # The installed console must return its actual exit through SystemExit.
         raise send.ForegroundSendRefused("installed-foreground-send-unverified")

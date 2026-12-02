@@ -8,13 +8,18 @@ or NAT) on the other end of the sealed veth. Its single-threaded supervisor
 supplies the route-selected resolver and uplink from the independently
 pinned guest topology. The guardian owns all listeners and tunnel descriptors.
 
-Use an anonymous AF_UNIX SOCK_SEQPACKET pair created by the root supervisor.
-The guardian sends R with the absolute deadline after binding the private
-resolver, and H on the first held registry query. The TCP listener is opened
-only after G and successful restricted resolution.
-The fence sends G with the original owner/attach/stage/pasta pidfds only after
-the live stage and kernel policy agree. EOF revokes. The supervisor must wait
-for this exact process to exit and verify the fence before advancing.
+Use an anonymous AF_UNIX SOCK_SEQPACKET pair created by the root supervisor,
+with SO_PASSCRED on both endpoints before either can send. Each packet must
+come from the expected process. The guardian sends R with the absolute lease
+deadline after binding the private resolver, then H with the hold deadline on
+the first held registry query. Once the live stage and DNS-only kernel policy
+agree, the fence sends G with a fresh token and the original owner, attach,
+stage and pasta pidfds. Only after restricted resolution and a successful
+bind and listen does the guardian send L with that token. The fence may then
+admit TCP, verify its rules, and send C with the same token. Until C the
+guardian neither answers DNS nor accepts connections. EOF or any extra frame
+revokes. The supervisor must wait for this exact process to exit and verify
+the fence before advancing.
 """
 
 from contextlib import ExitStack
@@ -31,9 +36,14 @@ from time import monotonic_ns
 
 from . import conversion_stage_egress as stage_egress
 from .conversion_registry_fence import (
+    _CREDENTIALS,
+    _HOLD_NS,
     _LOCAL,
     _NS,
     _PEER,
+    _TIMED,
+    _TOKEN_BYTES,
+    _control_packet,
     _require_guest_root,
     _require_verified_supervisor,
 )
@@ -46,7 +56,6 @@ _QUESTION = struct.Struct("!HH")
 _RR = struct.Struct("!HHIH")
 _REGISTRY_PORT = 443
 _A, _AAAA, _IN = 1, 28, 1
-_HOLD_NS = 5 * _NS
 _CONNECT_NS = 6 * _NS
 _MAX_LEASE_NS = 600 * _NS
 _MAX_TUNNEL_NS = 180 * _NS
@@ -166,19 +175,11 @@ def _abort_on_close(stream):
     stream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("=2i", 1, 0))
 
 
-def _grant(control, files):
-    fd_size = struct.calcsize("=i")
-    payload, ancillary, flags, _ = control.recvmsg(
-        2, socket.CMSG_SPACE(4 * fd_size), socket.MSG_CMSG_CLOEXEC
+def _grant(control, parent, files):
+    payload, descriptors = _control_packet(
+        control, 1 + _TOKEN_BYTES, parent, files=files, rights=4
     )
-    descriptors = []
-    for level, kind, value in ancillary:
-        _require((level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS))
-        for (fd,) in struct.iter_unpack("=i", value):
-            files.callback(os.close, fd)
-            descriptors.append(fd)
-    _require(payload == b"G" and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
-    _require(len(descriptors) == 4)
+    _require(payload.startswith(b"G"))
     identities = set()
     for fd in descriptors:
         _require(os.readlink(f"/proc/thread-self/fd/{fd}") == "anon_inode:[pidfd]")
@@ -188,10 +189,10 @@ def _grant(control, files):
         stamp = info.st_dev, info.st_ino
         _require(stamp not in identities)
         identities.add(stamp)
-    return descriptors
+    return payload[1:], descriptors
 
 
-def _hold(dns, control, deadline, files):
+def _hold(dns, control, parent, deadline, files):
     pending = {}
     until = deadline
     while True:
@@ -199,7 +200,8 @@ def _hold(dns, control, deadline, files):
         _require(monotonic_ns() < until)
         if control in ready:
             _require(pending)
-            return pending, _grant(control, files), until
+            token, descriptors = _grant(control, parent, files)
+            return pending, token, descriptors, until
         _require(dns in ready)
         packet, peer = dns.recvfrom(513)
         _require(peer[0] == _LOCAL)
@@ -208,7 +210,8 @@ def _hold(dns, control, deadline, files):
         pending[kind] = (packet, peer)
         if len(pending) == 1:
             until = min(deadline, monotonic_ns() + _HOLD_NS)
-            _require(control.send(b"H") == 1)
+            held = _TIMED.pack(b"H", until)
+            _require(control.send(held, socket.MSG_DONTWAIT) == len(held))
 
 
 def _resolve(uplink, resolver, closed, deadline):
@@ -225,6 +228,16 @@ def _resolve(uplink, resolver, closed, deadline):
         ready, _ = _readable([upstream, *closed], [], deadline)
         _require(ready == [upstream] and monotonic_ns() < deadline)
         return _public_addresses(question, upstream.recv(513))
+
+
+def _wait_for_commit(control, parent, closed, token, until):
+    _require(monotonic_ns() < until and not select.select(closed, [], [], 0)[0])
+    ready = b"L" + token
+    _require(control.send(ready, socket.MSG_DONTWAIT) == len(ready))
+    readable, _ = _readable(closed, [], until)
+    _require(readable == [control] and monotonic_ns() < until)
+    packet, _ = _control_packet(control, 1 + _TOKEN_BYTES, parent)
+    _require(packet == b"C" + token)
 
 
 class _Tunnel:
@@ -359,8 +372,11 @@ def serve(
             and control.family == socket.AF_UNIX
             and control.type == socket.SOCK_SEQPACKET
             and control.getsockname() == control.getpeername() == ""
-            and control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-            == struct.pack("=3i", parent, 0, os.getgid())
+            and control.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+            and control.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size
+            )
+            == _CREDENTIALS.pack(parent, 0, os.getgid())
             and stage_egress._network(Path("/proc/thread-self/ns/net"))
             == stage_egress._net_identity(namespace)
             and Path("/proc/sys/net/ipv4/ip_forward").read_bytes() == b"0\n"
@@ -382,9 +398,11 @@ def serve(
                 _device_socket(socket.SOCK_DGRAM, _PRIVATE_INTERFACE)
             )
             dns.bind((_PEER, 53))
-            ready = struct.pack("!cQ", b"R", deadline_ns)
-            _require(control.send(ready) == len(ready))
-            first, lifetime, until = _hold(dns, control, deadline_ns, files)
+            ready = _TIMED.pack(b"R", deadline_ns)
+            _require(control.send(ready, socket.MSG_DONTWAIT) == len(ready))
+            first, token, lifetime, until = _hold(
+                dns, control, parent, deadline_ns, files
+            )
             closed = [control, *lifetime]
             _require(not select.select(closed, [], [], 0)[0])
             addresses = _resolve(uplink, resolver, closed, until)
@@ -394,8 +412,15 @@ def serve(
             )
             listener.bind((_PEER, _REGISTRY_PORT))
             listener.listen(8)
-            _require(not select.select(closed, [], [], 0)[0])
+            _require(
+                listener.getsockname() == (_PEER, _REGISTRY_PORT)
+                and listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
+            )
+            _wait_for_commit(control, parent, closed, token, until)
             for packet, peer in first.values():
+                _require(
+                    monotonic_ns() < until and not select.select(closed, [], [], 0)[0]
+                )
                 dns.sendto(_reply(packet), peer)
             _serve(dns, listener, closed, uplink, addresses, deadline_ns)
     except (OSError, ValueError, struct.error):

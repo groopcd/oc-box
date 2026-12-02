@@ -42,6 +42,7 @@ class ConsoleObservationTests(unittest.TestCase):
             "opencode_version": "2.4.1",
         }
         self.sources = case.send.ProviderSources(b"legacy", b"wire", b"child")
+        self.result = Mock()
         self.enterContext(patch.object(case, "_sources", return_value=self.sources))
         self.enterContext(
             patch.object(
@@ -75,7 +76,12 @@ class ConsoleObservationTests(unittest.TestCase):
 
     def arm(self, plan):
         return case.observe_console(
-            self.handoff, self.controls, plan, workspace=_WORKSPACE, root=case.ROOT
+            self.handoff,
+            self.controls,
+            plan,
+            workspace=_WORKSPACE,
+            root=case.ROOT,
+            result=self.result,
         )
 
     def test_exact_exit_finalizes_only_after_owner_observation_closes(self):
@@ -100,7 +106,9 @@ class ConsoleObservationTests(unittest.TestCase):
         def finalize(candidate):
             self.assertIs(candidate, observation)
             self.assertFalse(candidate.open)
+            return evidence
 
+        evidence = object()
         owner = Mock()
         owner.finalize.side_effect = finalize
         with (
@@ -130,6 +138,7 @@ class ConsoleObservationTests(unittest.TestCase):
         self.assertIs(raised.exception, signal)
         bind.assert_called_once_with(run)
         owner.finalize.assert_called_once_with(observation)
+        self.result.publish.assert_called_once_with(browser="brave", evidence=evidence)
         self.assertEqual(start.call_args.kwargs["artifacts"], _ARTIFACTS)
         self.assertIs(start.call_args.kwargs["sources"], self.sources)
 
@@ -161,6 +170,28 @@ class ConsoleObservationTests(unittest.TestCase):
                 raise SystemExit(130)
         self.assertEqual(raised.exception.code, 130)
         owner.finalize.assert_not_called()
+        self.result.publish.assert_not_called()
+
+    def test_refused_finalization_publishes_no_result(self):
+        plan = self.stage(browser="firefox")
+        owner = Mock()
+        owner.finalize.side_effect = case.send.ForegroundSendRefused(
+            "synthetic-refusal"
+        )
+        with (
+            patch.object(
+                case.send, "ForegroundSendService", return_value=nullcontext(owner)
+            ),
+            patch.object(
+                case.send.installed,
+                "_observe_installed_workspace",
+                return_value=nullcontext(object()),
+            ),
+            self.assertRaises(case.send.ForegroundSendRefused),
+            self.arm(plan),
+        ):
+            raise SystemExit(0)
+        self.result.publish.assert_not_called()
 
     def test_firefox_repeat_and_changed_registry_refuse_before_observation(self):
         plan = self.stage(browser="firefox")

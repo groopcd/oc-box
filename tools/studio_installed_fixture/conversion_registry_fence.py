@@ -21,9 +21,12 @@ Use one absolute monotonic deadline for the fence and guardian, bounded by
 the original production stage/outer case budget and never refreshed.
 
 Only the separate conversion_registry_guardian can reach the public network.
+Its exact process must acknowledge the listening socket before TCP admission;
+the guardian releases held DNS and serves only after verified policy readback.
 The nftables sets cut off even established private traffic when they expire.
 close() removes both permissions, observes the guardian exit, and leaves the
-default-deny chains installed until the supervisor destroys the namespace.
+default-deny chains installed until the supervisor destroys the namespace. The
+supervisor still needs independent packet-cutoff evidence before the probe.
 """
 
 from contextlib import ExitStack, contextmanager
@@ -57,6 +60,11 @@ _NS = 1_000_000_000
 _COMMAND_TIME = 1
 _DNS_SECONDS = 30  # Local queue only. The guardian separately bounds lookup hold.
 _MAX_SECONDS = 600
+_HOLD_NS = 5 * _NS
+_TIMED = struct.Struct("!cQ")
+_TOKEN_BYTES = 16
+_CREDENTIALS = struct.Struct("=3i")
+_FD = struct.Struct("=i")
 
 
 class FenceUnverified(ValueError):
@@ -84,6 +92,41 @@ def _require_guest_root():
             for name in ("user", "cgroup")
         )
     )
+
+
+def _control_packet(wire, size, sender, *, files=None, rights=0):
+    """Read one fixed frame from the exact process on the private socketpair."""
+    ancillary_size = socket.CMSG_SPACE(_CREDENTIALS.size)
+    if rights:
+        ancillary_size += socket.CMSG_SPACE(rights * _FD.size)
+    with ExitStack() as received:
+        packet, ancillary, flags, _ = wire.recvmsg(
+            size + 1,
+            ancillary_size,
+            socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+        )
+        credentials = []
+        descriptors = []
+        unexpected = False
+        for level, kind, value in ancillary:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                for (fd,) in _FD.iter_unpack(value):
+                    received.callback(os.close, fd)
+                    descriptors.append(fd)
+            elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                credentials.append(value)
+            else:
+                unexpected = True
+        _require(
+            len(packet) == size
+            and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            and not unexpected
+            and credentials == [_CREDENTIALS.pack(sender, os.getuid(), os.getgid())]
+            and len(descriptors) == rights
+        )
+        if descriptors:
+            files.enter_context(received.pop_all())
+    return packet, descriptors
 
 
 class _Rules:
@@ -258,7 +301,8 @@ class _Fence:
         self._rules = _Rules(leaf, os.fstat(fd).st_ino)
         self._expected = self._attach = self._podman_stamp = self._pasta_stamp = None
         self._dns_seconds = 0
-        self._attempted = self._active = self._closed = self._revoked = False
+        self._capture_attempted = self._activation_attempted = False
+        self._closed = self._revoked = False
 
     def _scope(self):
         _require(
@@ -296,8 +340,8 @@ class _Fence:
         ``expected.init_pid`` may still be zero at this pre-start stop. All
         other stage inputs, including the independent script digest, are fixed.
         """
-        _require(not (self._attempted or self._closed))
-        self._attempted = True
+        _require(not (self._capture_attempted or self._closed))
+        self._capture_attempted = True
         try:
             _require(
                 type(expected) is stage_egress.Stage
@@ -360,6 +404,24 @@ class _Fence:
             == [str(pid).encode("ascii")]
         )
 
+    def _check_handoff(self, binding, daemon, until):
+        binding.recheck()
+        self._member(daemon._live(), daemon.pid)
+        self._guardian._live()
+        _require(
+            monotonic_ns() < until
+            and not select.select([self._wire, self._guardian.pidfd], [], [], 0)[0]
+        )
+
+    def _wait_for_listener(self, token, until):
+        remaining = max(0, until - monotonic_ns())
+        ready, _, _ = select.select(
+            [self._wire, self._guardian.pidfd], [], [], remaining / _NS
+        )
+        _require(ready == [self._wire] and monotonic_ns() < until)
+        packet, _ = _control_packet(self._wire, 1 + _TOKEN_BYTES, self._guardian.pid)
+        _require(packet == b"L" + token)
+
     def activate(self, binding, daemon):
         """After the initial local lookup is held, admit private TCP to the peer.
 
@@ -367,10 +429,20 @@ class _Fence:
         discovering a PID by polling procfs is not a substitute. Call this
         only once the guardian's H packet is readable on the admitted wire.
         """
+        admitted = False
         try:
-            _require(not (self._active or self._closed) and self._expected is not None)
-            _require(self._wire.recv(2, socket.MSG_DONTWAIT) == b"H")
+            _require(
+                not (self._activation_attempted or self._closed)
+                and self._expected is not None
+            )
+            self._activation_attempted = True
             self._guardian._live()
+            packet, _ = _control_packet(self._wire, _TIMED.size, self._guardian.pid)
+            kind, until = _TIMED.unpack(packet)
+            now = monotonic_ns()
+            _require(
+                kind == b"H" and now < until <= min(self._deadline_ns, now + _HOLD_NS)
+            )
             _require(
                 type(binding) is stage_egress._Binding
                 and type(daemon) is stage_egress.HeldProcess
@@ -391,27 +463,35 @@ class _Fence:
                 and stage_egress._net_identity(binding.browser)
                 == stage_egress._net_identity(self._browser)
             )
-            binding.recheck()
-            self._member(daemon._live(), daemon.pid)
             self._readback(dns=self._dns_seconds)
-            seconds = self._seconds(_MAX_SECONDS)
-            self._set(dns=seconds, tls=seconds)
-            binding.recheck()
-            self._member(daemon._live(), daemon.pid)
+            self._check_handoff(binding, daemon, until)
             subjects = (binding.owner, binding.attach, binding.stage, binding.pasta)
             rights = struct.pack("=4i", *(process.pidfd for process in subjects))
+            token = os.urandom(_TOKEN_BYTES)
             _require(
                 self._wire.sendmsg(
-                    [b"G"],
+                    [b"G" + token],
                     [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)],
                     socket.MSG_DONTWAIT,
                 )
-                == 1
+                == 1 + _TOKEN_BYTES
             )
-            self._active = True
-        except (OSError, ValueError, subprocess.SubprocessError):
-            self.close()
+            self._wait_for_listener(token, until)
+            seconds = self._seconds(_MAX_SECONDS)
+            # The firewall update and readback each have one command budget.
+            self._check_handoff(binding, daemon, until - 2 * _COMMAND_TIME * _NS)
+            self._set(dns=seconds, tls=seconds)
+            self._check_handoff(binding, daemon, until)
+            _require(
+                self._wire.send(b"C" + token, socket.MSG_DONTWAIT) == 1 + _TOKEN_BYTES
+            )
+            self._guardian._live()
+            admitted = True
+        except (OSError, ValueError, struct.error, subprocess.SubprocessError):
             raise FenceUnverified(_REFUSAL) from None
+        finally:
+            if not admitted:
+                self.close()
 
     def close(self):
         """Revoke both existing and new flows and verify the retained deny rules."""
@@ -436,6 +516,7 @@ class _Fence:
                         signal.pidfd_send_signal(self._guardian.pidfd, signal.SIGKILL)
                         _require(select.select([self._guardian.pidfd], [], [], 1)[0])
                     _require(self._guardian._exited())
+            self._readback()
         except (OSError, ValueError, subprocess.SubprocessError):
             raise FenceUnverified(_REFUSAL) from None
         self._revoked = True
@@ -457,6 +538,7 @@ def kernel_fence(*, leaf, upstream, browser, interface, deadline_ns, control, gu
                 and control.family == socket.AF_UNIX
                 and control.type == socket.SOCK_SEQPACKET
                 and control.getsockname() == control.getpeername() == ""
+                and control.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
                 and type(guardian) is stage_egress.HeldProcess
             )
             nft = _NFT.lstat()
@@ -490,21 +572,19 @@ def kernel_fence(*, leaf, upstream, browser, interface, deadline_ns, control, gu
             fence._scope()
             _require(not _leaf_read(fd, "cgroup.procs"))
             _require(not _nft("-n", "list", "ruleset"))
+            stack.callback(fence.close)
             _require(not _nft("-f", "-", script=fence._rules.install()))
             fence._readback()
-            _require(
-                wire.recv(10, socket.MSG_DONTWAIT)
-                == struct.pack("!cQ", b"R", deadline_ns)
-            )
+            packet, _ = _control_packet(wire, _TIMED.size, guard.pid)
+            _require(packet == _TIMED.pack(b"R", deadline_ns))
+            guard._live()
         except (
             AttributeError,
             OSError,
             TypeError,
             ValueError,
+            struct.error,
             subprocess.SubprocessError,
         ):
             raise FenceUnverified(_REFUSAL) from None
-        try:
-            yield fence
-        finally:
-            fence.close()
+        yield fence

@@ -1,6 +1,6 @@
 """Offline DNS, bounded relay and kernel process-lifetime tests."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import errno
 from ipaddress import IPv4Address
 import os
@@ -94,7 +94,7 @@ class RegistryDNSTests(TestCase):
         dns, control = Mock(), Mock()
         addr = (guardian._LOCAL, 12345)
         dns.recvfrom.side_effect = [(_query(7), addr), (_query(8, 28), addr)]
-        control.send.return_value = 1
+        control.send.side_effect = lambda frame, _: len(frame)
         with ExitStack() as stack:
             stack.enter_context(
                 patch.object(
@@ -104,21 +104,28 @@ class RegistryDNSTests(TestCase):
                 )
             )
             grant = stack.enter_context(
-                patch.object(guardian, "_grant", return_value=[10, 11, 12, 13])
+                patch.object(
+                    guardian, "_grant", return_value=(b"token", [10, 11, 12, 13])
+                )
             )
             deadline = monotonic_ns() + 10 * guardian._NS
-            held, lifetime, until = guardian._hold(dns, control, deadline, stack)
-            grant.assert_called_once_with(control, stack)
+            held, token, lifetime, until = guardian._hold(
+                dns, control, 100, deadline, stack
+            )
+            grant.assert_called_once_with(control, 100, stack)
         self.assertEqual(held, {1: (_query(7), addr), 28: (_query(8, 28), addr)})
+        self.assertEqual(token, b"token")
         self.assertEqual(lifetime, [10, 11, 12, 13])
         self.assertLess(until, deadline)
-        control.send.assert_called_once_with(b"H")
+        control.send.assert_called_once_with(
+            guardian._TIMED.pack(b"H", until), socket.MSG_DONTWAIT
+        )
         dns.sendto.assert_not_called()
 
     def test_early_grant_or_repeated_question_cannot_release_an_unbound_lookup(self):
         dns, control = Mock(), Mock()
         dns.recvfrom.return_value = (_query(7), (guardian._LOCAL, 12345))
-        control.send.return_value = 1
+        control.send.side_effect = lambda frame, _: len(frame)
         for ready in ([([control], [])], [([dns], []), ([dns], [])]):
             with ExitStack() as stack:
                 stack.enter_context(
@@ -126,14 +133,16 @@ class RegistryDNSTests(TestCase):
                 )
                 grant = stack.enter_context(patch.object(guardian, "_grant"))
                 with self.assertRaises(guardian.GuardianUnverified):
-                    guardian._hold(dns, control, monotonic_ns() + guardian._NS, stack)
+                    guardian._hold(
+                        dns, control, 100, monotonic_ns() + guardian._NS, stack
+                    )
                 grant.assert_not_called()
         dns.sendto.assert_not_called()
 
     def test_held_query_cannot_be_granted_after_its_hold_deadline(self):
         dns, control = Mock(), Mock()
         dns.recvfrom.return_value = (_query(7), (guardian._LOCAL, 12345))
-        control.send.return_value = 1
+        control.send.side_effect = lambda frame, _: len(frame)
         deadline = 100 * guardian._NS
         with (
             ExitStack() as stack,
@@ -148,7 +157,7 @@ class RegistryDNSTests(TestCase):
             patch.object(guardian, "_grant") as grant,
             self.assertRaises(guardian.GuardianUnverified),
         ):
-            guardian._hold(dns, control, deadline, stack)
+            guardian._hold(dns, control, 100, deadline, stack)
         grant.assert_not_called()
         dns.sendto.assert_not_called()
 
@@ -158,10 +167,11 @@ class RegistryDNSTests(TestCase):
             sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             stack.enter_context(sender)
             stack.enter_context(receiver)
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             fd = os.pidfd_open(os.getpid())
             stack.callback(os.close, fd)
             sender.sendmsg(
-                [b"G"],
+                [b"G" + b"x" * guardian._TOKEN_BYTES],
                 [
                     (
                         socket.SOL_SOCKET,
@@ -171,7 +181,7 @@ class RegistryDNSTests(TestCase):
                 ],
             )
             with self.assertRaises(guardian.GuardianUnverified):
-                guardian._grant(receiver, stack)
+                guardian._grant(receiver, os.getpid(), stack)
 
 
 class GuardianAdmissionTests(TestCase):
@@ -197,47 +207,140 @@ class GuardianAdmissionTests(TestCase):
         root.assert_not_called()
         device_socket.assert_not_called()
 
-    def test_no_tcp_listener_or_public_resolution_before_guardian_grant(self):
-        control = MagicMock(
-            family=socket.AF_UNIX,
-            type=socket.SOCK_SEQPACKET,
-        )
-        control.getsockname.return_value = control.getpeername.return_value = ""
-        control.getsockopt.return_value = struct.pack("=3i", 100, 0, os.getgid())
-        control.send.side_effect = len
-        dns = MagicMock()
-        dns.__enter__.return_value = dns
-        with (
-            patch.object(guardian, "_require_verified_supervisor"),
-            patch.object(guardian, "_require_guest_root"),
-            patch.object(guardian.os, "getppid", return_value=100),
-            patch.object(guardian.stage_egress, "_network", return_value=40),
-            patch.object(guardian.stage_egress, "_net_identity", return_value=40),
-            patch.object(guardian.Path, "read_bytes", return_value=b"0\n"),
-            patch.object(guardian.stage_egress, "_read", return_value=b"Threads:\t1\n"),
-            patch.object(guardian.socket, "if_nametoindex", side_effect=[2, 3]),
-            patch.object(guardian, "_arm_lifetime"),
-            patch.object(guardian, "_device_socket", return_value=dns) as device_socket,
-            patch.object(guardian, "_hold", side_effect=guardian.GuardianUnverified()),
-            patch.object(guardian, "_resolve") as resolve,
-            self.assertRaises(guardian.GuardianUnverified),
+    def test_armed_listener_precedes_receipt_and_commit_precedes_any_answers(self):
+        for variant in (
+            "no credentials",
+            "no grant",
+            "wrong bind",
+            "no commit",
+            "valid",
         ):
-            guardian.serve(
-                control,
-                parent=100,
-                namespace=40,
-                private_ifindex=2,
-                uplink="eth1",
-                uplink_ifindex=3,
-                resolver="10.0.2.3",
-                deadline_ns=monotonic_ns() + 10 * guardian._NS,
-            )
-        device_socket.assert_called_once_with(
-            socket.SOCK_DGRAM, guardian._PRIVATE_INTERFACE
-        )
-        dns.bind.assert_called_once_with((guardian._PEER, 53))
-        dns.sendto.assert_not_called()
-        resolve.assert_not_called()
+            with self.subTest(variant=variant):
+                token = b"x" * guardian._TOKEN_BYTES
+                deadline = monotonic_ns() + 10 * guardian._NS
+                addr = (guardian._LOCAL, 12345)
+                control = MagicMock(family=socket.AF_UNIX, type=socket.SOCK_SEQPACKET)
+                control.getsockname.return_value = control.getpeername.return_value = ""
+                control.getsockopt.side_effect = [
+                    0 if variant == "no credentials" else 1,
+                    struct.pack("=3i", 100, 0, os.getgid()),
+                ]
+                control.send.side_effect = lambda frame, _: len(frame)
+                dns, listener = MagicMock(), MagicMock()
+                dns.__enter__.return_value = dns
+                listener.__enter__.return_value = listener
+                listener.getsockname.return_value = (
+                    guardian._PEER,
+                    442 if variant == "wrong bind" else 443,
+                )
+                listener.getsockopt.return_value = 1
+
+                def hold(*_):
+                    arm.assert_called_once_with(100, deadline)
+                    if variant == "no grant":
+                        raise guardian.GuardianUnverified()
+                    return {1: (_query(7), addr)}, token, [1, 2, 3, 4], deadline
+
+                def commit(*_):
+                    listener.bind.assert_called_once_with((guardian._PEER, 443))
+                    listener.listen.assert_called_once_with(8)
+                    dns.sendto.assert_not_called()
+                    relay.assert_not_called()
+                    if variant == "no commit":
+                        raise guardian.GuardianUnverified()
+
+                with (
+                    patch.object(guardian, "_require_verified_supervisor"),
+                    patch.object(guardian, "_require_guest_root"),
+                    patch.object(guardian.os, "getppid", return_value=100),
+                    patch.object(guardian.stage_egress, "_network", return_value=40),
+                    patch.object(
+                        guardian.stage_egress, "_net_identity", return_value=40
+                    ),
+                    patch.object(guardian.Path, "read_bytes", return_value=b"0\n"),
+                    patch.object(
+                        guardian.stage_egress, "_read", return_value=b"Threads:\t1\n"
+                    ),
+                    patch.object(guardian.socket, "if_nametoindex", side_effect=[2, 3]),
+                    patch.object(guardian.select, "select", return_value=([], [], [])),
+                    patch.object(guardian, "_arm_lifetime") as arm,
+                    patch.object(
+                        guardian, "_device_socket", side_effect=[dns, listener]
+                    ),
+                    patch.object(guardian, "_hold", side_effect=hold),
+                    patch.object(
+                        guardian, "_resolve", return_value=("8.8.8.8",)
+                    ) as resolve,
+                    patch.object(
+                        guardian, "_wait_for_commit", side_effect=commit
+                    ) as ready,
+                    patch.object(guardian, "_serve") as relay,
+                ):
+                    with (
+                        nullcontext()
+                        if variant == "valid"
+                        else self.assertRaises(guardian.GuardianUnverified)
+                    ):
+                        guardian.serve(
+                            control,
+                            parent=100,
+                            namespace=40,
+                            private_ifindex=2,
+                            uplink="eth1",
+                            uplink_ifindex=3,
+                            resolver="10.0.2.3",
+                            deadline_ns=deadline,
+                        )
+                if variant in ("no credentials", "no grant", "wrong bind"):
+                    ready.assert_not_called()
+                if variant in ("no credentials", "no grant"):
+                    resolve.assert_not_called()
+                    listener.bind.assert_not_called()
+                if variant != "no credentials":
+                    dns.bind.assert_called_once_with((guardian._PEER, 53))
+                if variant == "valid":
+                    dns.sendto.assert_called_once_with(guardian._reply(_query(7)), addr)
+                    relay.assert_called_once()
+                else:
+                    dns.sendto.assert_not_called()
+                    relay.assert_not_called()
+
+    def test_commit_must_echo_the_listener_token_from_the_supervisor(self):
+        for variant in ("valid", "wrong token", "unexpected peer", "closed", "exited"):
+            with self.subTest(variant=variant), ExitStack() as stack:
+                supervisor, child = socket.socketpair(
+                    socket.AF_UNIX, socket.SOCK_SEQPACKET
+                )
+                stack.enter_context(supervisor)
+                stack.enter_context(child)
+                child.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                token = b"x" * guardian._TOKEN_BYTES
+                parent = os.getpid() + int(variant == "unexpected peer")
+                until = monotonic_ns() + guardian._NS
+                closed = [child]  # The pidfd readiness is modeled for the exit case.
+                guardian_readable = guardian._readable
+
+                def deliver_commit(read, write, deadline):
+                    self.assertEqual(read, closed)
+                    self.assertEqual(deadline, until)
+                    self.assertEqual(
+                        supervisor.recv(32, socket.MSG_DONTWAIT), b"L" + token
+                    )
+                    if variant == "exited":
+                        return [child, 99], []
+                    if variant == "closed":
+                        supervisor.shutdown(socket.SHUT_WR)
+                    else:
+                        value = b"y" * len(token) if variant == "wrong token" else token
+                        supervisor.send(b"C" + value)
+                    return guardian_readable(read, write, deadline)
+
+                stack.enter_context(
+                    patch.object(guardian, "_readable", side_effect=deliver_commit)
+                )
+                if variant != "valid":
+                    stack.enter_context(self.assertRaises(ValueError))
+                guardian._wait_for_commit(child, parent, closed, token, until)
 
 
 class TunnelLifetimeTests(TestCase):
