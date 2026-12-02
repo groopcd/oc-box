@@ -1,6 +1,6 @@
 """Build a read-only fix review from a workspace's pressure report."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
 import re
@@ -30,6 +30,7 @@ _RESET_FLAGS = {
     "swap": "--swap",
 }
 _MEMORY_ALIGNMENT = 4096
+_REVIEW_EPOCH = "_fix_review_epoch"
 _STOP_FIRST = (
     "Stop the workspace normally, then review the retained warning. "
     "Fixed limits are applied only while stopped."
@@ -78,6 +79,7 @@ class FixReview:
     memory_limit: int | None = None
     swap_limit: int | None = None
     swap_unlimited: bool = False
+    collection_epoch: int | None = field(default=None, repr=False)
 
 
 def _quantity(value):
@@ -239,6 +241,7 @@ def plan(item):
         _quantity(memory.get("limit")) if isinstance(memory, dict) else None,
         _quantity(swap.get("limit")) if isinstance(swap, dict) else None,
         isinstance(swap, dict) and swap.get("limit_kind") == "unlimited",
+        item.get(_REVIEW_EPOCH),
     )
 
 

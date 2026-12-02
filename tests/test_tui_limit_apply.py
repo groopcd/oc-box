@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from oc_box import (
     oc_box as launcher,
     resource_limit_apply as compute,
+    resource_monitor as monitor,
     tui_limit_apply as live,
     tui_limits,
     workspace_control,
@@ -181,6 +182,7 @@ class ApplyTests(unittest.TestCase):
             state_root=lambda: temp / "state",
             validate_project=lambda path: path,
             container_project=lambda _: "/project",
+            _atomic_json_file=launcher._atomic_json_file,
         )
         self.engine = FixtureEngine(self.data)
         self.work.enter_context(patch.object(live, "_engine", self._engine))
@@ -229,6 +231,7 @@ class ApplyTests(unittest.TestCase):
         )
         self.assertEqual(self.path.read_bytes(), self.saved)
         self.assertEqual(self.engine.observed.swap, 8 * GIB)
+        self.assertFalse(monitor.manual_update_pending(self.path, CONTAINER, STARTED))
 
     def test_single_setting_omits_other_flags_and_retains_unlimited_swap(self):
         self.apply(tui_limits.LimitDraft(self.base, cpu=450_000))
@@ -255,6 +258,9 @@ class ApplyTests(unittest.TestCase):
 
     def test_busy_or_uncertain_control_and_concurrent_apply_do_not_dispatch(self):
         draft = tui_limits.LimitDraft(self.base, cpu=450_000)
+        with monitor._budget(self.path) as admitted:
+            self.assertTrue(admitted)
+            self.assert_refused("busy", draft)
         with workspace_control.admission(self.path, timeout=0):
             self.assert_refused("busy", draft)
         record, _ = live._registration(self.box, self.base)
@@ -262,6 +268,53 @@ class ApplyTests(unittest.TestCase):
             self.assert_refused("busy", draft)
         workspace_control.mark_uncertain(self.path)
         self.assert_refused("busy", draft)
+
+    def test_exact_run_pending_intent_is_checked_under_all_live_update_locks(self):
+        name = monitor.manual_intent_name(CONTAINER, STARTED)
+        self.path.with_name(name).symlink_to(self.path)
+        original = monitor.manual_update_pending
+
+        def guarded_pending(*args):
+            with monitor._budget(self.path) as admitted:
+                self.assertFalse(admitted)
+            for gate in (
+                workspace_control.admission,
+                workspace_control.live_limit_gate,
+            ):
+                with self.assertRaises(workspace_control.ControlError):
+                    with gate(self.path, timeout=0):
+                        self.fail("update lock was not held")
+            return original(*args)
+
+        with patch.object(
+            monitor, "manual_update_pending", side_effect=guarded_pending
+        ):
+            self.assert_refused(
+                "pending", tui_limits.LimitDraft(self.base, memory=7 * GIB)
+            )
+        next_start = "2026-01-03T03:04:05Z"
+        self.engine.container["State"]["StartedAt"] = next_start
+        self.apply(
+            tui_limits.LimitDraft(
+                replace(self.base, started_at=next_start), cpu=450_000
+            )
+        )
+        self.assertEqual(len(self.engine.calls), 1)
+        self.assertTrue(self.path.with_name(name).is_symlink())
+
+    def test_stop_after_intent_publication_refuses_before_dispatch(self):
+        publish = live.workspace_preferences._OwnedIntent.publish
+
+        def stop_after_publish(intent, value):
+            publish(intent, value)
+            workspace_control.request_stop(self.path)
+
+        with patch.object(
+            live.workspace_preferences._OwnedIntent, "publish", stop_after_publish
+        ):
+            self.assert_refused("stale", tui_limits.LimitDraft(self.base, cpu=450_000))
+        self.assertFalse(monitor.manual_update_pending(self.path, CONTAINER, STARTED))
+        self.assertEqual(self.path.read_bytes(), self.saved)
 
     def test_stale_resource_matrix_refuses_before_mutation(self):
         draft = tui_limits.LimitDraft(self.base, cpu=450_000)
@@ -425,13 +478,21 @@ class ApplyTests(unittest.TestCase):
             )
 
     def test_post_dispatch_refusals_never_retry_or_claim_no_change(self):
-        draft = tui_limits.LimitDraft(self.base, cpu=450_000)
-        for mode in ("command-error", "kernel-unchanged", "new-process", "stop-token"):
+        for day, mode in enumerate(
+            ("command-error", "kernel-unchanged", "new-process", "stop-token"), start=2
+        ):
             with self.subTest(mode=mode):
+                started = f"2026-01-{day:02d}T03:04:05Z"
+                target = replace(self.base, started_at=started)
+                draft = tui_limits.LimitDraft(target, cpu=450_000)
                 self.engine = FixtureEngine(self.data)
+                self.engine.container["State"]["StartedAt"] = started
                 real_update = self.engine.update
 
                 def fail_after_update(ident, flags):
+                    self.assertTrue(
+                        monitor.manual_update_pending(self.path, CONTAINER, started)
+                    )
                     prior = self.engine.observed
                     real_update(ident, flags)
                     if mode == "command-error":
@@ -456,6 +517,15 @@ class ApplyTests(unittest.TestCase):
                     self.engine.calls, [(CONTAINER, (CPU_PERIOD, "--cpu-quota=450000"))]
                 )
                 self.assertEqual(self.path.read_bytes(), self.saved)
+                self.assertTrue(
+                    monitor.manual_update_pending(self.path, CONTAINER, started)
+                )
+                with self.assertRaises(tui_limits.LimitError) as caught:
+                    self.apply(
+                        tui_limits.LimitDraft(replace(target, cpu=450_000), cpu=500_000)
+                    )
+                self.assertEqual(caught.exception.reason, "pending")
+                self.assertEqual(len(self.engine.calls), 1)
 
     def test_update_transport_requests_closed_terminal_and_forces_local_target(self):
         binary = Mock()

@@ -32,6 +32,7 @@ _POLICY = "resource-policy.json"
 _POLICY_LOCK = ".resource-policy.lock"
 _PRESSURE = "resource-pressure.json"
 _PRESSURE_LOCK = ".resource-pressure.lock"
+_OWNER_STOP_TOKEN = "owner_stop_token"
 _RUN_LOCK = ".resource-monitor.lock"
 _RESOURCES = ("tasks", "memory", "swap", "cpu")
 _STEPS = {"tasks": 512, "cpu": 500, "memory": 1024**3, "swap": 1024**3}
@@ -200,8 +201,7 @@ def _public(value, container, started_at):
     return result
 
 
-def read_status(path, container, started_at, *, now=None, allow_stale=False):
-    """Read one bounded snapshot. Status and dashboard never start monitoring."""
+def _read_pressure(path, container, started_at, *, now=None, allow_stale=False):
     try:
         with _directory(path) as directory:
             raw, _ = workspace_preferences._read_file(
@@ -209,16 +209,38 @@ def read_status(path, container, started_at, *, now=None, allow_stale=False):
             )
             if raw is None:
                 return None
-            result = _public(workspace_preferences._decode(raw), container, started_at)
+            private = workspace_preferences._decode(raw)
+            result = _public(private, container, started_at)
             directory.check()
         if result is None:
             return None
         age = (time.time() if now is None else now) - result["observed_at"]
         if not allow_stale and not -1 <= age <= _FRESH:
             return None
-        return result
+        return private, result
     except (ValueError, OSError, TypeError, RecursionError, OverflowError):
         return None
+
+
+def read_status(path, container, started_at, *, now=None, allow_stale=False):
+    """Read one bounded display snapshot. Never return private owner evidence."""
+    snapshot = _read_pressure(
+        path, container, started_at, now=now, allow_stale=allow_stale
+    )
+    return snapshot[1] if snapshot is not None else None
+
+
+def owner_stop_matches(path, container, started_at, observed_at, stop_token):
+    """Match fresh, host-private evidence for the same owning generation."""
+    snapshot = _read_pressure(path, container, started_at)
+    if snapshot is None:
+        return False
+    private, public = snapshot
+    return (
+        public["observed_at"] >= observed_at
+        and _OWNER_STOP_TOKEN in private
+        and private[_OWNER_STOP_TOKEN] == stop_token
+    )
 
 
 def manual_intent_name(container, started_at):
@@ -432,6 +454,17 @@ class Monitor:
             raise resource_sampler.SampleUnavailable()
         return sample
 
+    def _publish_sample(self, value):
+        private = value
+        if self._may_apply() and (
+            self.stop_token is not None
+            # Legacy V1 owners have no stop token when control is absent.
+            or self.owner is None
+            and not os.path.lexists(self.path.with_name("control"))
+        ):
+            private = {**value, _OWNER_STOP_TOKEN: self.stop_token}
+        _publish(self.path, private)
+
     def _apply(self, sample, caps):
         if not self._may_apply():
             return
@@ -596,7 +629,7 @@ class Monitor:
                 if self.action is not None:
                     value["action"] = self.action
                 try:
-                    _publish(self.path, value)
+                    self._publish_sample(value)
                     self._send(value)
                 except (OSError, ValueError):
                     pass
@@ -635,7 +668,7 @@ class Monitor:
 
 @contextmanager
 def _budget(path):
-    """Serialize automatic decisions for all workspaces in this host registry."""
+    """Serialize live limit updates for all workspaces in this host registry."""
     root = Path(path).parents[2]
     fd = workspace_preferences._open_directory(root)
     lock = None

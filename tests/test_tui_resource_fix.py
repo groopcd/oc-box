@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_box import (
     oc_box as box,
@@ -73,12 +73,26 @@ class ResourceFixTests(unittest.TestCase):
         workspace_identity.record(self.data, *workspace_identity.snapshot(project))
         box.atomic_json(self.path, self.data)
         self.saved = self.path.read_bytes()
-        control.capture(self.path)
+        self.stop_token = control.capture(self.path)
 
         volume_root = root / "volumes"
         mount = volume_root / self.data["home_volume"] / "_data"
         mount.mkdir(parents=True)
         self.engine = FixtureEngine(self.data, volume=mount)
+        self.monitor = monitor.Monitor(
+            box,
+            self.path,
+            self.data,
+            self.engine.container,
+            {},
+            -1,
+            allow_updates=True,
+            lifetime=stack.enter_context(self.path.with_name("lock").open("x+")),
+            stop_token=self.stop_token,
+        )
+        self.monitor.owner = Mock(bound=True, closing=False)
+        self.monitor.owner.child.poll.return_value = None
+        self.monitor.active.set()
         self.engine.scope.return_value = ("graph", "run", str(volume_root), "overlay")
         state = self.engine.container["State"]
         self.kernel_identity = (state["Pid"], 123, state["CgroupPath"], (1, 2))
@@ -128,7 +142,10 @@ class ResourceFixTests(unittest.TestCase):
             "status": "critical",
             "resources": {resource: row},
         }
-        monitor._publish(self.path, pressure)
+        if state == "running":
+            self.monitor._publish_sample(pressure)
+        else:
+            monitor._publish(self.path, pressure)
         self.item = {
             "workspace_id": WORKSPACE,
             "project": self.data["project"],
@@ -189,6 +206,44 @@ class ResourceFixTests(unittest.TestCase):
         self.owner.assert_not_called()
         self.open_engine.assert_not_called()
         self.assertFalse((box.state_root() / ".resource-budget.lock").exists())
+
+    def test_stop_before_first_collection_does_not_authorize_owning_run(self):
+        collect = self.collect
+        with patch.object(self, "collect"):
+            self.review()  # The owner's matching sample exists before the stop.
+        original_pressure = self.path.with_name(monitor._PRESSURE).read_bytes()
+        self.assertIn(self.stop_token.encode(), original_pressure)
+        control.request_stop(self.path)
+        collect()
+        review = resource_fix.plan(self.item)
+        self.assertIsNone(review.collection_epoch)
+        choice = next(choice for choice in review.proposals if choice.available)
+        self.assert_refused("stale", review, choice)
+        self.owner.assert_not_called()
+        self.open_engine.assert_not_called()
+        self.assertNotIn(self.stop_token, repr(self.item))
+
+    def test_live_issuance_requires_private_owner_evidence_on_the_same_generation(self):
+        with patch.object(self, "collect"):
+            self.review()
+        observed = self.item["pressure"]
+        scenarios = (
+            observed,
+            {
+                **observed,
+                "started_at": "2026-01-03T03:04:05Z",
+                monitor._OWNER_STOP_TOKEN: self.stop_token,
+            },
+        )
+        for pressure in scenarios:
+            with self.subTest(pressure=pressure["started_at"]):
+                monitor._publish(self.path, pressure)
+                self.collect()
+                review = resource_fix.plan(self.item)
+                self.assertIsNone(review.collection_epoch)
+                choice = next(choice for choice in review.proposals if choice.available)
+                self.assert_refused("stale", review, choice)
+        self.open_engine.assert_not_called()
 
     def test_approval_is_consumed_atomically_and_same_observation_cannot_reissue(self):
         review, choice = self.review()
@@ -432,6 +487,8 @@ class ResourceFixTests(unittest.TestCase):
             )
             self.assertEqual(self.path.read_bytes(), self.saved)
             self.assertIsNotNone(workspace_reset.pending(box, self.path, self.data))
+            self.collect()
+            self.assertIsNone(resource_fix.plan(self.item).collection_epoch)
             self.assert_refused("stale", review, choice)
             self.assert_refused("unverified", *self.review())
             output = StringIO()
@@ -446,6 +503,62 @@ class ResourceFixTests(unittest.TestCase):
         self.assertIn("Verified stopped container limits", output.getvalue())
         self.assertIsNone(workspace_reset.pending(box, self.path, self.data))
         self.assertEqual(box.read_json(self.path)["pids"], 2560)
+
+    def test_stopped_busy_requires_a_new_collection_and_new_confirmation(self):
+        self.stop()
+        review, choice = self.review()
+        entered, release = threading.Event(), threading.Event()
+
+        def held_collection(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return {"workspaces": [deepcopy(self.item)]}
+
+        with (
+            patch.object(
+                tui_backend.status_report,
+                "collect_reports",
+                side_effect=held_collection,
+            ),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            in_flight = pool.submit(self.backend.collect)
+            try:
+                self.assertTrue(entered.wait(3))
+                with box.workspace_lock(self.path):
+                    self.assert_refused("busy", review, choice)
+                self.assert_refused("stale", review, choice)
+            finally:
+                release.set()
+            prior_item = in_flight.result(timeout=3)["workspaces"][0]
+            self.assertIsNone(resource_fix.plan(prior_item).collection_epoch)
+
+        self.collect()
+        rereview = resource_fix.plan(self.item)
+        self.assertEqual(rereview.observed_at, review.observed_at)
+        self.assertIsNotNone(rereview.collection_epoch)
+        self.assertNotEqual(rereview.collection_epoch, review.collection_epoch)
+        self.assert_refused("stale", review, choice)
+        self.assertIsNone(self.apply(rereview, choice))
+        self.assertEqual(self.engine.calls, [(CONTAINER, ("--pids-limit=2560",))])
+        self.collect()
+        self.assertIsNone(resource_fix.plan(self.item).collection_epoch)
+        self.assert_refused("stale", rereview, choice)
+
+    def test_stopped_predispatch_stale_refusal_can_issue_under_a_fresh_stop_epoch(self):
+        self.stop()
+        review, choice = self.review()
+        control.request_stop(self.path)
+        self.collect()
+        self.assertEqual(resource_fix.plan(self.item), review)
+        self.assert_refused("stale", review, choice)
+        self.assertEqual(self.engine.calls, [])
+        self.collect()
+        rereview = resource_fix.plan(self.item)
+        self.assertEqual(rereview.observed_at, review.observed_at)
+        self.assertNotEqual(rereview.collection_epoch, review.collection_epoch)
+        self.assert_refused("stale", review, choice)
+        self.assertIsNone(self.apply(rereview, choice))
 
     def test_permanent_predispatch_removes_only_the_owned_intent(self):
         self.stop()

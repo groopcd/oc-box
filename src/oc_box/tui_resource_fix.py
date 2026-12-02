@@ -75,6 +75,10 @@ def observe_stop_epoch(path, data):
         return None
 
 
+class StoppedRefusal(FixError):
+    """This stopped review is known not to have dispatched an update."""
+
+
 def _read_pressure(path, review):
     return monitor.read_status(
         path, review.container_id, review.started_at, allow_stale=True
@@ -237,6 +241,15 @@ def apply(box, review, proposal, *, epoch):
     """Revalidate an issued action and report only a verified single effect."""
     if os.environ.get("OC_BOX_CONTAINER") == "1":
         raise FixError("unavailable")
+    target = None
+
+    def refusal(reason):
+        if target is not None and target.dispatch.started:
+            return FixError("unverified")
+        if proposal.kind == "permanent" and reason != "unverified":
+            return StoppedRefusal(reason)
+        return FixError(reason)
+
     try:
         record = tui_limit_apply._workspace_record(box, review.workspace_id)
         if record.row.project != review.project:
@@ -265,7 +278,9 @@ def apply(box, review, proposal, *, epoch):
             _live(box, path, target, review, proposal)
         else:
             _permanent(box, path, target, review, proposal)
-    except FixError:
+    except FixError as exc:
+        if proposal.kind == "permanent" and exc.reason != "unverified":
+            raise refusal(exc.reason) from None
         raise
     except workspace_reset.PendingUpdateError:
         try:
@@ -277,10 +292,11 @@ def apply(box, review, proposal, *, epoch):
         raise FixError("reserve") from None
     except actuator.LimitError as exc:
         reason = exc.reason
-        raise FixError(
+        raise refusal(
             reason if reason in ("busy", "stale", "unverified") else "unavailable"
         ) from None
     except tui_limit_apply.tui_storage.StorageError:
-        raise FixError("stale") from None
+        raise refusal("stale") from None
     except Exception:
-        raise FixError("unavailable") from None
+        dispatched = target is not None and target.dispatch.started
+        raise FixError("unverified" if dispatched else "unavailable") from None

@@ -13,23 +13,27 @@ if __package__:
         entrypoint_migration,
         history_overlap_domains,
         opencode_compat,
+        resource_monitor,
         runtime_safeguard,
         status_report,
         tui_limits,
         tui_storage,
         workspace_control,
         workspace_podman,
+        workspace_preferences,
     )
 else:
     import entrypoint_migration
     import history_overlap_domains
     import opencode_compat
+    import resource_monitor
     import runtime_safeguard
     import status_report
     import tui_limits
     import tui_storage
     import workspace_control
     import workspace_podman
+    import workspace_preferences
 
 
 _SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -447,8 +451,24 @@ def apply(box, draft, *, read_only, demo):
     try:
         original = _check("workspace-record", _registration, box, target)
         record, _ = original
-        with _engine(box, deadline) as (engine, scope):
-            with _admission(record) as allowed, _serialize(record) as lock_current:
+        path = record.row.record_path
+        name = resource_monitor.manual_intent_name(target.container, target.started_at)
+        with resource_monitor._budget(path) as admitted:
+            _require(admitted, "busy")
+            with (
+                _engine(box, deadline) as (engine, scope),
+                _admission(record) as allowed,
+                _serialize(record) as lock_current,
+                workspace_preferences._OwnedIntent(
+                    box, path, target.workspace, name
+                ) as intent,
+            ):
+                _require(
+                    not resource_monitor.manual_update_pending(
+                        path, target.container, target.started_at
+                    ),
+                    "pending",
+                )
                 before, cpu, memory, combined = _check(
                     "container-witness", _snapshot, engine, box, record, target
                 )
@@ -487,6 +507,24 @@ def apply(box, draft, *, read_only, demo):
                 _require(_check("engine-info", engine.scope) == scope, "engine-scope")
                 allowed()
                 lock_current()
+                try:
+                    intent.publish(
+                        {
+                            "version": 1,
+                            "workspace": target.workspace,
+                            "container": target.container,
+                            "started_at": target.started_at,
+                        }
+                    )
+                    allowed()
+                    lock_current()
+                except (Exception, KeyboardInterrupt):
+                    if intent.directory is not None:
+                        try:
+                            intent.remove(record.data, never_dispatched=True)
+                        except (OSError, ValueError):
+                            raise tui_limits.LimitError("pending") from None
+                    raise
                 # External Podman users or normal exit can still race a CLI
                 # update. Never report success after losing the live generation.
                 attempted = True
@@ -518,7 +556,10 @@ def apply(box, draft, *, read_only, demo):
                 )
                 allowed()
                 lock_current()
-    except Exception as error:
+                intent.remove(record.data)
+    except (Exception, KeyboardInterrupt) as error:
+        if isinstance(error, KeyboardInterrupt) and not attempted:
+            raise
         reason = (
             error.reason if isinstance(error, tui_limits.LimitError) else "unsupported"
         )

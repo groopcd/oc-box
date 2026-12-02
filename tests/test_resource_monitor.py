@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -209,5 +210,41 @@ class ResourceMonitorTests(unittest.TestCase):
             worker.owner.child.poll.return_value = None
             worker.active.set()
             self.assertTrue(worker._may_apply())
+            sample = {
+                "version": 1,
+                "started_at": self.started,
+                "container": self.container,
+                "observed_at": time.time(),
+                "status": "warning",
+                "resources": {},
+            }
+            worker._publish_sample(sample)
+            private = self.path.with_name(monitor._PRESSURE)
+            self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(
+                json.loads(private.read_bytes())[monitor._OWNER_STOP_TOKEN], token
+            )
+            self.assertEqual(
+                monitor.read_status(self.path, self.container, self.started), sample
+            )
+            self.assertNotIn(monitor._OWNER_STOP_TOKEN, sample)
+            worker.guest = mock.Mock()
+            worker.guest.poll.return_value = None
+            with mock.patch.object(monitor.os, "write") as send:
+                worker._send(sample)
+            self.assertEqual(json.loads(send.call_args.args[1]), sample)
+            self.assertTrue(
+                monitor.owner_stop_matches(
+                    self.path,
+                    self.container,
+                    self.started,
+                    sample["observed_at"],
+                    token,
+                )
+            )
             monitor.workspace_control.request_stop(self.path)
             self.assertFalse(worker._may_apply())
+            worker._publish_sample(sample)
+            self.assertNotIn(
+                monitor._OWNER_STOP_TOKEN, json.loads(private.read_bytes())
+            )
