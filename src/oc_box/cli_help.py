@@ -87,7 +87,23 @@ _OPTION_GROUPS = {
         ),
     ),
     "sync-resources": ("Container resource limits", _RESOURCE_KEYS),
-    "reset-options": ("Reset mode and swap", ("reset_plan", "reset_recreate", "swap")),
+    "reset-options": (
+        "Preview or explicitly rebuild",
+        ("reset_plan", "reset_recreate"),
+    ),
+    "reset-limits": ("Fixed limits (stopped, no rebuild)", (*_RESOURCE_KEYS, "swap")),
+    "reset-creation": (
+        "Creation settings (changes require --recreate)",
+        ("distro", "device", "podman_arg", "clear_devices", "clear_podman_args"),
+    ),
+    "reset-preferences": (
+        "Future-client preferences (no rebuild)",
+        ("host_drop", "host_clipboard", "host_clipboard_symlinks"),
+    ),
+    "reset-client": (
+        "Native client and launch choices (no rebuild)",
+        ("new", "resume", "model", "image_preview", "host_file_open", "no_vault"),
+    ),
     "auto-limits": (
         "Optional automatic resource ceilings",
         ("auto_pids_max", "auto_cpus_max", "auto_memory_max", "auto_swap_max"),
@@ -143,7 +159,17 @@ _LAUNCH_GROUPS = (
 )
 _COMMAND_SCOPES = {
     "start": (*_LAUNCH_GROUPS, "runtime-guard"),
-    "reset": ("reset-options", *_LAUNCH_GROUPS, "auto-limits"),
+    "reset": (
+        "workspace",
+        "reset-options",
+        "reset-limits",
+        "auto-limits",
+        "reset-creation",
+        "reset-preferences",
+        "reset-client",
+        "logging",
+        "preparation",
+    ),
     "stop": ("workspace", "logging"),
     "sync": ("workspace", "sync-mode", "sync-resources", "logging", "preparation"),
     "terminal": ("workspace", "terminal", "logging"),
@@ -155,8 +181,6 @@ _COMMAND_SCOPES = {
     "list": (),
     "distros": (),
 }
-_SCOPE_OMISSIONS = {"reset": ("import_session",)}
-
 _WORKSPACE_NOTE = "With no workspace selector, use the current directory."
 _LOGGING_NOTE = "Logging options apply to this invocation only."
 _LAUNCH_REQUIREMENTS = "Run on the Linux host as a regular user with rootless Podman and native OpenCode installed."
@@ -305,11 +329,10 @@ class LauncherParser(argparse.ArgumentParser):
             namespace.command = "start"
         return namespace, extras
 
-    def _actions_for(self, keys, omit=()):
+    def _actions_for(self, keys):
         return [
             action
             for key in keys
-            if key not in omit
             for action in self._actions
             if action.help is not argparse.SUPPRESS
             and (key == action.dest or key in action.option_strings)
@@ -345,9 +368,8 @@ class LauncherParser(argparse.ArgumentParser):
         return formatter.format_help()
 
     def _command_sections(self, command):
-        omit = _SCOPE_OMISSIONS.get(command, ())
         return [
-            (title, self._actions_for(keys, omit))
+            (title, self._actions_for(keys))
             for title, keys in (
                 _OPTION_GROUPS[name] for name in (*_COMMAND_SCOPES[command], "help")
             )

@@ -15,7 +15,7 @@ from oc_box import activity_log, workspace_preferences, workspace_reset
 from oc_box import oc_box as box
 
 
-_WITNESS = {"container": "1" * 64, "binding": "2" * 64}
+_WITNESS = {"container": "1" * 64, "binding": "2" * 64, "post": "3" * 64}
 
 
 class FixtureLimitError(ValueError):

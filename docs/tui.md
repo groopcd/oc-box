@@ -345,7 +345,15 @@ The table's CPU/RAM readings come from the existing report; private-home sizes
 remain unknown until explicitly scanned. Running/registered counts are metadata,
 not active native-session or job counts. The retained-activity card shows only
 already-loaded `oc-box` journal categories, never external logs or agent calls.
-No new telemetry collector is added.
+
+The **Workspaces** card summarizes resource pressure across all running
+workspaces. Use **Pressure details** for the full running-workspace snapshot
+or the inventory's **Monitor** column to see individual states. Expand
+**Resource pressure** in **Selected workspace** for task counts (including
+threads), CPU, RAM, swap, observed limits and headroom, saved settings, and
+the last automatic outcome. Missing or stale telemetry stays unavailable.
+These views work in read-only mode. Dashboard refresh does not drive the host
+monitor or authorize a limit change.
 
 Host cards combine into a compact resource strip at narrow widths. The inspector
 folds beneath the table when entering compact layout; its title explicitly
@@ -445,15 +453,18 @@ controls. Settings and Logs Follow use narrow rounded switches with explicit
 ON/OFF text centered beside each label. Click, Space and Enter retain their
 native toggle behavior; focus is visible on the border.
 
-If you deliberately need different create-time limits, exit the relevant
-clients/owner and use the existing CLI workflow outside the manager:
+To save different CPU or RAM limits without recreating a supported container,
+exit its owner and apply them to the verified stopped workspace outside the
+manager:
 
 ```sh
 oc-box reset --project ~/devel/demo --cpus 8 --memory 16g
 ```
 
-That command recreates the container OS; it is not a live resize. Review the
-[reset reference](cli.md#reset) first. Native config hot reload does not require
+Use `reset --plan` to preview the action, `reset --recreate` for changes that
+require an OS rebuild, and the same host CLI to opt in to automatic live
+increases with a finite ceiling. Review the [reset reference](cli.md#reset).
+Native config hot reload does not require
 restarting the host service and does not import new vault values or host config
 into a running workspace.
 

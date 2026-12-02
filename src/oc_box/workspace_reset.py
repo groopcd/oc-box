@@ -14,9 +14,9 @@ else:
 
 _PENDING_FILE = "pending-resource-limits.json"
 PENDING_MESSAGE = (
-    "A stopped resource update has an unfinished registry write. Retry the same "
-    "'oc-box reset' fixed-limit options with the original stopped container. "
-    "No recreation or substitute container is allowed."
+    "A stopped resource update is pending verification or registry publication. "
+    "Use the same 'oc-box reset' fixed-limit options with the original stopped "
+    "container to verify the result; this does not dispatch the update again."
 )
 _LIMIT_NAMES = ("pids", "cpus", "memory", "swap")
 _ENGINE_LIMITS = {"pids": "tasks", "cpus": "cpu", "memory": "memory", "swap": "swap"}
@@ -78,12 +78,12 @@ def _millicores(value):
     if not re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,3})?", str(value), re.ASCII):
         return None
     units = int(Decimal(value) * 1000)
-    return units if 0 < units <= 1024_000 else None
+    return units if 0 <= units <= 1024_000 else None
 
 
 def cpu_create_args(value):
     units = _millicores(value)
-    if units is not None and units < 10:
+    if units and units < 10:
         # A CFS quota must be at least one millisecond. The default 100 ms
         # period cannot express 1–9 millicores, but the 1 s period can.
         return ("--cpu-period=1000000", f"--cpu-quota={units * 1000}")
@@ -104,16 +104,16 @@ def _limit(box, name, value, flag, *, automatic=False):
         )
     if name == "cpus":
         units = _millicores(value)
-        if units is not None:
+        if units is not None and (units > 0 or not automatic):
             return units
         raise box.BoxError(
-            f"{flag} must be positive cores up to 1024, with up to three decimal places."
+            f"{flag} must specify cores up to 1024, with up to three decimal places."
         )
     amount = memory_bytes(value)
-    zero_swap = name == "swap" and not automatic
-    if amount is not None and (amount > 0 or zero_swap):
+    allow_zero = not automatic
+    if amount is not None and (amount > 0 or allow_zero):
         return amount
-    minimum = "nonnegative" if zero_swap else "positive"
+    minimum = "nonnegative" if allow_zero else "positive"
     raise box.BoxError(
         f"{flag} must be a {minimum} whole-byte size up to 1 PiB (for example 2g)."
     )
@@ -269,7 +269,7 @@ def save_policy(box, path, request):
 def _validate_witness(box, witness):
     if (
         type(witness) is not dict
-        or witness.keys() != {"container", "binding"}
+        or witness.keys() != {"container", "binding", "post"}
         or any(
             type(value) is not str or not _WITNESS.fullmatch(value)
             for value in witness.values()

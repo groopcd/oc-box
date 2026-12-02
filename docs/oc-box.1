@@ -12,7 +12,7 @@ oc\-box [start] [\-\-project PATH | \-\-workspace ID] [START\-OPTIONS] [LIFECYCL
 oc\-box stop [\-\-project PATH | \-\-workspace ID] [LIFECYCLE\-LOG\-OPTIONS]
 oc\-box sync [\-\-project PATH | \-\-workspace ID] [\-\-persisted | [\-\-cpus N] [\-\-memory SIZE] [\-\-pids\-limit N]] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
 oc\-box sync \-\-repair\-interrupted [\-\-project PATH | \-\-workspace ID]
-oc\-box reset [\-\-project PATH | \-\-workspace ID] [RESET\-OPTIONS] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
+oc\-box reset [\-\-project PATH | \-\-workspace ID] [\-\-plan] [\-\-recreate] [RESET\-OPTIONS] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
 oc\-box repair [\-\-project PATH | \-\-workspace ID]
 oc\-box repair \-\-workspace ID \-\-private\-home
 oc\-box terminal [\-\-project PATH | \-\-workspace ID] [\-\-maintenance] [LIFECYCLE\-LOG\-OPTIONS]
@@ -501,7 +501,7 @@ For a selected running workspace, **−** / **+** by the CPU and RAM readings st
 .PP
 Apply uses local rootless Podman and verifies the same running container on cgroup v2. It does not restart the container or update saved oc\-box settings. Podman may retain the new limit if that same container is stopped and started; recreating it uses the saved settings. Lowering memory can interrupt workloads. If a competing operation or container exit prevents verification after submission, check the actual limits before trying again. An independent Podman stop can race with Apply, leaving the same container's settings changed on its next start even if live verification failed. There is no automatic retry or rollback.
 .PP
-The workspace table uses only supplied project/state/CPU/RAM data and explicit private\-home scan results. Stopped/unknown readings are not fabricated zeros. The retained\-activity card shows existing oc\-box journal categories only; it does not load external logs, inspect agent calls or add GPU/token/cost telemetry. Storage/Backup use scoped cards while retaining all explicit action reviews.
+The workspace table uses only supplied project/state/CPU/RAM data and explicit private\-home scan results. Stopped/unknown readings are not fabricated zeros. The top **Workspaces** card summarizes pressure for every running workspace, including unavailable observations. The inventory **Monitor** column and **Pressure details** cover the same running workspaces. In **Selected workspace**, expand **Resource pressure** for live and saved limits, headroom, peaks, denials, policy ceilings, and the last update outcome. Pausing the dashboard does not pause monitoring. Disk size scans are still explicit. The retained\-activity card shows existing oc\-box journal categories only; it does not load external logs, inspect agent calls or add GPU/token/cost telemetry. Storage/Backup use scoped cards while retaining all explicit action reviews.
 .PP
 Status and followed logs share an adjustable **whole\-number 1–60 second** refresh interval, default **1 second**, and an auto\-refresh control. Cheap metrics are batched; slow queries never overlap or queue refreshes, so cadence is best\-effort rather than an exact timing guarantee. Expensive allocated storage scans remain a separate manual action for the selected workspace. In Status and Storage, **Scan sizes** shows **Running…** while a scan is in progress. Both buttons are disabled until it finishes; live metrics and log search remain available. Native session inventories still require manual Connect/refresh. An animated indicator and source/stage label remain visible while connecting or loading an inventory. Connect is disabled until the bounded request finishes; Cancel or a source change visibly cancels its result without automatically connecting a replacement. Existing rows remain available during refresh. Their rows, selection and scroll position are not rebuilt by background status, log or storage refreshes. Use Connect / refresh (or \fBr\fR on an already\-connected Sessions tab) to fetch a new snapshot. Explicit filters/project selection and session actions can update the displayed rows.
 .PP
@@ -575,17 +575,38 @@ exit
 .fi
 .SS reset
 .PP
-Recreate the environment's container OS, then launch OpenCode and resume work. Exit the active workspace launcher first. Reset removes the owned container and owned networks while retaining the private home/session volume and any other workspace\-owned volumes, project, Git history, unfinished edits, session IDs, and resume metadata. Installed system packages and files outside the project/private home must be recreated; running processes stop. Baseline tools and OpenCode are reinstalled automatically. Normal V2 reset resolves the current global vault or explicit credential policy before deleting the old container. Wrong passphrase, corrupt configured vault, missing crypto support, or missing selected credentials abort before deletion. \fB\-\-no\-vault\fR opts out of vault delivery for this V2 reset only, not future starts.
+Use \fBreset \-\-plan\fR with the intended options to see which action is needed. The preview validates the registration and options without inspecting Podman, unlocking credentials, or writing state. \fBreset \-\-help\fR groups options by effect and does not resolve a workspace.
 .PP
-Use reset to change distro, CPU/RAM/process limits, devices, or extra Podman settings. These are not live updates in oc\-box, even though Podman itself can update some limits. No purge is required. Native binaries cached in the home may need reinstalling when switching distributions, especially to/from Alpine.
+| Action | Options and effect | |\-\-\-|\-\-\-| | **Save only** | \fB\-\-auto\-pids\-max\fR, \fB\-\-auto\-cpus\-max\fR, \fB\-\-auto\-memory\-max\fR, and \fB\-\-auto\-swap\-max\fR set host\-only automatic ceilings. Standalone host drop and clipboard switches set future\-client preferences. These operations do not start a client or change the container. | | **Open a client using the existing container** | \fB\-\-new\fR, \fB\-\-resume\fR, \fB\-\-model\fR, \fB\-\-no\-vault\fR, and host file\-open and image\-preview switches use the corresponding \fBstart\fR semantics. Start\-only changes may require the existing owner and its clients to exit. A client\-scoped switch is never applied to a running client. | | **Apply fixed limits in place** | \fB\-\-cpus\fR, \fB\-\-memory\fR, \fB\-\-swap\fR, and \fB\-\-pids\-limit\fR apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. | | **Recreate and launch** | Plain \fBreset\fR (including selector\-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require \fB\-\-recreate\fR\&. Use that flag when you deliberately want to rebuild while changing other settings. |
+.PP
+Save automatic ceilings separately from other reset changes. Apply fixed limits separately from client or preference switches unless deliberately rebuilding. A refused or uncertain in\-place update never falls back to recreation.
+.PP
+Recreation removes the owned container and networks after the owning launcher exits. It retains the project, private home/session volume, other workspace volumes, and session IDs. It discards system packages and other files in the container OS layer; baseline tools and OpenCode are reinstalled when it launches. Native binaries cached in the home may need reinstalling when switching distributions. A V2 rebuilding launch verifies its credential policy before removal. \fB\-\-no\-vault\fR changes delivery for that launch only. Guarded workspaces retain their existing reset refusals.
 .PP
 .nf
 .fam C
 oc\-box reset \-\-project ~/devel/demo \-\-cpus 8 \-\-memory 16g
-oc\-box reset \-\-project ~/devel/demo \-\-distro ubuntu
-oc\-box reset \-\-project ~/devel/demo \-\-device /dev/accel/accel0
+oc\-box reset \-\-project ~/devel/demo \-\-plan \-\-distro ubuntu
+oc\-box reset \-\-project ~/devel/demo \-\-recreate \-\-distro ubuntu
+oc\-box reset \-\-project ~/devel/demo \-\-recreate \-\-device /dev/accel/accel0
 .fam T
 .fi
+.PP
+**Automatic resource increases**
+.PP
+The host monitor measures task count (including threads), CPU quota and throttling, memory and swap on supported local Linux cgroup v2 workspaces. It checks visible parent limits and tracks pressure independently of the dashboard. In compatible native OpenCode V2 terminals, warnings and the **Resource status** command use the workspace's private advisory snapshot. The plugin has no authority to make host changes.
+.PP
+Automatic increases are off until a finite ceiling is saved for that resource. Use task counts, fractional cores, and binary RAM or swap sizes:
+.PP
+.nf
+.fam C
+oc\-box reset \-\-project ~/devel/demo \-\-auto\-pids\-max 4096 \e
+  \-\-auto\-cpus\-max 8 \-\-auto\-memory\-max 16g \-\-auto\-swap\-max 4g
+oc\-box reset \-\-project ~/devel/demo \-\-auto\-swap\-max off
+.fam T
+.fi
+.PP
+Increases are bounded to 512 tasks, half a core, or 1 GiB per step, with a 30\-second cooldown per resource. They require a verified ordinary running workspace and sufficient host and ancestor headroom. There is no automatic decrease, host swap configuration, or disk change. An unverified update pauses further automatic changes for that container run. Live changes do not change the saved workspace baseline. Podman may retain a live change across a stop/start of the same container; recreation uses the saved limits.
 .SS repair
 .PP
 Explicitly accept the current directory identity for an existing workspace at its original canonical path. Use this after a filesystem identity change or a deliberate project restore when you want to retain the existing environment. Only run it after checking that the directory is the project you intend to use. The host registry must still exist. A matching regular \fB\&.oc\-box\-id\fR is retained; if the marker is missing, repair can restore it from that registry. Symlink, invalid, or another workspace's markers are never overwritten. Repair cannot relocate a workspace or reconstruct missing registry/session data.
@@ -1128,12 +1149,12 @@ Print oc\-box's commit\-derived version and exit without Podman. Stable releases
 The OpenCode V2\-compatible 1.5 series, 1.6 refactoring series and 1.7 manager/sharing series retain the same commit\-derived patch count; a first published patch is not required to be zero. Installed older copies keep their original 0.1/1.0/1.5/1.6/1.7 identity. PyPI distribution metadata uses \fB1.8.N\fR for stable releases and \fB1.9.N.dev0\fR for development releases, because public PyPI versions cannot contain the local \fB+gHASH\fR suffix. Its packaged build\-info still includes the full source identity displayed by this command, so the exact Git commit is retained even in a wheel/source distribution installed without Git. Existing 0.1/1.0 installations retain their original embedded identity until upgraded through their usual channel. The absolute commit count remains in metadata for upgrade ordering; no workspace reset or database migration is required for the version\-series transition.
 .SS \-\-distro NAME
 .PP
-Choose a supported distro for a new environment. The default matches the host ID when supported; openSUSE Tumbleweed/Slowroll use Tumbleweed, other openSUSE variants use Leap, and unknown hosts fall back to Tumbleweed. The image is a distribution userland, not an exact clone of host packages or snapshot date. Changing an existing workspace requires \fBreset \-\-distro NAME\fR\&.
+Choose a supported distro for a new environment. The default matches the host ID when supported; openSUSE Tumbleweed/Slowroll use Tumbleweed, other openSUSE variants use Leap, and unknown hosts fall back to Tumbleweed. The image is a distribution userland, not an exact clone of host packages or snapshot date. Changing an existing workspace requires \fBreset \-\-recreate \-\-distro NAME\fR\&.
 .PP
 .nf
 .fam C
 oc\-box \-\-project ~/devel/demo \-\-distro tumbleweed
-oc\-box reset \-\-project ~/devel/demo \-\-distro debian
+oc\-box reset \-\-project ~/devel/demo \-\-recreate \-\-distro debian
 .fam T
 .fi
 .SS \-\-check
@@ -1399,7 +1420,7 @@ With \fBsync\fR only, attempt a guarded snapshot from an existing, verified stop
 With \fBsync\fR only, review one interrupted subagent through an already\-running verified ordinary private OpenCode 2.4.2 owner. Requires an interactive host terminal. Only \fB\-\-project PATH\fR or \fB\-\-workspace ID\fR may accompany the option; it cannot be combined with \fB\-\-persisted\fR or other sync options. See [Guided repair of an interrupted subagent](#guided\-repair\-of\-an\-interrupted\-subagent).
 .SS \-\-cpus NUMBER
 .PP
-Set the CPU quota in core units; fractions such as \fB2.5\fR are accepted by Podman. Default: \fB4\fR\&. Set at creation or reset. Existing containers, even stopped ones, require reset to change it; oc\-box does not call \fBpodman update\fR\&. Values are validated by Podman. \fB0\fR requests no CPU quota where supported. \fBsync\fR can save a new value when recreating a missing container for a registered workspace.
+Set the CPU quota in core units; fractions such as \fB2.5\fR are accepted by Podman. Default: \fB4\fR\&. On a supported stopped container, \fBreset \-\-cpus\fR applies a finite quota in place and saves it. \fB0\fR requests no CPU quota at creation or with explicit \fBreset \-\-recreate\fR, where supported. \fBsync\fR can save a new value when recreating a missing container for a registered workspace.
 .PP
 .nf
 .fam C
@@ -1408,7 +1429,7 @@ oc\-box reset \-\-project ~/devel/demo \-\-cpus 8
 .fi
 .SS \-\-memory SIZE
 .PP
-Set the memory limit using Podman size syntax, such as \fB512m\fR, \fB8g\fR, or \fB16g\fR\&. Default: \fB8g\fR\&. Set at creation or reset; not a live update. The value is saved for future launches. Limits require delegated cgroup controllers. Podman validates the size and kernel support. \fB0\fR requests no memory limit where supported. There is no automatic project/volume disk quota. \fBsync\fR can save a new value when recreating a missing container for a registered workspace.
+Set the memory limit using Podman size syntax, such as \fB512m\fR, \fB8g\fR, or \fB16g\fR\&. Default: \fB8g\fR\&. On a supported stopped container, \fBreset \-\-memory\fR applies a finite page\-aligned limit in place and saves it. \fB0\fR requests no memory limit at creation or with explicit \fBreset \-\-recreate\fR, where supported. Limits require delegated cgroup controllers. There is no automatic project/volume disk quota. \fBsync\fR can save a new value when recreating a missing container for a registered workspace.
 .PP
 .nf
 .fam C
@@ -1417,14 +1438,17 @@ oc\-box reset \-\-project ~/devel/demo \-\-memory 16g
 .fi
 .SS \-\-pids\-limit NUMBER
 .PP
-Set the container's process limit; default \fB2048\fR\&. oc\-box requires at least \fB32\fR\&. Set at creation or reset; changing an existing container requires reset. \fBsync\fR can save a new value when recreating a missing container for a registered workspace. Example: \fBoc\-box reset \-\-project ~/\:devel/\:demo \-\-pids\-limit 4096\fR\&.
+Set the container's task limit (threads included); default \fB2048\fR\&. oc\-box requires at least \fB32\fR\&. On a supported stopped container, \fBreset \-\-pids\-limit\fR sets the limit in place and saves it. \fBsync\fR can save a new value when recreating a missing container for a registered workspace. Example: \fBoc\-box reset \-\-project ~/\:devel/\:demo \-\-pids\-limit 4096\fR\&.
+.SS \-\-swap SIZE
+.PP
+Reset\-only. Set the swap allowance independently of RAM. Use a page\-aligned binary size such as \fB2g\fR; \fB0\fR disables workspace swap. The workspace needs a finite RAM limit, and the host must already support swap accounting. Use \fB\-\-auto\-swap\-max SIZE|off\fR to control automatic increases separately.
 .SS \-\-device MAPPING
 .PP
-Add a persistent Podman mapping, repeatable. Supports \fB/\:host/\:device[:/\:container/\:device][:rwm]\fR and CDI \fBvendor/\:class=name\fR\&. New settings append to saved mappings; identical strings are deduplicated. Changing existing mappings requires reset. Use \fB\-\-clear\-devices\fR to replace or remove them. Host permissions, SELinux, and installed driver userland still apply; device mapping alone does not install an NPU/GPU SDK.
+Add a persistent Podman mapping, repeatable. Supports \fB/\:host/\:device[:/\:container/\:device][:rwm]\fR and CDI \fBvendor/\:class=name\fR\&. New settings append to saved mappings; identical strings are deduplicated. Changing existing mappings requires \fBreset \-\-recreate\fR\&. Use \fB\-\-clear\-devices\fR to replace or remove them. Host permissions, SELinux, and installed driver userland still apply; device mapping alone does not install an NPU/GPU SDK.
 .PP
 .nf
 .fam C
-oc\-box reset \-\-project ~/devel/demo \-\-device /dev/accel/accel0
+oc\-box reset \-\-project ~/devel/demo \-\-recreate \-\-device /dev/accel/accel0
 oc\-box \-\-project ~/devel/gpu \-\-device /dev/dri/renderD128:rw
 .fam T
 .fi
@@ -1432,11 +1456,11 @@ oc\-box \-\-project ~/devel/gpu \-\-device /dev/dri/renderD128:rw
 .PP
 Append one literal long\-option token to the Podman create command before the image. Repeat the flag for multiple options. Use \fB=\fR both after \fB\-\-podman\-arg\fR and within valued Podman options; this is not a shell command string or a space\-split list. Values containing spaces remain one argument when quoted. Saved options persist across launches/resets; identical strings are deduplicated. Remove old/conflicting options with \fB\-\-clear\-podman\-args\fR when replacing them.
 .PP
-The following are reserved by oc\-box: \fB\-\-name\fR, \fB\-\-label\fR, \fB\-\-label\-file\fR, \fB\-\-cidfile\fR, \fB\-\-replace\fR, \fB\-\-rm\fR, \fB\-\-entrypoint\fR, \fB\-\-workdir\fR, \fB\-\-user\fR, \fB\-\-rootfs\fR, \fB\-\-pod\fR, and \fB\-\-pod\-id\-file\fR\&. Use oc\-box's dedicated CPU, memory, and process flags instead of forwarding their Podman equivalents. Options are for \fBpodman create\fR, not global Podman flags or arguments after the image.
+The following are reserved by oc\-box: \fB\-\-name\fR, \fB\-\-label\fR, \fB\-\-label\-file\fR, \fB\-\-cidfile\fR, \fB\-\-replace\fR, \fB\-\-rm\fR, \fB\-\-entrypoint\fR, \fB\-\-workdir\fR, \fB\-\-user\fR, \fB\-\-rootfs\fR, \fB\-\-pod\fR, and \fB\-\-pod\-id\-file\fR\&. Use oc\-box's dedicated CPU, memory, swap, and task flags instead of forwarding their Podman equivalents. Options are for \fBpodman create\fR, not global Podman flags or arguments after the image.
 .PP
 .nf
 .fam C
-oc\-box reset \-\-project ~/devel/demo \e
+oc\-box reset \-\-project ~/devel/demo \-\-recreate \e
   \-\-podman\-arg=\-\-shm\-size=1g \e
   \-\-podman\-arg=\-\-ulimit=memlock=\-1:\-1
 .fam T
@@ -1445,21 +1469,21 @@ oc\-box reset \-\-project ~/devel/demo \e
 Extra devices, mounts, capabilities, host networking, and security options extend the default boundary as requested by the host operator. Podman and the host's rootless permissions determine which settings are available.
 .SS \-\-clear\-devices
 .PP
-Clear all saved \fB\-\-device\fR mappings before adding any new ones on this command. Use during reset for an existing container. It does not remove a device passed as a raw Podman option; use \fB\-\-clear\-podman\-args\fR for that list.
+Clear all saved \fB\-\-device\fR mappings before adding any new ones on this command. Use with \fBreset \-\-recreate\fR for an existing container. It does not remove a device passed as a raw Podman option; use \fB\-\-clear\-podman\-args\fR for that list.
 .PP
 .nf
 .fam C
-oc\-box reset \-\-project ~/devel/demo \-\-clear\-devices
-oc\-box reset \-\-project ~/devel/demo \-\-clear\-devices \-\-device /dev/accel/accel1
+oc\-box reset \-\-project ~/devel/demo \-\-recreate \-\-clear\-devices
+oc\-box reset \-\-project ~/devel/demo \-\-recreate \-\-clear\-devices \-\-device /dev/accel/accel1
 .fam T
 .fi
 .SS \-\-clear\-podman\-args
 .PP
-Clear saved additional Podman options before appending replacements. Use during reset for an existing container. It leaves the dedicated device list unchanged.
+Clear saved additional Podman options before appending replacements. Use with \fBreset \-\-recreate\fR for an existing container. It leaves the dedicated device list unchanged.
 .PP
 .nf
 .fam C
-oc\-box reset \-\-project ~/devel/demo \-\-clear\-podman\-args \e
+oc\-box reset \-\-project ~/devel/demo \-\-recreate \-\-clear\-podman\-args \e
   \-\-podman\-arg=\-\-shm\-size=2g
 .fam T
 .fi
@@ -1491,7 +1515,8 @@ terminal (V2 attach)    kept      shared current session kept; owner controls st
 web (V2)               kept      shared current session kept; sync/stop on last client
 attach (V2 direct)     kept      image message retained kept; existing owner only
 attach (V2 broker)     kept      disclosed data retained kept; lease until broker exits
-reset                  kept      kept, same session ID  rebuilt
+reset (settings only)  kept      kept                   kept
+reset (rebuild)        kept      kept, same session ID  rebuilt
 purge                  kept      deleted                deleted
 purge \-\-delete\-sessions kept      deleted                deleted
 purge \-\-all            deleted   deleted                deleted
@@ -1500,7 +1525,7 @@ purge \-\-all            deleted   deleted                deleted
 .PP
 Default purge retains host archive copies; \fB\-\-delete\-sessions\fR and \fB\-\-all\fR remove recorded host archive copies. Imported source host conversations remain. Shared base images are retained by all operations. Stop/reset do not checkpoint running processes. Packages installed in the private home survive reset; system\-wide packages do not. No command currently manages Btrfs snapshots.
 .PP
-CPU, RAM, process, distro, and mapping changes require reset for existing containers. A stop/start alone reuses the old create\-time settings. Avoid changing resources directly through Podman if metadata consistency is required. An active launcher holds a nonblocking workspace lock; sync, reset, repair, maintenance terminals, and purge require that launcher to exit. V1 start also requires that launcher to exit. V2 TUI/terminal/web attach clients use same\-user leases and can coexist without refreshing credentials or taking the exclusive lock. Read\-only list/status and explicit stop can run from a second terminal. A crash releases the lock when its process exits; an orphan still running can retain it.
+CPU, RAM, swap and task limit changes can be saved on a verified stopped container in place. Distro and mapping changes require \fBreset \-\-recreate\fR\&. A stop/start alone reuses the container's current settings; a Podman\-only change does not update the saved workspace baseline. An active launcher holds a nonblocking workspace lock; sync, reset, repair, maintenance terminals, and purge require that launcher to exit. V1 start also requires that launcher to exit. V2 TUI/terminal/web attach clients use same\-user leases and can coexist without refreshing credentials or taking the exclusive lock. Read\-only list/status and explicit stop can run from a second terminal. A crash releases the lock when its process exits; an orphan still running can retain it.
 .SH DISTRIBUTION IMAGES
 .SS Host dependency installation
 .PP
@@ -1596,7 +1621,7 @@ Before creating/recreating device\-enabled containers, oc\-box checks requested 
 .PP
 .nf
 .fam C
-oc\-box reset \-\-project ~/devel/npu \e
+oc\-box reset \-\-project ~/devel/npu \-\-recreate \e
   \-\-device /dev/accel/accel0 \e
   \-\-podman\-arg=\-\-runtime=crun \e
   \-\-podman\-arg=\-\-group\-add=keep\-groups
@@ -1837,7 +1862,7 @@ podman ps \-a \-\-filter label=io.oc\-box.managed=true
 .fi
 .SS Grow an existing environment without losing progress
 .PP
-Exit its client before reset. Preserve source, private home, and session IDs, but reinstall project\-specific system packages afterward:
+Exit its client and verify the container is stopped. Supported in\-place limit changes preserve the container, including project\-specific system packages:
 .PP
 .nf
 .fam C
@@ -1859,7 +1884,7 @@ Import once; normal launches use the saved container session afterward.
 .PP
 .nf
 .fam C
-oc\-box reset \-\-project ~/devel/npu \-\-clear\-devices \-\-device /dev/accel/accel0 \e
+oc\-box reset \-\-project ~/devel/npu \-\-recreate \-\-clear\-devices \-\-device /dev/accel/accel0 \e
   \-\-clear\-podman\-args \-\-podman\-arg=\-\-runtime=crun \e
   \-\-podman\-arg=\-\-group\-add=keep\-groups
 .fam T

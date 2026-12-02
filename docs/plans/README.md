@@ -14,6 +14,8 @@ updates are distinct; read its source and scope qualifications.
   and click authorization outside a raw PTY input stream.
 - [Browser workspace runtime](web-runtime.md): workspace layouts,
   deferred TLS preparation and remaining named sign-in gates.
+- [Workspace resource monitoring and limit changes](workspace-resource-monitor.md):
+  continuous monitoring, OpenCode warnings, bounded increases and reset planning.
 - [Stable 1.8 and development 1.9](stable-1.8-devel-1.9.md): initial feature
   parity, release gates, and the bug/security backport policy.
 

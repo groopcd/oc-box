@@ -76,6 +76,21 @@ their checkout ownership distinct from unrelated source and flat installations.
   pending-history line. Keep historical reports intact; offline output checks
   are not new host acceptance.
 - `status_report.py`: read-only host resource and storage reporting.
+- `resource_monitor.py` / `resource_observer.py` / `resource_sampler.py` /
+  `resource_limit_apply.py`: host-owned task, CPU, RAM and swap pressure and
+  optional bounded live increases; storage remains an explicit existing scan.
+  Bind samples and pending outcomes to the exact local engine, container run,
+  cgroup and registered workspace. The guest monitor and native TUI add-on
+  transport only advisory counters and fixed outcomes. They have no mutation
+  authority. Only the ordinary owning host launch can apply explicit finite
+  per-resource policies; exact readback, lifecycle gates and shared parent
+  reserves remain required. Do not retry an uncertain update or lower a live
+  limit automatically. The per-user observer and dashboard only read and
+  report pressure. `workspace_reset.py` plans and distinguishes saved policy,
+  client launch, verified stopped changes and explicit OS recreation. An
+  unsupported or uncertain same-container change never falls through to
+  recreation. Test actual delegated cgroup and stopped-update behavior on a
+  disposable host before release; synthetic and native PTY checks are separate.
 - `tui.py` / `tui_app.py` / `tui_backend.py`: optional, host-side Textual manager.
   Keep ordinary CLI imports stdlib-only, demo strictly synthetic, browsing free
   of workspace starts/unlocks/sync, and resource values informational except for

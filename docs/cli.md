@@ -11,7 +11,7 @@ oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-
 oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
 oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box sync --repair-interrupted [--project PATH | --workspace ID]
-oc-box reset [--project PATH | --workspace ID] [RESET-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box reset [--project PATH | --workspace ID] [--plan] [--recreate] [RESET-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box repair [--project PATH | --workspace ID]
 oc-box repair --workspace ID --private-home
 oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG-OPTIONS]
@@ -1531,6 +1531,12 @@ rollback.
 
 The workspace table uses only supplied project/state/CPU/RAM data and explicit
 private-home scan results. Stopped/unknown readings are not fabricated zeros.
+The top **Workspaces** card summarizes pressure for every running workspace,
+including unavailable observations. The inventory **Monitor** column and
+**Pressure details** cover the same running workspaces. In **Selected
+workspace**, expand **Resource pressure** for live and saved limits, headroom,
+peaks, denials, policy ceilings, and the last update outcome. Pausing the
+dashboard does not pause monitoring. Disk size scans are still explicit.
 The retained-activity card shows existing oc-box journal categories only; it does
 not load external logs, inspect agent calls or add GPU/token/cost telemetry.
 Storage/Backup use scoped cards while retaining all explicit action reviews.
@@ -1815,28 +1821,63 @@ exit
 
 ### reset
 
-Recreate the environment's container OS, then launch OpenCode and resume work.
-Exit the active workspace launcher first. Reset removes the owned container
-and owned networks while retaining the private home/session volume and any
-other workspace-owned volumes, project,
-Git history, unfinished edits, session IDs, and resume metadata. Installed system
-packages and files outside the project/private home must be recreated; running
-processes stop. Baseline tools and OpenCode are reinstalled automatically.
-Normal V2 reset resolves the current global vault or explicit credential policy
-before deleting the old container. Wrong passphrase, corrupt configured vault,
-missing crypto support, or missing selected credentials abort before deletion.
-`--no-vault` opts out of vault delivery for this V2 reset only, not future starts.
+Use `reset --plan` with the intended options to see which action is needed.
+The preview validates the registration and options without inspecting Podman,
+unlocking credentials, or writing state. `reset --help` groups options by
+effect and does not resolve a workspace.
 
-Use reset to change distro, CPU/RAM/process limits, devices, or extra Podman
-settings. These are not live updates in oc-box, even though Podman itself can
-update some limits. No purge is required. Native binaries cached in the home
-may need reinstalling when switching distributions, especially to/from Alpine.
+| Action | Options and effect |
+|---|---|
+| **Save only** | `--auto-pids-max`, `--auto-cpus-max`, `--auto-memory-max`, and `--auto-swap-max` set host-only automatic ceilings. Standalone host drop and clipboard switches set future-client preferences. These operations do not start a client or change the container. |
+| **Open a client using the existing container** | `--new`, `--resume`, `--model`, `--no-vault`, and host file-open and image-preview switches use the corresponding `start` semantics. Start-only changes may require the existing owner and its clients to exit. A client-scoped switch is never applied to a running client. |
+| **Apply fixed limits in place** | `--cpus`, `--memory`, `--swap`, and `--pids-limit` apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. |
+| **Recreate and launch** | Plain `reset` (including selector-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require `--recreate`. Use that flag when you deliberately want to rebuild while changing other settings. |
+
+Save automatic ceilings separately from other reset changes. Apply fixed limits
+separately from client or preference switches unless deliberately rebuilding.
+A refused or uncertain in-place update never falls back to recreation.
+
+Recreation removes the owned container and networks after the owning launcher
+exits. It retains the project, private home/session volume, other workspace
+volumes, and session IDs. It discards system packages and other files in the
+container OS layer; baseline tools and OpenCode are reinstalled when it
+launches. Native binaries cached in the home may need reinstalling when
+switching distributions. A V2 rebuilding launch verifies its credential
+policy before removal. `--no-vault` changes delivery for that launch only.
+Guarded workspaces retain their existing reset refusals.
 
 ```sh
 oc-box reset --project ~/devel/demo --cpus 8 --memory 16g
-oc-box reset --project ~/devel/demo --distro ubuntu
-oc-box reset --project ~/devel/demo --device /dev/accel/accel0
+oc-box reset --project ~/devel/demo --plan --distro ubuntu
+oc-box reset --project ~/devel/demo --recreate --distro ubuntu
+oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
 ```
+
+**Automatic resource increases**
+
+The host monitor measures task count (including threads), CPU quota and
+throttling, memory and swap on supported local Linux cgroup v2 workspaces.
+It checks visible parent limits and tracks pressure independently of the
+dashboard. In compatible native OpenCode V2 terminals, warnings and the
+**Resource status** command use the workspace's private advisory snapshot.
+The plugin has no authority to make host changes.
+
+Automatic increases are off until a finite ceiling is saved for that resource.
+Use task counts, fractional cores, and binary RAM or swap sizes:
+
+```sh
+oc-box reset --project ~/devel/demo --auto-pids-max 4096 \
+  --auto-cpus-max 8 --auto-memory-max 16g --auto-swap-max 4g
+oc-box reset --project ~/devel/demo --auto-swap-max off
+```
+
+Increases are bounded to 512 tasks, half a core, or 1 GiB per step, with a
+30-second cooldown per resource. They require a verified ordinary running
+workspace and sufficient host and ancestor headroom. There is no automatic
+decrease, host swap configuration, or disk change. An unverified update
+pauses further automatic changes for that container run. Live changes do not
+change the saved workspace baseline. Podman may retain a live change across a
+stop/start of the same container; recreation uses the saved limits.
 
 ### repair
 
@@ -3211,11 +3252,11 @@ Choose a supported distro for a new environment. The default matches the host
 ID when supported; openSUSE Tumbleweed/Slowroll use Tumbleweed, other openSUSE
 variants use Leap, and unknown hosts fall back to Tumbleweed. The image is a
 distribution userland, not an exact clone of host packages or snapshot date.
-Changing an existing workspace requires `reset --distro NAME`.
+Changing an existing workspace requires `reset --recreate --distro NAME`.
 
 ```sh
 oc-box --project ~/devel/demo --distro tumbleweed
-oc-box reset --project ~/devel/demo --distro debian
+oc-box reset --project ~/devel/demo --recreate --distro debian
 ```
 
 ### --check
@@ -3975,9 +4016,9 @@ it cannot be combined with `--persisted` or other sync options. See
 ### --cpus NUMBER
 
 Set the CPU quota in core units; fractions such as `2.5` are accepted by Podman.
-Default: `4`. Set at creation or reset. Existing containers, even stopped ones,
-require reset to change it; oc-box does not call `podman update`. Values are
-validated by Podman. `0` requests no CPU quota where supported.
+Default: `4`. On a supported stopped container, `reset --cpus` applies a
+finite quota in place and saves it. `0` requests no CPU quota at creation or
+with explicit `reset --recreate`, where supported.
 `sync` can save a new value when recreating a missing container for a registered workspace.
 
 ```sh
@@ -3987,10 +4028,11 @@ oc-box reset --project ~/devel/demo --cpus 8
 ### --memory SIZE
 
 Set the memory limit using Podman size syntax, such as `512m`, `8g`, or `16g`.
-Default: `8g`. Set at creation or reset; not a live update. The value is saved
-for future launches. Limits require delegated cgroup controllers. Podman
-validates the size and kernel support. `0` requests no memory limit where
-supported. There is no automatic project/volume disk quota.
+Default: `8g`. On a supported stopped container, `reset --memory` applies a
+finite page-aligned limit in place and saves it. `0` requests no memory
+limit at creation or with explicit `reset --recreate`, where supported.
+Limits require delegated cgroup controllers. There is no automatic
+project/volume disk quota.
 `sync` can save a new value when recreating a missing container for a registered workspace.
 
 ```sh
@@ -3999,22 +4041,30 @@ oc-box reset --project ~/devel/demo --memory 16g
 
 ### --pids-limit NUMBER
 
-Set the container's process limit; default `2048`. oc-box requires at least
-`32`. Set at creation or reset; changing an existing container requires reset.
+Set the container's task limit (threads included); default `2048`. oc-box
+requires at least `32`. On a supported stopped container, `reset --pids-limit`
+sets the limit in place and saves it.
 `sync` can save a new value when recreating a missing container for a registered workspace.
 Example: `oc-box reset --project ~/devel/demo --pids-limit 4096`.
+
+### --swap SIZE
+
+Reset-only. Set the swap allowance independently of RAM. Use a page-aligned
+binary size such as `2g`; `0` disables workspace swap. The workspace needs a
+finite RAM limit, and the host must already support swap accounting. Use
+`--auto-swap-max SIZE|off` to control automatic increases separately.
 
 ### --device MAPPING
 
 Add a persistent Podman mapping, repeatable. Supports
 `/host/device[:/container/device][:rwm]` and CDI `vendor/class=name`.
 New settings append to saved mappings; identical strings are deduplicated.
-Changing existing mappings requires reset. Use `--clear-devices` to replace or
+Changing existing mappings requires `reset --recreate`. Use `--clear-devices` to replace or
 remove them. Host permissions, SELinux, and installed driver userland still
 apply; device mapping alone does not install an NPU/GPU SDK.
 
 ```sh
-oc-box reset --project ~/devel/demo --device /dev/accel/accel0
+oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
 oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 ```
 
@@ -4030,11 +4080,11 @@ Remove old/conflicting options with `--clear-podman-args` when replacing them.
 The following are reserved by oc-box: `--name`, `--label`, `--label-file`,
 `--cidfile`, `--replace`, `--rm`, `--entrypoint`, `--workdir`, `--user`,
 `--rootfs`, `--pod`, and `--pod-id-file`. Use oc-box's dedicated CPU, memory,
-and process flags instead of forwarding their Podman equivalents. Options are
+swap, and task flags instead of forwarding their Podman equivalents. Options are
 for `podman create`, not global Podman flags or arguments after the image.
 
 ```sh
-oc-box reset --project ~/devel/demo \
+oc-box reset --project ~/devel/demo --recreate \
   --podman-arg=--shm-size=1g \
   --podman-arg=--ulimit=memlock=-1:-1
 ```
@@ -4046,21 +4096,21 @@ host's rootless permissions determine which settings are available.
 ### --clear-devices
 
 Clear all saved `--device` mappings before adding any new ones on this command.
-Use during reset for an existing container. It does not remove a device passed
+Use with `reset --recreate` for an existing container. It does not remove a device passed
 as a raw Podman option; use `--clear-podman-args` for that list.
 
 ```sh
-oc-box reset --project ~/devel/demo --clear-devices
-oc-box reset --project ~/devel/demo --clear-devices --device /dev/accel/accel1
+oc-box reset --project ~/devel/demo --recreate --clear-devices
+oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 ```
 
 ### --clear-podman-args
 
-Clear saved additional Podman options before appending replacements. Use during
-reset for an existing container. It leaves the dedicated device list unchanged.
+Clear saved additional Podman options before appending replacements. Use with
+`reset --recreate` for an existing container. It leaves the dedicated device list unchanged.
 
 ```sh
-oc-box reset --project ~/devel/demo --clear-podman-args \
+oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
   --podman-arg=--shm-size=2g
 ```
 
@@ -4113,7 +4163,8 @@ terminal (V2 attach)    kept      shared current session kept; owner controls st
 web (V2)               kept      shared current session kept; sync/stop on last client
 attach (V2 direct)     kept      image message retained kept; existing owner only
 attach (V2 broker)     kept      disclosed data retained kept; lease until broker exits
-reset                  kept      kept, same session ID  rebuilt
+reset (settings only)  kept      kept                   kept
+reset (rebuild)        kept      kept, same session ID  rebuilt
 purge                  kept      deleted                deleted
 purge --delete-sessions kept      deleted                deleted
 purge --all            deleted   deleted                deleted
@@ -4125,9 +4176,10 @@ Shared base images are retained by all operations. Stop/reset do not checkpoint
 running processes. Packages installed in the private home survive reset;
 system-wide packages do not. No command currently manages Btrfs snapshots.
 
-CPU, RAM, process, distro, and mapping changes require reset for existing
-containers. A stop/start alone reuses the old create-time settings. Avoid
-changing resources directly through Podman if metadata consistency is required.
+CPU, RAM, swap and task limit changes can be saved on a verified stopped
+container in place. Distro and mapping changes require `reset --recreate`.
+A stop/start alone reuses the container's current settings; a Podman-only
+change does not update the saved workspace baseline.
 An active launcher holds a nonblocking workspace lock; sync, reset,
 repair, maintenance terminals, and purge require that launcher to exit. V1
 start also requires that launcher to exit. V2
@@ -4341,7 +4393,7 @@ is already allowed, SELinux is not enforcing, or the container explicitly
 bypasses labeling. CDI devices receive the SELinux check, not a host-path check.
 
 ```sh
-oc-box reset --project ~/devel/npu \
+oc-box reset --project ~/devel/npu --recreate \
   --device /dev/accel/accel0 \
   --podman-arg=--runtime=crun \
   --podman-arg=--group-add=keep-groups
@@ -4846,8 +4898,8 @@ podman ps -a --filter label=io.oc-box.managed=true
 
 ### Grow an existing environment without losing progress
 
-Exit its client before reset. Preserve source, private home, and session IDs,
-but reinstall project-specific system packages afterward:
+Exit its client and verify the container is stopped. Supported in-place limit
+changes preserve the container, including project-specific system packages:
 
 ```sh
 oc-box reset --project ~/devel/demo --cpus 8 --memory 16g --pids-limit 4096
@@ -4866,7 +4918,7 @@ Import once; normal launches use the saved container session afterward.
 ### Replace persistent hardware settings
 
 ```sh
-oc-box reset --project ~/devel/npu --clear-devices --device /dev/accel/accel0 \
+oc-box reset --project ~/devel/npu --recreate --clear-devices --device /dev/accel/accel0 \
   --clear-podman-args --podman-arg=--runtime=crun \
   --podman-arg=--group-add=keep-groups
 ```

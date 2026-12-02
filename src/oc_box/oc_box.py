@@ -5438,7 +5438,7 @@ def launch_environment(
         {**data, "container": quiet_binding.container} if quiet_binding else None
     )
     manual_closing_source = client_returned = owner_closed = False
-    error, owner = None, None
+    error, owner, pressure_monitor = None, None, None
     stop_token, source, cleanup_data = None, None, data
     control_refusal = "control-unavailable"
     if guarded:
@@ -5471,6 +5471,30 @@ def launch_environment(
                 if guarded
                 else start_container(path, manual_source or data)
             )
+        if args.command in ("start", "reset", "web"):
+            if __package__:
+                from . import resource_monitor
+            else:
+                import resource_monitor
+            pressure_monitor = resource_monitor.start(
+                sys.modules[__name__], path, data, initial_info, stop_token=stop_token
+            )
+            try:
+                auto_limits = resource_monitor.read_policy(path)
+            except (OSError, ValueError):
+                startup_output.line(
+                    "oc-box: Resource policy could not be verified; automatic increases are off.",
+                    file=sys.stderr,
+                )
+            else:
+                if auto_limits and (
+                    pressure_monitor is None or not pressure_monitor.allow_updates
+                ):
+                    startup_output.line(
+                        "oc-box: Automatic resource increases are unavailable for this run; "
+                        "check the workspace's local cgroup v2 and runtime settings.",
+                        file=sys.stderr,
+                    )
         migration = runtime_safeguard.entrypoint_migration
         if guarded and migration.needs_bootstrap(data):
             install_baseline(data, guarded=guarded)
@@ -5599,7 +5623,14 @@ def launch_environment(
                 if history_reader.snapshot_profile(version) is None:
                     history_recovery.report_compatibility_refusal("unsupported-version")
             history_started = True
-            code = launch_client(path, data, args, version, exported, owner)
+            if pressure_monitor is not None:
+                pressure_monitor.owner = owner
+                pressure_monitor.active.set()
+            try:
+                code = launch_client(path, data, args, version, exported, owner)
+            finally:
+                if pressure_monitor is not None:
+                    pressure_monitor.active.clear()
             client_returned = True
         owner_closed = True
         if owner and report.attempted:
@@ -5688,6 +5719,8 @@ def launch_environment(
         raise
     finally:
         history_recovery.REPORT.reset(report_token)
+        if pressure_monitor is not None:
+            pressure_monitor.active.clear()
         try:
             if cleanup_data is data and (
                 quiet_binding is None or quiet_binding.start_requested
@@ -5790,17 +5823,24 @@ def launch_environment(
                         raise
         finally:
             _QUIET_SYNC_BINDING.reset(binding_token)
-            if report.attempted:
-                _report_history_result(report, recovered=recovered, error=error)
-                if (
-                    not concise
-                    and not recovered
-                    and report.reason is None
-                    and (
-                        manual_populated if args.command == "sync" else report.populated
-                    )
-                ):
-                    _announce_history_synced()
+            try:
+                if report.attempted:
+                    _report_history_result(report, recovered=recovered, error=error)
+                    if (
+                        not concise
+                        and not recovered
+                        and report.reason is None
+                        and (
+                            manual_populated
+                            if args.command == "sync"
+                            else report.populated
+                        )
+                    ):
+                        _announce_history_synced()
+            finally:
+                if pressure_monitor is not None:
+                    with contextlib.suppress(OSError, ValueError, RuntimeError):
+                        pressure_monitor.close()
     if recovered and not concise:
         history_recovery.announce_saved()
         _announce_history_synced(recovered=True)
