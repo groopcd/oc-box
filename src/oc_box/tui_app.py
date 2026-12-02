@@ -408,10 +408,11 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
       height: 1; padding: 0; border: none; }
     #workspace-limit-card .limit-step-row Button:focus,
     #workspace-limit-card .limit-step-row Button:hover { background: $primary 30%; }
-    #fix-pressure { width: auto; margin: 0 1; }
     #workspace-limit-actions { height: 3; padding: 0 1; }
-    #workspace-limit-actions Button { width: auto; min-width: 12; margin-right: 1; }
-    #apply-live-limits.-style-default:disabled, #fix-apply.-style-default:disabled {
+    #workspace-limit-actions Button { width: auto; min-width: 10; padding: 0; margin-right: 1; }
+    #workspace-limit-actions #fix-pressure { min-width: 7; margin-right: 0; }
+    #apply-live-limits.-style-default:disabled, #fix-apply.-style-default:disabled,
+    #fix-pressure.-style-default:disabled {
       border: round $primary 35% !important;
       background: $surface !important; color: $text-muted; }
     #activity-card { height: 8; margin-top: 1; }
@@ -704,13 +705,6 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                                 )
                                                 button.active_effect_duration = 0
                                                 yield button
-                                fix = Button(
-                                    "Fix",
-                                    id="fix-pressure",
-                                    tooltip="Review fixes for the selected workspace’s resource pressure",
-                                )
-                                fix.display = False
-                                yield fix
                                 with Collapsible(
                                     title="Resource pressure", id="workspace-pressure"
                                 ):
@@ -744,6 +738,12 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                         tooltip="Update this running container only. "
                                         "Saved settings stay unchanged. "
                                         "Lowering memory can interrupt workloads.",
+                                    )
+                                    yield Button(
+                                        "Fix",
+                                        id="fix-pressure",
+                                        disabled=True,
+                                        tooltip="Review fixes for a warning or critical pressure reading.",
                                     )
                         with Vertical(id="activity-card", classes="card"):
                             yield Static("RETAINED ACTIVITY", classes="card-title")
@@ -2007,11 +2007,9 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
 
     def _render_fix(self, item):
         button = self.query_one("#fix-pressure", Button)
-        button.display = resource_fix.plan(item) is not None
-        button.disabled = self._fix_attempt is not None
-        label = "Applying…" if button.disabled else "Fix"
-        if button.label.plain != label:
-            button.label = label
+        button.disabled = (
+            self._fix_attempt is not None or resource_fix.plan(item) is None
+        )
 
     def _fix_block_reason(self):
         if self.read_only:

@@ -355,8 +355,9 @@ the last automatic outcome. Missing or stale telemetry stays unavailable.
 These views work in read-only mode. Dashboard refresh does not drive the host
 monitor or authorize a limit change.
 
-On a warning or critical workspace, **Fix** opens a review with the current
-limit, the proposed value, and reasons a live or permanent change may be
+**Fix**, next to **Apply**, is greyed out without a warning or critical pressure
+reading. When enabled, it opens a review with the current limit, the proposed
+value, and reasons a live or permanent change may be
 unavailable. Choose a proposal, edit the target within its bounds, and inspect
 the corresponding `podman update` or `oc-box reset` command. The command is
 shown for manual use. Select **Apply** to confirm the chosen change, or close the review with
