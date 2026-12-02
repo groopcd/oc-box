@@ -59,6 +59,45 @@ def _parse(snapshot):
 
 
 class ProofTests(unittest.TestCase):
+    def test_device_relationship_requires_exact_enabled_master_and_attached_xtest(self):
+        def result(ident, role, attachment, name, *, enabled=1, length=2):
+            body = pack("<HHHHHBx", ident, role, attachment, 1, len(name), enabled)
+            body += name.ljust((len(name) + 3) & ~3, b"\0")
+            body += pack("<HHHH", 1, length, ident, 1)
+            return pack("<BBHIH22x", 1, 48, 7, len(body) // 4, 1) + body
+
+        control = SimpleNamespace(exchange=None)
+        requests = []
+
+        def accepts(master, source):
+            def exchange(request, deadline):
+                requests.append(request)
+                return SimpleNamespace(
+                    reply={b"\x02\x00": master, b"\x04\x00": source}[request[4:6]]
+                )
+
+            control.exchange = exchange
+            trace._check_devices(control, 131, 2, 4, monotonic() + 2)
+
+        master = result(2, 1, 3, b"Virtual core pointer")
+        slave = result(4, 3, 2, b"Virtual core XTEST pointer")
+        accepts(master, slave)
+        self.assertEqual(
+            requests, [pack("<BBHH2x", 131, 48, 2, ident) for ident in (2, 4)]
+        )
+        for invalid in (
+            result(4, 3, 8, b"Virtual core XTEST pointer"),
+            result(4, 3, 2, b"Virtual core XTEST pointer", enabled=0),
+            result(4, 3, 2, b"Virtual core XTEST pointer", length=1),
+            result(4, 3, 2, b"different XTEST pointer"),
+            slave[:-4],
+            slave + b"\0" * 4,
+        ):
+            with self.assertRaisesRegex(
+                delivery.DeliveryUnverified, "device-unverified"
+            ):
+                accepts(master, invalid)
+
     def test_exact_projected_pair_with_server_timestamp_and_sequence_wrap(self):
         self.assertEqual(len(_result()), 128)
         self.assertEqual(
@@ -185,6 +224,7 @@ class ScopeTests(unittest.TestCase):
             )
             stack.enter_context(patch.object(collect, "_extension", return_value=131))
             stack.enter_context(patch.object(trace, "_stock_elf"))
+            stack.enter_context(patch.object(trace, "_check_devices"))
             stack.enter_context(patch.object(trace, "token_bytes", return_value=_NONCE))
             stack.enter_context(
                 patch.object(
