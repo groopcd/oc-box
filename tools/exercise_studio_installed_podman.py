@@ -492,6 +492,20 @@ def admission(args, runner, contract, opts, runner_pins, *, profile=None):
             for name in ("wheel", "sdist", "test_deps", "security")
         },
     }
+    workspace_v2 = profile == contract.WORKSPACE_ONLY_V2_PROFILE
+    require(
+        (args.preflight_image_archive is not None) == workspace_v2
+        and ("--preflight-image-archive" in opts) == workspace_v2
+        and ("--expect-preflight-image-sha256" in opts) == workspace_v2
+    )
+    if workspace_v2:
+        require(
+            args.preflight_image_archive
+            == args.batch / "inputs/preflight-image.archive"
+        )
+        expected_hashes[contract.PREFLIGHT_IMAGE_PIN] = (
+            "--expect-preflight-image-sha256"
+        )
     if profile is not None:
         contract.require_workspace_only_handoff(receipt, profile=profile)
     else:
@@ -634,6 +648,13 @@ def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
         maximum=4096 * _MIB,
         expected=receipt["image_archive_sha256"],
     )
+    if args.preflight_image_archive is not None:
+        private(args.preflight_image_archive, read_only=True)
+        runner.read_pin(
+            args.preflight_image_archive,
+            maximum=4096 * _MIB,
+            expected=receipt["preflight_image_archive_sha256"],
+        )
     exercise = Path(__file__)
     private(exercise, read_only=True)
     runner.read_pin(exercise, maximum=_MIB, expected=receipt["exercise_sha256"])
@@ -1243,6 +1264,7 @@ def exercise_parser():
         *_BROWSERS,
     ):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--preflight-image-archive", type=Path)
     parser.add_argument("--expect-commit", required=True)
     return parser
 

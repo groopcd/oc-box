@@ -50,6 +50,7 @@ def admission(profile=_PROFILE):
         receipt[contract.VIEWPORT_DEPENDENCY_PINS] = {
             f"{name}/__init__.py": sha(name) for name in contract.VIEWPORT_DEPENDENCIES
         }
+        receipt[contract.PREFLIGHT_IMAGE_PIN] = sha("synthetic preflight image")
     return receipt
 
 
@@ -166,6 +167,22 @@ class WorkspaceOnlyEvidenceTests(unittest.TestCase):
                 {**self.admission, key: {}}, profile=_PROFILE
             )
 
+    def test_preflight_archive_pin_is_distinct_and_required_only_for_v2(self):
+        key = contract.PREFLIGHT_IMAGE_PIN
+        revised = admission(_V2_PROFILE)
+        contract.require_workspace_only_handoff(revised, profile=_V2_PROFILE)
+        for invalid in (
+            {name: value for name, value in revised.items() if name != key},
+            {**revised, key: "missing"},
+            {**revised, key: revised["image_archive_sha256"]},
+        ):
+            with self.assertRaises(ValueError):
+                contract.require_workspace_only_handoff(invalid, profile=_V2_PROFILE)
+        with self.assertRaises(ValueError):
+            contract.require_workspace_only_handoff(
+                {**self.admission, key: revised[key]}, profile=_PROFILE
+            )
+
     def test_tracked_profile_selects_the_only_admissible_handoff(self):
         legacy = self.admission.copy()
         del legacy["profile"]
@@ -189,7 +206,10 @@ class WorkspaceOnlyEvidenceTests(unittest.TestCase):
         }
         hashes["--expect-runner-commit"] = _RUNNER
         pins = self.admission["runner"]["sha256"]
-        args = SimpleNamespace(admission=object())
+        batch = Path("/example/batch")
+        args = SimpleNamespace(
+            admission=object(), batch=batch, preflight_image_archive=None
+        )
 
         def tracked(
             marker, *, select=runner.source_profile, entry=b"100644 blob synthetic\n"
@@ -209,6 +229,16 @@ class WorkspaceOnlyEvidenceTests(unittest.TestCase):
             ):
                 selected = tracked((marker + "\n").encode("ascii"))
                 self.assertEqual(selected, expected)
+                options = hashes.copy()
+                args.preflight_image_archive = None
+                if expected == _V2_PROFILE:
+                    options["--preflight-image-archive"] = "/example/node-stage.tar"
+                    options["--expect-preflight-image-sha256"] = handoffs[expected][
+                        contract.PREFLIGHT_IMAGE_PIN
+                    ]
+                    args.preflight_image_archive = (
+                        batch / "inputs/preflight-image.archive"
+                    )
                 for actual, receipt in handoffs.items():
                     # Preserve the expected runner/exercise pins in every variant.
                     with patch.object(
@@ -220,7 +250,7 @@ class WorkspaceOnlyEvidenceTests(unittest.TestCase):
                                     args,
                                     runner,
                                     contract,
-                                    hashes,
+                                    options,
                                     pins,
                                     profile=selected,
                                 )
@@ -230,12 +260,44 @@ class WorkspaceOnlyEvidenceTests(unittest.TestCase):
                                     args,
                                     runner,
                                     contract,
-                                    hashes,
+                                    options,
                                     pins,
                                     profile=selected,
                                 ),
                                 (_ADMISSION_SHA, receipt),
                             )
+                            if selected == _V2_PROFILE:
+                                bad_options = {
+                                    **options,
+                                    "--expect-preflight-image-sha256": sha(
+                                        "different archive"
+                                    ),
+                                }
+                                with self.assertRaises(ValueError):
+                                    exercise.admission(
+                                        args,
+                                        runner,
+                                        contract,
+                                        bad_options,
+                                        pins,
+                                        profile=selected,
+                                    )
+                                with (
+                                    patch.object(
+                                        args,
+                                        "preflight_image_archive",
+                                        batch / "inputs/image.archive",
+                                    ),
+                                    self.assertRaises(ValueError),
+                                ):
+                                    exercise.admission(
+                                        args,
+                                        runner,
+                                        contract,
+                                        options,
+                                        pins,
+                                        profile=selected,
+                                    )
         self.assertIsNone(tracked(b"ignored", entry=b""))
         for marker in (b"studio-v2\n", _V2_PROFILE.encode("ascii"), b""):
             with self.subTest(marker=marker), self.assertRaises(runner.Refused):

@@ -256,6 +256,7 @@ HANDOFF_FIELDS = (
 WORKSPACE_ONLY_HANDOFF_FIELDS = HANDOFF_FIELDS | {"profile"}
 VIEWPORT_DEPENDENCIES = ("pyte", "wcwidth")
 VIEWPORT_DEPENDENCY_PINS = "installation_dependencies_sha256"
+PREFLIGHT_IMAGE_PIN = "preflight_image_archive_sha256"
 _VIEWPORT_PYTHON_MEMBER = re.compile(
     r"(?:[a-zA-Z_][a-zA-Z_0-9]*/)+[a-zA-Z_][a-zA-Z_0-9]*\.py"
 )
@@ -364,7 +365,7 @@ def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
     require(type(profile) is str and profile in WORKSPACE_ONLY_FORMATS)
     fields = WORKSPACE_ONLY_HANDOFF_FIELDS
     if profile == WORKSPACE_ONLY_V2_PROFILE:
-        fields = fields | {VIEWPORT_DEPENDENCY_PINS}
+        fields = fields | {VIEWPORT_DEPENDENCY_PINS, PREFLIGHT_IMAGE_PIN}
         if type(receipt) is dict and _OPERATOR_ORIGINAL_POLICY in receipt:
             require(type(receipt[_OPERATOR_ORIGINAL_POLICY]) is bool)
             fields = fields | {_OPERATOR_ORIGINAL_POLICY}
@@ -395,7 +396,9 @@ def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
     if profile == WORKSPACE_ONLY_V2_PROFILE:
         pins = receipt[VIEWPORT_DEPENDENCY_PINS]
         require(
-            type(pins) is dict
+            _sha(receipt[PREFLIGHT_IMAGE_PIN])
+            and receipt[PREFLIGHT_IMAGE_PIN] != receipt["image_archive_sha256"]
+            and type(pins) is dict
             and len(pins) <= 256
             and all(f"{name}/__init__.py" in pins for name in VIEWPORT_DEPENDENCIES)
             and all(

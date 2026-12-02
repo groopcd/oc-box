@@ -47,6 +47,7 @@ _SECURITY = "check_security_scan.py"
 _SHA = re.compile(r"[a-f0-9]{64}")
 _COMMIT = re.compile(r"[a-f0-9]{40}")
 _MIB = 1024**2
+_IMAGE_MAX = 4096 * _MIB
 _ADMISSION_MAX = 128 * 1024
 _BROWSERS = ("brave", "firefox")
 _SCANS = ("actions.sarif", "javascript.sarif", "python.sarif", "pip-audit.json")
@@ -924,6 +925,8 @@ def main(argv=None):
         *(name + "-sha256" for name in _BROWSERS),
     ):
         parser.add_argument("--expect-" + name, required=True)
+    parser.add_argument("--preflight-image-archive", type=Path)
+    parser.add_argument("--expect-preflight-image-sha256")
     parser.add_argument("--expect-channel", required=True, choices=("stable", "devel"))
     for name in ("disposable-host", "frozen-candidate"):
         parser.add_argument("--confirm-" + name, action="store_true", required=True)
@@ -978,6 +981,14 @@ def main(argv=None):
         phase = "tracked-acceptance-profile"
         profile = source_profile(source_git, contract)
         workspace_v2 = profile == contract.WORKSPACE_ONLY_V2_PROFILE
+        image_pins = {"image_archive": args.expect_image_sha256}
+        require(
+            (args.preflight_image_archive is not None) == workspace_v2
+            and (args.expect_preflight_image_sha256 is not None) == workspace_v2
+        )
+        if workspace_v2:
+            require(args.expect_preflight_image_sha256 != args.expect_image_sha256)
+            image_pins["preflight_image_archive"] = args.expect_preflight_image_sha256
         profile_fields = {"profile": profile} if profile else {}
         formats = contract.WORKSPACE_ONLY_FORMATS.get(profile)
         runner_pins = {}
@@ -1023,7 +1034,7 @@ def main(argv=None):
                 "wheel",
                 "sdist",
                 "opencode_v2",
-                "image_archive",
+                *image_pins,
                 "test_deps_dir",
                 "security_dir",
                 *_BROWSERS,
@@ -1046,7 +1057,7 @@ def main(argv=None):
                 for value in (
                     args.expect_wheel_sha256,
                     args.expect_sdist_sha256,
-                    args.expect_image_sha256,
+                    *image_pins.values(),
                     args.expect_test_deps_sha256,
                     args.expect_security_sha256,
                 )
@@ -1105,16 +1116,16 @@ def main(argv=None):
             "opencode_v2": inputs / "opencode",
             "image_archive": inputs / "image.archive",
         }
+        if workspace_v2:
+            copies["preflight_image_archive"] = inputs / "preflight-image.archive"
         for key, path, limit, digest in (
             ("exercise", exercise, _MIB, exercise_sha),
             ("wheel", paths["wheel"], 48 * _MIB, args.expect_wheel_sha256),
             ("sdist", paths["sdist"], 64 * _MIB, args.expect_sdist_sha256),
             ("opencode_v2", paths["opencode_v2"], 512 * _MIB, native_sha),
-            (
-                "image_archive",
-                paths["image_archive"],
-                4 * 1024 * _MIB,
-                args.expect_image_sha256,
+            *(
+                (key, paths[key], _IMAGE_MAX, digest)
+                for key, digest in image_pins.items()
             ),
         ):
             read_pin(path, maximum=limit, expected=digest, copy_to=copies[key])
@@ -1380,6 +1391,7 @@ def main(argv=None):
         }
         if workspace_v2:
             report[contract.VIEWPORT_DEPENDENCY_PINS] = dependency_pins
+            report[contract.PREFLIGHT_IMAGE_PIN] = args.expect_preflight_image_sha256
         if profile:
             contract.require_workspace_only_handoff(report, profile=profile)
         new_json(receipt, report)
@@ -1391,11 +1403,8 @@ def main(argv=None):
             read_pin(fixture_dir / name, maximum=_MIB, expected=digest)
         check_provider_inputs(source_git, source, provider_dir, provider_pins)
         read_pin(copies["opencode_v2"], maximum=512 * _MIB, expected=native_sha)
-        read_pin(
-            copies["image_archive"],
-            maximum=4 * 1024 * _MIB,
-            expected=args.expect_image_sha256,
-        )
+        for key, digest in image_pins.items():
+            read_pin(copies[key], maximum=_IMAGE_MAX, expected=digest)
         code, cancelled = exercise_once(
             interpreter,
             [
@@ -1416,8 +1425,11 @@ def main(argv=None):
                 launcher,
                 "--opencode-v2",
                 copies["opencode_v2"],
-                "--image-archive",
-                copies["image_archive"],
+                *(
+                    item
+                    for key in image_pins
+                    for item in ("--" + key.replace("_", "-"), copies[key])
+                ),
                 "--podman",
                 podman,
                 *(item for name in _BROWSERS for item in ("--" + name, paths[name])),
@@ -1474,6 +1486,12 @@ def main(argv=None):
             ("opencode_v2", 512 * _MIB, native_sha),
         ):
             read_pin(copies[key], maximum=limit, expected=digest)
+        if workspace_v2:
+            read_pin(
+                copies["preflight_image_archive"],
+                maximum=_IMAGE_MAX,
+                expected=args.expect_preflight_image_sha256,
+            )
         read_pin(podman, maximum=512 * _MIB, expected=podman_sha)
         check_provider_inputs(source_git, source, provider_dir, provider_pins)
         clean_git(runner, args.expect_runner_commit)

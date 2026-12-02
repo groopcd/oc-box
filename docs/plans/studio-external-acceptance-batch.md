@@ -89,7 +89,10 @@ Stage the separately reviewed offline inputs before isolating the guest:
   platform manifest, config and layers before transfer, and recheck its
   identity in the exact disposable store used by native preflight. Loading
   this image is preparation; the approval must still run the real package
-  preflight within its scoped npm egress window.
+  preflight within its scoped npm egress window. Supply the reviewed archive
+  and its separate SHA-256 through the v2-only options below. The runner
+  stages a private byte-verified copy and binds it to admission; this check
+  does not load the image or substitute for native store readback.
 - In `test-deps-dir`, a reviewed `wheels.json` mapping exact wheel basenames to
   their SHA-256 digests, and those resolved local wheels. Include the
   cryptography, Textual, pyte and Pillow test dependencies and their needed
@@ -128,6 +131,8 @@ python3 -I -S -B /path/to/runner/tools/run_studio_external_acceptance.py \
   --opencode-v2 /path/to/reviewed/opencode-2.4.1 \
   --image-archive /path/to/reviewed/offline-image.tar \
   --expect-image-sha256 IMAGE_SHA256 \
+  --preflight-image-archive /path/to/reviewed/native-preflight.oci.tar \
+  --expect-preflight-image-sha256 PREFLIGHT_IMAGE_SHA256 \
   --test-deps-dir /path/to/reviewed/test-deps --expect-test-deps-sha256 WHEELS_JSON_SHA256 \
   --security-dir /path/to/reviewed/security --expect-security-sha256 SECURITY_JSON_SHA256 \
   --brave /opt/brave.com/brave/brave --expect-brave-sha256 BRAVE_SHA256 \
@@ -169,6 +174,8 @@ files from `tests/` are staged for live imports. The exercise rechecks each
 copy and its candidate Git blob. The exercise accepts `--source`, `--expect-commit`,
 `--runner`, `--batch`, `--admission`, `--fixture-dir`, `--oc-box`,
 `--opencode-v2`, `--image-archive`, `--podman`, `--brave` and `--firefox`.
+V2 also requires the private staged `--preflight-image-archive`; earlier
+profiles do not accept it.
 Do not import checkout runtime code to exercise the installed owner. Use the
 absolute admitted launcher and the approved retained wrapper from **that
 installation** (`web_studio_installed.run_workspace` via its reviewed
