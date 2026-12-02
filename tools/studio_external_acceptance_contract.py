@@ -42,6 +42,8 @@ _OBSERVATION_FIELDS = {
     "podman_version",
     "cases",
 }
+_WORKER_ADMISSION_MAX = 128 * 1024
+_WORKER_OBSERVATION_MAX = 64 * 1024
 _CASE_FIELDS = {"name", "store_sha256", "checks", "owner_exits", "provider_requests"}
 _BROWSER_CASE_FIELDS = _CASE_FIELDS | {"manager", "send_attempts"}
 
@@ -923,23 +925,88 @@ def workspace_only_observations(
     )
 
 
-def _observations(
-    data,
-    admission,
-    admission_sha256,
+def workspace_only_v2_worker_observations(
+    coordinator,
+    case_snapshots,
     oracle,
-    receipts,
-    allowed,
     *,
-    profile=None,
+    coordination,
 ):
+    """Adjudicate four private worker snapshots using the pinned coordinator.
+
+    The supervisor supplies its live OrderedCaseWorkers instance, its pinned
+    coordination module, and same-invocation snapshots in dispatch order.
+    Each snapshot is (admission JSON bytes, raw one-case v2 observation JSON
+    bytes). The worker must commit the SHA-256 of those exact observation bytes
+    in its live result after cleanup and verification. A retained digest or a
+    sanitized case cannot replace that result or supply missing raw evidence.
+
+    The packet carries no independent operator Send evidence. Future support
+    needs an authenticated `operator_original_receipt_sha256: str | None`
+    from the worker's separate live witness, admitted only in that browser's
+    `primary_original_open_code` slot under its own admission. The worker must
+    never reconstruct this digest from the observation snapshot.
+    Return private (worker receipt, sanitized case) pairs only.
+    """
+    require(type(coordinator) is coordination.OrderedCaseWorkers)
+    receipts = coordinator.complete_receipts()
+    profile = WORKSPACE_ONLY_V2_PROFILE
+    require(type(case_snapshots) is tuple and len(case_snapshots) == len(receipts))
+    common_admission = None
+    cases = []
+    for receipt, snapshots in zip(receipts, case_snapshots, strict=True):
+        require(type(snapshots) is tuple and len(snapshots) == 2)
+        handoff, data = snapshots
+        admission = _worker_snapshot(
+            handoff, receipt.admission_sha256, _WORKER_ADMISSION_MAX
+        )
+        require_workspace_only_handoff(admission, profile=profile)
+        require(admission["launcher_sha256"] == receipt.launcher_sha256)
+        # The old joint envelope used one admission. Only the exact installed
+        # launcher pin may vary in the per-account deployments.
+        common = {
+            key: value for key, value in admission.items() if key != "launcher_sha256"
+        }
+        require(common_admission is None or common == common_admission)
+        common_admission = common
+        report = _worker_snapshot(
+            data, receipt.observation_sha256, _WORKER_OBSERVATION_MAX
+        )
+        _require_observation_envelope(report, receipt.admission_sha256, profile)
+        require(
+            report["podman_version"] == receipt.podman_version
+            and len(report["cases"]) == 1
+        )
+        (case,) = report["cases"]
+        require(
+            type(case) is dict
+            and case.get("name") == receipt.name
+            and case.get("store_sha256") == receipt.store_sha256
+        )
+        cases.append((case, admission, receipt.admission_sha256, ()))
+    sanitized, complete = _case_observations(cases, oracle, {}, profile)
+    require(complete)
+    return tuple(zip(receipts, sanitized, strict=True))
+
+
+def _worker_snapshot(data, expected, limit):
+    require(
+        type(data) is bytes
+        and 0 < len(data) <= limit
+        and hashlib.sha256(data).hexdigest() == expected
+    )
+    try:
+        return load_json(data)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid Studio acceptance evidence.") from None
+
+
+def _require_observation_envelope(report, admission_sha256, profile):
     expected_cases = _CASES_BY_PROFILE[profile]
     live_format = (
         WORKSPACE_ONLY_FORMATS[profile]["observations"] if profile else LIVE_FORMAT
     )
     profile_fields = {"profile": profile} if profile else {}
-    gap_check = workspace_only_oracle(oracle, profile)[0] if profile else None
-    report = load_json(data)
     require(
         type(report) is dict
         and report.keys() == _OBSERVATION_FIELDS | profile_fields.keys()
@@ -955,14 +1022,39 @@ def _observations(
         or (type(version) is str and _PODMAN_VERSION.fullmatch(version))
     )
     require(type(cases) is list and len(cases) <= len(expected_cases))
+
+
+def _observations(
+    data,
+    admission,
+    admission_sha256,
+    oracle,
+    receipts,
+    allowed,
+    *,
+    profile=None,
+):
+    report = load_json(data)
+    _require_observation_envelope(report, admission_sha256, profile)
+    cases = ((case, admission, admission_sha256, allowed) for case in report["cases"])
+    sanitized, complete = _case_observations(cases, oracle, receipts, profile)
+    return {**report, "cases": sanitized}, complete
+
+
+def _case_observations(cases, oracle, receipts, profile):
+    expected_cases = _CASES_BY_PROFILE[profile]
+    gap_check = workspace_only_oracle(oracle, profile)[0] if profile else None
     complete = True
     stores = set()
     bindings = {"workspace_id": set(), "container_id": set()}
     seen_sends = (set(), set(), set(), set())
     sanitized = []
-    for (name, (expected_checks, expected_exits, expected_requests)), case in zip(
-        expected_cases.items(), cases
-    ):
+    for (name, (expected_checks, expected_exits, expected_requests)), (
+        case,
+        admission,
+        admission_sha256,
+        allowed,
+    ) in zip(expected_cases.items(), cases):
         browser = name in _SEND_ROLES
         require(
             complete
@@ -1088,9 +1180,7 @@ def _observations(
         )
         sanitized.append(row)
     require(not receipts)
-    return {**report, "cases": sanitized}, complete and len(cases) == len(
-        expected_cases
-    )
+    return sanitized, complete and len(sanitized) == len(expected_cases)
 
 
 def _checks_match(row, keys, expected):
