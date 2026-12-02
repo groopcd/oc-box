@@ -89,8 +89,8 @@ def _quantity(value):
 def _blocked_by_parent(row, limit):
     used = _quantity(row.get("used"))
     headroom = _quantity(row.get("headroom"))
-    local_denials = row.get("denial_scope") == "local" and bool(
-        _quantity(row.get("new_denials"))
+    local_denials = row.get("subgroup_denial") is True or (
+        row.get("denial_scope") == "local" and bool(_quantity(row.get("new_denials")))
     )
     return (
         not local_denials

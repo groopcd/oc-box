@@ -95,7 +95,7 @@ class ResourceFixTests(unittest.TestCase):
         self.monitor.active.set()
         self.engine.scope.return_value = ("graph", "run", str(volume_root), "overlay")
         state = self.engine.container["State"]
-        self.kernel_identity = (state["Pid"], 123, state["CgroupPath"], (1, 2))
+        self.kernel_identity = (state["Pid"], 123, state["CgroupPath"], (14, 1, 2))
         self.engine.observed = replace(
             self.engine.observed, identity=self.kernel_identity
         )
@@ -167,13 +167,12 @@ class ResourceFixTests(unittest.TestCase):
         ):
             self.backend.collect()
 
-    def observation(self, *, room=5000, leaf=None):
-        pid, start, _, original_leaf = self.kernel_identity
-        leaf = original_leaf if leaf is None else leaf
+    def observation(self, *, room=5000, witness=None):
+        pid, start, _, original_witness = self.kernel_identity
+        witness = original_witness if witness is None else witness
         return {
             "state": {
-                "identity": [pid, start, 14, *leaf],
-                "leaf": list(leaf),
+                "identity": [pid, start, *witness],
                 "monotonic_ns": time.monotonic_ns(),
             },
             "resources": {
@@ -320,7 +319,7 @@ class ResourceFixTests(unittest.TestCase):
         self.sample.side_effect = [
             self.observation(room=0),
             self.observation(room=None),
-            self.observation(leaf=(1, 3)),
+            self.observation(witness=(99, 1, 2)),
         ]
         for reason, approval in zip(("reserve", "reserve", "stale"), approvals):
             self.assert_refused(reason, *approval)

@@ -176,6 +176,8 @@ def _public(value, container, started_at):
         scope = item.get("denial_scope")
         if scope in ("local", "unattributed", "unavailable"):
             resources[name]["denial_scope"] = scope
+        if item.get("subgroup_denial") is True:
+            resources[name]["subgroup_denial"] = True
         if name == "cpu" and type(item.get("limit_exact")) is bool:
             resources[name]["limit_exact"] = item["limit_exact"]
         resources[name]["mode"] = "auto" if item.get("mode") == "auto" else "off"
@@ -487,7 +489,7 @@ class Monitor:
                 self.pid,
                 self.start_ticks,
                 self.cgroup,
-                tuple(sample["state"]["leaf"]),
+                tuple(sample["state"]["identity"][2:]),
             )
 
             def authorize():
