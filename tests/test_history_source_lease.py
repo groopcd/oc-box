@@ -1376,6 +1376,47 @@ class Database24Tests(unittest.TestCase):
                 self.assertIsNone(self.check(release))
         self.assertEqual(self.database.read_bytes(), before)
 
+    def test_bound_snapshot_work_separates_serial_and_transcript_checks(self):
+        self.create()
+        self.update("INSERT INTO session_v2 (id) VALUES ('ses_x')")
+        self.update(
+            "INSERT INTO session_inbox VALUES "
+            "('msg_x','ses_x','user','{\"text\":\"synthetic\"}','queue',1,1)"
+        )
+        self.update("INSERT INTO kv VALUES ('push:sent:synthetic','{}',1,1)")
+        before = self.database.read_bytes()
+        with contextlib.closing(
+            sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)
+        ) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+
+            def work(*, transcript=False, serial=None):
+                return bridge._history_source_work(
+                    connection,
+                    self.guards,
+                    time.monotonic() + 5,
+                    strict_layout=True,
+                    require_transcript_columns=transcript,
+                    serial_store_check=serial,
+                )
+
+            def serial_check(snapshot):
+                self.assertIs(snapshot, connection)
+                return self.guards["_history_source_242_refusal"](
+                    snapshot, str(self.project)
+                )
+
+            with self.assertRaisesRegex(
+                bridge.HistorySourceError, "^execution-schema$"
+            ):
+                work(transcript=True, serial=serial_check)
+            self.assertEqual(work(), "queued-work")
+            with self.assertRaisesRegex(bridge.HistorySourceError, "^push-state$"):
+                work(serial=serial_check)
+            self.assertTrue(connection.in_transaction)
+        self.assertEqual(self.database.read_bytes(), before)
+
     def test_242_push_state_in_wal_is_a_refusal_before_and_after_admission(self):
         self.create()
         self.update("INSERT INTO kv VALUES ('push;unrelated','{}',1,1)")

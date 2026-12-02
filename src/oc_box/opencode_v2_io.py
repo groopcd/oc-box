@@ -1230,6 +1230,171 @@ def _history_source_24_paths(guards, database, deadline):
     return sides
 
 
+def _history_source_work(
+    connection,
+    guards,
+    deadline,
+    *,
+    strict_layout,
+    require_transcript_columns,
+    serial_store_check=None,
+):
+    """Classify durable work in the caller's bound read-only snapshot."""
+
+    def table(name, required, primary):
+        if connection.execute(
+            "SELECT type FROM sqlite_master WHERE name = ?", (name,)
+        ).fetchall() != [("table",)]:
+            raise HistorySourceError(
+                "execution-schema" if name.startswith("session") else "job-schema"
+            )
+        columns = {
+            row[1]: row
+            for row in connection.execute("PRAGMA table_info('" + name + "')")
+        }
+        if (
+            any(
+                key not in columns or columns[key][2].upper() != kind
+                for key, kind in required.items()
+            )
+            or not columns[primary][5]
+        ):
+            raise HistorySourceError(
+                "execution-schema" if name.startswith("session") else "job-schema"
+            )
+
+    table(
+        "job",
+        {
+            "notification_id": "TEXT",
+            "id": "TEXT",
+            "session_id": "TEXT",
+            "kind": "TEXT",
+            "status": "TEXT",
+            "recovery": "TEXT",
+        },
+        "notification_id",
+    )
+    table("kv", {"key": "TEXT", "value": "TEXT"}, "key")
+    if strict_layout:
+        # This same snapshot must be clear of every audited R24
+        # startup source before any native process can open it.
+        guards["_check_scheduler"](connection, guards["SNAPSHOT_24"])
+        guards["_check_24_state"](connection)
+        try:
+            guards["_table_schema"](
+                connection,
+                "session_inbox",
+                {
+                    "id": ("TEXT", None, True),
+                    "session_id": ("TEXT", True, False),
+                    "type": ("TEXT", True, False),
+                    "payload": ("TEXT", True, False),
+                    "delivery": ("TEXT", True, False),
+                    "enqueued_seq": ("INTEGER", True, False),
+                    "time_created": ("INTEGER", True, False),
+                },
+                "job-schema",  # Recognized by the reused Reader guard.
+            )
+        except guards["Refusal"]:
+            raise HistorySourceError("execution-schema") from None
+    else:
+        table(
+            "session_inbox",
+            {"id": "TEXT", "session_id": "TEXT", "delivery": "TEXT"},
+            "id",
+        )
+    table(
+        "session_v2",
+        {
+            "id": "TEXT",
+            "time_suspended": "INTEGER",
+            "time_compacting": "INTEGER",
+            "time_busy": "INTEGER",
+            "time_idle": "INTEGER",
+            **({"resume_attempts": "INTEGER"} if strict_layout else {}),
+            **(
+                {"directory": "TEXT", "revert": "TEXT"}
+                if require_transcript_columns
+                else {}
+            ),
+        },
+        "id",
+    )
+    timestamps = ("time_suspended", "time_compacting", "time_busy", "time_idle")
+    fields = [
+        f"({name} IS NOT NULL AND "
+        f"(typeof({name}) != 'integer'{f' OR {name} < 0' if strict_layout else ''}))"
+        for name in timestamps
+    ]
+    if strict_layout:
+        fields.append("(typeof(resume_attempts) != 'integer' OR resume_attempts < 0)")
+    if connection.execute(
+        "SELECT 1 FROM session_v2 WHERE " + " OR ".join(fields) + " LIMIT 1"
+    ).fetchone():
+        raise HistorySourceError("execution-schema")
+    # Include legacy background records: migration must not turn a
+    # superficially empty job table into resumed native work.
+    if strict_layout:
+        # This validates all known jobs, and refuses unknown kinds,
+        # malformed recovery metadata and legacy jobs outright.
+        guards["_check_jobs"](connection, deadline)
+    if serial_store_check is not None:
+        refusal = serial_store_check(connection)
+        if refusal is not None:
+            raise HistorySourceError(refusal)
+    jobs = connection.execute('SELECT 1 FROM "job" LIMIT 1').fetchone() or (
+        connection.execute(
+            "SELECT 1 FROM kv WHERE key LIKE 'job.background/%' LIMIT 1"
+        ).fetchone()
+    )
+    if (
+        strict_layout
+        and jobs
+        and connection.execute(
+            "SELECT 1 FROM job AS j LEFT JOIN session_v2 AS source "
+            "ON source.id=j.session_id LEFT JOIN session_v2 AS child "
+            "ON child.id=j.child_session_id WHERE source.id IS NULL "
+            "OR (j.child_session_id IS NOT NULL AND child.id IS NULL) LIMIT 1"
+        ).fetchone()
+    ):
+        raise HistorySourceError("job-metadata")
+    queued = (
+        connection.execute("SELECT 1 FROM session_inbox LIMIT 1").fetchone()
+        if strict_layout or not jobs
+        else None
+    )
+    if (
+        strict_layout
+        and queued
+        and not guards["_history_source_24_queue_known"](connection)
+    ):
+        raise HistorySourceError("queue-metadata")
+    claim = (
+        "SELECT 1 FROM session_v2 WHERE time_suspended IS NOT NULL "
+        "OR time_compacting IS NOT NULL "
+        "OR (time_busy IS NOT NULL AND "
+        "(time_idle IS NULL OR time_busy > time_idle))"
+        + (" OR resume_attempts > 0" if strict_layout else "")
+        + " LIMIT 1"
+    )
+    work = (
+        "jobs-present"
+        if jobs
+        else "queued-work"
+        if queued
+        else "execution-present"
+        if connection.execute(claim).fetchone()
+        else None
+    )
+    if (
+        not strict_layout
+        and connection.execute("SELECT 1 FROM schedule LIMIT 1").fetchone()
+    ):
+        return "schedule-present"
+    return work
+
+
 _SOURCE_ABSENT = object()
 
 
@@ -1323,163 +1488,22 @@ def history_source_database(
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
 
-            def table(name, required, primary):
-                if connection.execute(
-                    "SELECT type FROM sqlite_master WHERE name = ?", (name,)
-                ).fetchall() != [("table",)]:
-                    raise HistorySourceError(
-                        "execution-schema"
-                        if name.startswith("session")
-                        else "job-schema"
+            fallback = _history_source_work(
+                connection,
+                guards,
+                deadline,
+                strict_layout=exact,
+                require_transcript_columns=purge_inventory is not None,
+                serial_store_check=(
+                    lambda snapshot: guards["_history_source_242_refusal"](
+                        snapshot, project
                     )
-                columns = {
-                    row[1]: row
-                    for row in connection.execute("PRAGMA table_info('" + name + "')")
-                }
-                if (
-                    any(
-                        key not in columns or columns[key][2].upper() != kind
-                        for key, kind in required.items()
-                    )
-                    or not columns[primary][5]
-                ):
-                    raise HistorySourceError(
-                        "execution-schema"
-                        if name.startswith("session")
-                        else "job-schema"
-                    )
-
-            table(
-                "job",
-                {
-                    "notification_id": "TEXT",
-                    "id": "TEXT",
-                    "session_id": "TEXT",
-                    "kind": "TEXT",
-                    "status": "TEXT",
-                    "recovery": "TEXT",
-                },
-                "notification_id",
-            )
-            table("kv", {"key": "TEXT", "value": "TEXT"}, "key")
-            if exact:
-                # This same snapshot must be clear of every audited R24
-                # startup source before any native process can open it.
-                guards["_check_scheduler"](connection, guards["SNAPSHOT_24"])
-                guards["_check_24_state"](connection)
-                try:
-                    guards["_table_schema"](
-                        connection,
-                        "session_inbox",
-                        {
-                            "id": ("TEXT", None, True),
-                            "session_id": ("TEXT", True, False),
-                            "type": ("TEXT", True, False),
-                            "payload": ("TEXT", True, False),
-                            "delivery": ("TEXT", True, False),
-                            "enqueued_seq": ("INTEGER", True, False),
-                            "time_created": ("INTEGER", True, False),
-                        },
-                        "job-schema",  # Recognized by the reused Reader guard.
-                    )
-                except guards["Refusal"]:
-                    raise HistorySourceError("execution-schema") from None
-            else:
-                table(
-                    "session_inbox",
-                    {"id": "TEXT", "session_id": "TEXT", "delivery": "TEXT"},
-                    "id",
                 )
-            table(
-                "session_v2",
-                {
-                    "id": "TEXT",
-                    "time_suspended": "INTEGER",
-                    "time_compacting": "INTEGER",
-                    "time_busy": "INTEGER",
-                    "time_idle": "INTEGER",
-                    **({"resume_attempts": "INTEGER"} if exact else {}),
-                    **(
-                        {"directory": "TEXT", "revert": "TEXT"}
-                        if purge_inventory is not None
-                        else {}
-                    ),
-                },
-                "id",
+                if exact and version == "2.4.2"
+                else None,
             )
-            timestamps = ("time_suspended", "time_compacting", "time_busy", "time_idle")
-            fields = [
-                f"({name} IS NOT NULL AND "
-                f"(typeof({name}) != 'integer'{f' OR {name} < 0' if exact else ''}))"
-                for name in timestamps
-            ]
-            if exact:
-                fields.append(
-                    "(typeof(resume_attempts) != 'integer' OR resume_attempts < 0)"
-                )
-            if connection.execute(
-                "SELECT 1 FROM session_v2 WHERE " + " OR ".join(fields) + " LIMIT 1"
-            ).fetchone():
-                raise HistorySourceError("execution-schema")
-            # Include legacy background records: migration must not turn a
-            # superficially empty job table into resumed native work.
-            if exact:
-                # This validates all known jobs, and refuses unknown kinds,
-                # malformed recovery metadata and legacy jobs outright.
-                guards["_check_jobs"](connection, deadline)
-                if version == "2.4.2":
-                    refusal = guards["_history_source_242_refusal"](connection, project)
-                    if refusal is not None:
-                        raise HistorySourceError(refusal)
-            jobs = connection.execute('SELECT 1 FROM "job" LIMIT 1').fetchone() or (
-                connection.execute(
-                    "SELECT 1 FROM kv WHERE key LIKE 'job.background/%' LIMIT 1"
-                ).fetchone()
-            )
-            if (
-                exact
-                and jobs
-                and connection.execute(
-                    "SELECT 1 FROM job AS j LEFT JOIN session_v2 AS source "
-                    "ON source.id=j.session_id LEFT JOIN session_v2 AS child "
-                    "ON child.id=j.child_session_id WHERE source.id IS NULL "
-                    "OR (j.child_session_id IS NOT NULL AND child.id IS NULL) LIMIT 1"
-                ).fetchone()
-            ):
-                raise HistorySourceError("job-metadata")
-            queued = (
-                connection.execute("SELECT 1 FROM session_inbox LIMIT 1").fetchone()
-                if exact or not jobs
-                else None
-            )
-            if (
-                exact
-                and queued
-                and not guards["_history_source_24_queue_known"](connection)
-            ):
-                raise HistorySourceError("queue-metadata")
-            claim = (
-                "SELECT 1 FROM session_v2 WHERE time_suspended IS NOT NULL "
-                "OR time_compacting IS NOT NULL "
-                "OR (time_busy IS NOT NULL AND "
-                "(time_idle IS NULL OR time_busy > time_idle))"
-                + (" OR resume_attempts > 0" if exact else "")
-                + " LIMIT 1"
-            )
-            fallback = (
-                "jobs-present"
-                if jobs
-                else "queued-work"
-                if queued
-                else "execution-present"
-                if connection.execute(claim).fetchone()
-                else None
-            )
-            if exact:
-                if fallback is not None and not preflight:
-                    raise HistorySourceError(fallback)
-            elif connection.execute("SELECT 1 FROM schedule LIMIT 1").fetchone():
-                fallback = "schedule-present"
+            if exact and fallback is not None and not preflight:
+                raise HistorySourceError(fallback)
             if fallback is None and purge_inventory is not None:
                 purge_inventory(connection)
             bound()
