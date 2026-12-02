@@ -20,12 +20,8 @@ class ResourceFixPlanTests(unittest.TestCase):
         self.assertTrue(resource_fix.valid_choice(review, live))
         self.assertFalse(resource_fix.valid_choice(review, permanent))
         self.assertIn("only while stopped", permanent.reason)
-        arbitrary = replace(live, target=live.target + 1)
-        self.assertFalse(
-            resource_fix.valid_choice(
-                replace(review, proposals=(arbitrary,)), arbitrary
-            )
-        )
+        arbitrary = replace(live, target=live.maximum + 1)
+        self.assertFalse(resource_fix.valid_choice(review, arbitrary))
 
     def test_stopped_history_offers_fixed_limit_not_live_apply(self):
         review = resource_fix.plan(self.items[-1])
@@ -69,3 +65,62 @@ class ResourceFixPlanTests(unittest.TestCase):
         tasks = self.items[0]["pressure"]["resources"]["tasks"]
         tasks.update(limit=None, limit_kind="unlimited")
         self.assertEqual(resource_fix.plan(self.items[0]).proposals, ())
+
+    def test_fractional_millicore_quota_cannot_be_applied_from_a_rounded_review(self):
+        resources = self.items[0]["pressure"]["resources"]
+        resources["tasks"]["level"] = "healthy"
+        resources["cpu"].update(level="critical", limit_exact=False, increase_room=2000)
+        review = resource_fix.plan(self.items[0])
+        self.assertEqual(len(review.proposals), 2)
+        for option in review.proposals:
+            self.assertFalse(option.available)
+            self.assertIn("whole number of millicores", option.reason)
+
+    def test_edit_keeps_live_target_within_reserve_and_builds_exact_command(self):
+        review = resource_fix.plan(self.items[0])
+        live, permanent = review.proposals
+        edited = resource_fix.edit(review, live, "5000")
+        self.assertTrue(resource_fix.valid_choice(review, edited))
+        self.assertEqual(resource_fix.text_value(edited), "5000")
+        self.assertEqual(
+            resource_fix.command(review, edited),
+            f"podman --remote=false update --pids-limit=5000 -- {review.container_id}",
+        )
+        for invalid in ("4096", "5121", "5000; exit", "5e3"):
+            self.assertIsNone(resource_fix.edit(review, live, invalid))
+        self.assertFalse(resource_fix.valid_choice(review, permanent))
+        self.assertEqual(
+            resource_fix.command(review, permanent),
+            f"oc-box reset --workspace {review.workspace_id} --pids-limit 4608",
+        )
+
+    def test_live_and_permanent_memory_commands_use_correct_swap_semantics(self):
+        gib = 1024**3
+        live_review = resource_fix.plan(self.items[1])
+        live, _ = live_review.proposals
+        edited = resource_fix.edit(live_review, live, "9.5g")
+        target = 19 * gib // 2
+        self.assertEqual(edited.target, target)
+        self.assertEqual(
+            resource_fix.command(live_review, edited),
+            f"podman --remote=false update --memory={target} "
+            f"--memory-swap={target + 2 * gib} -- {live_review.container_id}",
+        )
+        self.assertIsNone(
+            resource_fix.command(replace(live_review, swap_limit=None), edited)
+        )
+        stopped = resource_fix.plan(self.items[-1])
+        _, permanent = stopped.proposals
+        edited = resource_fix.edit(stopped, permanent, "10g")
+        self.assertTrue(resource_fix.valid_choice(stopped, edited))
+        self.assertEqual(
+            resource_fix.command(stopped, edited),
+            f"oc-box reset --workspace {stopped.workspace_id} --memory 10g",
+        )
+
+    def test_a_smaller_increase_is_offered_when_the_default_step_is_too_large(self):
+        self.items[0]["pressure"]["resources"]["tasks"]["increase_room"] = 96
+        review = resource_fix.plan(self.items[0])
+        live, _ = review.proposals
+        self.assertTrue(resource_fix.valid_choice(review, live))
+        self.assertEqual((live.target, live.maximum), (4192, 4192))

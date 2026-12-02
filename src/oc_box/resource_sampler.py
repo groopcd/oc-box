@@ -472,6 +472,8 @@ def _cpu_rows(quotas, stats, host, cpus, previous, elapsed):
         leaf, parents, budget, old_row if same_quota else {}, cpu_intervals=intervals
     )
     row["throttle_intervals"] = intervals
+    if quota is not None and quota[0] > 0:
+        row["limit_exact"] = quota[0] * 1000 % quota[1] == 0
     return row, {
         "cpu_usage_usec": usage,
         "cpu_counters": counters,

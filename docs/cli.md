@@ -1539,8 +1539,11 @@ peaks, denials, policy ceilings, and the last update outcome. Pausing the
 dashboard does not pause monitoring. Disk size scans are still explicit.
 
 Select **Fix** on a warning or critical workspace to review one proposed limit
-increase at a time. **Apply** changes only the chosen limit after rechecking
-the exact workspace and container; **Cancel** closes the review. A live
+increase at a time. Edit the target within the stated bounds to preview the
+matching `podman update` or `oc-box reset` command. The displayed command is
+for manual use; the dashboard does not execute it through a shell. **Apply**
+changes only the chosen limit after rechecking the exact workspace and
+container; **Cancel** closes the review. A live
 increase needs verified host and parent cgroup headroom and does not change
 the saved setting. A permanent increase applies and saves a fixed limit only
 on the verified stopped container. Stop the workspace normally first, then

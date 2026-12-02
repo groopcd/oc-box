@@ -1,14 +1,17 @@
 """Build a read-only fix review from a workspace's pressure report."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
+import re
+import shlex
 
 if __package__:
-    from . import resource_monitor, tui_limits
+    from . import resource_monitor, tui_limits, workspace_reset
 else:
     import resource_monitor
     import tui_limits
+    import workspace_reset
 
 
 _STEPS = resource_monitor._STEPS
@@ -20,6 +23,17 @@ _CAPS = {
 }
 _PRESSURE = ("critical", "warning")
 _STOPPED = ("stopped", "exited")
+_RESET_FLAGS = {
+    "tasks": "--pids-limit",
+    "cpu": "--cpus",
+    "memory": "--memory",
+    "swap": "--swap",
+}
+_MEMORY_ALIGNMENT = 4096
+_STOP_FIRST = (
+    "Stop the workspace normally, then review the retained warning. "
+    "Fixed limits are applied only while stopped."
+)
 _ERRORS = {
     "readonly": "This view cannot change workspace limits.",
     "stale": "The workspace or its limits changed. Open a new Fix review.",
@@ -48,6 +62,7 @@ class FixProposal:
     target: int
     available: bool
     reason: str
+    maximum: int | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +74,9 @@ class FixReview:
     state: str
     observed_at: float
     proposals: tuple[FixProposal, ...]
+    memory_limit: int | None = None
+    swap_limit: int | None = None
+    swap_unlimited: bool = False
 
 
 def _quantity(value):
@@ -110,14 +128,25 @@ def _proposals(resources, configured, running):
                 continue
             target = min(_CAPS[resource], limit + step)
             parent = _blocked_by_parent(row, limit)
+            fractional = resource == "cpu" and row.get("limit_exact") is False
             room = _quantity(row.get("increase_room"))
-            if parent:
+            maximum = min(_CAPS[resource], limit + (room or 0))
+            if resource in ("memory", "swap"):
+                maximum -= maximum % _MEMORY_ALIGNMENT
+                target -= target % _MEMORY_ALIGNMENT
+                if target <= limit:
+                    continue
+            if fractional:
+                live_reason = (
+                    "This CPU quota is not an exact whole number of millicores."
+                )
+            elif parent:
                 live_reason = "The shared parent is under pressure; a workspace-only increase would not address it."
             elif not running:
                 live_reason = "The workspace is stopped."
             elif room is None:
                 live_reason = "Host and parent cgroup headroom could not be verified."
-            elif room < target - limit:
+            elif maximum <= limit:
                 live_reason = "The proposed increase exceeds verified host or parent cgroup headroom."
             else:
                 live_reason = ""
@@ -126,20 +155,21 @@ def _proposals(resources, configured, running):
                 permanent_reason = (
                     "This workspace already saves at least the proposed limit."
                 )
-            elif parent:
+            elif parent or fractional:
                 permanent_reason = live_reason
             elif running:
-                permanent_reason = "Stop the workspace normally, then review the retained warning. Fixed limits are applied only while stopped."
+                permanent_reason = _STOP_FIRST
             else:
                 permanent_reason = ""
             yield FixProposal(
                 "live",
                 resource,
                 limit,
-                target,
+                min(target, maximum) if not live_reason else target,
                 not live_reason,
                 live_reason
                 or "Raise the limit on the current running container. The saved workspace setting is unchanged.",
+                maximum if not live_reason else None,
             )
             yield FixProposal(
                 "permanent",
@@ -149,6 +179,7 @@ def _proposals(resources, configured, running):
                 not permanent_reason,
                 permanent_reason
                 or "Apply and save a fixed limit on the stopped container. Its OS and private home are retained.",
+                _CAPS[resource],
             )
 
 
@@ -189,6 +220,8 @@ def plan(item):
     ):
         return None
     configured = item.get("configured_limits")
+    memory = resources.get("memory")
+    swap = resources.get("swap")
     return FixReview(
         workspace,
         project,
@@ -201,29 +234,139 @@ def plan(item):
                 resources, configured if isinstance(configured, dict) else {}, running
             )
         ),
+        _quantity(memory.get("limit")) if isinstance(memory, dict) else None,
+        _quantity(swap.get("limit")) if isinstance(swap, dict) else None,
+        isinstance(swap, dict) and swap.get("limit_kind") == "unlimited",
+    )
+
+
+def _template(review, proposal):
+    if (
+        type(review) is not FixReview
+        or type(proposal) is not FixProposal
+        or type(review.proposals) is not tuple
+        or not isinstance(proposal.resource, str)
+        or proposal.resource not in _CAPS
+    ):
+        return None
+    identity = (proposal.kind, proposal.resource, proposal.current)
+    return next(
+        (
+            candidate
+            for candidate in review.proposals
+            if type(candidate) is FixProposal
+            and (candidate.kind, candidate.resource, candidate.current) == identity
+        ),
+        None,
+    )
+
+
+def _bounded(template, target):
+    maximum = template.maximum if template.maximum is not None else template.target
+    return (
+        type(template.current) is int
+        and type(target) is int
+        and type(maximum) is int
+        and 0 <= template.current < target <= min(maximum, _CAPS[template.resource])
+        and (
+            template.resource not in ("memory", "swap")
+            or target % _MEMORY_ALIGNMENT == 0
+        )
     )
 
 
 def valid_choice(review, proposal):
     """Check the request shape, separate from the host's actual readback."""
+    template = _template(review, proposal)
     return (
-        type(review) is FixReview
-        and type(proposal) is FixProposal
-        and type(review.proposals) is tuple
-        and proposal in review.proposals
+        template is not None
+        and template.available is True
         and proposal.available is True
         and tui_limits._identity(
             review.workspace_id, review.container_id, review.started_at
         )
-        and isinstance(proposal.resource, str)
-        and proposal.resource in _STEPS
         and (
             (proposal.kind == "live" and review.state == "running")
             or (proposal.kind == "permanent" and review.state in _STOPPED)
         )
-        and type(proposal.current) is int
-        and type(proposal.target) is int
-        and 0 <= proposal.current < proposal.target <= _CAPS[proposal.resource]
-        and proposal.target
-        == min(_CAPS[proposal.resource], proposal.current + _STEPS[proposal.resource])
+        and _bounded(template, proposal.target)
+    )
+
+
+def text_value(proposal):
+    """Render a typed target using the same units as the corresponding CLI."""
+    value = proposal.target
+    if proposal.resource == "cpu":
+        whole, fraction = divmod(value, 1000)
+        return f"{whole}.{fraction:03d}".rstrip("0").rstrip(".")
+    if proposal.resource in ("memory", "swap"):
+        for suffix, unit in (("g", 1024**3), ("m", 1024**2), ("k", 1024)):
+            if value and value % unit == 0:
+                return f"{value // unit}{suffix}"
+    return str(value)
+
+
+def edit(review, proposal, text):
+    """Keep edits within the selected proposal's bounds, without applying."""
+    template = _template(review, proposal)
+    if template is None or not isinstance(text, str) or len(text) > 40:
+        return None
+    value = text.strip()
+    if template.resource == "tasks":
+        target = int(value) if re.fullmatch(r"[0-9]{1,10}", value) else None
+    elif template.resource == "cpu":
+        target = workspace_reset._millicores(value)
+    else:
+        target = workspace_reset.memory_bytes(value)
+    return replace(template, target=target) if _bounded(template, target) else None
+
+
+def command(review, proposal):
+    """Describe the corresponding command; this function never runs it."""
+    template = _template(review, proposal)
+    if (
+        template is None
+        or not _bounded(template, proposal.target)
+        or not tui_limits._identity(
+            review.workspace_id, review.container_id, review.started_at
+        )
+    ):
+        return None
+    name = proposal.resource
+    if proposal.kind == "permanent":
+        if not template.available and template.reason != _STOP_FIRST:
+            return None
+        return shlex.join(
+            (
+                "oc-box",
+                "reset",
+                "--workspace",
+                review.workspace_id,
+                _RESET_FLAGS[name],
+                text_value(proposal),
+            )
+        )
+    if not valid_choice(review, proposal):
+        return None
+    target = proposal.target
+    if name == "tasks":
+        flags = (f"--pids-limit={target}",)
+    elif name == "cpu":
+        flags = workspace_reset.cpu_create_args(text_value(proposal))
+    elif name == "memory":
+        swap_limit = _quantity(review.swap_limit)
+        if swap_limit is None and review.swap_unlimited is not True:
+            return None
+        combined = -1 if review.swap_unlimited is True else target + swap_limit
+        flags = (f"--memory={target}", f"--memory-swap={combined}")
+    else:
+        memory_limit = _quantity(review.memory_limit)
+        if not memory_limit:
+            return None
+        flags = (
+            f"--memory={memory_limit}",
+            f"--memory-swap={memory_limit + target}",
+        )
+    return shlex.join(
+        ("podman", "--remote=false", "update", *flags, "--", review.container_id)
     )

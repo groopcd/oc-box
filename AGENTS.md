@@ -100,7 +100,8 @@ their checkout ownership distinct from unrelated source and flat installations.
   pressure proposal. Live changes require an exact local running container and
   verified headroom; permanent changes require the verified stopped resource
   and reuse the CLI reset fixed-limit path. Retained stopped telemetry can
-  suggest a change but does not prove eligibility. Recheck the complete target,
+  suggest a change but does not prove eligibility. Edited targets still require
+  the reviewed bounds; displayed commands are text only. Recheck the complete target,
   serialize updates, and distinguish verified results from uncertainty. Demo
   and read-only views may preview proposals but never apply them. Do not retry
   automatically or start, stop, or recreate workspaces for a fix. Storage limit

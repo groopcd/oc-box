@@ -174,6 +174,8 @@ def _public(value, container, started_at):
         scope = item.get("denial_scope")
         if scope in ("local", "unattributed", "unavailable"):
             resources[name]["denial_scope"] = scope
+        if name == "cpu" and type(item.get("limit_exact")) is bool:
+            resources[name]["limit_exact"] = item["limit_exact"]
         resources[name]["mode"] = "auto" if item.get("mode") == "auto" else "off"
     result = {
         "version": 1,

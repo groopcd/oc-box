@@ -411,7 +411,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     #fix-pressure { width: auto; margin: 0 1; }
     #workspace-limit-actions { height: 3; padding: 0 1; }
     #workspace-limit-actions Button { width: auto; min-width: 12; margin-right: 1; }
-    #apply-live-limits.-style-default:disabled {
+    #apply-live-limits.-style-default:disabled, #fix-apply.-style-default:disabled {
       border: round $primary 35% !important;
       background: $surface !important; color: $text-muted; }
     #activity-card { height: 8; margin-top: 1; }

@@ -1730,7 +1730,10 @@ ceilings, and the last update outcome.  Pausing the dashboard does not
 pause monitoring.  Disk size scans are still explicit.
 
 Select **Fix** on a warning or critical workspace to review one proposed
-limit increase at a time.  **Apply** changes only the chosen limit after
+limit increase at a time.  Edit the target within the stated bounds to
+preview the matching ‘podman update’ or ‘oc-box reset’ command.  The
+displayed command is for manual use; the dashboard does not execute it
+through a shell.  **Apply** changes only the chosen limit after
 rechecking the exact workspace and container; **Cancel** closes the
 review.  A live increase needs verified host and parent cgroup headroom
 and does not change the saved setting.  A permanent increase applies and
@@ -6005,20 +6008,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5765
 Node: Commands11745
-Node: Options184217
-Node: Lifecycle and persistence254084
-Node: Distribution images256503
-Node: Sessions and recovery261580
-Node: Devices and host permissions268266
-Node: Resource reports270623
-Node: Configuration and environment272734
-Node: Files284115
-Node: Exit status295025
-Node: Examples296433
-Node: Troubleshooting298601
-Node: Installation and manuals311268
-Node: Authors and license321458
-Node: See also322065
+Node: Options184427
+Node: Lifecycle and persistence254294
+Node: Distribution images256713
+Node: Sessions and recovery261790
+Node: Devices and host permissions268476
+Node: Resource reports270833
+Node: Configuration and environment272944
+Node: Files284325
+Node: Exit status295235
+Node: Examples296643
+Node: Troubleshooting298811
+Node: Installation and manuals311478
+Node: Authors and license321668
+Node: See also322275
 
 End Tag Table
 

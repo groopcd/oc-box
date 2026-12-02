@@ -122,7 +122,9 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
                 "Stop the workspace normally",
             ):
                 self.assertIn(expected, self.review_text(dialog))
-            self.assertTrue(dialog.query_one("#fix-apply", Button).disabled)
+            apply = dialog.query_one("#fix-apply", Button)
+            self.assertTrue(apply.disabled)
+            self.assertEqual(apply.styles.border.top[0], "round")
             await pilot.press("escape")
             self.assertNotIsInstance(app.screen, FixReviewDialog)
 
