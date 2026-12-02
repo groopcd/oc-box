@@ -423,6 +423,12 @@ class Monitor:
             if target is None or now - self.last.get(name, -_COOLDOWN) < _COOLDOWN:
                 continue
             limit = item["limit"]
+            kernel = (
+                self.pid,
+                self.start_ticks,
+                self.cgroup,
+                tuple(sample["state"]["leaf"]),
+            )
 
             def authorize():
                 if (
@@ -461,6 +467,7 @@ class Monitor:
                         self.started_at,
                         {name: target},
                         expected={name: limit},
+                        expected_cgroup=kernel,
                         admit=recheck,
                         dispatch=authorize,
                     )

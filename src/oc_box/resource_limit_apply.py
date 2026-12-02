@@ -347,6 +347,7 @@ def _apply(
     path=None,
     data=None,
     expected=None,
+    expected_cgroup=None,
     admit=None,
     dispatch=None,
     prepare=None,
@@ -389,6 +390,14 @@ def _apply(
             before = snapshot()
             same = all(before.limits[name] == value for name, value in changes.items())
             if path is None:
+                _require(
+                    expected_cgroup is None
+                    or (
+                        before.cgroup is not None
+                        and before.cgroup.identity == expected_cgroup
+                    ),
+                    "stale",
+                )
                 _require(
                     expected is None
                     or all(
@@ -458,12 +467,14 @@ def live(
     changes: dict[str, int],
     *,
     expected: dict[str, int] | None = None,
+    expected_cgroup: tuple | None = None,
     admit=None,
     dispatch=None,
 ) -> dict[str, int]:
     """Verify live updates to one generation; CPU is millicores and swap is swap-only.
 
-    Check supplied old limits exactly (-1 denotes unlimited). The automation
+    Check supplied old limits (-1 denotes unlimited) and the sampled cgroup
+    identity when supplied. The automation
     caller supplies its trusted policy/capacity recheck as ``admit()``. After
     this callback the actuator verifies the full snapshot again, then calls
     ``dispatch()`` for the caller's final owning-policy and stop checks. Both
@@ -491,6 +502,7 @@ def live(
         container=container,
         started_at=started_at,
         expected=expected,
+        expected_cgroup=expected_cgroup,
         admit=admit,
         dispatch=dispatch,
     )

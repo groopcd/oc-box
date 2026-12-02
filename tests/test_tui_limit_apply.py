@@ -631,6 +631,21 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(self.engine.observed.cpu_units(), 400_000)
         self.assertEqual(self.engine.observed.tasks, 2048)
 
+    def test_compute_live_requires_the_sampler_leaf_identity(self):
+        self.setup_compute()
+        identity = (1234, 192, self.engine.container["State"]["CgroupPath"], (12, 34))
+        self.engine.observed = replace(self.engine.observed, identity=identity)
+        with self.assertRaises(compute.LimitError) as caught:
+            self.compute_live(
+                {"tasks": 4096}, expected_cgroup=(*identity[:3], (12, 35))
+            )
+        self.assertEqual(caught.exception.reason, "stale")
+        self.assertEqual(self.engine.calls, [])
+        self.assertEqual(
+            self.compute_live({"tasks": 4096}, expected_cgroup=identity),
+            {"tasks": 4096},
+        )
+
     def test_compute_live_refuses_stale_limits_and_interrupted_policy_admission(self):
         self.setup_compute()
         admit = Mock()

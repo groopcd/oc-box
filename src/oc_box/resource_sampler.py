@@ -568,5 +568,10 @@ def sample(
         "observed_at": observed_at,
         "status": max((row["level"] for row in rows.values()), key=_LEVELS.index),
         "resources": rows,
-        "state": {"identity": identity, "monotonic_ns": now, **cpu_state},
+        "state": {
+            "identity": identity,
+            "leaf": identity[-2:],
+            "monotonic_ns": now,
+            **cpu_state,
+        },
     }
