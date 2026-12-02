@@ -59,6 +59,8 @@ with offline `venv`/`ensurepip`, and the repository's normal offline test tools
 (including Node, GNU makeinfo and age). Use a fresh, private disk-backed work
 parent outside both checkouts and the account's normal home. Both checkouts
 must be clean, separate, and full-history; build the artifacts outside them.
+The workspace-only-v2 runner allows up to 40 minutes for full source test
+discovery. This does not change the live case deadlines.
 
 Require vendor-provenance Brave and Firefox installs (canonical, root-owned
 ELF executables below `/opt` or `/usr`). Use an approved unattended graphical

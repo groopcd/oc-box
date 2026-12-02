@@ -1263,7 +1263,8 @@ def main(argv=None):
                 ],
                 env,
                 source,
-                seconds=900,
+                # Full source discovery took about 26 minutes in development.
+                seconds=2400 if workspace_v2 else 900,
             )
         )
         require(
