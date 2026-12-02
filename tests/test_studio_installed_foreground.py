@@ -71,8 +71,8 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
     _, launcher_sha = (batch / "pins").read_text().split()
     assert not os.path.exists(f"/proc/self/fd/{sys.argv[1]}")
     arguments = entry.studio_arguments(workspace, root)
-    if command[5] in ("controls-case", "controls-case-empty", "archive-case"):
-        (batch / "checks-started").touch(exist_ok=False)
+    if command[5] in ("controls-case", "controls-case-empty", "archive-case") or command[5].startswith("result-"):
+        (batch / "checks-started").touch()
         scope = entry._installed_child.__globals__
         scope["host_identity"] = lambda: None
         scope["exercise_parser"] = lambda: SimpleNamespace(
@@ -96,8 +96,8 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
             assert not case_plan
             with mod.child_controls(
                 frame, loans, parent=parent, commit=commit, admission=admission,
-                workspace=workspace, root=root,
-            ) as role:
+                workspace=workspace, root=root, case_plan=case_plan,
+            ) as (role, result):
                 modes = {
                     "primary": (("primary", "primary_original_open_code"),
                                 mod.release.PrimaryReleaseChild),
@@ -106,6 +106,7 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
                 sends, release_type = modes[role.role]
                 assert tuple(role.sends) == sends
                 assert type(role.release) is release_type
+                assert type(result) is mod._ChildResult
                 assert role.scope == mod.release_scope(
                     commit, admission, workspace, root, "c" * 64
                 )
@@ -124,6 +125,9 @@ def control_parent(entry, mode, original):
     scope["require_live_drivers"] = lambda _: None  # The test process only.
     with entry.fixture_modules(handoff) as load:
         mod = load(entry._FOREGROUND_CONTROLS)
+        if mode.startswith("result-"):
+            result_parent(entry, handoff, mod, mode)
+            return
         if mode == "controls-case":
             with entry.InstalledSendCase(
                 handoff, SimpleNamespace(_workspace=workspace),
@@ -143,7 +147,7 @@ def control_parent(entry, mode, original):
                     assert plan.held._process is held.process
                     try:
                         case.collect_primary()
-                    except mod.release.WorkspaceReleaseRefused:
+                    except mod.ForegroundResultRefused:
                         pass
                     else:
                         raise AssertionError("accepted a primary without retired Send slots")
@@ -163,7 +167,7 @@ def control_parent(entry, mode, original):
         deadline = monotonic() + 8
         role = "repeat" if mode == "controls-repeat" else "primary"
         with mod.release.WorkspaceReleaseRelay(binding, deadline=deadline) as relay:
-            plan = mod.ParentForegroundControls(role, relay, deadline=deadline)
+            plan = mod.ParentForegroundControls(role, relay, browser="brave", deadline=deadline)
             try:
                 if role == "repeat":
                     try:
@@ -187,6 +191,7 @@ def control_parent(entry, mode, original):
                     assert plan.held._process is held.process
                     assert all(attempt._inherit.fileno() < 0 for attempt in plan.attempts)
                     assert relay._loan.fileno() < 0
+                    assert plan._result_loan.fileno() < 0
                     print(plan.held.reap(deadline=deadline))
                 finally:
                     held.refuse()
@@ -194,10 +199,88 @@ def control_parent(entry, mode, original):
             finally:
                 plan.close()
 
+def result_parent(entry, handoff, mod, mode):
+    browser = "brave" if mode in (
+        "result-brave", "result-history-only", "result-no-history", "result-mismatch",
+    ) else "firefox"
+    (batch / "result-enabled").touch()
+    with entry.InstalledSendCase(
+        handoff, SimpleNamespace(_workspace=workspace, mode=mode),
+        browser=browser, container_id="d" * 64, artifacts=None, deadline=monotonic() + 8,
+    ) as case:
+        def authorize(foreground, stack):
+            stack.callback(os.close, foreground.master)
+            foreground.authorize()
+            controls = foreground._controls
+            for attempt in controls.attempts:
+                # Substitute only Send retirement, not the result or release transport.
+                attempt.bind(controls.held, deadline=monotonic() + 5)
+                attempt._phase = mod.send.SendPhase.RETIRED
+                attempt._wire.sock.close()
+            return controls.held
+
+        with ExitStack() as stack:
+            primary = case.spawn_primary()
+            held = authorize(primary, stack)
+            os.write(primary.master, b"\\n")
+            if mode == "result-already-reaped":
+                assert primary.process.wait(timeout=5) == 0
+            if mode not in ("result-brave", "result-firefox"):
+                try:
+                    case.collect_primary()
+                except mod.ForegroundResultRefused as refusal:
+                    assert str(refusal) == "installed-foreground-result-unverified"
+                else:
+                    raise AssertionError("unverified result accepted")
+                try:
+                    case.spawn_repeat()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("repeat launched after refused result")
+                if mode != "result-already-reaped":
+                    assert held.reap(deadline=monotonic() + 5) == (7 if mode == "result-nonzero" else 0)
+                print("refused")
+                return
+            evidence = case.collect_primary()
+            assert set(evidence) == {"primary", "primary_original_open_code"}
+            assert evidence["primary"]["provider_receipt_sha256"] == "3" * 64
+            assert evidence["primary_original_open_code"]["queue_id_sha256"] == "4" * 64
+            assert held.exit_code == primary.process.returncode == 0
+            if mode == "result-firefox":
+                try:
+                    case.spawn_repeat()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("Firefox repeat launched")
+            else:
+                repeat = case.spawn_repeat()
+                repeat_held = authorize(repeat, stack)
+                try:
+                    case.collect_repeat()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("repeat collection without history delivery")
+                case.deliver_repeat()
+                os.write(repeat.master, b"\\n")
+                evidence = case.collect_repeat()
+                assert set(evidence) == {"repeat"}
+                assert evidence["repeat"]["provider_receipt_sha256"] == "9" * 64
+                assert repeat_held.exit_code == repeat.process.returncode == 0
+                try:
+                    case.collect_repeat()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("repeat collection replayed")
+            print("collected")
+
 def invalid_control(out, permit, mode, slave):
     with ExitStack() as stack:
         endpoints = []
-        for _ in range(3):
+        for _ in range(4):
             left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             stack.enter_context(left)
             stack.enter_context(right)
@@ -213,7 +296,8 @@ def invalid_control(out, permit, mode, slave):
         expires = monotonic_ns() + 8_000_000_000
         if mode == "controls-expired":
             expires = 1
-        frame = b"OSF2" + permit[4:] + struct.pack(
+        magic = b"OSF2" if mode == "controls-legacy-resultless" else b"OSF3"
+        frame = magic + permit[4:] + struct.pack(
             "!BQ32s", role, expires, bytes.fromhex("c" * 64)
         )
         ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
@@ -225,7 +309,7 @@ def invalid_control(out, permit, mode, slave):
 def parent():
     mode, original = sys.argv[1:]
     entry = fixture("exercise_code.py")
-    if mode in ("controls-primary", "controls-repeat", "controls-case", "controls-case-empty"):
+    if mode in ("controls-primary", "controls-repeat", "controls-case", "controls-case-empty") or mode.startswith("result-"):
         control_parent(entry, mode, original)
         return
     if mode in ("exact", "changed-child-command", "archive-case"):
@@ -334,36 +418,157 @@ def entrypoint():
     assert os.getpid() == os.getsid(0) == os.getpgrp() == os.tcgetpgrp(0)
     assert all(os.path.samestat(os.fstat(0), os.fstat(fd)) for fd in (1, 2))
     assert "/site/" in __file__
-    (batch / "entered").touch(exist_ok=False)
-    return 17
+    (batch / "entered").touch()
+    return 0 if (batch / "result-enabled").exists() else 17
 """
 
 _CASE = b"""\
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import socket
+import struct
 import sys
+
+from . import foreground_controls as wire
 
 ROOT = "sesSynthetic"
 
 def claim_stage(handoff, staged, *, browser, artifacts):
-    assert browser == "brave" and staged._workspace == "a" * 32
-    return b"pinned-case-plan", b"pinned-stage"
+    assert staged._workspace == "a" * 32
+    return getattr(staged, "mode", "pinned-case-plan").encode(), b"pinned-stage"
 
 def verify_stage(staged, binding, *, deadline):
     assert binding == b"pinned-stage"
 
 @contextmanager
-def observe_console(handoff, controls, plan, *, workspace, root):
-    assert plan == b"pinned-case-plan"
-    assert controls.role == "primary"
-    assert tuple(controls.sends) == ("primary", "primary_original_open_code")
+def observe_console(handoff, controls, plan, *, workspace, root, result):
     assert workspace == "a" * 32 and root == "sesSynthetic"
     assert os.getpid() == os.getsid(0) == os.getpgrp() == os.tcgetpgrp(0)
     assert sys.modules["__main__"].__file__ == sys.argv[0] == str(handoff.args.oc_box)
     assert "/fixtures/" in __file__
-    (Path.cwd() / "case-bound").touch(exist_ok=False)
-    yield
+    (Path.cwd() / "case-bound").touch()
+    if not plan.startswith(b"result-"):
+        assert plan == b"pinned-case-plan"
+        assert controls.role == "primary"
+        assert tuple(controls.sends) == ("primary", "primary_original_open_code")
+        yield
+        return
+    mode = plan.decode()
+    browser = "brave" if mode in (
+        "result-brave", "result-history-only", "result-no-history", "result-mismatch",
+    ) else "firefox"
+    child, scope = controls.release, controls.scope
+    # This synthetic process supplies no actual browser/native/provider
+    # evidence. It proves transport, custody and the join with the real relay.
+    if controls.role == "repeat":
+        with child._use():
+            request = wire.release._encode(
+                wire.release._REQUEST, {"binding": scope._wire(), "epoch": ["c" * 64, "d" * 64]},
+            )
+            wire.release._write_one(child._sock, request, child._current)
+            packet = wire.release._read_one(
+                child._sock, child._parent, child._current, child._deadline,
+            )
+            assert wire.release._projection(packet, scope).provider_receipt_sha256s == (
+                "3" * 64, "6" * 64,
+            )
+    assert os.read(0, 1) == b"\\n"
+    try:
+        yield
+    except SystemExit as status:
+        assert type(status.code) is int and status.code == 0
+        emit_result(mode, browser, controls, result)
+        if mode == "result-nonzero":
+            raise SystemExit(7)
+        raise
+
+def emit_result(mode, browser, controls, result):
+    role, scope, child = controls.role, controls.scope, controls.release
+    evidence = {}
+    for label, (user, assistant, provider) in zip(
+        controls.sends, ("123", "456") if role == "primary" else ("789",), strict=True,
+    ):
+        evidence[label] = {
+            "queue_id_sha256": user * 64,
+            "native": {
+                "root_sha256": scope.root_sha256,
+                "user_id_sha256": user * 64,
+                "assistant_id_sha256": assistant * 64,
+                "prompt_sha256": "a" * 64,
+                "reply_sha256": "b" * 64,
+            },
+            "checks": dict.fromkeys(wire._CHECKS, True),
+            "provider_requests": 1,
+            "provider_receipt_sha256": provider * 64,
+        }
+    if browser == "brave" and role == "primary" and mode != "result-no-history":
+        projection = {
+            "workspace_sha256": scope.workspace_sha256,
+            "container_sha256": scope.container_sha256,
+            "root_sha256": scope.root_sha256,
+            "generation_sha256": "a" * 64,
+            "started_at_sha256": "b" * 64,
+            "scope_sha256": "c" * 64,
+            "history_sha256": "d" * 64,
+            "history_count": 7,
+            "event_id_sha256s": [str(i) * 64 for i in range(6)],
+            "event_sequence": 7,
+            "receipts": {
+                label: {key: row["native"][key] for key in wire.release._RECEIPT}
+                for label, row in evidence.items()
+            },
+        }
+        providers = ["3" * 64, ("7" if mode == "result-mismatch" else "6") * 64]
+        packet = wire.release._encode(
+            wire.release._RELEASE,
+            {"binding": scope._wire(), "release": projection, "providers": providers},
+        )
+        with child._use():
+            wire.release._write_one(child._sock, packet, child._current)
+    if mode == "result-history-only":
+        return
+    if mode in (
+        "result-brave", "result-firefox", "result-no-history", "result-mismatch",
+        "result-already-reaped", "result-nonzero",
+    ):
+        result.publish(browser=browser, evidence=evidence)
+        return
+
+    record = wire._result_record(scope, role, browser, result._case_sha256, evidence)
+    if mode == "result-wrong-role":
+        record["role"] = "repeat"
+    elif mode == "result-wrong-browser":
+        record["browser"] = "brave"
+    elif mode == "result-wrong-case":
+        record["case_sha256"] = "d" * 64
+    elif mode == "result-wrong-source":
+        record["binding"][0] = "d" * 64
+    elif mode == "result-wrong-root":
+        evidence["primary"]["native"]["root_sha256"] = "d" * 64
+    elif mode == "result-absent-field":
+        del evidence["primary"]["checks"]["native_inbox_empty"]
+    elif mode == "result-extra-field":
+        evidence["primary"]["views"] = "unexpected"
+    elif mode == "result-boolean-count":
+        evidence["primary"]["provider_requests"] = True
+    packet = wire.release._encode(wire._RESULT, record)
+    sock = result._sock
+    if mode == "result-foreign-pid":
+        sender = os.fork()
+        if sender == 0:
+            sock.send(packet)
+            os._exit(0)
+        assert os.waitpid(sender, 0) == (sender, 0)
+    elif mode == "result-rights":
+        sock.sendmsg([packet], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("=i", 0))])
+    else:
+        sock.send(packet.ljust(wire.release._LIMIT + 1, b"x") if mode == "result-oversize" else packet)
+        if mode == "result-trailing":
+            sock.send(packet)
+        elif mode == "result-empty-packet":
+            sock.send(b"")
+    sock.shutdown(socket.SHUT_WR)
 """
 
 
@@ -482,6 +687,43 @@ class InstalledForegroundTests(unittest.TestCase):
             self.run_process("controls-case-empty"), (b"1\n", False, False)
         )
 
+    def test_exact_owner_results_arrive_for_brave_primary_repeat_and_firefox(self):
+        for browser in ("brave", "firefox"):
+            with self.subTest(browser=browser):
+                self.assertEqual(
+                    self.run_process(f"result-{browser}"), (b"collected\n", True)
+                )
+
+    def test_owner_result_and_independent_history_are_required(self):
+        for reason in ("history-only", "no-history", "mismatch"):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    self.run_process(f"result-{reason}"), (b"refused\n", True)
+                )
+
+    def test_owner_result_refuses_unbound_incomplete_or_unclean_evidence(self):
+        for reason in (
+            "wrong-role",
+            "wrong-browser",
+            "wrong-case",
+            "wrong-source",
+            "wrong-root",
+            "absent-field",
+            "extra-field",
+            "boolean-count",
+            "foreign-pid",
+            "rights",
+            "oversize",
+            "trailing",
+            "empty-packet",
+            "already-reaped",
+            "nonzero",
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    self.run_process(f"result-{reason}"), (b"refused\n", True)
+                )
+
     def test_archive_only_v2_console_does_not_require_a_send_loan(self):
         self.assertEqual(self.run_process("archive-case"), (b"17\n", True))
 
@@ -493,6 +735,7 @@ class InstalledForegroundTests(unittest.TestCase):
             "unknown-role",
             "expired",
             "trailing",
+            "legacy-resultless",
         ):
             with self.subTest(reason=reason):
                 self.assertEqual(

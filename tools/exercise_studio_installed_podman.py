@@ -106,7 +106,7 @@ PIN_SIZE = 196
 PLAN_SIZE = struct.calcsize("!BQ32s")
 CASE_MAX = 16384
 CRED_SIZE = struct.calcsize("=iII")
-LOAN_SIZE = struct.calcsize("=3i")
+LOAN_SIZE = struct.calcsize("=4i")
 
 def require(ok):
     if not ok:
@@ -184,7 +184,7 @@ def bootstrap(loans):
         require(wire.send(b"OSFR") == 4)
         data, controls = packet(wire, loans)
         require(controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
-                and re.fullmatch(rb"OSF[12][a-f0-9]{192}", data[:PIN_SIZE]))
+                and re.fullmatch(rb"OSF[13][a-f0-9]{192}", data[:PIN_SIZE]))
         frame = data[PIN_SIZE:PIN_SIZE + PLAN_SIZE]
         case_plan = data[PIN_SIZE + PLAN_SIZE:]
         if data[:4] == b"OSF1":
@@ -193,7 +193,7 @@ def bootstrap(loans):
             require(len(frame) == PLAN_SIZE)
             role, expires, _ = struct.unpack("!BQ32s", frame)
             now = monotonic_ns()
-            require(role in (1, 2) and len(loans) == (3 if role == 1 else 2)
+            require(role in (1, 2) and len(loans) == (4 if role == 1 else 3)
                     and now < expires <= now + 600_000_000_000)
             verify_loans(loans, wire, credentials)
         count = len(loans)
@@ -895,8 +895,8 @@ class InstalledForeground:
     """Hold the exact direct Popen and its private PTY, even on refusal.
 
     The gated caller owns the PTY and exclusive waits from spawn through real
-    shutdown. Admission loans one descriptor, consumed before installed code
-    loads. It is not a readiness acknowledgement or an exit measurement.
+    shutdown. The bootstrap permission is consumed before installed code
+    loads; it may carry the fixed descriptor plan for a Send owner.
     """
 
     def __init__(self, handoff, workspace, root, *, controls=None, case_plan=b""):
@@ -935,7 +935,13 @@ class InstalledForeground:
             control_module = loader.load(_FOREGROUND_CONTROLS)
             require(type(controls) is control_module.ParentForegroundControls)
             require(len(case_plan) <= control_module._CASE_MAX)
-            controls.reserve(args.expect_commit, handoff.receipt_sha, workspace, root)
+            controls.reserve(
+                args.expect_commit,
+                handoff.receipt_sha,
+                workspace,
+                root,
+                case_plan=case_plan,
+            )
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         master = None
         try:
@@ -1047,8 +1053,9 @@ class InstalledSendCase:
     owns each returned PTY and exact child, including refused grants and
     uncertain shutdown. It drives individual Send slots through
     ``foreground._controls.attempts`` and provides the independent graphical
-    and terminal evidence. ``collect_primary`` owns the Brave primary's reap;
-    no caller may wait on or poll that Popen before collection.
+    and terminal evidence. ``collect_primary`` and ``collect_repeat`` return
+    only finalized native/provider fields by Send slot. Each takes custody of
+    the exact reap; no caller may wait on or poll those Popen objects first.
     """
 
     def __init__(self, handoff, staged, *, browser, container_id, artifacts, deadline):
@@ -1100,7 +1107,7 @@ class InstalledSendCase:
     def _spawn(self, role):
         self._fixture.verify_stage(self._staged, self._binding, deadline=self._deadline)
         controls = self._plans[role] = self._control_module.ParentForegroundControls(
-            role, self._relay, deadline=self._deadline
+            role, self._relay, browser=self._browser, deadline=self._deadline
         )
         return InstalledForeground(
             self._handoff,
@@ -1116,11 +1123,12 @@ class InstalledSendCase:
         return self.primary
 
     def collect_primary(self):
-        require(self._browser == "brave")
+        """Return primary evidence; only Brave can then start a repeat."""
         self._advance("primary", "spent")
-        plan = self._plans["primary"]
-        self._relay.collect(plan.held, chat=plan.attempts[0], original=plan.attempts[1])
-        self._phase = "collected"
+        evidence = self._plans["primary"]._collect_result()
+        if self._browser == "brave":
+            self._phase = "collected"
+        return evidence
 
     def spawn_repeat(self):
         self._advance("collected", "repeat")
@@ -1130,6 +1138,12 @@ class InstalledSendCase:
     def deliver_repeat(self):
         self._advance("repeat", "spent")
         self._relay.deliver(self._plans["repeat"].held)
+        self._phase = "delivered"
+
+    def collect_repeat(self):
+        """Return evidence from the exact repeat after delivering prior history."""
+        self._advance("delivered", "spent")
+        return self._plans["repeat"]._collect_result()
 
     def __enter__(self):
         return self
@@ -1220,7 +1234,8 @@ def _installed_child(
                 admission=receipt_sha,
                 workspace=arguments[3],
                 root=arguments[5],
-            ) as controls:
+                case_plan=case_plan,
+            ) as (controls, result):
                 case_module = load(_FOREGROUND_CASE)
                 observation = case_module.observe_console(
                     handoff,
@@ -1228,6 +1243,7 @@ def _installed_child(
                     case_plan,
                     workspace=arguments[3],
                     root=arguments[5],
+                    result=result,
                 )
                 _console(
                     args.oc_box,
