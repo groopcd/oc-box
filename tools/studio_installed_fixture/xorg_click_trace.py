@@ -144,6 +144,50 @@ def _sample_recipient(control, target, xres_opcode, deadline):
     return x, y
 
 
+def _device_attachment(control, xi_opcode, device, use, name, deadline):
+    category = "xorg-trace-device-unverified"
+    # XIQueryDevice names one device, not the seat's full device inventory.
+    # Retain only its attachment. Skip the bounded capability payload.
+    request = pack("<BBHH2x", xi_opcode, 48, 2, device)
+    reply = control.exchange(request, deadline).reply
+    _require(
+        44 <= len(reply) <= 8192
+        and reply[:2] == b"\x01\x30"
+        and 32 + 4 * unpack_from("<I", reply, 4)[0] == len(reply)
+        and unpack_from("<H", reply, 8) == (1,),
+        category,
+    )
+    ident, role, attachment, classes, size, enabled = unpack_from("<HHHHHB", reply, 32)
+    _require(
+        (ident, role, size, enabled) == (device, use, len(name), 1)
+        and reply[44 : 44 + size] == name
+        and 0 < classes <= 64
+        and 1 < attachment != device,
+        category,
+    )
+    offset = 44 + ((size + 3) & ~3)
+    for _ in range(classes):
+        _require(offset + 8 <= len(reply), category)
+        length = 4 * unpack_from("<H", reply, offset + 2)[0]
+        _require(8 <= length <= len(reply) - offset, category)
+        offset += length
+    _require(offset == len(reply), category)
+    return attachment
+
+
+def _check_devices(control, xi_opcode, device, source, deadline):
+    paired_keyboard = _device_attachment(
+        control, xi_opcode, device, 1, b"Virtual core pointer", deadline
+    )
+    attached_master = _device_attachment(
+        control, xi_opcode, source, 3, b"Virtual core XTEST pointer", deadline
+    )
+    _require(
+        paired_keyboard != source and attached_master == device,
+        "xorg-trace-device-unverified",
+    )
+
+
 class ClickObservation:
     """One trusted caller span around its independently authorized dispatch."""
 
@@ -227,8 +271,9 @@ def collect_output_click(
 
     Keep the existing browser, document, XID lifetime, role and dispatch
     guards in the exercise; matching samples do not exclude an away-and-back
-    change. ``device`` and ``source`` are the independently checked XI2
-    master pointer and its XTEST slave on this server. The strict profile
+    change. ``device`` and ``source`` are the independently selected XI2
+    master pointer and its XTEST slave on this server. Check their native
+    device relationships before and after the action. The strict profile
     requires an integral XI2 point. ``arm_probe(plan)``
     is the trace role's context manager, returning a callable only once
     positively armed. On all exits, that context must disable and close the
@@ -268,6 +313,7 @@ def collect_output_click(
             len(xi_version) == 32 and unpack_from("<HH", xi_version, 8) == (2, 0),
             "xorg-trace-xi2-unverified",
         )
+        _check_devices(control, xi_opcode, device, source, deadline)
         point = _sample_recipient(control, target, xres_opcode, deadline)
         nonce = token_bytes(16)
         config = _CONFIG.pack(
@@ -291,6 +337,7 @@ def collect_output_click(
                 _sample_recipient(control, target, xres_opcode, deadline) == point,
                 "xorg-trace-recipient-changed",
             )
+            _check_devices(control, xi_opcode, device, source, deadline)
             yield observation
             _require(
                 observation._end is not None
@@ -302,6 +349,7 @@ def collect_output_click(
                 _sample_recipient(control, target, xres_opcode, deadline) == point,
                 "xorg-trace-recipient-changed",
             )
+            _check_devices(control, xi_opcode, device, source, deadline)
         snapshot = take_snapshot()
         server.current()
         collect._remaining(deadline)

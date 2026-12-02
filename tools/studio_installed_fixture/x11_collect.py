@@ -8,6 +8,7 @@ target, browser trust, native work, or transcript content.
 
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,10 @@ from .x11_delivery import _require
 _SYSTEM_BUS = Path("/run/dbus/system_bus_socket")
 _X_SOCKETS = Path("/tmp/.X11-unix")
 _XORG = (Path("/usr/lib/xorg/Xorg"), Path("/usr/libexec/Xorg"))
+_GDM_XSESSION = Path("/usr/libexec/gdm-x-session")
+_GDM_XSESSION_SHA256 = (
+    "6b4814b786762d4311072924ea65098bc07d4b62145d242924bf59fd1fcafc68"
+)
 _LOGIN = "org.freedesktop.login1"
 _MANAGER = "/org/freedesktop/login1"
 _AUTH = b"MIT-MAGIC-COOKIE-1"
@@ -118,10 +123,8 @@ def _login_session(session, display, deadline, *, server_pid=None):
     return path, vt, stock_window._file_stamp(initial)
 
 
-def _cookie(data, host, display):
-    """Read only one exact FamilyLocal Xauthority cookie; never use Wild."""
+def _authority_records(data):
     category = "x11-authority-unverified"
-    candidates = []
     offset = 0
     while offset < len(data):
         _require(len(data) - offset >= 2, category)
@@ -135,7 +138,14 @@ def _cookie(data, host, display):
             _require(size <= len(data) - offset, category)
             fields.append(data[offset : offset + size])
             offset += size
-        address, number, scheme, secret = fields
+        yield family, *fields
+
+
+def _cookie(data, host, display):
+    """Read only one exact FamilyLocal Xauthority cookie; never use Wild."""
+    category = "x11-authority-unverified"
+    candidates = []
+    for family, address, number, scheme, secret in _authority_records(data):
         if scheme == _AUTH and number in (b"", display):
             _require(family != 65535, category)
             if family == 256 and address == host and number == display:
@@ -145,7 +155,111 @@ def _cookie(data, host, display):
     return candidates[0]
 
 
-def _authority(files, path, number):
+def _gdm_cookie(data, host):
+    """Stock GDM writes its local cookie before Xorg allocates the display."""
+    records = tuple(_authority_records(data))
+    category = "x11-authority-unverified"
+    _require(len(records) == 2, category)
+    local, duplicate = records
+    _require(
+        local[:4] == (256, host, b"", _AUTH)
+        and len(local[4]) == 16
+        and duplicate == (65535, *local[1:]),
+        category,
+    )
+    return local[4]  # The redundant FamilyWild record is never selected.
+
+
+def _bounded_proc(path):
+    with path.open("rb") as stream:
+        raw = stream.read(4097)
+    _require(0 < len(raw) <= 4096, "x11-gdm-owner-unverified")
+    return raw
+
+
+def _gdm_parent(server):
+    parents = re.findall(
+        rb"^PPid:\t([1-9][0-9]{0,9})$", _bounded_proc(server.proc / "status"), re.M
+    )
+    _require(
+        len(parents) == 1 and 1 < int(parents[0]) < 2**31, "x11-gdm-owner-unverified"
+    )
+    return int(parents[0])
+
+
+def _pin_gdm_authority(files, server, path, vt, deadline):
+    """Bind the unnumbered format to the signed local GDM-launched Xorg."""
+    from . import xorg_click_trace
+
+    category = "x11-gdm-owner-unverified"
+    _require(re.fullmatch(rb"u (?:[1-9]|[1-5][0-9]|6[0-3])", vt), category)
+    server.current()
+    xorg_click_trace._stock_elf(server.exe)
+    parent = _gdm_parent(server)
+    proc = Path("/proc") / str(parent)
+    pidfd = os.pidfd_open(parent)
+    files.callback(os.close, pidfd)
+    watch = select.poll()
+    watch.register(pidfd, select.POLLIN)
+    stock_window._safe_system_file(_GDM_XSESSION)
+    binary = os.open(
+        _GDM_XSESSION, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    )
+    files.callback(os.close, binary)
+    before = os.fstat(binary)
+    stamp = stock_window._file_stamp(before)
+    _require(stat.S_ISREG(before.st_mode) and 4 <= before.st_size <= 1024**2, category)
+    raw = os.read(binary, before.st_size + 1)
+    _require(
+        len(raw) == before.st_size
+        and raw.startswith(b"\x7fELF")
+        and sha256(raw).hexdigest() == _GDM_XSESSION_SHA256,
+        category,
+    )
+    expected = (
+        b"vt" + vt[2:],
+        b"-displayfd",
+        b"3",
+        b"-auth",
+        os.fsencode(path),
+        b"-nolisten",
+        b"tcp",
+        b"-background",
+        b"none",
+        b"-noreset",
+        b"-keeptty",
+        b"-novtswitch",
+        b"-verbose",
+        b"3",
+        b"",
+    )
+
+    def check(until):
+        _remaining(until)
+        server.current()
+        argv = tuple(_bounded_proc(server.proc / "cmdline").split(b"\0"))
+        _require(
+            not watch.poll(0)
+            and _gdm_parent(server) == parent
+            and proc.stat().st_uid == server.peer[1]
+            and (proc / "exe").readlink() == _GDM_XSESSION
+            and _stamp(_GDM_XSESSION)
+            == stock_window._file_stamp((proc / "exe").stat())
+            == stock_window._file_stamp(os.fstat(binary))
+            == stamp
+            and argv[0] in (b"/usr/bin/Xorg", os.fsencode(server.executable))
+            and argv[1:] == expected
+            and not watch.poll(0),
+            category,
+        )
+        server.current()
+        _remaining(until)
+
+    check(deadline)
+    return check
+
+
+def _authority(files, path, number, *, server, vt, deadline):
     category = "x11-authority-unverified"
     _require(stock_browser._private_member(path, stat.S_ISREG), category)
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -167,8 +281,26 @@ def _authority(files, path, number):
         and _stamp(path) == stock_window._file_stamp(os.fstat(fd)) == identity,
         category,
     )
-    secret = _cookie(data, os.fsencode(socket.gethostname()), number.encode("ascii"))
-    return secret, (path, fd, identity)
+    host = os.fsencode(socket.gethostname())
+    gdm = None
+    if path == Path(f"/run/user/{os.getuid()}/gdm/Xauthority"):
+        gdm = _pin_gdm_authority(files, server, path, vt, deadline)
+        secret = _gdm_cookie(data, host)
+    else:
+        secret = _cookie(data, host, number.encode("ascii"))
+    authority = path, fd, identity, gdm
+    _authority_current(authority, deadline)
+    return secret, authority
+
+
+def _authority_current(authority, deadline):
+    path, fd, stamp, gdm = authority
+    if gdm is not None:
+        gdm(deadline)
+    _require(
+        _stamp(path) == stock_window._file_stamp(os.fstat(fd)) == stamp,
+        "x11-authority-unverified",
+    )
 
 
 def _peer(connection):
@@ -556,7 +688,14 @@ def collect_click(browser, binding, *, session, window, point, deadline):
                 "x11-desktop-profile-changed",
             )
             server.current()
-            cookie, authority = _authority(files, Path(auth), display[1:])
+            cookie, authority = _authority(
+                files,
+                Path(auth),
+                display[1:],
+                server=server,
+                vt=session_stamp[1],
+                deadline=deadline,
+            )
             control = _Wire(raw_control, cookie, deadline)
             data = _Wire(raw_data, cookie, deadline)
             del cookie
@@ -621,12 +760,9 @@ def collect_click(browser, binding, *, session, window, point, deadline):
             control.quiet(wire_deadline)
             pair = verifier.finish()
             server.current()
-            auth_path, fd, stamp = authority
+            _authority_current(authority, deadline)
             _require(
-                _stamp(auth_path) == stock_window._file_stamp(os.fstat(fd)) == stamp
-                and _login_session(
-                    session, display, deadline, server_pid=server.peer[0]
-                )
+                _login_session(session, display, deadline, server_pid=server.peer[0])
                 == session_stamp,
                 "x11-desktop-profile-changed",
             )

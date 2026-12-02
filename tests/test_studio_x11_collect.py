@@ -123,6 +123,30 @@ class WireTests(unittest.TestCase):
             ):
                 collect._cookie(data, host, b"0")
 
+    def test_exact_gdm_cookie_uses_local_entry_and_requires_its_duplicate(self):
+        host = socket.gethostname().encode()
+        local = _auth(number=b"")
+        duplicate = _auth(family=65535, number=b"")
+        self.assertEqual(collect._gdm_cookie(local + duplicate, host), _COOKIE)
+        for data in (
+            local,
+            duplicate,
+            duplicate + local,
+            local + duplicate + local,
+            local + _auth(family=65535, number=b"", cookie=b"different-cookie"),
+            local + _auth(family=65535, number=b"", host=host + b".foreign"),
+            _auth() + duplicate,
+            local + duplicate[:-1],
+        ):
+            with self.assertRaisesRegex(
+                delivery.DeliveryUnverified, "authority-unverified"
+            ):
+                collect._gdm_cookie(data, host)
+        with self.assertRaisesRegex(
+            delivery.DeliveryUnverified, "authority-unverified"
+        ):
+            collect._cookie(local + duplicate, host, b"0")
+
     @unittest.skipUnless(
         os.getuid() != 0 and hasattr(os, "pidfd_open"),
         "unprivileged Linux pidfd required",
