@@ -67,6 +67,13 @@ class FixtureFiles(unittest.TestCase):
             )
             self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o400)
             self.assertTrue(os.path.samestat(self.file.stat(), os.fstat(staged._fd)))
+            self.assertEqual(
+                staged._stamp[-1], profile.startup_inputs._SEND_PROFILE_SHA256
+            )
+            self.assertEqual(
+                (profile._ROOT, profile._PROVIDER, profile._MODEL),
+                profile.startup_inputs._SEND_REVIEW,
+            )
             with self.assertRaises(profile.ProviderEvidenceRefused), self.stage():
                 self.fail("overwrote a selected profile")
         self.assertFalse(staged._open)

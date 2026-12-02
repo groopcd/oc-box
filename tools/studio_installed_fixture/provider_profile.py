@@ -21,6 +21,7 @@ from oc_box import web_studio_guest_passive_stop as passive
 from oc_box import web_studio_guest_prepared_profile as prepared
 from oc_box import web_studio_guest_prepared_supervisor as supervisor
 from oc_box import web_studio_guest_prepared_work as work
+from oc_box import web_studio_guest_startup_inputs as startup_inputs
 from oc_box.file_preview_io import _procfs
 from oc_box.web_manager_foreground import _ForegroundLaunch
 from oc_box.web_manager_native_pair import OriginalPairTransport
@@ -354,23 +355,10 @@ def _no_stored_overrides(pins, deadline):
         db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
-        for table, columns in (("credential", 9), ("kv", 4)):
-            _require(
-                db.execute("PRAGMA main.table_list('" + table + "')").fetchall()
-                == [("main", table, "table", columns, 0, 0)]
-            )
-        _require(
-            db.execute("SELECT 1 FROM main.credential NOT INDEXED LIMIT 1").fetchone()
-            is None
-        )
-        _require(
-            db.execute(
-                "SELECT 1 FROM main.kv NOT INDEXED WHERE typeof(key) != 'text'"
-                " OR key GLOB 'wellknown:*'"
-                " OR key GLOB 'models-dev:*' LIMIT 1"
-            ).fetchone()
-            is None
-        )
+        try:
+            startup_inputs._no_stored_provider_overrides(db)
+        except startup_inputs.StartupInputsRefusal:
+            raise ProviderEvidenceRefused(_PROFILE) from None
     pins.check(deadline)
 
 

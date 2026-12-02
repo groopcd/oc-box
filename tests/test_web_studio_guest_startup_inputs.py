@@ -1,9 +1,12 @@
 """Synthetic, no-spawn checks for the prepared guest's named startup inputs."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import replace
+from hashlib import sha256
+import json
 import os
 import select
+import sqlite3
 from time import monotonic
 import unittest
 from unittest.mock import patch
@@ -12,40 +15,65 @@ from oc_box import private_memory
 from oc_box import web_studio_guest_prepared_profile as prepared
 from oc_box import web_studio_guest_prepared_supervisor as supervisor
 from oc_box import web_studio_guest_startup_inputs as inputs
+from test_web_studio_guest_prepared_work import KV_SCHEMA, _session_table
 from test_web_studio_guest_static_config import GuestStaticConfigFixture
+from tools.studio_installed_fixture import provider_profile as provider
 
 
 _PASSWORD = "a" * 42 + "A"
 _INERT = b'{"automations":false,"plugins":[],"mcp":{"servers":{}},"warming":false}'
+_STAGED_REVIEW = prepared.NativeSendReview(
+    provider._ROOT, provider._PROVIDER, provider._MODEL
+)
+_EXECUTABLE = b"synthetic sealed descriptor; never executed"
+_CREDENTIAL_SCHEMA = """CREATE TABLE credential (
+ id TEXT PRIMARY KEY, label TEXT NOT NULL, integration_id TEXT, value TEXT NOT NULL,
+ connector_id TEXT, method_id TEXT, active INTEGER,
+ time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"""
 
 
 class GuestStartupInputsTests(GuestStaticConfigFixture, unittest.TestCase):
     @staticmethod
-    def _executable(stack, *, sealed=True):
+    def _executable(stack, *, sealed=True, content=_EXECUTABLE):
         # Prove binding to the same descriptor metadata and seals. No native
         # binary is loaded or executed by this fixture.
         fd = os.memfd_create(
             "oc-box-resident-native", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
         )
         stack.callback(os.close, fd)
+        os.write(fd, content)
         os.fchmod(fd, 0o500)
         if sealed:
             private_memory.seal(fd)
         return fd
 
     @contextmanager
-    def startup(self, cwd="/work/project", *, profile=_INERT, optional_roots=True):
+    def startup(
+        self,
+        cwd="/work/project",
+        *,
+        profile=_INERT,
+        optional_roots=True,
+        review=None,
+        store_setup=None,
+        executable=_EXECUTABLE,
+    ):
         def populate(root, home, _project):
             (root / "etc").mkdir()
             if optional_roots:
                 (home / ".local/state/opencode/pty").mkdir(parents=True)
                 (home / ".cache/opencode/bin").mkdir(parents=True)
+            if store_setup is not None:
+                (home / ".config/opencode" / prepared._PROFILE).chmod(0o400)
+                store_setup(stack, home / ".local/share/opencode", cwd)
 
-        with (
-            self.owner(cwd, profile=profile, populate=populate) as owner,
-            ExitStack() as stack,
-        ):
-            owner.native = self._executable(stack)
+        with ExitStack() as stack:
+            owner = stack.enter_context(
+                self.owner(cwd, profile=profile, populate=populate)
+            )
+            if review is not None:
+                owner._scope = replace(owner._scope, native_send_review=review)
+            owner.native = self._executable(stack, content=executable)
             owner._startup_sqlite = prepared._snapshot_sqlite(
                 owner.profile, self.deadline
             )
@@ -79,8 +107,158 @@ class GuestStartupInputsTests(GuestStaticConfigFixture, unittest.TestCase):
             stack.enter_context(patch.object(os, "getcwd", return_value=cwd))
             yield owner, env
 
-    def pin(self, owner, env):
-        return inputs.pin_startup_inputs(owner, env=env, deadline=self.deadline)
+    def pin(self, owner, env, *, staged_send=False):
+        return inputs.pin_startup_inputs(
+            owner, env=env, deadline=self.deadline, staged_send=staged_send
+        )
+
+    @contextmanager
+    def send_startup(
+        self,
+        *,
+        profile=provider._CONFIG_BYTES,
+        review=_STAGED_REVIEW,
+        executable=_EXECUTABLE,
+        change=None,
+        corrupt_wal=False,
+    ):
+        def setup(stack, store, cwd):
+            main, wal, _ = (store / name for name in prepared._SQLITE)
+            main.unlink()
+            db = stack.enter_context(closing(sqlite3.connect(main)))
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            for schema in (_CREDENTIAL_SCHEMA, KV_SCHEMA, _session_table()):
+                db.execute(schema)
+            db.execute(
+                "INSERT INTO session_v2 (id, directory, agent, model) VALUES (?, ?, ?, ?)",
+                (provider._ROOT, cwd, "build", json.dumps(provider._MODEL_REF)),
+            )
+            db.commit()
+            self.assertEqual(
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0)
+            )
+            checkpoint = main.read_bytes()
+            db.execute("INSERT INTO kv VALUES ('fixture:idle', '{}', 0, 0)")
+            if change is not None:
+                db.execute(change)
+            db.commit()
+            self.assertEqual(main.read_bytes(), checkpoint)
+            self.assertGreater(wal.stat().st_size, 0)
+            if corrupt_wal:
+                data = wal.read_bytes()
+                wal.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+
+        # Substitute only the expected executable digest. The real check reads
+        # and verifies the sealed fd; profile bytes and review are not patched.
+        digest = sha256(_EXECUTABLE).hexdigest()
+        with (
+            patch.object(inputs, "_SEND_NATIVE_SHA256", digest),
+            patch.object(inputs.resident, "_SHA256", digest),
+            self.startup(
+                profile=profile,
+                review=review,
+                store_setup=setup,
+                executable=executable,
+            ) as staged,
+        ):
+            yield staged
+
+    def test_exact_staged_send_inputs_recheck_without_native_or_source_writes(self):
+        with self.send_startup() as (owner, env):
+            store = self.home / ".local/share/opencode"
+            files = [store / name for name in prepared._SQLITE]
+            before = [path.stat() for path in files]
+            original_connect = sqlite3.connect
+            with (
+                patch.object(sqlite3, "connect", wraps=original_connect) as connect,
+                patch.object(prepared, "_read", side_effect=AssertionError),
+                patch.object(owner.authority, "_ask", side_effect=AssertionError),
+            ):
+                with self.assertRaises(inputs.StartupInputsRefusal):
+                    with self.pin(owner, env):
+                        self.fail("The inert observer accepted a staged Send profile.")
+                with self.pin(owner, env, staged_send=True) as observation:
+                    observation.check_before_spawn(env=env, deadline=self.deadline)
+            self.assertEqual(
+                [call.args for call in connect.call_args_list], [(":memory:",)] * 2
+            )
+            after = [path.stat() for path in files]
+            self.assertEqual(after, before)
+            self.assertEqual(
+                [item.st_atime_ns for item in after],
+                [item.st_atime_ns for item in before],
+            )
+            self.assertFalse(select.select([self.host_in], [], [], 0)[0])
+
+    def test_staged_send_refuses_changed_profile_review_or_sealed_image(self):
+        for change in (
+            {"profile": provider._CONFIG_BYTES + b"\n"},
+            {"profile": provider._CONFIG_BYTES.replace(b":38971", b":38972")},
+            {
+                "profile": provider._CONFIG_BYTES.replace(
+                    b"openai-compatible", b"openai"
+                )
+            },
+            {"review": None},
+            {"review": replace(_STAGED_REVIEW, root="ses_another_root")},
+            {"review": replace(_STAGED_REVIEW, model_id="other")},
+            {"executable": b"different contents in a correctly sealed memfd"},
+        ):
+            with (
+                self.subTest(change=change),
+                self.send_startup(**change) as (owner, env),
+            ):
+                with self.assertRaisesRegex(
+                    inputs.StartupInputsRefusal, "^The existing Studio"
+                ):
+                    with self.pin(owner, env, staged_send=True):
+                        self.fail("Accepted an unreviewed staged Send input.")
+
+    def test_staged_send_uses_committed_wal_for_root_credentials_and_cache(self):
+        for label, change in (
+            (
+                "credential",
+                "INSERT INTO credential VALUES ('hidden', '', NULL, '', NULL, NULL, 0, 0, 0)",
+            ),
+            ("catalog", "INSERT INTO kv VALUES ('models-dev:v3:catalog', '{}', 0, 0)"),
+            ("well-known", "INSERT INTO kv VALUES ('wellknown:sources', '{}', 0, 0)"),
+            ("unknown key", "INSERT INTO kv VALUES (X'01', '{}', 0, 0)"),
+            ("child", "UPDATE session_v2 SET parent_id = 'ses_parent'"),
+            ("location", "UPDATE session_v2 SET directory = '/foreign'"),
+            (
+                "model",
+                "UPDATE session_v2 SET model = json_set(model, '$.variant', 'other')",
+            ),
+            ("malformed model", "UPDATE session_v2 SET model = 'not-json'"),
+        ):
+            with (
+                self.subTest(label=label),
+                self.send_startup(change=change) as (owner, env),
+                self.assertRaises(inputs.StartupInputsRefusal),
+                self.pin(owner, env, staged_send=True),
+            ):
+                self.fail("Accepted an unqualified committed WAL projection.")
+
+        with (
+            self.send_startup(corrupt_wal=True) as (owner, env),
+            self.assertRaises(inputs.StartupInputsRefusal),
+            self.pin(owner, env, staged_send=True),
+        ):
+            self.fail("Fell back to the checkpoint after a bad WAL.")
+
+    def test_staged_send_refuses_a_mismatched_spawn_snapshot_on_the_same_pins(self):
+        with self.send_startup() as (owner, env):
+            proof = owner._startup_sqlite
+            owner._startup_sqlite = replace(
+                proof, digests=(proof.digests[0], b"x" * 32, proof.digests[2])
+            )
+            with (
+                patch.object(sqlite3, "connect", side_effect=AssertionError),
+                self.assertRaises(inputs.StartupInputsRefusal),
+                self.pin(owner, env, staged_send=True),
+            ):
+                self.fail("Projected bytes from a different spawn snapshot.")
 
     def test_inert_profile_rechecks_original_nested_roots_and_does_not_change_files(
         self,
