@@ -41,8 +41,11 @@ _SAMPLE_INTERVAL = 1.0
 _DISCOVERY_INTERVAL = 10.0
 _IDLE_SECONDS = 30.0
 _DISCOVERY_SECONDS = 8.0
+# Give two warm local info reads most of one second, reserving the rest for
+# transport cleanup and acknowledgment. Only a failed launch needs a reap wait.
 _START_SECONDS = 1.0
-_REAP_SECONDS = 1.0
+_REAP_SECONDS = 0.25
+_RETRY_DELAYS = (1.0, 2.0, 4.0)
 _BATCH = 16
 _SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 _ENV_KEYS = frozenset(
@@ -92,6 +95,10 @@ _INSPECT = ("container", "inspect", "--format", _INSPECT_FORMAT, "--")
 
 class _Unavailable(ValueError):
     """The observer cannot verify its local scope."""
+
+
+class _RetryInventory(RuntimeError):
+    """A bounded native command failed without losing its pinned binding."""
 
 
 def _require(condition):
@@ -155,6 +162,9 @@ def _open_lock(root):
 
 def _spawn(root, lock, executable, environment):
     read_end, ready = os.pipe2(os.O_CLOEXEC)
+    started = time.monotonic()
+    deadline = started + _START_SECONDS
+    binding_deadline = int((started + _START_SECONDS * 0.8) * 1_000_000_000)
     process = None
     accepted = False
     try:
@@ -170,6 +180,7 @@ def _spawn(root, lock, executable, environment):
                     str(executable),
                     str(lock),
                     str(ready),
+                    str(binding_deadline),
                 ),
                 cwd="/",
                 env=environment,
@@ -184,7 +195,8 @@ def _spawn(root, lock, executable, environment):
         # poll also handles high fd numbers in a launcher with many clients.
         poll = select.poll()
         poll.register(read_end, select.POLLIN)
-        readable = bool(poll.poll(round(_START_SECONDS * 1000)))
+        remaining = max(0, int((deadline - time.monotonic()) * 1000))
+        readable = bool(poll.poll(remaining))
         _check_lock(root, lock)
         accepted = readable and os.read(read_end, 1) == b"1"
         return accepted
@@ -215,7 +227,7 @@ def ensure(box, workspace_path):
     """Start or reuse one observer for this launch's existing state root.
 
     Called after a normal owning launch verifies the running workspace. True
-    means an observer already holds the scope or accepted the detached launch.
+    means another launch holds the scope lock or this observer verified its engine.
     False is a best-effort observation refusal, independent of lifecycle.
     """
     try:
@@ -265,24 +277,37 @@ class _Engine:
         self.check(deadline)
 
     def _query(self, argv, deadline, limit):
-        for pin in (self.binary, *self.roots):
+        policy = workspace_podman
+        pins = (self.binary, *self.roots)
+        for pin in pins:
             pin.recheck()
-        code, raw = workspace_podman._capture_pinned(
-            self.binary,
-            ("--remote=false", *argv),
-            self.environment,
-            deadline,
-            limit,
-            command_seconds=3,
-            detach_terminal=True,
-        )
-        for pin in (self.binary, *self.roots):
-            pin.recheck()
-        return code, raw
+        try:
+            code, raw = policy._capture_pinned(
+                self.binary,
+                ("--remote=false", *argv),
+                self.environment,
+                deadline,
+                limit,
+                command_seconds=3,
+                detach_terminal=True,
+            )
+        except policy.InventoryError as error:
+            if error.reason == "engine-timeout":
+                raise _RetryInventory() from None
+            raise
+        finally:
+            # A timeout must not conceal a changed executable or store. The
+            # transport's unreaped-child and output-limit refusals stay hard.
+            for pin in pins:
+                pin.recheck()
+        if code:
+            # Includes a container disappearing between ps and inspect. A
+            # native failure is not an authoritative empty snapshot.
+            raise _RetryInventory()
+        return raw
 
     def profile(self, deadline):
-        code, data = self._query(_INFO, deadline, 256 * 1024)
-        _require(code == 0)
+        data = self._query(_INFO, deadline, 256 * 1024)
         value = workspace_podman._json(data)
         host, store = value["host"], value["store"]
         _require(
@@ -305,10 +330,10 @@ class _Engine:
             and all(registry._WORKSPACE_CONTAINER.fullmatch(name) for name in names)
         )
         suffixes = "|".join(name.removeprefix("oc-box-") for name in sorted(names))
-        code, data = self._query(
+        data = self._query(
             (*_PS, "--filter", f"name=^oc-box-({suffixes})$"), deadline, 32 * 1024
         )
-        _require(code == 0 and (not data or data.endswith(b"\n")))
+        _require(not data or data.endswith(b"\n"))
         found, ids = {}, set()
         for row in data.decode("ascii").splitlines():
             container, name = row.split(" ")
@@ -327,11 +352,7 @@ class _Engine:
             0 < len(ids) <= _BATCH
             and all(registry._ENGINE_ID.fullmatch(ident) for ident in ids)
         )
-        code, raw = self._query((*_INSPECT, *ids), deadline, 512 * 1024)
-        if code:
-            # A container can disappear between ps and inspect. Never reuse
-            # the unconfirmed batch or fall back to looking it up by name.
-            return {}
+        raw = self._query((*_INSPECT, *ids), deadline, 512 * 1024)
         _require(raw.endswith(b"\n"))
         rows = {}
         for line in raw.splitlines():
@@ -597,31 +618,42 @@ def _observe(root, target, previous, sampler, monitor):
 
 def _run(box, root, lock, engine, sampler, monitor):
     targets, previous = (), {}
-    next_discovery, cursor, idle_since = 0.0, 0, None
+    next_discovery, cursor, failures, idle_since = 0.0, 0, 0, None
     while True:
         tick = time.monotonic()
         _check_lock(root, lock)
         if tick >= next_discovery:
-            targets = _discover(box, root, engine)
-            now = time.monotonic()
-            if targets:
-                idle_since = None
-            elif idle_since is None:
-                idle_since = now
-            elif now - idle_since >= _IDLE_SECONDS:
-                # An owning launch that saw us just before idle shutdown must
-                # not be missed. Recheck after unlocking; no publication is
-                # possible until we take the same lock again.
-                fcntl.flock(lock, fcntl.LOCK_UN)
+            try:
                 targets = _discover(box, root, engine)
-                if not targets or not _try_lock(lock):
-                    return
-                _check_lock(root, lock)
+                now = time.monotonic()
+                if (
+                    not targets
+                    and idle_since is not None
+                    and now - idle_since >= _IDLE_SECONDS
+                ):
+                    targets = _finish_idle(box, root, lock, engine)
+                    if not targets:
+                        return
+                if targets:
+                    idle_since = None
+                elif idle_since is None:
+                    idle_since = now
+            except _RetryInventory:
+                # Do not publish from an old catalog or count an unknown
+                # inventory as empty. Retry only with this same bound engine.
+                targets, previous = (), {}
                 idle_since = None
-            previous = {
-                target.generation: previous.get(target.generation) for target in targets
-            }
-            next_discovery = time.monotonic() + _DISCOVERY_INTERVAL
+                if failures >= len(_RETRY_DELAYS):
+                    return
+                next_discovery = time.monotonic() + _RETRY_DELAYS[failures]
+                failures += 1
+            else:
+                failures = 0
+                previous = {
+                    target.generation: previous.get(target.generation)
+                    for target in targets
+                }
+                next_discovery = time.monotonic() + _DISCOVERY_INTERVAL
         end = time.monotonic() + _SAMPLE_INTERVAL
         for _ in targets:
             target = targets[cursor % len(targets)]
@@ -634,45 +666,68 @@ def _run(box, root, lock, engine, sampler, monitor):
         time.sleep(max(0.0, end - time.monotonic()))
 
 
-def _main(executable, lock, ready):
+def _finish_idle(box, root, lock, engine):
+    # An owning launch that saw us just before idle shutdown must not be
+    # missed. Recheck after unlocking; only the lock owner may retry or publish.
+    fcntl.flock(lock, fcntl.LOCK_UN)
     try:
-        # Do not let a Podman subprocess inherit the observer ownership or
-        # handshake. The launcher owns the same open lock description at spawn.
-        os.set_inheritable(lock, False)
-        os.set_inheritable(ready, False)
-        uid = workspace_podman._host_uid(os.environ)
-        import oc_box as box
-        import resource_monitor
-        import resource_sampler
-
-        with ExitStack() as stack:
-            root = _pin_root(stack, os.environ["OC_BOX_STATE_HOME"], uid)
-            _require(str(box.state_root()) == root.path)
+        targets = _discover(box, root, engine)
+    except _RetryInventory:
+        if _try_lock(lock):
             _check_lock(root, lock)
-            _require(_try_lock(lock))
+            raise
+        return ()
+    if not targets or not _try_lock(lock):
+        return ()
+    _check_lock(root, lock)
+    return targets
+
+
+def _main(executable, lock, ready, binding_deadline):
+    try:
+        with ExitStack() as stack:
             try:
+                # Podman cannot inherit the observer ownership or handshake.
+                # The launcher owns the same open lock description at spawn.
+                os.set_inheritable(lock, False)
+                os.set_inheritable(ready, False)
+                uid = workspace_podman._host_uid(os.environ)
+                import oc_box as box
+                import resource_monitor
+                import resource_sampler
+
+                root = _pin_root(stack, os.environ["OC_BOX_STATE_HOME"], uid)
+                _require(str(box.state_root()) == root.path)
+                _check_lock(root, lock)
+                _require(_try_lock(lock))
+                environment = {
+                    key: os.environ[key] for key in _ENGINE_KEYS & os.environ.keys()
+                }
+                deadline = binding_deadline / 1_000_000_000
+                engine = _Engine(stack, executable, uid, environment, deadline)
+                _check_lock(root, lock)
+                _require(time.monotonic() < deadline)
                 os.write(ready, b"1")
             finally:
                 os.close(ready)
-            environment = {
-                key: os.environ[key] for key in _ENGINE_KEYS & os.environ.keys()
-            }
-            engine = _Engine(
-                stack,
-                executable,
-                uid,
-                environment,
-                time.monotonic() + _DISCOVERY_SECONDS,
-            )
             _run(box, root, lock, engine, resource_sampler, resource_monitor)
         return 0
-    except (OSError, ValueError, KeyError, TypeError, ImportError, RecursionError):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        ImportError,
+        RecursionError,
+        _RetryInventory,
+    ):
         return 1
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or not all(
-        item.isascii() and item.isdecimal() for item in sys.argv[2:]
+    if len(sys.argv) != 5 or not all(
+        0 < len(item) <= 20 and item.isascii() and item.isdecimal()
+        for item in sys.argv[2:]
     ):
         raise SystemExit(1)
-    raise SystemExit(_main(Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])))
+    raise SystemExit(_main(Path(sys.argv[1]), *(int(item) for item in sys.argv[2:])))

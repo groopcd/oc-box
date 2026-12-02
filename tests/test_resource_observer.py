@@ -28,7 +28,7 @@ class FixtureEngine(observer._Engine):
     def _query(self, argv, deadline, limit):
         self.calls.append(argv)
         if argv[: len(observer._PS)] == observer._PS:
-            return 0, b"".join(
+            return b"".join(
                 f"{row[0]} {row[1]}\n".encode() for row in self.rows.values()
             )
         if argv[: len(observer._INSPECT)] != observer._INSPECT:
@@ -38,7 +38,7 @@ class FixtureEngine(observer._Engine):
         for row in rows:
             if changed and row[0] in self.changed_on_recheck:
                 row[7] = "2026-01-02T03:04:06Z"
-        return 0, b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+        return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
 
 
 class ResourceObserverTests(unittest.TestCase):
@@ -301,6 +301,99 @@ class ResourceObserverTests(unittest.TestCase):
                     )
                 self.assertEqual(started[0].returncode, expected)
 
+    def test_child_acknowledges_only_a_verified_engine_before_deadline(self):
+        executable = Path("/fixture/podman")
+        lock = observer._open_lock(self.root)
+        self.addCleanup(os.close, lock)
+        self.assertTrue(observer._try_lock(lock))
+        for outcome in ("verified", "binding-refused", "late"):
+            with self.subTest(outcome=outcome):
+                result, ready = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+                engine = object()
+
+                def verify(stack, selected, uid, environment, deadline):
+                    self.assertEqual(selected, executable)
+                    self.assertEqual(deadline, 1)
+                    self.assertNotIn("OC_BOX_STATE_HOME", environment)
+                    with self.assertRaises(BlockingIOError):
+                        os.read(result, 1)
+                    if outcome == "binding-refused":
+                        raise observer._Unavailable()
+                    return engine
+
+                def run(box, root, inherited, bound_engine, sampler, monitor):
+                    self.assertEqual((inherited, bound_engine), (lock, engine))
+                    self.assertEqual(os.read(result, 1), b"1")
+
+                try:
+                    with (
+                        mock.patch.dict(
+                            os.environ, {"OC_BOX_STATE_HOME": str(self.state)}
+                        ),
+                        mock.patch.dict(
+                            sys.modules,
+                            {
+                                "oc_box": self.box,
+                                "resource_monitor": object(),
+                                "resource_sampler": object(),
+                            },
+                        ),
+                        mock.patch.object(
+                            observer.workspace_podman,
+                            "_host_uid",
+                            return_value=os.geteuid(),
+                        ),
+                        mock.patch.object(observer, "_Engine", side_effect=verify),
+                        mock.patch.object(observer, "_run", side_effect=run) as loop,
+                        mock.patch.object(
+                            observer.time,
+                            "monotonic",
+                            return_value=1.1 if outcome == "late" else 0.9,
+                        ),
+                    ):
+                        self.assertEqual(
+                            observer._main(executable, lock, ready, 1_000_000_000),
+                            0 if outcome == "verified" else 1,
+                        )
+                    self.assertEqual(loop.call_count, int(outcome == "verified"))
+                    self.assertEqual(os.read(result, 1), b"")
+                finally:
+                    os.close(result)
+
+    def test_transient_inventory_never_masks_a_hard_pin_or_transport_refusal(self):
+        engine = observer._Engine.__new__(observer._Engine)
+        engine.binary = mock.Mock()
+        engine.roots = (mock.Mock(),)
+        engine.environment = {}
+        inventory_error = observer.workspace_podman.InventoryError
+        timeout = inventory_error("engine-timeout")
+        changed = inventory_error("engine-binding-changed")
+        unreaped = inventory_error("engine-transport-unreaped")
+        for outcome, drift, expected in (
+            ((125, b""), None, observer._RetryInventory),
+            (timeout, None, observer._RetryInventory),
+            (timeout, changed, inventory_error),
+            (unreaped, None, inventory_error),
+        ):
+            with self.subTest(outcome=outcome, drift=drift):
+                engine.roots[0].recheck.side_effect = (None, drift)
+                with (
+                    mock.patch.object(
+                        observer.workspace_podman, "_capture_pinned"
+                    ) as capture,
+                    self.assertRaises(expected) as caught,
+                ):
+                    if isinstance(outcome, Exception):
+                        capture.side_effect = outcome
+                    else:
+                        capture.return_value = outcome
+                    engine._query(observer._INFO, 0, 4096)
+                if expected is inventory_error:
+                    self.assertIs(caught.exception, drift or outcome)
+                self.assertEqual(
+                    capture.call_args.args[1], ("--remote=false", *observer._INFO)
+                )
+
     def test_detached_child_keeps_scope_after_launcher_closes_its_lock(self):
         wait, release = os.pipe2(os.O_CLOEXEC)
         self.addCleanup(os.close, release)
@@ -388,6 +481,74 @@ class ResourceObserverTests(unittest.TestCase):
                 (8, target.container, 7),
             ],
         )
+
+    def test_inventory_retry_resumes_then_hard_refusal_ends_the_observer(self):
+        _, row = self.workspace(1)
+        (target,) = self.discover(FixtureEngine((row,)))
+        lock = observer._open_lock(self.root)
+        self.addCleanup(os.close, lock)
+        self.assertTrue(observer._try_lock(lock))
+        clock = [0.0]
+        scans, samples = [], []
+        engine = object()
+        hard = observer._Unavailable()
+
+        def discovery(box, root, selected):
+            self.assertIs(selected, engine)
+            scans.append(clock[0])
+            if clock[0] == 3:
+                raise observer._RetryInventory()
+            if clock[0] == 7:
+                raise hard
+            return (target,)
+
+        def observe(root, selected, previous, *args):
+            samples.append((clock[0], previous))
+            return clock[0]
+
+        with (
+            mock.patch.object(observer, "_DISCOVERY_INTERVAL", 3),
+            mock.patch.object(observer.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(
+                observer.time,
+                "sleep",
+                side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            ),
+            mock.patch.object(observer, "_discover", side_effect=discovery),
+            mock.patch.object(observer, "_observe", side_effect=observe),
+            self.assertRaises(observer._Unavailable) as caught,
+        ):
+            observer._run(self.box, self.root, lock, engine, None, None)
+        self.assertIs(caught.exception, hard)
+        self.assertEqual(scans, [0, 3, 4, 7])
+        self.assertEqual(
+            samples, [(0, None), (1, 0), (2, 1), (4, None), (5, 4), (6, 5)]
+        )
+
+    def test_repeated_inventory_failures_use_fixed_backoff_and_stop(self):
+        lock = observer._open_lock(self.root)
+        self.addCleanup(os.close, lock)
+        self.assertTrue(observer._try_lock(lock))
+        clock = [0.0]
+        attempts = []
+
+        def fail(*args):
+            attempts.append(clock[0])
+            raise observer._RetryInventory()
+
+        with (
+            mock.patch.object(observer.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(
+                observer.time,
+                "sleep",
+                side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            ),
+            mock.patch.object(observer, "_discover", side_effect=fail),
+            mock.patch.object(observer, "_observe") as observe,
+        ):
+            observer._run(self.box, self.root, lock, object(), None, None)
+        self.assertEqual(attempts, [0, 1, 3, 7])
+        observe.assert_not_called()
 
 
 if __name__ == "__main__":
