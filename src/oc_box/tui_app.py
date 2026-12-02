@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import time
 import threading
+from collections import Counter
 from copy import deepcopy
 from pathlib import Path
+from typing import ClassVar
 
 from rich.text import Text
 from textual import events, work
@@ -63,9 +65,11 @@ if __package__:
     from .tui_status import (
         HostResourceCards,
         MonitorPanel,
+        PressureDetails,
         WorkspaceInspector,
         numeric,
         percentage,
+        pressure_status,
     )
     from .tui_settings import (
         DEFAULT_SETTINGS,
@@ -106,9 +110,11 @@ else:
     from tui_status import (
         HostResourceCards,
         MonitorPanel,
+        PressureDetails,
         WorkspaceInspector,
         numeric,
         percentage,
+        pressure_status,
     )
     from tui_settings import (
         DEFAULT_SETTINGS,
@@ -268,6 +274,40 @@ class LogDetails(ModalScreen):
         self.dismiss()
 
 
+class FleetPressure(ModalScreen):
+    AUTO_FOCUS = "#fleet-pressure-scroll"
+    BINDINGS: ClassVar = [("escape", "dismiss", "Close")]
+    CSS = """
+    FleetPressure { align: center middle; }
+    FleetPressure > Vertical { width: 96; max-width: 95%; height: 85%; max-height: 46;
+      padding: 1 2; border: round $primary; background: $surface; }
+    FleetPressure VerticalScroll { height: 1fr; }
+    FleetPressure Button { height: 3; }
+    """
+
+    def __init__(self, workspaces):
+        super().__init__()
+        self.workspaces = deepcopy(
+            [item for item in workspaces if item.get("state") == "running"]
+        )
+
+    def compose(self):
+        with Vertical():
+            yield Label("Resource pressure · all running workspaces")
+            yield Label("Status report snapshot")
+            with VerticalScroll(id="fleet-pressure-scroll"):
+                yield PressureDetails(fleet=True, id="fleet-pressure-report")
+            yield Button("Close", id="fleet-pressure-close")
+
+    def on_mount(self):
+        self.query_one(PressureDetails).update_snapshot(self.workspaces)
+
+    def on_button_pressed(self, event):
+        if event.button.id == "fleet-pressure-close":
+            event.stop()
+            self.dismiss()
+
+
 class DashboardApp(ManagementActions, ClipboardActions, App):
     TITLE = "oc-box control center"
     # Four Braille cells give eight dot columns. Mirror around their
@@ -335,12 +375,19 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
     .card-title { height: 1; color: $primary; text-style: bold; }
     .card-caption { height: 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
     #workspace-card { width: 1fr; height: 17; margin-right: 1; }
+    #workspace-card-header { height: 1; }
+    #workspace-card-header .card-title { width: 1fr; text-wrap: nowrap;
+      text-overflow: ellipsis; }
+    #show-fleet-pressure.-style-default { width: auto; min-width: 0; height: 1;
+      border: none; padding: 0 1; color: $primary; }
+    #show-fleet-pressure.-style-default:focus, #show-fleet-pressure.-style-default:hover {
+      background: $primary 22%; }
     #workspace-inspector { width: 40%; height: auto; padding: 0;
       border: none; background: $surface; }
     #workspace-inspector > CollapsibleTitle { display: none; }
     #workspace-inspector > Contents { padding: 0; }
     #workspace-source-context { height: auto; color: $text-muted; padding: 0 1; }
-    #workspace-details { padding: 0; border: none; margin: 0; }
+    #workspace-details, #workspace-pressure { padding: 0; border: none; margin: 0; }
     #workspace-limit-card { height: auto; layers: readings adjusters; }
     #workspace-limit-card > #full-diagnostics { layer: readings; }
     #workspace-limit-card > .limit-step-row { layer: adjusters; dock: right;
@@ -590,9 +637,16 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                         yield HostResourceCards("system", id="system-report")
                         with Horizontal(id="overview-body"):
                             with Vertical(id="workspace-card", classes="card"):
-                                yield Static(
-                                    "WORKSPACES · context only", classes="card-title"
-                                )
+                                with Horizontal(id="workspace-card-header"):
+                                    yield Static(
+                                        "WORKSPACES · context only",
+                                        classes="card-title",
+                                    )
+                                    yield Button(
+                                        "Pressure details",
+                                        id="show-fleet-pressure",
+                                        tooltip="View pressure for all running workspaces",
+                                    )
                                 yield SelectableDataTable(
                                     id="workspaces",
                                     cursor_type="row",
@@ -637,6 +691,12 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                                                 )
                                                 button.active_effect_duration = 0
                                                 yield button
+                                with Collapsible(
+                                    title="Resource pressure", id="workspace-pressure"
+                                ):
+                                    yield PressureDetails(
+                                        id="workspace-pressure-report"
+                                    )
                                 yield Static(
                                     "Native sessions: not connected.",
                                     id="workspace-source-context",
@@ -828,6 +888,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         for label, width in (
             ("Project", 18),
             ("State", 8),
+            ("Monitor", 8),
             ("CPU", 7),
             ("RAM", 10),
             ("Home size", 10),
@@ -1233,7 +1294,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                     if target.same_run(item):
                         # Do not let polling display half of a multi-limit
                         # update (or a new result before post-checks finish).
-                        for key in ("limits", "effective_limits"):
+                        for key in ("limits", "effective_limits", "pressure"):
                             item[key] = previous_limits.get(key)
                         break
         target = self.podman_workspace
@@ -1279,14 +1340,19 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                 self._session_source_changed()
             self.selected = selected
         self._sync_workspace_picker()
-        self._update_table(
-            "#workspaces",
-            tuple(
+        pressure_counts = Counter()
+        workspace_rows = []
+        for item in workspaces:
+            monitor = pressure_status(item)
+            if monitor is not None:
+                pressure_counts[monitor] += 1
+            workspace_rows.append(
                 (
                     item["workspace_id"],
                     (
                         Path(item["project"]).name or item["project"],
                         item["state"],
+                        monitor,
                         self._workspace_cpu(item),
                         self._display_bytes(
                             (item.get("metrics") or {}).get("memory_bytes")
@@ -1298,10 +1364,8 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
                         ),
                     ),
                 )
-                for item in workspaces
-            ),
-            selected=self.selected,
-        )
+            )
+        self._update_table("#workspaces", tuple(workspace_rows), selected=self.selected)
         host = report.get("host", {})
         cpu = host.get("cpu_percent")
         self.cpu_history = (self.cpu_history + [cpu])[-60:]
@@ -1312,9 +1376,10 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         overview = {
             **host,
             "workspace_counts": {
-                "running": sum(item.get("state") == "running" for item in workspaces),
+                "running": sum(pressure_counts.values()),
                 "registered": len(workspaces),
             },
+            "pressure_counts": dict(pressure_counts),
         }
         self._update_monitor(
             "#system-report", overview, self.cpu_history, self.ram_history
@@ -1333,6 +1398,18 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         return status_report.byte_size(value) if numeric(value) is not None else "n/a"
 
     def _table_text(self, selector, index, value):
+        if selector == "#workspaces" and index == 2:
+            theme = self.current_theme
+            if value is None:
+                return Text("—", style="dim")
+            if value == "unavailable":
+                return Text("No data", style="dim")
+            color = {
+                "healthy": theme.success,
+                "warning": theme.warning,
+                "critical": theme.error,
+            }[value]
+            return Text(value.title(), style=color or "")
         cell = text(value)
         if selector == "#workspaces" and index == 1:
             cell.stylize(
@@ -1535,6 +1612,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._render_scan_button("#scan-storage", available=item is not None)
         self._render_context()
         self._update_monitor("#full-diagnostics", item)
+        self._update_monitor("#workspace-pressure-report", item)
         self._render_limits(item)
         if not item:
             self._update_text(
@@ -1711,6 +1789,15 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             self.action_refresh()
         elif action == "show-logs":
             self.action_logs()
+        elif action == "show-fleet-pressure":
+            if (
+                event.button.is_attached
+                and event.button.screen is self.screen
+                and not self._clipboard_private()
+                and not isinstance(self.screen, ModalScreen)
+                and self.query_one("#content", TabbedContent).active == "status"
+            ):
+                self.push_screen(FleetPressure(self.report["workspaces"]))
         elif action == "scan-storage":
             self.scan_storage(self.selected)
         elif action in LIMIT_STEPS:

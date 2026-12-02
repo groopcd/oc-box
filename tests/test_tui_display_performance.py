@@ -365,7 +365,7 @@ class DisplayPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 app._apply_report(report, False)
                 await pilot.pause()
                 clear.assert_not_called()
-                self.assertEqual(update.call_count, 3)
+                self.assertEqual(update.call_count, 4)
                 self.assertEqual(
                     {call.args[0] for call in update.call_args_list}, {selected}
                 )
