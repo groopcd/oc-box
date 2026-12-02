@@ -1319,21 +1319,30 @@ def main(argv=None):
         result["checks"]["manuals_and_completion"] = "passed"
         phase = "stock-native-regressions"
         read_pin(copies["opencode_v2"], maximum=512 * _MIB, expected=native_sha)
-        for checkpoint, relative in _NATIVE_TESTS.items():
-            native_args = ["--opencode", copies["opencode_v2"]]
-            if checkpoint == "native-stopped-history":
-                native_args.extend(("--release", "2.4.1"))
-            run_script(
-                test_python,
-                source,
-                relative,
-                pycache,
-                env,
-                *native_args,
-                seconds=240,
-                source_imports=workspace_v2,
-            )
-            result["checks"][checkpoint] = "passed"
+        # The synthetic owner uses its temporary directory in a real AF_UNIX
+        # address. The disk-backed batch parent can be much longer than that
+        # address permits; only these offline probes need a short scratch path.
+        with (
+            tempfile.TemporaryDirectory(prefix="ocb-n-", dir="/tmp")
+            if workspace_v2
+            else nullcontext()
+        ) as native_tmp:
+            native_env = {**env, "TMPDIR": native_tmp} if workspace_v2 else env
+            for checkpoint, relative in _NATIVE_TESTS.items():
+                native_args = ["--opencode", copies["opencode_v2"]]
+                if checkpoint == "native-stopped-history":
+                    native_args.extend(("--release", "2.4.1"))
+                run_script(
+                    test_python,
+                    source,
+                    relative,
+                    pycache,
+                    native_env,
+                    *native_args,
+                    seconds=240,
+                    source_imports=workspace_v2,
+                )
+                result["checks"][checkpoint] = "passed"
 
         phase = "browser-versions"
         versions = {
