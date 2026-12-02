@@ -266,6 +266,14 @@ class CliHelpTests(unittest.TestCase):
                     show = f"{show} {conversion}"
                 else:
                     hide = f"{hide} {conversion}"
+                reset_only = (
+                    "--plan --recreate --swap --auto-pids-max --auto-cpus-max "
+                    "--auto-memory-max --auto-swap-max"
+                )
+                if command == "reset":
+                    show = f"{show} {reset_only}"
+                else:
+                    hide = f"{hide} {reset_only}"
                 if command in ("start", "reset", "sync", "web"):
                     show = f"{show} --capture-preparation"
                 else:

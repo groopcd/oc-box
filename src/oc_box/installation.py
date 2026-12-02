@@ -167,6 +167,7 @@ RUNTIME_FILES = (
     "host_drop_io.py",
     "host_drop_input.py",
     "workspace_preferences.py",
+    "workspace_reset.py",
     "plugin_compat.py",
     "plugin_bridge.js",
     "backups.py",

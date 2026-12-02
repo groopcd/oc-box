@@ -18,7 +18,7 @@ _COMMAND_GROUPS = (
             ("start", "Start or resume OpenCode (default)"),
             ("stop", "Stop a workspace container without removing it"),
             ("sync", "Archive workspace conversations to the host"),
-            ("reset", "Rebuild the container OS, then launch OpenCode"),
+            ("reset", "Plan or change an existing workspace; rebuild explicitly"),
             ("repair", "Repair the registered project directory identity"),
             ("purge", "Remove workspace resources"),
             (
@@ -87,6 +87,11 @@ _OPTION_GROUPS = {
         ),
     ),
     "sync-resources": ("Container resource limits", _RESOURCE_KEYS),
+    "reset-options": ("Reset mode and swap", ("reset_plan", "reset_recreate", "swap")),
+    "auto-limits": (
+        "Optional automatic resource ceilings",
+        ("auto_pids_max", "auto_cpus_max", "auto_memory_max", "auto_swap_max"),
+    ),
     "sync-mode": ("History and guided repair", ("persisted", "repair_interrupted")),
     "native": (
         "Native terminal UI",
@@ -138,7 +143,7 @@ _LAUNCH_GROUPS = (
 )
 _COMMAND_SCOPES = {
     "start": (*_LAUNCH_GROUPS, "runtime-guard"),
-    "reset": _LAUNCH_GROUPS,
+    "reset": ("reset-options", *_LAUNCH_GROUPS, "auto-limits"),
     "stop": ("workspace", "logging"),
     "sync": ("workspace", "sync-mode", "sync-resources", "logging", "preparation"),
     "terminal": ("workspace", "terminal", "logging"),
@@ -164,10 +169,12 @@ _COMMAND_NOTES = {
         _LOGGING_NOTE,
     ),
     "reset": (
-        _LAUNCH_REQUIREMENTS,
         _WORKSPACE_NOTE,
-        "Rebuilding retains the project, private home, and session history.",
-        "Exit the owning client first. System packages installed in the old container must be recreated.",
+        "Without change options, reset still rebuilds and launches. Changed distro, device or Podman options require --recreate.",
+        "Rebuilding keeps the project, private home and sessions. Exit the owning client first; packages installed in the old OS are lost.",
+        "Fixed resource changes by themselves require a stopped container and a verified in-place update. They do not launch OpenCode.",
+        "Save automatic ceilings separately. Standalone host drop and clipboard options save future-client preferences without launching.",
+        "Session, model, vault, host file-open and image-preview options use the existing container unless you ask to rebuild.",
         _LOGGING_NOTE,
     ),
     "stop": (_WORKSPACE_NOTE, _LOGGING_NOTE),
@@ -219,7 +226,7 @@ _COMMAND_NOTES = {
 }
 _COMMAND_EXAMPLES = {
     "start": "oc-box start --project ~/devel/demo --new",
-    "reset": "oc-box reset --project ~/devel/demo --cpus 8",
+    "reset": "oc-box reset --plan --project ~/devel/demo --cpus 8",
     "stop": "oc-box stop --project ~/devel/demo",
     "sync": "oc-box sync --project ~/devel/demo",
     "terminal": "oc-box terminal --maintenance --project ~/devel/demo",

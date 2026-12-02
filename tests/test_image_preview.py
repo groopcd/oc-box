@@ -251,9 +251,10 @@ class ImagePreviewTests(unittest.TestCase):
         for command in ("start", "reset"):
             with (
                 self.subTest(command=command),
-                patch.object(box, "remove_resources"),
+                patch.object(box, "remove_resources") as remove,
                 patch.object(box, "check_resource_controllers"),
                 patch.object(box, "start_container"),
+                patch.object(box, "inspect_owned", return_value={"Id": "f" * 64}),
                 patch.object(box, "stop_container"),
                 patch.object(box, "prepare_runtime") as prepare,
                 patch.object(box, "launch_client", return_value=0),
@@ -270,6 +271,7 @@ class ImagePreviewTests(unittest.TestCase):
                 self.assertTrue(prepare.call_args.kwargs["image_preview"])
                 self.assertIs(owner.call_args.kwargs["image_preview"], True)
                 self.assertNotIn("image_preview", box.read_json(self.path))
+                remove.assert_not_called()
         with (
             patch.object(box, "launch_environment", return_value=0) as launch,
         ):
@@ -447,6 +449,7 @@ class ImagePreviewTests(unittest.TestCase):
                             box.main(
                                 [
                                     command,
+                                    *(["--recreate"] if command == "reset" else []),
                                     "--workspace",
                                     self.data["id"],
                                     "--image-preview",
