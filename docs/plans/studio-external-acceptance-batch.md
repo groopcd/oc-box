@@ -16,6 +16,12 @@ and restore to a fresh destination, and encrypted session-tree backup. The
 restored workspace must contain the archived private native history. The
 original workspace resources and host history mirror remain unchanged.
 
+For each archive writer, bind the original document's operation status card
+before the independent host confirmation. The fixture's passive archive
+result witness requires the same card to show the matching verified completion
+afterward. The installed writer result and receiver retirement still need
+separate proof. The witness has source tests; stock browser support is unverified.
+
 On each browser's primary owner, verify that stock OpenCode reports no
 terminal for the selected session, the host approves creating the first
 one, and exactly one native PTY and shell result. Verify its identity and

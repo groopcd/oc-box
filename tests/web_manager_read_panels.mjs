@@ -1200,6 +1200,7 @@ test("Session backup keeps only the proved receiver across manager navigation an
       assert.equal(connections, 1);
       assert.equal(requests.length, requestCount);
       assert.equal(requests.filter(url => url.includes("/session-backup/")).length, 1);
+      assert.equal(resultMount.id, "studio-session-backup-result");
       assert.ok(f.app.contains(resultMount));
       window.dispatchEvent(new Event("pagehide"));
       assert.ok(!f.app.contains(resultMount));

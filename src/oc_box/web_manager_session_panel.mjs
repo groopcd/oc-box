@@ -53,6 +53,7 @@ export function prepareSessionBackup(window, readKey, currentDocument, actionsMo
       if (active !== null) return null;
       if (closed || !currentDocument() || readKey() === null || !visible()) throw unavailable();
       const mount = actionsMount.ownerDocument.createElement("div");
+      mount.id = "studio-session-backup-result";
       const view = active = {mount, panels: null};
       const currentSelection = () => active === view && readKey() !== null &&
         currentDocument() && visible();
