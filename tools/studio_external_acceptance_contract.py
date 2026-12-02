@@ -941,11 +941,10 @@ def workspace_only_v2_worker_observations(
     in its live result after cleanup and verification. A retained digest or a
     sanitized case cannot replace that result or supply missing raw evidence.
 
-    The packet carries no independent operator Send evidence. Future support
-    needs an authenticated `operator_original_receipt_sha256: str | None`
-    from the worker's separate live witness, admitted only in that browser's
-    `primary_original_open_code` slot under its own admission. The worker must
-    never reconstruct this digest from the observation snapshot.
+    An optional operator gesture receipt comes from a separate live witness
+    through the authenticated worker packet. It applies only to that
+    browser's `primary_original_open_code` slot under its own admission.
+    The worker must never reconstruct this digest from the observation snapshot.
     Return private (worker receipt, sanitized case) pairs only.
     """
     require(type(coordinator) is coordination.OrderedCaseWorkers)
@@ -954,6 +953,7 @@ def workspace_only_v2_worker_observations(
     require(type(case_snapshots) is tuple and len(case_snapshots) == len(receipts))
     common_admission = None
     cases = []
+    operator_receipts = {}
     for receipt, snapshots in zip(receipts, case_snapshots, strict=True):
         require(type(snapshots) is tuple and len(snapshots) == 2)
         handoff, data = snapshots
@@ -983,8 +983,20 @@ def workspace_only_v2_worker_observations(
             and case.get("name") == receipt.name
             and case.get("store_sha256") == receipt.store_sha256
         )
-        cases.append((case, admission, receipt.admission_sha256, ()))
-    sanitized, complete = _case_observations(cases, oracle, {}, profile)
+        allowed = (
+            _ORIGINAL_SEND_SLOTS
+            if admission.get(_OPERATOR_ORIGINAL_POLICY) is True
+            else ()
+        )
+        if (operator := receipt.operator_original_receipt_sha256) is not None:
+            slot = (receipt.name, "primary_original_open_code")
+            require(slot in allowed)
+            operator_receipts[slot] = operator
+        cases.append((case, admission, receipt.admission_sha256, allowed))
+    operator_receipts = _operator_receipts(
+        operator_receipts or None, _ORIGINAL_SEND_SLOTS
+    )
+    sanitized, complete = _case_observations(cases, oracle, operator_receipts, profile)
     require(complete)
     return tuple(zip(receipts, sanitized, strict=True))
 

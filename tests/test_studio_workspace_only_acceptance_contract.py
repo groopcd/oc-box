@@ -534,7 +534,7 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
                 manager["observation"]["binding"]["launcher_sha256"] = launcher
             self.reports.append({**self.record, "cases": [case]})
 
-    def coordinator(self, *, count=4):
+    def coordinator(self, *, count=4, operator=None):
         inputs = workers.BatchInputs(
             source_commit=self.admission["source"]["commit"],
             runner_commit=_RUNNER,
@@ -583,6 +583,9 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
                     0,
                     False,
                     stock,
+                    None
+                    if operator is None
+                    else operator(handoff_sha, report["cases"][0]),
                 )
             )
         coordinator = workers.OrderedCaseWorkers(
@@ -679,6 +682,40 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             self.intake(*self.coordinator())
+
+    def test_authenticated_operator_receipt_cannot_replace_visible_original_roles(self):
+        role = "primary_original_open_code"
+        case = self.reports[0]["cases"][0]
+        attempt = case["send_attempts"][role]
+        attempt["gesture"].update(
+            source="operator-observed", fallback_reason="delivery-witness-unavailable"
+        )
+
+        def proof(handoff_sha, row):
+            if row["name"] == "brave":
+                return contract.operator_send_digest(
+                    handoff_sha,
+                    row["name"],
+                    role,
+                    row["store_sha256"],
+                    sha(row["manager"]["fixture"]["selected_root"]),
+                    attempt,
+                )
+            return None
+
+        with self.assertRaises(ValueError):
+            self.intake(*self.coordinator(operator=proof))
+        for handoff in self.admissions:
+            handoff["allow_operator_original_send"] = True
+        with self.assertRaises(ValueError):
+            self.intake(*self.coordinator(operator=lambda sha_, _: sha_))
+        (_, row), *_ = self.intake(*self.coordinator(operator=proof))
+        self.assertTrue(
+            row["send_attempts"][role]["gesture"]["fixture_receipt_matches"]
+        )
+        attempt["views"]["original_open_code"] = None
+        with self.assertRaises(ValueError):
+            self.intake(*self.coordinator(operator=proof))
 
 
 class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):
