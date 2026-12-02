@@ -45,7 +45,9 @@ _EXERCISE = "tools/exercise_studio_installed_podman.py"
 _FIXTURE_PACKAGE = "_installed_studio_fixture"
 _FOREGROUND_CONTROLS = _FIXTURE_PACKAGE + ".foreground_controls"
 _FOREGROUND_CASE = _FIXTURE_PACKAGE + ".foreground_case"
+_WORKSPACE_SETUP = _FIXTURE_PACKAGE + ".workspace_setup"
 _BROWSERS = ("brave", "firefox")
+_STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _COMPANIONS = (
     "preflight_web_studio_guest_podman.py",
     "test_session_sync_podman.py",
@@ -412,7 +414,42 @@ def disk_mount(path):
     return mount_id
 
 
-def admit_placement(args, runner, prerequisite, history, opts):
+def stock_send_environment(runner, batch, *, browser=None):
+    """Derive the exact foreground environment for this synthetic login."""
+    uid = os.getuid()
+    account = pwd.getpwuid(uid)
+    home = _STOCK_HOMES / account.pw_name
+    runtime = Path(f"/run/user/{uid}")
+    require(
+        uid == os.geteuid() == account.pw_uid != 0
+        and os.getgid() == os.getegid() == account.pw_gid
+        and account.pw_name in {f"studio-{name}" for name in _BROWSERS}
+        and (browser is None or account.pw_name == f"studio-{browser}")
+        and account.pw_dir == str(home)
+    )
+    parent = canonical(_STOCK_HOMES).lstat()
+    require(
+        parent.st_uid == 0
+        and stat.S_ISDIR(parent.st_mode)
+        and not parent.st_mode & 0o022
+    )
+    private(home, directory=True)
+    private(runtime, directory=True)
+    bus = (runtime / "bus").lstat()
+    require(bus.st_uid == uid and stat.S_ISSOCK(bus.st_mode))
+    return {
+        **runner._ENV,
+        "PATH": "/usr/bin",
+        "HOME": str(home),
+        "USER": account.pw_name,
+        "LOGNAME": account.pw_name,
+        "XDG_RUNTIME_DIR": str(runtime),
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+        "OC_BOX_STATE_HOME": str(batch / "send-workspace/registry"),
+    }
+
+
+def admit_placement(args, runner, prerequisite, history, opts, *, stock_send=False):
     prerequisite._host_guard()
     for flag, exit_code in (("--container", 1), ("--vm", 0)):
         probe = subprocess.run(
@@ -460,7 +497,8 @@ def admit_placement(args, runner, prerequisite, history, opts):
         directory = home / key.lower()
         private(directory, directory=True)
         env[f"XDG_{key}_HOME"] = str(directory)
-    require(os.environ == env)
+    expected_env = stock_send_environment(runner, batch) if stock_send else env
+    require(os.environ == expected_env)
     for directory in (
         home,
         inputs,
@@ -1159,6 +1197,60 @@ class InstalledSendCase:
         self._relay.close()
 
 
+@contextmanager
+def prepare_installed_send_case(handoff, browser, *, artifacts, deadline):
+    """Prepare and hold the original stock store and its installed Send case."""
+    require(
+        handoff is not None
+        and handoff is _admitted_handoff
+        and handoff.profile == "studio-workspace-only-v2"
+        and threading.current_thread() is threading.main_thread()
+        and threading.active_count() == 1
+        and os.getppid() == handoff.parent
+    )
+    require_live_drivers(handoff)
+    (loader,) = sys.meta_path
+    require(type(loader) is _FixtureImports and loader.handoff is handoff)
+    fixture = loader.load(_FOREGROUND_CASE)
+    require(
+        type(artifacts) is fixture.send.ReviewedArtifacts
+        and artifacts.podman == fixture._podman(handoff)
+    )
+    for path, digest in (artifacts.podman, artifacts.conmon, artifacts.crun):
+        require(
+            type(path) is str
+            and type(digest) is str
+            and handoff.runner._SHA.fullmatch(digest)
+        )
+        handoff.runner.system_elf(Path(path), digest)
+    setup = loader.load(_WORKSPACE_SETUP)
+    environment = stock_send_environment(
+        handoff.runner, handoff.args.batch, browser=browser
+    )
+    previous = os.environ.copy()
+    try:
+        os.environ.clear()
+        os.environ.update(environment)
+        with setup.prepare_send_workspace(
+            handoff, browser, disk_mount=disk_mount, deadline=deadline
+        ) as original:
+            require(original.root == fixture.ROOT)
+            original.require_initial(deadline=deadline)
+            with InstalledSendCase(
+                handoff,
+                original.staged,
+                browser=browser,
+                container_id=original.container_id,
+                artifacts=artifacts,
+                deadline=deadline,
+            ) as case:
+                yield original, case
+        require(os.environ == environment)
+    finally:
+        os.environ.clear()
+        os.environ.update(previous)
+
+
 def _console(launcher, runner, expected, arguments, *, observation=None):
     """Interpret the original console bytes, with their ordinary Python argv."""
     private(launcher)
@@ -1214,6 +1306,7 @@ def _installed_child(
         args,
         exercise=parent,
         expected=(exercise_sha, runner_sha, receipt_sha),
+        stock_send=frame is not None,
     )
     with fixture_modules(handoff) as load:
         require(
@@ -1415,9 +1508,14 @@ def exercise_parser():
     return parser
 
 
-def admit_exercise(args, *, exercise=None, expected=None, phase=lambda _: None):
+def admit_exercise(
+    args, *, exercise=None, expected=None, stock_send=False, phase=lambda _: None
+):
     """Reconstruct the original runner-bound handoff without importing a checkout."""
-    require((exercise is None) == (expected is None))
+    require(
+        (exercise is None) == (expected is None)
+        and (not stock_send or exercise is not None)
+    )
     runner_path = canonical(args.runner / _RUNNER)
     runner_parent, opts = parent_options(runner_path, exercise=exercise)
     parent = runner_parent if exercise is None else exercise
@@ -1450,10 +1548,13 @@ def admit_exercise(args, *, exercise=None, expected=None, phase=lambda _: None):
         pins["tools/" + name] = digest
     prerequisite, history, contract = helpers
     phase("private-placement")
-    mount = admit_placement(args, runner, prerequisite, history, opts)
+    mount = admit_placement(
+        args, runner, prerequisite, history, opts, stock_send=stock_send
+    )
     phase("tracked-acceptance-profile")
     source_git = runner.clean_git(canonical(args.source), args.expect_commit)
     profile = runner.source_profile(source_git, contract)
+    require(not stock_send or profile == contract.WORKSPACE_ONLY_V2_PROFILE)
     phase("admission-pin")
     receipt_sha, receipt = admission(
         args, runner, contract, opts, pins, profile=profile
