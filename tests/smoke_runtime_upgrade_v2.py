@@ -20,7 +20,7 @@ import time
 from unittest.mock import patch
 from urllib.parse import quote
 
-from oc_box import oc_box as box, opencode_v2_io as bridge
+from oc_box import oc_box as box, opencode_v2_io as bridge, sync_config
 
 
 OLD = "2.3.0"
@@ -39,9 +39,17 @@ def npm(*args, **kwargs):
 
 
 def verify_plugin_installation(config, project, binary, env):
-    tar = config / "node_modules/@opencode/plugin/node_modules/tar/package.json"
-    tar_version = json.loads(tar.read_text())["version"]
-    assert tar_version.startswith("8."), tar_version
+    lock = sync_config.sdk_lock_packages(config / "package-lock.json", REGRESSION)
+    assert lock is not None
+    tar_versions = set()
+    for location, item in lock.items():
+        if "tar" in sync_config.sdk_lock_names(location, item):
+            installed = json.loads((config / location / "package.json").read_text())
+            assert (
+                installed["name"] == "tar" and installed["version"] == item["version"]
+            )
+            tar_versions.add(installed["version"])
+    assert tar_versions and all(version.startswith("8.") for version in tar_versions)
     subprocess.run(
         [
             "node",
@@ -182,7 +190,9 @@ assert.equal(typeof ensurePluginRuntime, "function");
             server.shutdown()
             worker.join(timeout=3)
     print(
-        f"PASS: public SDK imports with tar {tar_version}; native registry plugin active.",
+        "PASS: public SDK imports with tar "
+        + ", ".join(sorted(tar_versions))
+        + "; native registry plugin active.",
         flush=True,
     )
 
