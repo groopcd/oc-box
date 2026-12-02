@@ -3,6 +3,7 @@
 from contextlib import contextmanager, nullcontext
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -218,6 +219,26 @@ def read_status(path, container, started_at, *, now=None, allow_stale=False):
         return result
     except (ValueError, OSError, TypeError, RecursionError, OverflowError):
         return None
+
+
+def manual_intent_name(container, started_at):
+    """Keep uncertainty tied to one run without retiring an older uncertain file."""
+    digest = hashlib.sha256(f"{container}\n{started_at}".encode("ascii")).hexdigest()
+    return f"pending-live-limits-{digest}.json"
+
+
+def manual_update_pending(path, container, started_at):
+    """Read under the shared budget gate; malformed or unsafe evidence refuses."""
+    name = manual_intent_name(container, started_at)
+    try:
+        with _directory(path) as directory:
+            raw, _ = workspace_preferences._read_file(
+                directory, name, private=True, maximum=2048
+            )
+            directory.check()
+        return raw is not None
+    except (OSError, ValueError):
+        return True
 
 
 def _publish(path, value, *, durable=False):
@@ -462,7 +483,9 @@ class Monitor:
                 _publish(self.path, intent, durable=True)
 
             with _budget(self.path) as admitted:
-                if not admitted:
+                if not admitted or manual_update_pending(
+                    self.path, self.container, self.started_at
+                ):
                     return
                 self.last[name] = now
                 try:

@@ -491,6 +491,76 @@ def _unchanged(directory, expected, name=FILE_NAME):
             raise PreferenceError(UNSAFE_STORAGE)
 
 
+class _OwnedIntent:
+    """Durably publish one no-replace intent and pin its inode for exact removal."""
+
+    def __init__(self, box, path, workspace, name):
+        self.box, self.path, self.workspace, self.name = box, path, workspace, name
+        self.fd = None
+        self.directory = None
+        self.raw = None
+        self.published = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        _close(self.fd)
+
+    def _read_owned(self, directory):
+        if self.directory != directory.identity:
+            raise PreferenceError(UNSAFE_STORAGE)
+        raw, info = _read_file(directory, self.name, private=True, maximum=2048)
+        if raw is not None and (
+            self.fd is None
+            or raw != self.raw
+            or _stamp(info) != _stamp(os.fstat(self.fd))
+            or self.published is not None
+            and _stamp(info) != self.published
+        ):
+            raise PreferenceError(UNSAFE_STORAGE)
+        return info
+
+    def publish(self, value):
+        self.raw = _encode(value)
+        with _directory(self.path, self.workspace) as directory:
+            self.directory = directory.identity
+            with self.box._atomic_json_file(
+                self.path.with_name(self.name), binary=True, durable=True, replace=False
+            ) as stream:
+                # Even if publication or its directory fsync fails, retain
+                # ownership of this inode until the caller classifies dispatch.
+                self.fd = os.dup(stream.fileno())
+                stream.write(self.raw)
+            directory.check()
+            info = self._read_owned(directory)
+            if info is None:
+                raise PreferenceError(SAVE_UNVERIFIED)
+            self.published = _stamp(info)
+
+    def remove(self, registry, *, never_dispatched=False):
+        with _directory(self.path, self.workspace) as directory:
+            current, info = _read_file(
+                directory, "workspace.json", private=False, maximum=MAX_REGISTRY_BYTES
+            )
+            if current is None or _decode(current) != registry:
+                raise PreferenceError(UNSAFE_STORAGE)
+            intent = self._read_owned(directory)
+            if intent is None:
+                # A failed publication before link left no canonical intent.
+                if never_dispatched and self.published is None:
+                    return
+                raise PreferenceError(SAVE_UNVERIFIED)
+            directory.check()
+            if _stamp(
+                os.stat("workspace.json", dir_fd=directory.fd, follow_symlinks=False)
+            ) != _stamp(info):
+                raise PreferenceError(UNSAFE_STORAGE)
+            _unchanged(directory, intent, self.name)
+            os.unlink(self.name, dir_fd=directory.fd)
+            os.fsync(directory.fd)
+
+
 def _write(
     directory,
     lock_fd,

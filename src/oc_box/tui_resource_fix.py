@@ -16,6 +16,7 @@ if __package__:
         runtime_safeguard,
         tui_limit_apply,
         workspace_control as control,
+        workspace_preferences,
         workspace_reset,
         workspace_service,
     )
@@ -29,6 +30,7 @@ else:
     import runtime_safeguard
     import tui_limit_apply
     import workspace_control as control
+    import workspace_preferences
     import workspace_reset
     import workspace_service
 
@@ -36,6 +38,26 @@ else:
 FixError = resource_fix.FixError
 _CPU_SAMPLE_INTERVAL = sampler._MIN_INTERVAL_NS / 10**9 + 0.025
 _RESET_LIMIT = {value: key for key, value in workspace_reset._ENGINE_LIMITS.items()}
+LIVE_PENDING_MESSAGE = (
+    "A live resource update may have changed limits. Check Status and stop the "
+    "workspace normally before requesting another adjustment on a new run."
+)
+
+
+class PendingFixError(FixError):
+    """Fixed guidance for a retained dispatch fence."""
+
+    def __init__(self, message):
+        super().__init__("unverified")
+        self.args = (message,)
+
+
+def observe_stop_epoch(path, data):
+    """Read the issuance epoch without creating or changing any control files."""
+    try:
+        return path, actuator.stop_observation(path, data)
+    except (OSError, ValueError):
+        return None
 
 
 def _read_pressure(path, review):
@@ -58,7 +80,7 @@ def _live(box, path, target, review, proposal):
         ):
             raise actuator.LimitError("busy")
 
-    def admit_cgroup(identity):
+    def admit_cgroup(identity, owned):
         nonlocal sampled_at
         pid, start, cgroup, leaf = identity
         args = (review.container_id, review.started_at, pid, cgroup)
@@ -80,6 +102,14 @@ def _live(box, path, target, review, proposal):
         if type(room) is not int or room < proposal.target - proposal.current:
             raise actuator.ReserveError()
         sampled_at = observation["state"]["monotonic_ns"]
+        owned.publish(
+            {
+                "version": 1,
+                "workspace": review.workspace_id,
+                "container": review.container_id,
+                "started_at": review.started_at,
+            }
+        )
 
     def dispatch():
         require_owner()
@@ -88,28 +118,55 @@ def _live(box, path, target, review, proposal):
         ):
             raise actuator.ReserveError()
 
+    def clear(owned, *, never_dispatched=False):
+        try:
+            target.verify_registration(box)
+            owned.remove(data, never_dispatched=never_dispatched)
+        except (OSError, ValueError, box.BoxError):
+            raise PendingFixError(LIVE_PENDING_MESSAGE) from None
+
     require_owner()
     with monitor._budget(path) as admitted:
-        if not admitted or workspace_reset.pending(box, path, data) is not None:
+        if not admitted:
             raise FixError("busy")
+        if workspace_reset.pending(box, path, data) is not None:
+            raise PendingFixError(workspace_reset.PENDING_MESSAGE)
+        if monitor.manual_update_pending(path, review.container_id, review.started_at):
+            raise PendingFixError(LIVE_PENDING_MESSAGE)
         pressure = _read_pressure(path, review)
         if pressure is None or pressure["observed_at"] < review.observed_at:
             raise FixError("stale")
         if pressure.get("action", {}).get("outcome") == "unverified":
-            raise FixError("unverified")
+            raise PendingFixError(LIVE_PENDING_MESSAGE)
         changes = {proposal.resource: proposal.target}
-        verified = actuator.live(
-            box,
-            review.workspace_id,
-            review.container_id,
-            review.started_at,
-            changes,
-            reviewed=target,
-            admit_cgroup=admit_cgroup,
-            dispatch=dispatch,
-        )
-        if type(verified) is not dict or verified != changes:
-            raise FixError("unverified")
+        name = monitor.manual_intent_name(review.container_id, review.started_at)
+        with workspace_preferences._OwnedIntent(
+            box, path, review.workspace_id, name
+        ) as owned:
+            try:
+                verified = actuator.live(
+                    box,
+                    review.workspace_id,
+                    review.container_id,
+                    review.started_at,
+                    changes,
+                    reviewed=target,
+                    admit_cgroup=lambda identity: admit_cgroup(identity, owned),
+                    dispatch=dispatch,
+                )
+            except (actuator.LimitError, KeyboardInterrupt):
+                if target.dispatch.started:
+                    raise PendingFixError(LIVE_PENDING_MESSAGE) from None
+                if owned.directory is not None:
+                    clear(owned, never_dispatched=True)
+                raise
+            if (
+                not target.dispatch.started
+                or type(verified) is not dict
+                or verified != changes
+            ):
+                raise PendingFixError(LIVE_PENDING_MESSAGE)
+            clear(owned)
 
 
 @contextmanager
@@ -147,8 +204,7 @@ def _permanent(box, path, target, review, proposal):
             raise FixError("stale")
     with _lifetime(path):
         if workspace_reset.pending(box, path, data) is not None:
-            # Existing explicit reset retry is the reconciliation path.
-            raise FixError("busy")
+            raise workspace_reset.PendingUpdateError()
         pressure = _read_pressure(path, review)
         if pressure is None or pressure["observed_at"] != review.observed_at:
             raise FixError("stale")
@@ -160,7 +216,7 @@ def _permanent(box, path, target, review, proposal):
             raise FixError("unverified")
 
 
-def apply(box, review, proposal):
+def apply(box, review, proposal, *, epoch):
     """Revalidate an issued action and report only a verified single effect."""
     if os.environ.get("OC_BOX_CONTAINER") == "1":
         raise FixError("unavailable")
@@ -169,6 +225,9 @@ def apply(box, review, proposal):
         if record.row.project != review.project:
             raise FixError("stale")
         path, data = record.row.record_path, record.data
+        epoch_path, stop_token = epoch
+        if epoch_path != path:
+            raise FixError("stale")
         if (
             entrypoint_migration.durable_registry(data)
             or runtime_safeguard.current() is not None
@@ -182,14 +241,17 @@ def apply(box, review, proposal):
             review.started_at,
             proposal.resource,
             proposal.current,
-            actuator.stop_observation(path, data),
+            stop_token,
         )
+        target.verify_stop()
         if proposal.kind == "live":
             _live(box, path, target, review, proposal)
         else:
             _permanent(box, path, target, review, proposal)
     except FixError:
         raise
+    except workspace_reset.PendingUpdateError:
+        raise PendingFixError(workspace_reset.PENDING_MESSAGE) from None
     except actuator.ReserveError:
         raise FixError("reserve") from None
     except actuator.LimitError as exc:

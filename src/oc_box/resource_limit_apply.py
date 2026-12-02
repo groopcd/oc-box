@@ -1,6 +1,6 @@
 """Host-only, exact-resource compute limit updates through local Podman."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
 import json
@@ -55,6 +55,11 @@ class ReserveError(LimitError):
         super().__init__("unsupported")
 
 
+@dataclass
+class _Dispatch:
+    started: bool = False
+
+
 @dataclass(frozen=True)
 class ReviewedTarget:
     """Bind an interactive update to the registration and its action epoch."""
@@ -66,6 +71,19 @@ class ReviewedTarget:
     resource: str
     current: int
     stop_token: str | None
+    dispatch: _Dispatch = field(default_factory=_Dispatch, compare=False)
+
+    def verify_registration(self, box):
+        _require(
+            _check(
+                "workspace-record",
+                verified._workspace_record,
+                box,
+                self.record.row.workspace_id,
+            )
+            == self.record,
+            "stale",
+        )
 
     def verify_stop(self):
         _require(
@@ -515,6 +533,8 @@ def _apply(
             # A competing external Podman user still need not honor oc-box's
             # locks. Bind dispatch to the full ID and treat failed readback as
             # uncertain; never retry inside this pass.
+            if reviewed is not None:
+                reviewed.dispatch.started = True
             attempted = True
             engine.update(before.ident, flags)
             after = snapshot()

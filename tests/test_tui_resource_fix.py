@@ -1,5 +1,6 @@
 """Verify dashboard Fix dispatch against synthetic Podman and cgroup evidence."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
@@ -7,6 +8,7 @@ from io import StringIO
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -135,26 +137,26 @@ class ResourceFixTests(unittest.TestCase):
             "state": state,
             "pressure" if state == "running" else "last_pressure": pressure,
         }
+        self.collect()
+        review = resource_fix.plan(self.item)
+        [choice] = [proposal for proposal in review.proposals if proposal.available]
+        return review, choice
+
+    def collect(self):
         with patch.object(
             tui_backend.status_report,
             "collect_reports",
             return_value={"workspaces": [self.item]},
         ):
             self.backend.collect()
-        review = resource_fix.plan(self.item)
-        [choice] = [proposal for proposal in review.proposals if proposal.available]
-        return review, choice
 
     def observation(self, *, room=5000, leaf=None):
         pid, start, _, original_leaf = self.kernel_identity
+        leaf = original_leaf if leaf is None else leaf
         return {
             "state": {
-                "identity": [
-                    pid,
-                    start,
-                    14,
-                    *(original_leaf if leaf is None else leaf),
-                ],
+                "identity": [pid, start, 14, *leaf],
+                "leaf": list(leaf),
                 "monotonic_ns": time.monotonic_ns(),
             },
             "resources": {
@@ -177,6 +179,38 @@ class ResourceFixTests(unittest.TestCase):
             self.apply(review, choice, **mode)
         self.assertEqual(caught.exception.reason, reason)
         self.assertNotIn("PRIVATE_DIAGNOSTIC", str(caught.exception))
+        return str(caught.exception)
+
+    def test_stop_after_review_stays_stale_after_same_observation_refresh(self):
+        review, choice = self.review()
+        control.request_stop(self.path)
+        self.collect()
+        self.assert_refused("stale", review, choice)
+        self.owner.assert_not_called()
+        self.open_engine.assert_not_called()
+        self.assertFalse((box.state_root() / ".resource-budget.lock").exists())
+
+    def test_approval_is_consumed_atomically_and_same_observation_cannot_reissue(self):
+        review, choice = self.review()
+        entered, release = threading.Event(), threading.Event()
+
+        def apply(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(3))
+
+        with patch.object(host, "apply", side_effect=apply) as action:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                running = pool.submit(self.apply, review, choice)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    self.collect()
+                    self.assert_refused("stale", review, choice)
+                    action.assert_called_once()
+                finally:
+                    release.set()
+                self.assertIsNone(running.result(timeout=3))
+            self.collect()
+            self.assert_refused("stale", review, choice)
 
     def test_preview_cancel_and_mode_refusals_do_not_probe_or_write(self):
         review, choice = self.review()
@@ -185,7 +219,7 @@ class ResourceFixTests(unittest.TestCase):
             self.assert_refused("readonly", review, choice, read_only=True)
             self.assert_refused("readonly", review, choice, demo=True)
             self.assert_refused("unavailable", review, None)  # A dismissed review.
-            forged = replace(choice, target=choice.target + monitor._STEPS["tasks"])
+            forged = replace(choice, target=choice.current)
             self.assert_refused(
                 "unavailable", replace(review, proposals=(forged,)), forged
             )
@@ -224,49 +258,98 @@ class ResourceFixTests(unittest.TestCase):
             [(CONTAINER, ("--cpu-period=100000", "--cpu-quota=450000"))],
         )
         self.assertEqual(self.path.read_bytes(), self.saved)
+        self.assertFalse(monitor.manual_update_pending(self.path, CONTAINER, STARTED))
 
     def test_live_requires_current_sample_capacity_and_stop_epoch(self):
-        review, choice = self.review()
+        approvals = [self.review() for _ in range(3)]
         self.sample.side_effect = [
             self.observation(room=0),
             self.observation(room=None),
             self.observation(leaf=(1, 3)),
         ]
-        for reason in ("reserve", "reserve", "stale"):
-            self.assert_refused(reason, review, choice)
+        for reason, approval in zip(("reserve", "reserve", "stale"), approvals):
+            self.assert_refused(reason, *approval)
         with monitor._budget(self.path) as admitted:
             self.assertTrue(admitted)
-            self.assert_refused("busy", review, choice)
+            self.assert_refused("busy", *self.review())
 
         def sample(*args):
             control.request_stop(self.path)
             return self.observation()
 
         self.sample.side_effect = sample
-        self.assert_refused("stale", review, choice)
+        self.assert_refused("stale", *self.review())
         self.assertEqual(self.engine.calls, [])
         self.assertEqual(self.path.read_bytes(), self.saved)
+        self.assertFalse(monitor.manual_update_pending(self.path, CONTAINER, STARTED))
 
     def test_live_guarded_recovery_and_uncertain_dispatch(self):
-        review, choice = self.review()
         with patch.object(host.runtime_safeguard, "load", return_value=object()):
-            self.assert_refused("unavailable", review, choice)
+            self.assert_refused("unavailable", *self.review())
         self.owner.return_value = False
-        self.assert_refused("busy", review, choice)
+        self.assert_refused("busy", *self.review())
         self.owner.assert_called_once_with(box, self.data, create_runtime=False)
         self.open_engine.assert_not_called()
         self.owner.return_value = True
         self.sample.side_effect = lambda *args: self.observation()
         self.owner.side_effect = [True, False]
-        self.assert_refused("busy", review, choice)
+        self.assert_refused("busy", *self.review())
         self.assertEqual(self.engine.calls, [])
+        self.assertFalse(monitor.manual_update_pending(self.path, CONTAINER, STARTED))
         self.owner.side_effect = None
-        with patch.object(
-            self.engine, "update", side_effect=OSError("PRIVATE_DIAGNOSTIC")
-        ) as update:
-            self.assert_refused("unverified", review, choice)
+        review, choice = self.review()
+        pressure = self.path.with_name(monitor._PRESSURE)
+        before = pressure.read_bytes()
+
+        def dispatch(*args):
+            self.assertTrue(
+                monitor.manual_update_pending(self.path, CONTAINER, STARTED)
+            )
+            raise OSError("PRIVATE_DIAGNOSTIC")
+
+        with patch.object(self.engine, "update", side_effect=dispatch) as update:
+            self.assertIn(
+                "stop the workspace normally",
+                self.assert_refused("unverified", review, choice),
+            )
             update.assert_called_once_with(CONTAINER, ("--pids-limit=2560",))
+        self.assertEqual(pressure.read_bytes(), before)
         self.assertEqual(self.path.read_bytes(), self.saved)
+        self.assertTrue(monitor.manual_update_pending(self.path, CONTAINER, STARTED))
+        self.assertFalse(
+            monitor.manual_update_pending(self.path, CONTAINER, "2026-01-03T03:04:05Z")
+        )
+        self.assert_refused("stale", review, choice)
+        self.assert_refused("unverified", *self.review())
+
+        worker = monitor.Monitor(
+            box,
+            self.path,
+            self.data,
+            self.engine.container,
+            {},
+            -1,
+            allow_updates=True,
+        )
+        sample = self.observation()
+        sample["resources"]["tasks"]["constrained"] = True
+        read_pending = monitor.manual_update_pending
+
+        def guarded_pending(*args):
+            with monitor._budget(self.path) as admitted:
+                self.assertFalse(admitted)
+            return read_pending(*args)
+
+        with (
+            patch.object(worker, "_may_apply", return_value=True),
+            patch.object(host.actuator, "live") as automatic,
+            patch.object(
+                monitor, "manual_update_pending", side_effect=guarded_pending
+            ) as check,
+        ):
+            worker._apply(sample, {"tasks": 4096})
+            check.assert_called_once_with(self.path, CONTAINER, STARTED)
+            automatic.assert_not_called()
 
     def test_permanent_checks_and_updates_persisted_cap_then_publishes(self):
         self.stop()
@@ -297,7 +380,6 @@ class ResourceFixTests(unittest.TestCase):
 
     def test_permanent_rejects_replaced_restarted_or_changed_stopped_limit(self):
         self.stop()
-        review, choice = self.review()
         original = deepcopy(self.engine.container)
         for scenario in (
             "id",
@@ -309,6 +391,7 @@ class ResourceFixTests(unittest.TestCase):
         ):
             with self.subTest(scenario=scenario):
                 self.engine.container = deepcopy(original)
+                review, choice = self.review()
                 if scenario == "id":
                     self.engine.container["Id"] = "c" * 64
                 elif scenario == "started_at":
@@ -332,17 +415,70 @@ class ResourceFixTests(unittest.TestCase):
 
     def test_permanent_failure_retains_intent_and_never_redispatches(self):
         self.stop()
-        review, choice = self.review()
         with box.workspace_lock(self.path):
-            self.assert_refused("busy", review, choice)
+            self.assert_refused("busy", *self.review())
+        review, choice = self.review()
+        native_update = self.engine.update
+
+        def lose_acknowledgement(ident, flags):
+            native_update(ident, flags)
+            raise OSError("PRIVATE_DIAGNOSTIC")
+
         with patch.object(
-            self.engine, "update", side_effect=OSError("PRIVATE_DIAGNOSTIC")
+            self.engine, "update", side_effect=lose_acknowledgement
         ) as update:
-            self.assert_refused("unverified", review, choice)
+            self.assertIn(
+                "does not dispatch", self.assert_refused("unverified", review, choice)
+            )
             self.assertEqual(self.path.read_bytes(), self.saved)
             self.assertIsNotNone(workspace_reset.pending(box, self.path, self.data))
-            self.assert_refused("busy", review, choice)
+            self.assert_refused("stale", review, choice)
+            self.assert_refused("unverified", *self.review())
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(
+                    box.main(
+                        ["reset", "--workspace", WORKSPACE, "--pids-limit", "2560"]
+                    ),
+                    0,
+                )
             update.assert_called_once_with(CONTAINER, ("--pids-limit=2560",))
+        self.assertIn("Verified stopped container limits", output.getvalue())
+        self.assertIsNone(workspace_reset.pending(box, self.path, self.data))
+        self.assertEqual(box.read_json(self.path)["pids"], 2560)
+
+    def test_permanent_predispatch_removes_only_the_owned_intent(self):
+        self.stop()
+        publish = host.workspace_preferences._OwnedIntent.publish
+        intent = self.path.with_name(workspace_reset._PENDING_FILE)
+        for scenario in ("own", "copied", "registry"):
+            with self.subTest(scenario=scenario):
+                review, choice = self.review()
+
+                def stop_after_publish(owned, value):
+                    publish(owned, value)
+                    if scenario == "copied":
+                        donor = intent.with_suffix(".donor")
+                        donor.write_bytes(intent.read_bytes())
+                        donor.chmod(0o600)
+                        donor.replace(intent)
+                    if scenario == "registry":
+                        box.atomic_json(self.path, self.data)
+                    control.request_stop(self.path)
+
+                with patch.object(
+                    host.workspace_preferences._OwnedIntent,
+                    "publish",
+                    stop_after_publish,
+                ):
+                    reason = "stale" if scenario == "own" else "unverified"
+                    self.assert_refused(reason, review, choice)
+                self.assertEqual(self.engine.calls, [])
+                if scenario == "own":
+                    self.assertFalse(intent.exists())
+                else:
+                    self.assertTrue(intent.exists())
+                    intent.unlink()  # Discard synthetic donor evidence between cases.
 
     def test_permanent_registry_readback_is_required_before_success(self):
         self.stop()

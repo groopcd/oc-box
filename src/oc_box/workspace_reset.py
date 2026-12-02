@@ -40,6 +40,13 @@ _CREATION_OPTIONS = (
 )
 
 
+class PendingUpdateError(ValueError):
+    """A dashboard update has unresolved stopped-resource intent."""
+
+    def __init__(self):
+        super().__init__(PENDING_MESSAGE)
+
+
 def legacy(args):
     return not (
         args.reset_recreate
@@ -323,6 +330,17 @@ def saved_limits(data):
 
 def apply_fixed(box, path, data, request, intent, *, reviewed=None):
     """Apply and publish fixed limits; interactive callers get quiet fixed errors."""
+    if reviewed is None:
+        return _apply_fixed(box, path, data, request, intent, None, None)
+    if intent is not None:
+        raise PendingUpdateError()
+    with workspace_preferences._OwnedIntent(
+        box, path, data["id"], _PENDING_FILE
+    ) as owned:
+        return _apply_fixed(box, path, data, request, None, reviewed, owned)
+
+
+def _apply_fixed(box, path, data, request, intent, reviewed, owned):
     if __package__:
         from . import resource_limit_apply
     else:
@@ -339,22 +357,33 @@ def apply_fixed(box, path, data, request, intent, *, reviewed=None):
         _validate_witness(box, witness)
         prepared = True
         if intent is None:
+            value = {
+                "version": 1,
+                "workspace": data["id"],
+                "witness": witness,
+                "limits": desired,
+            }
             # Keep workspace.json untouched until the actuator verifies the
             # exact resource and its limits after the native operation.
-            with box._atomic_json_file(
-                pending_path, durable=True, replace=False
-            ) as stream:
-                json.dump(
-                    {
-                        "version": 1,
-                        "workspace": data["id"],
-                        "witness": witness,
-                        "limits": desired,
-                    },
-                    stream,
-                )
+            if owned is not None:
+                owned.publish(value)
+            else:
+                with box._atomic_json_file(
+                    pending_path, durable=True, replace=False
+                ) as stream:
+                    json.dump(value, stream)
         elif witness != expected:
             raise box.BoxError(PENDING_MESSAGE)
+
+    def keep_or_clear():
+        if reviewed.dispatch.started:
+            raise PendingUpdateError()
+        if prepared:
+            try:
+                reviewed.verify_registration(box)
+                owned.remove(data, never_dispatched=True)
+            except (OSError, ValueError, box.BoxError):
+                raise PendingUpdateError() from None
 
     try:
         binding = {} if reviewed is None else {"reviewed": reviewed}
@@ -363,8 +392,7 @@ def apply_fixed(box, path, data, request, intent, *, reviewed=None):
         )
     except resource_limit_apply.LimitError as exc:
         if reviewed is not None:
-            if prepared:
-                raise resource_limit_apply.LimitError("unverified") from None
+            keep_or_clear()
             raise
         reason = getattr(exc, "reason", None)
         explanation = {
@@ -381,28 +409,37 @@ def apply_fixed(box, path, data, request, intent, *, reviewed=None):
         raise box.BoxError(explanation + suffix) from None
     except OSError:
         if reviewed is not None:
-            raise resource_limit_apply.LimitError(
-                "unverified" if prepared else "unsupported"
-            ) from None
+            keep_or_clear()
+            raise resource_limit_apply.LimitError("unsupported") from None
         raise box.BoxError(
             "Stopped resource update could not be completed. " + PENDING_MESSAGE
         ) from None
+    except KeyboardInterrupt:
+        if reviewed is not None:
+            keep_or_clear()
+        raise
     if type(verified) is not dict or any(
         type(verified.get(name)) is not int or verified[name] != amount
         for name, amount in changes.items()
     ):
         if reviewed is not None:
-            raise resource_limit_apply.LimitError("unverified")
+            raise PendingUpdateError()
         raise box.BoxError(
             "Stopped resource limits could not be verified. " + PENDING_MESSAGE
         )
+    if reviewed is not None and (
+        not reviewed.dispatch.started or owned.published is None
+    ):
+        raise PendingUpdateError()
 
     # A value already set in both Podman and the registry is a true no-op:
     # preserve the saved spelling, and make no registry write.
     saved = saved_limits(data)
     updates = {name: value for name, value in desired.items() if saved[name] != value}
     try:
+        updated = data
         if reviewed is not None:
+            reviewed.verify_registration(box)
             reviewed.verify_stop()
         if updates:
             updated = {**data, **_saved_values(updates)}
@@ -412,12 +449,14 @@ def apply_fixed(box, path, data, request, intent, *, reviewed=None):
         if prepared or intent is not None:
             if reviewed is not None:
                 reviewed.verify_stop()
-            with workspace_preferences._directory(path, data["id"]) as directory:
-                os.unlink(_PENDING_FILE, dir_fd=directory.fd)
-                os.fsync(directory.fd)
+                owned.remove(updated)
+            else:
+                with workspace_preferences._directory(path, data["id"]) as directory:
+                    os.unlink(_PENDING_FILE, dir_fd=directory.fd)
+                    os.fsync(directory.fd)
     except (OSError, ValueError, box.BoxError):
         if reviewed is not None:
-            raise resource_limit_apply.LimitError("unverified") from None
+            raise PendingUpdateError() from None
         raise box.BoxError(
             "Stopped limits were verified, but registry publication or cleanup was not confirmed. "
             + PENDING_MESSAGE
