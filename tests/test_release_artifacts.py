@@ -775,6 +775,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                 '    printf "%s\\n" "$VERDICT"\n'
                 '    test "$VERIFIER_FAIL" = 0 ;;\n'
                 "  tools/check_release_artifacts.py) exit 0 ;;\n"
+                '  tools/check_release.py) test "$CATALOGUED" = true ;;\n'
                 "  *) exit 99 ;;\nesac\n"
             ),
         }
@@ -784,14 +785,19 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             path.chmod(0o700)
 
         for step, script in steps.items():
-            for verdict, failure in (
-                ("true", "0"),
-                ("false", "0"),
-                ("unexpected", "0"),
-                ("true", "1"),
-            ):
-                with self.subTest(step=step, verdict=verdict, failure=failure):
-                    work = self.work / f"{step}-{verdict}-{failure}"
+            cases = [
+                ("true", "0", "true"),
+                ("false", "0", "true"),
+                ("unexpected", "0", "true"),
+                ("true", "1", "true"),
+            ]
+            if step == "artifacts":
+                cases.append(("false", "0", "false"))
+            for verdict, failure, listed in cases:
+                with self.subTest(
+                    step=step, verdict=verdict, failure=failure, listed=listed
+                ):
+                    work = self.work / f"{step}-{verdict}-{failure}-{listed}"
                     work.mkdir()
                     output, calls = work / "output", work / "calls"
                     result = subprocess.run(
@@ -806,6 +812,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                             "PUBLISH_REQUESTED": "true",
                             "VERDICT": verdict,
                             "VERIFIER_FAIL": failure,
+                            "CATALOGUED": listed,
                             "CALLS": str(calls),
                         },
                         capture_output=True,
@@ -813,13 +820,20 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                         timeout=10,
                     )
                     expected = ["tools/check_published_release.py"]
-                    if verdict == "unexpected" or failure == "1":
+                    new_artifacts = step == "artifacts" and verdict == "false"
+                    if new_artifacts:
+                        expected.extend(
+                            (
+                                "tools/check_release_artifacts.py",
+                                "tools/check_release.py",
+                            )
+                        )
+                    if verdict == "unexpected" or failure == "1" or listed == "false":
                         self.assertNotEqual(result.returncode, 0)
                         self.assertFalse(output.exists())
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        if step == "artifacts" and verdict == "false":
-                            expected.append("tools/check_release_artifacts.py")
+                        if new_artifacts:
                             self.assertEqual(
                                 output.read_text(), "publish_validated=true\n"
                             )
