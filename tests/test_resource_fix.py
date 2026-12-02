@@ -109,6 +109,12 @@ class ResourceFixPlanTests(unittest.TestCase):
         self.assertIsNone(
             resource_fix.command(replace(live_review, swap_limit=None), edited)
         )
+        self.assertIn(
+            "--memory-swap=-1",
+            resource_fix.command(
+                replace(live_review, swap_limit=None, swap_unlimited=True), edited
+            ),
+        )
         stopped = resource_fix.plan(self.items[-1])
         _, permanent = stopped.proposals
         edited = resource_fix.edit(stopped, permanent, "10g")
@@ -146,6 +152,9 @@ class ResourceFixPlanTests(unittest.TestCase):
             resource_fix.command(swap, edited_swap),
             f"podman --remote=false update --memory={8 * gib} "
             f"--memory-swap={12 * gib} -- {swap.container_id}",
+        )
+        self.assertIsNone(
+            resource_fix.command(replace(swap, memory_limit=None), edited_swap)
         )
 
     def test_permanent_preview_cannot_lower_a_higher_saved_limit(self):
