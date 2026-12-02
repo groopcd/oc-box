@@ -33,6 +33,8 @@ read_live_cgroup = live._cgroup
 class FixtureEngine:
     def __init__(self, data, cpu=4, memory=8 * GIB, swap=8 * GIB, *, volume=None):
         self.calls = []
+        self.persisted = None
+        self.other_resources = {}
         self.scope = Mock(return_value=("fixture-scope",))
         self.roots = ()
         self.observed = live._Live(
@@ -90,11 +92,43 @@ class FixtureEngine:
             return copy.deepcopy(self.container)
         raise AssertionError("Wrong inspect target")
 
+    def _run(self, args, limit):
+        if (
+            args != ("generate", "spec", "--compact", "--name=false", "--", CONTAINER)
+            or limit != 1024 * 1024
+        ):
+            raise AssertionError("Unexpected generated-spec query")
+        host = (
+            self.persisted
+            if self.persisted is not None
+            else self.container["HostConfig"]
+        )
+        resources = copy.deepcopy(self.other_resources)
+        resources.setdefault("cpu", {}).update(
+            quota=host["CpuQuota"], period=host["CpuPeriod"]
+        )
+        resources.setdefault("memory", {}).update(
+            limit=host["Memory"], swap=host["MemorySwap"]
+        )
+        resources.setdefault("pids", {})["limit"] = host["PidsLimit"]
+        return json.dumps(
+            {
+                "name": self.name,
+                "labels": self.container["Config"]["Labels"],
+                "resource_limits": resources,
+                "env": {"TOKEN": "PRIVATE_GENERATED_SPEC"},
+            }
+        ).encode()
+
     def update(self, ident, flags):
         self.calls.append((ident, tuple(flags)))
         cpu, memory, swap = self.observed.cpu, self.observed.memory, self.observed.swap
         tasks = self.observed.tasks
-        limits = self.container["HostConfig"]
+        limits = (
+            self.persisted
+            if self.persisted is not None
+            else self.container["HostConfig"]
+        )
         for flag, value in (arg.split("=", 1) for arg in flags):
             if flag == "--cpu-period":
                 cpu = (cpu[0], int(value))
@@ -520,9 +554,16 @@ class ApplyTests(unittest.TestCase):
 
     def test_compute_live_four_limits_and_last_moment_admission(self):
         self.setup_compute()
+        self.engine.container["HostConfig"]["NanoCpus"] = 4 * 10**9
         changes = {"cpu": 4501, "memory": 10 * GIB, "swap": 0, "tasks": 4096}
+        order = []
+
+        def snapshot(*args, **kwargs):
+            order.append("snapshot")
+            return self.engine.observed
 
         def admit():
+            order.append("admit")
             self.assertEqual(self.engine.calls, [])
             with self.assertRaises(workspace_control.ControlError):
                 with workspace_control.admission(self.path, timeout=0):
@@ -532,12 +573,31 @@ class ApplyTests(unittest.TestCase):
                     self.fail("update gate was not held")
 
         admission = Mock(side_effect=admit)
-        result = self.compute_live(
-            changes,
-            expected={"tasks": 2048, "cpu": 4000, "memory": 8 * GIB, "swap": 8 * GIB},
-            admit=admission,
-        )
+        update = self.engine.update
+
+        def native_update(ident, flags):
+            update(ident, flags)
+            self.engine.container["HostConfig"]["NanoCpus"] = 4_501_000_000
+
+        with (
+            patch.object(live, "_cgroup", side_effect=snapshot),
+            patch.object(self.engine, "update", side_effect=native_update),
+        ):
+            result = self.compute_live(
+                changes,
+                expected={
+                    "tasks": 2048,
+                    "cpu": 4000,
+                    "memory": 8 * GIB,
+                    "swap": 8 * GIB,
+                },
+                admit=admission,
+                dispatch=lambda: order.append("dispatch"),
+            )
         self.assertEqual(result, changes)
+        self.assertEqual(
+            order, ["snapshot", "admit", "snapshot", "dispatch", "snapshot"]
+        )
         admission.assert_called_once_with()
         self.assertEqual(
             self.engine.calls,
@@ -564,7 +624,7 @@ class ApplyTests(unittest.TestCase):
             self.engine.calls,
             [
                 (CONTAINER, (f"--memory={6 * GIB}", f"--memory-swap={14 * GIB}")),
-                (CONTAINER, (f"--memory-swap={7 * GIB}",)),
+                (CONTAINER, (f"--memory={6 * GIB}", f"--memory-swap={7 * GIB}")),
             ],
         )
         self.assertEqual(self.engine.observed.memory, 6 * GIB)
@@ -587,6 +647,75 @@ class ApplyTests(unittest.TestCase):
             self.compute_live({"tasks": 4096}, expected={"tasks": 2048}, admit=admit)
         self.assertEqual(caught.exception.reason, "stale")
         self.assertEqual(self.engine.calls, [])
+
+    def test_compute_live_rechecks_companion_ram_after_swap_admission(self):
+        self.setup_compute()
+
+        def admit():
+            # An external edit kept the same swap-only allowance, but the
+            # previously planned combined flag is now wrong.
+            self.engine.container["HostConfig"].update(
+                Memory=10 * GIB, MemorySwap=18 * GIB
+            )
+            self.engine.observed = replace(self.engine.observed, memory=10 * GIB)
+
+        dispatch = Mock()
+        with self.assertRaises(compute.LimitError) as caught:
+            self.compute_live(
+                {"swap": 4 * GIB},
+                expected={"swap": 8 * GIB},
+                admit=admit,
+                dispatch=dispatch,
+            )
+        self.assertEqual(caught.exception.reason, "stale")
+        dispatch.assert_not_called()
+        self.assertEqual(self.engine.calls, [])
+
+    def test_compute_live_rechecks_stop_intent_after_dispatch_callback(self):
+        self.setup_compute()
+        with self.assertRaises(compute.LimitError) as caught:
+            self.compute_live(
+                {"cpu": 4500},
+                dispatch=lambda: workspace_control.request_stop(self.path),
+            )
+        self.assertEqual(caught.exception.reason, "stale")
+        self.assertEqual(self.engine.calls, [])
+
+    def test_compute_matches_unlimited_swap_semantics_in_native_readback(self):
+        self.setup_compute()
+        self.engine.container["HostConfig"]["MemorySwap"] = 0
+        self.engine.observed = replace(self.engine.observed, swap=-1)
+        update = self.engine.update
+
+        def unset_unlimited_swap(ident, flags):
+            update(ident, flags)
+            self.engine.container["HostConfig"]["MemorySwap"] = 0
+
+        with patch.object(self.engine, "update", side_effect=unset_unlimited_swap):
+            self.assertEqual(
+                self.compute_live({"memory": 4 * GIB}, expected={"swap": -1}),
+                {"memory": 4 * GIB},
+            )
+        self.assertEqual(
+            self.engine.calls,
+            [(CONTAINER, (f"--memory={4 * GIB}", "--memory-swap=-1"))],
+        )
+        self.setup_compute(stopped=True)
+        self.engine.container["HostConfig"]["MemorySwap"] = 0
+        prepare = Mock()
+        self.assertEqual(
+            self.compute_offline({"memory": 4 * GIB}, prepare=prepare),
+            {"memory": 4 * GIB},
+        )
+        self.assertEqual(self.engine.container["HostConfig"]["MemorySwap"], -1)
+        self.engine.container["HostConfig"]["MemorySwap"] = 0
+        self.assertEqual(
+            self.compute_offline(
+                {"memory": 4 * GIB}, expected=prepare.call_args.args[0]
+            ),
+            {"memory": 4 * GIB},
+        )
+        self.assertEqual(len(self.engine.calls), 1)
 
     def test_compute_live_requires_pids_kernel_agreement_before_and_after_update(self):
         self.setup_compute()
@@ -620,9 +749,10 @@ class ApplyTests(unittest.TestCase):
 
         with patch.object(live, "_cgroup") as cgroup:
             self.assertEqual(self.compute_offline(changes, prepare=prepare), changes)
-            self.assertEqual(set(prepared[0]), {"container", "binding"})
+            self.assertEqual(set(prepared[0]), {"container", "binding", "post"})
             self.assertEqual(prepared[0]["container"], CONTAINER)
             self.assertEqual(len(prepared[0]["binding"]), 64)
+            self.assertEqual(len(prepared[0]["post"]), 64)
             self.assertEqual(
                 self.compute_offline(changes, expected=prepared[0]), changes
             )
@@ -687,6 +817,44 @@ class ApplyTests(unittest.TestCase):
         )
         self.assertEqual(self.path.read_bytes(), self.saved)
 
+    def test_compute_offline_retry_verifies_complete_post_state_without_redispatch(
+        self,
+    ):
+        self.setup_compute(stopped=True)
+        changes = {"cpu": 5000}
+        prepare = Mock()
+        with patch.object(
+            self.engine, "update", side_effect=OSError("lost dispatch")
+        ) as update:
+            with self.assertRaises(compute.LimitError) as caught:
+                self.compute_offline(changes, prepare=prepare)
+            self.assertEqual(caught.exception.reason, "unverified")
+            update.assert_called_once()
+        witness = prepare.call_args.args[0]
+        replay = Mock()
+        host = self.engine.container["HostConfig"]
+        for scenario in (
+            "not-applied",
+            "companion-changed",
+            "unrelated-resource-changed",
+        ):
+            with self.subTest(scenario=scenario):
+                if scenario == "companion-changed":
+                    host.update(CpuQuota=500_000, Memory=10 * GIB)
+                if scenario == "unrelated-resource-changed":
+                    host["Memory"] = 8 * GIB
+                    self.engine.other_resources["cpu"] = {"shares": 1024}
+                with self.assertRaises(compute.LimitError) as caught:
+                    self.compute_offline(changes, expected=witness, prepare=replay)
+                self.assertEqual(caught.exception.reason, "unverified")
+        self.engine.other_resources.clear()
+        self.assertEqual(
+            self.compute_offline(changes, expected=witness, prepare=replay), changes
+        )
+        replay.assert_not_called()
+        self.assertEqual(self.engine.calls, [])
+        self.assertEqual(self.path.read_bytes(), self.saved)
+
     def test_compute_offline_sub_hundredth_core_and_no_op_preflight(self):
         self.setup_compute(stopped=True)
         prepare = Mock()
@@ -700,30 +868,147 @@ class ApplyTests(unittest.TestCase):
             [(CONTAINER, ("--cpu-period=1000000", "--cpu-quota=1000"))],
         )
 
-    def test_compute_refuses_storage_and_unrepresentable_live_bytes_before_open(self):
+    def test_compute_refuses_storage_and_unrepresentable_bytes_before_open(self):
         with patch.object(live, "_engine") as engine:
             for changes in ({"disk": 1}, {"tasks": True}, {"swap": 1}):
                 with self.subTest(changes=changes):
                     with self.assertRaises(compute.LimitError):
                         self.compute_live(changes)
+            with self.assertRaises(compute.LimitError):
+                compute.offline(self.box, self.path, self.data, {"memory": GIB + 1})
             engine.assert_not_called()
 
-    def test_compute_offline_refuses_cached_oci_readback_even_for_a_no_op(self):
+    def test_stopped_generate_spec_uses_bounded_detached_local_transport(self):
+        self.setup_compute(stopped=True)
+        args = ("generate", "spec", "--compact", "--name=false", "--", CONTAINER)
+        limit = 1024 * 1024
+        raw = self.engine._run(args, limit)
+        binary = Mock()
+        environment = {"PATH": "/bin"}
+        engine = live._Engine(binary, environment, 42)
+        record = live._workspace_record(self.box, WORKSPACE)
+        with patch.object(
+            live.workspace_podman, "_capture_pinned", return_value=(0, raw)
+        ) as capture:
+            host, resources = compute._persisted_resources(
+                engine, record, CONTAINER, self.engine.container["HostConfig"]
+            )
+        self.assertEqual(host["CpuQuota"], 400_000)
+        self.assertEqual(resources["cpu"]["quota"], 400_000)
+        self.assertNotIn("PRIVATE_GENERATED_SPEC", repr((host, resources)))
+        capture.assert_called_once_with(
+            binary,
+            ("--remote=false", *args),
+            environment,
+            42,
+            limit,
+            detach_terminal=True,
+        )
+
+    def test_compute_offline_plans_and_verifies_using_saved_spec_not_cached_inspect(
+        self,
+    ):
         self.setup_compute(stopped=True)
         bundle = (
             Path(self.engine.scope()[0]) / "overlay-containers" / CONTAINER / "userdata"
         )
         bundle.mkdir(parents=True)
         generated = bundle / "config.json"
-        generated.write_text("{}")
+        generated.write_text('{"cached":true}')
         self.engine.container.update(
             StaticDir=str(bundle), OCIConfigPath=str(generated)
         )
+        stale = copy.deepcopy(self.engine.container["HostConfig"])
+        self.engine.persisted = {**stale, "CpuQuota": 500_000, "Memory": 12 * GIB}
+        self.engine.other_resources = {
+            "cpu": {"shares": 1024},
+            "memory": {"reservation": GIB},
+            "unified": {"memory.low": "4096"},
+        }
+        other_resources = copy.deepcopy(self.engine.other_resources)
         prepare = Mock()
-        with self.assertRaises(compute.LimitError) as caught:
-            self.compute_offline({"cpu": 4000}, prepare=prepare)
-        self.assertEqual(caught.exception.reason, "podman-limits")
+        changes = {"cpu": 4000, "memory": 6 * GIB, "tasks": 4096}
+        self.assertEqual(self.compute_offline(changes, prepare=prepare), changes)
+        (witness,) = prepare.call_args.args
+        self.assertEqual(set(witness), {"container", "binding", "post"})
+        self.assertEqual(self.compute_offline(changes, expected=witness), changes)
+        self.assertEqual(
+            self.engine.calls,
+            [
+                (
+                    CONTAINER,
+                    (
+                        "--pids-limit=4096",
+                        CPU_PERIOD,
+                        "--cpu-quota=400000",
+                        f"--memory={6 * GIB}",
+                        f"--memory-swap={10 * GIB}",
+                    ),
+                )
+            ],
+        )
+        self.assertEqual(self.engine.container["HostConfig"], stale)
+        self.assertEqual(self.engine.other_resources, other_resources)
+        self.assertEqual(generated.read_text(), '{"cached":true}')
+
+    def test_compute_offline_detects_unrelated_persisted_resource_change(self):
+        self.setup_compute(stopped=True)
+        self.engine.other_resources["cpu"] = {"shares": 1024}
+        update = self.engine.update
+
+        def mutate_unrelated_resource(ident, flags):
+            update(ident, flags)
+            self.engine.other_resources["cpu"]["shares"] = 2048
+
+        with patch.object(self.engine, "update", side_effect=mutate_unrelated_resource):
+            with self.assertRaises(compute.LimitError) as caught:
+                self.compute_offline({"tasks": 4096})
+        self.assertEqual(caught.exception.reason, "unverified")
+        self.assertEqual(self.engine.calls, [(CONTAINER, ("--pids-limit=4096",))])
+
+    def test_compute_offline_requires_comparable_generated_spec_before_prepare(self):
+        self.setup_compute(stopped=True)
+        args = ("generate", "spec", "--compact", "--name=false", "--", CONTAINER)
+        expected_spec = json.loads(self.engine._run(args, 1024 * 1024))
+        cases = (
+            b"PRIVATE_GENERATED_SPEC",
+            b"{}",
+            {**expected_spec, "name": "another-container"},
+            {**expected_spec, "labels": {LABEL: "d" * 32}},
+            {**expected_spec, "resource_limits": None},
+            {**expected_spec, "resource_limits": {"cpu": {"quota": "400000"}}},
+            {**expected_spec, "resource_limits": {"unified": {"cpu.max": "max"}}},
+            {**expected_spec, "unified": {"memory.max": "4096"}},
+            OSError("PRIVATE_GENERATED_SPEC"),
+        )
+        prepare = Mock()
+        for value in cases:
+            with self.subTest(case=type(value).__name__):
+                reply = (
+                    value if not isinstance(value, dict) else json.dumps(value).encode()
+                )
+                with patch.object(self.engine, "_run", side_effect=[reply]):
+                    with self.assertRaises(compute.LimitError) as caught:
+                        self.compute_offline({"cpu": 4000}, prepare=prepare)
+                self.assertEqual(caught.exception.reason, "podman-limits")
+                self.assertNotIn("PRIVATE_GENERATED_SPEC", str(caught.exception))
         prepare.assert_not_called()
         self.assertEqual(self.engine.calls, [])
-        generated.unlink()
-        self.assertEqual(self.compute_offline({"cpu": 5000}), {"cpu": 5000})
+
+    def test_compute_offline_rechecks_stopped_generation_across_generated_spec_query(
+        self,
+    ):
+        self.setup_compute(stopped=True)
+        run = self.engine._run
+
+        def restart_while_reading(*args):
+            self.engine.container["State"]["FinishedAt"] = "2026-01-05T00:00:00Z"
+            return run(*args)
+
+        prepare = Mock()
+        with patch.object(self.engine, "_run", side_effect=restart_while_reading):
+            with self.assertRaises(compute.LimitError) as caught:
+                self.compute_offline({"cpu": 4000}, prepare=prepare)
+        self.assertEqual(caught.exception.reason, "stale")
+        prepare.assert_not_called()
+        self.assertEqual(self.engine.calls, [])

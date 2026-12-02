@@ -14,6 +14,7 @@ if __package__:
     from . import (
         entrypoint_migration,
         runtime_safeguard,
+        status_report,
         tui_limits,
         workspace_podman,
         workspace_service,
@@ -22,6 +23,7 @@ if __package__:
 else:
     import entrypoint_migration
     import runtime_safeguard
+    import status_report
     import tui_limit_apply as verified
     import tui_limits
     import workspace_podman
@@ -39,6 +41,11 @@ _RANGES = {
     "swap": (0, tui_limits.MAX_MEMORY),
 }
 _OVERRIDES = frozenset(("pids.max", "cpu.max", "memory.max", "memory.swap.max"))
+_OCI_LIMITS = {
+    "cpu": {"quota": "CpuQuota", "period": "CpuPeriod"},
+    "memory": {"limit": "Memory", "swap": "MemorySwap"},
+    "pids": {"limit": "PidsLimit"},
+}
 
 
 def _requested(changes):
@@ -78,7 +85,12 @@ def _limits(host):
         and (quota <= 0 or period > 0)
         and 0 <= memory < 2**63
         and (combined in (-1, 0) or 0 < memory <= combined < 2**63)
-        and (nano is None or type(nano) is int and nano == 0)
+        # Native inspect derives NanoCpus from the quota at the default period.
+        and (
+            nano is None
+            or type(nano) is int
+            and nano in (0, quota * 10_000 if period == 100_000 and quota > 0 else 0)
+        )
         and (
             unified is None
             or type(unified) is dict
@@ -139,34 +151,76 @@ class _Snapshot:
     generation: tuple
     host: dict
     limits: dict
+    resources: dict | None = None
+    cgroup: verified._Live | None = None
 
 
-def _require_saved_inspect(info, scope):
-    # Podman inspect can source HostConfig from the generated OCI spec, even
-    # after the container exits. That file is not the persisted engine config
-    # rewritten by a stopped update. Never accept it as persistence evidence.
-    generated = info.get("OCIConfigPath", "")
-    if generated == "":
-        return
-    _require(type(generated) is str and len(generated) <= 4096, "podman-limits")
-    spec = Path(generated)
+def _persisted_resources(engine, record, ident, host):
+    # A stopped inspect can still read the last runtime spec from disk. Podman's
+    # public generate-spec command uses ConfigToSpec/ConfigWithNetworks instead;
+    # resource_limits comes from the persisted OCI resource specification.
+    generated = workspace_podman._json(
+        engine._run(
+            ("generate", "spec", "--compact", "--name=false", "--", ident),
+            verified._META_BYTES,
+        )
+    )
+    resources = generated["resource_limits"]
+    labels = generated["labels"]
     _require(
-        str(spec) == generated
-        and ".." not in spec.parts
-        and spec.name == "config.json"
-        and str(spec.parent) == info.get("StaticDir")
-        and spec.parent.is_relative_to(Path(scope[0])),
+        type(resources) is dict
+        and generated["name"] == record.row.container
+        and type(labels) is dict
+        and labels.get(status_report.LABEL) == record.row.workspace_id
+        and generated.get("pod", "") == "",
         "podman-limits",
     )
-    with workspace_podman._path_fd(str(spec.parent), os.geteuid(), directory=True) as (
-        fd,
-        _,
-    ):
-        try:
-            os.stat(spec.name, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return
-    raise LimitError("podman-limits")
+    unified = resources.get("unified", {})
+    _require(
+        type(unified) is dict
+        and all(type(value) is str for value in unified.values())
+        and generated.get("unified", unified) == unified,
+        "podman-limits",
+    )
+    projected = {**host, "CgroupConf": unified}
+    projected.pop("NanoCpus", None)
+    for group, fields in _OCI_LIMITS.items():
+        section = resources.get(group, {})
+        _require(type(section) is dict, "podman-limits")
+        for field, key in fields.items():
+            projected[key] = section.get(field, 0)
+    return projected, resources
+
+
+def _normalized_resources(resources, limits):
+    if resources is None or limits["swap"] != -1:
+        return resources
+    normalized = resources.copy()
+    memory = normalized.pop("memory", {}).copy()
+    memory.pop("swap", None)
+    if memory:
+        normalized["memory"] = memory
+    return normalized
+
+
+def _planned_resources(before, planned):
+    if before.resources is None:
+        return None
+    expected = before.resources.copy()
+    for group, fields in _OCI_LIMITS.items():
+        updates = {
+            field: planned[key]
+            for field, key in fields.items()
+            if planned[key] != before.host[key]
+        }
+        if updates:
+            expected[group] = {**expected.get(group, {}), **updates}
+    return expected
+
+
+def _digest(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _snapshot(engine, box, record, guard, scope, container, started_at):
@@ -179,8 +233,9 @@ def _snapshot(engine, box, record, guard, scope, container, started_at):
         and (guard is None or guard.container == ident),
         "stale",
     )
-    host = info["HostConfig"]
-    limits = _limits(host)
+    host = info["HostConfig"].copy()
+    resources = None
+    cgroup = None
     if started_at is not None:
         _require(
             entrypoint_migration.running_replacement(info)
@@ -201,7 +256,10 @@ def _snapshot(engine, box, record, guard, scope, container, started_at):
             ),
             "stale",
         )
-        _require_saved_inspect(info, scope)
+        host, resources = _check(
+            "podman-limits", _persisted_resources, engine, record, ident, host
+        )
+        _require(verified._owned_container(engine, record) == info, "stale")
     volume = verified._owned_volume(engine, box, record, info)
     mount = volume["Mountpoint"]
     _require(
@@ -225,11 +283,25 @@ def _snapshot(engine, box, record, guard, scope, container, started_at):
             ident,
             tasks=True,
         )
-        _verify_kernel(cgroup, host, limits)
         generation = (started_at, cgroup.identity, home)
     else:
         generation = (state["Status"], state["StartedAt"], state["FinishedAt"], home)
-    return _Snapshot(ident, generation, host, limits)
+    limits = _limits(host)
+    if cgroup is not None:
+        _verify_kernel(cgroup, host, limits)
+    # Keep one semantic encoding for an unlimited swap-only allowance. On the
+    # live path the kernel had to agree before normalizing the native value.
+    host.pop("NanoCpus", None)
+    if limits["swap"] == -1:
+        host["MemorySwap"] = -1
+    return _Snapshot(
+        ident,
+        generation,
+        host,
+        limits,
+        _normalized_resources(resources, limits),
+        cgroup,
+    )
 
 
 def _plan(before, changes):
@@ -254,19 +326,15 @@ def _plan(before, changes):
         memory, swap = host["Memory"], changes.get("swap", before.limits["swap"])
         _require(0 < memory and memory + swap < 2**53, "podman-limits")
         host["MemorySwap"] = -1 if swap == -1 else memory + swap
+        if "memory" not in changes:
+            flags.append(f"--memory={memory}")
         flags.append(f"--memory-swap={host['MemorySwap']}")
     return tuple(flags), host
 
 
 def _binding(engine, scope, before):
     evidence = (scope, tuple(pin.stamp for pin in engine.roots), before.generation)
-    encoded = json.dumps(
-        evidence, sort_keys=True, separators=(",", ":"), allow_nan=False
-    )
-    return {
-        "container": before.ident,
-        "binding": hashlib.sha256(encoded.encode()).hexdigest(),
-    }
+    return {"container": before.ident, "binding": _digest(evidence)}
 
 
 def _apply(
@@ -280,6 +348,7 @@ def _apply(
     data=None,
     expected=None,
     admit=None,
+    dispatch=None,
     prepare=None,
 ):
     attempted = False
@@ -319,7 +388,6 @@ def _apply(
             recheck()
             before = snapshot()
             same = all(before.limits[name] == value for name, value in changes.items())
-            witness = None
             if path is None:
                 _require(
                     expected is None
@@ -328,20 +396,35 @@ def _apply(
                     ),
                     "stale",
                 )
-            elif expected is not None or prepare is not None:
-                witness = _binding(engine, scope, before)
-                _require(expected is None or expected == witness, "stale")
+            elif expected is not None:
+                _require(
+                    all(
+                        expected[key] == value
+                        for key, value in _binding(engine, scope, before).items()
+                    ),
+                    "stale",
+                )
+                _require(
+                    same
+                    and _digest((before.host, before.resources)) == expected["post"],
+                    "unverified",
+                )
             if same:
                 allowed()
                 lock_current()
                 return {name: int(before.limits[name]) for name in changes}
             flags, planned = _plan(before, changes)
-            if prepare is not None and witness is not None:
-                prepare(witness)
-                recheck()
-                _require(snapshot() == before, "stale")
+            # Bind every saved/observed resource, including those absent from
+            # HostConfig, to the planned after-state before journaling.
+            post = _digest((planned, _planned_resources(before, planned)))
+            if prepare is not None:
+                prepare({**_binding(engine, scope, before), "post": post})
             if admit is not None:
                 admit()
+            recheck()
+            _require(snapshot() == before, "stale")
+            if dispatch is not None:
+                dispatch()
             allowed()
             lock_current()
             # A competing external Podman user still need not honor oc-box's
@@ -353,7 +436,7 @@ def _apply(
             _require(
                 after.ident == before.ident
                 and after.generation == before.generation
-                and after.host == planned
+                and _digest((after.host, after.resources)) == post
                 and all(after.limits[name] == value for name, value in changes.items())
             )
             recheck()
@@ -376,13 +459,16 @@ def live(
     *,
     expected: dict[str, int] | None = None,
     admit=None,
+    dispatch=None,
 ) -> dict[str, int]:
     """Verify live updates to one generation; CPU is millicores and swap is swap-only.
 
     Check supplied old limits exactly (-1 denotes unlimited). The automation
-    caller supplies its trusted policy/capacity recheck as ``admit()``; it runs
-    inside both gates just before a mutation and raises to abort. Raises
-    ``LimitError``; ``unverified`` means a dispatch may already have changed limits.
+    caller supplies its trusted policy/capacity recheck as ``admit()``. After
+    this callback the actuator verifies the full snapshot again, then calls
+    ``dispatch()`` for the caller's final owning-policy and stop checks. Both
+    callbacks run inside the gates and raise to abort. ``LimitError`` reason
+    ``unverified`` means a dispatch may already have changed limits.
     """
     _require(tui_limits._identity(workspace_id, container, started_at))
     changes = _requested(changes)
@@ -406,6 +492,7 @@ def live(
         started_at=started_at,
         expected=expected,
         admit=admit,
+        dispatch=dispatch,
     )
 
 
@@ -416,18 +503,21 @@ def offline(
 
     ``prepare(witness)`` may durably record intent in a separate sidecar before
     dispatch. It receives a private JSON-safe binding to the exact stopped
-    resource and is skipped for an already verified no-op. ``expected`` requires
-    the same binding on an explicit retry. The caller publishes registry changes
-    only after the verified result. ``LimitError.reason`` is a fixed category;
-    ``unverified`` means a dispatch may already have changed limits.
+    resource and expected limits, and is skipped for an already verified no-op.
+    ``expected`` verifies the same binding and full planned after-state on an
+    explicit retry; it never dispatches an update. The caller publishes registry
+    changes only after the verified result. ``LimitError.reason`` is a fixed
+    category; ``unverified`` means a dispatch may already have changed limits.
     """
     _require(type(data) is dict and type(data.get("id")) is str)
     _require(isinstance(path, (str, Path)))
     changes = _requested(changes)
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    _require(all(changes.get(name, 0) % page_size == 0 for name in ("memory", "swap")))
     if expected is not None:
         _require(
             type(expected) is dict
-            and set(expected) == {"container", "binding"}
+            and set(expected) == {"container", "binding", "post"}
             and all(
                 type(value) is str and _HEX_ID.fullmatch(value)
                 for value in expected.values()
