@@ -43,7 +43,11 @@ def _stamp(fd, watch):
 
 
 def _absent(fd, deadline):
-    for name in _COMPETITORS:
+    _absent_names(fd, _COMPETITORS, deadline)
+
+
+def _absent_names(fd, names, deadline):
+    for name in names:
         prepared._budget(deadline)
         try:
             os.stat(name, dir_fd=fd, follow_symlinks=False)

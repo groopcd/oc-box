@@ -17,9 +17,9 @@ from oc_box import web_studio_guest_resident_authority as wire
 from oc_box import web_studio_guest_static_config as static
 
 
-class GuestStaticConfigTests(unittest.TestCase):
+class GuestStaticConfigFixture:
     @contextmanager
-    def owner(self, cwd="/work/project"):
+    def owner(self, cwd="/work/project", *, profile=b"{}\n", populate=None):
         with ExitStack() as stack:
             root = Path(
                 stack.enter_context(TemporaryDirectory(prefix="ocb-guest-config-"))
@@ -37,7 +37,9 @@ class GuestStaticConfigTests(unittest.TestCase):
             ):
                 path.mkdir(mode=0o700, parents=True)
             (store / prepared._DB).write_bytes(b"SQLite format 3\0".ljust(100, b"\0"))
-            (config / prepared._PROFILE).write_bytes(b"{}\n")
+            (config / prepared._PROFILE).write_bytes(profile)
+            if populate is not None:
+                populate(root, self.home, self.project)
             self.mount_overrides = {}
 
             open_fd = prepared._open
@@ -103,6 +105,8 @@ class GuestStaticConfigTests(unittest.TestCase):
                 granted.result(timeout=2)
             yield owner
 
+
+class GuestStaticConfigTests(GuestStaticConfigFixture, unittest.TestCase):
     def observe(self, owner):
         return static.pin_guest_ancestors(owner, deadline=self.deadline)
 
