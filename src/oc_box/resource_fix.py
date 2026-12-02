@@ -82,8 +82,11 @@ def _blocked_by_parent(row, limit):
 
 def _saved_limit(configured, resource):
     if resource == "cpu":
+        saved = configured.get("cpu_cores")
+        if type(saved) not in (str, int, float):
+            return None
         try:
-            units = tui_limits._cpu_units(float(configured.get("cpu_cores")))
+            units = tui_limits._cpu_units(float(saved))
             return units / 100 if units is not None else None
         except (ValueError, TypeError, OverflowError):
             return None

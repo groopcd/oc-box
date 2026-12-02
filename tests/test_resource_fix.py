@@ -64,3 +64,8 @@ class ResourceFixPlanTests(unittest.TestCase):
         _, permanent = resource_fix.plan(stopped).proposals
         self.assertFalse(permanent.available)
         self.assertIn("already saves", permanent.reason)
+
+    def test_unlimited_resource_does_not_propose_a_new_finite_limit(self):
+        tasks = self.items[0]["pressure"]["resources"]["tasks"]
+        tasks.update(limit=None, limit_kind="unlimited")
+        self.assertEqual(resource_fix.plan(self.items[0]).proposals, ())
