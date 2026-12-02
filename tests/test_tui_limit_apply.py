@@ -146,7 +146,9 @@ class FixtureEngine:
                 tasks = limits["PidsLimit"] = int(value)
             else:
                 raise AssertionError("Unexpected update option")
-        self.observed = live._Live(self.observed.identity, cpu, memory, swap, tasks)
+        self.observed = replace(
+            self.observed, cpu=cpu, memory=memory, swap=swap, tasks=tasks
+        )
 
 
 class ApplyTests(unittest.TestCase):
@@ -552,7 +554,6 @@ class ApplyTests(unittest.TestCase):
 
     def test_cgroup_parser_binds_to_exact_pid_path_and_reads_real_fixture_limits(self):
         target_path = "/slice/libpod-" + CONTAINER + ".scope"
-        orig_read = live._read
         path = self.path.parent
         (path / "cpu.max").write_text("450000 100000\n")
         (path / "memory.max").write_text(f"{7 * GIB}\n")
@@ -569,19 +570,28 @@ class ApplyTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
-        def read(fd, name, **options):
-            return (
-                f"0::{target_path}"
-                if name == "cgroup"
-                else orig_read(fd, name, **options)
+        def pin(stack, ident, pid, encoded, parts):
+            self.assertEqual(
+                (ident, pid, encoded), (CONTAINER, os.getpid(), target_path.encode())
+            )
+            fd, info = stack.enter_context(
+                fake_path_fd(
+                    live._CGROUP_ROOT + target_path, os.geteuid(), directory=True
+                )
+            )
+            return live.resource_sampler._PinnedScope(
+                -1,
+                -1,
+                (fd,),
+                None,
+                frozenset(),
+                True,
+                [pid, 42, 33, info.st_dev, info.st_ino],
             )
 
         with (
             patch.object(live.workspace_podman, "_path_fd", fake_path_fd),
-            patch.object(live, "_read", side_effect=read),
-            patch.object(
-                live.history_overlap_domains, "observe_process_start", return_value=42
-            ),
+            patch.object(live.resource_sampler, "_pin", side_effect=pin),
         ):
             result = read_live_cgroup(os.getpid(), target_path, CONTAINER, tasks=True)
             self.assertEqual(result.identity[:3], (os.getpid(), 42, target_path))
@@ -591,6 +601,32 @@ class ApplyTests(unittest.TestCase):
             self.assertEqual(result.tasks, 8192)
             with self.assertRaises(tui_limits.LimitError):
                 read_live_cgroup(os.getpid(), "/other/foreign.scope", CONTAINER)
+
+    def test_apply_retains_uncertainty_when_unrequested_split_scope_cpu_changes(self):
+        self.engine.observed = replace(
+            self.engine.observed, scope_cpu=(400000, 100000), subgroup_cpu=True
+        )
+        update = self.engine.update
+
+        def reapply_with_scope_drift(ident, flags):
+            update(ident, flags)
+            self.engine.observed = replace(
+                self.engine.observed, scope_cpu=(401000, 100000)
+            )
+
+        with patch.object(self.engine, "update", side_effect=reapply_with_scope_drift):
+            with self.assertRaises(tui_limits.LimitError) as caught:
+                self.apply(tui_limits.LimitDraft(self.base, memory=10 * GIB))
+        self.assertEqual(caught.exception.reason, "unverified")
+        self.assertEqual(len(self.engine.calls), 1)
+        self.assertTrue(monitor.manual_update_pending(self.path, CONTAINER, STARTED))
+
+    def test_apply_rejects_unified_resource_override_before_dispatch(self):
+        self.engine.container["HostConfig"]["CgroupConf"] = {"cpu.max": "400000 100000"}
+        self.assert_refused(
+            "podman-limits", tui_limits.LimitDraft(self.base, cpu=450_000)
+        )
+        self.assertFalse(monitor.manual_update_pending(self.path, CONTAINER, STARTED))
 
     def setup_compute(self, *, stopped=False):
         root = self.path.parent / "volumes"
@@ -701,7 +737,7 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(self.engine.observed.cpu_units(), 400_000)
         self.assertEqual(self.engine.observed.tasks, 2048)
 
-    def test_compute_live_requires_the_sampler_leaf_identity(self):
+    def test_compute_live_requires_the_sampler_scope_and_member_identity(self):
         self.setup_compute()
         identity = (1234, 192, self.engine.container["State"]["CgroupPath"], (12, 34))
         self.engine.observed = replace(self.engine.observed, identity=identity)

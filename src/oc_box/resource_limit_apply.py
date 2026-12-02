@@ -40,7 +40,6 @@ _RANGES = {
     "memory": (1, tui_limits.MAX_MEMORY),
     "swap": (0, tui_limits.MAX_MEMORY),
 }
-_OVERRIDES = frozenset(("pids.max", "cpu.max", "memory.max", "memory.swap.max"))
 _OCI_LIMITS = {
     "cpu": {"quota": "CpuQuota", "period": "CpuPeriod"},
     "memory": {"limit": "Memory", "swap": "MemorySwap"},
@@ -138,7 +137,6 @@ def _limits(host):
         all(type(value) is int for value in (tasks, quota, period, memory, combined)),
         "podman-limits",
     )
-    unified = host.get("CgroupConf")
     _require(
         -1 <= tasks < 2**31
         and -1 <= quota < 2**63
@@ -152,11 +150,7 @@ def _limits(host):
             or type(nano) is int
             and nano in (0, quota * 10_000 if period == 100_000 and quota > 0 else 0)
         )
-        and (
-            unified is None
-            or type(unified) is dict
-            and not _OVERRIDES.intersection(unified)
-        ),
+        and verified._supported_unified(host),
         "podman-limits",
     )
     return {
@@ -496,6 +490,8 @@ def _apply(
                     ),
                     "stale",
                 )
+                if "cpu" in changes:
+                    _require(before.cgroup.permits_cpu(changes["cpu"]), "subgroup-cpu")
             elif expected is not None:
                 _require(
                     all(
@@ -541,6 +537,11 @@ def _apply(
             _require(
                 after.ident == before.ident
                 and after.generation == before.generation
+                and (
+                    before.cgroup is None
+                    or "cpu" in changes
+                    or after.cgroup.scope_cpu == before.cgroup.scope_cpu
+                )
                 and _digest((after.host, after.resources)) == post
                 and all(after.limits[name] == value for name, value in changes.items())
             )

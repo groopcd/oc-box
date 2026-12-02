@@ -1520,7 +1520,11 @@ workspace. Unknown and unlimited values cannot be adjusted. Changing workspace
 or observing a different baseline discards the draft.
 
 Apply uses local rootless Podman and verifies the same running container on
-cgroup v2. It does not restart the container or update saved oc-box settings.
+cgroup v2. When the runtime places the process in a verified subgroup of the
+Podman scope, monitoring accounts for both levels and live updates require
+matching resource limits. A tighter independent subgroup limit can reduce
+headroom and make live edits unavailable. Apply does not restart the container
+or update saved oc-box settings.
 Podman may retain the new limit if that same container is stopped and started;
 recreating it uses the saved settings. Lowering memory can interrupt workloads.
 If a competing operation or container exit prevents verification after

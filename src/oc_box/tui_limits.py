@@ -41,6 +41,8 @@ LIMIT_MESSAGES.update(
             "process-identity": "The container process generation could not be verified.",
             "cgroup-access": "The kernel cgroup files could not be opened or read safely.",
             "cgroup-controllers": "CPU, memory, or swap limits were unavailable in the container's cgroup.",
+            "subgroup-limit": "The process subgroup has limits that do not match Podman's container scope.",
+            "subgroup-cpu": "The requested CPU quota cannot be verified in this container's cgroup layout.",
             "podman-limits": "Podman did not report all CPU, memory, and swap settings in the expected format.",
         }.items()
     }

@@ -101,11 +101,11 @@ def _live(box, path, target, review, proposal):
 
     def admit_cgroup(identity, owned):
         nonlocal sampled_at
-        pid, start, cgroup, leaf = identity
+        pid, start, cgroup, witness = identity
         args = (review.container_id, review.started_at, pid, cgroup)
         observation = sampler.sample(*args)
         sampled_identity = observation["state"]["identity"]
-        if sampled_identity[:2] != [pid, start] or tuple(sampled_identity[-2:]) != leaf:
+        if sampled_identity != [pid, start, *witness]:
             raise actuator.LimitError("stale")
         if proposal.resource == "cpu":
             # Rate-based ancestor and host spare CPU need two samples. This is

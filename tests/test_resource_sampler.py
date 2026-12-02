@@ -1,4 +1,4 @@
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from oc_box import resource_sampler as sampler
+from oc_box import tui_limit_apply
 
 
 _CONTAINER = "a0" * 32
@@ -119,6 +120,16 @@ class ResourceSamplerTests(unittest.TestCase):
     def membership(self, path=None):
         self.put(self.process, "cgroup", f"0::{self.path if path is None else path}")
 
+    def delegated_subgroup(self):
+        child = self.leaf / "container"
+        child.mkdir()
+        self.put(self.leaf, "cgroup.type", "domain")
+        self.put(child, "cgroup.type", "domain")
+        self.put(self.leaf, "cgroup.subtree_control", "")
+        self.put(child, "cgroup.procs", str(_PID))
+        self.membership(self.path + "/container")
+        return child
+
     def process_start(self, ticks):
         self.put(
             self.process, "stat", f"{_PID} (fixture) name) S " + "0 " * 18 + str(ticks)
@@ -224,6 +235,146 @@ class ResourceSamplerTests(unittest.TestCase):
         row = self.sample()["resources"]["tasks"]
         self.assertTrue(row["constrained"])
         self.assertEqual(row["increase_room"], 0)
+
+    def test_delegated_subgroup_uses_podman_scope_limits_and_bounds_increase(self):
+        self.put(self.leaf, "pids.current", "79")
+        before = self.sample()
+        child = self.delegated_subgroup()
+        self.clock += 1_000_000_000
+        moved = self.sample(before)
+        self.assertEqual(moved["resources"], before["resources"])
+        self.assertNotEqual(moved["state"]["identity"], before["state"]["identity"])
+        self.put(self.leaf, "cgroup.subtree_control", "pids cpu")
+        self.put(child, "pids.max", "100")
+        self.put(child, "pids.current", "76")
+        self.put(child, "pids.events.local", "max 2")
+        self.put(self.leaf, "cpu.max", "126000 100000")
+        self.put(child, "cpu.max", "125100 100000")
+        self.put(child, "cpu.stat", "usage_usec 2000000")
+        sample = self.sample()
+        tasks = sample["resources"]["tasks"]
+        self.assertEqual((tasks["used"], tasks["limit"]), (79, 100))
+        self.assertEqual(
+            (tasks["headroom"], tasks["level"], tasks["increase_room"]),
+            (21, "healthy", 35),
+        )
+        self.assertFalse(tasks["constrained"])
+        self.assertEqual(sample["resources"]["cpu"]["limit"], 1251)
+
+        @contextmanager
+        def checked_member(path, uid, *, directory):
+            self.assertEqual(path, "/sys/fs/cgroup" + self.path + "/container")
+            self.assertTrue(directory)
+            fd = os.open(child, os.O_PATH | os.O_DIRECTORY)
+            try:
+                yield fd, os.fstat(fd)
+            finally:
+                os.close(fd)
+
+        with patch.object(tui_limit_apply.workspace_podman, "_path_fd", checked_member):
+            live = tui_limit_apply._cgroup(_PID, self.path, _CONTAINER, tasks=True)
+        identity = sample["state"]["identity"]
+        self.assertEqual(
+            live.identity, (_PID, identity[1], self.path, tuple(identity[2:]))
+        )
+        self.assertEqual(
+            (live.scope_cpu, live.cpu, live.tasks),
+            ((126000, 100000), (125100, 100000), 100),
+        )
+        self.assertTrue(live.permits_cpu(1251))
+        self.assertFalse(live.permits_cpu(9))
+        self.clock += 1_000_000_000
+        self.put(child, "pids.events.local", "max 3")
+        denied = self.sample(sample)["resources"]["tasks"]
+        self.assertTrue(denied["constrained"])
+        self.assertEqual(denied["new_denials"], 0)  # Only the subgroup counter moved.
+        self.put(child, "pids.max", "80")
+        tight = self.sample()["resources"]["tasks"]
+        self.assertEqual(
+            (tight["headroom"], tight["level"], tight["increase_room"]),
+            (4, "critical", 0),
+        )
+        self.assertFalse(tight["constrained"])
+        with patch.object(tui_limit_apply.workspace_podman, "_path_fd", checked_member):
+            with self.assertRaises(tui_limit_apply.tui_limits.LimitError) as caught:
+                tui_limit_apply._cgroup(_PID, self.path, _CONTAINER, tasks=True)
+        self.assertEqual(caught.exception.reason, "subgroup-limit")
+
+    def test_delegated_subgroup_refuses_lookalikes_symlinks_and_wrong_cgroup_type(self):
+        child = self.delegated_subgroup()
+        for suffix in ("-outside/container", "/other", "/container/deeper"):
+            self.membership(self.path + suffix)
+            self.assert_unavailable()
+        self.assert_unavailable(cgroup_path=self.path + "/container/deeper")
+        self.membership(self.path + "/container")
+        self.put(child, "cgroup.procs", str(_PID + 1))
+        self.assert_unavailable()
+        self.put(child, "cgroup.procs", str(_PID))
+        self.put(self.leaf, "cgroup.subtree_control", "pids")
+        self.assert_unavailable()  # A delegated controller cannot disappear.
+        self.put(self.leaf, "cgroup.subtree_control", "cpuset")
+        self.assert_unavailable()  # No fallback to a wider CPU mask.
+        self.put(self.leaf, "cgroup.subtree_control", "")
+        self.put(child, "cgroup.type", "threaded")
+        self.assert_unavailable()
+        self.put(child, "cgroup.type", "domain")
+        parked = child.with_name("parked")
+        child.rename(parked)
+        child.symlink_to(parked.name)
+        self.assert_unavailable()
+
+    def test_delegated_subgroup_replacement_invalidates_inflight_sample(self):
+        child = self.delegated_subgroup()
+        parked = child.with_name("parked")
+        gauge = sampler._gauge
+
+        def replace_on_read(*args, **kwargs):
+            if not parked.exists():
+                child.rename(parked)
+                shutil.copytree(parked, child)
+            return gauge(*args, **kwargs)
+
+        with patch.object(sampler, "_gauge", side_effect=replace_on_read):
+            self.assert_unavailable()
+
+    def test_delegated_cpu_counts_throttling_at_the_node_that_enforces_it(self):
+        child = self.delegated_subgroup()
+        self.put(self.leaf, "cgroup.subtree_control", "cpu")
+        self.put(child, "cpu.max", "100000 100000")
+        previous = None
+        for interval in range(3):
+            self.cpu(interval)
+            self.put(
+                self.leaf,
+                "cpu.stat",
+                f"usage_usec {1000000 + 800000 * interval}\nnr_periods {30 + 10 * interval}"
+                "\nnr_throttled 0\nthrottled_usec 0",
+            )
+            self.put(
+                child,
+                "cpu.stat",
+                f"usage_usec {1000000 + 800000 * interval}\nnr_periods {30 + 10 * interval}"
+                f"\nnr_throttled {5 * interval}\nthrottled_usec {100000 * interval}",
+            )
+            previous = self.sample(previous)
+            row = previous["resources"]["cpu"]
+            self.assertEqual(row["throttle_intervals"], interval)
+            self.assertEqual(row["constrained"], interval == 2)
+        self.assertEqual(row["increase_room"], 300)
+        self.assertEqual(row["new_denials"], 0)  # No scope-local denial was added.
+
+    def test_rounded_cpu_matches_each_cap_to_its_own_usage(self):
+        child = self.delegated_subgroup()
+        self.put(self.leaf, "cgroup.subtree_control", "cpu")
+        self.put(self.leaf, "cpu.max", "126000 100000")
+        self.put(child, "cpu.max", "125100 100000")
+        self.put(child, "cpu.stat", "usage_usec 900000")
+        first = self.sample()
+        self.cpu(1)
+        self.put(self.leaf, "cpu.stat", "usage_usec 2255000")
+        self.put(child, "cpu.stat", "usage_usec 2135000")
+        row = self.sample(first)["resources"]["cpu"]
+        self.assertEqual((row["used"], row["limit"], row["headroom"]), (1255, 1251, 5))
 
     def test_unlimited_and_missing_stay_distinct_and_bounds_are_conservative(self):
         self.put(self.leaf, "pids.max", "max")
