@@ -199,6 +199,7 @@ RUNTIME_FILES = (
     "tui_app.py",
     "tui_clipboard.py",
     "tui_backend.py",
+    "tui_fix_dialog.py",
     "tui_limits.py",
     "tui_limit_apply.py",
     "tui_resource_fix.py",
