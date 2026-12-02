@@ -11,6 +11,7 @@ from threading import current_thread, main_thread
 from time import monotonic, sleep
 
 if __package__:
+    from . import workspace_control
     from . import web_manager_native_pair as pairing, web_manager_owner as owners
     from . import web_manager_foreground_settings as settings_driver
     from . import web_manager_reservations as ports, web_studio_guest_owner as guest
@@ -23,10 +24,15 @@ if __package__:
     from .web_manager_access import Capability
     from .web_manager_document_reads import ReadReview
     from .web_manager_stock_session import valid_session
-    from .web_studio_guest_prepared_carrier import CheckedHistory, Custody
+    from .web_studio_guest_prepared_carrier import (
+        CheckedHistory,
+        Custody,
+        _TerminalBinding,
+    )
     from .web_studio_guest_prepared_wire import TERMINAL_SECONDS
     from .web_studio_guest_resident_producer import HeldResidentOwner
 else:
+    import workspace_control
     import web_manager_native_pair as pairing
     import web_manager_foreground_settings as settings_driver
     import web_manager_owner as owners
@@ -41,14 +47,19 @@ else:
     from web_manager_access import Capability
     from web_manager_document_reads import ReadReview
     from web_manager_stock_session import valid_session
-    from web_studio_guest_prepared_carrier import CheckedHistory, Custody
+    from web_studio_guest_prepared_carrier import (
+        CheckedHistory,
+        Custody,
+        _TerminalBinding,
+    )
     from web_studio_guest_prepared_wire import TERMINAL_SECONDS
     from web_studio_guest_resident_producer import HeldResidentOwner
 
 
 _SLICE = 0.1
-# Requires the original-stop composition and stock browser/native acceptance.
+# Requires pre-pair creator exclusion and installed browser/native acceptance.
 _WORKSPACE_TERMINAL_ENABLED = False
+_FIRST_TERMINAL_REVIEW_SECONDS = 60
 _CAPABILITIES = frozenset(
     {
         Capability.STATUS,
@@ -179,7 +190,6 @@ class _ForegroundLaunch:
         self._archive_receiver = None
         self._terminal_broker = None
         self._terminal_closure = None
-        self._terminal_pin = None
         self._terminal_binding = None
 
     @property
@@ -215,47 +225,101 @@ class _ForegroundLaunch:
             from web_manager_access import ResidentTerminalScope
             from web_manager_terminal_selection import TerminalBroker, TerminalSelection
 
+        binding = self._terminal_binding
+        if (
+            type(binding) is not _TerminalBinding
+            or binding is not self.owner.custody._first_terminal
+            or binding.pin.foreground is not self
+        ):
+            raise LaunchError()
         scope = ResidentTerminalScope(
             self.owner,
             self.state.coordinator,
             deadline=min(grant.expires_at, monotonic() + 3),
         )
-
-        def bind_first(minted, *, deadline):
-            self._terminal_binding = self.owner.custody.bind_first_terminal(
-                self._terminal_pin,
-                minted,
-                deadline=min(deadline, monotonic() + TERMINAL_SECONDS),
-            )
-            if self._terminal_binding is not None:
-                return minted
-            return None
-
         self._terminal_broker = self.state._terminal_broker = TerminalBroker(
-            TerminalSelection(scope, self.transport, self.state._reads, grant),
-            bind_first=bind_first if self._terminal_pin is not None else None,
+            TerminalSelection(
+                scope,
+                self.transport,
+                self.state._reads,
+                grant,
+                prepared_terminal=binding.created,
+            )
+        )
+
+    def _review_first_terminal(self, terminal, root):
+        """A controlling-TTY decision before even reserving browser sockets."""
+        owner = self.owner
+        path, baseline = owner._producer._path, owner.stop_token
+        deadline = monotonic() + _FIRST_TERMINAL_REVIEW_SECONDS
+
+        def held():
+            return owner._control_withheld() and workspace_control.unchanged(
+                path, baseline
+            )
+
+        if not held():
+            return None
+        terminal.discard_typeahead()
+        terminal.write(
+            f"\nStudio terminal creation review for workspace {self._identity.workspace_id}\n"
+            f"Project: {owner.data['project']!a}\n"
+            f"Root session: {root}\n"
+            "Create this root's first native persistent terminal before browser pairing.\n"
+            "Enter alone continues without a terminal on this launch.\n"
+            "Type CREATE TERMINAL to approve this one attempt: ",
+            deadline=deadline,
+        )
+        answer = terminal.line(deadline=deadline, cancelled=lambda: not held())
+        terminal.check()
+        if not held():
+            return None
+        return monotonic() < deadline and answer in (
+            b"CREATE TERMINAL\n",
+            b"CREATE TERMINAL\r\n",
         )
 
     def _retain_allocation(self, allocation):
         self.allocation = allocation
 
     def _serve(self, terminal, selected_root):
-        ports.DualReservations(_retain=self._retain_allocation)
-        self.pair = self.allocation.take()
-        self.transport = pairing.OriginalPairTransport(
-            self.owner, self.allocation, self.pair
-        )
         # A selected root identifies what to display. It does not grant
         # prompt or composer mutations in the read-only foreground mode.
         resident_chat = (
             selected_root is not None and type(self.owner) is HeldResidentOwner
         )
         read_only_chat = resident_chat and not (self._settings or self._send_only_chat)
-        manager_terminal = (
+        if (
             _WORKSPACE_TERMINAL_ENABLED
             and self._workspace_only
             and resident_chat
             and Capability.SESSIONS in self._capabilities
+        ):
+            decision = self._review_first_terminal(terminal, selected_root)
+            if decision is None:
+                return Outcome.OWNER_LOST
+            if decision is True:
+                binding = self.owner.custody.prepare_first_terminal(
+                    self,
+                    selected_root,
+                    deadline=monotonic() + TERMINAL_SECONDS,
+                )
+                if (
+                    type(binding) is not _TerminalBinding
+                    or binding.pin.foreground is not self
+                    or binding.pin.root != selected_root
+                ):
+                    terminal.write(
+                        "\nStudio could not verify first terminal creation before pairing.\n",
+                        deadline=monotonic() + 3,
+                    )
+                    return Outcome.REFUSED
+                self._terminal_binding = binding
+        manager_terminal = self._terminal_binding is not None
+        ports.DualReservations(_retain=self._retain_allocation)
+        self.pair = self.allocation.take()
+        self.transport = pairing.OriginalPairTransport(
+            self.owner, self.allocation, self.pair
         )
         resident_writes = resident_chat and self._settings and not self._send_only_chat
         reviewed_views = read_only_chat or self._send_only_chat
@@ -318,14 +382,6 @@ class _ForegroundLaunch:
             except (OSError, termios.error):
                 pass  # The refusal can still drain after terminal loss.
             return Outcome.NOT_APPROVED
-        if manager_terminal:
-            self._terminal_pin = self.owner.custody.pin_first_terminal(
-                self,
-                selected_root,
-                deadline=min(self.state._expires, monotonic() + TERMINAL_SECONDS),
-            )
-            if self._terminal_pin is None:
-                return Outcome.REFUSED
         invite = self.state.take_invitation()
         if invite is None:
             return Outcome.REFUSED
@@ -667,7 +723,7 @@ class _ForegroundLaunch:
 
     def _resident_shutdown_current(self, terminal_pending):
         if terminal_pending is None:
-            return self._resident_workers_drained()
+            return self._terminal_binding is None and self._resident_workers_drained()
         return self._workspace_terminal_stop_pending() is terminal_pending
 
     def _resident_work_fenced(self, *, deadline, terminal_pending=None):

@@ -19,6 +19,7 @@ from oc_box.web_guest_worker_drain import (
     _PendingTerminal,
 )
 from oc_box.web_manager_document_reads import ReadReview, ReadScope
+from oc_box.web_studio_guest_prepared_carrier import _TerminalBinding, _TerminalPin
 from oc_box.web_studio_guest_prepared_profile import NativeSendReview
 from test_web_studio_guest_owner import GuestOwnerFixture
 
@@ -159,22 +160,31 @@ class ForegroundSettingsTests(unittest.TestCase):
             with (
                 self.subTest(enabled=enabled, workspace=workspace, sessions=sessions),
                 patch.object(foreground, "_WORKSPACE_TERMINAL_ENABLED", enabled),
+                patch.object(
+                    launch, "_review_first_terminal", return_value=False
+                ) as review,
             ):
                 options = self.binding_options(launch)
-                self.assertIs(
-                    options.get("manager_terminal", False),
-                    enabled and workspace and sessions,
+                self.assertNotIn("manager_terminal", options)
+                self.assertEqual(
+                    review.call_count, int(enabled and workspace and sessions)
                 )
                 self.assertIsNone(launch.terminal_prepared)
                 self.assertIsNone(launch.pending_terminal_for_stop())
 
-    def test_workspace_terminal_pin_precedes_any_invitation(self):
-        for pinned in (False, True):
-            with self.subTest(pinned=pinned):
+    def test_workspace_terminal_review_and_creation_precede_any_pairing(self):
+        for answer, stopped, verified, creates, pairs in (
+            (b"CREATE TERMINAL\n", False, True, True, True),
+            (b"CREATE TERMINAL\r\n", False, False, True, False),
+            (b"\n", False, False, False, True),
+            (b"CREATE TERMINAL\nextra\n", False, False, False, True),
+            (b"CREATE TERMINAL\n", True, False, False, False),
+        ):
+            with self.subTest(answer=answer, stopped=stopped, verified=verified):
                 resident = object.__new__(foreground.HeldResidentOwner)
                 launch = foreground._ForegroundLaunch(
                     resident,
-                    object(),
+                    SimpleNamespace(workspace_id="a" * 32),
                     frozenset({foreground.Capability.SESSIONS}),
                     settings=True,
                     send_only_chat=True,
@@ -184,23 +194,63 @@ class ForegroundSettingsTests(unittest.TestCase):
                 state = transport.bind.return_value
                 state.coordinator._listening._scope = launch._identity
                 state._expires = monotonic() + 4
-                pin = object() if pinned else None
+                binding = _TerminalBinding(
+                    _TerminalPin(launch, "ses_fixture"), object()
+                )
                 custody = Mock()
-                custody.pin_first_terminal.return_value = pin
                 object.__setattr__(resident, "custody", custody)
+                object.__setattr__(
+                    resident,
+                    "_producer",
+                    SimpleNamespace(
+                        _path=object(),
+                        _baseline=object(),
+                        _proof=SimpleNamespace(data={"project": "/example/project"}),
+                    ),
+                )
+                current = True
+                events = []
+
+                def review(*, deadline, cancelled):
+                    nonlocal current
+                    self.assertFalse(cancelled())
+                    events.append("review")
+                    current = not stopped
+                    return answer
+
+                def prepare(*args, deadline):
+                    self.assertEqual(args, (launch, "ses_fixture"))
+                    self.assertIsNone(launch.allocation)
+                    transport.bind.assert_not_called()
+                    events.append("prepare")
+                    return binding if verified else None
+
+                terminal.line.side_effect = review
+                custody.prepare_first_terminal.side_effect = prepare
 
                 def reserve(*, _retain):
+                    events.append("reserve")
                     _retain(allocation)
 
                 def invite():
                     transport.reviewed_send_ready.assert_called_once_with()
-                    custody.pin_first_terminal.assert_called_once()
-                    self.assertIs(launch._terminal_pin, pin)
+                    self.assertIs(
+                        launch._terminal_binding, binding if verified else None
+                    )
+                    events.append("invite")
                     return None  # Verify ordering without a browser invitation.
 
                 state.take_invitation.side_effect = invite
                 with (
                     patch.object(foreground, "_WORKSPACE_TERMINAL_ENABLED", True),
+                    patch.object(
+                        resident.__class__, "_control_withheld", return_value=True
+                    ),
+                    patch.object(
+                        foreground.workspace_control,
+                        "unchanged",
+                        side_effect=lambda *_: current,
+                    ),
                     patch.object(
                         foreground.ports, "DualReservations", side_effect=reserve
                     ),
@@ -212,13 +262,33 @@ class ForegroundSettingsTests(unittest.TestCase):
                 ):
                     self.assertIs(
                         launch._serve(terminal, "ses_fixture"),
-                        foreground.Outcome.REFUSED,
+                        foreground.Outcome.OWNER_LOST
+                        if stopped
+                        else foreground.Outcome.REFUSED,
                     )
-                self.assertEqual(state.take_invitation.call_count, int(pinned))
-                self.assertEqual(
-                    custody.pin_first_terminal.call_args.args, (launch, "ses_fixture")
+                expected = ["review"]
+                if creates:
+                    expected.append("prepare")
+                if pairs:
+                    expected += ["reserve", "invite"]
+                self.assertEqual(events, expected)
+                if pairs:
+                    self.assertIs(
+                        transport.bind.call_args.kwargs.get("manager_terminal", False),
+                        verified,
+                    )
+                else:
+                    transport.bind.assert_not_called()
+                    state.take_invitation.assert_not_called()
+                self.assertIn(
+                    "Type CREATE TERMINAL", terminal.write.call_args_list[0].args[0]
                 )
-                terminal.write.assert_not_called()
+
+    def test_prepared_terminal_cannot_use_browser_only_shutdown(self):
+        launch = foreground._ForegroundLaunch(None, None, frozenset())
+        launch._terminal_binding = object()
+        with patch.object(launch, "_resident_workers_drained", return_value=True):
+            self.assertFalse(launch._resident_shutdown_current(None))
 
     def test_minted_terminal_exit_must_be_acknowledged_on_the_original_custody(self):
         for outcome in ("no receipt", "wrong attempt", "guest refusal", "verified"):
@@ -461,7 +531,13 @@ class ForegroundSettingsTests(unittest.TestCase):
                     )
 
                 observer._service_wait.side_effect = observe
-                with patch.object(launch, "_arm_terminal"):
+                resident.custody.prepare_first_terminal.return_value = _TerminalBinding(
+                    _TerminalPin(launch, "ses_fixture"), object()
+                )
+                with (
+                    patch.object(launch, "_review_first_terminal", return_value=True),
+                    patch.object(launch, "_arm_terminal"),
+                ):
                     self.assertIs(launch._serve(terminal, "ses_fixture"), outcome)
                 notices = [call.args[0] for call in terminal.write.call_args_list]
                 self.assertIn(

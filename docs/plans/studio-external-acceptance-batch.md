@@ -23,12 +23,14 @@ afterward. The installed writer result and receiver retirement still need
 separate proof. The witness has source tests; stock browser support is unverified.
 
 On each browser's primary owner, verify that stock OpenCode reports no
-terminal for the selected session, the host approves creating the first
-one, and native admission excludes a competing creator before spawning.
-Stock 2.4.1's empty readbacks and non-takeover attach do not establish that
-exclusion; an extra PTY detected after creation is a failed attempt.
-Verify the one resulting native PTY, shell and attachment across dock,
-pop-out, resize, and redock. Normal owner shutdown has its separate proof.
+terminal for the selected session, the host approves creating the first one,
+and the original prepared owner's pre-pair boundary excludes a competing
+creator before spawning. Require the exact one-PTY and shell readback before
+browser pairing or invitation. Stock 2.4.1's empty readbacks and non-takeover
+attach do not establish creator exclusion. The original browser document
+requests attachment only, with separate host approval. Verify the same PTY,
+shell and attachment across dock, pop-out, resize, and redock. Normal owner
+shutdown has its separate proof.
 
 Individual session-tree restore joins the deferred actions. The initial
 profile has no session-restore writer case. Require the paired manager to

@@ -17,7 +17,7 @@ carries the private native database in the workspace archive.
 | Original blocker | Initial release decision |
 |---|---|
 | Individual session-tree restore into an existing workspace | Defer both live and stop-first session merge from Studio. Keep encrypted session-tree backup and whole-workspace restore to a fresh destination. |
-| First native terminal and retirement of its attachment | After separate host review, create one native session terminal only when native admission can guarantee the session has none. Keep one attachment for dock, pop-out, resize and redock. Defer live detach and reattach. Verify normal owner shutdown separately. |
+| First native terminal and retirement of its attachment | After separate host review, create one native session terminal before pairing on the same prepared owner, with competing creators excluded. Keep one attachment for dock, pop-out, resize and redock. Defer live detach and reattach. Verify normal owner shutdown separately. |
 | Exact conditional session-tree deletion | Defer permanent tree deletion. Keep browsing, archive/unarchive and reviewed read-only tree inspection. |
 | Generation-bound Podman volume removal | Defer workspace resource removal. Keep inventory and usage measurement. |
 | Read-only host archive verification and older-writer exclusion | Defer repeat host-history publication from Studio. Preserve existing archives and their provenance. |
@@ -112,12 +112,14 @@ a view revokes its previous input and resize authority; it does not detach
 the native client, replay queued input, or create a new terminal. This
 workaround does not supply final detach or authorize reattachment.
 
-The initial release may ask the host to approve creating the first native
-terminal for the selected session. Verify the empty native inventory and
-selection before creation, and require an empty-session condition at the
-native create decision or equivalent exclusion of all native creators.
-Then bind the one new PTY and shell. A missing or uncertain result never
-authorizes another creation, takeover, or replacement.
+Ask the host to type `CREATE TERMINAL` for the exact workspace and root
+before allocating or pairing any browser endpoint. Enter alone continues
+without a terminal for that owner. For an approved attempt, verify the empty
+native inventory and selection, exclude competing creators, and bind the one
+new PTY and shell on the same prepared owner before pairing. Refusal or
+uncertainty after approval blocks invitation and never authorizes another
+create, takeover, or replacement. The original paired document may separately
+request `CONNECT TERMINAL` on that exact prepared PTY.
 
 Stock 2.4.1's create request is unconditional. The pending launcher claim
 serializes Studio requests, while the two empty inventory and quiet-source
@@ -125,11 +127,12 @@ checks observe the state before dispatch. Neither prevents a different
 native creator from acting before the POST is admitted. Singleton readback
 can detect a surviving competitor after dispatch, and a refused WebSocket
 upgrade can occur after a shell has already been created. Keep first
-creation gated on this stock route. Qualify an atomic create-if-empty
-operation by admitting a competitor after the final empty read and before
-the reviewed request reaches native admission; the failed precondition
-must spawn nothing. Verify the no-takeover attachment and exact shutdown
-separately.
+creation gated until the pre-pair ownership and execution boundary is
+qualified on stock. Test a competing request after the final empty read
+and before the reviewed request reaches native admission; the competing
+request must spawn nothing. Also prove that native startup cannot create
+another terminal from inside that boundary. Verify the no-takeover attachment
+and exact shutdown separately.
 
 Normal shutdown of that newly created terminal requires the shell's voluntary
 `exit 0` verified on its original native attachment. Verify shell and client
