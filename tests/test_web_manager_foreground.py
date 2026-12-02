@@ -220,6 +220,7 @@ class ForegroundSettingsTests(unittest.TestCase):
 
                 def prepare(*args, deadline):
                     self.assertEqual(args, (launch, "ses_fixture"))
+                    self.assertEqual(launch._first_terminal_review, "ses_fixture")
                     self.assertIsNone(launch.allocation)
                     transport.bind.assert_not_called()
                     events.append("prepare")
@@ -229,6 +230,7 @@ class ForegroundSettingsTests(unittest.TestCase):
                 custody.prepare_first_terminal.side_effect = prepare
 
                 def reserve(*, _retain):
+                    self.assertIsNone(launch._first_terminal_review)
                     events.append("reserve")
                     _retain(allocation)
 
@@ -272,6 +274,7 @@ class ForegroundSettingsTests(unittest.TestCase):
                 if pairs:
                     expected += ["reserve", "invite"]
                 self.assertEqual(events, expected)
+                self.assertIsNone(launch._first_terminal_review)
                 if pairs:
                     self.assertIs(
                         transport.bind.call_args.kwargs.get("manager_terminal", False),

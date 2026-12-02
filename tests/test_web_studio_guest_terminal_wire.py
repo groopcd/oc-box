@@ -107,6 +107,7 @@ class TerminalWireTests(unittest.TestCase):
         pinned = False
         stopped = False
         posts = []
+        post_lists = 0
         prepair = case.startswith("prepair-")
         route_base = f"/api/experimental/session/{_ROOT}/terminal"
         detail = f"/api/session/{_ROOT}"
@@ -114,12 +115,12 @@ class TerminalWireTests(unittest.TestCase):
             "id": selected.pty_id,
             "sessionID": _ROOT,
             "cwd": _DIR,
-            "pid": 48 if case == "foreign-bind" else selected.pty_pid,
+            "pid": selected.pty_pid,
             "status": "running",
         }
 
         def native(method, route, data=None, *, deadline, max_body=8192):
-            nonlocal pinned, stopped
+            nonlocal pinned, stopped, post_lists
             self.assertEqual(max_body, 8192)
             if method == "POST":
                 self.assertTrue(prepair)
@@ -169,13 +170,17 @@ class TerminalWireTests(unittest.TestCase):
             if not pinned:
                 pinned = True
                 return {"data": []}
-            if prepair and not posts:
+            if not posts:
                 return {"data": [row] if case == "prepair-existing" else []}
-            if case == "extra-task":
+            post_lists += 1
+            if case == "prepair-extra-task":
                 proof.capture.side_effect = supervisor.prepared.PreparedProfileError()
+            if case == "prepair-bind-drift" and post_lists == 2:
+                return {"data": [{**row, "pid": 48}]}
             return {
                 "data": [row, {**row, "id": "pty_other"}]
-                if case in ("competing", "prepair-competing")
+                if case == "prepair-competing"
+                or (case == "prepair-bind-competing" and post_lists == 2)
                 else [row]
             }
 
@@ -349,15 +354,25 @@ class TerminalWireTests(unittest.TestCase):
                             return exchange(launch, record, **kwargs)
 
                         custody._terminal_exchange = interrupt_before_bind
-                    binding = custody.prepare_first_terminal(
-                        launch, _ROOT, deadline=deadline()
-                    )
+                        with self.assertRaises(KeyboardInterrupt):
+                            custody.prepare_first_terminal(
+                                launch, _ROOT, deadline=deadline()
+                            )
+                        binding = None
+                    else:
+                        binding = custody.prepare_first_terminal(
+                            launch, _ROOT, deadline=deadline()
+                        )
                     self.assertIsNone(
                         custody.prepare_first_terminal(
                             launch, _ROOT, deadline=deadline()
                         )
                     )
-                    if case in ("prepair-complete", "prepair-replay"):
+                    if case in (
+                        "prepair-complete",
+                        "prepair-replay",
+                        "prepair-missing-exit",
+                    ):
                         self.assertIs(type(binding), carrier._TerminalBinding)
                         self.assertIs(type(binding.created), terminal.NativeTerminal)
                         self.assertTrue(
@@ -387,16 +402,24 @@ class TerminalWireTests(unittest.TestCase):
                             "prepair-competing",
                             "prepair-pid",
                             "prepair-before-bind",
+                            "prepair-extra-task",
+                            "prepair-bind-drift",
+                            "prepair-bind-competing",
                         )
                         self.assertEqual(custody._terminal_uncertain, uncertain)
                         self.assertEqual(
                             len(posts), int(uncertain and case != "prepair-stop")
                         )
-                        proof.capture.assert_not_called()
+                        self.assertEqual(
+                            proof.capture.call_count, int(case == "prepair-extra-task")
+                        )
                         if case in (
                             "prepair-lost-reply",
                             "prepair-competing",
                             "prepair-pid",
+                            "prepair-extra-task",
+                            "prepair-bind-drift",
+                            "prepair-bind-competing",
                         ):
                             self.assertIsInstance(
                                 outcomes.get(timeout=3), (ValueError, OSError)
@@ -410,28 +433,37 @@ class TerminalWireTests(unittest.TestCase):
                                 self.assertIsNone(result)
                         return
                 else:
-                    pin = custody.pin_first_terminal(launch, _ROOT, deadline=deadline())
-                    self.assertIsNotNone(pin)
+                    custody._terminal_exchange(
+                        launch,
+                        wire.TerminalPin(_ROOT),
+                        deadline=deadline(),
+                        prepair_root=_ROOT,
+                    )
                 if case == "duplicate":
                     with self.assertRaises(carrier.host.CustodyError):
                         custody._terminal_exchange(
-                            launch, wire.TerminalPin(_ROOT), deadline=deadline()
+                            launch,
+                            wire.TerminalPin(_ROOT),
+                            deadline=deadline(),
+                            prepair_root=_ROOT,
                         )
                     self.assertTrue(custody._terminal_uncertain)
                     self.assertIsInstance(outcomes.get(timeout=3), ValueError)
                     return
-                if case != "unused" and not prepair:
-                    binding = custody.bind_first_terminal(
-                        pin, selected, deadline=deadline()
+                if case == "premature-bind":
+                    os.write(
+                        host_out,
+                        wire.terminal_frame(
+                            wire.TerminalBind(selected.pty_id, selected.pty_pid),
+                            _SEAL,
+                            custody._sequence + 1,
+                        ),
                     )
-                    if case in ("foreign-bind", "competing", "extra-task"):
-                        self.assertIsNone(binding)
-                        self.assertTrue(custody._terminal_uncertain)
-                        self.assertIsInstance(outcomes.get(timeout=3), ValueError)
-                        return
-                    self.assertIsNotNone(binding)
-                    proof.capture.assert_called_once()
-                if case in ("complete", "prepair-complete"):
+                    self.assertIsInstance(outcomes.get(timeout=3), ValueError)
+                    proof.capture.assert_not_called()
+                    self.assertEqual(posts, [])
+                    return
+                if case == "prepair-complete":
                     attempt = terminal.NativeAttempt(
                         selected, "private-attachment", "project"
                     )
@@ -454,7 +486,7 @@ class TerminalWireTests(unittest.TestCase):
                     )
                 os.write(host_out, wire.SETTLE + _SEAL)
                 outcome = outcomes.get(timeout=3)
-                if case in ("complete", "prepair-complete"):
+                if case == "prepair-complete":
                     self.assertIs(outcome, proof)
                     self.assertEqual(
                         proof.observe_normal_exit.call_args.args,
@@ -473,14 +505,10 @@ class TerminalWireTests(unittest.TestCase):
 
     def test_single_use_phases_over_original_pipes(self):
         for case in (
-            "complete",
             "unused",
-            "missing-exit",
-            "foreign-bind",
-            "competing",
-            "extra-task",
             "duplicate",
             "partial",
+            "premature-bind",
         ):
             with self.subTest(case=case):
                 self.exchange(case)
@@ -502,6 +530,10 @@ class TerminalWireTests(unittest.TestCase):
             "prepair-competing",
             "prepair-pid",
             "prepair-before-bind",
+            "prepair-extra-task",
+            "prepair-bind-drift",
+            "prepair-bind-competing",
+            "prepair-missing-exit",
         ):
             with self.subTest(case=case):
                 self.exchange(case)

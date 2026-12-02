@@ -35,9 +35,9 @@ else:
     from web_guest_worker_drain import _PendingTerminal
 
 
-_PAYLOAD_SHA256 = "e36c4e72b37289f1240f030761ecdb0e2191cbbff0e224c9ee56c17a539de2ee"
+_PAYLOAD_SHA256 = "a598db8518c223c199d79eb79771fbf51ebbdd548d55abcf9324736a34ee84f8"
 _FIXTURE_PAYLOAD_SHA256 = (
-    "e21d710f596e94ddab36179f0c1a34d276249f037f1a2560383c3d24d66e8d5d"
+    "5c922e9daf088bb409d93871decfe56384b78649354120a0eaf79ad8b845cea1"
 )
 _PACKED_LOADER = """\
 def _prepared_code():
@@ -545,6 +545,24 @@ class Custody(host.ResidentExecCustody):
             self._on_owner_thread()
             and (not self._terminal_uncertain or pending_bind)
             and (
+                (
+                    kind is prepared_wire.TerminalExit
+                    and pending is not None
+                    and prepair_root is None
+                )
+                or (
+                    kind
+                    in (
+                        prepared_wire.TerminalPin,
+                        prepared_wire.TerminalCreate,
+                        prepared_wire.TerminalBind,
+                    )
+                    and type(prepair_root) is str
+                    and pending is None
+                )
+            )
+            and (kind is not prepared_wire.TerminalBind or pending_bind)
+            and (
                 kind is not prepared_wire.TerminalCreate
                 or (
                     prepair_root == record.root
@@ -691,55 +709,7 @@ class Custody(host.ResidentExecCustody):
             binding = self._first_terminal = _TerminalBinding(pin, exact)
             self._terminal_exchange(foreground, created, **options)
             return binding
-        except (KeyboardInterrupt, Exception):
-            return None
-
-    def pin_first_terminal(self, foreground, root, *, deadline):
-        """Foreground baseline pin before browser invitation; grants no create."""
-        try:
-            _require(
-                self._first_terminal is None and root == self._native_send_granted.root
-            )
-            pin = _TerminalPin(foreground, root)
-            self._terminal_exchange(
-                foreground, prepared_wire.TerminalPin(root), deadline=deadline
-            )
-            self._first_terminal = pin
-            return pin
         except Exception:
-            return None
-
-    def bind_first_terminal(self, pin, created, *, deadline):
-        """Bind the verified CREATE readback after its reader reaps, before attach."""
-        if __package__:
-            from .web_manager_resident_terminal import NativeTerminal
-        else:
-            from web_manager_resident_terminal import NativeTerminal
-
-        if not (
-            self._on_owner_thread()
-            and not self._terminal_create_attempted
-            and type(pin) is _TerminalPin
-            and pin is self._first_terminal
-        ):
-            return None
-        try:
-            _require(
-                type(created) is NativeTerminal
-                and created.identity is pin.foreground._identity
-                and created.session_id == pin.root
-                and created.directory == self._held._scope.cwd
-            )
-            binding = _TerminalBinding(pin, created)
-            self._terminal_exchange(
-                pin.foreground,
-                prepared_wire.TerminalBind(created.pty_id, created.pty_pid),
-                deadline=deadline,
-            )
-            self._first_terminal = binding
-            return binding
-        except Exception:
-            self._terminal_uncertain = True
             return None
 
     def finish_first_terminal(self, binding, pending, *, deadline):

@@ -134,6 +134,13 @@ request must spawn nothing. Also prove that native startup cannot create
 another terminal from inside that boundary. Verify the no-takeover attachment
 and exact shutdown separately.
 
+The exclusion profile must be established before native spawn and held
+through binding. It must cover the effective startup code and config sources,
+direct guest access to the terminal daemon, and the first shell's startup
+files and environment. The stock prepared owner does not yet seal those
+inputs. Empty process, job, and terminal observations cannot substitute for
+that proof, so the production create path still refuses.
+
 Normal shutdown of that newly created terminal requires the shell's voluntary
 `exit 0` verified on its original native attachment. Verify shell and client
 reap before checking history. Only the pinned native terminal daemon may

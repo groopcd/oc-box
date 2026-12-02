@@ -190,6 +190,7 @@ class _ForegroundLaunch:
         self._archive_receiver = None
         self._terminal_broker = None
         self._terminal_closure = None
+        self._first_terminal_review = None
         self._terminal_binding = None
 
     @property
@@ -299,11 +300,15 @@ class _ForegroundLaunch:
             if decision is None:
                 return Outcome.OWNER_LOST
             if decision is True:
-                binding = self.owner.custody.prepare_first_terminal(
-                    self,
-                    selected_root,
-                    deadline=monotonic() + TERMINAL_SECONDS,
-                )
+                self._first_terminal_review = selected_root
+                try:
+                    binding = self.owner.custody.prepare_first_terminal(
+                        self,
+                        selected_root,
+                        deadline=monotonic() + TERMINAL_SECONDS,
+                    )
+                finally:
+                    self._first_terminal_review = None
                 if (
                     type(binding) is not _TerminalBinding
                     or binding.pin.foreground is not self

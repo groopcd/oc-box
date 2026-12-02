@@ -974,11 +974,7 @@ class _Supervisor(resident._Supervisor):
                 _require(os.write(authority._tx[0], result) == len(result))
                 continue
             elif kind is prepared_wire.TerminalBind:
-                _require(
-                    terminal is not None
-                    and bound is None
-                    and (not create_attempted or record == created)
-                )
+                _require(terminal is not None and bound is None and record == created)
             else:
                 _require(
                     bound is not None
@@ -1014,13 +1010,10 @@ class _Supervisor(resident._Supervisor):
                     and len(rows) == 1
                     and _native_terminal_record(rows[0], review.root, self._scope.cwd)
                     == record
-                    and (
-                        not create_attempted
-                        or _native_terminal_data(
-                            read("GET", root + "/read", deadline=deadline)
-                        )
-                        is None
+                    and _native_terminal_data(
+                        read("GET", root + "/read", deadline=deadline)
                     )
+                    is None
                 )
                 terminal.capture(record.pid, deadline=deadline)
                 bound = record
