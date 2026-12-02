@@ -7751,6 +7751,7 @@ def _main_command(args, argv):
     if args.command == "reset":
         # Preserve early launch-dependency diagnostics for the legacy invocation.
         if not args.reset_plan and workspace_reset.legacy(args):
+            startup_output.configure(lambda: _startup_logo_choice(args))
             with loading_stage("Checking rootless Podman", stage="backend"):
                 check_backend(feature="launch")
             backend_checked = True
@@ -7779,7 +7780,7 @@ def _main_command(args, argv):
         if args.host_drop is True:
             validate_host_drop()
         configure_host_clipboard(args)
-    if args.command in ("start", "reset"):
+    if args.command in ("start", "reset") and not backend_checked:
         startup_output.configure(lambda: _startup_logo_choice(args))
     if args.command == "start" and os.environ.get("OC_BOX_CONTAINER") != "1":
         if __package__:
