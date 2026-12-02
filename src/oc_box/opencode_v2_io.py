@@ -2234,10 +2234,14 @@ def main(argv):
         settings = json.load(sys.stdin)
         endpoint = settings.get("endpoint")
         quiet = action.startswith("quiet-history-")
-        if quiet:
-            if not isinstance(endpoint, dict) or set(endpoint) != {"url", "password"}:
-                raise FixedError(ENDPOINT)
-            action = action.removeprefix("quiet-history-")
+        action = action.removeprefix("quiet-history-")
+        checked_wire = action == "export" and (
+            quiet or settings.get("checked_export_wire") is True
+        )
+        if (quiet or checked_wire) and (
+            not isinstance(endpoint, dict) or set(endpoint) != {"url", "password"}
+        ):
+            raise FixedError(ENDPOINT)
         with (
             contextlib.nullcontext(
                 endpoint_request(endpoint, **({"no_redirect": True} if quiet else {}))
@@ -2245,7 +2249,7 @@ def main(argv):
             if endpoint is not None
             else server(binary)
         ) as request:
-            if quiet and action == "export":
+            if checked_wire:
                 sys.stdout.buffer.write(
                     _quiet_export_wire(request, settings["session"])
                 )

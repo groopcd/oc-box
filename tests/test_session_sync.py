@@ -1144,6 +1144,68 @@ class SessionSyncTests(unittest.TestCase):
         with patch.object(box, "run_v2_history", return_value=result):
             self.assertEqual(box.export_container_session(self.data, ident), payload)
 
+    def test_live_worker_reuses_checked_bytes_on_the_same_request_path(self):
+        ident = "ses_root"
+        message = {**self.user("msg_user"), "text": "línea 🧪"}
+        export = {"info": self.session(ident), "messages": [message]}
+        wire = json.dumps(
+            {"data": export}, ensure_ascii=False, separators=(",", ":")
+        ).encode()
+        endpoint = {"url": "http://127.0.0.1:12345", "password": "synthetic-only"}
+        for checked_wire in (False, True):
+            with self.subTest(checked_wire=checked_wire):
+                settings = {
+                    "endpoint": endpoint,
+                    "session": ident,
+                    "checked_export_wire": checked_wire,
+                }
+                calls = []
+
+                def request(method, route, *, raw=False):
+                    calls.append((method, route, raw))
+                    if route.endswith("/export"):
+                        return v2._read_quiet_wire(wire) if raw else {"data": export}
+                    return {"data": [message], "cursor": {}}
+
+                output = io.BytesIO()
+                with (
+                    io.TextIOWrapper(output, encoding="utf-8") as stdout,
+                    patch.object(
+                        v2, "endpoint_request", return_value=request
+                    ) as connect,
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(settings))),
+                    patch.object(sys, "stdout", stdout),
+                ):
+                    v2.main(["export", "synthetic-opencode"])
+                    self.assertEqual(output.getvalue() == wire, checked_wire)
+                    self.assertEqual(
+                        json.loads(output.getvalue()),
+                        {"data": export} if checked_wire else export,
+                    )
+                connect.assert_called_once_with(endpoint)
+                self.assertEqual(
+                    calls,
+                    [
+                        (
+                            "GET",
+                            f"/api/session/{ident}/message?limit=100&order=asc",
+                            False,
+                        ),
+                        (
+                            "GET",
+                            f"/api/experimental/session/{ident}/export",
+                            checked_wire,
+                        ),
+                    ],
+                )
+        with (
+            patch.object(sys, "stdin", io.StringIO('{"checked_export_wire":true}')),
+            patch.object(v2, "server") as standalone,
+            self.assertRaisesRegex(v2.FixedError, "endpoint"),
+        ):
+            v2.main(["export", "synthetic-opencode"])
+        standalone.assert_not_called()
+
     def test_checked_export_refuses_unsettled_or_changing_history(self):
         messages = [
             {"id": "msg_assistant", "type": "assistant", "time": {"created": 1}},

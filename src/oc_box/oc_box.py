@@ -154,6 +154,7 @@ class HistoryWaitTimeout(BoxError):
 
 _TTY_PROGRESS = ContextVar("oc_box_tty_progress", default=())
 _QUIET_SYNC_BINDING = ContextVar("oc_box_quiet_sync_binding", default=None)
+_QUIT_EXPORT_CONNECTION = ContextVar("oc_box_quit_export_connection", default=None)
 _GUARDED_PURGE_HISTORY = ContextVar("oc_box_guarded_purge_history", default=None)
 _RESET_CONTAINER = ContextVar("oc_box_reset_container", default=(None, None))
 _RESET_CONTAINER_MISSING = (
@@ -3494,6 +3495,15 @@ def run_v2_history(data, action, **settings):
     binding = _QUIET_SYNC_BINDING.get()
     quiet_source = workspace_service.quiet_history_source()
     quiet = binding is not None and quiet_source is not None
+    checked_wire = (
+        action == "export"
+        and source_is_live
+        and live is _QUIT_EXPORT_CONNECTION.get()
+        and binding is None
+        and quiet_source is None
+        and runtime_safeguard.current() is None
+        and history_recovery.FENCE.get() is None
+    )
     if quiet:
         if (
             not source_is_live
@@ -3522,7 +3532,12 @@ def run_v2_history(data, action, **settings):
         result = run(
             command,
             input=json.dumps(
-                {"directory": container_project(data), "endpoint": endpoint, **settings}
+                {
+                    "directory": container_project(data),
+                    "endpoint": endpoint,
+                    **settings,
+                    **({"checked_export_wire": True} if checked_wire else {}),
+                }
             ),
             capture=True,
             check=False,
@@ -3537,7 +3552,7 @@ def run_v2_history(data, action, **settings):
         # Only a whitelisted constant explanation is ever shown; native errors
         # and private output stay hidden behind the generic exit status.
         failed(result, f"podman failed (exit {result.returncode})")
-    if quiet and action == "export":
+    if checked_wire or (quiet and action == "export"):
         result.quiet_export_envelope = True
     return result
 
@@ -6043,7 +6058,28 @@ def launch_client(path, data, args, version, exported, owner=None):
                 )
             source_ready = True
         with loading_stage("Syncing session history", stage="history-sync"):
-            sync_sessions(path, data)
+            # Only select the output representation of the existing serial
+            # export. The normal owner, checks and helper lifecycle still apply.
+            quit_connection = (
+                owner.connection
+                if source_ready
+                and type(owner) is workspace_service.Owner
+                and args.command in ("start", "reset")
+                and type(code) is int
+                and code == 0
+                and owner.ready is True
+                and owner.closing is True
+                and owner.clients == 0
+                and owner._named_stop_token is None
+                and owner._guest_stop_token is None
+                and runtime_safeguard.current() is None
+                else None
+            )
+            token = _QUIT_EXPORT_CONNECTION.set(quit_connection)
+            try:
+                sync_sessions(path, data)
+            finally:
+                _QUIT_EXPORT_CONNECTION.reset(token)
     except (BoxError, ValueError, KeyError) as exc:
         concise = lifecycle_output.concise()
         if report is not None:

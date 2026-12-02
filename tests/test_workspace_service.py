@@ -1712,6 +1712,94 @@ class WorkspaceServiceTests(unittest.TestCase):
         self.assertEqual(owner._client_exit_code, 0)
         readiness.assert_called_once_with(box, self.data, owner.connection)
 
+    def test_checked_export_wire_is_scoped_to_normal_owning_tui_quit(self):
+        for command, code, matching_owner, sync_failure in (
+            ("start", 0, True, False),
+            ("start", 0, True, True),
+            ("start", 7, True, False),
+            ("start", 0, False, False),
+            ("web", 0, True, False),
+        ):
+            with self.subTest(
+                command=command,
+                code=code,
+                matching_owner=matching_owner,
+                sync_failure=sync_failure,
+            ):
+                owner = service.Owner(box, self.path, self.data)
+                owner.connection = self.connection
+                owner.child = Mock()
+                owner.child.poll.return_value = None
+                args = box.parser().parse_args(["start", "--resume"])
+                args.command = command
+                expect_wire = command == "start" and code == 0 and matching_owner
+
+                def synchronize(path, data):
+                    self.assertEqual(path, self.path)
+                    self.assertTrue(owner.closing)
+                    self.assertEqual(owner.clients, 0)
+                    inventory = box.run_v2_history(data, "sessions")
+                    self.assertFalse(getattr(inventory, "quiet_export_envelope", False))
+                    self.assertNotIn(
+                        "checked_export_wire", json.loads(run.call_args.kwargs["input"])
+                    )
+                    exported = box.run_v2_history(data, "export", session="ses_shared")
+                    payload = json.loads(run.call_args.kwargs["input"])
+                    self.assertEqual(
+                        payload.get("checked_export_wire", False), expect_wire
+                    )
+                    self.assertEqual(
+                        getattr(exported, "quiet_export_envelope", False), expect_wire
+                    )
+                    if sync_failure:
+                        raise box.BoxError("Synthetic archive refusal.")
+
+                connection = (
+                    owner.connection if matching_owner else dict(owner.connection)
+                )
+                token = service.CONNECTION.set(connection)
+                try:
+                    with (
+                        patch.object(
+                            box, "refresh_sessions", return_value={"last": "ses_shared"}
+                        ),
+                        patch.object(
+                            service, "client_command", return_value=["synthetic-tui"]
+                        ),
+                        patch.object(box, "run_native_tui", return_value=code),
+                        patch.object(service, "web_session", return_value=code),
+                        patch.object(service, "wait_history"),
+                        patch.object(
+                            box, "exec_command", return_value=["synthetic-helper"]
+                        ),
+                        patch.object(box, "sync_sessions", side_effect=synchronize),
+                        patch.object(
+                            box,
+                            "run",
+                            side_effect=lambda *_args, **_kwargs: (
+                                subprocess.CompletedProcess([], 0, "", "")
+                            ),
+                        ) as run,
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        self.assertEqual(
+                            box.launch_client(
+                                self.path, self.data, args, "2.2.6", None, owner
+                            ),
+                            1 if sync_failure else code,
+                        )
+                        later = box.run_v2_history(
+                            self.data, "export", session="ses_shared"
+                        )
+                        self.assertFalse(getattr(later, "quiet_export_envelope", False))
+                        self.assertNotIn(
+                            "checked_export_wire",
+                            json.loads(run.call_args.kwargs["input"]),
+                        )
+                finally:
+                    service.CONNECTION.reset(token)
+
     def test_readiness_failure_keeps_sync_pending_without_export_or_success_message(
         self,
     ):
