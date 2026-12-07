@@ -1267,8 +1267,9 @@ or establishes that work finished.**
 Supported 2.3.x can also route positively classified transport or unsettled-history
 failures during live wait/sync through this same one-shot reader when a safe source
 was captured. The 2.4 profile additionally retries unsettled history or
-positively identified source read failures once the quiet check has passed,
-not timeouts during host archive writes or verification. Unclassified failures
+positively identified source read failures, including a lost connection during
+an inventory or transcript read, once the quiet check has passed. This does not
+include timeouts during host archive writes or verification. Unclassified failures
 do not enable a retry. Explicit
 compatibility or Reader refusals and failed/uncertain source cleanup are not
 retried automatically; unexpected programming/data-shape errors do not enable
@@ -1286,8 +1287,11 @@ or destination native history processing: image/unknown jobs, unknown recovery
 forms, legacy background state and incompatible schemas refuse rather than
 starting managed job recovery. Retained jobs, execution claims and queued input
 are not acknowledged, cleared or replayed.
-The transition budget is 35 seconds and the snapshot budget 180 seconds, with
-separate bounded cleanup. The container is stopped again before exit.
+The transition budget is 35 seconds. The snapshot budget is 180 seconds, except
+for automatic recovery on ordinary 2.4.x workspaces, which can take up to 600
+seconds for large histories. These budgets are separate from bounded cleanup.
+The container is stopped again before exit. An unresolved host archive write
+blocks recovery before it stops or restarts the container for a snapshot.
 This is **one automatic attempt only**, not a fast reader followed by a second,
 unrestricted manual sync. If the reader refuses or cannot finish, oc-box does
 not perform ordinary manual preparation, restart native work or replay requests

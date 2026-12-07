@@ -1930,7 +1930,7 @@ class WorkspaceServiceTests(unittest.TestCase):
             error.history_retryable = True
             setattr(error, attribute, True)
             cases.append((error, False))
-        for release in ("2.2.7", "2.3.2", "2.4.0", "2.4.1", "2.4.2", "2.5.0"):
+        for release in ("2.2.7", "2.3.2", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.5.0"):
             for available in (False, True):
                 for stage in ("wait", "sync"):
                     for error, eligible in cases:
@@ -1978,7 +1978,7 @@ class WorkspaceServiceTests(unittest.TestCase):
                             deferred = available and (
                                 (eligible and release == "2.3.2")
                                 or (
-                                    release in ("2.4.0", "2.4.1", "2.4.2")
+                                    release in ("2.4.0", "2.4.1", "2.4.2", "2.4.3")
                                     and stage == "sync"
                                     and (
                                         error is source_read

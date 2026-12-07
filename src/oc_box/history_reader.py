@@ -1257,7 +1257,9 @@ class _Exports:
                 {
                     "endpoint": self.endpoint,
                     "directory": self.directory,
-                    "timeout": _budget(self.reader.remaining, 180),
+                    "timeout": _budget(
+                        self.reader.remaining, bridge.HISTORY_WORKER_TIMEOUT
+                    ),
                 }
             )
             + "\n"

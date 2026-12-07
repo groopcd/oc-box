@@ -7,8 +7,9 @@ memory/pipes; a fresh --stdio server never elects or modifies a shared service.
 import base64
 import builtins
 import contextlib
+from functools import partial
 import hashlib
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 import json
 import math
 import os
@@ -24,7 +25,7 @@ import subprocess
 import sys
 import time
 from urllib.parse import quote, urlparse
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPErrorProcessor, Request, build_opener, ProxyHandler
 
 if __package__:
@@ -110,6 +111,7 @@ HISTORY_INCONSISTENT = "Inconsistent OpenCode 2.x projected history."
 HISTORY_CURSOR = "Invalid OpenCode 2.x projected history cursor."
 EXPORT = "Invalid OpenCode 2.x history export."
 ACTIVITY = "Invalid OpenCode 2.x activity response."
+HISTORY_TRANSPORT = "Private OpenCode 2.x history source connection was interrupted."
 UNSETTLED = "OpenCode 2.x history is unsettled; retry sync after completion."
 CHANGED = "OpenCode 2.x history changed or omitted messages; retry sync."
 WORKER = "OpenCode 2.x history worker failed."
@@ -118,6 +120,7 @@ GUEST_OWNER_PROTOCOL = "oc-box.studio-guest-owner/1"
 GUEST_OWNER_VERSION = "2.4.1"
 HISTORY_WORKER_CONTROL = 65536
 HISTORY_WORKER_PAYLOAD = 1073741824
+HISTORY_WORKER_TIMEOUT = 600
 FIXED_MESSAGES = frozenset(
     (
         ENDPOINT,
@@ -147,6 +150,7 @@ FIXED_MESSAGES = frozenset(
         HISTORY_CURSOR,
         EXPORT,
         ACTIVITY,
+        HISTORY_TRANSPORT,
         UNSETTLED,
         CHANGED,
         WORKER,
@@ -391,6 +395,20 @@ def endpoint_request(endpoint, *, no_redirect=False):
 
     request.endpoint = {"url": address, "password": password}
     return request
+
+
+def live_history_request(request, method, path, **options):
+    """Classify only connection failures from an ordinary live history GET."""
+    try:
+        return request(method, path, **options)
+    except (ConnectionError, TimeoutError, IncompleteRead):
+        raise FixedError(HISTORY_TRANSPORT) from None
+    except URLError as error:
+        if not isinstance(error, HTTPError) and isinstance(
+            error.reason, (ConnectionError, TimeoutError)
+        ):
+            raise FixedError(HISTORY_TRANSPORT) from None
+        raise
 
 
 def session_inventory(request, directory):
@@ -2065,7 +2083,7 @@ def history_worker():
             or any(char in directory for char in "\0\r\n")
             or type(timeout) not in (int, float)
             or not math.isfinite(timeout)
-            or not 0 < timeout <= 180
+            or not 0 < timeout <= HISTORY_WORKER_TIMEOUT
         ):
             raise FixedError(WORKER)
         deadline = time.monotonic() + timeout
@@ -2249,6 +2267,8 @@ def main(argv):
             if endpoint is not None
             else server(binary)
         ) as request:
+            if endpoint is not None and not quiet:
+                request = partial(live_history_request, request)
             if checked_wire:
                 sys.stdout.buffer.write(
                     _quiet_export_wire(request, settings["session"])

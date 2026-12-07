@@ -1595,7 +1595,9 @@ The later routing amendment requests one bounded post-stop Reader attempt
 instead of immediately asking for manual sync after an eligible owning-client
 live failure. It never requests a second unrestricted manual-sync attempt if
 the guarded reader refuses or fails. Keep the 30-second live grace, 60-second
-request cap, 35-second transition and 180-second snapshot budgets unchanged.
+request cap and 35-second transition budget. The nominal snapshot budget
+remains 180 seconds; automatic recovery of ordinary 2.4.x workspaces gets
+up to 600 seconds within the same process and per-request fences.
 
 Prepare focused coverage for the supported 2.3.x foreground-timeout route:
 two consecutive full validated pairs must show nonempty foreground activity
@@ -1607,8 +1609,12 @@ live export. Retain the 2.2.6/2.2.7 foreground refusal and unknown-version,
 contract, image-job and incompatible-metadata refusals.
 
 Positively classified transport and unsettled-history failures during live
-wait/sync may route once only on the known 2.3.x profile with a captured safe
-source. Unmarked `BoxError` validation failures do not enable a retry.
+wait/sync may route once on the known 2.3.x profile with a captured safe
+source. On 2.4.x, test an actual source connection loss during a checked
+inventory/export after successful quiet sampling. A prior host archive write
+intent must block recovery before its stop/start transition, and a stop request
+before the atomic reservation must win. Unclassified failures, host writes
+and uncertain cleanup do not enable this retry.
 Explicit compatibility and
 Reader refusals or uncertain source cleanup must not retry; `KeyError` and
 `ValueError` must not become broad automatic-retry triggers. Require clean owner

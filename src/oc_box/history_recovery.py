@@ -24,6 +24,7 @@ if __package__:
     from . import (
         history_reader,
         lifecycle_output,
+        opencode_v2_io,
         startup_output,
         workspace_control,
         workspace_service,
@@ -31,6 +32,7 @@ if __package__:
 else:
     import history_reader
     import lifecycle_output
+    import opencode_v2_io
     import startup_output
     import workspace_control
     import workspace_service
@@ -593,7 +595,10 @@ def exit_retry_eligible(box, data, failure):
     On 2.4 a request that failed after the normal quiet gate must have failed
     at a positively known source boundary, not while mutating the destination.
     """
-    if local_cleanup_unverified(failure):
+    if local_cleanup_unverified(failure) or (
+        getattr(failure, "history_destination_cleanup_failed", False)
+        or getattr(failure, "history_write_intent_unresolved", False)
+    ):
         return False
     profile = history_reader.snapshot_profile(data.get("opencode_version"))
     if profile == history_reader.SNAPSHOT_24 and (
@@ -806,6 +811,7 @@ def recover(box, path, data, source, *, already_stopped=False):
     category, saved, transitioned = "unavailable", False, False
     compatibility_reason = None
     transition_verified = False
+    snapshot_started = False
     pinned = {**data, "container": source.container_id}
     started = time.monotonic()
     report = REPORT.get()
@@ -817,6 +823,7 @@ def recover(box, path, data, source, *, already_stopped=False):
             raise RecoveryError("invalid-container")
         if workspace_service.live_connection() is not None:
             raise RecoveryError("old-connection")
+        box._require_resolved_history_write(path, data)
         # box.run keeps the transition and cleanup on this local engine when
         # pinned. Pass the same binding to the Reader's direct subprocesses.
         guarded = box.runtime_safeguard.current()
@@ -853,25 +860,34 @@ def recover(box, path, data, source, *, already_stopped=False):
                 _stop(box, path, data, source)
                 if report is not None:
                     report.interrupted = True
-            _unchanged(path, source)
             # A failed/timed-out start has an indeterminate engine outcome. Fence
             # future recovery and successful explicit-stop claims before releasing
             # admission; a reaped host CLI is not proof that startup cannot finish.
-            workspace_control.mark_uncertain(path)
+            if not workspace_control.mark_uncertain_if_current(path, source.stop_token):
+                raise RecoveryError("stop-requested")
             transitioned = True
             _command(box, ["start", source.container_id])
             _inspect(box, path, data, source, running=True)
             workspace_control.finish_transition(path)
             transition_verified = True
             _unchanged(path, source)
+        snapshot_budget = (
+            opencode_v2_io.HISTORY_WORKER_TIMEOUT
+            if not already_stopped
+            and guarded is None
+            and history_reader.snapshot_profile(data.get("opencode_version"))
+            == history_reader.SNAPSHOT_24
+            else SNAPSHOT_BUDGET
+        )
         with (
-            budget(SNAPSHOT_BUDGET),
+            budget(snapshot_budget),
             commands(path, source),
             box.loading_stage(
                 "Checking persisted history after workspace stop",
                 stage="history-recovery",
             ),
         ):
+            snapshot_started = True
             _unchanged(path, source)
             with history_reader.Reader(
                 box,
@@ -893,12 +909,15 @@ def recover(box, path, data, source, *, already_stopped=False):
             compatibility_reason = reader_reason
         if (
             getattr(exc, "history_source_cleanup_failed", False)
+            or getattr(exc, "history_destination_cleanup_failed", False)
             or local_cleanup_unverified(exc)
             or (report is not None and report.reason == "cleanup-unverified")
         ):
             category = "cleanup-unverified"
         elif isinstance(exc, RecoveryError):
             category = exc.reason
+        elif getattr(exc, "history_write_intent_unresolved", False):
+            category = "write-unresolved"
         elif isinstance(exc, workspace_control.ControlError):
             category = "control-state"
         elif isinstance(exc, box.HistoryPending):
@@ -908,6 +927,11 @@ def recover(box, path, data, source, *, already_stopped=False):
             and reader_reason in history_reader.CATEGORIES
         ):
             category = "reader-" + reader_reason
+        elif (
+            isinstance(exc.__cause__, RecoveryError)
+            and exc.__cause__.reason == "deadline"
+        ):
+            category = "deadline"
         else:
             category = "snapshot-failed"
     finally:
@@ -938,7 +962,8 @@ def recover(box, path, data, source, *, already_stopped=False):
             "reader-history-cleanup": "cleanup-unverified",
             "snapshot-incomplete": "pending",
             "stop-requested": "stop-requested",
-            "deadline": "timeout",
+            "deadline": "snapshot-timeout" if snapshot_started else "timeout",
+            "write-unresolved": "destination-unverified",
             "reader-video-state": "video-state",
             "reader-machine-state": "machine-state",
             "reader-blob-state": "blob-state",
@@ -963,6 +988,11 @@ def recover(box, path, data, source, *, already_stopped=False):
         else f"Persisted history snapshot unavailable ({category}). "
         "Container data retained; ordinary startup was not attempted."
     )
+    if category == "write-unresolved":
+        failure_message = (
+            "Persisted-history snapshot refused: a host archive write is unresolved. "
+            "Independently verify the destination before any retry."
+        )
     if lifecycle_output.concise():
         if not saved:
             lifecycle_output.fixed_detail("warn", failure_message)

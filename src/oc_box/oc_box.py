@@ -3456,6 +3456,7 @@ def prepare_runtime(
 def run_v2_history(data, action, **settings):
     """Use the owning service when present; never elect a host shared service."""
     source_is_live = False
+    live_export_transport = False
 
     def failed(result, fallback):
         message = opencode_v2_io.fixed_message(result.stderr)
@@ -3464,7 +3465,11 @@ def run_v2_history(data, action, **settings):
             error.history_pending_reason = opencode_v2_io.pending_reason(result.stderr)
             raise error
         error = BoxError(message or fallback)
-        if message is not None and message != opencode_v2_io.NOT_READY:
+        if message == opencode_v2_io.HISTORY_TRANSPORT:
+            error.history_source_read_failed = (
+                live_export_transport and result.returncode == 2
+            )
+        elif message is not None and message != opencode_v2_io.NOT_READY:
             error.history_contract_refusal = True
         else:
             error.history_retryable = True
@@ -3495,6 +3500,9 @@ def run_v2_history(data, action, **settings):
     binding = _QUIET_SYNC_BINDING.get()
     quiet_source = workspace_service.quiet_history_source()
     quiet = binding is not None and quiet_source is not None
+    live_export_transport = (
+        source_is_live and not quiet and action in ("sessions", "export")
+    )
     checked_wire = (
         action == "export"
         and source_is_live
@@ -4218,14 +4226,18 @@ def _require_resolved_history_write(path, data):
             path, data["id"], profile=_overlap_journal_profile(data)
         ) as journal:
             if journal.load() is not None:
-                raise BoxError(
+                error = BoxError(
                     "A previous host history write is unresolved; independent destination "
                     "verification is required before syncing. Existing history was retained."
                 )
+                error.history_write_intent_unresolved = True
+                raise error
     except (OSError, KeyError, history_write_intent.JournalError):
-        raise BoxError(
+        error = BoxError(
             "Cannot verify the previous host history write; no archive was synchronized."
-        ) from None
+        )
+        error.history_write_intent_unresolved = True
+        raise error from None
 
 
 def sync_sessions(path, data, *, announce=True, first_overlap=None):
@@ -4814,6 +4826,10 @@ def _history_failure_reason(error):
         return compatibility
     if isinstance(error, HistoryWaitTimeout):
         return "timeout"
+    if getattr(error, "history_write_intent_unresolved", False):
+        return "destination-unverified"
+    if getattr(error, "history_source_read_failed", False) is True:
+        return "transport"
     if isinstance(error, HistoryPending):
         return "pending"
     return "sync-failed"
@@ -4825,7 +4841,10 @@ _HISTORY_FAILURE_DETAILS = {
     "schema": "the OpenCode compatibility contract was not recognized",
     "stop-requested": "a workspace stop was requested",
     "sync-failed": "verification did not finish",
+    "transport": "the live history source connection did not finish",
     "timeout": "OpenCode activity did not settle",
+    "snapshot-timeout": "the post-stop history copy reached its time limit",
+    "destination-unverified": "an earlier host archive write could not be verified",
     "unsupported-version": "this OpenCode version is not supported for post-stop recovery",
     "video-state": "the OpenCode store contains durable video state",
     "machine-state": "the OpenCode store contains paired-machine state",
@@ -4834,6 +4853,7 @@ _HISTORY_FAILURE_DETAILS = {
 }
 _HISTORY_PHASES = frozenset(
     (
+        "waiting for native history",
         "source inventory",
         "source export",
         "private archive",
@@ -4898,10 +4918,12 @@ def _report_history_result(report, *, recovered, error):
                 " Check for an oc-box update first; update OpenCode if necessary. "
                 "Do not reset or downgrade workspace state."
             )
-        if getattr(error, "history_write_intent_unresolved", False):
+        if reason == "destination-unverified" or getattr(
+            error, "history_write_intent_unresolved", False
+        ):
             message = (
                 f"{status}: {detail}.{guidance} "
-                "A native write intent may remain unresolved. Prior data retained; "
+                "The host archive outcome is unconfirmed. Container data retained; "
                 "independently verify the destination before any retry."
             )
         elif quiet_refused:
@@ -5718,6 +5740,7 @@ def launch_environment(
             history_started
             and not concise
             and _first_history is None
+            and not getattr(exc, "history_write_intent_unresolved", False)
             and not (
                 report.manual
                 and (
@@ -6085,6 +6108,8 @@ def launch_client(path, data, args, version, exported, owner=None):
         if report is not None:
             report.reason = _history_failure_reason(exc)
             report.interrupted = getattr(exc, "interrupted_foreground", False)
+            if report.phase is None and not source_ready and owner is not None:
+                report.phase = "waiting for native history"
         if isinstance(exc, HistoryWaitTimeout) and not concise:
             startup_output.line(f"oc-box: {exc.diagnostic}", file=sys.stderr)
             if exc.timing_diagnostic is not None:
@@ -6128,7 +6153,7 @@ def launch_client(path, data, args, version, exported, owner=None):
         history_recovery.report_compatibility_refusal(
             _history_compatibility_refusal(exc)
         )
-        if not concise:
+        if not concise and not getattr(exc, "history_write_intent_unresolved", False):
             startup_output.line(
                 f"oc-box: history sync pending: {exc}\nContainer data retained. Retry with 'oc-box sync'.",
                 file=sys.stderr,
