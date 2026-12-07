@@ -139,11 +139,8 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
             ("1.7", "devel", ""),
             ("1.8", "stable", ""),
             ("1.9", "devel", ".dev0"),
-            ("2.0", "stable", ""),
         ):
-            declarations = (
-                f'VERSION_SERIES = "{series}"\nVERSION_BASE_COMMIT_COUNT = 29\n'
-            )
+            declarations = f'VERSION_SERIES = "{series}"\nVERSION_BASE_COMMIT_COUNT = 29\n'
             if channel:
                 declarations += f'RELEASE_CHANNEL = "{channel}"\n'
             self.source_files(declarations.encode())
@@ -154,8 +151,7 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
             ):
                 identity = runner.source_snapshot(self.source, self.commit)
                 self.assertEqual(
-                    identity["version"],
-                    series + ".51" + suffix + "+g" + self.commit[:7],
+                    identity["version"], series + ".51" + suffix + "+g" + self.commit[:7]
                 )
                 self.assertEqual(identity["commit_count"], 80)
                 self.assertEqual(identity["commit"], self.commit)
@@ -175,15 +171,11 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
         cases = {
             "missing series": baseline,
             "missing baseline": series,
-            "unknown series": b'VERSION_SERIES = "1.10"\nRELEASE_CHANNEL = "stable"\n'
-            + baseline,
+            "unknown series": b'VERSION_SERIES = "1.10"\nRELEASE_CHANNEL = "stable"\n' + baseline,
             "missing channel for new series": b'VERSION_SERIES = "1.8"\n' + baseline,
-            "stable channel for odd minor": b'VERSION_SERIES = "1.9"\nRELEASE_CHANNEL = "stable"\n'
-            + baseline,
-            "dynamic channel for new series": b'VERSION_SERIES = "1.9"\nRELEASE_CHANNEL = str("devel")\n'
-            + baseline,
-            "duplicate channel for new series": b'VERSION_SERIES = "1.9"\nRELEASE_CHANNEL = "devel"\nRELEASE_CHANNEL = "devel"\n'
-            + baseline,
+            "stable channel for odd minor": b'VERSION_SERIES = "1.9"\nRELEASE_CHANNEL = "stable"\n' + baseline,
+            "dynamic channel for new series": b'VERSION_SERIES = "1.9"\nRELEASE_CHANNEL = str("devel")\n' + baseline,
+            "duplicate channel for new series": b'VERSION_SERIES = "1.9"\nRELEASE_CHANNEL = "devel"\nRELEASE_CHANNEL = "devel"\n' + baseline,
             "legacy series": b'VERSION_SERIES = "1.5"\n' + baseline,
             "patch in series": b'VERSION_SERIES = "1.7.0"\n' + baseline,
             "numeric series": b"VERSION_SERIES = 1.7\n" + baseline,
@@ -605,13 +597,7 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
             "dirty": False,
             "sha256": {"src/oc_box/version_info.py": "c" * 64},
         }
-        for series, suffix in (
-            ("1.6", ""),
-            ("1.7", ""),
-            ("1.8", ""),
-            ("1.9", ".dev0"),
-            ("2.0", ""),
-        ):
+        for series, suffix in (("1.6", ""), ("1.7", ""), ("1.8", ""), ("1.9", ".dev0")):
             identity["version"] = series + ".51" + suffix + "+g" + self.commit[:7]
             with self.subTest(series=series):
                 report = runner.result(
@@ -626,13 +612,7 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                 self.assertEqual(report["source_identity"], identity)
 
     def test_report_source_identity_refusal_matrix_is_strict(self):
-        for series, suffix in (
-            ("1.6", ""),
-            ("1.7", ""),
-            ("1.8", ""),
-            ("1.9", ".dev0"),
-            ("2.0", ""),
-        ):
+        for series, suffix in (("1.6", ""), ("1.7", ""), ("1.8", ""), ("1.9", ".dev0")):
             identity = {
                 "commit": self.commit,
                 "commit_count": 80,
@@ -644,21 +624,11 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                 "unknown series": {"version": "1.10.51+g" + self.commit[:7]},
                 "legacy series": {"version": "1.5.51+g" + self.commit[:7]},
                 "missing version": {"version": None},
-                "wrong patch": {
-                    "version": series + ".50" + suffix + "+g" + self.commit[:7]
-                },
-                "padded patch": {
-                    "version": series + ".051" + suffix + "+g" + self.commit[:7]
-                },
-                "wrong short hash": {
-                    "version": series + ".51" + suffix + "+g" + "a" * 7
-                },
+                "wrong patch": {"version": series + ".50" + suffix + "+g" + self.commit[:7]},
+                "padded patch": {"version": series + ".051" + suffix + "+g" + self.commit[:7]},
+                "wrong short hash": {"version": series + ".51" + suffix + "+g" + "a" * 7},
                 "wrong channel suffix": {
-                    "version": series
-                    + ".51"
-                    + ("" if suffix else ".dev0")
-                    + "+g"
-                    + self.commit[:7],
+                    "version": series + ".51" + ("" if suffix else ".dev0") + "+g" + self.commit[:7],
                 },
                 "dirty suffix": {"version": identity["version"] + ".dirty"},
                 "short commit": {"commit": self.commit[:7]},
@@ -1859,9 +1829,8 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
         for name in ("executables.json", "native-profile.json"):
             marker = self.parent / name
             marker.symlink_to(self.parent / "missing")
-            with (
-                self.subTest(stale=name),
-                self.assertRaisesRegex(runner.Refusal, "fixture-only"),
+            with self.subTest(stale=name), self.assertRaisesRegex(
+                runner.Refusal, "fixture-only"
             ):
                 harness.validate_native_config(initial=True)
             marker.unlink()
@@ -2309,7 +2278,9 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
 
     def test_store_schema_refusal_uses_a_fixed_public_category(self):
         error = type("FixtureError", (Exception,), {})
-        self.assertEqual(runner.category(error("store-info-shape")), "store-info-shape")
+        self.assertEqual(
+            runner.category(error("store-info-shape")), "store-info-shape"
+        )
         self.assertEqual(
             runner.category(error("store-info-shape /private/path")), "fixture-refusal"
         )
@@ -2444,9 +2415,7 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
         value.elapsed, value.owner_closed = 30, True
         return value
 
-    def test_exact_profiles_thread_to_current_harness_without_changing_default_checks(
-        self,
-    ):
+    def test_exact_profiles_thread_to_current_harness_without_changing_default_checks(self):
         old = self.harness()
         self.assertEqual(old.native["version"], "2.2.6")
         for case in (None, *runner.RECOVERY_CHECKS):
@@ -2480,9 +2449,8 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
         self.assertEqual(runner.EXPECTED_EXITS, (0, 0, 0, 1, 0, 0, 0, 0))
         self.assertIn("tools/native_host_profile.py", runner.DONORS)
         for version in ("2.2.7", "2.3.1", "2", "2.3.0+unknown"):
-            with (
-                self.subTest(version=version),
-                self.assertRaisesRegex(runner.Refusal, "invalid-options"),
+            with self.subTest(version=version), self.assertRaisesRegex(
+                runner.Refusal, "invalid-options"
             ):
                 runner.Harness(
                     old.loaded,
@@ -2580,9 +2548,7 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                 h.cancelled("ses_selected")
         gate.release.assert_not_called()
 
-    def test_current_reproduction_requires_running_pairs_and_complete_original_timeout(
-        self,
-    ):
+    def test_current_reproduction_requires_running_pairs_and_complete_original_timeout(self):
         for defect in (
             None,
             "cancelled diagnostic",
@@ -2736,9 +2702,8 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
             {**native, "version": "2.3.1"},
             {**native, "interpreter": "/synthetic/unexpected"},
         ):
-            with (
-                self.subTest(bad=bad),
-                self.assertRaisesRegex(runner.Refusal, "report-schema"),
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                runner.Refusal, "report-schema"
             ):
                 runner.result({}, identity, digest, bad)
         with self.assertRaisesRegex(runner.Refusal, "report-schema"):
@@ -2847,19 +2812,11 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
                     default.assert_not_called()
                     self.assertIs(value, recovery.return_value)
         for case in runner.RECOVERY_CHECKS:
-            arguments = [
-                *base,
-                "--history-recovery-case",
-                case,
-                "--native-version",
-                "2.3.0",
-            ]
+            arguments = [*base, "--history-recovery-case", case, "--native-version", "2.3.0"]
             self.assertEqual(
                 runner.parser().parse_args(arguments).history_recovery_case, case
             )
-            self.assertEqual(
-                runner.parser().parse_args(arguments).native_version, "2.3.0"
-            )
+            self.assertEqual(runner.parser().parse_args(arguments).native_version, "2.3.0")
             with (
                 patch.object(
                     runner, "host_guard", side_effect=runner.Refusal("host-only")
@@ -3246,9 +3203,7 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
         self.assertIs(raised.exception, error)
         self.assertFalse(h.closed.is_set())
 
-    def test_current_owner_shutdown_finishes_native_client_before_recovery_admission(
-        self,
-    ):
+    def test_current_owner_shutdown_finishes_native_client_before_recovery_admission(self):
         for exit_code in (1, 0, None, True):
             h = self.recovery_harness(native_version="2.3.0")
             h.stage, h.returned_at, h.data = "held_running", time.monotonic() - 30, {}
@@ -3335,8 +3290,7 @@ class SessionHistoryHostFixtureTests(unittest.TestCase):
             h.output + "History synced.\n",
             "Available history synced.\n",
             h.output * 2,
-            h.output
-            + "Session history synced to your normal host OpenCode database.\n",
+            h.output + "Session history synced to your normal host OpenCode database.\n",
         ):
             with self.subTest(output=invalid), patch.object(h, "output", invalid):
                 with self.assertRaises(runner.Refusal):

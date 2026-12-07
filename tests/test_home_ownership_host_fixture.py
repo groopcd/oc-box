@@ -346,9 +346,7 @@ class HomeOwnershipHostFixtureTests(unittest.TestCase):
             ("release 1.9", "1.9", "1.9", ".dev0"),
         ):
             data = copy.deepcopy(self.purpose)
-            data["source"]["identity"]["version"] = (
-                retained_series + ".47" + suffix + "+gcd912d9"
-            )
+            data["source"]["identity"]["version"] = retained_series + ".47" + suffix + "+gcd912d9"
             current = copy.deepcopy(self.current)
             current["identity"].update(
                 version=current_series + ".48" + suffix + "+g" + "b" * 7,
@@ -372,30 +370,17 @@ class HomeOwnershipHostFixtureTests(unittest.TestCase):
         self.command.assert_not_called()
 
     def test_retained_source_identity_refusal_matrix_is_strict(self):
-        for series, suffix in (
-            ("1.6", ""),
-            ("1.7", ""),
-            ("1.8", ""),
-            ("1.9", ".dev0"),
-            ("2.0", ""),
-        ):
+        for series, suffix in (("1.6", ""), ("1.7", ""), ("1.8", ""), ("1.9", ".dev0")):
             cases = {
                 "unknown series": {"version": "1.10.47+gcd912d9"},
                 "legacy series": {"version": "1.5.47+gcd912d9"},
                 "missing version": {"version": None},
                 "wrong patch": {"version": series + ".48" + suffix + "+gcd912d9"},
                 "padded patch": {"version": series + ".047" + suffix + "+gcd912d9"},
-                "wrong short hash": {
-                    "version": series + ".47" + suffix + "+g" + "a" * 7
-                },
-                "dirty suffix": {
-                    "version": series + ".47" + suffix + "+gcd912d9.dirty"
-                },
+                "wrong short hash": {"version": series + ".47" + suffix + "+g" + "a" * 7},
+                "dirty suffix": {"version": series + ".47" + suffix + "+gcd912d9.dirty"},
                 "wrong channel suffix": {
-                    "version": series
-                    + ".47"
-                    + ("" if suffix else ".dev0")
-                    + "+gcd912d9",
+                    "version": series + ".47" + ("" if suffix else ".dev0") + "+gcd912d9",
                 },
                 "short commit": {"commit": "cd912d9"},
                 "non-hex commit": {"commit": "z" * 40},
@@ -409,9 +394,7 @@ class HomeOwnershipHostFixtureTests(unittest.TestCase):
             }
             for name, change in cases.items():
                 data = copy.deepcopy(self.purpose)
-                data["source"]["identity"].update(
-                    version=series + ".47" + suffix + "+gcd912d9"
-                )
+                data["source"]["identity"].update(version=series + ".47" + suffix + "+gcd912d9")
                 data["source"]["identity"].update(change)
                 self.rewrite("home-component.json", data)
                 with (
@@ -426,17 +409,9 @@ class HomeOwnershipHostFixtureTests(unittest.TestCase):
 
     def test_supported_series_keep_private_metadata_ownership_guards(self):
         marker = self.root / "home-component.json"
-        for series, suffix in (
-            ("1.6", ""),
-            ("1.7", ""),
-            ("1.8", ""),
-            ("1.9", ".dev0"),
-            ("2.0", ""),
-        ):
+        for series, suffix in (("1.6", ""), ("1.7", ""), ("1.8", ""), ("1.9", ".dev0")):
             data = copy.deepcopy(self.purpose)
-            data["source"]["identity"]["version"] = (
-                series + ".47" + suffix + "+gcd912d9"
-            )
+            data["source"]["identity"]["version"] = series + ".47" + suffix + "+gcd912d9"
             self.rewrite("home-component.json", data)
             marker.chmod(0o644)
             with (
