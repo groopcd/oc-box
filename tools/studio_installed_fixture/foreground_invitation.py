@@ -25,6 +25,14 @@ _LIMIT = 8192
 _TIOCGPTPEER = 0x5441
 _SEND_REVIEW = b"Review Send access on this Studio launch only.\r\n"
 _TERMINAL_REVIEW = b"Studio Terminal review for this launch only.\r\n"
+_READ_REVIEW = b"Studio read review for workspace "
+_WORKSPACE_REVIEW = b"Studio Backup/Restore and Storage proposal review for "
+_SETTINGS_REVIEW = b"Separate Studio Settings review for workspace "
+_PANELS_READY = (
+    b"Settings was not enabled.\r\n\r\n"
+    b"Read approval recorded. Use Show approved panels in the original manager page.\r\n"
+    b"Press Enter or Ctrl-C to disconnect Studio.\r\n"
+)
 
 
 class InvitationRefused(ValueError):
@@ -188,6 +196,47 @@ def _unique_prompt(body, marker, prompt):
     return None
 
 
+def _review_scope(master, child, workspace, project, root, deadline):
+    _require(
+        type(master) is int
+        and master >= 3
+        and type(child) is HeldSendChild
+        and type(workspace) is str
+        and re.fullmatch(r"[a-f0-9]{32}", workspace)
+        and type(project) is str
+        and project.startswith("/")
+        and len(project) <= 4096
+        and "\0" not in project
+        and type(root) is str
+        and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", root)
+        and type(deadline) in (float, int)
+        and 0 < deadline - monotonic() <= 600
+    )
+    child._owned()
+    return f"{workspace}\r\nProject: {project!a}\r\n".encode("ascii")
+
+
+def _review_sequence(master, child, prompts, deadline):
+    try:
+        slave = None
+        for marker, prompt, answer in prompts:
+            _read(
+                master,
+                child,
+                deadline=deadline,
+                match=lambda body: _unique_prompt(body, marker, prompt),
+            )
+            current = _binding(master, child)
+            if slave is None:
+                slave = current
+            _require(current == slave and monotonic() < deadline)
+            if answer is not None:
+                _require(os.write(master, answer) == len(answer))
+                _require(_binding(master, child) == slave and monotonic() < deadline)
+    except Exception:
+        raise InvitationRefused() from None
+
+
 def review_owner(
     master,
     child,
@@ -202,29 +251,17 @@ def review_owner(
 ):
     """Answer only the two exact synthetic host reviews, on the original PTY."""
     _require(
-        type(master) is int
-        and master >= 3
-        and type(child) is HeldSendChild
-        and type(workspace) is str
-        and re.fullmatch(r"[a-f0-9]{32}", workspace)
-        and type(project) is str
-        and project.startswith("/")
-        and len(project) <= 4096
-        and "\0" not in project
-        and type(root) is str
-        and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", root)
-        and type(provider) is str
+        type(provider) is str
         and provider == "fixture"
         and type(model) is str
         and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", model)
         and type(create_terminal) is bool
-        and type(deadline) in (float, int)
-        and 0 < deadline - monotonic() <= 600
     )
-    child._owned()
+    scope = b"Workspace: " + _review_scope(
+        master, child, workspace, project, root, deadline
+    )
     _require(not getattr(child, "_studio_review_spent", False))
     child._studio_review_spent = True
-    scope = f"Workspace: {workspace}\r\nProject: {project!a}\r\n".encode("ascii")
     send_prompt = (
         _SEND_REVIEW
         + scope
@@ -240,9 +277,10 @@ def review_owner(
         + b"Enter alone declines this attempt.\r\n"
         + b"Type CREATE TERMINAL to record approval for this one attempt: "
     )
-    try:
-        slave = None
-        for marker, prompt, answer in (
+    _review_sequence(
+        master,
+        child,
+        (
             (
                 _SEND_REVIEW,
                 send_prompt,
@@ -253,21 +291,65 @@ def review_owner(
                 terminal_prompt,
                 b"CREATE TERMINAL\n" if create_terminal else b"\n",
             ),
-        ):
-            _read(
-                master,
-                child,
-                deadline=deadline,
-                match=lambda body: _unique_prompt(body, marker, prompt),
-            )
-            current = _binding(master, child)
-            if slave is None:
-                slave = current
-            _require(current == slave and monotonic() < deadline)
-            _require(os.write(master, answer) == len(answer))
-            _require(_binding(master, child) == slave and monotonic() < deadline)
-    except Exception:
-        raise InvitationRefused() from None
+        ),
+        deadline,
+    )
+
+
+def review_panels(
+    master, child, *, workspace, project, root, enable_workspace, deadline
+):
+    """Approve only the exact read and proposal scopes after manual enrollment."""
+    scope = _review_scope(master, child, workspace, project, root, deadline)
+    _require(
+        type(enable_workspace) is bool
+        and getattr(child, "_studio_invitation_taken", False)
+        and not getattr(child, "_studio_panels_spent", False)
+    )
+    child._studio_panels_spent = True
+    ident = workspace.encode("ascii") + b"\r\n"
+    reads = (
+        _READ_REVIEW
+        + scope
+        + b"Subject: original manager document and its Chat and "
+        + f"Original OpenCode views for session {root}.\r\n".encode("ascii")
+        + b"Both composers can send text with the reviewed native provider and model.\r\n"
+        + b"Manager writes require separate host approval.\r\n"
+        + b"Read capabilities: logs, sessions, status, storage, storage-measure\r\n"
+        + b"Type APPROVE and press Enter to allow these reads: "
+    )
+    operations = (
+        _WORKSPACE_REVIEW
+        + ident
+        + b"Allow only the original manager document to request an independent host review. "
+        + b"Paths and archive passwords stay here. An approved backup or restore "
+        + b"disconnects Studio and requires a verified shutdown before any writer runs. "
+        + b"Storage removal is not available from Studio.\r\n"
+        + b"Type ENABLE WORKSPACE and press Enter to allow these proposals: "
+    )
+    settings = (
+        _SETTINGS_REVIEW
+        + ident
+        + b"Subject: original manager document (not the native iframe).\r\n"
+        + b"Allow it to propose the five future-client preference switches only.\r\n"
+        + b"Each proposed save still requires its own separate approval here.\r\n"
+        + b"Type ENABLE SETTINGS and press Enter to allow proposals: "
+    )
+    _review_sequence(
+        master,
+        child,
+        (
+            (_READ_REVIEW, reads, b"APPROVE\n"),
+            (
+                _WORKSPACE_REVIEW,
+                operations,
+                b"ENABLE WORKSPACE\n" if enable_workspace else b"\n",
+            ),
+            (_SETTINGS_REVIEW, settings, b"\n"),
+            (b"Settings was not enabled.\r\n", _PANELS_READY, None),
+        ),
+        deadline,
+    )
 
 
 def take(master, child, *, deadline):
@@ -291,6 +373,7 @@ def take(master, child, *, deadline):
         poller = select.poll()
         poller.register(master, select.POLLIN)
         _require(not poller.poll(0))
+        child._studio_invitation_taken = True
         return invitation
     except Exception:
         raise InvitationRefused() from None

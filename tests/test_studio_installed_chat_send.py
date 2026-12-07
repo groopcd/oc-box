@@ -89,6 +89,7 @@ class InstalledChatSendTests(unittest.TestCase):
         case._phase = "primary" if role == "primary" else "delivered"
         case._manager_urls = {role: _URL}
         case._native_origins = {role: _NATIVE_ORIGIN}
+        case._reviewed_panels = {role}
         case._fixture = SimpleNamespace(ROOT=_ROOT)
         case._primary_chat_tab = None
         scope = controls.release_scope("a" * 40, "b" * 64, "c" * 32, _ROOT, "d" * 64)

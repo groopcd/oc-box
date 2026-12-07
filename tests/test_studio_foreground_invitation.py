@@ -30,6 +30,47 @@ def test_line(expected):
     assert select.select([0], [], [], 1.5)[0]
     assert os.read(0, 400) == expected
 
+if mode.startswith("panels-"):
+    write(
+        f"\\nStudio read review for workspace {workspace}\\n"
+        f"Project: {project!a}\\n"
+        "Subject: original manager document and its Chat and "
+        f"Original OpenCode views for session {root}.\\n"
+        "Both composers can send text with the reviewed native provider and model.\\n"
+        "Manager writes require separate host approval.\\n"
+        "Read capabilities: logs, sessions, status, storage, storage-measure\\n"
+        "Type APPROVE and press Enter to allow these reads: "
+    )
+    test_line(b"APPROVE\\n")
+    review_scope = "b" * 32 if mode == "panels-scope" else workspace
+    write(
+        f"\\nStudio Backup/Restore and Storage proposal review for {review_scope}\\n"
+        "Allow only the original manager document to request an independent host review. "
+        "Paths and archive passwords stay here. An approved backup or restore "
+        "disconnects Studio and requires a verified shutdown before any writer runs. "
+        "Storage removal is not available from Studio.\\n"
+        "Type ENABLE WORKSPACE and press Enter to allow these proposals: "
+    )
+    if mode == "panels-scope":
+        assert not select.select([0], [], [], 0.5)[0]
+        sys.exit(0)
+    test_line(b"ENABLE WORKSPACE\\n" if mode == "panels-enable" else b"\\n")
+    write(
+        f"\\nSeparate Studio Settings review for workspace {workspace}\\n"
+        "Subject: original manager document (not the native iframe).\\n"
+        "Allow it to propose the five future-client preference switches only.\\n"
+        "Each proposed save still requires its own separate approval here.\\n"
+        "Type ENABLE SETTINGS and press Enter to allow proposals: "
+    )
+    test_line(b"\\n")
+    write(
+        "\\nSettings was not enabled.\\n\\n"
+        "Read approval recorded. Use Show approved panels in the original manager page.\\n"
+        "Press Enter or Ctrl-C to disconnect Studio.\\n"
+    )
+    test_line(b"\\n")
+    sys.exit(0)
+
 send_workspace = "b" * 32 if mode == "send-scope" else workspace
 write(
     "\\nReview Send access on this Studio launch only.\\n"
@@ -65,6 +106,11 @@ class ForegroundInvitationTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self._review_on_private_pty(mode)
 
+    def test_panel_reviews_are_separate_fixed_decisions_after_invitation(self):
+        for mode in ("panels-enable", "panels-decline", "panels-scope"):
+            with self.subTest(mode=mode):
+                self._review_on_private_pty(mode)
+
     def _review_on_private_pty(self, mode):
         master, slave = pty.openpty()
         os.set_blocking(master, False)
@@ -95,19 +141,31 @@ class ForegroundInvitationTests(unittest.TestCase):
                     workspace=_WORKSPACE,
                     project=_PROJECT,
                     root=_ROOT,
-                    provider="fixture",
-                    model="model",
-                    create_terminal=mode == "approve",
                     deadline=monotonic() + 4,
                 )
+                if mode.startswith("panels-"):
+                    reader = invitation.review_panels
+                    review["enable_workspace"] = mode == "panels-enable"
+                    with self.assertRaises(invitation.InvitationRefused):
+                        reader(master, held, **review)
+                    # The one-use invitation read is checked in a separate
+                    # real-socket fixture; this peer starts after enrollment.
+                    held._studio_invitation_taken = True
+                else:
+                    reader = invitation.review_owner
+                    review.update(
+                        provider="fixture",
+                        model="model",
+                        create_terminal=mode == "approve",
+                    )
                 if mode.endswith("-scope"):
                     with self.assertRaises(invitation.InvitationRefused):
-                        invitation.review_owner(master, held, **review)
+                        reader(master, held, **review)
                 else:
-                    invitation.review_owner(master, held, **review)
+                    reader(master, held, **review)
                     os.write(master, b"\n")
                 with self.assertRaises(invitation.InvitationRefused):
-                    invitation.review_owner(master, held, **review)
+                    reader(master, held, **review)
                 self.assertEqual(held.reap(deadline=monotonic() + 4), 0)
         finally:
             if slave is not None:

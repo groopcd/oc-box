@@ -1197,6 +1197,7 @@ class InstalledSendCase:
         self._plans = {}
         self._manager_urls = {}
         self._native_origins = {}
+        self._reviewed_panels = set()
         self._primary_chat_tab = None
         self.primary = self.repeat = None
 
@@ -1244,19 +1245,18 @@ class InstalledSendCase:
         # The child asks for the history loan only after the original repeat
         # document redeems its approval. Awaiting it before the invitation
         # would block the browser from reaching that document.
-        require("repeat" in self._manager_urls)
+        require("repeat" in self._reviewed_panels)
         self._advance("repeat", "spent")
         self._relay.deliver(self._plans["repeat"].held)
         self._phase = "delivered"
 
-    def take_invitation(self, foreground, *, create_terminal, deadline):
-        """Make the two reviewed host decisions, then return one manual-open link."""
+    def _case_foreground(self, foreground, deadline, phases):
         self._owned()
         require(
             self._handoff is _admitted_handoff
             and sys.meta_path == [self._loader]
-            and self._phase in ("primary", "repeat")
-            and type(create_terminal) is bool
+            and os.getppid() == self._handoff.parent
+            and self._phase in phases
             and type(deadline) in (float, int)
             and deadline <= self._deadline
         )
@@ -1274,6 +1274,11 @@ class InstalledSendCase:
             and plan.held._process is foreground.process
             and deadline <= plan._expires / self._control_module._SECOND
         )
+        return role, plan
+
+    def take_invitation(self, foreground, *, create_terminal, deadline):
+        """Make the two reviewed host decisions, then return one manual-open link."""
+        role, plan = self._case_foreground(foreground, deadline, ("primary", "repeat"))
         reader = self._loader.load(_FOREGROUND_INVITATION)
         profile = self._fixture.profile
         reader.review_owner(
@@ -1291,6 +1296,49 @@ class InstalledSendCase:
         self._manager_urls[role] = invitation.manager_url
         self._native_origins[role] = invitation.native_origin
         return invitation
+
+    def _bound_tab(self, browser, tab, manager_url, role):
+        actor = self._loader.load(_X11_INPUT)
+        stock = actor.stock_window
+        require(
+            type(browser) is actor.stock_browser.StockBrowser
+            and type(tab) is stock._ExistingTab
+            and browser._binding is tab
+            and browser._navigation_started
+            and browser._browser == tab._browser == self._browser
+            and tab._armed
+            and tab._spent
+            and type(tab._child) is stock._Owned
+            and type(tab._manager) is stock._WindowBinding
+            and tab._manager._child is tab._child
+            and type(manager_url) is str
+            and manager_url == self._manager_urls.get(role)
+            and manager_url == tab._url == tab._manager._url
+            and stock._MANAGER_URL.fullmatch(manager_url)
+        )
+        pid = browser.check_current()
+        require(tab._child.pid == pid)
+        return actor, tab._manager, pid
+
+    def review_panels(self, foreground, browser, tab, *, enable_workspace, deadline):
+        """Review the live original document; the browser still needs its own click."""
+        role, plan = self._case_foreground(foreground, deadline, ("primary", "repeat"))
+        _, binding, _ = self._bound_tab(
+            browser, tab, self._manager_urls.get(role), role
+        )
+        binding.recheck(deadline=deadline)
+        reader = self._loader.load(_FOREGROUND_INVITATION)
+        reader.review_panels(
+            foreground.master,
+            plan.held,
+            workspace=self._workspace,
+            project=self._staged._paths[0],
+            root=self._fixture.ROOT,
+            enable_workspace=enable_workspace,
+            deadline=deadline,
+        )
+        binding.recheck(deadline=deadline)
+        self._reviewed_panels.add(role)
 
     def route_chat_send(
         self,
@@ -1367,28 +1415,12 @@ class InstalledSendCase:
         deadline,
         original,
     ):
-        self._owned()
-        require(
-            self._handoff is _admitted_handoff
-            and sys.meta_path == [self._loader]
-            and os.getppid() == self._handoff.parent
-            and self._phase in ("primary", "delivered")
+        role, plan = self._case_foreground(
+            foreground, deadline, ("primary", "delivered")
         )
-        role = "primary" if self._phase == "primary" else "repeat"
-        current = self.primary if role == "primary" else self.repeat
-        plan = self._plans[role]
+        require(role in self._reviewed_panels)
         send = self._control_module.send
         held = plan.held
-        require(
-            type(foreground) is InstalledForeground
-            and foreground is current
-            and foreground._controls is plan
-            and type(held) is send.HeldSendChild
-            and held._process is foreground.process
-            and plan._scope is self._relay._scope
-            and plan._spent
-            and plan._case_sha256 == hashlib.sha256(self._plan).hexdigest()
-        )
         slot = "primary_original_open_code" if original else role
         if original:
             require(
@@ -1403,34 +1435,12 @@ class InstalledSendCase:
             and attempt._wire.role == send._role(slot)
             and attempt.readback()
             == send.SendChannelReadback(send.SendPhase.NEW, False)
-            and type(deadline) in (float, int)
-            and deadline
-            <= min(self._deadline, plan._expires / self._control_module._SECOND)
             and devices is not None
         )
         send._deadline(deadline)
 
-        actor = self._loader.load(_X11_INPUT)
+        actor, binding, pid = self._bound_tab(browser, tab, manager_url, role)
         stock = actor.stock_window
-        require(
-            type(browser) is actor.stock_browser.StockBrowser
-            and type(tab) is stock._ExistingTab
-            and browser._binding is tab
-            and browser._navigation_started
-            and browser._browser == tab._browser == self._browser
-            and tab._armed
-            and tab._spent
-            and type(tab._child) is stock._Owned
-            and type(tab._manager) is stock._WindowBinding
-            and tab._manager._child is tab._child
-            and type(manager_url) is str
-            and manager_url == self._manager_urls.get(role)
-            and manager_url == tab._url == tab._manager._url
-            and stock._MANAGER_URL.fullmatch(manager_url)
-        )
-        binding = tab._manager
-        pid = browser.check_current()
-        require(tab._child.pid == pid)
         anchors = binding._anchors
         owner_tab = _routing_digest(
             "owner-tab",
