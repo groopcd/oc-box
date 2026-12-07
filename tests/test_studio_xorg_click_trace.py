@@ -213,7 +213,7 @@ class ScopeTests(unittest.TestCase):
 
         with ExitStack() as stack:
             server = object.__new__(collect._Server)
-            server.peer, server.exe = (300, 200, 200), 3
+            server.peer, server.exe, server.pidfd = (300, 200, 200), 3, 4
             server.current = lambda: None
             wire = object.__new__(collect._Wire)
             wire._socket = SimpleNamespace(family=socket.AF_UNIX)

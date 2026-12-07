@@ -656,7 +656,7 @@ Xorg trace and the native Send window to retire. It does not switch to
 the operator route on a refusal. The target and routing checks have
 synthetic coverage. Both unchanged stock browsers still need to demonstrate
 the required accessibility shape and independently rendered transcript, and
-the live Xorg supervisor is still required.
+a live Xorg supervisor loan is still required.
 
 The scoped return to Chat starts on the exact visible native session URL in
 that same tab. It requires stock XI2 delivery to the first-party Chat toggle
@@ -755,9 +755,48 @@ button pair at the signed stock Xorg recipient-output callsite. It checks
 the exact XRes recipient, event and root points, and the enabled XI2
 master/XTEST attachment. `x11_input.py` joins this witness to the same
 one-shot Chat Send and first-party view actions; choosing XI2 never retries
-using RECORD. The guest-only loader still requires a qualified privileged
-supervisor and a live stock seat. The callsite receipt establishes Xorg
-routing; native Send and the visible transcript are checked separately.
+using RECORD. The callsite receipt establishes Xorg routing; it cannot
+identify the issuer of an otherwise identical XTEST action. Native Send and
+the visible transcript are checked separately.
+
+`xorg_click_supervisor.py` supplies the guest-only supervisor and actor
+adapter. An independently admitted disposable guest controller must provide:
+
+- The exact guest boot from VM custody and reviewed source and executable
+  pins. `GuestClickSupervisor` verifies the live boot and initial namespaces,
+  including genuine procfs and sysfs on the original mounts. It runs the
+  loader as a direct child from the pinned system Python descriptor with a
+  clean environment, in a fresh isolated interpreter. The reviewed worker
+  sources and exact BPF object are sealed before launch. Supply the BPF
+  artifact matching the existing `_OBJECT_SHA256` pin; merely rebuilding the
+  source or compiling with a different toolchain establishes no match.
+- The exact installed actor, its bound browser tab, and the reviewed action,
+  seat and already placed pointer. In the stock desktop account,
+  `xorg_click_scope.bind_click_scope()` measures the focused recipient, window
+  geometry, and XI2 route, and returns the exact `ClickScope` and original
+  Xorg and browser pidfd loans. It requires matching idle core and XI2
+  point samples and the existing accessibility check for the fixed control.
+  The controller owns one initially unnamed `AF_UNIX/SOCK_SEQPACKET` pair,
+  with `SO_PASSCRED` enabled on both ends, and loans just its actor endpoint
+  to that process. Hold the placement through the assigned action. The
+  action calls `approved_actor(…, placement=placement, deadline=…)`; the root
+  endpoint calls `serve()` with `placement.scope` and the original pidfds
+  through the controller's authenticated handoff. These deadlines use
+  `monotonic_ns()`. The actor rechecks the placement before it requests
+  arming and still verifies the accessible hit before dispatch and the same
+  tab and geometry afterward. The root side rechecks the selected login1
+  session, signed GDM/Xorg task and original stock browser image.
+
+The loader gets the root supervisor's original Xorg pidfd and the fixed plan
+via its separate PLAN/READY/STOP/RESULT exchange. The adapter releases the
+fixed snapshot only after detachment, strict EOF and verified exit-zero
+reap of that exact loader. Wrong scopes, expired or repeated requests,
+unexpected senders, extra records and uncertain retirement cannot supply a
+receipt. Ordinary startup has no trace hook; the installed exercise still
+refuses when the admitted guest controller and its private actor loan are
+absent. An inert socket, ELF or classifier fixture does not qualify the
+deployed kernel or either stock browser. The integrated guest still needs
+both live stock-seat checks before claiming acceptance.
 
 For the reviewed GDM Xorg profile, the local Xauthority record is unnumbered.
 Admit it only for the exact signed launcher and signed Xorg, the original

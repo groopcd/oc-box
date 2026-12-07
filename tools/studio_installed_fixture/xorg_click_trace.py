@@ -77,6 +77,7 @@ class ProbePlan:
     server_pid: int
     executable_fd: int  # Borrowed, only while the caller still owns _Server.
     config: bytes  # Exactly one struct click_config in the sibling header.
+    original_pidfd: int = -1  # Borrowed from the same X connection's _Server.
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -119,7 +120,12 @@ def _sample_recipient(control, target, xres_opcode, deadline):
     _require(
         control.root == target.root
         and collect._recipient(
-            control, xres_opcode, target.window, target.pid, deadline
+            control,
+            xres_opcode,
+            target.window,
+            target.pid,
+            deadline,
+            expected_mask=control.mask,
         )
         == target.resource_base,
         "xorg-trace-recipient-unverified",
@@ -144,34 +150,70 @@ def _sample_recipient(control, target, xres_opcode, deadline):
     return x, y
 
 
-def _device_attachment(control, xi_opcode, device, use, name, deadline):
+def _query_devices(control, xi_opcode, selector, limit, deadline):
     category = "xorg-trace-device-unverified"
-    # XIQueryDevice names one device, not the seat's full device inventory.
-    # Retain only its attachment. Skip the bounded capability payload.
-    request = pack("<BBHH2x", xi_opcode, 48, 2, device)
-    reply = control.exchange(request, deadline).reply
+    request = pack("<BBHH2x", xi_opcode, 48, 2, selector)
+    if selector == 0:  # XIAllDevices can include several large key-class records.
+        reply = control.exchange(
+            request, deadline, maximum=collect._MAX_DEVICE_REPLY
+        ).reply
+    else:
+        reply = control.exchange(request, deadline).reply
     _require(
-        44 <= len(reply) <= 8192
+        44 <= len(reply) <= collect._MAX_DEVICE_REPLY
         and reply[:2] == b"\x01\x30"
-        and 32 + 4 * unpack_from("<I", reply, 4)[0] == len(reply)
-        and unpack_from("<H", reply, 8) == (1,),
+        and 32 + 4 * unpack_from("<I", reply, 4)[0] == len(reply),
         category,
     )
-    ident, role, attachment, classes, size, enabled = unpack_from("<HHHHHB", reply, 32)
+    (count,) = unpack_from("<H", reply, 8)
+    _require(0 < count <= limit, category)
+    rows = {}
+    offset = 32
+    for _ in range(count):
+        _require(offset + 12 <= len(reply), category)
+        ident, role, attachment, classes, size, enabled = unpack_from(
+            "<HHHHHB", reply, offset
+        )
+        offset += 12
+        padded = (size + 3) & ~3
+        _require(
+            ident > 1
+            and ident not in rows
+            and 1 <= role <= 5
+            and enabled in (0, 1)
+            and classes <= 64
+            and 0 < size <= 255
+            and offset + padded <= len(reply),
+            category,
+        )
+        rows[ident] = (
+            role,
+            attachment,
+            enabled,
+            classes,
+            reply[offset : offset + size],
+        )
+        offset += padded
+        for _ in range(classes):
+            _require(offset + 8 <= len(reply), category)
+            length = 4 * unpack_from("<H", reply, offset + 2)[0]
+            _require(8 <= length <= len(reply) - offset, category)
+            offset += length
+    _require(offset == len(reply), category)
+    return rows
+
+
+def _device_attachment(control, xi_opcode, device, use, name, deadline):
+    category = "xorg-trace-device-unverified"
+    rows = _query_devices(control, xi_opcode, device, 1, deadline)
+    _require(device in rows, category)
+    role, attachment, enabled, classes, actual_name = rows[device]
     _require(
-        (ident, role, size, enabled) == (device, use, len(name), 1)
-        and reply[44 : 44 + size] == name
-        and 0 < classes <= 64
+        (role, enabled, actual_name) == (use, 1, name)
+        and classes > 0
         and 1 < attachment != device,
         category,
     )
-    offset = 44 + ((size + 3) & ~3)
-    for _ in range(classes):
-        _require(offset + 8 <= len(reply), category)
-        length = 4 * unpack_from("<H", reply, offset + 2)[0]
-        _require(8 <= length <= len(reply) - offset, category)
-        offset += length
-    _require(offset == len(reply), category)
     return attachment
 
 
@@ -331,7 +373,8 @@ def collect_output_click(
         )
         server.current()
         collect._remaining(deadline)
-        with arm_probe(ProbePlan(server.peer[0], server.exe, config)) as take_snapshot:
+        plan = ProbePlan(server.peer[0], server.exe, config, server.pidfd)
+        with arm_probe(plan) as take_snapshot:
             server.current()
             _require(
                 _sample_recipient(control, target, xres_opcode, deadline) == point,
