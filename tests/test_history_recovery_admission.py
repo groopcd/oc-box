@@ -92,6 +92,41 @@ class AdmittedProcessTests(unittest.TestCase):
             **options,
         )
 
+    def test_action_deadline_is_rechecked_at_spawn_and_bounds_remaining_wait(self):
+        for after_gate, after_spawn in ((10, None), (2, 4)):
+            with self.subTest(after_gate=after_gate):
+                clock = [0]
+
+                @contextlib.contextmanager
+                def gate():
+                    clock[0] = after_gate
+                    yield
+
+                child = Mock(returncode=0)
+                child.communicate.return_value = (None, None)
+
+                def spawn(*_args, **_options):
+                    clock[0] = after_spawn
+                    return child
+
+                with (
+                    patch.object(
+                        recovery.time, "monotonic", side_effect=lambda: clock[0]
+                    ),
+                    patch.object(
+                        recovery.subprocess, "Popen", side_effect=spawn
+                    ) as popen,
+                ):
+                    if after_spawn is None:
+                        with self.assertRaisesRegex(recovery.RecoveryError, "deadline"):
+                            self.run_held(gate, timeout=10, action_deadline=10)
+                        popen.assert_not_called()
+                    else:
+                        result = self.run_held(gate, timeout=10, action_deadline=10)
+                        self.assertEqual(result.returncode, 0)
+                        popen.assert_called_once()
+                        child.communicate.assert_called_once_with(input=None, timeout=6)
+
     def test_gate_exit_error_or_interruption_reaps_the_local_process(self):
         for original in (RuntimeError("gate exit"), KeyboardInterrupt(), SystemExit(9)):
             with self.subTest(error=type(original).__name__):

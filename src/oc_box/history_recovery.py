@@ -286,13 +286,17 @@ def _bounded_exchange(child, data, timeout, limits):
     return tuple(bytes(value) for value in buffers)
 
 
-def run_admitted(command, gate, *, output_limits=None, **options):
+def run_admitted(command, gate, *, action_deadline=None, output_limits=None, **options):
     """Admit only process creation; an already admitted command may finish.
 
     Stop intent is published before its caller waits for admission. Holding the
     stable mutex through Popen prevents a later process from starting after an
     ordered stop, without holding stop behind an entire large-history command.
     """
+    if action_deadline is not None and (
+        type(action_deadline) not in (int, float) or not math.isfinite(action_deadline)
+    ):
+        raise RecoveryError("invalid-budget")
 
     @contextlib.contextmanager
     def defer_sigint():
@@ -359,8 +363,17 @@ def run_admitted(command, gate, *, output_limits=None, **options):
             return False
         return clean
 
-    data = options.pop("input", None)
     timeout = options.pop("timeout", None)
+
+    def command_timeout():
+        if action_deadline is None:
+            return timeout
+        remaining = action_deadline - time.monotonic()
+        if remaining <= 0:
+            raise RecoveryError("deadline")
+        return remaining if timeout is None else min(timeout, remaining)
+
+    data = options.pop("input", None)
     if output_limits is not None:
         if (
             type(output_limits) is not tuple
@@ -386,14 +399,17 @@ def run_admitted(command, gate, *, output_limits=None, **options):
     try:
         with gate():
             with defer_sigint() as pending:
+                command_timeout()
                 spawning = True
                 child = subprocess.Popen(command, **options)
                 spawning = False
             pending()
         if output_limits is None:
-            output, errors = child.communicate(input=data, timeout=timeout)
+            output, errors = child.communicate(input=data, timeout=command_timeout())
         else:
-            output, errors = _bounded_exchange(child, data, timeout, output_limits)
+            output, errors = _bounded_exchange(
+                child, data, command_timeout(), output_limits
+            )
     except BaseException as original:
         if (child is not None and not retire_local(child)) or (
             spawning and isinstance(original, (KeyboardInterrupt, SystemExit))
@@ -406,6 +422,13 @@ def run_admitted(command, gate, *, output_limits=None, **options):
                     "this does not establish remote cleanup.",
                     file=sys.stderr,
                 )
+        if action_deadline is not None and isinstance(
+            original, subprocess.TimeoutExpired
+        ):
+            failure = RecoveryError("deadline")
+            if getattr(original, "history_local_cleanup_failed", False):
+                failure.history_local_cleanup_failed = True
+            raise failure from None
         raise
     return subprocess.CompletedProcess(command, child.returncode, output, errors)
 

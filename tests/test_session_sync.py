@@ -152,6 +152,61 @@ class SessionSyncTests(unittest.TestCase):
         finally:
             box.history_reader.CURRENT.reset(token)
 
+    def test_audited_matching_checkpoint_needs_native_readback(self):
+        ident = "ses_example"
+        data = {**self.data, "opencode_version": "2.4.3"}
+        exported = {"info": self.session(ident), "messages": []}
+        archived = box.archive_session(exported, data)
+        target = self.path.parent / "history" / (archived["info"]["id"] + ".json")
+        digest = box.atomic_json(target, archived, checksum=True)
+        state = {
+            "sessions": [ident],
+            "synced": {ident: digest},
+            "host_sessions": {ident: archived["info"]["id"]},
+        }
+        box.atomic_json(box.session_file(self.path), state)
+        checkpoint = box.session_file(self.path).read_bytes()
+        original = target.read_bytes()
+        reader = SimpleNamespace(audited_host=object())
+        token = box.history_reader.CURRENT.set(reader)
+        try:
+            for missing in (False, True):
+                with self.subTest(missing=missing):
+                    report = box.history_recovery.Report()
+                    outcome = (
+                        self.assertRaisesRegex(box.BoxError, "native archive missing")
+                        if missing
+                        else contextlib.nullcontext()
+                    )
+                    report_token = box.history_recovery.REPORT.set(report)
+                    try:
+                        with (
+                            patch.object(box.history_reader, "export_pass"),
+                            patch.object(box, "refresh_sessions", return_value=state),
+                            patch.object(
+                                box, "export_container_session", return_value=exported
+                            ),
+                            patch.object(box, "_run_host_archive") as native,
+                            patch.object(box, "verify_host_archive") as readback,
+                            outcome,
+                        ):
+                            if missing:
+                                readback.side_effect = box.BoxError(
+                                    "native archive missing"
+                                )
+                            box.sync_sessions(self.path, data, announce=False)
+                        readback.assert_called_once_with(self.path, data, archived)
+                        native.assert_not_called()
+                    finally:
+                        box.history_recovery.REPORT.reset(report_token)
+                    self.assertEqual(report.unchanged_sessions, 0 if missing else 1)
+                    self.assertEqual(
+                        box.session_file(self.path).read_bytes(), checkpoint
+                    )
+                    self.assertEqual(target.read_bytes(), original)
+        finally:
+            box.history_reader.CURRENT.reset(token)
+
     def test_archive_checksum_preserves_json_bytes_and_rejects_an_unsafe_copy(self):
         private = self.root / "archive.json"
         value = {"text": "línea 🧪\r\n", "parts": [{"ok": True, "count": 1}]}

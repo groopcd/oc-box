@@ -1087,6 +1087,7 @@ def run(
     private=False,
     preparation=None,
     detail_step=None,
+    action_deadline=None,
     **kwargs,
 ):
     remaining = history_recovery.remaining()
@@ -1116,6 +1117,10 @@ def run(
             else subprocess.run
         )
         guarded = runtime_safeguard.current()
+        if action_deadline is not None:
+            if history_recovery.FENCE.get() is None or guarded is not None:
+                raise history_recovery.RecoveryError("invalid-command-scope")
+            kwargs["action_deadline"] = action_deadline
         if _bound_overlap() is not None and _history_overlap_engine_conflict():
             raise BoxError(
                 "The bound history source cannot share another runtime engine."
@@ -4119,6 +4124,7 @@ def _run_host_archive(path, data, *arguments, **options):
                 stdin=subprocess.DEVNULL,
                 capture=True,
                 timeout=timeout,
+                action_deadline=deadline,
                 **{**options, "private": True},
             )
             if result.returncode != 0:
@@ -4804,10 +4810,12 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             archive_seconds += now - phase
             phase = now
         if checkpoint == digest:
-            if guarded_purge is not None:
-                # The checkpoint is only a write optimization, not authority
-                # to remove the source when the native host copy is gone/stale.
+            if audited or guarded_purge is not None:
+                # A matching private JSON is not proof of the native host copy.
+                if report is not None:
+                    report.phase = "host archive verification"
                 verify_host_archive(path, data, archived)
+            if guarded_purge is not None:
                 guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
             counts["unchanged"] += 1
             continue
