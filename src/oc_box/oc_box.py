@@ -8021,6 +8021,7 @@ def _main_command(args, argv):
 
 
 def _workspace_command(args, argv, routing, *, owning_start_option):
+    supervised = runtime_safeguard.studio_supervised()
     selection = None
     reset_selection = None
     backend_checked = False
@@ -8083,6 +8084,16 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 raise BoxError(
                     "No oc-box workspace registered here. Use 'oc-box list' or '--workspace ID'."
                 )
+    if supervised and (
+        args.command != "start"
+        or selection is None
+        or not selection[1]
+        or selection[1].get("ready") is not True
+        or selection[1].get("opencode_version") != "2.4.1"
+    ):
+        raise BoxError(
+            "Studio conversion supervision requires an eligible owning start."
+        )
     if args.command in ("start", "reset"):
         startup_output.configure(lambda: _startup_logo_choice(args))
     if args.command == "reset":
@@ -8137,6 +8148,7 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         configure_host_clipboard(args)
     if (
         args.command == "start"
+        and not supervised
         and invalid_registration is None
         and os.environ.get("OC_BOX_CONTAINER") != "1"
     ):
@@ -8332,6 +8344,10 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         if args.command in ("start", "reset") and workspace_service.controller_running(
             sys.modules[__name__], data
         ):
+            if supervised:
+                raise BoxError(
+                    "Studio conversion supervision requires an eligible owning start."
+                )
             recheck_route()
             if any(
                 (
@@ -8568,6 +8584,8 @@ def _locked_workspace_command(
                 "engine_env": studio_engine,
             }
             guard = True
+    if runtime_safeguard.studio_supervised() and not studio_options:
+        raise BoxError("Studio conversion supervision requires an accepted review.")
     credentials_open = False
 
     def open_credentials():

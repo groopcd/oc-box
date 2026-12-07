@@ -234,6 +234,38 @@ def _candidate_digest(box, path, host, version, *, recheck):
         ) from None
 
 
+def studio_supervised():
+    """Presence selects the private fixture lane; invalid values still refuse."""
+    return native_preflight.studio_approval.FD_ENV in os.environ
+
+
+def _studio_candidate_digest(box, path, host, version, review, engine, token):
+    def still_accepted():
+        try:
+            review._attempt._qualified()
+            if not workspace_control.unchanged(path, token):
+                raise entrypoint_migration.Unverified()
+        except (OSError, ValueError, box.BoxError, workspace_control.ControlError):
+            raise native_preflight.Refusal("studio-stage-admission") from None
+
+    def check(box, version):
+        still_accepted()
+        digest = native_preflight._check_studio_approval(
+            box,
+            version,
+            deadline_ns=int(
+                review._attempt.deadline * native_preflight.studio_approval.SECOND
+            ),
+            review=review,
+            engine=engine,
+            still_accepted=still_accepted,
+        )
+        still_accepted()
+        return digest
+
+    return preflight(box, version, check, expected=host.digest)
+
+
 def _official_digest(box, version, expected):
     """Verify the public CLI package before any new protected floor is written."""
     error = (
@@ -1103,6 +1135,9 @@ def admit(
 ):
     """Run before the vault/readiness path; the caller holds the workspace lock."""
     command = args.command
+    supervised = studio_supervised()
+    if supervised and studio_review is None:
+        raise box.BoxError(str(native_preflight.studio_approval.Unverified()))
     requested = getattr(args, "convert_legacy_container", False)
     rebuild = getattr(args, "rebuild_legacy_container", False)
     pending = entrypoint_migration.FIELD in data
@@ -1328,7 +1363,13 @@ def admit(
         ):
             # Enrollment and migration keep the isolated proof. Advancing an
             # existing floor does not depend on the disposable SDK installer.
-            digest = _candidate_digest(box, path, host, version, recheck=recheck)
+            digest = (
+                _studio_candidate_digest(
+                    box, path, host, version, studio_review, owning_engine, token
+                )
+                if supervised
+                else _candidate_digest(box, path, host, version, recheck=recheck)
+            )
             if not transition and digest != previous.digest:
                 raise box.BoxError(
                     "The host OpenCode is not the exact recorded native artifact; guarded startup refused."
