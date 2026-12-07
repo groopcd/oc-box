@@ -58,6 +58,7 @@ _ARCHIVE_RESTORE_PROMPT = _FIXTURE_PACKAGE + ".archive_restore_prompt"
 _PROVIDER_PROFILE = _FIXTURE_PACKAGE + ".provider_profile"
 _WORKSPACE_SETUP = _FIXTURE_PACKAGE + ".workspace_setup"
 _X11_INPUT = _FIXTURE_PACKAGE + ".x11_input"
+_DRAFT_WITNESS = _FIXTURE_PACKAGE + ".draft_witness"
 _CONVERSION_DECLINE = _FIXTURE_PACKAGE + ".conversion_decline"
 _CASE_RUNNER = "--ordered-case-runner-fd"
 _CASE_EXERCISE = "--ordered-case-exercise-fd"
@@ -1393,6 +1394,23 @@ class InstalledSendCase:
         self._advance("repeat", "spent")
         self._relay.deliver(self._plans["repeat"].held)
         self._phase = "delivered"
+
+    def bind_draft_witness(self, foreground, browser, tab, *, deadline):
+        """Bind the two predeclared unsent lines to the admitted original tab."""
+        role, plan = self._case_foreground(foreground, deadline, ("primary",))
+        require(role in self._reviewed_panels and not self._routing)
+        self._bound_tab(browser, tab, self._manager_urls[role], role)
+        plan.held._live()
+        module = self._loader.load(_DRAFT_WITNESS)
+        return module.DraftContinuity(
+            tab,
+            native_origin=self._native_origins[role],
+            root=self._fixture.ROOT,
+            seed_title=self._fixture.profile.SEED_TITLE,
+            chat="Synthetic Chat draft 47",
+            original="Synthetic Original draft 53",
+            deadline=deadline,
+        )
 
     def _case_foreground(self, foreground, deadline, phases):
         self._owned()
