@@ -1,4 +1,4 @@
-"""Fixture-only XTEST gestures for three fixed first-party Studio controls.
+"""Fixture-only XTEST gestures for fixed addressed Studio controls.
 
 The caller owns disposable-guest admission and the explicit Send approval.
 The pointer must already be on the approved control. XTEST routes through
@@ -6,6 +6,7 @@ the current seat, so the final samples and dispatch are not atomic.
 """
 
 from contextlib import contextmanager, ExitStack, nullcontext
+from dataclasses import dataclass
 from enum import Enum
 import os
 from pathlib import Path
@@ -29,6 +30,37 @@ _CHAT_CHOICE = stock_window.MarkupStep(
 class _ViewButton(Enum):
     ORIGINAL = ("studio-open-stock", "Original OpenCode", "toggle button")
     REFRESH = ("studio-refresh-chat", "Refresh transcript", "push button")
+
+
+@dataclass(frozen=True, slots=True)
+class _OriginalSend:
+    tab: stock_window._ExistingTab
+    native_origin: str
+    root: str
+    path: tuple
+
+    def check(self, point, deadline, *, enabled):
+        if enabled:
+            delivery._require(
+                self.tab.qualify_original_send(
+                    native_origin=self.native_origin,
+                    root=self.root,
+                    point=point,
+                    deadline=deadline,
+                )
+                == self.path,
+                "x11-original-send-target-changed",
+            )
+        else:
+            # The native Send button may become Stop. The original visible
+            # iframe, document, and selected root must still be present.
+            self.tab.original_send_remains(
+                self.path,
+                native_origin=self.native_origin,
+                root=self.root,
+                deadline=deadline,
+            )
+        return self.path
 
 
 class ClickUnconfirmed(RuntimeError):
@@ -238,6 +270,29 @@ def route_chat_send(
     return routed
 
 
+def route_original_send(browser, control, *, session, window, point, devices, deadline):
+    """Witness one stock Original Send; never switch to an operator click."""
+    delivery._require(
+        type(browser) is stock_browser.StockBrowser
+        and type(control) is _OriginalSend
+        and type(control.tab) is stock_window._ExistingTab
+        and browser._binding is control.tab
+        and devices is not None,
+        "x11-original-send-admission-unverified",
+    )
+    with _arm_button(
+        browser,
+        control.tab._manager,
+        control,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=devices,
+    ) as (dispatch, target):
+        return _route_click(dispatch, target)
+
+
 def _route_click(dispatch, target):
     routed = dispatch()
     if type(routed) is not xorg_click_trace.RoutedClick or routed.target != target:
@@ -345,7 +400,7 @@ def _arm_button(
     delivery._require(
         type(browser) is stock_browser.StockBrowser
         and type(binding) is stock_window._WindowBinding
-        and type(control) in (stock_window.SendControl, _ViewButton)
+        and type(control) in (stock_window.SendControl, _ViewButton, _OriginalSend)
         and browser._binding
         and browser._navigation_started
         and browser not in _ACTIVE
@@ -437,6 +492,13 @@ def _arm_button(
                         path=None if expected is None else expected[1],
                         enabled=enabled,
                     )
+                elif type(control) is _OriginalSend:
+                    delivery._require(
+                        browser._binding is control.tab
+                        and control.tab._manager is binding,
+                        "x11-original-send-target-changed",
+                    )
+                    path = control.check(point, bound, enabled=enabled)
                 else:
                     path = _view_hit(binding, control, target, bound, enabled=enabled)
                 delivery._require(

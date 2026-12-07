@@ -198,16 +198,32 @@ class ScopedActorTests(unittest.TestCase):
             ):
                 stack.enter_context(patch.object(obj, name, **args))
 
-            def arm(*, routed=False):
+            def arm(*, routed=False, original_path=None):
+                placement = {
+                    "session": "c12",
+                    "window": _TARGET.window,
+                    "point": (34, 56),
+                    "deadline": _due(),
+                }
+                if original_path is not None:
+                    tab = object.__new__(stock_window._ExistingTab)
+                    tab._manager = binding
+                    browser._binding = tab
+                    original = actor._OriginalSend(
+                        tab,
+                        f"http://native.{'a' * 32}.localhost:9000",
+                        "sesSynthetic",
+                        original_path,
+                    )
+                    return actor.route_original_send(
+                        browser, original, devices=(2, 4), **placement
+                    )
                 run = actor.route_chat_send if routed else actor.arm_chat_send
                 return run(
                     browser,
                     binding,
                     control,
-                    session="c12",
-                    window=_TARGET.window,
-                    point=(34, 56),
-                    deadline=_due(),
+                    **placement,
                     **({"devices": (2, 4)} if routed else {}),
                 )
 
@@ -299,6 +315,55 @@ class ScopedActorTests(unittest.TestCase):
                 else:
                     self.assertEqual(server.writes, [_PRESS_RELEASE])
                     self.assertEqual(phases, ["armed", "ordered-click", "retired"])
+
+    def test_original_requires_same_enabled_target_then_same_visible_iframe(self):
+        path = ((_DOC, _ref("original")), (_ref("native_send"),), ())
+        receipt = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
+
+        @contextmanager
+        def trace(*_args, **_kwargs):
+            yield SimpleNamespace(dispatch_window=nullcontext, receipt=receipt)
+
+        for outcome in ("verified", "target-changed", "iframe-changed"):
+            with (
+                self.subTest(outcome=outcome),
+                self.fixture("no core selection") as (server, raw, _, arm),
+                patch.object(
+                    actor.xorg_click_trace, "collect_output_click", side_effect=trace
+                ),
+                patch.object(
+                    stock_window._ExistingTab,
+                    "qualify_original_send",
+                    side_effect=[
+                        path,
+                        path,
+                        None if outcome == "target-changed" else path,
+                    ],
+                ) as qualify,
+                patch.object(
+                    stock_window._ExistingTab, "original_send_remains"
+                ) as remains,
+            ):
+                if outcome == "verified":
+                    self.assertIs(arm(original_path=path), receipt)
+                elif outcome == "target-changed":
+                    with self.assertRaisesRegex(
+                        delivery.DeliveryUnverified, "target-changed"
+                    ):
+                        arm(original_path=path)
+                else:
+                    remains.side_effect = stock_window.WindowUnverified(
+                        "synthetic iframe changed"
+                    )
+                    with self.assertRaises(actor.ClickUnconfirmed):
+                        arm(original_path=path)
+                self.assertEqual(
+                    server.writes,
+                    [] if outcome == "target-changed" else [_PRESS_RELEASE],
+                )
+                self.assertEqual(qualify.call_count, 3)
+                self.assertEqual(remains.call_count, int(outcome != "target-changed"))
+                self.assertTrue(raw.closed)
 
     def test_unknown_mode_scope_and_mapping_refuse_before_dispatch(self):
         for fault in (
