@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import ctypes
 import errno
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import sys
 import tempfile
 from time import monotonic
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from oc_box import web_studio_guest_terminal_authority as authority
@@ -229,6 +231,72 @@ def _kernel_fixture():
 
 
 class TerminalAuthorityTests(unittest.TestCase):
+    def test_engine_uid_view_rechecks_same_host_pinned_init_bytes(self):
+        binary = Path("/bin/cat").resolve()
+        info = binary.stat()
+        if info.st_uid != 0:
+            self.skipTest("requires a synthetic root-owned ELF")
+        approved = authority.passive.CatatonitInit(
+            authority.passive._init_stamp(info), sha256(binary.read_bytes()).hexdigest()
+        )
+        with (
+            subprocess.Popen((binary,), stdin=subprocess.PIPE) as process,
+            ExitStack() as resources,
+        ):
+            pid = process.pid
+            pidfd = os.pidfd_open(pid)
+            resources.callback(os.close, pidfd)
+            mapped = SimpleNamespace(
+                **{
+                    name: getattr(info, name)
+                    for name in (
+                        "st_dev",
+                        "st_ino",
+                        "st_mode",
+                        "st_size",
+                        "st_mtime_ns",
+                        "st_ctime_ns",
+                    )
+                },
+                st_uid=65534,
+            )
+            actual = os.fstat
+
+            def stat_view(fd):
+                row = actual(fd)
+                return mapped if os.path.samestat(row, info) else row
+
+            def read_proc(_directory, name):
+                return (
+                    f"NSpid:\t{pid}\t1\n".encode()
+                    if name == "status"
+                    else authority.passive._INIT
+                )
+
+            try:
+                with (
+                    patch.object(authority.os, "fstat", side_effect=stat_view),
+                    patch.object(authority.os, "stat", return_value=mapped),
+                    patch.object(
+                        authority.passive, "_read_proc", side_effect=read_proc
+                    ),
+                    patch.object(authority.passive, "_catatonit_signalfd"),
+                    patch.object(
+                        authority.passive, "_catatonit_mask", return_value=True
+                    ),
+                ):
+                    init = authority._MappedInit(
+                        resources, pid, pidfd, approved, monotonic() + 4
+                    )
+                    init.current(deadline=monotonic() + 4)
+                    wrong = authority.passive.CatatonitInit(approved.identity, "a" * 64)
+                    with self.assertRaises(authority.TerminalAuthorityError):
+                        authority._MappedInit(
+                            resources, pid, pidfd, wrong, monotonic() + 4
+                        )
+            finally:
+                process.stdin.close()
+
     def test_mount_clone_keeps_backing_and_refuses_propagation(self):
         identities = ((10, 11, 12), (20, 21, 22))
         mounts = authority.linux._mounts

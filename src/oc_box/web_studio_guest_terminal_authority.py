@@ -5,11 +5,13 @@ import ctypes
 from dataclasses import dataclass
 import errno
 import fcntl
+from hashlib import sha256
 import os
 from pathlib import PurePosixPath
 import re
 import select
 import signal
+import stat
 from threading import current_thread
 from time import monotonic
 
@@ -172,12 +174,114 @@ def _same_mount(left, right):
     return _same(left, right) and prepared._mount(left) == prepared._mount(right)
 
 
+def _init_content_stamp(info):
+    # The host approved owner and mode in its original UID view. Namespace
+    # translation can change st_uid without changing the kernel inode.
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+class _MappedInit:
+    """Read the original host-qualified catatonit in the engine UID view."""
+
+    def __init__(self, resources, pid, pidfd, approved, deadline):
+        _require(
+            type(approved) is passive.CatatonitInit
+            and type(pid) is int
+            and pid > 1
+            and type(pidfd) is int
+            and pidfd >= 3
+            and not os.get_inheritable(pidfd)
+            and type(approved.identity) is tuple
+            and len(approved.identity) == 7
+            and approved.identity[3] == 0
+            and re.fullmatch(r"[0-9a-f]{64}", approved.digest)
+        )
+        self._pid = pid
+        self._approved_init = approved
+        self._pidfd = os.dup(pidfd)
+        resources.callback(os.close, self._pidfd)
+        self._directory = _open(resources, f"/proc/{pid}", _DIR)
+        self._poller = select.poll()
+        self._poller.register(self._pidfd, select.POLLIN)
+        self._stamp = (*approved.identity[:3], *approved.identity[4:])
+        self.current(deadline=deadline)
+
+    def current(self, *, deadline):
+        _budget(deadline)
+        _require(not self._poller.poll(0))
+        with open(f"/proc/thread-self/fdinfo/{self._pidfd}", "rb") as stream:
+            raw = stream.read(4097)
+        _require(
+            len(raw) <= 4096
+            and re.findall(rb"^Pid:\t([0-9]+)$", raw, re.M)
+            == [str(self._pid).encode("ascii")]
+        )
+        directory = self._directory
+        status = passive._read_proc(directory, "status")
+        nspid = re.findall(rb"^NSpid:\s+([0-9\t ]+)$", status, re.M)
+        _require(
+            len(nspid) == 1
+            and len(tokens := nspid[0].split()) >= 2
+            and tokens[0] == str(self._pid).encode("ascii")
+            and tokens[-1] == b"1"
+            and passive._read_proc(directory, "cmdline") == passive._INIT
+        )
+        with ExitStack() as resources:
+            exe = _open(
+                resources, "exe", os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK, directory
+            )
+            before = os.fstat(exe)
+            _require(
+                _init_content_stamp(before) == self._stamp
+                and _init_content_stamp(
+                    os.stat("root/run/podman-init", dir_fd=directory)
+                )
+                == self._stamp
+                and stat.S_ISREG(before.st_mode)
+                and not before.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
+                and 4 <= before.st_size <= passive._INIT_LIMIT
+                and os.pread(exe, 4, 0) == b"\x7fELF"
+            )
+            digest = sha256()
+            offset = 0
+            while offset < before.st_size:
+                _budget(deadline)
+                block = os.pread(exe, min(65536, before.st_size - offset), offset)
+                _require(block)
+                offset += len(block)
+                digest.update(block)
+            _require(
+                digest.hexdigest() == self._approved_init.digest
+                and _init_content_stamp(os.fstat(exe)) == self._stamp
+                and _init_content_stamp(os.stat("exe", dir_fd=directory)) == self._stamp
+                and passive._catatonit_mask(
+                    status, passive._catatonit_signalfd(directory)
+                )
+                and not self._poller.poll(0)
+            )
+        _budget(deadline)
+
+
+def _init_current(init, deadline):
+    if type(init) is _MappedInit:
+        init.current(deadline=deadline)
+    else:
+        init.current()
+
+
 class _EnginePlacement:
     """Short-lived evidence for the same engine thread, quiet and read-only."""
 
     def __init__(self, resources, init, cgroup_root, deadline):
         _require(
-            type(init) is passive._Init
+            type(init) in (passive._Init, _MappedInit)
             and type(init._approved_init) is passive.CatatonitInit
             and type(cgroup_root) is int
             and cgroup_root >= 3
@@ -185,7 +289,7 @@ class _EnginePlacement:
         )
         _budget(deadline)
         _engine_status()
-        init.current()
+        _init_current(init, deadline)
         self._init = init
         self._owner = os.getpid(), current_thread()
         self._user = _open(
@@ -246,7 +350,7 @@ class _EnginePlacement:
             _require(self._live and self._owner == (os.getpid(), current_thread()))
             _engine_status()
             init = self._init
-            init.current()
+            _init_current(init, deadline)
             with ExitStack() as resources:
                 for name, fd in (
                     ("user", self._user),
@@ -284,7 +388,7 @@ class _EnginePlacement:
                     tuple(_caps(status, field) for field in _CAP_FIELDS)
                     == self._guest_caps
                 )
-            init.current()
+            _init_current(init, deadline)
             _budget(deadline)
         except (OSError, ValueError, OverflowError):
             self._live = False
@@ -313,6 +417,23 @@ def pin_engine_placement(init, cgroup_root, *, deadline):
             yield evidence
         finally:
             evidence._live = False
+
+
+@contextmanager
+def pin_mapped_engine_placement(pid, pidfd, approved_init, cgroup_root, *, deadline):
+    """Verify the same host-pinned init from a rootless engine helper.
+
+    The trusted launcher must pass its original current pidfd and the
+    host-qualified catatonit proof over the authenticated launch handoff.
+    This neither finds nor takes custody of a different original process.
+    """
+    with ExitStack() as resources:
+        try:
+            init = _MappedInit(resources, pid, pidfd, approved_init, deadline)
+        except (OSError, ValueError, OverflowError):
+            raise TerminalAuthorityError() from None
+        with pin_engine_placement(init, cgroup_root, deadline=deadline) as evidence:
+            yield evidence
 
 
 def _mount_table(directory):
