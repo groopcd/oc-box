@@ -12,13 +12,16 @@ import stat
 import subprocess
 from threading import current_thread
 from time import monotonic
+from urllib.parse import parse_qs, urlparse
 
 if __package__:
     from . import web_guest_duplex_worker as duplex, web_native_pair as wire
+    from . import session_terminal as terminal
     from . import web_studio_guest_native_startup as startup
 else:
     import web_guest_duplex_worker as duplex
     import web_native_pair as wire
+    import session_terminal as terminal
     import web_studio_guest_native_startup as startup
 
 
@@ -125,6 +128,8 @@ class _OriginalTerminalPeer:
         self._live = True
         self._borrowing = False
         self._creation_lane_taken = self._create_attempted = False
+        self._created_terminal = None
+        self._attach_attempted = False
         # Retain the original executable and network namespace without ever
         # entering a namespace or selecting a destination from a request.
         self._executable = os.dup(executable)
@@ -315,9 +320,94 @@ class _OriginalTerminalPeer:
                 detail = "/api/experimental/persistent-pty/" + pty_id
                 _require(_PTY_ROUTE.fullmatch(detail))
                 created = detail
+                self._created_terminal = (root, cwd, pty_id, pid)
             return result
 
         return request
+
+    def attach_first_terminal(self, attachment, project):
+        """Run the original minted Terminal client with verified socket loans.
+
+        The caller is the retained, locally approved attachment worker inside
+        the same protected placement. It owns its original PTY and exit
+        accounting. A broker for another process must preserve this scope;
+        there is no alternate loopback route if the protected loan is lost.
+        """
+        _require(
+            self._live
+            and self._caller == (os.getpid(), current_thread())
+            and self._created_terminal is not None
+            and type(attachment) is str
+            and re.fullmatch(r"[A-Za-z0-9_-]{24}", attachment)
+            and type(project) is str
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project)
+            and not self._attach_attempted
+        )
+        self._attach_attempted = True
+        root, cwd, terminal_id, shell_pid = self._created_terminal
+        session = f"/api/session/{root}"
+        listing = f"/api/experimental/session/{root}/terminal"
+        detail = f"/api/experimental/persistent-pty/{terminal_id}"
+        reads = frozenset(
+            {
+                "/api/info",
+                session,
+                listing,
+                listing + "/read",
+                detail,
+                detail + "/snapshot",
+            }
+        )
+        upgraded = False
+        with ExitStack() as streams:
+
+            def request(method, path):
+                _require(not upgraded and method == "GET" and path in reads)
+                return self._request(
+                    method,
+                    path,
+                    None,
+                    monotonic() + 4,
+                    4096 if path == "/api/info" else _MAX_BODY,
+                )
+
+            def upgrade(path):
+                nonlocal upgraded
+                _require(not upgraded)
+                route, mark, query = path.partition("?")
+                _require(route == detail + "/connect" and mark and len(query) <= 256)
+                expected = parse_qs(query, strict_parsing=True, max_num_fields=5)
+                _require(
+                    expected.keys()
+                    == {"cursor", "role", "attachment_id", "takeover", "input_protocol"}
+                    and expected["role"] == ["controller"]
+                    and expected["attachment_id"] == [attachment]
+                    and expected["takeover"] == ["false"]
+                    and expected["input_protocol"] == ["1"]
+                    and len(expected["cursor"]) == 1
+                    and re.fullmatch(r"[0-9]{1,17}", expected["cursor"][0])
+                )
+                upgraded = True
+                deadline = monotonic() + 4
+                stream = streams.enter_context(self.connect(deadline=deadline))
+                return terminal.WebSocket(
+                    urlparse(self._identity.url),
+                    path,
+                    self._auth.decode("ascii"),
+                    _connected=stream,
+                    _deadline=deadline,
+                )
+
+            return terminal.run(
+                self._identity.url,
+                root,
+                cwd,
+                existing_only=True,
+                resident=(terminal_id, self._identity.pid, attachment, shell_pid),
+                minted_project=project,
+                resident_version=self._identity.version,
+                _transport=(request, upgrade),
+            )
 
     def _request(self, method, path, data, deadline, limit):
         try:

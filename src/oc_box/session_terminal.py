@@ -42,18 +42,33 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 class WebSocket:
-    def __init__(self, address, path, authorization):
-        self.socket = socket.create_connection(
-            (address.hostname, address.port), timeout=10
-        )
+    def __init__(
+        self, address, path, authorization, *, _connected=None, _deadline=None
+    ):
+        if _connected is None:
+            self.socket = socket.create_connection(
+                (address.hostname, address.port), timeout=10
+            )
+        else:
+            self.socket = _connected
         self.buffer = bytearray()
         self.fragment = bytearray()
         self.fragment_type = None
         try:
+
+            def bounded():
+                if _connected is not None:
+                    left = _deadline - time.monotonic()
+                    if not 0 < left <= 10:
+                        raise ValueError("Private terminal WebSocket deadline expired.")
+                    self.socket.settimeout(left)
+
             key = base64.b64encode(os.urandom(16)).decode()
             request = f"GET {path} HTTP/1.1\r\nHost: {address.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nAuthorization: {authorization}\r\n\r\n"
+            bounded()
             self.socket.sendall(request.encode())
             while b"\r\n\r\n" not in self.buffer:
+                bounded()
                 chunk = self.socket.recv(4096)
                 if not chunk:
                     raise ValueError("Incomplete terminal WebSocket handshake.")
@@ -80,7 +95,29 @@ class WebSocket:
                 or values.get(b"upgrade", b"").lower() != b"websocket"
             ):
                 raise ValueError("Persistent terminal connection was refused.")
+            if _connected is not None:
+                fields = headers.split(b"\r\n")[1:]
+                if (
+                    len(values) != len(fields)
+                    or status[0] != b"HTTP/1.1"
+                    or values.get(b"connection", b"").lower() != b"upgrade"
+                    or any(
+                        header in values
+                        for header in (
+                            b"location",
+                            b"set-cookie",
+                            b"set-cookie2",
+                            b"transfer-encoding",
+                            b"sec-websocket-extensions",
+                            b"sec-websocket-protocol",
+                        )
+                    )
+                ):
+                    raise ValueError(
+                        "Private persistent terminal upgrade was not verified."
+                    )
             self.buffer = bytearray(extra)
+            bounded()
             self.socket.settimeout(None)
         except BaseException:
             self.socket.close()
@@ -287,6 +324,7 @@ def run(
     resident=None,
     minted_project=None,
     resident_version=_LEGACY_RESIDENT_VERSION,
+    _transport=None,
 ):
     if minted_project is not None and (
         type(resident) is not tuple
@@ -311,6 +349,8 @@ def run(
         )
     ):
         raise ValueError("Invalid reviewed resident terminal identity.")
+    if _transport is not None and minted_project is None:
+        raise ValueError("Private terminal transport requires an exact minted PTY.")
     parsed = urlparse(address)
     if (
         parsed.scheme != "http"
@@ -324,38 +364,46 @@ def run(
         or not re.fullmatch(r"ses[A-Za-z0-9_-]{1,200}", session)
     ):
         raise ValueError("Invalid private session terminal endpoint.")
-    authorization = (
-        "Basic "
-        + base64.b64encode(
-            ("opencode:" + os.environ.pop("OPENCODE_PASSWORD")).encode()
-        ).decode()
-    )
-    opener = build_opener(
-        ProxyHandler({}), *([_NoRedirect()] if resident is not None else [])
-    )
-
-    def request(method, path, data=None):
-        req = Request(
-            address + path,
-            method=method,
-            data=json.dumps(data).encode() if data is not None else None,
-            headers={
-                "Authorization": authorization,
-                "Content-Type": "application/json",
-            },
+    if _transport is None:
+        authorization = (
+            "Basic "
+            + base64.b64encode(
+                ("opencode:" + os.environ.pop("OPENCODE_PASSWORD")).encode()
+            ).decode()
         )
-        with opener.open(req, timeout=15) as response:
-            if resident is not None:
-                body = response.read(MAX_FRAME + 1)
-                if not 0 < len(body) <= MAX_FRAME:
-                    raise ValueError("Reviewed terminal response unavailable.")
-                return json.loads(
-                    body,
-                    object_pairs_hook=_unique_fields
-                    if minted_project is not None
-                    else None,
-                )
-            return json.load(response)
+        opener = build_opener(
+            ProxyHandler({}), *([_NoRedirect()] if resident is not None else [])
+        )
+
+        def request(method, path, data=None):
+            req = Request(
+                address + path,
+                method=method,
+                data=json.dumps(data).encode() if data is not None else None,
+                headers={
+                    "Authorization": authorization,
+                    "Content-Type": "application/json",
+                },
+            )
+            with opener.open(req, timeout=15) as response:
+                if resident is not None:
+                    body = response.read(MAX_FRAME + 1)
+                    if not 0 < len(body) <= MAX_FRAME:
+                        raise ValueError("Reviewed terminal response unavailable.")
+                    return json.loads(
+                        body,
+                        object_pairs_hook=_unique_fields
+                        if minted_project is not None
+                        else None,
+                    )
+                return json.load(response)
+
+        def upgrade(path):
+            return WebSocket(parsed, path, authorization)
+    else:
+        request, upgrade = _transport
+        if not callable(request) or not callable(upgrade):
+            raise ValueError("Private terminal transport is unavailable.")
 
     info = request("GET", "/api/info")
     capabilities = info.get("capabilities", {})
@@ -431,10 +479,8 @@ def run(
             "input_protocol": "1",
         }
     )
-    websocket = WebSocket(
-        parsed,
-        "/api/experimental/persistent-pty/" + ident + "/connect?" + query,
-        authorization,
+    websocket = upgrade(
+        "/api/experimental/persistent-pty/" + ident + "/connect?" + query
     )
     previous = None
     resized = True

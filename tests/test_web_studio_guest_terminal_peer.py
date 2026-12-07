@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import contextmanager
+from hashlib import sha1
 import os
 import select
 import socket
@@ -10,6 +11,8 @@ import sys
 from threading import Thread
 from time import monotonic
 import unittest
+from unittest.mock import patch
+from urllib.parse import urlparse
 
 from oc_box import web_studio_guest_terminal_peer as terminal
 from oc_box.web_studio_guest_native_startup import NativeIdentity
@@ -111,6 +114,82 @@ with listener, listener.accept()[0] as stream:
 
 
 class TerminalPeerTests(unittest.TestCase):
+    @contextmanager
+    def _socketpair(self):
+        front, server = socket.socketpair()
+        with front, server:
+            yield front, server
+
+    def test_websocket_upgrade_uses_only_the_supplied_peer(self):
+        address = urlparse("http://127.0.0.1:8081")
+        route = "/api/experimental/persistent-pty/ptyFixture/connect?takeover=false"
+        for extra in (b"", b"Connection: upgrade\r\n"):
+            with (
+                self.subTest(extra=bool(extra)),
+                self._socketpair() as (front, server),
+            ):
+                verified = []
+
+                def listen():
+                    with server:
+                        raw = bytearray()
+                        server.settimeout(1)
+                        while b"\r\n\r\n" not in raw and len(raw) < 4096:
+                            chunk = server.recv(1024)
+                            if not chunk:
+                                break
+                            raw.extend(chunk)
+                        verified.append(
+                            raw.startswith(f"GET {route} HTTP/1.1\r\n".encode())
+                        )
+                        key = next(
+                            row.split(b": ", 1)[1]
+                            for row in raw.split(b"\r\n")
+                            if row.startswith(b"Sec-WebSocket-Key: ")
+                        )
+                        accept = base64.b64encode(
+                            sha1(
+                                key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+                                usedforsecurity=False,
+                            ).digest()
+                        )
+                        server.sendall(
+                            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                            b"Connection: upgrade\r\nSec-WebSocket-Accept: "
+                            + accept
+                            + b"\r\n"
+                            + extra
+                            + b"\r\n"
+                        )
+
+                thread = Thread(target=listen)
+                thread.start()
+                try:
+                    with patch.object(socket, "create_connection") as redial:
+                        if extra:
+                            with self.assertRaises(ValueError):
+                                terminal.terminal.WebSocket(
+                                    address,
+                                    route,
+                                    "Basic fixture",
+                                    _connected=front,
+                                    _deadline=monotonic() + 2,
+                                )
+                        else:
+                            tested = terminal.terminal.WebSocket(
+                                address,
+                                route,
+                                "Basic fixture",
+                                _connected=front,
+                                _deadline=monotonic() + 2,
+                            )
+                            self.assertIs(tested.socket, front)
+                        redial.assert_not_called()
+                finally:
+                    thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(verified, [True])
+
     @contextmanager
     def _child(self, source, args=(), *, pass_fds=()):
         with subprocess.Popen(
