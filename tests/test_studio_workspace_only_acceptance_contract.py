@@ -552,7 +552,7 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
                 )
             },
         )
-        boot = b"11223344-2233-4455-6677-8899aabbccdd\n"
+        boot = workers._read_boot_id()
         plan = []
         snapshots = []
         results = []
