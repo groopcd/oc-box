@@ -13,6 +13,7 @@ from time import monotonic, sleep
 from oc_box.web_manager_terminal_view import valid_viewport_size
 
 from . import foreground_clicks, stock_terminal_window as terminal, stock_window as ax
+from . import terminal_attach_button
 from .manager_panel_navigation import Panel
 from .send_coordination import HeldSendChild
 from .x11_delivery import Target
@@ -131,17 +132,14 @@ def bind_docked_resize(witness, *, native_origin, root, columns, rows):
     )
     binding = witness._binding
     original = ax._original_session_url(binding._url, native_origin, root)
-    _require(original is not None)
-    expected = (
-        f"Local resize and viewport confirmed at {columns} columns and {rows} rows; "
-        "native size was not verified."
-    )
+    _require(original is not None and original == witness._original)
+    expected = terminal.local_resize_copy(columns, rows)
 
     def sample(resized):
         with binding._observation(deadline=witness._deadline) as read:
             document = witness._anchors.document
             tree = ax._TurnTree(read, document)
-            view = ax._studio_view_path(tree, document, original)
+            view = witness._check_root(read)
             panel, controls = terminal._manager_panel(read, document, phase="dock")
             _require(
                 panel == witness._panel and witness._browser._binding is witness._tab
@@ -162,8 +160,9 @@ def bind_docked_resize(witness, *, native_origin, root, columns, rows):
     try:
         prior, _ = witness._settled(("dock",), lambda: sample(False))
         yield
-        after, _ = witness._settled(("dock",), lambda: sample(True))
+        after, (controls, _) = witness._settled(("dock",), lambda: sample(True))
         _require(prior == after)
+        witness._dock_controls = controls
     except BaseException:
         witness._phase = "closed"
         raise
@@ -219,7 +218,7 @@ def _initial_panel(tree, main, allowed):
     )
     if is_terminal:
         controls = (
-            _button(tree, toolbar, "Request terminal attachment"),
+            _button(tree, toolbar, terminal_attach_button.LABEL),
             _button(
                 tree,
                 toolbar,
@@ -236,7 +235,7 @@ def _initial_panel(tree, main, allowed):
                 card, ax.MarkupStep("div", ax._STRUCTURE, ("class", css_class))
             )
             _require(surface is None or not ax._shown(read, surface))
-        notice = _notice(tree, card, "No terminal attachment requested.")
+        notice = _notice(tree, card, terminal_attach_button._IDLE)
     else:
         controls = tuple(
             _button(tree, toolbar, label) for label in _READ_BUTTONS[panel]
@@ -282,6 +281,7 @@ class _PanelVisits:
             document = window._anchors.document
             tree = ax._TurnTree(read, document)
             root = ax._studio_view_path(tree, document, self._original)
+            _require(root == window._root_path)
             panel, observed = _initial_panel(tree, root[1], allowed)
         self._live()
         window._current()

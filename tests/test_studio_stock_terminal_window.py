@@ -12,6 +12,7 @@ from test_studio_stock_window import (
     _BROWSERS,
     _BUS,
     _FRAME,
+    _HOST,
     _MAIN,
     _MANAGER,
     _MANAGER_URL,
@@ -63,7 +64,7 @@ _READY = (1 << ax._ENABLED) | (1 << ax._SENSITIVE)
 
 def _show_dock(tree, *, passive=False):
     tree.children[_APP] = [_FRAME]
-    tree.children[_MAIN] = [_MOUNT]
+    tree.children[_MAIN] = [_HOST, _MOUNT]
     tree.children[_CARD] = [_TOOLBAR, _DOCK, _INPUT_SLOT]
     tree.children[_TOOLBAR] = [_OPEN]
     tree.states[_FRAME] = tree.shown
@@ -176,11 +177,13 @@ def _layout(kind=_BROWSERS[0], *, root="sesSeed"):
         process = SimpleNamespace(pid=_PID)
         owned = ax._Owned(process, _ELF, None, None)
         browser = object.__new__(stock_browser.StockBrowser)
-        browser._binding = browser._navigation_started = True
+        browser._navigation_started = True
         browser._pins = ((_ELF, None, None),)
         tab = object.__new__(ax._ExistingTab)
         tab._child = owned
+        tab._url = _MANAGER_URL
         tab._armed = tab._spent = True
+        browser._binding = tab
         deadline = monotonic() + 10
         with (
             patch.object(ax._Owned, "check"),

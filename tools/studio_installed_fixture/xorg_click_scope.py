@@ -14,7 +14,12 @@ from struct import pack, unpack_from
 from threading import current_thread
 from time import monotonic
 
-from . import stock_browser, stock_window, x11_collect as collect
+from . import (
+    stock_browser,
+    stock_window,
+    terminal_attach_button,
+    x11_collect as collect,
+)
 from . import xorg_click_trace as trace
 from .x11_delivery import DeliveryUnverified, Target, _require, _uint
 from .xorg_click_supervisor import ClickScope, _account, _HOME, _PANEL_ROLE_TAGS, _ROLES
@@ -23,7 +28,12 @@ from .xorg_click_supervisor import ClickScope, _account, _HOME, _PANEL_ROLE_TAGS
 _CATEGORY = "xorg-click-placement-unverified"
 _DEVICES = "xorg-click-input-route-unverified"
 _POINTER = "xorg-click-idle-pointer-unverified"
-_ORIGINAL_ROLES = ("primary_original_open_code", "return-chat", "check-original-turn")
+_ORIGINAL_ROLES = (
+    "primary_original_open_code",
+    "return-chat",
+    "check-original-turn",
+    terminal_attach_button.ROLE,
+)
 _SOURCE_ERRORS = (
     OSError,
     AttributeError,
@@ -100,6 +110,12 @@ def _role_hit(tab, target, role, deadline, native_origin, root):
     from . import x11_input as actor
 
     binding = tab._manager
+    if role == terminal_attach_button.ROLE:
+        original = stock_window._original_session_url(tab._url, native_origin, root)
+        _require(original is not None, _CATEGORY)
+        return terminal_attach_button.hit(
+            binding, target, deadline, original_url=original, enabled=True
+        )
     if role in _PANEL_ROLE_TAGS:
         try:
             from . import manager_panel_navigation
@@ -297,7 +313,8 @@ def bind_click_scope(
     admitted stock account. `point` is the independently reviewed integer
     screen point; the user places the pointer beforehand. `native_origin`
     and `root` are the pre-bound native origin and session for Original Send,
-    Return to Chat and Check Original turn. Every recheck uses the same pair.
+    Return to Chat, Check Original turn and the Terminal attachment proposal.
+    Every recheck uses the same pair.
     Deadlines here use monotonic seconds. Recheck and use the placement inside
     this context; it is not a click, approval, or stock acceptance receipt.
     """

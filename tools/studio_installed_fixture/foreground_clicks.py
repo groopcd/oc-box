@@ -4,6 +4,7 @@ from time import monotonic_ns
 import math
 
 from . import (
+    terminal_attach_button,
     x11_input as actor,
     xorg_click_broker as broker,
     xorg_click_scope as measured,
@@ -14,7 +15,12 @@ _CATEGORY = "installed-foreground-click-unverified"
 _NS = 1_000_000_000
 _SEND = frozenset({"primary", "primary_original_open_code", "repeat"})
 _ORIGINAL = frozenset(
-    {"primary_original_open_code", "return-chat", "check-original-turn"}
+    {
+        "primary_original_open_code",
+        "return-chat",
+        "check-original-turn",
+        terminal_attach_button.ROLE,
+    }
 )
 _ROUTES = {
     "show-panels": actor.click_show_approved_panels,
@@ -43,7 +49,17 @@ class ForegroundClicks:
         return {}
 
     def _run(
-        self, role, point, deadline, operation, *, scope, device_name, args=(), **kwargs
+        self,
+        role,
+        point,
+        deadline,
+        operation,
+        *,
+        scope,
+        device_name,
+        args=(),
+        expected_window=None,
+        **kwargs,
     ):
         before = monotonic_ns()
         actor.delivery._require(
@@ -60,8 +76,11 @@ class ForegroundClicks:
             deadline=expires / _NS,
             **scope,
         ) as placement:
+            target = placement.scope.target
+            actor.delivery._require(
+                expected_window is None or target.window == expected_window, _CATEGORY
+            )
             with self._channel.loan(placement, deadline=expires) as action_deadline:
-                target = placement.scope.target
                 result = operation(
                     *args,
                     session=self._session,
@@ -72,6 +91,25 @@ class ForegroundClicks:
                     **kwargs,
                 )
         return result
+
+    def terminal_attachment(self, point, *, window, deadline):
+        """Use the dedicated original-document slot, before any host review."""
+        actor.delivery._require(
+            type(window) is int and 3 < window <= 0x1FFFFFFF, _CATEGORY
+        )
+        role = terminal_attach_button.ROLE
+        scope = self._scope(role)
+        return self._run(
+            role,
+            point,
+            deadline,
+            actor.click_terminal_attachment,
+            scope=scope,
+            device_name="xi2_devices",
+            args=(self._browser, self._tab),
+            expected_window=window,
+            **scope,
+        )
 
     def click(self, role, point, *, deadline):
         """Dispatch one fixed first-party view or approved manager tab."""
