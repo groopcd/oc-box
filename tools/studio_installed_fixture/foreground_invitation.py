@@ -1,6 +1,7 @@
 """Read one original foreground invitation from the private launcher PTY."""
 
 from dataclasses import dataclass
+import base64
 import errno
 import os
 import re
@@ -18,7 +19,7 @@ _PROMPT = (
 )
 _URL = re.compile(
     rb"(http://manager\.[a-f0-9]{32}\.localhost:([1-9][0-9]{0,4})/studio)"
-    rb"(#[A-Za-z0-9_-]{43})\r\n"
+    rb"#([A-Za-z0-9_-]{43})\r\n"
 )
 _LIMIT = 8192
 
@@ -69,6 +70,8 @@ def _parse(body):
         and end + 2 == len(body)
         and body.count(b"/studio#") == 1
     )
+    token = base64.urlsafe_b64decode(link[3] + b"=")
+    _require(len(token) == 32 and base64.urlsafe_b64encode(token)[:-1] == link[3])
     return _Invitation(link[1].decode("ascii"), raw[:-2])
 
 
@@ -79,7 +82,7 @@ def take(master, child, *, deadline):
         and master >= 3
         and type(child) is HeldSendChild
         and type(deadline) in (float, int)
-        and monotonic() < deadline < float("inf")
+        and 0 < deadline - monotonic() <= 600
     )
     child._owned()
     _require(not getattr(child, "_studio_invitation_spent", False))
@@ -110,6 +113,7 @@ def take(master, child, *, deadline):
             if (invitation := _parse(body)) is not None:
                 child._live()
                 _require(_identity(master) == terminal and monotonic() < deadline)
+                _require(not poller.poll(0))
                 return invitation
     except Exception:
         raise InvitationRefused() from None
