@@ -310,6 +310,77 @@ class SupervisorTests(unittest.TestCase):
         finally:
             loader._ACTOR.reset(token)
 
+    def test_missing_or_mismatched_caller_role_spends_the_loan_without_a_packet(self):
+        scope = self._scope(role="show-panels")
+        for supplied in (
+            {},
+            {"action_role": "return-chat"},
+            {"action_role": b"show-panels"},
+        ):
+            with (
+                self.subTest(supplied=supplied),
+                ExitStack() as files,
+                patch.object(
+                    supervisor.ClickScope, "check", side_effect=AssertionError
+                ),
+                patch.object(loader, "_live_pidfd", side_effect=AssertionError),
+            ):
+                expiry = _due()
+                plan = trace.ProbePlan(scope.server_pid, -1, _plan(expiry))
+                actor_end, root_end = socket.socketpair(
+                    socket.AF_UNIX, socket.SOCK_SEQPACKET
+                )
+                files.enter_context(actor_end)
+                files.enter_context(root_end)
+                actor = supervisor._ActorProbe(
+                    actor_end, os.getpid(), -1, scope, expiry
+                )
+                files.callback(loader._ACTOR.reset, loader._ACTOR.set(actor))
+                with self.assertRaisesRegex(
+                    DeliveryUnverified, "action-role-unverified"
+                ):
+                    with loader.arm_probe(plan, **supplied):
+                        self.fail("wrong role armed")
+                root_end.settimeout(1)
+                self.assertEqual(root_end.recv(1), b"")
+                with self.assertRaisesRegex(DeliveryUnverified, "scope-unverified"):
+                    with loader.arm_probe(plan, action_role="show-panels"):
+                        self.fail("refused loan armed again")
+
+    def test_fixed_first_party_roles_use_distinct_versioned_requests(self):
+        for action_role, tag in (("show-panels", b"P"), ("return-chat", b"B")):
+            with (
+                self.subTest(action_role=action_role),
+                ExitStack() as files,
+                patch.object(supervisor.os, "getuid", return_value=1000),
+                patch.object(supervisor.os, "getgid", return_value=1000),
+                patch.object(loader, "_live_pidfd"),
+                patch.object(trace, "_stock_elf"),
+                patch.object(
+                    loader, "_expect", side_effect=DeliveryUnverified("inert-stop")
+                ),
+            ):
+                scope = self._scope(role=action_role)
+                expiry = _due()
+                plan = trace.ProbePlan(scope.server_pid, -1, _plan(expiry))
+                actor_end, root_end = socket.socketpair(
+                    socket.AF_UNIX, socket.SOCK_SEQPACKET
+                )
+                files.enter_context(actor_end)
+                files.enter_context(root_end)
+                actor = supervisor._ActorProbe(
+                    actor_end, os.getpid(), -1, scope, expiry
+                )
+                files.callback(loader._ACTOR.reset, loader._ACTOR.set(actor))
+                with self.assertRaisesRegex(DeliveryUnverified, "inert-stop"):
+                    with loader.arm_probe(plan, action_role=action_role):
+                        self.fail("inert peer armed")
+                root_end.settimeout(1)
+                self.assertEqual(
+                    root_end.recv(loader._MAX_FRAME), b"XCG2" + tag + plan.config
+                )
+                self.assertEqual(root_end.recv(1), b"")
+
     def test_worker_sources_require_every_exact_pin(self):
         folder = Path(loader.__file__).resolve().parent
         pins = {

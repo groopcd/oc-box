@@ -224,7 +224,7 @@ class ScopedActorTests(unittest.TestCase):
                     binding,
                     control,
                     **placement,
-                    **({"devices": (2, 4)} if routed else {}),
+                    **({"devices": (2, 4), "action_role": "primary"} if routed else {}),
                 )
 
             yield server, raw, read, arm
@@ -278,7 +278,8 @@ class ScopedActorTests(unittest.TestCase):
                     deadline,
                 ):
                     self.assertEqual((target, device, source), (_TARGET, 2, 4))
-                    self.assertIs(arm_probe, actor.xorg_click_loader.arm_probe)
+                    self.assertIs(arm_probe.func, actor.xorg_click_loader.arm_probe)
+                    self.assertEqual(arm_probe.keywords, {"action_role": "primary"})
                     if outcome == "refuse-arm":
                         raise delivery.DeliveryUnverified("synthetic refusal")
                     phases.append("armed")
@@ -321,7 +322,11 @@ class ScopedActorTests(unittest.TestCase):
         receipt = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
 
         @contextmanager
-        def trace(*_args, **_kwargs):
+        def trace(*_args, **kwargs):
+            self.assertEqual(
+                kwargs["arm_probe"].keywords,
+                {"action_role": "primary_original_open_code"},
+            )
             yield SimpleNamespace(dispatch_window=nullcontext, receipt=receipt)
 
         for outcome in ("verified", "target-changed", "iframe-changed"):
@@ -690,7 +695,11 @@ class FirstPartyViewGestureTests(unittest.TestCase):
         routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
 
         @contextmanager
-        def witness(*_args, **_kwargs):
+        def witness(*_args, **kwargs):
+            self.assertEqual(
+                kwargs["arm_probe"].keywords,
+                {"action_role": "open-original" if original else "refresh-chat"},
+            )
             yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
 
         for original in (False, True):
@@ -711,7 +720,10 @@ class FirstPartyViewGestureTests(unittest.TestCase):
         routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
 
         @contextmanager
-        def witness(*_args, **_kwargs):
+        def witness(*_args, **kwargs):
+            self.assertEqual(
+                kwargs["arm_probe"].keywords, {"action_role": "show-panels"}
+            )
             yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
 
         for outcome in (
@@ -755,7 +767,10 @@ class FirstPartyViewGestureTests(unittest.TestCase):
         routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
 
         @contextmanager
-        def witness(*_args, **_kwargs):
+        def witness(*_args, **kwargs):
+            self.assertEqual(
+                kwargs["arm_probe"].keywords, {"action_role": "return-chat"}
+            )
             yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
 
         for outcome in (

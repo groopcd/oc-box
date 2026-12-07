@@ -31,13 +31,17 @@ from .xorg_click_guest import GuestBoot, _WORKER_PACKAGE, require_disposable_vm
 
 
 _CATEGORY = "xorg-trace-scope-unverified"
+_ROLE_CATEGORY = "xorg-trace-action-role-unverified"
 _DEPLOYMENT = "xorg-trace-deployment-unverified"
+_ACTOR_PLAN = b"XCG2"
 _ROLES = {
     "primary": b"C",
     "primary_original_open_code": b"O",
     "repeat": b"R",
     "open-original": b"V",
     "refresh-chat": b"F",
+    "show-panels": b"P",
+    "return-chat": b"B",
 }
 _MEMBERS = (
     "xorg_click_loader",
@@ -203,7 +207,7 @@ class _ActorProbe:
         self._used = False
 
     @contextmanager
-    def arm(self, plan):
+    def arm(self, plan, *, action_role):
         _require(
             not self._used and self._owner == (os.getpid(), current_thread()),
             _CATEGORY,
@@ -226,6 +230,11 @@ class _ActorProbe:
         scope, wire = self._scope, self._wire
         expected = (self._supervisor, 0, 0)
         try:
+            # Spend even a bad role; the caller cannot try another action on
+            # a refused approval. Do this before any plan checks or I/O.
+            _require(
+                type(action_role) is str and action_role == scope.role, _ROLE_CATEGORY
+            )
             _require(
                 type(plan) is trace.ProbePlan and plan.server_pid == scope.server_pid,
                 _CATEGORY,
@@ -236,7 +245,7 @@ class _ActorProbe:
             loader._live_pidfd(self._original, self._supervisor)
             loader._live_pidfd(plan.original_pidfd, pid)
             trace._stock_elf(plan.executable_fd)
-            loader._send(wire, b"XCG1" + _ROLES[scope.role] + plan.config)
+            loader._send(wire, _ACTOR_PLAN + _ROLES[action_role] + plan.config)
             _require(
                 loader._expect(wire, expected, expiry, liveness_fd=self._original)
                 == (loader._READY + nonce, None),
@@ -272,7 +281,9 @@ def approved_actor(wire, *, supervisor_pid, supervisor_pidfd, scope, deadline):
 
     Use only in the pinned installed exercise under the stock login account.
     The caller still verifies the active document, accessible role and exact
-    hit immediately around XTEST. The supervisor independently limits the plan.
+    hit immediately around XTEST. Its collector callback must supply the fixed
+    action_role selected by that path to loader.arm_probe. The supervisor
+    independently limits the plan to the reviewed role and geometry.
     """
     try:
         with wire:
@@ -569,8 +580,9 @@ class GuestClickSupervisor:
                 raw, _ = loader._expect(
                     wire, expected, deadline, liveness_fd=actor_pidfd
                 )
-                _require(raw.startswith(b"XCG1" + _ROLES[scope.role]), _CATEGORY)
-                config = raw[5:]
+                prefix = _ACTOR_PLAN + _ROLES[scope.role]
+                _require(raw.startswith(prefix), _ROLE_CATEGORY)
+                config = raw[len(prefix) :]
                 expiry, nonce, pid = scope.check(config, uid, gid, deadline)
                 current(expiry)
                 _require(loader._receive(wire, expected) == (None, None), _CATEGORY)

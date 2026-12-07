@@ -614,6 +614,12 @@ exact verified status and hit on the first-party button. Its routing check can
 observe that the button has already been replaced by the approved controls;
 the case still reads back the settled panel before using it.
 
+The installed draft witness checks Chat, Original, Chat, and Original in
+order. It matches only the two predeclared unsent fixture lines, on the same
+editors and native frame before and after the switches. Chat's expected root
+title and Original's exact session URL are checked independently. The witness
+does not type, transfer, or return draft content.
+
 ### Rendered conversation observation (source only)
 
 `binding.observe_rendered_turn(view, ...)` reuses that exact outer window

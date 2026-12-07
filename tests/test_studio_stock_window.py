@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from tools import studio_read_only_observation
-from tools.studio_installed_fixture import stock_window
+from tools.studio_installed_fixture import draft_witness, stock_window
 
 
 _GENERATION = "a" * 32
@@ -788,6 +788,129 @@ def _send_qualification(spec, *, bind=True):
         stock_window._Read.children.reset_mock()
         stock_window._Read.name.reset_mock()
         yield ax, tab, replies
+
+
+class InstalledDraftContinuityTests(unittest.TestCase):
+    _TITLE = "Synthetic original root"
+
+    @contextmanager
+    def fixture(self, spec):
+        with _send_qualification(spec) as (ax, tab, urls):
+            transcript, heading, title, mount, compose = map(
+                _ref, ("transcript", "heading", "title", "compose_mount", "compose")
+            )
+            ax.children.update(
+                {
+                    _MAIN: [_CHAT, _HOST],
+                    _CHAT: [transcript, mount],
+                    transcript: [heading],
+                    heading: [title],
+                    title: [],
+                    mount: [compose],
+                    compose: [_DRAFT],
+                }
+            )
+            ax.roles.update(
+                {
+                    transcript: "section",
+                    heading: "heading",
+                    title: "static",
+                    mount: "section",
+                    compose: "panel",
+                }
+            )
+            ax.markup.update(
+                {
+                    transcript: {"tag": "section"},
+                    heading: {"tag": "h2", "id": "workspace-studio-transcript-title"},
+                    mount: {"tag": "div", "id": "workspace-studio-composer"},
+                    compose: {"tag": "div", "class": "compose"},
+                    _DRAFT: {"tag": "textarea"},
+                    _EDITOR: {
+                        "tag": "div",
+                        "class": studio_read_only_observation._ORIGINAL_EDITOR_CLASS,
+                    },
+                }
+            )
+            ax.names.update({title: self._TITLE, _DRAFT: "Message"})
+            for node in (_DRAFT, _EDITOR):
+                ax.states[node] = ax.shown | (1 << stock_window._EDITABLE)
+            ax.hit = _EDITOR
+            drafts = {_DRAFT: _CHAT_DRAFT, _EDITOR: _ORIGINAL_DRAFT}
+            query = ax.query.side_effect
+
+            def reply(*args):
+                if args[2] != _TEXT:
+                    return query(*args)
+                text = drafts[args[1]]
+                if args[3] == "CharacterCount":
+                    return str(len(text)).encode("ascii")
+                self.assertEqual(args[3:], ("GetText", b"s", "ii", "0", str(len(text))))
+                return f'"{text}"'.encode("ascii")
+
+            ax.query.side_effect = reply
+            witness = draft_witness.DraftContinuity(
+                tab,
+                native_origin=_NATIVE_ORIGIN,
+                root="sesSeed",
+                seed_title=self._TITLE,
+                chat=_CHAT_DRAFT,
+                original=_ORIGINAL_DRAFT,
+                deadline=monotonic() + 10,
+            )
+
+            def show(view):
+                ax.states[_HOST] = ax.shown if view == "original" else 0
+                ax.states[_CHAT] = ax.shown if view == "chat" else 0
+                witness.observe(view, point=_POINT if view == "original" else None)
+
+            yield ax, witness, show, drafts, urls
+
+    def test_separate_drafts_survive_both_switches_on_the_same_native_frame(self):
+        for browser in _BROWSERS:
+            with (
+                self.subTest(browser=browser[0]),
+                self.fixture(browser) as (
+                    ax,
+                    witness,
+                    show,
+                    _,
+                    _,
+                ),
+            ):
+                for view in ("chat", "original", "chat", "original"):
+                    show(view)
+                self.assertIs(witness.complete(), True)
+                reads = [entry.args[1] for entry in _text_queries(ax)]
+                self.assertEqual(
+                    reads, [_DRAFT] * 4 + [_EDITOR] * 4 + [_DRAFT] * 4 + [_EDITOR] * 4
+                )
+
+    def test_transferred_draft_or_changed_native_root_cannot_complete(self):
+        for mode in ("transfer", "root"):
+            with (
+                self.subTest(mode=mode),
+                self.fixture(_BROWSERS[0]) as (
+                    _,
+                    witness,
+                    show,
+                    drafts,
+                    urls,
+                ),
+            ):
+                show("chat")
+                show("original")
+                if mode == "transfer":
+                    drafts[_DRAFT] = _ORIGINAL_DRAFT
+                else:
+                    show("chat")
+                    urls[(_ORIGINAL, "URI")] = _ORIGINAL_URL.replace(
+                        "sesSeed", "sesOther"
+                    )
+                with self.assertRaises(stock_window.WindowUnverified):
+                    show("chat" if mode == "transfer" else "original")
+                with self.assertRaises(stock_window.WindowUnverified):
+                    witness.complete()
 
 
 class StockOriginalSendQualificationTests(unittest.TestCase):

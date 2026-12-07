@@ -168,6 +168,7 @@ class InstalledChatSendTests(unittest.TestCase):
                         "window": _TARGET.window,
                         "point": (14, 22),
                         "devices": (2, 4),
+                        "action_role": role,
                         "deadline": deadline,
                     },
                 )
