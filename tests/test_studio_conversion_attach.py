@@ -88,29 +88,29 @@ with ExitStack() as files:
         with trace.seize_owner(owner, wire, deadline) as tracer:
             os.write(release, b"G")
             tracer.release_owner()
-            try:
-                if variant == "cancel":
-                    wire.active = False
-                leader, worker, first, status = tracer.first_pasta(
-                    attach_argv=tuple(map(os.fsencode, argv)),
-                    podman_stamp=egress._executable_stamp(attach.stat()),
-                    pasta_stamp=egress._executable_stamp(pasta.stat()),
-                )
-            except protocol.Unverified:
-                assert variant in ("wrong", "cancel")
-            else:
-                assert variant in ("direct", "reexec")
-                assert (leader.pid != worker.pid) == (variant == "reexec")
-                assert fence._stock_exec_stop(first.pid, status)
-                assert not marker.exists()
-                tracer.detach_others(first)
-                class DaemonObserver:
-                    def record_daemon_fork(self, *, wait_status):
-                        child = fence._forked_pid(first.pid, wait_status)
-                        assert marker.exists() and child > 1
-                        return tracer.pin(child)
-                tracer.daemon(DaemonObserver(), first)
-                assert not tracer.tasks
+            if variant == "cancel":
+                wire.active = False
+            leader, worker, first, status = tracer.first_pasta(
+                attach_argv=tuple(map(os.fsencode, argv)),
+                podman_stamp=egress._executable_stamp(attach.stat()),
+                pasta_stamp=egress._executable_stamp(pasta.stat()),
+            )
+            assert variant in ("direct", "reexec")
+            assert (leader.pid != worker.pid) == (variant == "reexec")
+            assert fence._stock_exec_stop(first.pid, status)
+            assert not marker.exists()
+            tracer.detach_others(first)
+            class DaemonObserver:
+                def record_daemon_fork(self, *, wait_status):
+                    child = fence._forked_pid(first.pid, wait_status)
+                    assert marker.exists() and child > 1
+                    return tracer.pin(child)
+            tracer.daemon(DaemonObserver(), first)
+            assert not tracer.tasks
+    except protocol.Unverified:
+        assert variant in ("wrong", "cancel")
+        assert not marker.exists()
+        os._exit(0)  # Exact attached tasks stay held until tracer EXITKILL.
     except OSError as error:
         if error.errno not in (errno.EPERM, errno.ENOSYS):
             raise

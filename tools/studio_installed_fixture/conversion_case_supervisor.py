@@ -88,41 +88,30 @@ def _enter_owned_scope(topology, cgroup_fd):
     return path
 
 
-def owned_worker(supervisor, spawn, *, identity, cgroup_fd, deadline_ns, sdk_fd=None):
-    """Run the exact ordered worker inside the separately owned root lifetime.
-
-    The trusted outer supervisor exclusively owns the fresh cgroup, namespace
-    FDs, read-only role pins and the hard deadline. ``spawn`` must start its
-    already-reviewed worker command with just the two returned FDs, after
-    changing to that account. Its context cleanup owns the worker's real wait
-    and whole-scope retirement. This adapter never kills unrelated processes.
-    """
+def owned_worker(supervisor, bridge, *, identity, cgroup_fd, deadline_ns, sdk_fd=None):
+    """Install default deny, then serve only the approved ordered exercise."""
     from . import conversion_registry_fence as registry
+    from .conversion_carrier import Bridge
 
     registry._require_verified_supervisor(SupervisorRefused)
     registry._require_guest_root()
-    _require(type(supervisor) is Supervisor and identity.uid > 0)
+    _require(
+        type(supervisor) is Supervisor and type(bridge) is Bridge and identity.uid > 0
+    )
     path = _enter_owned_scope(supervisor.topology, cgroup_fd)
     with ExitStack() as files:
         files.enter_context(supervisor.link.initial_deny(deadline_ns=deadline_ns))
         (control, worker_wire), (approval, owner_wire) = _new_channels(files)
-        with spawn(
-            control_fd=worker_wire.fileno(),
-            approval_fd=owner_wire.fileno(),
-            sdk_fd=sdk_fd,
+        ancestry, peers = bridge.accept(control, worker_wire, owner_wire, sdk_fd)
+        files.enter_context(peers)
+        supervisor.serve(
+            control,
+            approval,
+            ancestry=ancestry,
+            identity=identity,
             deadline_ns=deadline_ns,
-        ) as worker:
-            worker_wire.close()
-            owner_wire.close()
-            _require(_in_scope(worker, path))
-            supervisor.serve(
-                control,
-                approval,
-                worker=worker,
-                identity=identity,
-                deadline_ns=deadline_ns,
-                scope=path,
-            )
+            scope=path,
+        )
 
 
 def _in_scope(task, path):
@@ -213,6 +202,9 @@ class Nursery:
             control.fileno() > 2
             and approval.fileno() > 2
             and control.fileno() != approval.fileno()
+            and not os.path.samestat(
+                os.fstat(control.fileno()), os.fstat(approval.fileno())
+            )
         )
         _require(
             type(identity) is CaseIdentity
@@ -341,7 +333,7 @@ class Nursery:
         return proof
 
     def retire(self):
-        """Return only after the original owner and supervising scope are done."""
+        """Acknowledge the original owner exit; carrier cleanup remains pending."""
         _require(
             self._owner is not None
             and self._owner._exited()
@@ -452,8 +444,10 @@ class Supervisor:
         self.lifecycle, self.released = lifecycle, released
         self._used = False
 
-    def serve(self, control, approval, *, worker, identity, deadline_ns, scope):
+    def serve(self, control, approval, *, ancestry, identity, deadline_ns, scope):
         from . import conversion_registry_fence as registry
+        from .conversion_placement import CASE
+        from .conversion_carrier import _Ancestry
 
         registry._require_verified_supervisor(SupervisorRefused)
         registry._require_guest_root()
@@ -465,10 +459,28 @@ class Supervisor:
             identity.boot == self.topology.boot
             and self.runtime.name == "r"
             and self.runtime.parent.name == "a"
+            and type(ancestry) is _Ancestry
+            and ancestry.identity is identity
+            and ancestry.case == CASE
+            and ancestry.scope == scope
+            and ancestry.net == egress._net_identity(self.topology.approval)
+            and type(control) is socket.socket
+            and type(approval) is socket.socket
+            and not os.path.samestat(
+                os.fstat(control.fileno()), os.fstat(approval.fileno())
+            )
+            and protocol._unnamed(control, receive_credentials=False)
+            and protocol._unnamed(approval, receive_credentials=False)
         )
         # The worker has not yet initialized the reserved Podman store.
         self.topology.namespaces()
-        _require(protocol.boot_identity() == identity.boot and len(self.store) == 3)
+        _require(
+            protocol.boot_identity() == identity.boot
+            and len(self.store) == 3
+            and ancestry.current() is True
+        )
+        worker = ancestry.exercise
+        _require(egress._network(worker._live() / "ns/net") == ancestry.net)
         with ExitStack() as files:
             files.enter_context(control)
             files.enter_context(approval)
@@ -489,10 +501,18 @@ class Supervisor:
             kind, stamp, pid = _TASK.unpack(wire.receive(_TASK.size, deadline_ns))
             _require(kind == b"Y" and stamp == digest)
             task = _pinned_owner(files, worker, pid, identity)
-            _require(_in_scope(task, scope) and _in_scope(worker, scope))
-            _require(self.recheck(deadline_ns=deadline_ns) is True)
+
+            def current(*, deadline_ns):
+                _require(ancestry.current() is True and _in_scope(task, scope))
+                return self.recheck(deadline_ns=deadline_ns)
+
+            def review(candidate, *, deadline_ns):
+                _require(current(deadline_ns=deadline_ns) is True and candidate is task)
+                return self.review(task, deadline_ns=deadline_ns)
+
+            _require(current(deadline_ns=deadline_ns) is True)
             storage = self.storage() if callable(self.storage) else self.storage
-            target = self.review(task, deadline_ns=deadline_ns)
+            target = review(task, deadline_ns=deadline_ns)
             _require(type(target) is owner_transport.StoppedLegacy)
             _foreground(task, target, self.launcher, self.interpreter)
             self.topology.namespaces()
@@ -510,7 +530,7 @@ class Supervisor:
             def before_continue():
                 # The attach trace is over and F has not been sent. There is
                 # no gap in which the original owner may start conversion.
-                _require(not pending)
+                _require(not pending and current(deadline_ns=deadline_ns) is True)
                 observation = self.lifecycle(
                     lifecycle_files, wire, task, target, deadline_ns=deadline_ns
                 )
@@ -533,7 +553,7 @@ class Supervisor:
                     runtime=self.runtime,
                     podman_elf=self.podman_elf,
                     pasta_elf=self.pasta_elf,
-                    check_store=self.recheck,
+                    check_store=current,
                     inspect=self.inspect,
                     exists=self.exists,
                     link=self.link,
@@ -552,7 +572,7 @@ class Supervisor:
                 pasta_elf=self.pasta_elf,
                 store=self.store,
                 storage=storage,
-                recheck_review=self.review,
+                recheck_review=review,
                 arm_stage=arm,
                 before_continue=before_continue,
             )
@@ -567,9 +587,12 @@ class Supervisor:
             _require(
                 wire.receive(_TASK.size, deadline_ns) == _TASK.pack(b"D", digest, pid)
                 and task._exited()
+                and ancestry.current() is True
                 and self.released(proof, deadline_ns=deadline_ns) is True
             )
             wire.idle()
+            # This acknowledges owner retirement only. The root carrier
+            # consumes the ordered result after final deny and scope cleanup.
             wire.send(_TASK.pack(b"E", digest, pid), deadline_ns)
             control.shutdown(socket.SHUT_WR)
             wire.receive(0, deadline_ns)

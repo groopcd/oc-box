@@ -556,7 +556,8 @@ class IsolatedLink:
                 _basic_guardian(topology, ip, nft, deadline_ns)
 
             with guest.child(
-                check_guardian, keep=(topology.guardian, ip.fd, nft.fd)
+                check_guardian,
+                keep=(topology.guardian, topology.approval, ip.fd, nft.fd),
             ) as task:
                 guest.reap(task, deadline_ns)
             leaf, cgroup, _ = files.enter_context(_leaf(deadline_ns))
@@ -636,6 +637,7 @@ class IsolatedLink:
                         self.topology.guardian,
                         self.topology.browser,
                         topology.guardian,
+                        topology.approval,
                     ),
                 )
             )
@@ -732,7 +734,13 @@ class IsolatedLink:
             task = files.enter_context(
                 guest.child(
                     capture,
-                    keep=(child.fileno(), topology.guardian, ip.fd, nft.fd),
+                    keep=(
+                        child.fileno(),
+                        topology.guardian,
+                        topology.approval,
+                        ip.fd,
+                        nft.fd,
+                    ),
                 )
             )
             child.close()

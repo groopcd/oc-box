@@ -23,6 +23,7 @@ from oc_box import oc_box as box
 from oc_box import web_studio_guest_passive_stop as passive
 
 from . import conversion_case_supervisor as supervisor
+from . import conversion_carrier as carrier
 from . import conversion_decline as donor
 from . import conversion_guest_io as guest
 from . import conversion_lifecycle_trace as trace
@@ -58,6 +59,22 @@ class Measurements:
                 )
             )
         )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class CompletedApproval:
+    """Returned only after both the ordered waits and private scope cleanup."""
+
+    ordered_result: object
+
+
+def _complete(approver, result, deadline_ns, *, retire_scope, reviewed_guest):
+    # Zero also attests final deny and retirement of the separate pasta leaf.
+    guest.reap(approver, deadline_ns)
+    retire_scope()
+    protocol.Wire.remaining(deadline_ns)
+    protocol.require(reviewed_guest() is True)
+    return CompletedApproval(result)
 
 
 def _pin(files, path, identity, *, directory=False, system=False):
@@ -425,17 +442,17 @@ def run(
     measurements,
     warm_sdk,
     reviewed_guest,
-    spawn,
-    keep=(),
+    plan,
+    dispatch,
     deadline_ns,
 ):
     """Place a single private approval supervisor and wait for its real exit.
 
     ``reviewed_guest`` rechecks the pinned carrier's clean source, actual boot,
-    block store and installed launcher. ``spawn`` places the exact exercise in
-    this process's scope as the fixed account, using only the reviewed ordered
-    channel and the private descriptor loans. Both are injected internally by
-    that carrier, never provided as command-line choices.
+    block store and installed launcher. ``dispatch(spawn, cutoff)`` runs the
+    approval turn in the original root process with the narrower deadline.
+    Its spawn uses only the checked ordered plan. The ordered exchange
+    continues to own each authoritative wait.
     """
     registry._require_guest_root()
     protocol.require(type(deadline_ns) is int)
@@ -447,11 +464,14 @@ def run(
         and type(topology) is link.Topology
         and topology.boot == identity.boot
         and type(measurements) is Measurements
+        and type(plan) is carrier.OrderedPlan
         and measurements.warm_sdk == identity.warm_sdk
         and reviewed_guest() is True
         and egress._network(Path("/proc/thread-self/ns/net"))
         == egress._net_identity(topology.initial_net)
     )
+    plan = plan.bind(batch, identity, deadline_ns=deadline_ns)
+    protocol.require(plan.common[7] == measurements.interpreter)
     topology.identities()
     with ExitStack() as files:
         launcher = batch / "installation/bin/oc-box"
@@ -462,6 +482,9 @@ def run(
         python = Path("/proc/self/exe").resolve(strict=True)
         interpreter = link._pin_executable(
             files, python, measurements.interpreter, deadline_ns
+        )
+        protocol.require(
+            os.path.samestat(plan.interpreter.stat(), os.fstat(interpreter.fd))
         )
         podman, pasta = (
             link._pin_executable(files, path, digest, deadline_ns)
@@ -480,7 +503,18 @@ def run(
             _digest(sdk.fileno(), 256 * 1024**2, deadline_ns / protocol.SECOND)
             == identity.warm_sdk
         )
-        scope, cgroup, _ = files.enter_context(link._leaf(deadline_ns, approval=True))
+        scope, cgroup, retire_scope = files.enter_context(
+            link._leaf(deadline_ns, approval=True)
+        )
+        bridge = carrier.Bridge(
+            files,
+            plan,
+            identity,
+            topology,
+            registry._CGROUP_ROOT / scope,
+            cgroup,
+            deadline_ns,
+        )
         resources = (
             0,
             1,
@@ -499,6 +533,10 @@ def run(
         )
 
         def deploy():
+            # guest.child closed the carrier-only FDs. Disarm their Python
+            # wrappers before opening other child resources with reused slots.
+            for endpoint in bridge.parent:
+                endpoint.detach()
             approver = os.getpid()
 
             def current():
@@ -564,7 +602,7 @@ def run(
                 try:
                     supervisor.owned_worker(
                         instance,
-                        spawn,
+                        bridge,
                         identity=identity,
                         cgroup_fd=cgroup,
                         deadline_ns=deadline_ns,
@@ -573,6 +611,12 @@ def run(
                 finally:
                     registry._DEPLOYMENT.reset(admission)
 
-        with guest.child(deploy, keep=(*keep, *resources)) as task:
-            guest.reap(task, deadline_ns)
-        protocol.require(reviewed_guest() is True)
+        with guest.child(deploy, keep=(*resources, *bridge.child_fds())) as task:
+            result = bridge.dispatch(task, dispatch)
+            return _complete(
+                task,
+                result,
+                deadline_ns,
+                retire_scope=retire_scope,
+                reviewed_guest=reviewed_guest,
+            )

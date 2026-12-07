@@ -1,7 +1,7 @@
 """Original installed foreground approval for one authenticated ordered case."""
 
-from dataclasses import dataclass
 from contextlib import ExitStack
+from dataclasses import dataclass
 import math
 import os
 import select
@@ -13,10 +13,12 @@ from uuid import UUID
 
 from oc_box import entrypoint_migration as migration
 from oc_box import oc_box as box
+from oc_box import studio_approval as protocol
 
 from . import conversion_case_provision as provision
 from . import conversion_case_supervisor as supervisor
 from . import conversion_owner as transport
+from . import conversion_placement as placement
 
 
 _CASE = "conversion-approve"
@@ -285,7 +287,7 @@ def run(handoff, *, disk_mount, deadline, context, nursery=None, warm_sdk=None):
 def collect(
     handoff, contract, *, disk_mount, deadline, context, nursery=None, warm_sdk=None
 ):
-    """Ordered exercise callback result (no browser stock/operator receipt)."""
+    """Prepare ordered observation bytes; the carrier must finish cleanup."""
     import json
 
     result = run(
@@ -329,6 +331,8 @@ def collect_loan(
     control_fd,
     approval_fd,
     sdk_fd,
+    placement_digest,
+    cutoff_ns,
 ):
     """Consume the exact approval-only descriptor loans from the ordered carrier."""
     _require(
@@ -347,11 +351,14 @@ def collect_loan(
         approval.set_inheritable(False)
         archive = files.enter_context(os.fdopen(sdk_fd, "rb"))
         os.set_inheritable(sdk_fd, False)
+        _require(type(cutoff_ns) is int)
+        cutoff_ns = min(cutoff_ns, int(deadline * protocol.SECOND))
+        protocol.Wire.remaining(cutoff_ns)
         info = os.fstat(sdk_fd)
         _require(
             stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
         )
-        digest = provision._digest(sdk_fd, 256 * 1024**2, deadline)
+        digest = provision._digest(sdk_fd, 256 * 1024**2, cutoff_ns / protocol.SECOND)
         identity = supervisor.CaseIdentity(
             UUID(context.boot.strip().decode("ascii")).bytes,
             context.admission_sha256,
@@ -361,10 +368,10 @@ def collect_loan(
             os.getgid(),
             digest,
         )
+        _require(identity.digest() == placement_digest)
+        _announce(files, control, approval, identity, cutoff_ns)
         nursery = files.enter_context(
-            supervisor.Nursery(
-                control, approval, identity, deadline_ns=int(deadline * 10**9)
-            )
+            supervisor.Nursery(control, approval, identity, deadline_ns=cutoff_ns)
         )
         subject = SimpleNamespace(
             **{
@@ -389,3 +396,39 @@ def collect_loan(
             nursery=nursery,
             warm_sdk=provision.WarmSDK(archive.fileno(), digest),
         )
+
+
+def _announce(files, control, approval, identity, cutoff_ns):
+    # The nursery creator opts in to receiving creds before the one-way
+    # arrival announcement. This sender has not enabled PASSCRED yet, so
+    # Linux cannot autobind the client side before the root startup greeting.
+    root = protocol.root_peer(control, ready_sender=True)
+    _require(protocol.root_peer(approval) == root)
+    (pidfd,) = placement._FD.unpack(
+        control.getsockopt(
+            socket.SOL_SOCKET, protocol._SO_PEERPIDFD, placement._FD.size
+        )
+    )
+    files.callback(os.close, pidfd)
+    os.set_inheritable(pidfd, False)
+    placement.pid_live(pidfd, root[0])
+    frame = placement.ARRIVAL + identity.digest()
+    _require(
+        control.sendmsg(
+            [frame],
+            [
+                (
+                    socket.SOL_SOCKET,
+                    socket.SCM_CREDENTIALS,
+                    placement._CRED.pack(os.getpid(), os.getuid(), os.getgid()),
+                )
+            ],
+            socket.MSG_DONTWAIT,
+        )
+        == len(frame)
+        and select.select([control, pidfd], [], [], protocol.Wire.remaining(cutoff_ns))[
+            0
+        ]
+        == [control]
+        and control.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+    )
