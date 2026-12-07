@@ -18,7 +18,7 @@ from tools.studio_installed_fixture.stock_store import StockStoreProof
 
 
 _FILE = Path(__file__).resolve()
-_BOOT = b"11223344-2233-4455-6677-8899aabbccdd\n"
+_BOOT = workers._read_boot_id()
 _OTHER_BOOT = b"44443322-2211-4400-6600-ddccbbaa9988\n"
 _CASES = ("brave", "firefox", "conversion-decline", "conversion-approve")
 _ACCOUNTS = ((61001, 61001), (61002, 61002))
@@ -243,6 +243,25 @@ class OrderTests(unittest.TestCase):
                 (receipt.worker_exit, receipt.runner_exit, receipt.exercise_exit),
                 (0, 0, 0),
             )
+
+    def test_stale_boot_refuses_before_dispatch_and_fences_after_exchange(self):
+        for before, after, calls in (
+            (_OTHER_BOOT, _OTHER_BOOT, 0),
+            (_BOOT, _OTHER_BOOT, 1),
+        ):
+            with self.subTest(calls=calls):
+                batch = self.batch()
+                with (
+                    patch.object(workers, "_read_boot_id", side_effect=(before, after)),
+                    patch.object(
+                        workers, "_exchange", return_value=_worker_result("brave")
+                    ) as exchange,
+                    self.assertRaisesRegex(_REFUSED, "case-worker-boot-unverified"),
+                ):
+                    batch.accept_next(None)
+                self.assertEqual(exchange.call_count, calls)
+                with self.assertRaises(_REFUSED):
+                    batch.accept_next(None)
 
     def test_operator_gesture_field_is_canonical_and_browser_only(self):
         digest = _digest("separate Original gesture")

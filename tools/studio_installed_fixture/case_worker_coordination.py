@@ -20,6 +20,7 @@ from dataclasses import dataclass, fields
 from hashlib import sha256
 from math import ceil
 import os
+from pathlib import Path
 import re
 import secrets
 import select
@@ -48,6 +49,7 @@ _STORE = struct.Struct("!37s" + "QQ" * _DIRECTORIES)
 _LIMIT = _BIND_SIZE + _BODY.size + _STORE.size
 _WAIT = os.WEXITED | os.WNOHANG
 _MAX_SECONDS = 4 * 60 * 60
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 
 class CaseWorkerRefused(ValueError):
@@ -90,6 +92,17 @@ def _hex(value, pattern=_SHA):
 
 def _boot_id(value):
     return type(value) is bytes and _BOOT.fullmatch(value) is not None
+
+
+def _read_boot_id():
+    with _BOOT_ID.open("rb") as source:
+        value = source.read(64)
+    _require(_boot_id(value), "case-worker-boot-unverified")
+    return value
+
+
+def _require_current_boot(expected):
+    _require(_read_boot_id() == expected, "case-worker-boot-unverified")
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -364,6 +377,7 @@ class _WorkerChannel:
                 sock = socket.socket(fileno=fd)
                 _deadline(deadline)
                 binding = _binding(inputs, case, boot)
+                _require_current_boot(boot)
                 _require(
                     self._parent > 1
                     and os.getuid() == os.geteuid() == case.uid
@@ -407,6 +421,7 @@ class _WorkerChannel:
 
     def _current(self):
         _remaining(self._deadline)
+        _require_current_boot(self._boot)
         _require(
             os.getppid() == self._parent
             and os.getuid() == os.geteuid() == self._case.uid
@@ -545,7 +560,9 @@ class OrderedCaseWorkers:
         self._stopped = True  # includes interruption or uncertain launch/cleanup
         case = self._cases[len(self._receipts)]
         with _fixed_errors():
+            _require_current_boot(self._boot)
             result = _exchange(self._inputs, case, self._boot, self._deadline, spawn)
+            _require_current_boot(self._boot)
             _require(
                 all(
                     result.store_sha256 != prior.store_sha256
