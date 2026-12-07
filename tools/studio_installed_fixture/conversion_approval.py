@@ -56,6 +56,7 @@ class ArmedStage:
     new_denied: Callable
     release: Callable
     probe_removed: Callable
+    finish: Callable
 
 
 def _require_same_boot(boot):
@@ -124,6 +125,8 @@ def _hold_probe(wire, fence, armed, stage_frame, cutoff, boot):
     )
     _require_same_boot(boot)
     fence.verify_denied()
+    wire.idle()
+    armed.finish(deadline_ns=cutoff)
     wire.idle()
     wire.send(b"F" + raw[1:], cutoff)
     wire.endpoint.shutdown(socket.SHUT_WR)
@@ -204,12 +207,12 @@ def _stage(wire, *, boot, owner, cutoff, debian, store, arm_stage):
                 binding.recheck()
                 fence._guardian._live()
                 wire.idle()
-                fence.verify_denied()
                 fence.close()
                 status = fence.reap_guardian()
                 protocol.require(
                     status.si_code == os.CLD_EXITED and status.si_status == 0
                 )
+                fence.verify_denied()
                 armed.release(deadline_ns=deadline)
                 protocol.require(wire.receive(1 + len(frame), deadline) == b"R" + frame)
                 binding.require_stage_exit()

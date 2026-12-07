@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import struct
 import sys
 import tarfile
@@ -162,6 +163,86 @@ class GuestAdmissionTests(unittest.TestCase):
                 runner.main([runner._GUEST_STAGE, "0", "full", "b", "d"]), 1
             )
         gate.assert_not_called()
+
+    def test_short_layout_fits_full_conversion_controller_path(self):
+        work = Path("/srv/studio")
+        with tempfile.TemporaryDirectory() as temporary:
+            # Use the real allocator and permission changes, with only the
+            # disposable filesystem proof replaced by an offline stand-in.
+            disk = ("test-mount", 42)
+            with (
+                patch.object(guest, "_disk", return_value=disk),
+                guest._new_run(Path(temporary), disk) as (run, output, recheck),
+            ):
+                self.assertRegex(run.name, r"^so-[a-z0-9_]{8}$")
+                self.assertEqual(stat.S_IMODE(run.stat().st_mode), 0o711)
+                self.assertEqual(run.stat().st_uid, os.getuid())
+                self.assertEqual(output, run / "result")
+                self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
+                self.assertEqual(output.stat().st_uid, os.getuid())
+                account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+                cases = {
+                    name: guest._new_case(run, name, account, disk)
+                    for name in guest._ORDER
+                }
+                self.assertEqual(
+                    [batch.parent.name for batch in cases.values()],
+                    ["b", "f", "d", "a"],
+                )
+                for batch in cases.values():
+                    self.assertRegex(batch.name, r"^studio-external-[a-z0-9_]{8}$")
+                    for path in (batch, batch.parent):
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+                        self.assertEqual(path.stat().st_uid, account.pw_uid)
+                recheck()
+                for name, component in (
+                    ("conversion-decline", "d"),
+                    ("conversion-approve", "a"),
+                ):
+                    batch = work / cases[name].relative_to(temporary)
+                    uid = 4294967294  # Widest possible admitted Linux UID.
+                    address = (
+                        batch
+                        / component
+                        / "r"
+                        / f"oc-box-live-{uid}"
+                        / ("0" * 24 + ".sock")
+                    )
+                    self.assertEqual(len(os.fsencode(address)), 107)
+                    guest._require_conversion_socket(batch, name, uid)
+                    too_long = Path("/srv/studiox") / batch.relative_to(work)
+                    with self.assertRaisesRegex(
+                        guest._ConversionSocketTooLong, "controller socket.*too long"
+                    ):
+                        guest._require_conversion_socket(too_long, name, uid)
+
+        former = Path(
+            "/s/studio-ordered-01234567/conversion-decline/studio-external-01234567"
+        )
+        with self.assertRaisesRegex(
+            guest._ConversionSocketTooLong, "controller socket.*too long"
+        ):
+            guest._require_conversion_socket(former, "conversion-decline", 1000)
+
+    def test_preparation_checks_both_account_uids_and_filesystem_bytes(self):
+        # Same number of characters as /srv/studio, but a larger byte count.
+        run = Path("/srv/studié/so-01234567")
+        accounts = {
+            "brave": (SimpleNamespace(pw_uid=1000),),
+            "firefox": (SimpleNamespace(pw_uid=4294967294),),
+        }
+        guest._require_conversion_placement(Path("/s/so-01234567"), accounts)
+        for browser in ("brave", "firefox"):
+            with self.subTest(browser=browser):
+                other = "firefox" if browser == "brave" else "brave"
+                check = {
+                    browser: accounts["firefox"],
+                    other: accounts["brave"],
+                }
+                with self.assertRaisesRegex(
+                    guest._ConversionSocketTooLong, "controller socket.*too long"
+                ):
+                    guest._require_conversion_placement(run, check)
 
     def test_conversion_store_is_fresh_then_current_boot_without_identity_change(self):
         boot = workers._read_boot_id()
