@@ -317,6 +317,27 @@ class InstalledStudioTests(unittest.TestCase):
                 )
             start.assert_not_called()
 
+    def test_only_full_workspace_mode_requests_the_pre_spawn_terminal_review(self):
+        selected = "ses_fixture"
+        for mode in studio.browser.Mode:
+            with self.subTest(mode=mode):
+                scope = SimpleNamespace(
+                    start_prepared_native=Mock(return_value=None),
+                    launch_prepared_native=Mock(),
+                )
+                generation = object()
+                result = studio._run_prepared(
+                    scope, selected, None, generation, mode=mode
+                )
+                self.assertIs(result.step, studio.Step.NATIVE_START_UNVERIFIED)
+                arguments = scope.start_prepared_native.call_args.kwargs
+                self.assertIs(arguments["generation"], generation)
+                if mode is studio.browser.Mode.REVIEWED_WORKSPACE_2_4_1:
+                    self.assertEqual(arguments["terminal_root"], selected)
+                else:
+                    self.assertNotIn("terminal_root", arguments)
+                scope.launch_prepared_native.assert_not_called()
+
     def test_partial_or_uncertain_handoff_never_reaches_a_later_effect(self):
         release = studio.retained.Release(studio.DrainReview.VERIFIED, "released")
         for interrupted, failure, step in (

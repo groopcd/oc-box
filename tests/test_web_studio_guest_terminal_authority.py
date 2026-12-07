@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import ctypes
 import errno
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import sys
 import tempfile
 from time import monotonic
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from oc_box import web_studio_guest_terminal_authority as authority
@@ -229,6 +231,171 @@ def _kernel_fixture():
 
 
 class TerminalAuthorityTests(unittest.TestCase):
+    def test_engine_uid_view_rechecks_same_host_pinned_init_bytes(self):
+        binary = Path("/bin/cat").resolve()
+        info = binary.stat()
+        if info.st_uid != 0:
+            self.skipTest("requires a synthetic root-owned ELF")
+        approved = authority.passive.CatatonitInit(
+            authority.passive._init_stamp(info), sha256(binary.read_bytes()).hexdigest()
+        )
+        with (
+            subprocess.Popen((binary,), stdin=subprocess.PIPE) as process,
+            ExitStack() as resources,
+        ):
+            pid = process.pid
+            pidfd = os.pidfd_open(pid)
+            resources.callback(os.close, pidfd)
+            mapped = SimpleNamespace(
+                **{
+                    name: getattr(info, name)
+                    for name in (
+                        "st_dev",
+                        "st_ino",
+                        "st_mode",
+                        "st_size",
+                        "st_mtime_ns",
+                        "st_ctime_ns",
+                    )
+                },
+                st_uid=65534,
+            )
+            actual = os.fstat
+
+            def stat_view(fd):
+                row = actual(fd)
+                return mapped if os.path.samestat(row, info) else row
+
+            def read_proc(_directory, name):
+                return (
+                    f"NSpid:\t{pid}\t1\n".encode()
+                    if name == "status"
+                    else authority.passive._INIT
+                )
+
+            try:
+                with (
+                    patch.object(authority.os, "fstat", side_effect=stat_view),
+                    patch.object(authority.os, "stat", return_value=mapped),
+                    patch.object(
+                        authority.passive, "_read_proc", side_effect=read_proc
+                    ),
+                    patch.object(authority.passive, "_catatonit_signalfd"),
+                    patch.object(
+                        authority.passive, "_catatonit_mask", return_value=True
+                    ),
+                ):
+                    init = authority._MappedInit(
+                        resources, pid, pidfd, approved, monotonic() + 4
+                    )
+                    init.current(deadline=monotonic() + 4)
+                    wrong = authority.passive.CatatonitInit(approved.identity, "a" * 64)
+                    with self.assertRaises(authority.TerminalAuthorityError):
+                        authority._MappedInit(
+                            resources, pid, pidfd, wrong, monotonic() + 4
+                        )
+            finally:
+                process.stdin.close()
+
+    def test_mount_clone_keeps_backing_and_refuses_propagation(self):
+        identities = ((10, 11, 12), (20, 21, 22))
+        mounts = authority.linux._mounts
+        valid = b"8 3 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+        with (
+            patch.object(authority, "_same", side_effect=lambda a, b: b - a == 10),
+            patch.object(authority.prepared, "_mount", side_effect=lambda fd: fd),
+        ):
+            authority._guarded_mounts(*identities, mounts(valid))
+            for flag in (b"shared:9", b"master:9", b"propagate_from:9"):
+                changed = valid.replace(b" - ", b" " + flag + b" - ")
+                with (
+                    self.subTest(flag=flag),
+                    self.assertRaises(authority.TerminalAuthorityError),
+                ):
+                    authority._guarded_mounts(*identities, mounts(changed))
+            with self.assertRaises(authority.TerminalAuthorityError):
+                authority._guarded_mounts(identities[0], (20, 21, 23), mounts(valid))
+
+    def test_procfs_readback_refuses_ancestor_aliases_and_unexpected_subtrees(self):
+        root = b"8 3 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+        masked = b"9 8 0:4 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw\n"
+        mounts = authority.linux._mounts
+        self.assertEqual(authority._proc_mounts(mounts(root + masked)), 8)
+        for raw in (
+            root.replace(b"/ /proc", b"/1 /proc"),
+            root.replace(b",noexec", b""),
+            root + masked.replace(b"/proc/sys", b"/mnt/proc-alias"),
+            root + masked.replace(b"/sys ", b"/1/environ "),
+            root + masked.replace(b"0:4", b"0:7"),
+            root + masked.replace(b" ro,", b" rw,"),
+            root + b"9 8 0:7 / /proc rw,nosuid,nodev,noexec - proc proc rw\n",
+            root + b"9 8 0:7 / /proc/1/ns ro - tmpfs tmpfs ro\n",
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                authority._proc_mounts(mounts(raw))
+
+    def test_process_namespace_not_a_pathname_or_numeric_pid(self):
+        with ExitStack() as resources:
+            root = authority._open(resources, "/", authority._DIR)
+            process = authority._open(resources, "/proc/self", os.O_DIRECTORY)
+            own = _ns(resources, "self", "pid")
+            table = authority._mount_table(process)
+            proc = authority._private_proc(resources, root, own, table)
+            authority._excludes_pid(proc, os.getpid(), own)
+            net = _ns(resources, "self", "net")
+            with self.assertRaises(authority.TerminalAuthorityError):
+                authority._private_proc(resources, root, net, table)
+            with self.assertRaises(authority.TerminalAuthorityError):
+                authority._excludes_pid(proc, os.getpid(), net)
+
+    def test_pidfd_readback_rejects_a_different_live_direct_child(self):
+        with (
+            subprocess.Popen(("/bin/cat",), stdin=subprocess.PIPE) as first,
+            subprocess.Popen(("/bin/cat",), stdin=subprocess.PIPE) as second,
+            ExitStack() as resources,
+        ):
+            child = object.__new__(authority._SiblingPlacement)
+            child._live = True
+            child._watch = select.poll()
+            child._owner = os.getpid(), authority.current_thread()
+            child._pid = first.pid
+            child._pidfd = os.pidfd_open(second.pid)
+            resources.callback(os.close, child._pidfd)
+            child._watch.register(child._pidfd, select.POLLIN)
+            try:
+                with self.assertRaises(authority.TerminalAuthorityError):
+                    child._child_current()
+                child._pid = second.pid
+                child._child_current()
+            finally:
+                first.stdin.close()
+                second.stdin.close()
+
+    def test_cgroup_readback_proves_both_exact_members_and_refuses_other_files(self):
+        with tempfile.TemporaryDirectory() as work, ExitStack() as resources:
+            root = Path(work)
+            directory = authority._open(resources, root, authority._DIR)
+            procs = root / "cgroup.procs"
+            for raw in (
+                b"21\n123\n245\n",
+                b"21\n123\n",
+                b"21\n123\n245",
+                b"21\n\n245\n",
+            ):
+                procs.write_bytes(raw)
+                if raw == b"21\n123\n245\n":
+                    authority._require_cgroup_members(directory, (123, 245))
+                else:
+                    with (
+                        self.subTest(raw=raw),
+                        self.assertRaises(authority.TerminalAuthorityError),
+                    ):
+                        authority._require_cgroup_members(directory, (123, 245))
+            procs.rename(root / "other")
+            procs.symlink_to("other")
+            with self.assertRaises(OSError):
+                authority._require_cgroup_members(directory, (123, 245))
+
     def test_kernel_engine_entry_and_procfs_cred_exposure(self):
         tool = shutil.which("unshare")
         if tool is None:

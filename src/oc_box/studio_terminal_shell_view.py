@@ -5,6 +5,7 @@ import ctypes
 import fcntl
 from hashlib import sha256
 import os
+import re
 import stat
 import sys
 from threading import current_thread
@@ -31,6 +32,8 @@ _CLOSE_RANGE_FLAGS = (1 << 1) | (1 << 2)  # UNSHARE | CLOEXEC
 _UINT_MAX = ctypes.c_uint(-1)
 _PATH_DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _RO_FLAGS = os.ST_RDONLY | os.ST_NOSUID | os.ST_NODEV
+_SHELL_ARGV = (b"/usr/bin/bash", b"--noprofile", b"--norc", b"-i")
+_MAX_EXEC_METADATA = 64 * 1024
 
 _LIB = "usr/lib/x86_64-linux-gnu/"
 _ELF = (
@@ -322,5 +325,150 @@ def seal_shell_exec_fds():
                 and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR
             )
         _seal_extra_fds()
+    except (OSError, ValueError, OverflowError):
+        raise ShellViewError() from None
+
+
+def _executable_mappings(raw):
+    """Kernel device/inode tuples for every file-backed executable mapping."""
+    _require(0 < len(raw) <= _MAX_EXEC_METADATA and raw.endswith(b"\n"))
+    executable = set()
+    for line in raw.splitlines():
+        fields = line.split(maxsplit=5)
+        _require(len(fields) in (5, 6))
+        mode, device, inode = fields[1], fields[3], fields[4]
+        if b"x" not in mode:
+            continue
+        if fields[5:] in ([b"[vdso]"], [b"[vsyscall]"]):
+            continue
+        _require(
+            re.fullmatch(rb"[0-9a-f]+:[0-9a-f]+", device)
+            and inode.isdigit()
+            and int(inode)
+        )
+        major, minor = (int(part, 16) for part in device.split(b":"))
+        executable.add((os.makedev(major, minor), int(inode)))
+    return executable
+
+
+def _shell_file(stack, task, name, maximum):
+    fd = _open(
+        stack, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, task
+    )
+    with os.fdopen(os.dup(fd), "rb") as stream:
+        raw = stream.read(maximum + 1)
+    _require(0 < len(raw) <= maximum)
+    return raw
+
+
+def check_first_shell(shell, view, *, deadline):
+    """Check what the exact first shell consumed before accepting its BIND.
+
+    The child must already be pinned by the prepared owner's process witness.
+    The detached view must have been staged and placed before native CREATE.
+    This readback cannot make an earlier unqualified launch safe.
+    """
+    try:
+        # Runtime import keeps the source-only helper outside the unchanged
+        # prepared payload. The Terminal-specific carrier must supply it.
+        if __package__:
+            from .web_studio_guest_terminal_exit import _Process
+        else:
+            from web_studio_guest_terminal_exit import _Process
+        _require(type(shell) is _Process and type(view) is _ShellView)
+        _budget(deadline)
+        view._check_scope(deadline)
+        _check_shell_process(shell, view, deadline)
+        view._check_scope(deadline)
+    except (OSError, ValueError, OverflowError):
+        raise ShellViewError() from None
+
+
+def _check_shell_process(shell, view, deadline):
+    """Check one exact child while the caller retains the original mount view."""
+    try:
+        shell.current()
+        with ExitStack() as held:
+            path = _open(
+                held, shell._path, os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+            )
+            argv = _shell_file(held, path, "cmdline", 2048)
+            _require(argv == b"\0".join(_SHELL_ARGV) + b"\0")
+            metadata = _shell_file(held, path, "environ", 8192)
+            _require(metadata.endswith(b"\0"))
+            seen = set()
+            home = inputrc = None
+            for item in metadata[:-1].split(b"\0"):
+                name, separator, value = item.partition(b"=")
+                _require(
+                    separator
+                    and re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_]*", name)
+                    and name not in seen
+                    and not name.startswith(
+                        (b"LD_", b"BASH_ENV", b"BASH_FUNC_", b"ENV")
+                    )
+                    and name
+                    not in (
+                        b"OPENCODE_PASSWORD",
+                        b"PROMPT_COMMAND",
+                        b"SHELLOPTS",
+                        b"BASHOPTS",
+                    )
+                )
+                seen.add(name)
+                if name == b"HOME":
+                    home = value
+                if name == b"INPUTRC":
+                    inputrc = value
+            _require(
+                home == os.fsencode(view._profile._paths[1])
+                and inputrc == b"/etc/inputrc"
+            )
+            elf = tuple(
+                os.stat(name, dir_fd=view._view, follow_symlinks=False) for name in _ELF
+            )
+            _require(os.path.samestat(elf[0], shell._exe))
+            expected = {(info.st_dev, info.st_ino) for info in elf}
+            _require(len(expected) == len(_ELF))
+            maps = _shell_file(held, path, "maps", _MAX_EXEC_METADATA)
+            _require(_executable_mappings(maps) == expected)
+            cwd = _open(held, "cwd", _PATH_DIR & ~os.O_NOFOLLOW, path)
+            root = _open(held, "root", _PATH_DIR & ~os.O_NOFOLLOW, path)
+            _require(
+                os.path.samestat(os.fstat(view._profile.cwd), os.fstat(cwd))
+                and prepared._mount(cwd) == view._profile._mounts[0]
+                and os.path.samestat(os.fstat(view._root), os.fstat(root))
+                and prepared._mount(root) == view._root_mount
+            )
+            # Before attaching or accepting user input, the native shell
+            # should have only stdio (and Bash's own saved terminal fd 255).
+            descriptors = _open(held, "fd", prepared._DIR, path)
+
+            def inventory():
+                names = set()
+                with os.scandir(descriptors) as rows:
+                    for item in rows:
+                        _budget(deadline)
+                        names.add(item.name)
+                        _require(len(names) <= 4)
+                return names
+
+            names = inventory()
+            _require(names in ({"0", "1", "2"}, {"0", "1", "2", "255"}))
+            tty = os.stat("0", dir_fd=descriptors)
+            _require(stat.S_ISCHR(tty.st_mode) and tty.st_rdev != 0)
+            _require(
+                all(
+                    os.path.samestat(tty, os.stat(name, dir_fd=descriptors))
+                    for name in names
+                )
+                and re.fullmatch(
+                    r"/dev/pts/[0-9]+", os.readlink("0", dir_fd=descriptors)
+                )
+            )
+            _require(inventory() == names)
+            _require(_shell_file(held, path, "cmdline", 2048) == argv)
+        shell.current()
+        _budget(deadline)
     except (OSError, ValueError, OverflowError):
         raise ShellViewError() from None

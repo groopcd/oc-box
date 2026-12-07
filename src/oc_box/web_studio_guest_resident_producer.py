@@ -549,6 +549,7 @@ class ResidentOwnerProducer:
         boot_mounts=None,
         boot_home=None,
         native_send_review=None,
+        terminal_root=None,
         _provider_review=None,
     ):
         """Caller must retain this producer, the lock, and any supplied engine pin.
@@ -567,6 +568,14 @@ class ResidentOwnerProducer:
                     type(native_send_review) is not prepared.NativeSendReview
                     or self._proof._engine is None
                     or _provider_review is not None
+                )
+            )
+            or (
+                terminal_root is not None
+                and (
+                    type(native_send_review) is not prepared.NativeSendReview
+                    or native_send_review.root != terminal_root
+                    or not require_graceful_stop
                 )
             )
             or (
@@ -652,6 +661,15 @@ class ResidentOwnerProducer:
 
                 passive.require_graceful_init(
                     held, deadline=deadline, approved_init=approved_init
+                )
+            if terminal_root is not None:
+                # There is no qualified approved carrier yet. A proved local
+                # decline can use the unchanged carrier; any other outcome
+                # must refuse before arming or spawning the native owner.
+                carrier._review_terminal_intent(held, terminal_root, deadline=deadline)
+                _require(
+                    getattr(self._owner, "_terminal_review_declined", None)
+                    is held._scope
                 )
             # Refuse known pending work before any durable effect. The
             # exact native-spawn grant repeats this check after scope delivery.

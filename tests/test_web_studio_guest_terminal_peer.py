@@ -25,6 +25,23 @@ import sys
 
 mode = sys.argv[1]
 
+def request(stream):
+    raw = bytearray()
+    while b"\r\n\r\n" not in raw:
+        data = stream.recv(1024)
+        assert data and len(raw) < 8192
+        raw.extend(data)
+    head, payload = raw.split(b"\r\n\r\n", 1)
+    first, *headers = head.split(b"\r\n")
+    assert bytes.fromhex(sys.argv[2]) in headers
+    length = next((int(row[16:]) for row in headers if row.startswith(b"Content-Length: ")), 0)
+    while len(payload) < length:
+        data = stream.recv(length - len(payload))
+        assert data
+        payload.extend(data)
+    assert len(payload) == length
+    return first, json.loads(payload) if length else None
+
 def listen(port=0):
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -44,13 +61,7 @@ if mode == "replace":
 
 with listener, listener.accept()[0] as stream:
     stream.settimeout(3)
-    raw = bytearray()
-    while not raw.endswith(b"\r\n\r\n"):
-        data = stream.recv(1024)
-        assert data and len(raw) < 4096
-        raw.extend(data)
-    assert raw.startswith(b"GET /api/info HTTP/1.1\r\n")
-    assert bytes.fromhex(sys.argv[2]) in raw.split(b"\r\n")
+    assert request(stream) == (b"GET /api/info HTTP/1.1", None)
     print("authenticated", flush=True)
     info = {
         "version": "2.4.1",
@@ -70,7 +81,29 @@ with listener, listener.accept()[0] as stream:
     if mode == "ambiguous":
         head.append(head[-1])
     stream.sendall(b"\r\n".join(head) + b"\r\n\r\n" + body)
-    if stream.recv(1) == b"X":
+    if mode.startswith("create"):
+        method, payload = request(stream)
+        assert method == b"POST /api/experimental/session/sesFixture/terminal HTTP/1.1"
+        assert payload["cwd"] == "/fixture/project"
+        assert payload["command"] == "/usr/bin/bash"
+        assert payload["args"] == ["--noprofile", "--norc", "-i"]
+        assert payload["env"] == {}
+        print("posted", flush=True)
+        if mode in ("create", "create-surplus"):
+            payload = json.dumps({"data": {
+                "id": "ptyOriginal", "sessionID": "sesFixture",
+                "cwd": "/fixture/project", "status": "running", "pid": 123,
+            }}).encode()
+            stream.sendall(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+                b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
+            )
+            if mode == "create-surplus":
+                import time
+                time.sleep(0.05)
+                stream.sendall(b"X")
+        stream.shutdown(socket.SHUT_WR)
+    elif stream.recv(1) == b"X":
         stream.sendall(b"Y")
     assert stream.recv(1) == b""
     print("eof", flush=True)
@@ -208,4 +241,45 @@ class TerminalPeerTests(unittest.TestCase):
                             self.fail("invalid response authorized the loan")
                     self.assertEqual(self._line(child), b"authenticated\n")
                     self.assertEqual(self._line(child), b"eof\n")
+                self.assertEqual(child.wait(timeout=3), 0)
+
+    def test_create_uses_authenticated_socket_and_never_replays_after_lost_reply(self):
+        route = "/api/experimental/session/sesFixture/terminal"
+        cwd = "/fixture/project"
+        for mode in ("create", "create-lost", "create-surplus"):
+            with (
+                self.subTest(mode=mode),
+                self._child(_SERVICE, (mode, _AUTH.hex())) as child,
+                self._peer(child, int(self._line(child))) as peer,
+            ):
+                request = peer.first_terminal_requests("sesFixture", cwd)
+                for when in (
+                    lambda: request(
+                        "GET", "/api/session/sesOther", deadline=monotonic() + 3
+                    ),
+                    lambda: request("POST", route + "/read", deadline=monotonic() + 3),
+                    lambda: request(
+                        "GET",
+                        "/api/experimental/persistent-pty/ptyOther",
+                        deadline=monotonic() + 3,
+                    ),
+                ):
+                    with self.assertRaises(terminal.TerminalPeerError):
+                        when()
+                self.assertFalse(select.select([child.stdout], [], [], 0)[0])
+                if mode == "create":
+                    result = request("POST", route, deadline=monotonic() + 3)
+                    self.assertEqual(result["data"]["id"], "ptyOriginal")
+                else:
+                    with self.assertRaises(terminal.TerminalPeerError):
+                        request("POST", route, deadline=monotonic() + 3)
+                for when in (
+                    lambda: request("POST", route, deadline=monotonic() + 3),
+                    lambda: peer.first_terminal_requests("sesFixture", cwd),
+                ):
+                    with self.assertRaises(terminal.TerminalPeerError):
+                        when()
+                self.assertEqual(self._line(child), b"authenticated\n")
+                self.assertEqual(self._line(child), b"posted\n")
+                self.assertEqual(self._line(child), b"eof\n")
                 self.assertEqual(child.wait(timeout=3), 0)

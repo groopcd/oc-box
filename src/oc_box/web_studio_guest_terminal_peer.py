@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import contextmanager, ExitStack
+import json
 import os
 import re
 import select
@@ -25,6 +26,9 @@ _PEEK = os.WEXITED | os.WNOHANG | os.WNOWAIT
 _PATH = os.O_PATH | os.O_CLOEXEC
 _MAX_HEAD = 8192
 _MAX_BODY = 8192
+_PTY_ROUTE = re.compile(r"/api/experimental/persistent-pty/pty[A-Za-z0-9_-]{1,200}")
+_BASH = "/usr/bin/bash"
+_BASH_ARGS = ("--noprofile", "--norc", "-i")
 
 
 class TerminalPeerError(ValueError):
@@ -56,7 +60,7 @@ def _socket_pin(resources, selected):
     return info
 
 
-def _info_reply(stream, deadline):
+def _http_json(stream, deadline, limit, *, keep_alive=False):
     def receive(size):
         stream.settimeout(_budget(deadline))
         data = stream.recv(size)
@@ -76,15 +80,23 @@ def _info_reply(stream, deadline):
     _require(
         head.startswith(b"HTTP/1.1 ")
         and status == 200
-        and headers.get("connection") == ["keep-alive"]
+        and (
+            headers.get("connection") == ["keep-alive"]
+            if keep_alive
+            else headers.get("connection", []) in ([], ["close"], ["keep-alive"])
+        )
         and len(lengths) == 1
         and re.fullmatch(r"[1-9][0-9]{0,3}", lengths[0]) is not None
-        and (length := int(lengths[0])) <= _MAX_BODY
+        and (length := int(lengths[0])) <= limit
     )
     body = pending[split:]
     _require(len(body) <= length)
     while len(body) < length:
         body.extend(receive(length - len(body)))
+    if not keep_alive:
+        stream.settimeout(_budget(deadline))
+        _require(stream.recv(1) == b"")
+        _budget(deadline)
     return wire._json_reply((status, headers, bytes(body)))
 
 
@@ -111,6 +123,7 @@ class _OriginalTerminalPeer:
         self._proc = f"/proc/{identity.pid}"
         self._live = True
         self._borrowing = False
+        self._creation_lane_taken = self._create_attempted = False
         # Retain the original executable and network namespace without ever
         # entering a namespace or selecting a destination from a request.
         self._executable = os.dup(executable)
@@ -124,11 +137,12 @@ class _OriginalTerminalPeer:
         self._check_socket(self._listener, deadline)
         self._check_child(deadline)
         auth = base64.b64encode(("opencode:" + password).encode("ascii"))
+        self._auth = b"Basic " + auth
         self._probe = (
             duplex._INFO_REQUEST_LINE
             + f"Host: {authority}\r\n".encode("ascii")
-            + b"Authorization: Basic "
-            + auth
+            + b"Authorization: "
+            + self._auth
             + b"\r\nAccept: application/json\r\nAccept-Encoding: identity"
             + b"\r\nConnection: keep-alive\r\n\r\n"
         )
@@ -184,7 +198,9 @@ class _OriginalTerminalPeer:
         stream.settimeout(_budget(deadline))
         stream.sendall(self._probe[int(primed) :])
         info = startup.named_native_info(
-            _info_reply(stream, deadline), self._identity.version, self._identity.url
+            _http_json(stream, deadline, _MAX_BODY, keep_alive=True),
+            self._identity.version,
+            self._identity.url,
         )
         pending = select.poll()
         pending.register(stream, select.POLLIN)
@@ -213,10 +229,137 @@ class _OriginalTerminalPeer:
                 yield stream
             except BaseException:
                 self._live = False
-                self._probe = None
+                self._probe = self._auth = None
                 raise
             finally:
                 self._borrowing = False
+
+    def first_terminal_requests(self, root, cwd):
+        """Use only same-connection authentication for the fixed CREATE lane.
+
+        The caller must first establish continuous creator exclusion. This
+        helper bounds the wire and spends the mutation attempt before its
+        first connection; it cannot certify absence of other creators.
+        """
+        _require(type(root) is str and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", root))
+        _require(
+            type(cwd) is str
+            and cwd.startswith("/")
+            and len(cwd) <= 4096
+            and all(part not in ("", ".", "..") for part in cwd[1:].split("/"))
+            and not any(ord(char) < 32 or ord(char) == 127 for char in cwd)
+        )
+        _require(
+            self._live
+            and self._caller == (os.getpid(), current_thread())
+            and not self._creation_lane_taken
+        )
+        self._creation_lane_taken = True
+        session = f"/api/session/{root}"
+        create = f"/api/experimental/session/{root}/terminal"
+        reads = frozenset(
+            {
+                "/api/info",
+                "/api/session/active",
+                "/api/experimental/job",
+                session,
+                session + "/inbox",
+                create,
+                create + "/read",
+            }
+        )
+        created = None
+
+        def request(method, path, *, deadline, max_body=_MAX_BODY):
+            nonlocal created
+            _require(
+                self._live
+                and self._caller == (os.getpid(), current_thread())
+                and type(method) is str
+                and type(path) is str
+                and type(max_body) is int
+                and 0 < max_body <= _MAX_BODY
+            )
+            if method == "POST":
+                _require(path == create and not self._create_attempted)
+                self._create_attempted = True
+                # Use the placed shell view and bypass native shell lookup.
+                data = {
+                    "command": _BASH,
+                    "args": _BASH_ARGS,
+                    "cwd": cwd,
+                    "title": "Terminal",
+                    "env": {},
+                    "size": {"cols": 80, "rows": 24},
+                }
+            else:
+                _require(
+                    method == "GET"
+                    and (path in reads or (created is not None and path == created))
+                )
+                data = None
+            result = self._request(method, path, data, deadline, max_body)
+            if method == "POST":
+                row = result.get("data")
+                _require(
+                    result.keys() == {"data"}
+                    and type(row) is dict
+                    and row.get("sessionID") == root
+                    and row.get("cwd") == cwd
+                    and row.get("status") == "running"
+                    and type(pid := row.get("pid")) is int
+                    and 1 < pid <= 2**31 - 1
+                    and type(pty_id := row.get("id")) is str
+                )
+                detail = "/api/experimental/persistent-pty/" + pty_id
+                _require(_PTY_ROUTE.fullmatch(detail))
+                created = detail
+            return result
+
+        return request
+
+    def _request(self, method, path, data, deadline, limit):
+        try:
+            body = (
+                None
+                if data is None
+                else json.dumps(
+                    data, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+                ).encode("ascii")
+            )
+            _require(body is None or len(body) <= _MAX_BODY)
+            with self.connect(deadline=deadline) as stream:
+                header = (
+                    (
+                        f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{self._port}\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Accept-Encoding: identity\r\nConnection: close\r\n"
+                    ).encode("ascii")
+                    + b"Authorization: "
+                    + self._auth
+                    + b"\r\n"
+                )
+                packet = header + b"\r\n"
+                if body is not None:
+                    packet = (
+                        header
+                        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                        + body
+                    )
+                stream.settimeout(_budget(deadline))
+                stream.sendall(packet)
+                value = _http_json(stream, deadline, limit)
+                self._check_child(deadline)
+                self._check_socket(self._listener, deadline)
+                return value
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+        ):
+            raise TerminalPeerError() from None
 
 
 @contextmanager
@@ -241,4 +384,4 @@ def pin_original_peer(child, identity, executable, password, *, deadline):
             yield peer
         finally:
             peer._live = False
-            peer._probe = None
+            peer._probe = peer._auth = None

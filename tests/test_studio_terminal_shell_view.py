@@ -16,6 +16,7 @@ import sys
 import tempfile
 import termios
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -109,7 +110,7 @@ def _seal_on_pty(control):
     assert not os.get_inheritable(control)
 
 
-def _shell(root):
+def _shell(root, staged):
     master, slave = os.openpty()
     inherited, unused = socket.socketpair()
     with inherited, unused:
@@ -166,6 +167,27 @@ def _shell(root):
                         not os.path.samestat(item.stat(), inode)
                         for item in (proc / "fd").iterdir()
                     )
+                    # The test supervises a chrooted synthetic PTY from
+                    # outside that chroot. Run the exact process readback;
+                    # production also requires the supervisor's root view.
+                    from oc_box.web_studio_guest_terminal_exit import _Process
+
+                    previous = staged._root, staged._root_mount, staged._profile
+                    with ExitStack() as held:
+                        shell = _Process(held, child.pid)
+                        root_fd = view._open(held, root, view._PATH_DIR)
+                        staged._root = root_fd
+                        staged._root_mount = prepared._mount(root_fd)
+                        original = staged._profile
+                        staged._profile = SimpleNamespace(
+                            cwd=original.cwd,
+                            _mounts=original._mounts,
+                            _paths=("/project", "/home"),
+                        )
+                        try:
+                            view._check_shell_process(shell, staged, monotonic() + 4)
+                        finally:
+                            staged._root, staged._root_mount, staged._profile = previous
                     os.write(master, b"line\n")
                     assert child.wait(timeout=5) == 0
                 finally:
@@ -211,7 +233,7 @@ def _root_view(call, guest, contents, *, stock):
                         ("ses_fixture",)
                     ]
                 if stock:
-                    _shell(guest)
+                    _shell(guest, staged)
             # An alias of the same directory on another mount is not the
             # adopted home, even though it has identical data and inode.
             with ExitStack() as changed:
@@ -284,6 +306,26 @@ def _placement(root, artifacts):
 
 
 class StudioShellViewTests(unittest.TestCase):
+    def test_first_exec_mappings_reject_anonymous_or_unexpected_kernel_regions(self):
+        raw = (
+            b"01000-02000 r-xp 00000000 00:2a 41 /usr/bin/bash\n"
+            b"03000-04000 r--p 00000000 00:2a 42 /non-executable\n"
+            b"05000-06000 r-xp 00000000 00:2a 43 /usr/lib/loader\n"
+            b"07000-08000 r-xp 00000000 00:00 0 [vdso]\n"
+        )
+        self.assertEqual(
+            view._executable_mappings(raw),
+            {(os.makedev(0, 42), 41), (os.makedev(0, 42), 43)},
+        )
+        for data in (
+            raw[:-1],
+            raw.replace(b"[vdso]", b"[stack]"),
+            raw.replace(b"00:2a 43", b"00:2a 0"),
+            raw.replace(b"00:2a 43", b"?? 43"),
+        ):
+            with self.subTest(data=data), self.assertRaises(view.ShellViewError):
+                view._executable_mappings(data)
+
     def test_kernel_mounts_are_readonly_and_preserve_original_mounted_inputs(self):
         tool = shutil.which("unshare")
         if tool is None:
