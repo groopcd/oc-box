@@ -1,4 +1,4 @@
-"""Offline tests of the unserved Bash ELF custody prerequisite."""
+"""Offline tests of the unserved Terminal ELF custody prerequisite."""
 
 from contextlib import ExitStack, contextmanager
 import errno
@@ -148,6 +148,38 @@ class FirstExecTests(unittest.TestCase):
                 ):
                     with first_exec.pin_bash_elfs(candidate, deadline=deadline):
                         self.fail("accepted an unbounded or incomplete review")
+
+    def test_shared_inventory_authenticates_each_added_library_and_program(self):
+        extra = (b"pthread", b"dl", b"math", b"rt", b"util", b"native", b"daemon")
+        modes = (0o400,) * 5 + (0o500,) * 2
+        inventory = tuple(
+            (len(raw), mode, sha256(raw).hexdigest())
+            for raw, mode in zip(extra, modes, strict=True)
+        )
+        with (
+            self.fixture() as (held, _, common),
+            patch.object(first_exec, "_SHARED_LIBRARIES", inventory[:5]),
+            patch.object(first_exec, "_SHARED_PROGRAMS", inventory[5:]),
+        ):
+            descriptors = [
+                self._sealed_source(held, raw, mode)[1]
+                for raw, mode in zip(extra, modes, strict=True)
+            ]
+            sources = first_exec.SharedELFFds(*common, *descriptors)
+            deadline = monotonic() + 5
+            with first_exec.pin_shared_elfs(sources, deadline=deadline) as proof:
+                pins = proof.recheck(deadline=deadline)
+                self.assertTrue(
+                    os.path.samestat(os.fstat(sources.daemon), os.fstat(pins.daemon))
+                )
+            for role, raw, mode in zip(sources._fields[4:], extra, modes, strict=True):
+                with self.subTest(role=role):
+                    other = self._sealed_source(held, raw.upper(), mode)[1]
+                    with self.assertRaises(first_exec.FirstExecArtifactError):
+                        with first_exec.pin_shared_elfs(
+                            sources._replace(**{role: other}), deadline=deadline
+                        ):
+                            self.fail("accepted substituted shared ELF")
 
 
 if __name__ == "__main__":
