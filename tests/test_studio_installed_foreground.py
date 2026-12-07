@@ -73,7 +73,7 @@ def synthetic_scope(entry, parent):
 
 def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
                       *, frame=None, loans=None, case_plan=b"", archive_browser=None,
-                      archive_wire=None):
+                      archive_wire=None, archive_operation=None):
     entry = fixture("exercise_code.py")
     handoff = synthetic_scope(entry, parent)
     _, launcher_sha = (batch / "pins").read_text().split()
@@ -96,6 +96,9 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
                 assert not stock_send and not case_plan and loans is None
                 assert os.environ == stock_environment(handoff.runner, batch, browser=wanted)
                 assert not os.get_inheritable(archive_wire.fileno())
+                assert archive_operation == (
+                    "workspace-restore" if mode.startswith("archive-stock-restore") else "workspace-backup"
+                )
             return handoff, None
         scope["admit_exercise"] = admit
         scope["__file__"] = str(batch / "inputs/exercise.py")
@@ -109,6 +112,7 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
                 parent, command, exercise_sha, runner_sha, receipt_sha,
                 frame=frame, loans=loans, case_plan=case_plan,
                 archive_browser=archive_browser, archive_wire=archive_wire,
+                archive_operation=archive_operation,
             )
         except SystemExit as status:
             if mode == "archive-stock-nonzero" and status.code == 0:
@@ -399,7 +403,11 @@ def parent():
             (batch / "archive-mode").write_text(mode)
         with entry.fixture_modules(handoff) if browser is not None else nullcontext() as load:
             try:
-                held = entry.InstalledForeground(handoff, workspace, root, archive_browser=browser)
+                held = entry.InstalledForeground(
+                    handoff, workspace, root, archive_browser=browser, archive_operation=(
+                        "workspace-restore" if mode.startswith("archive-stock-restore") else "workspace-backup"
+                    ),
+                )
             except ValueError:
                 assert mode == "archive-stock-wrong-registry"
                 print(1)
@@ -467,6 +475,7 @@ def parent():
                 elif mode.startswith("archive-invalid-"):
                     suffix = {
                         "code": b"X", "extra": b"BB", "loan": b"B", "replay": b"B",
+                        "operation": b"BS",
                     }[mode.rsplit("-", 1)[1]]
                     packet = b"OSFA" + permit[4:] + suffix
                     if mode == "archive-invalid-loan":
@@ -498,13 +507,13 @@ def archive_parent(foreground, archive, mode):
         assert result.collect(deadline=deadline) is True
     except archive.ArchiveForegroundUnverified as refusal:
         assert str(refusal) == "installed-archive-foreground-unverified"
-        assert mode not in ("archive-stock-brave", "archive-stock-firefox")
+        assert mode not in ("archive-stock-brave", "archive-stock-firefox", "archive-stock-restore")
         if mode != "archive-stock-reaped":
             code = foreground.reap_archive(deadline=deadline)
             assert code == (7 if mode == "archive-stock-nonzero" else 0)
         print("refused")
     else:
-        assert mode in ("archive-stock-brave", "archive-stock-firefox")
+        assert mode in ("archive-stock-brave", "archive-stock-firefox", "archive-stock-restore")
         assert foreground.process.returncode == result.held.exit_code == 0
         print("verified")
     try:
@@ -577,7 +586,7 @@ ArchiveReceiverRetirement = S(VERIFIED=object(), UNCONFIRMED=object())
 browser = S(Outcome=S(CLOSED=object()))
 operations = S(
     Status=Status, State=S(COMPLETED=object(), FAILED=object()),
-    Operation=S(WORKSPACE_BACKUP=object(), SESSION_BACKUP=object()),
+    Operation=S(WORKSPACE_BACKUP=object(), WORKSPACE_RESTORE=object(), SESSION_BACKUP=object()),
     LocalResult=LocalResult,
 )
 actions = S(_ResidentArchiveHandoff=Handoff, _ArchiveResultAudience=Audience)
@@ -597,10 +606,12 @@ def exercise_console():
     mode = (Path.cwd() / "archive-mode").read_text()
     op = operations.Operation
     action = op.SESSION_BACKUP if mode == "archive-stock-other-operation" else op.WORKSPACE_BACKUP
+    if mode in ("archive-stock-restore", "archive-stock-backup-with-restore-result"):
+        action = op.WORKSPACE_RESTORE
     workspace_action = Status(
         state=operations.State.FAILED if mode == "archive-stock-writer" else operations.State.COMPLETED,
     )
-    launch = S(_workspace_only=True, _archive_receiver=Receiver())
+    launch = S(_workspace_only=True, _archive_receiver=Receiver(), _terminal_binding=None)
     launch._workspace_handoff = Handoff(
         audience=Audience(operation=action),
         result=LocalResult(outcome=workspace_action, _entry=S(operation=action)),
@@ -971,10 +982,20 @@ class InstalledForegroundTests(unittest.TestCase):
                 )
 
     def test_invalid_archive_permit_never_loads_the_child(self):
-        for reason in ("code", "extra", "loan", "replay"):
+        for reason in ("code", "extra", "loan", "replay", "operation"):
             with self.subTest(reason=reason):
                 self.assertEqual(
                     self.run_process(f"archive-invalid-{reason}"), (b"1\n", False)
+                )
+
+    def test_restore_foreground_rejects_backup_or_unrequested_restore_result(self):
+        self.assertEqual(
+            self.run_process("archive-stock-restore"), (b"verified\n", True)
+        )
+        for reason in ("restore-with-backup-result", "backup-with-restore-result"):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    self.run_process(f"archive-stock-{reason}"), (b"refused\n", True)
                 )
 
     def test_bad_role_descriptors_refuse_before_loading_child_code(self):
