@@ -886,6 +886,42 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                 )
                 core.assert_not_called()
 
+    def test_check_turn_stays_bound_to_original_view_before_and_after_click(self):
+        button = _ref("check_original_turn")
+        valid = stock_window._original_session_url(_MANAGER_URL, _ORIGIN, _ROOT)
+        for phase in (True, False):
+            with self.subTest(enabled=phase), self.fixture(return_to_chat=True) as ax:
+                ax.children[_CHOICE].append(button)
+                ax.roles[button] = "push button"
+                ax.markup[button] = {"tag": "button", "id": "studio-check-turn"}
+                ax.states[button] = ax.shown | (ax.enabled if phase else 0)
+                name = ax.read.name.side_effect
+                ax.read.name.side_effect = lambda node: (
+                    "Check turn" if node == button else name(node)
+                )
+                ax.read.at_point.return_value = button
+                self.assertEqual(
+                    actor._view_hit(
+                        ax.tab._manager,
+                        actor._ViewButton.CHECK_ORIGINAL,
+                        _TARGET,
+                        _due(),
+                        enabled=phase,
+                        original_url=valid,
+                    )[-1],
+                    button,
+                )
+                with self.assertRaises(stock_window.WindowUnverified):
+                    actor._view_hit(
+                        ax.tab._manager,
+                        actor._ViewButton.CHECK_ORIGINAL,
+                        _TARGET,
+                        _due(),
+                        enabled=phase,
+                        original_url=valid.replace(_ROOT, "sesOther"),
+                    )
+                self.assertFalse(ax.server.writes)
+
     def test_panel_choice_is_the_exact_unique_button_in_the_approved_navigation(self):
         panel = actor.manager_panel_navigation.Panel.BACKUPS
         routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
