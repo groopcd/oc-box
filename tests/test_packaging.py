@@ -223,7 +223,18 @@ class PackagingTests(unittest.TestCase):
                 for directory in ("src", "tests", "tools", "docs")
                 for path in (APP / directory).rglob("*")
                 if path.suffix
-                in (".py", ".js", ".tsx", ".mjs", ".md", ".1", ".texi", ".info")
+                in (
+                    ".py",
+                    ".js",
+                    ".tsx",
+                    ".mjs",
+                    ".md",
+                    ".1",
+                    ".texi",
+                    ".info",
+                    ".c",
+                    ".h",
+                )
             ),
         }
         cases = (
