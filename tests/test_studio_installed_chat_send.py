@@ -77,6 +77,7 @@ class InstalledChatSendTests(unittest.TestCase):
         case._owner = os.getpid(), current_thread()
         case._browser, case._deadline = browser_name, monotonic() + 8
         case._phase = "primary" if role == "primary" else "delivered"
+        case._manager_urls = {role: _URL}
         scope = controls.release_scope(
             "a" * 40, "b" * 64, "c" * 32, "sesSynthetic", "d" * 64
         )
