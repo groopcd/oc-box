@@ -55,6 +55,7 @@ _WAIT = os.WEXITED | os.WNOHANG
 _MAX_SECONDS = 4 * 60 * 60
 _CANCEL_SECONDS = 240
 _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+_ORIGINAL_CAPTURE_SLOT = "original-capture-fd-v1"
 
 
 class CaseWorkerRefused(ValueError):
@@ -361,14 +362,107 @@ def _read_result(process, sock, case, deadline, *, maximum=_LIMIT):
         os.close(pidfd)
 
 
+class OriginalCaptureLoan:
+    """One private descent of the root-created Original capture receiver."""
+
+    def __init__(self, fd, case, supervisor_pid):
+        _require(
+            case in _BROWSERS
+            and type(fd) is int
+            and fd >= 3
+            and not os.get_inheritable(fd)
+            and 1 < supervisor_pid < 2**31
+            and current_thread() is main_thread(),
+            "case-capture-loan-unverified",
+        )
+        self._owner = os.getpid()
+        self._case, self._supervisor = case, supervisor_pid
+        wire = socket.socket(fileno=fd)
+        try:
+            _require(
+                wire.family == socket.AF_UNIX
+                and wire.type == socket.SOCK_SEQPACKET
+                and wire.getsockname() == wire.getpeername() == ""
+                and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+                and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CRED.size)
+                == _CRED.pack(supervisor_pid, 0, 0),
+                "case-capture-loan-unverified",
+            )
+        finally:
+            # Validate the inherited object without consuming its root packet
+            # or taking a second copy of the receiver.
+            wire.detach()
+        self._fd = fd
+        self._stamp = os.fstat(fd)
+
+    def _check(self, case):
+        _require(
+            self._owner == os.getpid()
+            and current_thread() is main_thread()
+            and case == self._case
+            and self._fd is not None
+            and not os.get_inheritable(self._fd)
+            and os.path.samestat(os.fstat(self._fd), self._stamp),
+            "case-capture-loan-unverified",
+        )
+        return self._fd
+
+    def _take(self, case):
+        fd = self._check(case)
+        self._fd = None
+        return fd
+
+    def _close(self):
+        if self._fd is not None:
+            fd, self._fd = self._fd, None
+            os.close(fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._close()
+
+
+def _adopt_capture(words, result_fd, *, root_parent=False):
+    """Immediately set CLOEXEC on the separate private exec slot."""
+    _require(words and words[0] in _ORDER, "case-capture-loan-unverified")
+    if words[0] not in _BROWSERS:
+        _require(_ORIGINAL_CAPTURE_SLOT not in words, "case-capture-loan-unverified")
+        return words, None, None
+    _require(
+        len(words) >= 16
+        and words[-3] == _ORIGINAL_CAPTURE_SLOT
+        and words.count(_ORIGINAL_CAPTURE_SLOT) == 1
+        and all(re.fullmatch(r"[1-9][0-9]{0,9}", word) for word in words[-2:]),
+        "case-capture-loan-unverified",
+    )
+    fd, supervisor = map(int, words[-2:])
+    _require(
+        3 <= fd < 2**31
+        and 1 < supervisor < 2**31
+        and fd != result_fd
+        and os.get_inheritable(fd)
+        and not os.path.samestat(os.fstat(fd), os.fstat(result_fd))
+        and (not root_parent or supervisor == os.getppid()),
+        "case-capture-loan-unverified",
+    )
+    os.set_inheritable(fd, False)
+    return words[:-3], fd, supervisor
+
+
 class DirectCaseChild:
     """Exclusive custody of one Popen child, including an interrupted launch."""
 
-    def __init__(self, argv, *, cwd, env, credentials=None):
+    def __init__(self, argv, *, cwd, env, credentials=None, original_capture=None):
         self._argv, self._cwd, self._env = argv, cwd, env
         self._credentials = {} if credentials is None else credentials
         self._child = None
         self._interrupted = False
+        _require(
+            original_capture is None or type(original_capture) is OriginalCaptureLoan
+        )
+        self._capture = original_capture
 
     def spawn(self, case, fd, deadline):
         _require(
@@ -376,6 +470,14 @@ class DirectCaseChild:
             and self._child is None
             and _remaining(deadline)
             and not os.get_inheritable(fd)
+        )
+        capture = None if self._capture is None else self._capture._check(case.name)
+        _require(
+            capture is None
+            or (
+                capture != fd and not os.path.samestat(os.fstat(capture), os.fstat(fd))
+            ),
+            "case-capture-loan-unverified",
         )
 
         def interrupt(*_):
@@ -385,19 +487,36 @@ class DirectCaseChild:
         # Do not set a signal mask that an exec'd worker could inherit.
         previous = signal.signal(signal.SIGINT, interrupt)
         try:
+            argv = self._argv(case, fd, deadline)
+            descriptors = (fd,)
+            if capture is not None:
+                capture = self._capture._take(case.name)
+                descriptors += (capture,)
+                # Appended after all reviewed case words. This is a slot in
+                # the internal exec protocol, never a user flag or authority.
+                argv = [
+                    *argv,
+                    _ORIGINAL_CAPTURE_SLOT,
+                    str(capture),
+                    str(self._capture._supervisor),
+                ]
             self._child = Popen(
-                self._argv(case, fd, deadline),
+                argv,
                 cwd=self._cwd,
                 env=self._env,
                 stdin=DEVNULL,
                 stdout=DEVNULL,
                 stderr=DEVNULL,
                 start_new_session=True,
-                pass_fds=(fd,),
+                pass_fds=descriptors,
                 **self._credentials,
             )
         finally:
-            signal.signal(signal.SIGINT, previous)
+            try:
+                if capture is not None and self._capture._fd is None:
+                    os.close(capture)
+            finally:
+                signal.signal(signal.SIGINT, previous)
         if self._interrupted:
             raise KeyboardInterrupt
         return self._child
@@ -829,17 +948,31 @@ def _worker_main(argv):
     fd = int(argv[0])
     _require(fd >= 3 and os.get_inheritable(fd))
     os.set_inheritable(fd, False)
-    runner, expected = Path(argv[1]), argv[2]
-    _require(runner.is_absolute() and runner.resolve(strict=True) == runner)
-    _require(_hex(expected))
-    with runner.open("rb") as source:
-        code = source.read(1024**2 + 1)
-    _require(0 < len(code) <= 1024**2 and sha256(code).hexdigest() == expected)
-    module = ModuleType("_studio_ordered_case_runner")
-    module.__file__ = str(runner)
-    exec(compile(code, str(runner), "exec"), module.__dict__)
+    words = argv[3:]
+    # The worker is the first Python code run after exec. Set CLOEXEC before
+    # executing or importing the separately pinned runner.
+    root_capture = _adopt_capture(words, fd, root_parent=True)
+    try:
+        runner, expected = Path(argv[1]), argv[2]
+        _require(runner.is_absolute() and runner.resolve(strict=True) == runner)
+        _require(_hex(expected))
+        with runner.open("rb") as source:
+            code = source.read(1024**2 + 1)
+        _require(0 < len(code) <= 1024**2 and sha256(code).hexdigest() == expected)
+        module = ModuleType("_studio_ordered_case_runner")
+        module.__file__ = str(runner)
+        exec(compile(code, str(runner), "exec"), module.__dict__)
+    except BaseException:
+        if root_capture[1] is not None:
+            os.close(root_capture[1])
+        raise
     return module._workspace_only_v2_child(
-        sys.modules[__name__], "worker", fd, argv[3:]
+        sys.modules[__name__],
+        "worker",
+        fd,
+        root_capture[0],
+        capture_fd=root_capture[1],
+        capture_supervisor=root_capture[2],
     )
 
 

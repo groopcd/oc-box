@@ -14,11 +14,11 @@ remains authoritative.
    private package namespace and verify each fixture module against the
    candidate blobs before import. Use the reviewed isolated interpreter
    (`-I -S -B`). No import or path from the desktop account grants authority.
-2. For the next `brave` or `firefox` case, use its independent ordered-worker
-   account, boot bytes, admission receipt digest and exact source commit.
-   The supervisor takes the already reviewed GDM session ID and Xorg display
-   from that case. Do this when that user's local session is active; a staged
-   second login or a lingering user manager does not establish it.
+2. The ordered supervisor supplies the independently verified login session
+   ID for each browser case. Immediately before the browser's direct launch,
+   the runner reads the display from that exact logind session and submits it
+   to the capture module's active, local GNOME/Xorg checks. A staged login or
+   lingering user manager does not establish an active seat.
 3. Enter `build_worker(candidate_fixture_directory, fresh_build_directory,
    candidate_fixture_hashes, role=case.name, boot=boot,
    admission_sha256=case.admission_sha256, deadline=build_deadline)`.
@@ -29,23 +29,23 @@ remains authoritative.
    the read-only binary descriptor and its measured digest. The fresh build
    directory and its parents must be root-controlled. Retain it with the
    private batch until normal disposable-guest teardown.
-4. Enter `queue_desktop(build, role=case.name, uid=case.uid, gid=case.gid,
+4. The ordered runner enters `queue_desktop(build, role=case.name, uid=case.uid, gid=case.gid,
    boot=boot, admission_sha256=case.admission_sha256,
    source_commit=source_commit, session=session, display=display,
    deadline=queue_deadline)`. It returns the receiver of a private unnamed
-   `SOCK_SEQPACKET` pair. Pass only that receiver descriptor to the exact
-   ordered case worker, then through its reviewed direct runner and exercise
-   launches using `pass_fds`. Close each intermediate copy as soon as it has
-   been loaned to its exact child. Keep it close-on-exec outside those loans,
-   never include it in an inherited descriptor sweep, and close it before
-   spawning the browser or another child. It does not replace the ordered
-   result channel. The root supervisor must remain alive for the case.
-5. Only after the ordered exercise has authenticated its existing case
-   launch, take custody of the fd with `socket.socket(fileno=capture_fd)`
-   and enter `receive_desktop(wire, role=case.name, boot=boot,
-   admission_sha256=case.admission_sha256, source_commit=source_commit,
-   source=candidate_fixture_directory, deadline=case_deadline)` inside the
-   sealed exercise import lifetime. The capture loan checks the root
+   `SOCK_SEQPACKET` pair. Only that receiver descends through the exact direct
+   worker, runner, and exercise launches, separately from the result channel.
+   Each child sets close-on-exec and each spawning parent closes its copy
+   immediately after `Popen`. Conversion cases have no capture slot. The
+   root supervisor must remain alive for the browser case.
+5. In the authenticated ordered browser exercise, call the one-shot
+   `context.take_original_capture()` inside the sealed fixture import lifetime
+   and give its socket directly to
+   `receive_desktop(wire, role=case_name, boot=context.boot,
+   admission_sha256=context.admission_sha256, source_commit=context.source_commit,
+   source=candidate_fixture_directory, deadline=case_deadline)`. Use the
+   root-controlled original candidate fixture directory, rather than the
+   exercise's staged import copies. The capture loan checks the root
    socket creator and message credentials, exact packet/EOF and fd count,
    exact role/boot/UID/GID/case/source, and independently reads back the
    stock desktop/daemon and binary pins. Close the incoming channel before
@@ -60,8 +60,17 @@ remains authoritative.
    XRes, focus, map state, document containment and the crop brackets. The
    primary case driver still owns the Send/owner-tab match; it may supply that
    exact digest as `owner_tab_sha256` to `bind` when already available. A
-   projection is single-use. TTY approval of the three exact rectangles
-   follows in the capture path and is separate from the privileged loan.
+   projection is single-use. Approval of the three exact rectangles is
+   separate from the privileged loan.
+
+The isolated exercise starts a new session with `/dev/null`. It cannot use
+the adapter's direct `/dev/tty` reviewer. A separately authenticated operator
+relay must validate a fresh display of the exact ordered `AreaReview.rects`,
+the retained stage/binding and deadline, and the two-sample, hidden-cursor
+scope. The adapter should return the original `AreaReview` object to
+`AreaCapture` only after that decision and a binding recheck. The capture
+descriptor itself provides no operator approval. Until the separate relay is
+integrated, ordered capture refuses at review.
 
 ## Host and guest requirements
 
@@ -79,8 +88,8 @@ services or infer unrestricted graph isolation from their names. The guest
 requires the stock `gcc-14` amd64 compiler, binutils/C library, libsystemd
 headers and libraries, PipeWire/SPA development packages, available
 `unix_diag`, pidfds, and permitted same-user access to the pinned process
-metadata and accepted socket fd. The operator needs a separate foreground
-controlling tty that leaves the browser focused.
+metadata and accepted socket fd. The operator relay needs a separate
+foreground controlling tty that leaves the browser focused.
 
 A stock-package match and offline checks do not demonstrate the exact live
 GDM/logind/systemd response shape, access to the activated PipeWire peer, or

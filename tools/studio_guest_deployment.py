@@ -1373,6 +1373,8 @@ def supervise(runner, argv, args):
                     shared,
                     monotonic() + runner._RUN_SECONDS,
                     oracle=oracle,
+                    capture_dir=run,
+                    capture_sessions={name: accounts[name][-1] for name in _BROWSERS},
                 )
                 phase = "live-observations"
                 result["observations"] = contract.workspace_only_v2_worker_summary(
