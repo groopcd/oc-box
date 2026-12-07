@@ -2468,10 +2468,14 @@ def admit_exercise(
         archive_browser=archive_browser,
     )
     phase("tracked-acceptance-profile")
-    source_git = runner.clean_git(
-        canonical(args.source), args.expect_commit, **git_options
-    )
-    profile = runner.source_profile(source_git, contract)
+
+    def source_git():
+        return runner.clean_git(
+            canonical(args.source), args.expect_commit, **git_options
+        )
+
+    initial_source = source_git()
+    profile = runner.source_profile(initial_source, contract)
     require(
         not (stock_send or archive_browser is not None or ordered)
         or profile == contract.WORKSPACE_ONLY_V2_PROFILE
@@ -2488,7 +2492,7 @@ def admit_exercise(
         )
     phase("frozen-source-and-wheel")
     identity = runner.source_snapshot(
-        history, source_git, args.source, args.expect_commit
+        history, initial_source, args.source, args.expect_commit
     )
     channel = "devel" if ".dev0+" in identity["version"] else "stable"
     require(
@@ -2507,7 +2511,7 @@ def admit_exercise(
         runner.read_pin(
             args.admission, maximum=runner._ADMISSION_MAX, expected=receipt_sha
         )
-        current_git = runner.clean_git(args.source, args.expect_commit, **git_options)
+        current_git = source_git()
         require(
             runner.source_snapshot(
                 history, current_git, args.source, args.expect_commit
@@ -2529,7 +2533,7 @@ def admit_exercise(
         require(recheck_inputs() == site)
         oracle, _ = runner.companion(
             args.source / runner._MANAGER_ORACLE,
-            source_git,
+            initial_source,
             args.source,
             expected=receipt["manager_oracle_sha256"],
         )
@@ -2552,6 +2556,7 @@ def admit_exercise(
         oracle=oracle,
         profile=profile,
         recheck_inputs=recheck_inputs,
+        source_git=source_git,
     ), contract
 
 

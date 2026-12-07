@@ -84,7 +84,7 @@ def _admit(handoff, browser, disk_mount):
         and not os.path.lexists(case)
     )
     runner, args = handoff.runner, handoff.args
-    git = runner.clean_git(args.source, args.expect_commit)
+    git = handoff.source_git()
     donor, _ = runner.companion(args.source / _DONOR, git, args.source)
     return case, donor
 
