@@ -695,9 +695,11 @@ PipeWire node. It checks `Stop` and `Session.Closed` on that same sender;
 a fallback disconnect leaves retirement unverified. The actual crop origin
 comes from the reviewed request, exact Mutter behavior and independently
 verified 1× geometry. Stock `Stream.Parameters` cannot attest the origin.
-The pending live consumer must independently verify the compositor's node
-and actual link, validate the packed plane before reading it, and confirm
-stream and consumer retirement before returning crop evidence.
+`pipewire_area_consumer.c` checks the fresh compositor node and actual link,
+validates the packed plane before reading it, and reports source and consumer
+retirement separately. The live fixture still needs to bind the same-seat
+connection, the pinned compositor and the operator's approved geometry, and
+join both native teardown receipts before returning crop evidence.
 
 ### Native Send witness handoff (source only)
 
