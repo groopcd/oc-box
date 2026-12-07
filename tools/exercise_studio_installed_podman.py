@@ -1094,8 +1094,8 @@ class InstalledForeground:
 
 
 @dataclass(frozen=True, slots=True)
-class ChatSendRouting:
-    """Scoped stock Xorg routing observation for one Chat slot."""
+class SendRouting:
+    """Scoped stock Xorg routing observation for one Send slot."""
 
     role: str
     owner_tab_sha256: str
@@ -1112,8 +1112,8 @@ class InstalledSendCase:
 
     The live driver keeps the staged context until both children are done and
     owns each returned PTY and exact child, including refused grants and
-    uncertain shutdown. ``route_chat_send`` drives only the current Chat slot.
-    The driver provides the independent graphical and terminal evidence.
+    uncertain shutdown. Each route drives only its assigned Send slot. The
+    driver provides the independent graphical and terminal evidence.
     ``collect_primary`` and ``collect_repeat`` return only finalized
     native/provider fields by Send slot. Each takes custody of
     the exact reap; no caller may wait on or poll those Popen objects first.
@@ -1158,6 +1158,7 @@ class InstalledSendCase:
         self._plans = {}
         self._manager_urls = {}
         self._native_origins = {}
+        self._primary_chat_tab = None
         self.primary = self.repeat = None
 
     def _owned(self):
@@ -1252,6 +1253,60 @@ class InstalledSendCase:
         draft. This returns routing digests after both witnesses retire; it
         does not attest to DOM handling, the native turn or rendered views.
         """
+        return self._route_send(
+            foreground,
+            browser,
+            tab,
+            manager_url=manager_url,
+            session=session,
+            window=window,
+            point=point,
+            devices=devices,
+            deadline=deadline,
+            original=False,
+        )
+
+    def route_original_send(
+        self,
+        foreground,
+        browser,
+        tab,
+        *,
+        manager_url,
+        session,
+        window,
+        point,
+        devices,
+        deadline,
+    ):
+        """Route one witnessed stock Send in the same primary owner and tab."""
+        return self._route_send(
+            foreground,
+            browser,
+            tab,
+            manager_url=manager_url,
+            session=session,
+            window=window,
+            point=point,
+            devices=devices,
+            deadline=deadline,
+            original=True,
+        )
+
+    def _route_send(
+        self,
+        foreground,
+        browser,
+        tab,
+        *,
+        manager_url,
+        session,
+        window,
+        point,
+        devices,
+        deadline,
+        original,
+    ):
         self._owned()
         require(
             self._handoff is _admitted_handoff
@@ -1274,10 +1329,18 @@ class InstalledSendCase:
             and plan._spent
             and plan._case_sha256 == hashlib.sha256(self._plan).hexdigest()
         )
-        attempt = plan.attempts[0]
+        slot = "primary_original_open_code" if original else role
+        if original:
+            require(
+                role == "primary"
+                and self._primary_chat_tab is not None
+                and plan.attempts[0].readback()
+                == send.SendChannelReadback(send.SendPhase.RETIRED, False)
+            )
+        attempt = plan.attempts[int(original)]
         require(
             type(attempt) is send.ParentSendAttempt
-            and attempt._wire.role == send._role(role)
+            and attempt._wire.role == send._role(slot)
             and attempt.readback()
             == send.SendChannelReadback(send.SendPhase.NEW, False)
             and type(deadline) in (float, int)
@@ -1308,22 +1371,55 @@ class InstalledSendCase:
         binding = tab._manager
         pid = browser.check_current()
         require(tab._child.pid == pid)
+        anchors = binding._anchors
+        owner_tab = _routing_digest(
+            "owner-tab",
+            plan._scope._wire(),
+            held._pid,
+            manager_url,
+            self._browser,
+            pid,
+            anchors.chrome,
+            anchors.document,
+        )
+        if original:
+            require(owner_tab == self._primary_chat_tab)
+            native_origin = self._native_origins.get(role)
+            root = self._fixture.ROOT
+            require(
+                hashlib.sha256(root.encode("ascii")).hexdigest()
+                == plan._scope.root_sha256
+                and stock._original_session_url(manager_url, native_origin, root)
+                is not None
+            )
+
+        placement = dict(
+            session=session,
+            window=window,
+            point=point,
+            devices=devices,
+            deadline=deadline,
+        )
 
         try:
             attempt.bind(held, deadline=deadline)
             attempt.wait_ready()
-            control = binding.acquire_send_control(deadline=deadline)
-            attempt.start()
-            routed = actor.route_chat_send(
-                browser,
-                binding,
-                control,
-                session=session,
-                window=window,
-                point=point,
-                devices=devices,
-                deadline=deadline,
-            )
+            if original:
+                path = tab.qualify_original_send(
+                    native_origin=native_origin,
+                    root=root,
+                    point=point,
+                    deadline=deadline,
+                )
+                control = actor._OriginalSend(tab, native_origin, root, path)
+                attempt.start()
+                routed = actor.route_original_send(browser, control, **placement)
+                control_ref = path[1][-1]
+            else:
+                control = binding.acquire_send_control(deadline=deadline)
+                attempt.start()
+                routed = actor.route_chat_send(browser, binding, control, **placement)
+                control_ref = control.button
             if not (
                 type(routed) is actor.xorg_click_trace.RoutedClick
                 and browser._binding is tab
@@ -1333,21 +1429,10 @@ class InstalledSendCase:
                 and (routed.device, routed.source) == devices
             ):
                 raise actor.ClickUnconfirmed("x11-xtest-click-unconfirmed")
-            anchors = binding._anchors
-            owner_tab = _routing_digest(
-                "owner-tab",
-                plan._scope._wire(),
-                held._pid,
-                manager_url,
-                self._browser,
-                pid,
-                anchors.chrome,
-                anchors.document,
-            )
             target = _routing_digest(
-                "chat-send",
+                "original-send" if original else "chat-send",
                 owner_tab,
-                control.button,
+                control_ref,
                 routed.target.resource_base,
                 routed.target.window,
                 routed.target.root,
@@ -1356,7 +1441,9 @@ class InstalledSendCase:
             )
             attempt.finish()
             attempt.wait_retired()
-            return ChatSendRouting(role, owner_tab, target)
+            if slot == "primary":
+                self._primary_chat_tab = owner_tab
+            return SendRouting(slot, owner_tab, target)
         except BaseException:
             attempt.cancel()
             raise

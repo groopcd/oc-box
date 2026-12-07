@@ -1,6 +1,6 @@
-"""Compose Chat Send with an inert graphical endpoint and a real Send socket."""
+"""Compose scoped Sends with inert graphical endpoints and real Send sockets."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import os
@@ -22,8 +22,12 @@ send = controls.send
 stock = actor.stock_window
 _CASE_PLAN = b"synthetic"
 _URL = f"http://manager.{'a' * 32}.localhost:8080/studio"
+_NATIVE_ORIGIN = f"http://native.{'a' * 32}.localhost:8081"
+_ROOT = "sesSynthetic"
 _DOC = (":1.2", "/org/a11y/atspi/accessible/document")
 _SEND = (":1.2", "/org/a11y/atspi/accessible/send")
+_ORIGINAL_SEND = (":1.2", "/org/a11y/atspi/accessible/original_send")
+_ORIGINAL_PATH = ((_DOC,), (_DOC, _ORIGINAL_SEND), ())
 _CONTROL = stock.SendControl(Path("/synthetic/accessibility"), "a" * 32, _DOC, _SEND)
 _TARGET = actor.delivery.Target(1024, 0x400000, 0x400002, 0x242, 14, 22)
 _PEER = """
@@ -31,30 +35,34 @@ import socket
 import sys
 from tools.studio_installed_fixture import send_coordination as send
 
-fd, role, outcome, deadline = sys.argv[1:]
-deadline = float(deadline)
-child = send.ChildSendAttempt(int(fd), role)
-wire = child._wire
+deadline = float(sys.argv[1])
 
-def expect(operation):
-    wire.expect(operation, child._parent, deadline, lambda: send._remaining(deadline))
+def serve(fd, role, outcome):
+    child = send.ChildSendAttempt(int(fd), role)
+    wire = child._wire
 
-with wire.sock:
-    if outcome == "unused":
-        expect(b"")
-    else:
-        wire.send(send._READY)
-        expect(send._START)
-        wire.send(send._ACK if outcome != "bad-ack" else send._READY)
-        if outcome in ("bad-ack", "cancelled", "wrong-target"):
-            expect(send._CANCEL)
-        else:
-            expect(send._FINISH)
+    def expect(operation):
+        wire.expect(operation, child._parent, deadline, lambda: send._remaining(deadline))
+
+    with wire.sock:
+        if outcome == "unused":
             expect(b"")
-            wire.send(send._RETIRED)
-            if outcome == "bad-retirement":
+        else:
+            wire.send(send._READY)
+            expect(send._START)
+            wire.send(send._ACK if outcome != "bad-ack" else send._READY)
+            if outcome in ("bad-ack", "cancelled", "wrong-target"):
+                expect(send._CANCEL)
+            else:
+                expect(send._FINISH)
+                expect(b"")
                 wire.send(send._RETIRED)
-            wire.sock.shutdown(socket.SHUT_WR)
+                if outcome == "bad-retirement":
+                    wire.send(send._RETIRED)
+                wire.sock.shutdown(socket.SHUT_WR)
+
+for fd, role, outcome in zip(*[iter(sys.argv[2:])] * 3, strict=True):
+    serve(fd, role, outcome)
 # Keep the exact foreground live until the test releases it separately.
 sys.stdin.buffer.read(1)
 """
@@ -66,7 +74,9 @@ sys.stdin.buffer.read(1)
 )
 class InstalledChatSendTests(unittest.TestCase):
     @contextmanager
-    def case(self, *, browser_name="brave", role="primary", outcome="clean"):
+    def case(
+        self, *, browser_name="brave", role="primary", outcome="clean", original=False
+    ):
         case = object.__new__(exercise.InstalledSendCase)
         handoff = SimpleNamespace(parent=os.getppid())
         loader = object.__new__(exercise._FixtureImports)
@@ -78,9 +88,10 @@ class InstalledChatSendTests(unittest.TestCase):
         case._browser, case._deadline = browser_name, monotonic() + 8
         case._phase = "primary" if role == "primary" else "delivered"
         case._manager_urls = {role: _URL}
-        scope = controls.release_scope(
-            "a" * 40, "b" * 64, "c" * 32, "sesSynthetic", "d" * 64
-        )
+        case._native_origins = {role: _NATIVE_ORIGIN}
+        case._fixture = SimpleNamespace(ROOT=_ROOT)
+        case._primary_chat_tab = None
+        scope = controls.release_scope("a" * 40, "b" * 64, "c" * 32, _ROOT, "d" * 64)
 
         browser = object.__new__(actor.stock_browser.StockBrowser)
         browser._browser = browser_name
@@ -114,19 +125,19 @@ class InstalledChatSendTests(unittest.TestCase):
             attempt = plan.attempts[0]
             # Subscribe only the synthetic peer. The existing foreground
             # custody suite covers the earlier sealed descriptor grant.
-            with attempt.inherit_fd() as fd:
+            with ExitStack() as loans:
+                fd = loans.enter_context(attempt.inherit_fd())
+                args = [str(fd), role, outcome]
+                fds = [fd]
+                if original:
+                    original_fd = loans.enter_context(plan.attempts[1].inherit_fd())
+                    args.extend(
+                        (str(original_fd), "primary_original_open_code", "clean")
+                    )
+                    fds.append(original_fd)
                 process = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-B",
-                        "-c",
-                        _PEER,
-                        str(fd),
-                        role,
-                        outcome,
-                        str(deadline),
-                    ],
-                    pass_fds=(fd,),
+                    [sys.executable, "-B", "-c", _PEER, str(deadline), *args],
+                    pass_fds=tuple(fds),
                     stdin=subprocess.PIPE,
                 )
             held = plan.held = send.HeldSendChild(process)
@@ -168,7 +179,7 @@ class InstalledChatSendTests(unittest.TestCase):
                 )
                 return actor.xorg_click_trace.RoutedClick(hit, (9, 11), 2, 4, 25, 26)
 
-            def action(**changes):
+            def action(*, on_original=False, **changes):
                 plan = {
                     "foreground": owner,
                     "browser": browser,
@@ -184,7 +195,12 @@ class InstalledChatSendTests(unittest.TestCase):
                     patch.object(exercise, "_admitted_handoff", handoff),
                     patch.object(exercise.sys, "meta_path", [loader]),
                 ):
-                    return case.route_chat_send(**(plan | changes))
+                    route = (
+                        case.route_original_send
+                        if on_original
+                        else case.route_chat_send
+                    )
+                    return route(**(plan | changes))
 
             try:
                 with (
@@ -248,6 +264,66 @@ class InstalledChatSendTests(unittest.TestCase):
                 read.assert_called_once()
                 click.assert_called_once()
         self.assertEqual(len(bindings), 3)
+
+    def test_original_routes_only_after_chat_on_the_same_bound_primary_tab(self):
+        with self.case(original=True) as (case, _, held, action, _, click):
+            original = case._plans["primary"].attempts[1]
+            unchanged = send.SendChannelReadback(send.SendPhase.NEW, False)
+
+            def qualify(_tab, *, native_origin, root, point, deadline):
+                self.assertEqual(original.readback().phase, send.SendPhase.READY)
+                self.assertEqual(
+                    (native_origin, root, point), (_NATIVE_ORIGIN, _ROOT, (14, 22))
+                )
+                self.assertEqual(deadline, original._deadline)
+                return _ORIGINAL_PATH
+
+            def route(browser, control, **placement):
+                self.assertEqual(original.readback().phase, send.SendPhase.ACKNOWLEDGED)
+                self.assertIs(original._child, held)
+                self.assertIs(control.tab, browser._binding)
+                self.assertEqual(control.path, _ORIGINAL_PATH)
+                self.assertEqual(placement["deadline"], original._deadline)
+                return actor.xorg_click_trace.RoutedClick(
+                    _TARGET, (9, 11), 2, 4, 25, 26
+                )
+
+            with (
+                patch.object(
+                    stock._ExistingTab,
+                    "qualify_original_send",
+                    autospec=True,
+                    side_effect=qualify,
+                ) as read,
+                patch.object(
+                    actor, "route_original_send", side_effect=route
+                ) as original_click,
+            ):
+                with self.assertRaises(ValueError):
+                    action(on_original=True)
+                self.assertEqual(original.readback(), unchanged)
+                chat = action()
+                case._primary_chat_tab = "0" * 64
+                with self.assertRaises(ValueError):
+                    action(on_original=True)
+                self.assertEqual(original.readback(), unchanged)
+                read.assert_not_called()
+                original_click.assert_not_called()
+                case._primary_chat_tab = chat.owner_tab_sha256
+
+                observed = action(on_original=True)
+                self.assertEqual(observed.role, "primary_original_open_code")
+                self.assertEqual(observed.owner_tab_sha256, chat.owner_tab_sha256)
+                self.assertNotEqual(observed.target_sha256, chat.target_sha256)
+                self.assertEqual(
+                    original.readback(),
+                    send.SendChannelReadback(send.SendPhase.RETIRED, False),
+                )
+                with self.assertRaises(ValueError):
+                    action(on_original=True)
+                click.assert_called_once()
+                read.assert_called_once()
+                original_click.assert_called_once()
 
     def test_foreign_unready_or_unbounded_slot_refuses_before_arming(self):
         with self.case(outcome="unused") as (case, attempt, _, action, read, click):

@@ -586,10 +586,15 @@ The separate `binding.qualify_original_send()` check binds the shown native
 iframe and exact session URL in the original tab. It uses two samples at the
 same reviewed screen point. The ready stock composer must expose a unique
 shown, enabled Send control and its normal-mode alternate-delivery sibling.
-Those source-reviewed relationships have synthetic coverage; the check
-refuses missing or flattened markers and supplies no click or transcript
-evidence. Both unchanged stock browsers still need to demonstrate the
-required accessibility shape.
+The installed fixture's `route_original_send()` uses this target only
+after the primary Chat window has retired, on the same owner and tab.
+It repeats the exact hit check before the single XTEST click, checks the
+same visible iframe and selected root afterward, and requires both the
+Xorg trace and the native Send window to retire. It does not switch to
+the operator route on a refusal. The target and routing checks have
+synthetic coverage. Both unchanged stock browsers still need to demonstrate
+the required accessibility shape and independently rendered transcript, and
+the live Xorg supervisor is still required.
 
 ### Rendered conversation observation (source only)
 
