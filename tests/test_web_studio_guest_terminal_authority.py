@@ -261,6 +261,7 @@ class TerminalAuthorityTests(unittest.TestCase):
             root + masked.replace(b"0:4", b"0:7"),
             root + masked.replace(b" ro,", b" rw,"),
             root + b"9 8 0:7 / /proc rw,nosuid,nodev,noexec - proc proc rw\n",
+            root + b"9 8 0:7 / /proc/1/ns ro - tmpfs tmpfs ro\n",
         ):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 authority._proc_mounts(mounts(raw))
@@ -301,6 +302,31 @@ class TerminalAuthorityTests(unittest.TestCase):
             finally:
                 first.stdin.close()
                 second.stdin.close()
+
+    def test_cgroup_readback_proves_both_exact_members_and_refuses_other_files(self):
+        with tempfile.TemporaryDirectory() as work, ExitStack() as resources:
+            root = Path(work)
+            directory = authority._open(resources, root, authority._DIR)
+            procs = root / "cgroup.procs"
+            for raw in (
+                b"21\n123\n245\n",
+                b"21\n123\n",
+                b"21\n123\n245",
+                b"21\n\n245\n",
+            ):
+                procs.write_bytes(raw)
+                if raw == b"21\n123\n245\n":
+                    authority._require_cgroup_members(directory, (123, 245))
+                else:
+                    with (
+                        self.subTest(raw=raw),
+                        self.assertRaises(authority.TerminalAuthorityError),
+                    ):
+                        authority._require_cgroup_members(directory, (123, 245))
+            procs.rename(root / "other")
+            procs.symlink_to("other")
+            with self.assertRaises(OSError):
+                authority._require_cgroup_members(directory, (123, 245))
 
     def test_kernel_engine_entry_and_procfs_cred_exposure(self):
         tool = shutil.which("unshare")

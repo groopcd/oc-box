@@ -35,6 +35,8 @@ _CGROUP2_MAGIC = 0x63677270
 _PROC_SUBMOUNTS = frozenset(
     {b"/asound", b"/bus", b"/fs", b"/irq", b"/sys", b"/sysrq-trigger"}
 )
+_PROC_TASK_MOUNT = re.compile(rb"^/proc/(?:[0-9]+|self|thread-self)(?:/|$)")
+_CAP_FIELDS = (b"CapEff", b"CapPrm", b"CapBnd", b"CapInh", b"CapAmb")
 
 
 class TerminalAuthorityError(ValueError):
@@ -198,6 +200,9 @@ class _EnginePlacement:
         self._mnt = _open(
             resources, "/proc/thread-self/ns/mnt", os.O_RDONLY | os.O_CLOEXEC
         )
+        self._cgroup_ns = _open(
+            resources, "/proc/thread-self/ns/cgroup", os.O_RDONLY | os.O_CLOEXEC
+        )
         self._live = True
         self._namespaces = {
             name: _open(
@@ -210,15 +215,29 @@ class _EnginePlacement:
         # The default siblings of a readable exec still need a separate
         # procfs denial even when CAP_SYS_PTRACE is absent.
         status = passive._read_proc(init._directory, "status")
-        self._guest_caps = _caps(status, b"CapBnd")
+        self._guest_caps = tuple(_caps(status, field) for field in _CAP_FIELDS)
         if self._fit.guest_shares_engine:
-            _require(not self._guest_caps & (_ADMIN | _PTRACE))
+            _require(not any(mask & (_ADMIN | _PTRACE) for mask in self._guest_caps))
         self._root = _open(resources, "root", _ROOT, init._directory)
         self._group_path = _group(init._directory)
         self._cgroup_root = os.dup(cgroup_root)
         resources.callback(os.close, self._cgroup_root)
         _cgroupfs(self._cgroup_root)
+        own_proc = _open(resources, "/proc/thread-self", _ROOT)
+        mounts = _mount_table(own_proc)
+        selected_id, _, entry = linux._exact_mount(mounts, b"/sys/fs/cgroup")
+        fields = entry.split(b" ")
+        _require(
+            fields[3] == b"/"
+            and fields[fields.index(b"-", 6) + 1] == b"cgroup2"
+            and prepared._mount(self._cgroup_root) == selected_id
+            and _same_mount(
+                self._cgroup_root,
+                _open(resources, "/sys/fs/cgroup", _DIR),
+            )
+        )
         self._cgroup = _group_directory(resources, self._cgroup_root, self._group_path)
+        _require_cgroup_members(self._cgroup, (init._pid,))
         self.check(deadline=deadline)
 
     def check(self, *, deadline):
@@ -234,6 +253,7 @@ class _EnginePlacement:
                     ("pid", self._pid),
                     ("net", self._net),
                     ("mnt", self._mnt),
+                    ("cgroup", self._cgroup_ns),
                 ):
                     _require(
                         os.path.samestat(
@@ -249,12 +269,19 @@ class _EnginePlacement:
                 root = _open(resources, "root", _ROOT, init._directory)
                 _require(_same_mount(root, self._root))
                 _require(_group(init._directory) == self._group_path)
+                _require(
+                    _same_mount(
+                        self._cgroup_root, _open(resources, "/sys/fs/cgroup", _DIR)
+                    )
+                )
                 cgroup = _group_directory(
                     resources, self._cgroup_root, self._group_path
                 )
                 _require(_same_mount(cgroup, self._cgroup))
+                _require_cgroup_members(cgroup, (init._pid,))
+                status = passive._read_proc(init._directory, "status")
                 _require(
-                    _caps(passive._read_proc(init._directory, "status"), b"CapBnd")
+                    tuple(_caps(status, field) for field in _CAP_FIELDS)
                     == self._guest_caps
                 )
             init.current()
@@ -309,6 +336,7 @@ def _proc_mounts(mounts):
         and {b"nosuid", b"nodev", b"noexec"} <= set(mode)
     )
     for path, rows in mounts.items():
+        _require(_PROC_TASK_MOUNT.match(path) is None)
         for ident, parent, row in rows:
             parts = row.split(b" ")
             if parts[parts.index(b"-", 6) + 1] != b"proc" or ident == mount:
@@ -333,10 +361,20 @@ def _private_proc(resources, root, ns, mounts):
     proc = _open(resources, "proc", _DIR, root)
     _require(linux._procfs(proc) and prepared._mount(proc) == _proc_mounts(mounts))
     first = _open(resources, "1", _DIR, proc)
-    visible = _open(resources, "ns/pid", os.O_RDONLY | os.O_CLOEXEC, first)
-    _kind(visible, _PID)
-    _require(prepared._mount(first) == prepared._mount(proc) and _same(visible, ns))
+    visible = _proc_pid_ns(resources, proc, first)
+    _require(_same(visible, ns))
     return proc
+
+
+def _proc_pid_ns(resources, proc, task):
+    namespace = _open(resources, "ns", _DIR, task)
+    _require(
+        prepared._mount(task) == prepared._mount(namespace) == prepared._mount(proc)
+    )
+    _require(re.fullmatch(r"pid:\[[1-9][0-9]*\]", os.readlink("pid", dir_fd=namespace)))
+    visible = _open(resources, "pid", os.O_RDONLY | os.O_CLOEXEC, namespace)
+    _kind(visible, _PID)
+    return visible
 
 
 def _excludes_pid(proc, pid, namespace):
@@ -349,9 +387,7 @@ def _excludes_pid(proc, pid, namespace):
     # from the numeric name alone.
     try:
         with ExitStack() as resources:
-            visible = _open(resources, "ns/pid", os.O_RDONLY | os.O_CLOEXEC, fd)
-            _kind(visible, _PID)
-            _require(_same(visible, namespace))
+            _require(_same(_proc_pid_ns(resources, proc, fd), namespace))
     finally:
         os.close(fd)
 
@@ -378,6 +414,7 @@ def _sibling_namespaces(resources, placement, child, pid):
             and not _same(child[name], original[name])
             and _same(_namespace_fd(resources, child[name], _OWNER), placement._user)
         )
+    _require(_same(child["cgroup"], placement._cgroup_ns))
     for ns in (original["pid"], child["pid"]):
         parent = _namespace_fd(resources, ns, _PARENT, _PID)
         _require(_same(parent, placement._pid))
@@ -414,6 +451,24 @@ def _root_mounts(resources, root, mounts, paths, deadline):
         )
     )
     return tuple(fds)
+
+
+def _require_cgroup_members(directory, pids):
+    fd = os.open(
+        "cgroup.procs",
+        os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW,
+        dir_fd=directory,
+    )
+    with os.fdopen(fd, "rb") as stream:
+        _require(prepared._mount(fd) == prepared._mount(directory))
+        raw = stream.read(64 * 1024 + 1)
+    rows = raw.splitlines()
+    _require(
+        len(raw) <= 64 * 1024
+        and raw.endswith(b"\n")
+        and all(re.fullmatch(rb"[1-9][0-9]{0,9}", row) for row in rows)
+        and {str(pid).encode("ascii") for pid in pids} <= set(rows)
+    )
 
 
 def _guarded_mounts(originals, placed, mounts):
@@ -510,8 +565,11 @@ class _SiblingPlacement:
         )
         placed = _root_mounts(resources, root, candidate, self._paths, deadline)
         _guarded_mounts(originals, placed, candidate)
+        _require_cgroup_members(engine._cgroup, (engine._init._pid, self._pid))
         self._child_current()
         engine.check(deadline=deadline)
+        _require_cgroup_members(engine._cgroup, (engine._init._pid, self._pid))
+        self._child_current()
         return child, placed, new_proc, original, candidate
 
     def check(self, *, deadline):
