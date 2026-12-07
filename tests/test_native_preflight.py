@@ -955,6 +955,7 @@ class EmbeddedCodeTests(unittest.TestCase):
                     (
                         ("6.0.7", False),
                         ("6.0.8", True),
+                        ("7.0.6", False),
                         ("7.1.0", False),
                         ("7.1.1", True),
                     ),

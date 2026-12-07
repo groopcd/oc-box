@@ -107,10 +107,11 @@ class ConfigCacheTests(unittest.TestCase):
                         )
                     )
                 manifest = dependency / "package.json"
-                manifest.write_text(
-                    json.dumps({"name": "cross-spawn", "version": "7.1.0"})
-                )
-                self.assertFalse(sync.sdk_modules_match(config, "2.4.2"))
+                for affected in ("7.0.6", "7.1.0"):
+                    manifest.write_text(
+                        json.dumps({"name": "cross-spawn", "version": affected})
+                    )
+                    self.assertFalse(sync.sdk_modules_match(config, "2.4.2"))
                 manifest.write_text(
                     json.dumps({"name": "cross-spawn", "version": "7.1.1"})
                 )
@@ -211,6 +212,7 @@ class ConfigCacheTests(unittest.TestCase):
                 ("node_modules/renamed", "minimatch", "11.0.7", False),
                 ("node_modules/renamed", "minimatch", "11.0.8", False),
                 ("node_modules/renamed", "minimatch", "11.0.9", False),
+                ("node_modules/minimatch", None, "11.0.9", False),
                 ("node_modules/minimatch", None, "11.0.10", True),
                 ("node_modules/pacote/node_modules/tar", None, "7.5.24", False),
                 ("node_modules/renamed", "tar", "8.0.1", False),
@@ -222,8 +224,8 @@ class ConfigCacheTests(unittest.TestCase):
                 ("node_modules/cross-spawn", None, "6.0.8", True),
                 ("node_modules/tool/node_modules/cross-spawn", None, "7.0.6", False),
                 ("node_modules/renamed", "cross-spawn", "7.0.6", False),
-                ("node_modules/renamed", "cross-spawn", "7.1.1-rc.1", False),
                 ("node_modules/renamed", "cross-spawn", "7.1.0", False),
+                ("node_modules/renamed", "cross-spawn", "7.1.1-rc.1", False),
                 ("node_modules/renamed", "cross-spawn", "7.1.1", True),
                 ("node_modules/cross-spawn", None, "7.2.0", True),
             ):
