@@ -50,6 +50,8 @@ _FOREGROUND_CASE = _FIXTURE_PACKAGE + ".foreground_case"
 _FOREGROUND_INVITATION = _FIXTURE_PACKAGE + ".foreground_invitation"
 _ARCHIVE_FOREGROUND = _FIXTURE_PACKAGE + ".archive_foreground"
 _ARCHIVE_RESULT_WITNESS = _FIXTURE_PACKAGE + ".archive_result_witness"
+_ARCHIVE_BACKUP_PROMPT = _FIXTURE_PACKAGE + ".archive_backup_prompt"
+_ARCHIVE_BACKUP_ARTIFACT = _FIXTURE_PACKAGE + ".archive_backup_artifact"
 _PROVIDER_PROFILE = _FIXTURE_PACKAGE + ".provider_profile"
 _WORKSPACE_SETUP = _FIXTURE_PACKAGE + ".workspace_setup"
 _X11_INPUT = _FIXTURE_PACKAGE + ".x11_input"
@@ -1632,10 +1634,9 @@ def prepare_installed_send_case(handoff, browser, *, artifacts, deadline):
 class InstalledWorkspaceBackup:
     """One stock archive owner, separate host approval and original-tab readback.
 
-    The driver owns the exact PTY through shutdown. After arming the tab witness
-    it must use the normal foreground prompts for the absolute output path,
-    backup kind, typed approval and masked passwords. None are inputs to this
-    fixture protocol. On refusal, keep custody and finish the real reap.
+    Keep the exact PTY and original tab through shutdown and result delivery.
+    The portable writer takes its path, approval and masked passphrase on the
+    production host prompts. On refusal keep custody and finish the real reap.
     """
 
     def __init__(self, handoff, original, *, browser, deadline):
@@ -1703,9 +1704,7 @@ class InstalledWorkspaceBackup:
             root=original.root,
             provider=profile._PROVIDER,
             model=profile._MODEL,
-            # Full Studio's observation uses the reviewed Terminal binding.
-            # The archive case does not attach a Terminal client.
-            create_terminal=True,
+            create_terminal=False,
             deadline=self._deadline,
         )
         invitation = reader.take(foreground.master, held, deadline=self._deadline)
@@ -1740,9 +1739,40 @@ class InstalledWorkspaceBackup:
         self.foreground._archive_result.wait_ready(deadline=self._deadline)
         self._phase = "ready"
 
+    def request_backup(self, *, session, window, point, xi2_devices):
+        """Deliver one traced proposal; the browser must stay on its original card."""
+        self._advance("ready")
+        actor, _, pid = _bound_manager_tab(
+            self._loader,
+            self._stock_browser,
+            self._tab,
+            self._manager_url,
+            self._browser,
+        )
+        route = getattr(actor, "route_workspace_backup", None)
+        if route is None:
+            raise LiveDriversUnavailable("stock-workspace-backup-click-unavailable")
+        require(xi2_devices is not None)
+        routed = route(
+            self._stock_browser,
+            self._tab,
+            session=session,
+            window=window,
+            point=point,
+            deadline=self._deadline,
+            xi2_devices=xi2_devices,
+        )
+        require(
+            type(routed) is actor.xorg_click_trace.RoutedClick
+            and (routed.target.pid, routed.target.window) == (pid, window)
+            and (routed.target.root_x, routed.target.root_y) == point
+            and (routed.device, routed.source) == xi2_devices
+        )
+        self._phase = "proposed"
+
     def arm_delivery(self):
         """Observe the original tab's result wait before any host archive input."""
-        self._advance("ready")
+        self._advance("proposed")
         _bound_manager_tab(
             self._loader,
             self._stock_browser,
@@ -1752,9 +1782,49 @@ class InstalledWorkspaceBackup:
         )
         witness = self._loader.load(_ARCHIVE_RESULT_WITNESS)
         self._witness = witness.ArchiveResultWitness(
-            self._tab, "workspace-backup", deadline=self._deadline
+            self._tab,
+            "workspace-backup",
+            deadline=self._deadline,
+            settle_until=min(self._deadline, monotonic() + 8),
         )
         self._phase = "armed"
+
+    def run_portable_backup(self, *, age_sha256):
+        """Run the production writer and verify its archive and original-tab delivery."""
+        self._advance("armed")
+        prompt = self._loader.load(_ARCHIVE_BACKUP_PROMPT)
+        artifact = self._loader.load(_ARCHIVE_BACKUP_ARTIFACT)
+        original, foreground = self._original, self.foreground
+        age = Path("/usr/bin/age")
+        runner = self._handoff.runner
+        require(runner.system_elf(age, age_sha256) == age_sha256)
+        passphrase = bytearray(os.urandom(16).hex(), "ascii")
+        try:
+            with artifact.destination(self._handoff.args.batch) as output:
+                prompt.review_portable_backup(
+                    foreground.master,
+                    foreground._archive_result.held,
+                    workspace=original.workspace_id,
+                    project=original.staged._paths[0],
+                    root=original.root,
+                    output=output.path,
+                    passphrase=passphrase,
+                    deadline=self._deadline,
+                )
+                self._phase = "armed"
+                self.collect_writer()
+                artifact.verify_stopped_archive(
+                    original,
+                    output,
+                    age=age,
+                    passphrase=passphrase,
+                    deadline=self._deadline,
+                )
+                require(runner.system_elf(age, age_sha256) == age_sha256)
+                return self.observe_delivery()
+        finally:
+            passphrase[:] = bytes(len(passphrase))
+            self._phase = "spent"
 
     def collect_writer(self):
         """Collect verified writer/receiver/exit evidence and recheck stopped state."""
