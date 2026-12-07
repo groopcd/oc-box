@@ -9,7 +9,12 @@ import time
 import unittest
 from unittest.mock import patch
 
-from oc_box import installation, resource_monitor_guest as guest, ui_state
+from oc_box import (
+    installation,
+    resource_monitor_guest as guest,
+    resource_sampler,
+    ui_state,
+)
 
 
 GENERATION = "a" * 32
@@ -41,6 +46,17 @@ def frame(value):
 
 
 class GuestResourceTests(unittest.TestCase):
+    def test_host_and_guest_use_the_same_default_pressure_boundaries(self):
+        for used, expected in (
+            (74, "healthy"),
+            (75, "warning"),
+            (89, "warning"),
+            (90, "critical"),
+        ):
+            with self.subTest(used=used):
+                self.assertEqual(resource_sampler._level(used, 100), expected)
+                self.assertEqual(guest._resource(used, 100)["level"], expected)
+
     def test_fragmented_host_frames_expire_and_do_not_leak_dashboard_fields(self):
         source = guest.HostFrames()
         first = frame(snapshot(100))

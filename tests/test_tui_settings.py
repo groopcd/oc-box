@@ -26,7 +26,7 @@ if AVAILABLE:
         TabbedContent,
     )
 
-    from oc_box.tui_app import DashboardApp
+    from oc_box.tui_app import Confirm, DashboardApp
     from oc_box.tui_settings import DEFAULT_SETTINGS, SettingsPanel
 
 
@@ -99,11 +99,11 @@ class InlineSettingsTests(unittest.IsolatedAsyncioTestCase):
                         ],
                         [
                             "Monitoring",
+                            "Workspace limits",
                             "Display",
                             "Sessions",
                             "Logs",
                             "Host logging",
-                            "Resources · information only",
                             "Safety and terminals",
                         ],
                     )
@@ -113,6 +113,12 @@ class InlineSettingsTests(unittest.IsolatedAsyncioTestCase):
                     for ident in (
                         "pref-auto-refresh",
                         "pref-interval",
+                        "settings-info",
+                        "saved-limit-cpus",
+                        "saved-limit-memory",
+                        "saved-limit-pids",
+                        "saved-limit-swap",
+                        "review-saved-limits",
                         "pref-theme",
                         "pref-details",
                         "pref-session-scope",
@@ -124,7 +130,6 @@ class InlineSettingsTests(unittest.IsolatedAsyncioTestCase):
                         "host-logging-mirror",
                         "host-logging-default",
                         "host-logging-save",
-                        "settings-info",
                     ):
                         with self.subTest(field=ident):
                             field = panel.query_one("#" + ident)
@@ -147,6 +152,75 @@ class InlineSettingsTests(unittest.IsolatedAsyncioTestCase):
                     # The normal application header never scrolls off screen.
                     self.assertEqual(app.query_one("#body").scroll_offset, (0, 0))
                     self.assertEqual(app.query_one("#content").scroll_offset, (0, 0))
+
+    async def test_workspace_limits_have_their_own_review_and_save(self):
+        backend = SettingsDemo()
+        report = backend.collect()
+        first = report["workspaces"][0]
+        first.update(state="exited", started_at="2026-01-02T03:04:05Z")
+        backend.collect = lambda **kwargs: copy.deepcopy(report)
+        backend.prepare_saved_limits = Mock(return_value=object())
+
+        def apply(review, *, read_only, demo):
+            self.assertIs(review, backend.prepare_saved_limits.return_value)
+            self.assertFalse(read_only or demo)
+            first["configured_limits"]["cpu_cores"] = "2.5"
+            first["configured_limits"]["swap_bytes"] = 0
+
+        backend.apply_saved_limits = Mock(side_effect=apply)
+        app = DashboardApp(backend)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await self.ready(app, pilot)
+            app.action_settings()
+            await pilot.pause()
+            panel = app.query_one(SettingsPanel)
+            review = panel.query_one("#review-saved-limits", Button)
+            review.active_effect_duration = 0
+            result = panel.query_one("#workspace-limits-result", Static)
+            cpu = panel.query_one("#saved-limit-cpus", Input)
+            swap = panel.query_one("#saved-limit-swap", Input)
+            self.assertFalse(review.disabled)
+            cpu.value = "0"
+            review.scroll_visible(animate=False)
+            await pilot.pause()
+            self.assertTrue(await pilot.click(review))
+            self.assertIn("valid CPU", str(result.render()))
+            backend.prepare_saved_limits.assert_not_called()
+            cpu.value, swap.value = "2.5", "0"
+            await pilot.click("#preferences-apply")
+            self.assertEqual(cpu.value, "2.5")
+            backend.prepare_saved_limits.assert_not_called()
+            backend.apply_saved_limits.assert_not_called()
+
+            for button in ("#cancel", "#confirm"):
+                review.focus()
+                await pilot.pause()
+                self.assertIs(app.focused, review)
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                self.assertIsInstance(app.screen, Confirm)
+                self.assertIn("--cpus 2.5", app.screen.message)
+                self.assertIn("--swap 0", app.screen.message)
+                backend.apply_saved_limits.assert_not_called()
+                await pilot.click(button)
+                await pilot.pause()
+
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            selection, limits = backend.prepare_saved_limits.call_args.args
+            self.assertEqual(selection.workspace_id, first["workspace_id"])
+            self.assertEqual(limits, {"cpus": 2500, "swap": 0})
+            backend.apply_saved_limits.assert_called_once()
+            self.assertEqual(cpu.value, "")
+            self.assertIn("verified and saved", str(result.render()))
+            self.assertIn(
+                "Saved: CPU 2.5", str(panel.query_one("#settings-info").render())
+            )
+            app._choose_workspace("b" * 32)
+            await pilot.pause()
+            self.assertTrue(review.disabled)
+            self.assertTrue(cpu.disabled)
 
     async def test_entry_status_refresh_and_resource_selection_preserve_unsaved_drafts(
         self,

@@ -8,10 +8,12 @@ import shlex
 
 if __package__:
     from . import resource_monitor, tui_limits, workspace_reset
+    from .resource_monitor_guest import WARNING_PERCENT
 else:
     import resource_monitor
     import tui_limits
     import workspace_reset
+    from resource_monitor_guest import WARNING_PERCENT
 
 
 _STEPS = resource_monitor._STEPS
@@ -96,7 +98,7 @@ def _blocked_by_parent(row, limit):
         not local_denials
         and used is not None
         and headroom is not None
-        and used * 100 < limit * 80
+        and used * 100 < limit * WARNING_PERCENT
         and headroom < limit - used
     )
 

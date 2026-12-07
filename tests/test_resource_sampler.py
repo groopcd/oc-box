@@ -206,7 +206,7 @@ class ResourceSamplerTests(unittest.TestCase):
                 "denials": 8,
                 "new_denials": None,
                 "denial_scope": "local",
-                "level": "healthy",
+                "level": "warning",
                 "increase_room": 35,
                 "constrained": False,
             },
@@ -236,6 +236,14 @@ class ResourceSamplerTests(unittest.TestCase):
         self.assertTrue(row["constrained"])
         self.assertEqual(row["increase_room"], 0)
 
+    def test_critical_display_does_not_lower_automatic_increase_threshold(self):
+        for used, constrained in ((90, False), (94, False), (95, True)):
+            with self.subTest(used=used):
+                self.put(self.leaf, "pids.current", str(used))
+                row = self.sample()["resources"]["tasks"]
+                self.assertEqual(row["level"], "critical")
+                self.assertIs(row["constrained"], constrained)
+
     def test_delegated_subgroup_uses_podman_scope_limits_and_bounds_increase(self):
         self.put(self.leaf, "pids.current", "79")
         before = self.sample()
@@ -256,7 +264,7 @@ class ResourceSamplerTests(unittest.TestCase):
         self.assertEqual((tasks["used"], tasks["limit"]), (79, 100))
         self.assertEqual(
             (tasks["headroom"], tasks["level"], tasks["increase_room"]),
-            (21, "healthy", 35),
+            (21, "warning", 35),
         )
         self.assertFalse(tasks["constrained"])
         self.assertEqual(sample["resources"]["cpu"]["limit"], 1251)

@@ -938,7 +938,7 @@ def _atomic_json_file(
         tmp.unlink(missing_ok=True)
 
 
-def atomic_json(path, value, *, durable=False, checksum=False):
+def atomic_json(path, value, *, durable=False, checksum=False, publish_gate=None):
     """Write the usual JSON bytes, optionally hashing and syncing the write."""
     path = Path(path)
     if (
@@ -947,7 +947,9 @@ def atomic_json(path, value, *, durable=False, checksum=False):
     ):
         durable = True
     digest = hashlib.sha256() if checksum else None
-    with _atomic_json_file(path, binary=checksum, durable=durable) as stream:
+    with _atomic_json_file(
+        path, binary=checksum, durable=durable, publish_gate=publish_gate
+    ) as stream:
         if digest is None:
             json.dump(value, stream, indent=2)
             stream.write("\n")

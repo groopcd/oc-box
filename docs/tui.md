@@ -44,10 +44,11 @@ from [gputaskman](https://github.com/shanselman/gputaskman). oc-box uses Textual
 with its own workspace/session integration; this is visual inspiration, not
 copied gputaskman code or a claim of equivalent GPU monitoring.
 
-The first manager is deliberately bounded:
+The manager is deliberately bounded:
 
 - Inspect host/workspace status without starting a workspace.
-- Show saved and effective settings without changing resource limits.
+- Show saved and effective limits. Configure saved limits on a verified stopped
+  workspace, or explicitly change CPU/RAM limits on the selected running workspace.
 - Connect explicitly to native V2 session catalogs and keep sources distinct
   from independent host archive copies.
 - Embed the existing native persistent-session terminal client rather than
@@ -57,13 +58,10 @@ The first manager is deliberately bounded:
 - Review one explicit workspace-storage removal or encrypted backup/restore
   operation, preserving normal lifecycle validators and native masked prompts.
 
-**Live CPU/RAM limit edits, quotas and storage resizes remain deferred.** The
-explicit reviewed removal/backup workflows below are not resource-limit edits.
-There are no live resource edits, storage quotas, volume resizes, or
-Podman graphroot/runroot moves here. The existing explicit CLI `reset` workflow
-remains outside the dashboard; browsing never resets, syncs, starts, or unlocks
-a workspace automatically. There is no `podman update` action or resource-edit
-extension to the workspace owner's service.
+Storage quotas, volume resizes, and Podman graphroot/runroot moves remain
+outside the dashboard. Browsing never resets, syncs, starts, or unlocks a
+workspace automatically. Resource updates use the host's local Podman and
+the existing workspace guards.
 
 ## Installation
 
@@ -419,11 +417,11 @@ The categorized inline form is also usable without a current workspace:
 | Topic | Controls and boundaries |
 | --- | --- |
 | Monitoring | Auto-refresh and a custom shared Status/followed-log interval: any whole number from 1 to 60 seconds; default 1. |
+| Workspace limits | Saved and observed limits, plus a separate review and save action for CPU, RAM, tasks, and swap on a stopped workspace. |
 | Display | Built-in Textual theme and expanded/collapsed diagnostics details. |
 | Sessions | Scope and text filter only; changing them never connects or refreshes a native inventory automatically. |
 | Logs | Follow, source, severity and literal search; these filter the dashboard, not what the logger writes. Searches stay in memory and are never persisted or journaled. External sources retain their explicit opt-in and ownership guards. |
 | Host logging | Separate host-wide **Private log directory** and **Mirror to journald** controls, saved independently of session preferences. |
-| Resources | Read-only saved limits and observed values. |
 | Safety/terminals | Read-only information about the CLI-selected mode and terminal safety; the `--read-only` fence cannot be weakened here. |
 
 **Reset to defaults** stages factory dashboard preferences without immediately
@@ -434,12 +432,21 @@ them active; **Escape** or **Revert** discards the reset. No reset touches conta
 resource limits, history, favorites or retained log entries, and it cannot weaken
 the CLI-selected read-only mode.
 
-**Escape** or **Revert** discards pending form edits. **Apply** accepts only the
+**Escape** or **Revert** discards pending dashboard preference edits. **Apply** accepts only the
 allowlisted dashboard preferences, for **this dashboard session only**. Changes
 are neither persisted nor logged; Apply does not modify OpenCode `cli.json`, host
-settings, workspace resources or credential snapshots. There are no CPU/RAM/
-storage edit controls, resource-control RPCs, implicit resets or storage
-migrations. A settings Apply is not a resource Apply or native service reload.
+settings, workspace resources or credential snapshots.
+
+To save fixed limits, stop the workspace normally, select it in the header, and
+open **Workspace limits**. Fill in the limits you want to change and leave the
+others blank. Enter CPU in cores, RAM and swap as sizes (for example `8g` and
+`512m`), and Tasks as a whole count. Swap is separate from RAM; entering `0`
+disables it. **Review limits** checks the stopped container and shows what will
+be applied. Confirm to update it in place and save the limits for future
+recreations. The workspace remains stopped. Demo and read-only views show the
+limits without allowing changes. Workspace pressure readings warn at 75% and
+become critical at 90%; kernel events and shared parent limits can also raise
+the severity.
 
 The **Host logging** card has a separate **Save Host Logging** action. Its
 directory field points to a private directory, not a file; **Use default** clears
@@ -893,9 +900,8 @@ mark it passed. See the [manager test plan](testing.md#experimental-workspace-ma
 and [publication checklist](../CONTRIBUTING.md#release-gate-and-publication-checklist).
 Keep the tested full commit, clean/dirty state, native executable identities and
 manual observations with the evidence. Existing stable host reports validate
-their own earlier source and scope, not this new dashboard. No resource-editing
-phase is included: CPU/RAM limit edits, quotas, resizes and store moves remain
-separate work.
+their own earlier source and scope. The later resource-editing controls require
+separate host validation; storage quotas, resizes, and store moves remain out of scope.
 
 The approved development publication belongs on `devel` as a GitHub prerelease
 and `.dev0` PyPI version after relevant new-source CI/package/build-only checks.

@@ -428,7 +428,8 @@ def _apply_fixed(box, path, data, request, intent, reviewed, owned):
             "Stopped resource limits could not be verified. " + PENDING_MESSAGE
         )
     if reviewed is not None and (
-        not reviewed.dispatch.started or owned.published is None
+        not (reviewed.dispatch.started or reviewed.dispatch.verified_noop)
+        or owned.published is None
     ):
         raise PendingUpdateError()
 
@@ -443,7 +444,15 @@ def _apply_fixed(box, path, data, request, intent, reviewed, owned):
             reviewed.verify_stop()
         if updates:
             updated = {**data, **_saved_values(updates)}
-            box.atomic_json(path, updated, durable=True)
+            if reviewed is None:
+                box.atomic_json(path, updated, durable=True)
+            else:
+                box.atomic_json(
+                    path,
+                    updated,
+                    durable=True,
+                    publish_gate=lambda: reviewed.publication_gate(box),
+                )
             if box.read_json(path) != updated:
                 raise box.BoxError("The registry readback did not match.")
         if prepared or intent is not None:

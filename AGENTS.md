@@ -93,9 +93,9 @@ their checkout ownership distinct from unrelated source and flat installations.
   disposable host before release; synthetic and native PTY checks are separate.
 - `tui.py` / `tui_app.py` / `tui_backend.py`: optional, host-side Textual manager.
   Keep ordinary CLI imports stdlib-only, demo strictly synthetic, browsing free
-  of workspace starts/unlocks/sync, and resource values informational except for
-  explicit Status controls. The CPU and RAM controls apply only to the selected
-  running workspace and never save limits. A separate **Fix** review
+  of workspace starts/unlocks/sync, and resource changes behind explicit
+  Status or Settings actions. Status CPU and RAM controls apply only to the
+  selected running workspace and never save limits. A separate **Fix** review
   (`resource_fix.py` / `tui_resource_fix.py`) may apply one explicitly selected
   pressure proposal. Live changes require an exact local running container and
   verified headroom; permanent changes require the verified stopped resource
@@ -120,7 +120,13 @@ their checkout ownership distinct from unrelated source and flat installations.
   categorized preferences. Keep meter columns aligned and scales fixed; unknown
   is not zero, and container CPU bars use observed quotas. Requested refresh
   defaults to one second with no overlapping queries. Settings must not weaken
-  CLI read-only mode, connect sessions, persist search values, or edit resources.
+  CLI read-only mode, connect sessions, or persist search values. Session preference
+  Apply/Reset is separate from the Workspace limits review. In Settings, only this
+  explicit review may save fixed CPU, RAM, task and swap settings on the selected
+  positively verified stopped container. Bind the review to the registration, stop
+  epoch and full persisted Podman snapshot; reuse the CLI fixed-limit transaction,
+  including exact readback and pending intent. Never start, stop or recreate the
+  workspace for this action. Demo and read-only mode cannot save.
 - `tui_sessions.py`: paginated metadata-only catalogs and private UI favorites.
   Preserve source/store identity, verified controller-archive provenance, native
   child cascades and process-local activity limits. Archive/delete are explicit,

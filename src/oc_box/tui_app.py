@@ -38,7 +38,13 @@ from textual.widgets import (
 )
 
 if __package__:
-    from . import resource_fix, status_report, tui_clipboard, tui_limits
+    from . import (
+        resource_fix,
+        status_report,
+        tui_clipboard,
+        tui_limits,
+        workspace_reset,
+    )
     from .tui_backend import plain, TerminalAttachmentError
     from .tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from .tui_logs import (
@@ -86,6 +92,7 @@ else:
     import status_report
     import tui_clipboard
     import tui_limits
+    import workspace_reset
     from tui_backend import plain, TerminalAttachmentError
     from tui_fix_dialog import FixReviewDialog, RESOURCE_LABELS
     from tui_logs import (
@@ -156,9 +163,12 @@ LIMIT_STEPS = {
     for resource in ("cpu", "memory")
     for action, direction in (("less", -1), ("more", 1))
 }
+SAVED_LIMITS_UNAVAILABLE = (
+    "A verified in-place limit change is unavailable for this workspace."
+)
 
 
-def _matches_fix_workspace(review, item):
+def _matches_workspace_generation(review, item):
     return item is not None and all(
         item.get(key) == getattr(review, key)
         for key in ("workspace_id", "project", "container_id", "started_at", "state")
@@ -544,6 +554,8 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._limit_recheck = False
         self._limit_revision = 0
         self._fix_attempt = None
+        self._saved_limits_preparing = False
+        self._saved_limits_attempt = None
         self._workspace_selection_revision = 0
         self._last_report = self._last_logs = 0
         self._rendered_logs = None
@@ -1105,6 +1117,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._limit_draft = None
         self._workspace_selection_revision += 1
         self.selected = target
+        self._update_text("#workspace-limits-result", "")
         self._session_source_changed()
         table = self.query_one("#workspaces", DataTable)
         index = next(i for i, row in enumerate(rows) if row["workspace_id"] == target)
@@ -1164,9 +1177,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             self.demo
             or self.read_only
             or not self._admit_settings_request(event)
-            or self._clipboard_private()
-            or isinstance(self.screen, ModalScreen)
-            or self.query_one("#content", TabbedContent).active != "settings"
+            or not self._settings_controls_active()
         ):
             return
         previous = activity_path()
@@ -1195,6 +1206,173 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             and len(content) == 1
             and self.is_mounted(content[0])
         )
+
+    def _settings_controls_active(self):
+        return (
+            not self._clipboard_private()
+            and not isinstance(self.screen, ModalScreen)
+            and self.query_one("#content", TabbedContent).active == "settings"
+        )
+
+    def _saved_limit_block(self, item, selection):
+        if self.demo or self.read_only:
+            return "Workspace limits are read-only in this view."
+        if not item:
+            return "Select a registered workspace."
+        if self._saved_limits_attempt is not None:
+            return "Saving workspace limits…"
+        if self._saved_limits_preparing:
+            return "Checking the stopped container…"
+        if self._resource_change_busy():
+            return "Wait for the current operation to finish."
+        if self._limit_recheck:
+            return "Refresh Status before reviewing another limit change."
+        if selection is None:
+            return (
+                "Stop the workspace normally before changing saved limits."
+                if item.get("state") == "running"
+                else "A verified stopped container is required."
+            )
+        if not all(
+            callable(getattr(self.backend, name, None))
+            for name in ("prepare_saved_limits", "apply_saved_limits")
+        ):
+            return "This backend cannot save workspace limits."
+        return None
+
+    def _render_saved_limits(self, item):
+        selection = tui_limits.SavedLimitSelection.from_report(item)
+        blocked = self._saved_limit_block(item, selection)
+        self.query_one(SettingsPanel).show_workspace_limits(selection, blocked)
+        self._update_text("#workspace-limits-availability", blocked or "")
+
+    def _saved_limit_request_current(self, selection, revision):
+        item = self._workspace()
+        return (
+            self._settings_controls_active()
+            and revision == self._workspace_selection_revision
+            and selection.workspace_id
+            == self.query_one("#workspace-picker", Select).value
+            and tui_limits.SavedLimitSelection.from_report(item) == selection
+            and self._saved_limit_block(item, selection) is None
+        )
+
+    def _show_saved_limits_result(self, message):
+        self._update_text("#workspace-limits-result", message)
+        if message and self._settings_controls_active():
+            self.query_one("#workspace-limits-result", Static).scroll_visible(
+                animate=False
+            )
+
+    def on_settings_panel_review_limits_requested(self, event):
+        event.stop()
+        selection = event.selection
+        revision = self._workspace_selection_revision
+        if (
+            not self._admit_settings_request(event)
+            or not isinstance(selection, tui_limits.SavedLimitSelection)
+            or not self._saved_limit_request_current(selection, revision)
+        ):
+            return
+        try:
+            limits = tui_limits.parse_saved_limits(event.values)
+        except tui_limits.SavedLimitError as error:
+            self._show_saved_limits_result(str(error))
+            return
+        self._update_text("#workspace-limits-result", "")
+        self._saved_limits_preparing = True
+        self._render_workspace()
+        self._prepare_saved_limits(selection, revision, limits)
+
+    @work(thread=True, group="saved-limits", exit_on_error=False)
+    def _prepare_saved_limits(self, selection, revision, limits):
+        review, error = None, None
+        try:
+            review = self.backend.prepare_saved_limits(
+                selection, limits, read_only=self.read_only, demo=self.demo
+            )
+        except tui_limits.SavedLimitError as exc:
+            error = str(exc)
+        except Exception:
+            error = SAVED_LIMITS_UNAVAILABLE
+        if self.is_running:
+            self.call_from_thread(
+                self._show_saved_limits_review,
+                selection,
+                revision,
+                limits,
+                review,
+                error,
+            )
+
+    def _show_saved_limits_review(self, selection, revision, limits, review, error):
+        self._saved_limits_preparing = False
+        self._render_workspace()
+        if not self._saved_limit_request_current(selection, revision):
+            return
+        if review is None:
+            self._show_saved_limits_result(error or SAVED_LIMITS_UNAVAILABLE)
+            return
+        changes = {
+            workspace_reset._ENGINE_LIMITS[name]: value
+            for name, value in limits.items()
+        }
+        command = resource_fix.fixed_command(selection.workspace_id, changes)
+        self.push_screen(
+            Confirm(
+                f"Save fixed limits for {plain(selection.project)}?\n\n"
+                "The selected container stays stopped. These limits also apply if it "
+                "is recreated later.\n\nEquivalent command:\n"
+                f"{command}"
+            ),
+            lambda confirmed: (
+                self._confirm_saved_limits(selection, revision, review)
+                if confirmed
+                else None
+            ),
+        )
+
+    def _confirm_saved_limits(self, selection, revision, review):
+        if not self.is_running or not self.is_mounted:
+            return
+        if not self._saved_limit_request_current(selection, revision):
+            self._show_saved_limits_result(
+                "The workspace selection or limits changed. Open a new review.",
+            )
+            return
+        self._saved_limits_attempt = selection
+        self._render_workspace()
+        self._apply_saved_limits(selection, review)
+
+    @work(thread=True, group="saved-limits", exit_on_error=False)
+    def _apply_saved_limits(self, selection, review):
+        try:
+            self.backend.apply_saved_limits(
+                review, read_only=self.read_only, demo=self.demo
+            )
+            error = None
+        except tui_limits.SavedLimitError as exc:
+            error = str(exc)
+        except Exception:
+            error = "Saving workspace limits could not be verified. Refresh Status before trying again."
+        if self.is_running:
+            self.call_from_thread(self._finish_saved_limits, selection, error)
+
+    def _finish_saved_limits(self, selection, error):
+        self._saved_limits_attempt = None
+        self._limit_revision += 1
+        self._limit_recheck = True
+        message = (
+            error
+            or f"Workspace limits verified and saved for {plain(selection.project)}."
+        )
+        if self.selected == selection.workspace_id:
+            if error is None:
+                self.query_one(SettingsPanel).clear_workspace_limits()
+            self._show_saved_limits_result(message)
+        self._render_workspace()
+        self._message(message)
+        self.refresh_report(after_fix=message)
 
     def apply_settings(self, values):
         if values is None:
@@ -1308,11 +1486,11 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             # A pre-Apply read cannot put the old verified limits back on screen.
             return
         self._limit_recheck = False
-        if self._fix_attempt is not None:
-            review = self._fix_attempt
+        review = self._fix_attempt or self._saved_limits_attempt
+        if review is not None:
             self._hold_limit_observations(
                 report,
-                lambda item: _matches_fix_workspace(review, item),
+                lambda item: _matches_workspace_generation(review, item),
                 ("configured_limits", "last_pressure"),
             )
         elif self._limit_attempt is not None:
@@ -1358,6 +1536,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             selected = workspaces[0]["workspace_id"] if workspaces else None
             if selected != self.selected:
                 self._workspace_selection_revision += 1
+                self._update_text("#workspace-limits-result", "")
                 self._session_source_changed()
             self.selected = selected
         self._sync_workspace_picker()
@@ -1646,6 +1825,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._update_monitor("#workspace-pressure-report", item)
         self._render_limits(item)
         self._render_fix(item)
+        self._render_saved_limits(item)
         if not item:
             self._update_text(
                 "#status-summary",
@@ -1692,7 +1872,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             item.get("effective_limits"),
         )
         effective_label = "not observed"
-        if effective is not None:
+        if item.get("state") == "running" and effective is not None:
             cpu, ram, pids = (
                 effective.get(key) for key in ("cpu_cores", "memory_bytes", "pids")
             )
@@ -1704,8 +1884,10 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         self._update_text(
             "#settings-info",
             f"Project: {plain(item['project'])}\nWorkspace {item['workspace_id']}\n"
-            f"Saved: CPU {configured.get('cpu_cores')} · RAM {size(configured.get('memory_bytes'))} · PID {configured.get('pids')}\n"
-            f"Effective: {effective_label}\n"
+            f"Saved: CPU {plain(configured.get('cpu_cores'))} · RAM {size(configured.get('memory_bytes'))} · "
+            f"Tasks {plain(configured.get('pids'))} · Swap "
+            f"{'default' if configured.get('swap_bytes') is None else size(configured['swap_bytes'])}\n"
+            f"Effective while running: {effective_label}\n"
             "A CPU quota is not CPU affinity; a memory ceiling does not reserve RAM.\n"
             "No enforced workspace disk quota is configured by oc-box.",
         )
@@ -1907,11 +2089,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             self._message(
                 "Staged limits cleared because the workspace or its limits changed."
             )
-        editable = (
-            target is not None
-            and self._limit_attempt is None
-            and self._fix_attempt is None
-        )
+        editable = target is not None and not self._resource_change_busy()
         candidate = (draft or tui_limits.LimitDraft(target)) if editable else None
         for resource in ("cpu", "memory"):
             self.query_one(f"#limit-{resource}-controls", Horizontal).display = (
@@ -1938,10 +2116,17 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
         )
 
     def _allow_limit_press(self):
-        return (
-            self._limit_attempt is None
-            and self._fix_attempt is None
-            and self._status_controls_active()
+        return not self._resource_change_busy() and self._status_controls_active()
+
+    def _resource_change_busy(self):
+        return any(
+            (
+                self._limit_attempt,
+                self._fix_attempt,
+                self._saved_limits_attempt,
+                self._saved_limits_preparing,
+                self._maintenance_busy,
+            )
         )
 
     def _stage_limit(self, resource, direction):
@@ -2016,7 +2201,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             return "Read-only preview: Apply is disabled."
         if self.demo:
             return "Demo preview: Apply is disabled."
-        if self._fix_attempt or self._limit_attempt or self._maintenance_busy:
+        if self._resource_change_busy():
             return "Wait for the current operation to finish, then open a new review."
         if self._limit_recheck:
             return "Refresh Status before applying a fix."
@@ -2055,7 +2240,7 @@ class DashboardApp(ManagementActions, ClipboardActions, App):
             not self._status_controls_active()
             or selection != self._workspace_selection_revision
             or review.workspace_id != self.query_one("#workspace-picker", Select).value
-            or not _matches_fix_workspace(review, item)
+            or not _matches_workspace_generation(review, item)
             or not resource_fix.valid_choice(review, proposal)
             or not resource_fix.valid_choice(resource_fix.plan(item), proposal)
         ):

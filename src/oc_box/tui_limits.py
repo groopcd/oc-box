@@ -1,8 +1,14 @@
-"""Staged, explicitly applied live CPU and memory ceilings for Status."""
+"""Dashboard models and input validation for workspace limits."""
 
 from dataclasses import dataclass, replace
 import math
+import os
 import re
+
+if __package__:
+    from . import workspace_reset
+else:
+    import workspace_reset
 
 
 CPU_UNIT = 100_000
@@ -10,6 +16,13 @@ CPU_STEP = CPU_UNIT // 2
 GIB = 1024**3
 MAX_CPU = 1024 * CPU_UNIT
 MAX_MEMORY = 1024**5
+SAVED_FIELDS = (
+    ("cpus", "CPU (cores)", "e.g. 2.5"),
+    ("memory", "RAM", "e.g. 8g"),
+    ("pids", "Tasks (PIDs)", "e.g. 2048"),
+    ("swap", "Swap only", "e.g. 2g, or 0 to disable"),
+)
+_SAVED_REPORT_KEYS = ("cpu_cores", "memory_bytes", "pids", "swap_bytes")
 
 LIMIT_MESSAGES = {
     "verified": "Live limits updated and verified. Saved workspace settings were not changed.",
@@ -88,6 +101,82 @@ def _memory_bytes(value):
 def cpu_text(units):
     whole, fraction = divmod(units, CPU_UNIT)
     return f"{whole}.{fraction:05d}".rstrip("0").rstrip(".")
+
+
+class SavedLimitError(ValueError):
+    """Fixed user-facing guidance; never wraps raw engine output."""
+
+
+@dataclass(frozen=True)
+class SavedLimitSelection:
+    workspace_id: str
+    project: str
+    container_id: str
+    started_at: str
+    state: str
+    configured: tuple
+
+    @classmethod
+    def from_report(cls, item):
+        if (
+            not item
+            or item.get("state") not in ("created", "exited")
+            or item.get("project_status") != "present"
+            or item.get("restore_incomplete")
+        ):
+            return None
+        workspace, container, started = (
+            item.get(key) for key in ("workspace_id", "container_id", "started_at")
+        )
+        project = item.get("project")
+        if not _identity(workspace, container, started) or not isinstance(project, str):
+            return None
+        configured = item.get("configured_limits") or {}
+        return cls(
+            workspace,
+            project,
+            container,
+            started,
+            item["state"],
+            tuple(configured.get(key) for key in _SAVED_REPORT_KEYS),
+        )
+
+    def matches_configured(self, configured):
+        return self.configured == tuple(
+            configured.get(key) for key in _SAVED_REPORT_KEYS
+        )
+
+
+def parse_saved_limits(values):
+    """Blank fields leave limits alone; validate fixed sizes before review."""
+    limits = {}
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    for name, label, example in SAVED_FIELDS:
+        raw = values.get(name, "")
+        if type(raw) is not str or len(raw) > 40:
+            raise SavedLimitError(f"Enter a valid {label} limit ({example}).")
+        value = raw.strip()
+        if not value:
+            continue
+        if name == "cpus":
+            number = workspace_reset._millicores(value)
+            valid = number is not None and number > 0
+        elif name == "pids":
+            number = int(value) if re.fullmatch(r"[0-9]{1,10}", value) else 0
+            valid = 32 <= number <= 2**31 - 1
+        else:
+            number = workspace_reset.memory_bytes(value)
+            valid = (
+                number is not None
+                and number >= (page_size if name == "memory" else 0)
+                and number % page_size == 0
+            )
+        if not valid:
+            raise SavedLimitError(f"Enter a valid {label} limit ({example}).")
+        limits[name] = number
+    if not limits:
+        raise SavedLimitError("Enter at least one fixed limit to review.")
+    return limits
 
 
 @dataclass(frozen=True)
