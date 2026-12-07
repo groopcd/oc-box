@@ -149,6 +149,7 @@ RUNTIME_FILES = (
     "web_studio_guest_terminal_authority.py",
     "web_studio_guest_terminal_exit.py",
     "web_studio_guest_terminal_peer.py",
+    "web_studio_guest_terminal_sibling.py",
     "studio_terminal_first_exec.py",
     "studio_terminal_shell_view.py",
     "web_studio_guest_read.py",
