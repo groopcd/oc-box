@@ -355,6 +355,8 @@ class SupervisorTests(unittest.TestCase):
             ("check-original-turn", b"K"),
             ("workspace-backup", b"W"),
             ("workspace-restore", b"T"),
+            ("session-backup-select", b"S"),
+            ("session-backup-request", b"Q"),
             ("open-status", b"1"),
             ("open-sessions", b"2"),
             ("open-logs", b"3"),
