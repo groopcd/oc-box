@@ -840,48 +840,51 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                 core.assert_not_called()
                 self.assertTrue(ax.raw.closed)
 
-    def test_workspace_backup_uses_its_exact_stock_role_and_same_card_readback(self):
+    def test_archive_proposals_use_their_exact_stock_roles_and_same_card(self):
         routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
 
         @contextmanager
         def witness(*_args, **kwargs):
-            self.assertEqual(
-                kwargs["arm_probe"].keywords, {"action_role": "workspace-backup"}
-            )
+            self.assertEqual(kwargs["arm_probe"].keywords, {"action_role": role})
             yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
 
-        path = (_DOC, _ref("backup_card"), _ref("backup_request"))
-        with (
-            self.fixture(core_delivery=False) as ax,
-            patch.object(
-                actor.archive_workspace_button, "hit", return_value=path
-            ) as hit,
-            patch.object(
-                actor.xorg_click_trace, "collect_output_click", side_effect=witness
-            ),
-            patch.object(x11, "collect_click") as core,
+        path = (_DOC, _ref("archive_card"), _ref("archive_request"))
+        for role, method, route in (
+            ("workspace-backup", "hit", actor.route_workspace_backup),
+            ("workspace-restore", "hit_restore", actor.route_workspace_restore),
         ):
-            self.assertIs(
-                actor.route_workspace_backup(
-                    ax.browser,
-                    ax.tab,
-                    session="c12",
-                    window=_TARGET.window,
-                    point=(34, 56),
-                    deadline=_due(),
-                    xi2_devices=(2, 4),
+            with (
+                self.subTest(role=role),
+                self.fixture(core_delivery=False) as ax,
+                patch.object(
+                    actor.archive_workspace_button, method, return_value=path
+                ) as hit,
+                patch.object(
+                    actor.xorg_click_trace, "collect_output_click", side_effect=witness
                 ),
-                routed,
-            )
-            self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
-            self.assertEqual(
-                [
-                    (row.kwargs["enabled"], row.kwargs["previous"])
-                    for row in hit.call_args_list
-                ],
-                [(True, None), (True, path), (True, path), (False, path)],
-            )
-            core.assert_not_called()
+                patch.object(x11, "collect_click") as core,
+            ):
+                self.assertIs(
+                    route(
+                        ax.browser,
+                        ax.tab,
+                        session="c12",
+                        window=_TARGET.window,
+                        point=(34, 56),
+                        deadline=_due(),
+                        xi2_devices=(2, 4),
+                    ),
+                    routed,
+                )
+                self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
+                self.assertEqual(
+                    [
+                        (row.kwargs["enabled"], row.kwargs["previous"])
+                        for row in hit.call_args_list
+                    ],
+                    [(True, None), (True, path), (True, path), (False, path)],
+                )
+                core.assert_not_called()
 
     def test_panel_choice_is_the_exact_unique_button_in_the_approved_navigation(self):
         panel = actor.manager_panel_navigation.Panel.BACKUPS

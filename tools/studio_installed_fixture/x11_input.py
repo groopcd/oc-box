@@ -46,6 +46,11 @@ class _ViewButton(Enum):
     REFRESH = ("studio-refresh-chat", "Refresh transcript", "push button")
     PANELS = ("studio-approval-check", "Show approved panels", "push button")
     WORKSPACE_BACKUP = ("workspace-backup", "Request: Back up workspace", "push button")
+    WORKSPACE_RESTORE = (
+        "workspace-restore",
+        "Request: Restore workspace",
+        "push button",
+    )
 
 
 _VIEW_ROLES = {
@@ -54,6 +59,7 @@ _VIEW_ROLES = {
     _ViewButton.REFRESH: "refresh-chat",
     _ViewButton.PANELS: "show-panels",
     _ViewButton.WORKSPACE_BACKUP: "workspace-backup",
+    _ViewButton.WORKSPACE_RESTORE: "workspace-restore",
 }
 
 
@@ -501,6 +507,23 @@ def route_workspace_backup(
     )
 
 
+def route_workspace_restore(
+    browser, tab, *, session, window, point, deadline, xi2_devices
+):
+    """Witness the restore proposal without providing its host approval."""
+    delivery._require(xi2_devices is not None, "x11-studio-view-tab-unverified")
+    return _click_view(
+        browser,
+        tab,
+        _ViewButton.WORKSPACE_RESTORE,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
 def route_workspace_panel(
     browser, tab, *, panel, session, window, point, deadline, xi2_devices
 ):
@@ -725,8 +748,16 @@ def _arm_button(
                         enabled=enabled,
                         previous=None if expected is None else expected[1],
                     )
-                elif control is _ViewButton.WORKSPACE_BACKUP:
-                    path = archive_workspace_button.hit(
+                elif control in (
+                    _ViewButton.WORKSPACE_BACKUP,
+                    _ViewButton.WORKSPACE_RESTORE,
+                ):
+                    hit = (
+                        archive_workspace_button.hit
+                        if control is _ViewButton.WORKSPACE_BACKUP
+                        else archive_workspace_button.hit_restore
+                    )
+                    path = hit(
                         binding,
                         target,
                         bound,
