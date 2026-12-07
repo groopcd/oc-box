@@ -14,9 +14,11 @@ from typing import NamedTuple
 if __package__:
     from . import studio_terminal_first_exec as first_exec
     from . import web_studio_guest_prepared_profile as prepared
+    from . import web_studio_guest_terminal_authority as authority
 else:
     import studio_terminal_first_exec as first_exec
     import web_studio_guest_prepared_profile as prepared
+    import web_studio_guest_terminal_authority as authority
 
 
 # Linux x86-64 UAPI. The mount is detached until a separate, qualified
@@ -43,6 +45,7 @@ _ELF = (
     _LIB + "libc.so.6",
 )
 _DIRS = ("etc", "usr", "usr/bin", "usr/lib", _LIB.rstrip("/"), "usr/lib64")
+_MOUNT_PATHS = ("usr/bin/bash", "usr/lib", "usr/lib64", "etc")
 _LINKS = {
     _LIB + "libtinfo.so.6": "libtinfo.so.6.4",
     "usr/lib64/ld-linux-x86-64.so.2": "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
@@ -225,13 +228,12 @@ class _ShellView:
         and exact target mountpoints. The caller owns any attachment and its
         retirement. Releasing a descriptor does not unmount an attached clone.
         """
-        paths = ("usr/bin/bash", "usr/lib", "usr/lib64", "etc")
         with ExitStack() as clones:
             try:
                 self._check_scope(deadline)
                 _readonly(self._view)
                 fds = []
-                for path in paths:
+                for path in _MOUNT_PATHS:
                     _budget(deadline)
                     fd = self._call(
                         _OPEN_TREE,
@@ -253,6 +255,49 @@ class _ShellView:
                 self._live = False
                 raise ShellViewError() from None
             yield ShellMounts(*fds)
+
+    def check_placed(self, *, deadline):
+        """Read back the exact staged targets through the original sibling root."""
+        try:
+            self._check_scope(deadline)
+            with ExitStack() as stack:
+                task = _open(stack, "/proc/1", _PATH_DIR)
+                mounts = authority._mount_table(task)
+                for name in ("lib", "lib64"):
+                    _require(os.readlink(name, dir_fd=self._root) == "usr/" + name)
+                for path in _MOUNT_PATHS:
+                    _budget(deadline)
+                    target = b"/" + os.fsencode(path)
+                    mount, parent, _ = authority.linux._exact_mount(mounts, target)
+                    # The reviewed views replace only these four immediate
+                    # targets on the original root. An overmount within the
+                    # ELF/loader/Readline tree defeats that closure.
+                    _require(
+                        parent == self._root_mount
+                        and not any(name.startswith(target + b"/") for name in mounts)
+                    )
+                    selected = authority.linux._keep(
+                        stack,
+                        authority.linux._openat2(
+                            self._root,
+                            os.fsencode(path),
+                            os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            cross=True,
+                        ),
+                    )
+                    _require(
+                        prepared._mount(selected) == mount
+                        and os.path.samestat(
+                            os.fstat(selected),
+                            os.stat(path, dir_fd=self._view, follow_symlinks=False),
+                        )
+                    )
+                    _readonly(selected)
+            self._check_scope(deadline)
+        except (OSError, ValueError, OverflowError):
+            self._live = False
+            raise ShellViewError() from None
+        return self
 
 
 @contextmanager

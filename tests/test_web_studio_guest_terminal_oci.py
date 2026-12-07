@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_box import web_studio_guest_terminal_oci as oci
 
@@ -31,7 +32,7 @@ _PROGRAM = b"".join(
     )
 )
 _STATUS = (
-    b"Threads:\t1\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t2\n"
+    b"Threads:\t1\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n"
     b"CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n"
     b"CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\n"
     b"CapAmb:\t0000000000000000\n"
@@ -200,15 +201,15 @@ class OriginalOCIReadTests(unittest.TestCase):
 
 class ParkedOCIReadbackTests(unittest.TestCase):
     def test_requires_one_new_filter_and_zero_of_every_capability_set(self):
-        oci.verify_parked_status(_STATUS, inherited_filters=1)
+        oci.verify_parked_status(_STATUS, inherited_filters=0)
         cases = [
-            (_STATUS, 2),
+            (_STATUS, 1),
             (_STATUS, True),
-            (_STATUS.replace(b"Threads:\t1", b"Threads:\t2"), 1),
-            (_STATUS.replace(b"NoNewPrivs:\t1", b"NoNewPrivs:\t0"), 1),
-            (_STATUS.replace(b"Seccomp:\t2", b"Seccomp:\t0"), 1),
-            (_STATUS + b"Seccomp: 2\n", 1),
-            (_STATUS.replace(b"Seccomp_filters:\t2\n", b""), 1),
+            (_STATUS.replace(b"Threads:\t1", b"Threads:\t2"), 0),
+            (_STATUS.replace(b"NoNewPrivs:\t1", b"NoNewPrivs:\t0"), 0),
+            (_STATUS.replace(b"Seccomp:\t2", b"Seccomp:\t0"), 0),
+            (_STATUS + b"Seccomp: 2\n", 0),
+            (_STATUS.replace(b"Seccomp_filters:\t1\n", b""), 0),
         ]
         for field in (b"CapInh", b"CapPrm", b"CapEff", b"CapBnd", b"CapAmb"):
             cases.append(
@@ -216,7 +217,7 @@ class ParkedOCIReadbackTests(unittest.TestCase):
                     _STATUS.replace(
                         field + b":\t0000000000000000", field + b":\t0000000000000001"
                     ),
-                    1,
+                    0,
                 )
             )
         for status, inherited in cases:
@@ -225,6 +226,46 @@ class ParkedOCIReadbackTests(unittest.TestCase):
                 self.assertRaises(oci.TerminalOCIError),
             ):
                 oci.verify_parked_status(status, inherited_filters=inherited)
+
+    def test_placed_recheck_pins_child_status_and_label_inside_the_local_census(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        local = object.__new__(oci._LocalSibling)
+        label = b"unconfined\n"
+        child = root / "17"
+        for directory, status in (
+            (root / "1", _STATUS),
+            (child, _STATUS.replace(b"Threads:\t1", b"Threads:\t2")),
+        ):
+            (directory / "attr").mkdir(parents=True)
+            (directory / "attr/current").write_bytes(label)
+            (directory / "status").write_bytes(status)
+        local._proc = os.open(root, oci._TASK_DIRECTORY)
+        self.addCleanup(os.close, local._proc)
+        local._task = os.open(root / "1", oci._TASK_DIRECTORY)
+        self.addCleanup(os.close, local._task)
+        local.census = Mock(return_value=local)
+        deadline = monotonic() + 3
+
+        def check():
+            oci.verify_placed_restrictions(local, label, 17, deadline=deadline)
+
+        with patch.object(oci, "_dumpable", return_value=0) as dumpable:
+            check()
+            self.assertEqual(local.census.call_count, 2)
+            local.census.assert_called_with(17, deadline=deadline)
+            (child / "attr/current").write_bytes(b"changed\n")
+            with self.assertRaises(oci.TerminalOCIError):
+                check()
+            (child / "attr/current").write_bytes(label)
+            (child / "status").write_bytes(
+                _STATUS.replace(b"Seccomp_filters:\t1", b"Seccomp_filters:\t2")
+            )
+            with self.assertRaises(oci.TerminalOCIError):
+                check()
+            (child / "status").write_bytes(_STATUS)
+            dumpable.return_value = 1
+            with self.assertRaises(oci.TerminalOCIError):
+                check()
 
 
 if __name__ == "__main__":
