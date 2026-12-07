@@ -1,0 +1,796 @@
+"""One ordered browser exercise's private invitation and crop review.
+
+The supervisor owns the separate controlling TTY; it never lends it. Create
+``OperatorCase`` under the admitted root supervisor, loan its close-on-exec
+endpoint once through the existing verified launch chain, then ``serve`` with
+the independently pinned exercise, its original pidfd and exact launch argv.
+Every intermediary must close its copy before the exercise sends. The exercise
+adopts the endpoint before starting other children.
+
+The positional protocol is hello, one invitation, one three-rectangle review
+and write EOF. It cannot attest a click, native result, capture, browser
+pairing, or case completion. The admitted exercise and its live owner/window
+checks own the origin and geometry evidence; the handler only reviews it.
+"""
+
+import base64
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+from math import ceil
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import socket
+import stat
+import struct
+from threading import current_thread, main_thread
+from time import monotonic
+
+
+_BROWSERS = ("brave", "firefox")
+_SLOTS = {
+    "primary": "primary",
+    "primary_original_open_code": "primary",
+    "repeat": "repeat",
+}
+_BOOT = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n")
+_SHA = re.compile(r"[a-f0-9]{64}")
+_MANAGER = re.compile(
+    r"http://manager\.[a-f0-9]{32}\.localhost:([1-9][0-9]{0,4})/studio"
+)
+_GEO = struct.Struct("!14H")
+_CRED = struct.Struct("=iII")
+_FD = struct.Struct("=i")
+_DOMAIN = b"oc-box/studio-ordered-operator/v1\0"
+_MAGIC = b"OSO1"
+_READY, _HELLO, _BOUND = b"R", b"H", b"B"
+_INVITE, _SHOWN, _CROP = b"I", b"S", b"C"
+_APPROVED, _LAST, _RETIRED = b"A", b"X", b"T"
+_MAX_FRAME = 256
+_CASE_SECONDS = 35 * 60
+_INVITATION_SECONDS = 60
+_REVIEW_SECONDS = 60
+_NAMESPACES = ("user", "pid", "mnt", "net", "cgroup", "uts", "ipc", "time")
+
+
+class OperatorRefused(ValueError):
+    """Fixed failure category; no invitation, typed answer, or peer metadata."""
+
+
+def _require(condition, category="studio-operator-channel-unverified"):
+    if not condition:
+        raise OperatorRefused(category)
+
+
+@contextmanager
+def _private_errors():
+    try:
+        yield
+    except OperatorRefused:
+        raise
+    except Exception:
+        raise OperatorRefused("studio-operator-channel-unverified") from None
+
+
+def _remaining(deadline):
+    left = deadline - monotonic()
+    _require(left > 0, "studio-operator-channel-timeout")
+    return left
+
+
+def _deadline(deadline):
+    _require(
+        type(deadline) in (float, int) and 0 < deadline - monotonic() <= _CASE_SECONDS,
+        "studio-operator-deadline-unverified",
+    )
+
+
+def _hex(value):
+    return type(value) is str and _SHA.fullmatch(value) is not None
+
+
+def _unsigned(value):
+    return type(value) is int and 0 <= value < 2**32 - 1
+
+
+def _manager(url):
+    match = _MANAGER.fullmatch(url) if type(url) is str else None
+    _require(
+        match is not None and int(match[1]) <= 65535,
+        "studio-operator-invitation-unverified",
+    )
+    return url
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Invitation:
+    """A single canonical loopback manager URL with its exact private fragment."""
+
+    link: str
+
+    @property
+    def manager_url(self):
+        return self.link.partition("#")[0]
+
+    def __post_init__(self):
+        _require(type(self.link) is str and len(self.link) <= 128)
+        url, separator, token = self.link.partition("#")
+        _manager(url)
+        _require(
+            separator and re.fullmatch(r"[A-Za-z0-9_-]{43}", token),
+            "studio-operator-invitation-unverified",
+        )
+        decoded = base64.urlsafe_b64decode(token + "=")
+        _require(
+            len(decoded) == 32
+            and base64.urlsafe_b64encode(decoded)[:-1].decode("ascii") == token,
+            "studio-operator-invitation-unverified",
+        )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class CropReview:
+    """The Original view's three exact, ordered rectangles; never pixel data."""
+
+    stage: tuple[int, int]
+    rects: tuple[tuple[int, int, int, int], ...]
+
+    def __post_init__(self):
+        _require(
+            type(self.stage) is tuple
+            and len(self.stage) == 2
+            and all(type(dim) is int and 1 <= dim <= 32767 for dim in self.stage)
+            and type(self.rects) is tuple
+            and len(self.rects) == 3,
+            "studio-operator-crop-unverified",
+        )
+        for rect in self.rects:
+            _require(
+                type(rect) is tuple
+                and len(rect) == 4
+                and all(type(value) is int for value in rect),
+                "studio-operator-crop-unverified",
+            )
+            x, y, width, height = rect
+            _require(
+                1 <= width <= 512
+                and 1 <= height <= 56
+                and 0 <= x <= self.stage[0] - width
+                and 0 <= y <= self.stage[1] - height,
+                "studio-operator-crop-unverified",
+            )
+        _require(len(set(self.rects)) == 3, "studio-operator-crop-unverified")
+
+    def _pack(self):
+        return _GEO.pack(*self.stage, *(part for rect in self.rects for part in rect))
+
+    @classmethod
+    def _unpack(cls, data):
+        values = _GEO.unpack(data)
+        return cls(values[:2], tuple(values[start : start + 4] for start in (2, 6, 10)))
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class CaseScope:
+    """Independent original-launch pins and one fixed review slot."""
+
+    browser: str
+    owner_role: str
+    uid: int
+    gid: int
+    boot: bytes
+    admission_sha256: str
+    exercise_sha256: str
+    launcher_sha256: str
+    store_sha256: str
+    slot: str = "primary_original_open_code"
+
+    def __post_init__(self):
+        _require(
+            type(self.browser) is str
+            and self.browser in _BROWSERS
+            and type(self.owner_role) is str
+            and type(self.slot) is str
+            and _SLOTS.get(self.slot) == self.owner_role
+            and (self.slot != "repeat" or self.browser == "brave")
+            and _unsigned(self.uid)
+            and self.uid != 0
+            and _unsigned(self.gid)
+            and self.gid != 0
+            and type(self.boot) is bytes
+            and _BOOT.fullmatch(self.boot) is not None
+            and all(
+                _hex(pin)
+                for pin in (
+                    self.admission_sha256,
+                    self.exercise_sha256,
+                    self.launcher_sha256,
+                    self.store_sha256,
+                )
+            ),
+            "studio-operator-case-unverified",
+        )
+
+    def _binding(self):
+        return sha256(
+            _DOMAIN
+            + bytes([_BROWSERS.index(self.browser)])
+            + bytes([tuple(_SLOTS).index(self.slot)])
+            + struct.pack("!II", self.uid, self.gid)
+            + self.boot
+            + b"".join(
+                bytes.fromhex(pin)
+                for pin in (
+                    self.admission_sha256,
+                    self.exercise_sha256,
+                    self.launcher_sha256,
+                    self.store_sha256,
+                )
+            )
+        ).digest()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ExercisePeer:
+    """Exact independently measured exercise and its unreaped local runner."""
+
+    pid: int
+    pidfd: int
+    parent_pid: int
+    argv: tuple[str, ...]
+
+    def __post_init__(self):
+        _require(
+            type(self.pid) is int
+            and 1 < self.pid < 2**31
+            and type(self.parent_pid) is int
+            and 1 < self.parent_pid < 2**31
+            and self.pid != self.parent_pid
+            and type(self.pidfd) is int
+            and self.pidfd >= 3
+            and type(self.argv) is tuple
+            and len(self.argv) <= 256
+            and len(self.argv) > 5
+            and all(type(word) is str and "\0" not in word for word in self.argv)
+            and self.argv[1:4] == ("-I", "-S", "-B")
+            and Path(self.argv[0]).is_absolute()
+            and Path(self.argv[4]).is_absolute()
+            and len(_argv(self.argv)) <= 32 * 1024,
+            "studio-operator-exercise-unverified",
+        )
+
+
+def _argv(words):
+    return b"\0".join(map(os.fsencode, words)) + b"\0"
+
+
+def _null_streams(stats):
+    rdev = os.stat("/dev/null").st_rdev
+    return all(stat.S_ISCHR(info.st_mode) and info.st_rdev == rdev for info in stats)
+
+
+def _bounded(path, size, category="studio-operator-channel-unverified"):
+    with path.open("rb") as stream:
+        raw = stream.read(size + 1)
+    _require(len(raw) <= size, category)
+    return raw
+
+
+def _stamp(info):
+    return info.st_dev, info.st_ino
+
+
+def _file_stamp(info):
+    return _stamp(info) + (
+        info.st_uid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _mount(fd):
+    raw = _bounded(Path(f"/proc/self/fdinfo/{fd}"), 4096)
+    rows = re.findall(rb"^mnt_id:\s+([1-9][0-9]{0,19})$", raw, re.MULTILINE)
+    _require(len(rows) == 1, "studio-operator-domain-unverified")
+    return rows[0]
+
+
+def _boot():
+    path = Path("/proc/sys/kernel/random/boot_id")
+    flags = os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
+    root = os.open("/proc", os.O_PATH | flags | os.O_DIRECTORY)
+    try:
+        fd = os.open(path, os.O_RDONLY | flags)
+        try:
+            info = os.fstat(fd)
+            _require(
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == 0
+                and not info.st_mode & 0o022
+                and _stamp(info) == _stamp(path.lstat())
+                and _mount(fd) == _mount(root),
+                "studio-operator-domain-unverified",
+            )
+            boot = os.read(fd, 64)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(root)
+    _require(_BOOT.fullmatch(boot), "studio-operator-domain-unverified")
+    return boot
+
+
+def _domain(process):
+    return tuple(_stamp((process / "ns" / name).stat()) for name in _NAMESPACES)
+
+
+def _pid_live(fd, pid):
+    path = Path(f"/proc/self/fdinfo/{fd}")
+    _require(
+        os.readlink(f"/proc/self/fd/{fd}") == "anon_inode:[pidfd]"
+        and re.findall(rb"^Pid:\s+(-?[0-9]+)$", _bounded(path, 4096), re.MULTILINE)
+        == [str(pid).encode("ascii")],
+        "studio-operator-peer-unverified",
+    )
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    _require(not poll.poll(0), "studio-operator-peer-not-live")
+
+
+def _status(status, name):
+    rows = re.findall(
+        rb"^" + name + rb":\s+([0-9 \t]+)$",
+        status,
+        re.MULTILINE,
+    )
+    _require(len(rows) == 1, "studio-operator-exercise-unverified")
+    return tuple(map(int, rows[0].split()))
+
+
+def _groups_cleared(status):
+    return re.findall(rb"^Groups:[ \t]*([0-9 \t]*)$", status, re.MULTILINE) == [b""]
+
+
+class _Exercise:
+    def __init__(self, scope, peer, domain, deadline):
+        self.peer, self._scope = peer, scope
+        self._root = Path(f"/proc/{peer.pid}")
+        self._argv = _argv(peer.argv)
+        self._domain = domain
+        self._python = Path(peer.argv[0])
+        self._script = Path(peer.argv[4])
+        expected = scope.exercise_sha256
+        fd = os.open(
+            self._script, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        )
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            _require(
+                stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1
+                and info.st_uid == scope.uid
+                and stat.S_IMODE(info.st_mode) in (0o400, 0o500)
+                and 0 < info.st_size <= 1024**2,
+                "studio-operator-exercise-unverified",
+            )
+            data = stream.read(info.st_size + 1)
+            self._script_stamp = _file_stamp(info)
+            _require(
+                len(data) == info.st_size
+                and sha256(data).hexdigest() == expected
+                and _file_stamp(os.fstat(fd)) == self._script_stamp,
+                "studio-operator-exercise-unverified",
+            )
+        self.current(deadline)
+
+    def current(self, deadline):
+        peer, scope, root = self.peer, self._scope, self._root
+        _remaining(deadline)
+        _pid_live(peer.pidfd, peer.pid)
+        status = _bounded(root / "status", 32 * 1024)
+        _require(
+            _boot() == scope.boot
+            and _domain(root) == self._domain == _domain(Path("/proc/self"))
+            and _status(status, b"Uid") == (scope.uid,) * 4
+            and _status(status, b"Gid") == (scope.gid,) * 4
+            and _status(status, b"PPid") == (peer.parent_pid,)
+            and _groups_cleared(status)
+            and os.getsid(peer.pid) == os.getpgid(peer.pid) == peer.pid
+            and _stamp((root / "exe").stat()) == _stamp(self._python.stat())
+            and _file_stamp(self._script.lstat()) == self._script_stamp
+            and _bounded(
+                root / "cmdline", len(self._argv), "studio-operator-exercise-unverified"
+            )
+            == self._argv
+            and _null_streams(root.joinpath(f"fd/{fd}").stat() for fd in (0, 1, 2)),
+            "studio-operator-exercise-unverified",
+        )
+        _pid_live(peer.pidfd, peer.pid)
+        _remaining(deadline)
+
+
+class _Wire:
+    def __init__(self, sock, *, peer_pid, uid, gid):
+        self.sock = sock
+        self._cred = _CRED.pack(peer_pid, uid, gid)
+        self._check()
+        self.sock.setblocking(False)
+
+    def _check(self):
+        _require(
+            self.sock.family == socket.AF_UNIX
+            and self.sock.type == socket.SOCK_SEQPACKET
+            and self.sock.getsockname() == self.sock.getpeername() == ""
+            and not os.get_inheritable(self.sock.fileno())
+        )
+
+    def _receive(self):
+        try:
+            raw, controls, flags, _ = self.sock.recvmsg(
+                _MAX_FRAME,
+                socket.CMSG_SPACE(_CRED.size),
+                socket.MSG_CMSG_CLOEXEC,
+            )
+        except BlockingIOError:
+            return None
+        for level, kind, value in controls:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                for offset in range(0, len(value) - _FD.size + 1, _FD.size):
+                    os.close(_FD.unpack_from(value, offset)[0])
+        _require(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+        if not (raw or controls):
+            return b""
+        _require(
+            bool(raw)
+            and controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, self._cred)]
+            and raw.startswith(_MAGIC)
+        )
+        self._check()
+        return raw
+
+    def receive(self, pidfd, deadline, current):
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        poll = select.poll()
+        poll.register(self.sock, select.POLLIN)
+        poll.register(pidfd, select.POLLIN)
+        while True:
+            _remaining(deadline)
+            packet = self._receive()
+            if packet is not None:
+                current(deadline)
+                return packet
+            events = poll.poll(ceil(_remaining(deadline) * 1000))
+            _remaining(deadline)
+            _require(
+                events
+                and all(
+                    fd == self.sock.fileno()
+                    and not mask & (select.POLLERR | select.POLLNVAL)
+                    for fd, mask in events
+                ),
+                "studio-operator-peer-not-live",
+            )
+
+    def quiet(self):
+        _require(self._receive() is None)
+
+    def send(self, body):
+        self._check()
+        # Linux autobinds an unnamed sender if its own SO_PASSCRED is on.
+        # Credential reception is enabled only while this end is reading.
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 0)
+        _require(0 < len(body) <= _MAX_FRAME and self.sock.send(body) == len(body))
+
+
+def _credentials(sock):
+    return _CRED.unpack(
+        sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CRED.size)
+    )
+
+
+def _supervisor():
+    _require(
+        current_thread() is main_thread()
+        and os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 0,
+        "studio-operator-supervisor-unverified",
+    )
+
+
+def _frame(operation, binding, payload=b""):
+    return _MAGIC + operation + binding + payload
+
+
+def _review_binding(binding, origin, proposal):
+    return sha256(_DOMAIN + b"crop\0" + binding + origin + proposal).digest()
+
+
+class OperatorCase:
+    """One root-side socket loan and exact TTY handler, without process waits."""
+
+    def __init__(self, scope, *, deadline):
+        with _private_errors():
+            _supervisor()
+            _deadline(deadline)
+            _require(type(scope) is CaseScope and _boot() == scope.boot)
+            self._scope, self._deadline = scope, deadline
+            self._pid = os.getpid()
+            self._domain = _domain(Path("/proc/self"))
+            _require(
+                self._domain == _domain(Path("/proc/1")),
+                "studio-operator-domain-unverified",
+            )
+            self._loaned = self._spent = False
+            self._host, self._loan = socket.socketpair(
+                socket.AF_UNIX, socket.SOCK_SEQPACKET
+            )
+            try:
+                self._host.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            except BaseException:
+                self._host.close()
+                self._loan.close()
+                raise
+
+    def _owned(self):
+        _supervisor()
+        _require(self._pid == os.getpid())
+
+    @contextmanager
+    def loan(self):
+        """Loan only the exercise endpoint; close this copy after dispatch."""
+        self._owned()
+        _require(not (self._loaned or self._spent))
+        self._loaned = True
+        try:
+            _remaining(self._deadline)
+            yield self._loan.fileno()
+        finally:
+            self._loan.close()
+
+    def serve(self, peer, terminal, *, manager_url=None):
+        """Serve only the root terminal's ``invitation`` and ``crop`` methods.
+
+        The caller supplies the independently pinned exact exercise, retains
+        its pidfd and process custody, and keeps the separate TTY in scope.
+        ``manager_url`` may be a separately known fragment-free origin.
+        Otherwise it is taken only from the authenticated, reviewed exercise,
+        which has already checked its exact installed owner and listeners.
+        A True return means only this crop approval completed over the wire.
+        Supply the review's full case deadline; its TTY approval is additionally
+        capped at sixty seconds. The grounded window owner rechecks its own
+        bindings after this channel retires.
+        """
+        self._owned()
+        _require(self._loaned and self._loan.fileno() == -1 and not self._spent)
+        self._spent = True
+        with self._host, _private_errors():
+            scope, deadline = self._scope, self._deadline
+            _require(type(peer) is ExercisePeer)
+            if manager_url is not None:
+                _manager(manager_url)
+            exercise = _Exercise(scope, peer, self._domain, deadline)
+            wire = _Wire(self._host, peer_pid=peer.pid, uid=scope.uid, gid=scope.gid)
+
+            def current(until):
+                self._owned()
+                exercise.current(until)
+
+            def receive(until=deadline):
+                return wire.receive(peer.pidfd, until, current)
+
+            binding = scope._binding()
+            _require(receive() == _frame(_READY, binding))
+            wire.quiet()
+            binding += secrets.token_bytes(32)
+            wire.send(_frame(_HELLO, binding))
+            _require(receive() == _frame(_BOUND, binding))
+            prefix = _frame(_INVITE, binding)
+            packet = receive()
+            _require(packet.startswith(prefix))
+            invitation = Invitation(packet[len(prefix) :].decode("ascii"))
+            _require(manager_url is None or invitation.manager_url == manager_url)
+            origin = sha256(invitation.manager_url.encode("ascii")).digest()
+            del packet
+            wire.quiet()
+            display_deadline = min(deadline, monotonic() + _INVITATION_SECONDS)
+            current(display_deadline)
+            _require(
+                terminal.invitation(
+                    scope.browser,
+                    scope.owner_role,
+                    invitation.link,
+                    deadline=display_deadline,
+                )
+                is None,
+                "studio-operator-invitation-display-unverified",
+            )
+            del invitation
+            current(display_deadline)
+            wire.quiet()
+            wire.send(_frame(_SHOWN, binding, origin))
+
+            prefix = _frame(_CROP, binding, origin)
+            wire.send(prefix)
+            packet = receive()
+            _require(
+                packet.startswith(prefix) and len(packet) == len(prefix) + _GEO.size
+            )
+            proposal = packet[len(prefix) :]
+            review = CropReview._unpack(proposal)
+            review_deadline = min(deadline, monotonic() + _REVIEW_SECONDS)
+            wire.quiet()
+            current(review_deadline)
+            try:
+                answer = terminal.crop(
+                    scope.browser,
+                    scope.slot,
+                    review.stage,
+                    review.rects,
+                    deadline=review_deadline,
+                )
+            except Exception:
+                raise OperatorRefused("studio-operator-crop-unverified") from None
+            current(review_deadline)
+            _require(type(answer) is bool, "studio-operator-crop-unverified")
+            # A negative answer closes the channel without approval.
+            wire.quiet()
+            if not answer:
+                return False
+            reviewed = _review_binding(binding, origin, proposal)
+            wire.send(_frame(_APPROVED, reviewed))
+            _require(receive(review_deadline) == _frame(_LAST, reviewed))
+            # Receive exact protocol EOF before freeing the exercise to
+            # capture. Its process exit is still owned by the outer worker.
+            _require(receive(review_deadline) == b"")
+            wire.send(_frame(_RETIRED, reviewed))
+            return True
+
+    def close(self):
+        self._owned()
+        self._spent = True
+        self._loan.close()
+        self._host.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class ExerciseOperator:
+    """Exercise-only endpoint; holds no TTY and passes no fds to its children."""
+
+    def __init__(self, fd, scope, *, deadline):
+        with _private_errors():
+            _require(type(fd) is int and fd >= 3)
+            os.set_inheritable(fd, False)
+            sock = socket.socket(fileno=fd)
+            try:
+                _deadline(deadline)
+                _require(type(scope) is CaseScope and current_thread() is main_thread())
+                pid = os.getpid()
+                _require(
+                    os.getuid() == os.geteuid() == scope.uid
+                    and os.getgid() == os.getegid() == scope.gid
+                    and not os.getgroups()
+                    and os.getsid(0) == os.getpgrp() == pid
+                    and _null_streams(os.fstat(stream) for stream in (0, 1, 2)),
+                    "studio-operator-exercise-unverified",
+                )
+                self._pid, self._scope, self._deadline = pid, scope, deadline
+                self._domain = _domain(Path("/proc/self"))
+                self._parent = os.getppid()
+                supervisor, uid, gid = _credentials(sock)
+                _require(supervisor > 1 and supervisor != pid and uid == gid == 0)
+                self._supervisor, self._origin = supervisor, None
+                self._wire = _Wire(sock, peer_pid=supervisor, uid=0, gid=0)
+                self._pidfd = os.pidfd_open(supervisor)
+                try:
+                    binding = scope._binding()
+                    self._current(deadline)
+                    self._wire.send(_frame(_READY, binding))
+                    hello = self._receive(deadline)
+                    prefix = _frame(_HELLO, binding)
+                    _require(
+                        hello.startswith(prefix) and len(hello) == len(prefix) + 32
+                    )
+                    self._binding = hello[len(_MAGIC) + 1 :]
+                    self._wire.send(_frame(_BOUND, self._binding))
+                except BaseException:
+                    os.close(self._pidfd)
+                    raise
+            except BaseException:
+                sock.close()
+                raise
+
+    def _owned(self):
+        _require(self._pid == os.getpid() and current_thread() is main_thread())
+
+    def _current(self, deadline):
+        self._owned()
+        _remaining(deadline)
+        _require(
+            self._pidfd is not None
+            and _boot() == self._scope.boot
+            and _domain(Path("/proc/self")) == self._domain
+            and os.getppid() == self._parent,
+            "studio-operator-domain-unverified",
+        )
+        _pid_live(self._pidfd, self._supervisor)
+
+    def _receive(self, deadline):
+        return self._wire.receive(self._pidfd, deadline, self._current)
+
+    def invitation(self, invitation):
+        """Display exactly one consumed, separately verified foreground link."""
+        self._owned()
+        try:
+            with _private_errors():
+                _require(self._origin is None and type(invitation) is Invitation)
+                origin = sha256(invitation.manager_url.encode("ascii")).digest()
+                self._current(self._deadline)
+                self._wire.send(
+                    _frame(_INVITE, self._binding, invitation.link.encode("ascii"))
+                )
+                _require(
+                    self._receive(self._deadline)
+                    == _frame(_SHOWN, self._binding, origin)
+                )
+                self._origin = origin
+        except BaseException:
+            self.close()
+            raise
+
+    def crop(self, review, *, manager_url, deadline):
+        """Approve the exact current Original review once, or raise."""
+        self._owned()
+        try:
+            with _private_errors():
+                manager_url = _manager(manager_url)
+                _require(
+                    type(deadline) in (int, float)
+                    and monotonic() < deadline <= self._deadline
+                    and type(review) is CropReview
+                    and self._origin == sha256(manager_url.encode("ascii")).digest(),
+                    "studio-operator-crop-unverified",
+                )
+                proposal = review._pack()
+                prefix = _frame(_CROP, self._binding, self._origin)
+                _require(self._receive(deadline) == prefix)
+                self._current(deadline)
+                self._wire.send(prefix + proposal)
+                reviewed = _review_binding(self._binding, self._origin, proposal)
+                _require(
+                    self._receive(deadline) == _frame(_APPROVED, reviewed),
+                    "studio-operator-crop-unverified",
+                )
+                self._wire.quiet()
+                self._current(deadline)
+                self._wire.send(_frame(_LAST, reviewed))
+                self._wire.sock.shutdown(socket.SHUT_WR)
+                _require(
+                    self._receive(deadline) == _frame(_RETIRED, reviewed),
+                    "studio-operator-crop-unverified",
+                )
+                _require(self._receive(deadline) == b"")
+        finally:
+            self.close()
+
+    def close(self):
+        self._owned()
+        if self._pidfd is not None:
+            os.close(self._pidfd)
+            self._pidfd = None
+        self._wire.sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
