@@ -727,18 +727,22 @@ adapter. An independently admitted disposable guest controller must provide:
   sources and exact BPF object are sealed before launch. Supply the BPF
   artifact matching the existing `_OBJECT_SHA256` pin; merely rebuilding the
   source or compiling with a different toolchain establishes no match.
-- The exact installed actor and original Xorg and browser pidfds, with an
-  independently reviewed `ClickScope` for the stock account, display, action
-  role, recipient XID and points, and XI2 devices. The controller owns one
-  initially unnamed `AF_UNIX/SOCK_SEQPACKET` pair, with `SO_PASSCRED` enabled
-  on both ends, and loans just its actor endpoint to that process. Wrap only
-  the assigned action in `approved_actor()` and call `serve()` on the root
-  endpoint with the same scope and a bounded `monotonic_ns()` deadline. The
-  actor still verifies the original accessible role and hit before dispatch
-  and the same tab and geometry afterward. The root side checks that the
-  selected login1 session still owns the signed GDM/Xorg process and that the
-  original browser still matches its admitted image. Hold the original
-  descriptors until the action has returned.
+- The exact installed actor, its bound browser tab, and the reviewed action,
+  seat and already placed pointer. In the stock desktop account,
+  `xorg_click_scope.bind_click_scope()` measures the focused recipient, window
+  geometry, and XI2 route, and returns the exact `ClickScope` and original
+  Xorg and browser pidfd loans. It requires matching idle core and XI2
+  point samples and the existing accessibility check for the fixed control.
+  The controller owns one initially unnamed `AF_UNIX/SOCK_SEQPACKET` pair,
+  with `SO_PASSCRED` enabled on both ends, and loans just its actor endpoint
+  to that process. Hold the placement through the assigned action. The
+  action calls `approved_actor(…, placement=placement, deadline=…)`; the root
+  endpoint calls `serve()` with `placement.scope` and the original pidfds
+  through the controller's authenticated handoff. These deadlines use
+  `monotonic_ns()`. The actor rechecks the placement before it requests
+  arming and still verifies the accessible hit before dispatch and the same
+  tab and geometry afterward. The root side rechecks the selected login1
+  session, signed GDM/Xorg task and original stock browser image.
 
 The loader gets the root supervisor's original Xorg pidfd and the fixed plan
 via its separate PLAN/READY/STOP/RESULT exchange. The adapter releases the

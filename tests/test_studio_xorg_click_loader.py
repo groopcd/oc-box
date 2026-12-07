@@ -332,8 +332,9 @@ class SupervisorTests(unittest.TestCase):
                 )
                 files.enter_context(actor_end)
                 files.enter_context(root_end)
+                placement = SimpleNamespace(scope=scope)
                 actor = supervisor._ActorProbe(
-                    actor_end, os.getpid(), -1, scope, expiry
+                    actor_end, os.getpid(), -1, placement, expiry
                 )
                 files.callback(loader._ACTOR.reset, loader._ACTOR.set(actor))
                 with self.assertRaisesRegex(
@@ -368,8 +369,11 @@ class SupervisorTests(unittest.TestCase):
                 )
                 files.enter_context(actor_end)
                 files.enter_context(root_end)
+                placement = SimpleNamespace(
+                    scope=scope, xorg_pidfd=-1, recheck=lambda **_: scope
+                )
                 actor = supervisor._ActorProbe(
-                    actor_end, os.getpid(), -1, scope, expiry
+                    actor_end, os.getpid(), -1, placement, expiry
                 )
                 files.callback(loader._ACTOR.reset, loader._ACTOR.set(actor))
                 with self.assertRaisesRegex(DeliveryUnverified, "inert-stop"):
