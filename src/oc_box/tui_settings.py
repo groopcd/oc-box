@@ -264,7 +264,7 @@ class SettingsPanel(Vertical):
     def compose(self):
         with Vertical():
             yield Static(
-                "Dashboard preferences · Reset fills defaults; Apply changes this session",
+                "Dashboard settings · Reset fills defaults; Apply changes this session",
                 id="preferences-title",
                 markup=False,
             )
