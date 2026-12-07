@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -50,6 +52,46 @@ class ProductionOperandTests(unittest.TestCase):
         self.assertEqual(pasta[-2:], (b"--netns", os.fsencode(_KEY)))
         for flag in (b"-t", b"-u", b"-T", b"-U"):
             self.assertEqual(pasta[pasta.index(flag) + 1], b"none")
+
+    @unittest.skipUnless(os.getuid() == 0, "synthetic root-owned artifact pins")
+    def test_debian_order_requires_the_exact_separate_elf_pins(self):
+        with TemporaryDirectory() as scratch, ExitStack() as stack:
+            entries, descriptors = [], []
+            for name in ("podman", "pasta"):
+                path = Path(scratch) / name
+                content = b"\x7fELF" + name.encode("ascii")
+                path.write_bytes(content)
+                path.chmod(0o500)
+                entries.append((path, hashlib.sha256(content).hexdigest()))
+                descriptors.append(stack.enter_context(path.open("rb")).fileno())
+            stack.enter_context(
+                patch.object(egress, "_DEBIAN_PROGRAMS", tuple(entries))
+            )
+            deadline = monotonic() + 5
+            profile = egress._identify_debian_pasta(*descriptors, deadline=deadline)
+            scope = replace(
+                expected(123),
+                podman=entries[0][0],
+                pasta=entries[1][0],
+                _debian_pasta=profile,
+            )
+            self.assertEqual(
+                scope._commands()[1][-4:],
+                (b"--netns", os.fsencode(_KEY), b"--map-guest-addr", b"169.254.1.2"),
+            )
+            profile.check(*descriptors)
+            with self.assertRaises(egress.StageEgressUnverified):
+                profile.check(*reversed(descriptors))
+            with self.assertRaises(egress.StageEgressUnverified):
+                replace(scope, _debian_pasta=True)._commands()
+            path, _ = entries[1]
+            path.chmod(0o700)
+            path.write_bytes(b"\x7fELFpassx")
+            path.chmod(0o500)
+            with self.assertRaises(egress.StageEgressUnverified):
+                profile.check(*descriptors)
+            with self.assertRaises(egress.StageEgressUnverified):
+                egress._identify_debian_pasta(*descriptors, deadline=deadline)
 
     def test_other_native_subcommands_or_stores_cannot_supply_input_paths(self):
         for changes in (
