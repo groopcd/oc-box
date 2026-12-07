@@ -1,8 +1,8 @@
-"""Standalone v2 candidate for one visible Original OpenCode pair.
+"""Visible Original OpenCode pair from the literal stock 2.4.1 shape.
 
-No absolute timeline ordinal, input authority, or accepted report row is
-produced. This literal 2.4.1 shape still needs qualification in the pinned
-stock browser and with a separately verified on-screen capture adapter.
+The installed fixture supplies the separately reviewed crop adapter. This
+observer produces no absolute timeline ordinal, input authority or accepted
+report row, and its stock-browser layout still needs live qualification.
 """
 
 from dataclasses import dataclass

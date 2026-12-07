@@ -15,6 +15,10 @@
 #define SESSION CAST ".Session"
 #define STREAM CAST ".Stream"
 #define DBUS "org.freedesktop.DBus"
+#define DISPLAY "org.gnome.Mutter.DisplayConfig"
+#define MODE "siiddada{sv}"
+#define MONITOR "(ssss)a(" MODE ")a{sv}"
+#define LOGICAL "iiduba(ssss)a{sv}"
 
 static const char *scenario;
 static sd_bus *other;
@@ -79,6 +83,31 @@ static void check_record(sd_bus_message *msg)
     assert(sd_bus_message_exit_container(msg) > 0);
 }
 
+static int report_stage(sd_bus *bus, sd_bus_message *msg)
+{
+    sd_bus_message *reply = NULL;
+    assert(sd_bus_message_new_method_return(msg, &reply) >= 0);
+    assert(sd_bus_message_append(reply, "u", (uint32_t)42) >= 0);
+    assert(sd_bus_message_open_container(reply, 'a', "(" MONITOR ")") >= 0);
+    assert(sd_bus_message_open_container(reply, 'r', MONITOR) >= 0);
+    assert(sd_bus_message_append(reply, "(ssss)", "output", "vendor", "product", "serial") >= 0);
+    assert(sd_bus_message_open_container(reply, 'a', "(" MODE ")") >= 0);
+    assert(sd_bus_message_append(reply, "(" MODE ")", "1280x800", 1280, 800,
+                                 60.0, 1.0, 1, 1.0, 1, "is-current", "b", 1) >= 0);
+    assert(sd_bus_message_close_container(reply) >= 0);
+    assert(sd_bus_message_append(reply, "a{sv}", 0) >= 0);
+    assert(sd_bus_message_close_container(reply) >= 0);
+    assert(sd_bus_message_close_container(reply) >= 0);
+    assert(sd_bus_message_open_container(reply, 'a', "(" LOGICAL ")") >= 0);
+    assert(sd_bus_message_append(reply, "(" LOGICAL ")", 0, 0, is("stage-scaled") ? 2.0 : 1.0,
+                                 (uint32_t)0, 1, 1, "output", "vendor", "product", "serial", 0) >= 0);
+    assert(sd_bus_message_close_container(reply) >= 0);
+    assert(sd_bus_message_append(reply, "a{sv}", 0) >= 0);
+    int result = sd_bus_send(bus, reply, NULL);
+    sd_bus_message_unref(reply);
+    return result;
+}
+
 static int serve(sd_bus_message *msg, void *data, sd_bus_error *error)
 {
     (void)error;
@@ -99,6 +128,11 @@ static int serve(sd_bus_message *msg, void *data, sd_bus_error *error)
     assert(creator && !strcmp(sender, creator));
 
     puts(name);
+    if (sd_bus_message_is_method_call(msg, DISPLAY, "GetCurrentState")) {
+        assert(!strcmp(path, "/org/gnome/Mutter/DisplayConfig"));
+        assert(sd_bus_message_has_signature(msg, "") > 0);
+        return report_stage(bus, msg);
+    }
     if (sd_bus_message_is_method_call(msg, DBUS ".Properties", "Get")) {
         const char *interface, *property;
         assert(!strcmp(path, ROOT) && sd_bus_message_has_signature(msg, "ss") > 0);
@@ -180,6 +214,8 @@ static void run_peer(const char *address)
     other = connect_to(address);
     const char *owner, *intruder;
     assert(sd_bus_request_name(bus, CAST, 0) > 0);
+    if (!strncmp(scenario, "stage-", 6))
+        assert(sd_bus_request_name(is("stage-rebound") ? other : bus, DISPLAY, 0) > 0);
     assert(sd_bus_get_unique_name(bus, &owner) >= 0);
     assert(sd_bus_get_unique_name(other, &intruder) >= 0);
     assert(sd_bus_match_signal(bus, NULL, DBUS, "/org/freedesktop/DBus", DBUS,

@@ -49,6 +49,7 @@ _FOREGROUND_CASE = _FIXTURE_PACKAGE + ".foreground_case"
 _FOREGROUND_INVITATION = _FIXTURE_PACKAGE + ".foreground_invitation"
 _WORKSPACE_SETUP = _FIXTURE_PACKAGE + ".workspace_setup"
 _X11_INPUT = _FIXTURE_PACKAGE + ".x11_input"
+_ORIGINAL_LIVE_CAPTURE = _FIXTURE_PACKAGE + ".original_live_capture"
 _BROWSERS = ("brave", "firefox")
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _COMPANIONS = (
@@ -1199,6 +1200,7 @@ class InstalledSendCase:
         self._native_origins = {}
         self._reviewed_panels = set()
         self._primary_chat_tab = None
+        self._original_capture_spent = False
         self.primary = self.repeat = None
 
     def _owned(self):
@@ -1339,6 +1341,63 @@ class InstalledSendCase:
         )
         binding.recheck(deadline=deadline)
         self._reviewed_panels.add(role)
+
+    def observe_original_pair(
+        self,
+        foreground,
+        browser,
+        tab,
+        *,
+        desktop,
+        seed_title,
+        prompt,
+        reply,
+        seed_point,
+        copy_point,
+        deadline,
+    ):
+        """Observe the primary owner's Original view after its separate UI gesture."""
+        role, plan = self._case_foreground(foreground, deadline, ("primary",))
+        require(role in self._reviewed_panels and not self._original_capture_spent)
+        self._original_capture_spent = True
+        adapter = self._loader.load(_ORIGINAL_LIVE_CAPTURE)
+        require(
+            type(browser) is adapter.stock_browser.StockBrowser
+            and type(tab) is adapter.stock_window._ExistingTab
+            and browser._binding is tab
+            and browser._browser == tab._browser == self._browser
+            and type(tab._manager) is adapter.stock_window._WindowBinding
+            and tab._url == tab._manager._url == self._manager_urls.get(role)
+        )
+        plan.held._live()
+        anchors = tab._manager._anchors
+        owner_tab = _routing_digest(
+            "owner-tab",
+            plan._scope._wire(),
+            plan.held._pid,
+            tab._url,
+            self._browser,
+            browser.check_current(),
+            anchors.chrome,
+            anchors.document,
+        )
+        result = adapter.observe_original_pair(
+            browser,
+            tab,
+            desktop=desktop,
+            native_origin=self._native_origins.get(role),
+            root=self._fixture.ROOT,
+            owner_tab_sha256=owner_tab,
+            seed_title=seed_title,
+            prompt=prompt,
+            reply=reply,
+            seed_point=seed_point,
+            copy_point=copy_point,
+            deadline=deadline,
+        )
+        self._case_foreground(foreground, deadline, ("primary",))
+        plan.held._live()
+        return result
 
     def route_chat_send(
         self,
