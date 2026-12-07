@@ -4,7 +4,8 @@
 Without --publish, validate a clean full-history source build on any branch.
 Publishing additionally requires a published GitHub release JSON document
 retrieved from the canonical repository by the workflow (not an event flag).
-No network access, Git mutation, or publication is performed by this validator.
+With --require-listed, also check the public catalogue used by the GitHub
+updater. No Git mutation or publication is performed by this validator.
 """
 
 import argparse
@@ -127,13 +128,36 @@ def validate(root, *, publish=False, tag=None, release=None):
     }
 
 
+def require_listed(identity):
+    from oc_box import update_channels
+
+    channel = identity["release_channel"]
+    try:
+        selected = update_channels.available_releases().get(channel)
+    except update_channels.ChannelError:
+        selected = None
+    expected = {
+        "version": identity["distribution_version"],
+        "tag": identity["tag"],
+        "channel": channel,
+    }
+    if selected != expected:
+        raise ValueError(
+            "The public GitHub updater catalogue does not select this release; "
+            "PyPI publication is withheld."
+        )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--require-listed", action="store_true")
     parser.add_argument("--tag")
     parser.add_argument("--release-json", type=Path)
     args = parser.parse_args(argv)
+    if args.require_listed and not args.publish:
+        parser.error("--require-listed requires --publish.")
     try:
         release = (
             json.loads(args.release_json.read_text())
@@ -143,6 +167,8 @@ def main(argv=None):
         result = validate(
             args.root, publish=args.publish, tag=args.tag, release=release
         )
+        if args.require_listed:
+            require_listed(result)
     except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
         # Git output and release bodies are deliberately not echoed.
         parser.exit(

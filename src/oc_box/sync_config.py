@@ -18,21 +18,35 @@ DEPENDENCY_FILES = ("package.json", *LOCKFILES)
 PLUGIN_PACKAGE = "@opencode-ai/plugin"
 V2_PLUGIN_PACKAGE = "@opencode/plugin"
 
+# Each interval starts at an affected release and ends at its fixed release.
+# Keep the existing glob floor (GHSA-3g3m-2fjr-6pw4, GHSA-qxr8-q827-836c)
+# and both cross-spawn branches (GHSA-ghv9-86vm-4v8m). The minimatch
+# advisories GHSA-cf2h-pxjq-68xw and GHSA-c859-jr93-m5j4 extend the
+# earlier affected range (GHSA-g3hv-75wg-m249). GHSA-7c32-79xj-j3jp has
+# no fix on tar 7.x.
+SDK_PATCH_RANGES = (
+    ("glob", (9, 0, 0), (14, 0, 6)),
+    ("minimatch", (7, 0, 0), (11, 0, 8)),
+    ("cross-spawn", (0, 0, 0), (6, 0, 7)),
+    ("cross-spawn", (7, 0, 0), (7, 1, 0)),
+    ("tar", (0, 0, 0), (8, 0, 2)),
+)
+SDK_PATCH_PACKAGES = {name for name, _, _ in SDK_PATCH_RANGES}
+
 
 def sdk_security_overrides(runtime_version):
-    # Apply the advisories to the selected V2 SDK's dependency ranges, not to
-    # a list of SDK releases or to unrelated top-level packages. Exact newer
-    # fixed requirements do not match these selectors.
-    # GHSA-3g3m-2fjr-6pw4 and GHSA-g3hv-75wg-m249.
+    # Scope the advisories to the selected SDK. Include the fixed endpoint:
+    # npm versions that recheck the already-overridden edge during `ci`
+    # must still match that pin. Requirements strictly above it do not match.
     if isinstance(runtime_version, str) and re.fullmatch(
         r"2\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?", runtime_version
     ):
-        return {
-            f"@opencode/plugin@{runtime_version}": {
-                "glob@>=9.0.0 <14.0.2": "14.0.2",
-                "minimatch@>=7.0.0 <11.0.1": "11.0.1",
-            }
-        }
+        fixes = {}
+        for name, affected, fixed in SDK_PATCH_RANGES:
+            floor = ".".join(map(str, affected))
+            pin = ".".join(map(str, fixed))
+            fixes[f"{name}@>={floor} <={pin}"] = pin
+        return {f"{V2_PLUGIN_PACKAGE}@{runtime_version}": fixes}
     return {}
 
 
@@ -78,7 +92,7 @@ def sdk_lock_packages(lockfile, version):
         if not isinstance(item, dict) or path.is_absolute() or ".." in path.parts:
             return None
         names = sdk_lock_names(location, item)
-        if not names & {"glob", "minimatch"}:
+        if not names & SDK_PATCH_PACKAGES:
             continue
         release = item.get("version")
         # Refuse unknown/prerelease identities rather than treating them as fixed.
@@ -87,9 +101,10 @@ def sdk_lock_packages(lockfile, version):
         ):
             return None
         triplet = tuple(map(int, release.split(".")))
-        if "glob" in names and (9, 0, 0) <= triplet < (14, 0, 2):
-            return None
-        if "minimatch" in names and (7, 0, 0) <= triplet < (11, 0, 1):
+        if any(
+            name in names and affected <= triplet < fixed
+            for name, affected, fixed in SDK_PATCH_RANGES
+        ):
             return None
     return packages
 
@@ -114,7 +129,7 @@ def sdk_modules_match(config, version):
     for location, item in manifest.items():
         if (
             location == f"node_modules/{V2_PLUGIN_PACKAGE}"
-            or sdk_lock_names(location, item) & {"glob", "minimatch"}
+            or sdk_lock_names(location, item) & SDK_PATCH_PACKAGES
         ) and location not in installed:
             # npm can omit optional nodes for another platform, but an
             # unlisted on-disk copy is not evidence that the checked version
@@ -122,9 +137,10 @@ def sdk_modules_match(config, version):
             if item.get("optional") is not True or os.path.lexists(config / location):
                 return False
     for location, item in installed.items():
-        names = sdk_lock_names(location, item)
+        expected = manifest.get(location, {})
+        names = sdk_lock_names(location, item) | sdk_lock_names(location, expected)
         if (
-            not names & {"glob", "minimatch"}
+            not names & SDK_PATCH_PACKAGES
             and location != f"node_modules/{V2_PLUGIN_PACKAGE}"
         ):
             continue
@@ -133,7 +149,7 @@ def sdk_modules_match(config, version):
             return False
         installed_file = read_json(path / "package.json")
         if (
-            manifest.get(location, {}).get("version") != item.get("version")
+            expected.get("version") != item.get("version")
             or not isinstance(installed_file, dict)
             or installed_file.get("version") != item.get("version")
         ):

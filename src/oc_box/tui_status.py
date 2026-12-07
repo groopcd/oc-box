@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 from pathlib import Path
 
 from rich.style import Style
@@ -17,6 +18,26 @@ else:
     from tui_backend import plain
 
 SPARKS = "▁▂▃▄▅▆▇█"
+PRESSURE_LEVELS = {
+    "critical": "critical",
+    "warning": "storage",
+    "healthy": "cpu",
+    "unavailable": "muted",
+}
+_PRESSURE_RESOURCES = {
+    "tasks": "Tasks (incl. threads)",
+    "cpu": "CPU",
+    "memory": "Memory",
+    "swap": "Swap",
+}
+_PRESSURE_OUTCOMES = (
+    "applied",
+    "unavailable",
+    "unverified",
+    "ceiling",
+    "cooldown",
+    "reserve",
+)
 
 
 def numeric(value):
@@ -64,6 +85,155 @@ def _lines(rows, width):
             result.append("\n")
         result.append_text(_line(row, width))
     return result
+
+
+def _pressure_reading(item):
+    """Only show a report for the currently observed run of this container."""
+    reading = item.get("pressure")
+    if not isinstance(reading, dict) or type(reading.get("version")) is not int:
+        return None
+    status = reading.get("status")
+    if (
+        reading["version"] != 1
+        or not isinstance(status, str)
+        or status not in PRESSURE_LEVELS
+    ):
+        return None
+    for field, key in (("container", "container_id"), ("started_at", "started_at")):
+        value = reading.get(field)
+        if not isinstance(value, str) or not value or value != item.get(key):
+            return None
+    return reading
+
+
+def pressure_status(item):
+    """An unavailable reading still counts toward the running-workspace total."""
+    if item.get("state") == "running":
+        reading = _pressure_reading(item)
+        return reading["status"] if reading else "unavailable"
+    return None
+
+
+def _pressure_count_rows(counts, width, styles, *, compact=False):
+    if counts is None:
+        return []
+
+    def count_text(level, label):
+        return Text(
+            f"{_card_count(counts.get(level, 0))} {label}",
+            style=styles[PRESSURE_LEVELS[level]],
+        )
+
+    levels = tuple(PRESSURE_LEVELS)
+    full = [count_text(level, level) for level in levels]
+    separator = Text(" · ", style=styles["muted"])
+    if compact:
+        row = Text("Pressure: ", style=styles["muted"]) + separator.join(full)
+        if row.cell_len <= width:
+            return [row]
+
+    short = [
+        count_text(level, label)
+        for level, label in zip(levels, ("crit", "warn", "OK", "n/a"))
+    ]
+    rows = [Text("Pressure", style=styles["muted"])] if compact else []
+    for index in (0, 2):
+        row = separator.join(full[index : index + 2])
+        if row.cell_len > width:
+            row = separator.join(short[index : index + 2])
+        if compact and row.cell_len > width:
+            rows.extend(short[index : index + 2])
+        else:
+            rows.append(row)
+    return rows
+
+
+def _pressure_value(resource, field, value):
+    if type(value) is not int or (value < 0 and field != "headroom"):
+        return "n/a"
+    if numeric(abs(value)) is None:
+        return "n/a"
+    if resource in ("memory", "swap"):
+        return byte_size(value)
+    if resource == "cpu":
+        return f"{value} mCPU"
+    return str(value)
+
+
+def _pressure_rows(item, width, styles):
+    muted = styles["muted"]
+    if not item:
+        return [Text("No workspace selected.", style=muted)]
+    if item.get("state") != "running":
+        return [Text("Pressure unavailable · not running", style=muted)]
+
+    reading = _pressure_reading(item)
+    status = reading["status"] if reading else "unavailable"
+    rows = [Text(f"Pressure · {status}", style=styles[PRESSURE_LEVELS[status]])]
+    if reading is None:
+        return rows
+    observed = numeric(reading.get("observed_at"))
+    if observed is not None:
+        try:
+            stamp = datetime.fromtimestamp(observed, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            pass
+        else:
+            rows.append(Text(f"Observed {stamp:%Y-%m-%d %H:%M:%S} UTC", style=muted))
+    action = reading.get("action")
+    if isinstance(action, dict):
+        resource, outcome = action.get("resource"), action.get("outcome")
+        if (
+            isinstance(resource, str)
+            and resource in _PRESSURE_RESOURCES
+            and outcome in _PRESSURE_OUTCOMES
+        ):
+            label = "Tasks" if resource == "tasks" else _PRESSURE_RESOURCES[resource]
+            rows.append(Text(f"Last action: {label} · {outcome}", style=muted))
+
+    resources = reading.get("resources")
+    if not isinstance(resources, dict):
+        return rows
+    for resource, label in _PRESSURE_RESOURCES.items():
+        values = resources.get(resource)
+        if not isinstance(values, dict):
+            rows.append(Text(f"{label} · unavailable", style=muted))
+            continue
+        level = values.get("level")
+        if not isinstance(level, str) or level not in PRESSURE_LEVELS:
+            level = "unavailable"
+        rows.append(Text(f"{label} · {level}", style=styles[PRESSURE_LEVELS[level]]))
+        live_limit = _pressure_value(resource, "limit", values.get("limit"))
+        if values.get("limit_kind") == "unlimited":
+            live_limit = "unlimited"
+        elif values.get("limit_kind") == "unknown":
+            live_limit = "n/a"
+        fields = [
+            "Used " + _pressure_value(resource, "used", values.get("used")),
+            f"Live limit {live_limit}",
+            "Headroom " + _pressure_value(resource, "headroom", values.get("headroom")),
+            "Peak " + _pressure_value(resource, "peak", values.get("peak")),
+            "Denials " + _card_count(values.get("denials")),
+        ]
+        if "new_denials" in values:
+            fields.append("New denials " + _card_count(values["new_denials"]))
+        for field, caption in (("saved", "Saved limit"), ("ceiling", "Auto ceiling")):
+            if field in values:
+                fields.append(
+                    f"{caption} {_pressure_value(resource, field, values[field])}"
+                )
+        if values.get("mode") in ("off", "auto"):
+            fields.append(f"Mode {values['mode']}")
+        line = "  " + fields[0]
+        for field in fields[1:]:
+            joined = f"{line} · {field}"
+            if len(joined) > width:
+                rows.append(Text(line, style=muted))
+                line = "  " + field
+            else:
+                line = joined
+        rows.append(Text(line, style=muted))
+    return rows
 
 
 def boxed_report(content, title, width, border_style):
@@ -338,6 +508,7 @@ class _CardPanel(MonitorPanel):
         "card--memory",
         "card--storage",
         "card--border",
+        "card--critical",
     }
     DEFAULT_CSS = """
     _CardPanel { height: auto; border: none; }
@@ -347,6 +518,7 @@ class _CardPanel(MonitorPanel):
     _CardPanel .card--memory { color: $accent; }
     _CardPanel .card--storage { color: $warning; }
     _CardPanel .card--border { color: $primary; }
+    _CardPanel .card--critical { color: $error; }
     """
 
     def _card_styles(self):
@@ -361,6 +533,7 @@ class _CardPanel(MonitorPanel):
                 ("memory", "cyan"),
                 ("storage", "yellow"),
                 ("border", "blue"),
+                ("critical", "red"),
             )
         }
 
@@ -396,6 +569,7 @@ class HostResourceCards(_CardPanel):
         counts = host.get("workspace_counts") or {}
         running = _card_count(counts.get("running"))
         registered = _card_count(counts.get("registered"))
+        pressure = host.get("pressure_counts")
         readings = (
             ("HOST CPU", cpu, "n/a" if cpu is None else f"{cpu:.1f}%", "cpu"),
             ("HOST RAM", _card_percentage(*memory), _card_memory(*memory), "memory"),
@@ -448,8 +622,13 @@ class HostResourceCards(_CardPanel):
                     [
                         Text(f"{running} / {registered}", style=styles["title"]),
                         Text("running / registered", style=styles["muted"]),
-                        Text("registration metadata", style=styles["muted"]),
-                        Text(""),
+                        *(
+                            _pressure_count_rows(pressure, widths[3] - 4, styles)
+                            or [
+                                Text("registration metadata", style=styles["muted"]),
+                                Text(""),
+                            ]
+                        ),
                     ],
                     "WORKSPACES",
                     widths[3],
@@ -485,6 +664,7 @@ class HostResourceCards(_CardPanel):
             rows.append(filesystem_row)
         else:
             rows.extend([filesystem_row, workspace_row])
+        rows.extend(_pressure_count_rows(pressure, inner, styles, compact=True))
         history_suffix = " · 0–100%; gaps=n/a"
         history_width = max(
             0, min(24, (inner - 10 - Text(history_suffix).cell_len) // 2)
@@ -502,6 +682,32 @@ class HostResourceCards(_CardPanel):
         history.append(history_suffix, style=styles["muted"])
         rows.append(history)
         self.update(self._card_box(rows, self.caption, width, styles))
+
+
+class PressureDetails(_CardPanel):
+    """Resize-aware pressure display for one workspace or a retained fleet snapshot."""
+
+    def __init__(self, *, fleet=False, **kwargs):
+        super().__init__("pressure", **kwargs)
+        self.fleet = fleet
+
+    def _render_snapshot(self):
+        width = max(1, self.content_size.width)
+        styles = self._card_styles()
+        if self.fleet:
+            rows = []
+            for item in self.snapshot or ():
+                if rows:
+                    rows.append(Text())
+                project = Path(plain(item["project"])).name or "n/a"
+                ident = plain(item["workspace_id"], 8)
+                rows.append(Text(f"{ident} · {project}", style=styles["title"]))
+                rows.extend(_pressure_rows(item, width, styles))
+            if not rows:
+                rows.append(Text("No running workspaces.", style=styles["muted"]))
+        else:
+            rows = _pressure_rows(self.snapshot, width, styles)
+        self.update(_lines(rows, width))
 
 
 class WorkspaceInspector(_CardPanel):

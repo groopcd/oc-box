@@ -39,6 +39,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       commit: ${{ steps.resolve.outputs.commit }}
+      already_published: ${{ steps.publication_status.outputs.already_published }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -70,21 +71,46 @@ jobs:
           fi
           printf 'commit=%s\n' "$EVENT_SHA" >> "$GITHUB_OUTPUT"
           printf 'Candidate: `%s`\n' "$EVENT_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - id: publication_status
+        name: Verify any existing PyPI publication
+        if: github.event_name == 'release' || inputs.publish
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.dev0)?$ ]]
+          gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
+            > "$RUNNER_TEMP/oc-box-existing-release.json"
+          published=$(python tools/check_published_release.py --tag "$RELEASE_TAG" \
+            --release-json "$RUNNER_TEMP/oc-box-existing-release.json")
+          case "$published" in
+            true)
+              printf 'Verified existing PyPI distributions for `%s`; no rebuild or upload was needed.\n' \
+                "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            false) ;;
+            *) exit 1 ;;
+          esac
+          printf 'already_published=%s\n' "$published" >> "$GITHUB_OUTPUT"
 
   source:
     needs: candidate
+    if: needs.candidate.outputs.already_published != 'true'
     uses: ./.github/workflows/ci.yml
 
   distros:
     needs: candidate
+    if: needs.candidate.outputs.already_published != 'true'
     uses: ./.github/workflows/distros.yml
 
   codeql:
     needs: candidate
+    if: needs.candidate.outputs.already_published != 'true'
     uses: ./.github/workflows/security-codeql.yml
 
   build:
     needs: candidate
+    if: needs.candidate.outputs.already_published != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
@@ -162,13 +188,28 @@ jobs:
           if [[ "$PUBLISH_REQUESTED" == true ]]; then
             gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
               > "$RUNNER_TEMP/oc-box-release-final.json"
+            published=$(python tools/check_published_release.py --tag "$RELEASE_TAG" \
+              --release-json "$RUNNER_TEMP/oc-box-release-final.json")
+            case "$published" in
+              true)
+                printf 'Verified existing PyPI distributions for `%s`; upload skipped.\n' \
+                  "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+                echo 'already_published=true' >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              false) ;;
+              *) exit 1 ;;
+            esac
             args+=(--release-json "$RUNNER_TEMP/oc-box-release-final.json")
           fi
           python tools/check_release_artifacts.py "${args[@]}"
           if [[ "$PUBLISH_REQUESTED" == true ]]; then
+            python tools/check_release.py --publish --tag "$RELEASE_TAG" \
+              --release-json "$RUNNER_TEMP/oc-box-release-final.json" --require-listed > /dev/null
             echo 'publish_validated=true' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.artifacts.outputs.already_published != 'true'
         with:
           name: python-distributions
           path: |

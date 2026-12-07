@@ -1000,7 +1000,9 @@ class RuntimeSafeguardTests(unittest.TestCase):
 
         with (
             patch.object(box, "find_workspace") as lookup,
-            patch.object(native_preflight, "check", side_effect=fake_probe) as check,
+            patch.object(
+                native_preflight, "check_release", side_effect=fake_probe
+            ) as check,
             contextlib.redirect_stdout(io.StringIO()) as output,
             contextlib.redirect_stderr(io.StringIO()) as errors,
         ):

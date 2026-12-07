@@ -554,6 +554,8 @@ def safe_config(data):
     result["podman_args"] = list(data.get("podman_args", []))
     if data.get("opencode_version"):
         result["opencode_version"] = data["opencode_version"]
+    if "swap" in data:
+        result["swap"] = data["swap"]
     return result
 
 
@@ -951,6 +953,10 @@ def validate_manifest(box, value):
         or not re.fullmatch(r"\d+(?:\.\d+)?[kKmMgGtT]?[bB]?", config["memory"])
         or type(config.get("pids")) is not int
         or config["pids"] < 32
+        or (
+            "swap" in config
+            and (type(config["swap"]) is not int or not 0 <= config["swap"] < 2**53)
+        )
     ):
         raise BackupError("Invalid resource limits in backup.")
     credentials.policy({"credentials": config.get("credentials")})
@@ -1095,6 +1101,7 @@ def _workspace_info_table(manifest, masked_options):
                 "cpus": str,
                 "memory": str,
                 "pids": int,
+                "swap": int,
                 "created": int,
                 "ready": bool,
                 "opencode_version": str,
@@ -1508,6 +1515,8 @@ def _restore_workspace(
         }
         if config.get("opencode_version"):
             data["opencode_version"] = config["opencode_version"]
+        if "swap" in config:
+            data["swap"] = config["swap"]
         stage_attempted = False
         stage_identity = None
         project_extracted = False

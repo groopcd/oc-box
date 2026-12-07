@@ -11,6 +11,17 @@ small or tightly coupled tasks directly when delegation would add more overhead
 than value. Keep one primary agent responsible for scope, integration, reviewing
 subagent results, and final verification.
 
+For substantial work, split the job into numbered phases with a milestone,
+an owner, and completion criteria for each. Appoint one coordinating agent
+to track assignments and dependencies across phases. Use as many agents,
+parallel tasks, and authorized disposable VMs as the work requires. Assign
+newly unblocked independent tasks promptly so useful work continues while
+other tasks run. Avoid duplicate work and unnecessary guest runs.
+
+Report after each milestone: what was completed, how it was verified, and
+what comes next. If a milestone cannot be completed, report the concrete
+blocker rather than treating partial work as complete.
+
 Give each subagent a bounded objective, the necessary context, and explicit
 read-only or editing responsibilities. Avoid overlapping edits; use separate Git
 worktrees when parallel edits require isolation. Respect read-only and
@@ -65,16 +76,36 @@ their checkout ownership distinct from unrelated source and flat installations.
   pending-history line. Keep historical reports intact; offline output checks
   are not new host acceptance.
 - `status_report.py`: read-only host resource and storage reporting.
+- `resource_monitor.py` / `resource_observer.py` / `resource_sampler.py` /
+  `resource_limit_apply.py`: host-owned task, CPU, RAM and swap pressure and
+  optional bounded live increases; storage remains an explicit existing scan.
+  Bind samples and pending outcomes to the exact local engine, container run,
+  cgroup and registered workspace. The guest monitor and native TUI add-on
+  transport only advisory counters and fixed outcomes. They have no mutation
+  authority. Only the ordinary owning host launch can apply explicit finite
+  per-resource policies; exact readback, lifecycle gates and shared parent
+  reserves remain required. Do not retry an uncertain update or lower a live
+  limit automatically. The per-user observer only reads and reports pressure.
+  `workspace_reset.py` plans and distinguishes saved policy,
+  client launch, verified stopped changes and explicit OS recreation. An
+  unsupported or uncertain same-container change never falls through to
+  recreation. Test actual delegated cgroup and stopped-update behavior on a
+  disposable host before release; synthetic and native PTY checks are separate.
 - `tui.py` / `tui_app.py` / `tui_backend.py`: optional, host-side Textual manager.
   Keep ordinary CLI imports stdlib-only, demo strictly synthetic, browsing free
   of workspace starts/unlocks/sync, and resource values informational except for
-  explicit CPU and memory controls in Status. These may update live limits
-  through local Podman for the selected running workspace only. Recheck the
-  exact workspace and container identity before updating, serialize updates,
-  and distinguish verified results from uncertain outcomes. Never enable the
-  controls in demo or `--read-only` mode, change saved limits, automatically
-  reapply an update, or start, stop, or recreate a workspace for it. Storage
-  limit edits remain deferred; do not introduce resource-control RPCs.
+  explicit Status controls. The CPU and RAM controls apply only to the selected
+  running workspace and never save limits. A separate **Fix** review
+  (`resource_fix.py` / `tui_resource_fix.py`) may apply one explicitly selected
+  pressure proposal. Live changes require an exact local running container and
+  verified headroom; permanent changes require the verified stopped resource
+  and reuse the CLI reset fixed-limit path. Retained stopped telemetry can
+  suggest a change but does not prove eligibility. Edited targets still require
+  the reviewed bounds; displayed commands are text only. Recheck the complete target,
+  serialize updates, and distinguish verified results from uncertainty. Demo
+  and read-only views may preview proposals but never apply them. Do not retry
+  automatically or start, stop, or recreate workspaces for a fix. Storage limit
+  edits remain deferred; do not introduce resource-control RPCs.
   Host session Connect may use normal native host discovery; workspace sources
   must use an existing private owner, with explicit visible client leases.
   To manage the oc-box checkout itself, run an isolated non-editable package,
@@ -130,6 +161,14 @@ their checkout ownership distinct from unrelated source and flat installations.
   outcomes before returning; do not move existing history/shutdown writes into
   lifecycle deadlines. Quiet setup discards selected installer streams; bare
   launcher `--verbose` or `--verbose=ALL` restores them on the console only.
+  `--capture-preparation` opts in to a third, private detail ring on
+  start/reset/sync/web. Keep it fixed-category and non-mirrored. Classify
+  only explicitly selected quiet npm streams; native preflight can report
+  fixed substeps without opening its private transport. Unknown formats,
+  excess output and unavailable logging must be reported without affecting
+  native-version eligibility, timeouts, process exits, or lifecycle cleanup.
+  `logs --tail --details` reads both preparation sources without changing
+  ordinary readers or launchers.
   Never widen capture to native clients, config/auth/history protocols, or
   interactive prompts; reading logs does not change a running launch.
   Dashboard external-log redaction remains best-effort, not a guarantee of
@@ -192,9 +231,14 @@ their checkout ownership distinct from unrelated source and flat installations.
   Parent loss/cancel requests one interrupt and waits for real cleanup/exit;
   no automatic retry, blind process-group kill or unacknowledged success.
   Session cancellation retains attempted versus verified/observed fresh IDs,
-  never deletes them or imports more history to manufacture rollback. Core dumps
-  are disabled in manager/children before private input; this is not protection
-  against a same-user debugger, swap, terminal recording or all memory copies.
+  never deletes them or imports more history to manufacture rollback. Require a
+  verifiable file-based Linux core-dump policy from the live procfs sysctl and
+  soft core-file limit zero before dashboard backup work and password
+  prompts/submission; child helpers inherit the limit. Refuse pipe, socket,
+  shadowed, unreadable or unknown policies
+  without altering host policy. The trusted kernel policy must remain stable;
+  this does not protect against a same-user debugger, swap, terminal recording
+  or all memory copies.
   Refuse private dashboard operations when Textual debug, developer tools or
   event-file logging are configured: framework input logging precedes widget
   handlers, so selection exclusion alone is not a sufficient privacy boundary.
@@ -443,6 +487,24 @@ their checkout ownership distinct from unrelated source and flat installations.
   verified private PNG/text/Markdown/static HTML copies. Avoid clipboard
   coupling, active HTML, arbitrary protocol dispatch, and mainline patches.
   Native PTY evidence is not physical Yakuake/Podman acceptance.
+- `activity_timeline_tui.tsx` / `activity_timeline_events.mjs`: optional
+  native TUI add-on using the public session panel and cached message metadata.
+  `addon` lists defaults or saves a host-only workspace switch; it never
+  mutates native config, starts a workspace, or changes running/attached
+  clients. Load it only for opted-in future native TUI owners. Never change
+  model input or history, or add server hooks. Distinguish tool call creation
+  from native invocation and never substitute completion. Use a best-effort
+  capability check, not release pins. Add-on loading, rendering or missing
+  assets must not prevent ordinary startup or relax unrelated runtime guards.
+- `inline_timestamps*.mjs`: independently opted-in stock native TUI display.
+  Add only owned, noninteractive labels inside positively identified main
+  transcript rows. Match the current session's exact prompt or tool IDs, or
+  the confirmed whole-message scroll anchor for a delivered shell/subagent
+  completion notice. Use its recorded notice time, not an inferred job end.
+  Never match rendered text, ordinal positions, enclosing assistant IDs or groups.
+  Bound renderer/cache traversal, remove only owned nodes, and leave an
+  unfamiliar or ambiguous layout alone. Do not patch OpenCode, alter model
+  input, or add server hooks.
 - `ui_state.py` / `ui_state_*.js`: public-SDK container TUI/server/RPC reports,
   installed only during normal eligible V2 owning preparation, never on attach.
   Canonical stable native `2.x.y` is eligible, not proof of SDK compatibility.

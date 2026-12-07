@@ -15,6 +15,7 @@ LIMIT_MESSAGES = {
     "verified": "Live limits updated and verified. Saved workspace settings were not changed.",
     "stale": "Live limits not updated: the running workspace or its limits changed. Refresh Status before staging again.",
     "busy": "Live limits not updated: the workspace is busy. Refresh Status before staging again.",
+    "pending": "Live limits not updated: this run has an unresolved live update. Check Status and stop the workspace normally before requesting another adjustment.",
     "unsupported": "Live limits not updated: a matching local rootless Podman container and its cgroup limits could not be verified.",
     "unverified": "Live limit update could not be verified. Limits may have changed; refresh Status and check the container before staging again. No automatic retry ran.",
 }
@@ -40,6 +41,8 @@ LIMIT_MESSAGES.update(
             "process-identity": "The container process generation could not be verified.",
             "cgroup-access": "The kernel cgroup files could not be opened or read safely.",
             "cgroup-controllers": "CPU, memory, or swap limits were unavailable in the container's cgroup.",
+            "subgroup-limit": "The process subgroup has limits that do not match Podman's container scope.",
+            "subgroup-cpu": "The requested CPU quota cannot be verified in this container's cgroup layout.",
             "podman-limits": "Podman did not report all CPU, memory, and swap settings in the expected format.",
         }.items()
     }

@@ -51,6 +51,7 @@ if __package__:
         vault,
         workspace_control,
         workspace_identity,
+        workspace_reset,
         workspace_service,
     )
 else:
@@ -73,6 +74,7 @@ else:
     import vault
     import workspace_control
     import workspace_identity
+    import workspace_reset
     import workspace_service
 
 PACKAGE = Path(__file__).resolve().parent
@@ -152,6 +154,12 @@ class HistoryWaitTimeout(BoxError):
 
 _TTY_PROGRESS = ContextVar("oc_box_tty_progress", default=())
 _QUIET_SYNC_BINDING = ContextVar("oc_box_quiet_sync_binding", default=None)
+_GUARDED_PURGE_HISTORY = ContextVar("oc_box_guarded_purge_history", default=None)
+_RESET_CONTAINER = ContextVar("oc_box_reset_container", default=(None, None))
+_RESET_CONTAINER_MISSING = (
+    "The existing workspace container is missing. To rebuild it explicitly, "
+    "use 'oc-box reset --recreate'."
+)
 
 
 class _QuietSyncBinding:
@@ -554,7 +562,7 @@ def _startup_logo_choice(args):
     return default
 
 
-def configure_host_drop(path, data, args, version, *, saved=None):
+def configure_host_drop(path, data, args, version, *, saved=None, persist=True):
     """Resolve the separate host preference before unlock or lifecycle changes."""
     if getattr(args, "_host_drop_resolved", False):
         return
@@ -589,7 +597,7 @@ def configure_host_drop(path, data, args, version, *, saved=None):
                     raise
                 if sys.stdin.isatty() and sys.stdout.isatty():
                     report_host_import_refusal("Host file importing", error)
-        if requested is not None:
+        if requested is not None and persist:
             workspace_preferences.set_host_drop(path, data["id"], requested)
             startup_output.line(
                 "oc-box: Saved workspace host importing: "
@@ -692,7 +700,7 @@ def effective_host_clipboard_symlinks(args):
     return True if value is None else value
 
 
-def configure_host_clipboard_preferences(path, data, args, version):
+def configure_host_clipboard_preferences(path, data, args, version, *, persist=True):
     """Resolve saved future-client policy without ever reading clipboard contents."""
     if getattr(args, "_host_clipboard_resolved", False):
         return
@@ -742,7 +750,7 @@ def configure_host_clipboard_preferences(path, data, args, version):
             if requested is True or symlinks is not None:
                 raise
             report_host_import_refusal("Host clipboard importing", error)
-        if requested is not None or symlinks is not None:
+        if persist and (requested is not None or symlinks is not None):
             workspace_preferences.set_preferences(
                 path,
                 data["id"],
@@ -1014,7 +1022,72 @@ def check_private_output():
         raise BoxError(private_memory.error_message()) from exc
 
 
-def run(argv, *, capture=False, check=True, private=False, preparation=None, **kwargs):
+def _run_npm_with_details(invoke, command, options, stage, step, *, live):
+    """Keep the original invocation and its exit authoritative."""
+    activity = lifecycle_output.preparation_detail
+    observe = None
+    stack = contextlib.ExitStack()
+    activity(stage, step, "launcher", "started")
+    try:
+        if not live:
+            try:
+                if __package__:
+                    from . import preparation_capture
+                else:
+                    import preparation_capture
+                observe = stack.enter_context(preparation_capture.capture_npm())
+                if observe is not None:
+                    stdout, stderr = observe.outputs
+                    options = {**options, "stdout": stdout, "stderr": stderr}
+            except Exception:
+                # Set up diagnostics, or use the original quiet execution once.
+                observe = None
+        if observe is None:
+            activity(stage, step, "launcher", "unavailable")
+            lifecycle_output.preparation_diagnostics_unavailable()
+        started = time.monotonic()
+        try:
+            result = invoke(command, text=True, **options)
+            duration_ms = int((time.monotonic() - started) * 1000)
+        except subprocess.TimeoutExpired:
+            activity(stage, step, "launcher", "timeout")
+            raise
+        except OSError:
+            activity(stage, step, "launcher", "failure")
+            raise
+    finally:
+        try:
+            stack.close()
+            if observe is not None:
+                for source, code, count in observe.records:
+                    activity(stage, step, source, code, count=count)
+                if observe.unavailable:
+                    activity(stage, step, "launcher", "unavailable")
+                    lifecycle_output.preparation_diagnostics_unavailable()
+        except (Exception, KeyboardInterrupt):
+            with contextlib.suppress(KeyboardInterrupt):
+                lifecycle_output.preparation_diagnostics_unavailable()
+    activity(
+        stage,
+        step,
+        "launcher",
+        "failure" if result.returncode else "success",
+        exit_code=result.returncode if -255 <= result.returncode <= 255 else None,
+        duration_ms=duration_ms,
+    )
+    return result
+
+
+def run(
+    argv,
+    *,
+    capture=False,
+    check=True,
+    private=False,
+    preparation=None,
+    detail_step=None,
+    **kwargs,
+):
     remaining = history_recovery.remaining()
     if remaining is not None:
         requested = kwargs.get("timeout")
@@ -1045,6 +1118,14 @@ def run(argv, *, capture=False, check=True, private=False, preparation=None, **k
         if _bound_overlap() is not None and _history_overlap_engine_conflict():
             raise BoxError(
                 "The bound history source cannot share another runtime engine."
+            )
+        if (
+            _GUARDED_PURGE_HISTORY.get() is not None
+            and command
+            and Path(command[0]).name == "podman"
+        ):
+            raise BoxError(
+                "Ambient Podman is not available during guarded purge history."
             )
         if (
             guarded
@@ -1133,7 +1214,17 @@ def run(argv, *, capture=False, check=True, private=False, preparation=None, **k
                 _startup_tool_output() if live else contextlib.nullcontext(),
             ):
                 try:
-                    result = invoke(command, text=True, **kwargs)
+                    if (
+                        preparation in ("plugin-dependencies", "native-cli-install")
+                        and detail_step
+                        in ("npm-cli-install", "npm-lock", "npm-install")
+                        and lifecycle_output.details_enabled()
+                    ):
+                        result = _run_npm_with_details(
+                            invoke, command, kwargs, preparation, detail_step, live=live
+                        )
+                    else:
+                        result = invoke(command, text=True, **kwargs)
                 except subprocess.TimeoutExpired:
                     details["reason"] = "timeout"
                     raise
@@ -1261,7 +1352,12 @@ def check_backend(*, env=None, feature="maintenance", local_only=False):
 
 
 def check_resource_controllers(
-    data, *, cgroup_root=Path("/sys/fs/cgroup"), uid=None, engine_env=None
+    data,
+    *,
+    cgroup_root=Path("/sys/fs/cgroup"),
+    uid=None,
+    engine_env=None,
+    bound_info=None,
 ):
     """Check the user manager, not kernel-global controller availability.
 
@@ -1278,15 +1374,17 @@ def check_resource_controllers(
         available = set(service.read_text().split())
     except FileNotFoundError:
         # Non-systemd layouts: ask Podman about its effective controllers.
-        result = podman(
-            *(("--remote=false",) if engine_env is not None else ()),
-            "info",
-            "--format",
-            "{{json .Host.CgroupControllers}}",
-            capture=True,
-            **({"env": engine_env} if engine_env is not None else {}),
-        )
-        controllers = json.loads(result.stdout)
+        query = ("info", "--format", "{{json .Host.CgroupControllers}}")
+        if bound_info is not None:
+            controllers = json.loads(bound_info(*query))
+        else:
+            result = podman(
+                *(("--remote=false",) if engine_env is not None else ()),
+                *query,
+                capture=True,
+                **({"env": engine_env} if engine_env is not None else {}),
+            )
+            controllers = json.loads(result.stdout)
         if not isinstance(controllers, list) or not all(
             isinstance(item, str) for item in controllers
         ):
@@ -1574,7 +1672,7 @@ def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=No
     return info
 
 
-def validate_podman_arg(value):
+def validate_podman_arg(value, *, legacy_swap=False, legacy_cpu=False):
     """One literal long-option token, never a shell command or image/command."""
     if not re.fullmatch(r"--[a-z][a-z0-9-]*(?:=[^\x00\r\n]*)?", value):
         raise BoxError(
@@ -1600,6 +1698,10 @@ def validate_podman_arg(value):
         "--memory": "--memory",
         "--pids-limit": "--pids-limit",
     }
+    if not legacy_swap:
+        dedicated["--memory-swap"] = "--swap"
+    if not legacy_cpu:
+        dedicated.update({"--cpu-period": "--cpus", "--cpu-quota": "--cpus"})
     if name in protected:
         raise BoxError(
             f"{name} is managed by oc-box and cannot be passed through --podman-arg."
@@ -1633,8 +1735,7 @@ def validate_device(value):
         )
 
 
-def configure_podman_options(data, args):
-    """Append explicit settings, or clear them, without erasing saved defaults."""
+def podman_settings(data, args):
     devices = [] if args.clear_devices else list(data.get("devices", []))
     options = [] if args.clear_podman_args else list(data.get("podman_args", []))
     for value in args.device or []:
@@ -1643,12 +1744,18 @@ def configure_podman_options(data, args):
     for value in args.podman_arg or []:
         if value not in options:
             options.append(value)
+    return devices, options
+
+
+def configure_podman_options(data, args):
+    """Append explicit settings, or clear them, without erasing saved defaults."""
+    devices, options = podman_settings(data, args)
     changed = devices != data.get("devices", []) or options != data.get(
         "podman_args", []
     )
     if changed and args.command != "reset" and inspect_owned(data) is not None:
         raise BoxError(
-            "Changing saved devices or Podman arguments requires 'oc-box reset' with the requested options. Project files and the private home/session volume are retained; OS packages are rebuilt."
+            "Changing saved devices or Podman arguments requires 'oc-box reset --recreate' with the requested options. Project files and the private home/session volume are retained; OS packages are rebuilt."
         )
     data["devices"] = devices
     data["podman_args"] = options
@@ -1742,8 +1849,13 @@ def create_container(path, data, *, environment=None):
         )
     for device in data.get("devices", []):
         validate_device(device)
+    legacy_cpu = workspace_reset.cpu_create_args(data["cpus"])[0] == "--cpus"
     for option in data.get("podman_args", []):
-        validate_podman_arg(option)
+        validate_podman_arg(
+            option,
+            legacy_swap="swap" not in data,
+            legacy_cpu=legacy_cpu,
+        )
     warn_device_access(data)
     if not lifecycle_output.concise():
         startup_output.line(
@@ -1803,10 +1915,17 @@ def container_create_args(data, project, *, conversion=None):
         "--network=pasta:--no-map-gw,--map-host-loopback,169.254.1.2",
         "--add-host",
         "host.containers.internal:169.254.1.2",
-        "--cpus",
-        data["cpus"],
+        *workspace_reset.cpu_create_args(data["cpus"]),
         "--memory",
         data["memory"],
+        *(
+            (
+                "--memory-swap",
+                str(workspace_reset.swap_total(sys.modules[__name__], data)),
+            )
+            if "swap" in data
+            else ()
+        ),
         "--pids-limit",
         str(data["pids"]),
         "--workdir",
@@ -1863,7 +1982,10 @@ def start_container(path, data):
             raise BoxError("The original stopped history source changed before start.")
     else:
         info = inspect_owned(data)
+    _, reset_container = _RESET_CONTAINER.get()
     if info is None:
+        if reset_container is not None:
+            raise BoxError(_RESET_CONTAINER_MISSING)
         if data.get("ready"):
             startup_output.line(
                 "Previous container is missing; recreating its OS environment.",
@@ -1871,6 +1993,10 @@ def start_container(path, data):
             )
         create_container(path, data)
         info = inspect_owned(data)
+    if reset_container is not None and info.get("Id") != reset_container:
+        raise BoxError(
+            "The existing workspace container changed before startup; use 'oc-box reset --plan' to review."
+        )
     mounts = info.get("Mounts", [])
     if not any(
         m.get("Destination") == container_project(data)
@@ -1895,7 +2021,7 @@ def start_container(path, data):
         _verify_quiet_sync_source(data, binding)
         binding.start_verified = True
     elif not info["State"]["Running"]:
-        podman("start", data["container"], capture=True)
+        podman("start", reset_container or data["container"], capture=True)
     if not data.get("ready"):
         try:
             install_baseline(data)
@@ -2024,6 +2150,10 @@ def stop_container(data, *, env=None, local_only=False, timeout=None):
         return
     if guarded is not None:
         data = {**data, "container": guarded.record.container}
+    else:
+        reset_name, reset_container = _RESET_CONTAINER.get()
+        if data["container"] == reset_name:
+            data = {**data, "container": reset_container}
     options = {"env": env} if env is not None else {}
     if timeout is not None:
         options["timeout"] = timeout
@@ -2133,6 +2263,9 @@ def private_host_env(path, data):
                 ],
             }
         )
+    purge_history = _GUARDED_PURGE_HISTORY.get()
+    if purge_history is not None:
+        return purge_history.host_environment(path, data, env)
     reader = history_reader.current()
     if reader is not None:
         env = history_reader.assert_host_safe(
@@ -2689,7 +2822,13 @@ def _config_archive_paths(source):
 
 
 def config_archive(
-    data, *, image_preview=False, image_preview_snapshot=None, history_only=False
+    data,
+    *,
+    image_preview=False,
+    image_preview_snapshot=None,
+    history_only=False,
+    activity_timeline=False,
+    inline_timestamps=False,
 ):
     """Snapshot user config as bytes. Extracted only inside the container."""
     source = (
@@ -2940,7 +3079,11 @@ def config_archive(
                 # Only normal configuration preparation installs this.
                 # Native/project/managed plugin policy remains authoritative:
                 # unlike the Build helper it gets no final mandatory overlay.
-                for name, content in ui_state.package_sources(PACKAGE).items():
+                for name, content in ui_state.package_sources(
+                    PACKAGE,
+                    include_addons=activity_timeline and not history_only,
+                    inline_timestamps=inline_timestamps and not history_only,
+                ).items():
                     add_bytes("plugins/oc-box-ui-state/" + name, content)
     return buffer.getvalue()
 
@@ -2987,6 +3130,7 @@ def ensure_opencode_version(data, version):
                 ),
                 timeout=600,
                 preparation="native-cli-install",
+                detail_step="npm-cli-install",
             )
     if install or guarded:
         installed = run(
@@ -3016,6 +3160,8 @@ def prepare_runtime(
     image_preview=False,
     image_preview_snapshot=None,
     history_only=False,
+    activity_timeline=False,
+    inline_timestamps=False,
 ):
     if _bound_overlap() is not None:
         raise BoxError(
@@ -3026,6 +3172,10 @@ def prepare_runtime(
     if image_preview and opencode_compat.major(version) != 2:
         raise BoxError("--image-preview requires native OpenCode 2.x.")
     archive_options = {"history_only": True} if history_only else {}
+    if activity_timeline and not history_only:
+        archive_options["activity_timeline"] = True
+    if inline_timestamps and not history_only:
+        archive_options["inline_timestamps"] = True
     archive = (
         config_archive(
             data,
@@ -3126,6 +3276,7 @@ def prepare_runtime(
                     ),
                     timeout=600,
                     preparation="plugin-dependencies",
+                    detail_step="npm-lock",
                 )
                 checked = run(
                     exec_command(
@@ -3136,10 +3287,20 @@ def prepare_runtime(
                     private=True,
                     timeout=30,
                 )
+                lifecycle_output.preparation_detail(
+                    "plugin-dependencies",
+                    "sdk-lock-check",
+                    "launcher",
+                    "failure" if checked.returncode else "success",
+                    exit_code=checked.returncode
+                    if -255 <= checked.returncode <= 255
+                    else None,
+                )
                 if checked.returncode:
                     raise BoxError(
-                        "Plugin dependencies contain a known unsafe glob/minimatch "
-                        "version or their resolution could not be verified. "
+                        "Plugin dependencies contain a known unsafe glob, minimatch, "
+                        "cross-spawn, or tar version or their resolution could not be "
+                        "verified. "
                         "Review your OpenCode plugin dependency overrides."
                     )
             run(
@@ -3149,6 +3310,7 @@ def prepare_runtime(
                 ),
                 timeout=600,
                 preparation="plugin-dependencies",
+                detail_step="npm-install",
             )
             if managed:
                 cached = run(
@@ -3159,6 +3321,15 @@ def prepare_runtime(
                     capture=True,
                     private=True,
                     timeout=30,
+                )
+                lifecycle_output.preparation_detail(
+                    "plugin-dependencies",
+                    "sdk-installed-check",
+                    "launcher",
+                    "failure" if cached.returncode else "success",
+                    exit_code=cached.returncode
+                    if -255 <= cached.returncode <= 255
+                    else None,
                 )
                 if cached.returncode:
                     raise BoxError(
@@ -3288,7 +3459,9 @@ def run_v2_history(data, action, **settings):
     def failed(result, fallback):
         message = opencode_v2_io.fixed_message(result.stderr)
         if message in opencode_v2_io.PENDING_MESSAGES:
-            raise HistoryPending(message)
+            error = HistoryPending(message)
+            error.history_pending_reason = opencode_v2_io.pending_reason(result.stderr)
+            raise error
         error = BoxError(message or fallback)
         if message is not None and message != opencode_v2_io.NOT_READY:
             error.history_contract_refusal = True
@@ -3298,6 +3471,12 @@ def run_v2_history(data, action, **settings):
             error.history_source_read_failed = True
         raise error
 
+    purge_read = _GUARDED_PURGE_HISTORY.get()
+    if purge_read is not None:
+        result = purge_read(data, action, settings)
+        if result.returncode:
+            failed(result, "The sealed guarded history request was refused.")
+        return result
     stream = history_reader.EXPORTS.get()
     if stream is not None:
         result = stream.run(data, action, settings)
@@ -3600,6 +3779,9 @@ def export_container_session(data, ident):
             raise BoxError(
                 "OpenCode 2.x session moved outside this workspace directory."
             )
+        guarded_purge = _GUARDED_PURGE_HISTORY.get()
+        if guarded_purge is not None:
+            guarded_purge.verify_source_projection(ident, exported)
         return exported
     # Podman gives the child a pipe even when host output is a regular file.
     # Spool in-container too to avoid mainline's large-stdout truncation.
@@ -3888,14 +4070,29 @@ def verify_host_archive(path, data, archived):
         private=True,
         timeout=60,
     )
-    _verify_host_projection(path, archived, json.loads(result.stdout))
+    if _GUARDED_PURGE_HISTORY.get() is None:
+        _verify_host_projection(path, archived, json.loads(result.stdout))
+        return
+    # All guarded purge readbacks use the same stricter projection: unchanged
+    # checkpoints, the old copy before replacement, and post-import verification.
+    bridge = opencode_v2_io
+    limit = bridge._PURGE_EXPORT_BODY_BYTES
+    if len(result.stdout) > limit:
+        raise bridge.FixedError(bridge.PURGE_TRANSCRIPT_LIMIT)
+    raw = result.stdout.encode("utf-8")
+    if len(raw) > limit:
+        raise bridge.FixedError(bridge.PURGE_TRANSCRIPT_LIMIT)
+    _verify_host_projection(
+        path, archived, bridge._purge_decode_json(raw), guarded_purge=True
+    )
 
 
-def _verify_host_projection(path, archived, imported):
+def _verify_host_projection(path, archived, imported, *, guarded_purge=False):
     """Compare independent native readback without issuing a writer operation."""
     ident = archived["info"]["id"]
     validate_session_export(imported, ident)
-    source_time = archived["info"].get("time", {})
+    expected, actual = archived["info"], imported["info"]
+    source_time = expected.get("time", {})
     idle = source_time.get("idle")
     # Native import preserves creation/archive/idle times, clips busy/viewed to
     # the idle boundary, and assigns a new updated time. Verify those semantics
@@ -3911,24 +4108,59 @@ def _verify_host_projection(path, archived, imported):
             for key in ("busy", "viewed")
         },
     }
+
+    def fields(info, time, outcome):
+        return {
+            **{
+                key: info.get(key)
+                for key in ("title", "agent", "model", "cost", "tokens")
+            },
+            "time": time,
+            "outcome": outcome,
+        }
+
+    def matches():
+        expected_fields = fields(
+            expected,
+            expected_time,
+            expected.get("outcome") if idle is not None else None,
+        )
+        actual_fields = fields(
+            actual,
+            {key: actual.get("time", {}).get(key) for key in expected_time},
+            actual.get("outcome"),
+        )
+        expected_metadata, actual_metadata = (
+            expected.get("metadata", {}),
+            actual.get("metadata", {}),
+        )
+        if not guarded_purge:
+            return (
+                imported["messages"] == archived["messages"]
+                and actual_metadata == expected_metadata
+                and actual_fields == expected_fields
+            )
+        # Python's recursive equality accepts true == 1 and false == 0.
+        # Commit to bounded, canonical JSON values instead, while still
+        # allowing the native rebinding and timestamp normalization above.
+        bridge = opencode_v2_io
+        try:
+            return (
+                opencode_compat.native(imported)
+                and bridge._purge_transcript_signature(ident, imported["messages"])
+                == bridge._purge_transcript_signature(ident, archived["messages"])
+                and bridge._purge_native_metadata({"metadata": actual_metadata})
+                == bridge._purge_native_metadata({"metadata": expected_metadata})
+                and bridge._purge_metadata_signature(actual_fields)
+                == bridge._purge_metadata_signature(expected_fields)
+            )
+        except bridge.FixedError:
+            return False
+
     if (
-        imported["messages"] != archived["messages"]
-        or imported["info"].get("metadata", {}) != archived["info"].get("metadata", {})
-        or any(
-            imported["info"].get(key) != archived["info"].get(key)
-            for key in ("title", "agent", "model", "cost", "tokens")
-        )
-        or opencode_compat.directory(imported) != str(path.parent / "controller")
-        or any(
-            key in imported["info"]
-            for key in ("parentID", "permissions", "fork", "revert")
-        )
-        or any(
-            imported["info"].get("time", {}).get(key) != value
-            for key, value in expected_time.items()
-        )
-        or imported["info"].get("outcome")
-        != (archived["info"].get("outcome") if idle is not None else None)
+        opencode_compat.directory(imported) != str(path.parent / "controller")
+        or any(key in actual for key in ("parentID", "permissions", "fork", "revert"))
+        or not matches()
     ):
         raise BoxError(
             "Host archive verification failed; history sync remains pending."
@@ -4086,7 +4318,7 @@ def _archive_matches_checkpoint(path, checkpoint, size):
 _HISTORY_ARCHIVE_BUFFER = 4 * 1024 * 1024
 
 
-def _write_history_archive(path, archived, checkpoint):
+def _write_history_archive(path, archived, checkpoint, *, before_replace=None):
     """Return the digest without replacing a verified unchanged private copy."""
     if not isinstance(checkpoint, str):
         return atomic_json(path, archived, checksum=True)
@@ -4102,6 +4334,8 @@ def _write_history_archive(path, archived, checkpoint):
     verified = digest.hexdigest()
     if verified == checkpoint and _archive_matches_checkpoint(path, verified, size):
         return verified
+    if before_replace is not None:
+        before_replace()
     if buffered is None:
         # Bound extra memory even for very large transcripts. Only a changed
         # or damaged oversized archive needs the second encoder pass.
@@ -4240,8 +4474,13 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         report.phase = "source inventory"
     detailed = not lifecycle_output.concise()
     phase = time.monotonic() if detailed else None
+    guarded_purge = _GUARDED_PURGE_HISTORY.get()
     if first_overlap is None:
-        state = refresh_sessions(path, data)
+        state = (
+            guarded_purge.inventory(path, data)
+            if guarded_purge is not None
+            else refresh_sessions(path, data)
+        )
         ahead = routes = None
     else:
         if __package__:
@@ -4259,7 +4498,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         binding = _QUIET_SYNC_BINDING.get()
         if (
             type(first_overlap) is not history_overlap_transaction.FirstPass
-            or data.get("opencode_version") not in opencode_v2_io.HISTORY_SOURCE_24
+            or data.get("opencode_version")
+            not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES
             or source_mode != "private-endpoint"
             or history_reader.current() is not None
             or history_recovery.FENCE.get() is not None
@@ -4320,6 +4560,14 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         ):
             raise history_overlap_order.OverlapRefusal("unverified-private-destination")
     pending = []
+    pending_reasons = (
+        {}
+        if detailed
+        and report is not None
+        and report.manual
+        and not report.recovery_attempted
+        else None
+    )
     for ident in state.get("sessions", []):
         if not valid_session_id(ident):
             raise BoxError("Invalid stored session ID")
@@ -4335,6 +4583,25 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         except HistoryPending as exc:
             # Keep this session's last good archives and continue with the rest.
             pending.append(str(exc))
+            reason = getattr(exc, "history_pending_reason", None)
+            if (
+                reason == "assistant-tail"
+                and data.get("opencode_version") == "2.4.2"
+                and data.get("ready") is True
+                and not (data.get("devices") or data.get("podman_args"))
+                and report is not None
+                and report.manual
+                and not report.recovery_attempted
+                and runtime_safeguard.current() is None
+            ):
+                report.review_interrupted = True
+            if pending_reasons is not None:
+                if (
+                    type(reason) is not str
+                    or reason not in opencode_v2_io.PENDING_REASONS
+                ):
+                    reason = "unavailable"
+                pending_reasons[reason] = pending_reasons.get(reason, 0) + 1
             counts["pending"] += 1
             continue
         finally:
@@ -4347,6 +4614,10 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
                 exported
             ) != container_project(data):
                 raise history_overlap_order.OverlapRefusal("source-binding")
+        if guarded_purge is not None and opencode_v2_io.INTERRUPTED in exported:
+            raise BoxError(
+                "Guarded purge cannot discard history omitted by native export."
+            )
         counts["interrupted"] += bool(exported.get(opencode_v2_io.INTERRUPTED))
         if report is not None:
             report.phase = "private archive"
@@ -4357,6 +4628,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         del exported
         target = archives / (archived["info"]["id"] + ".json")
         checkpoint = state.setdefault("synced", {}).get(ident)
+        if guarded_purge is not None:
+            guarded_purge.check_archive(ident, archived, target, checkpoint, state)
         if ahead is not None:
             route = routes[ident]
             if (
@@ -4397,18 +4670,38 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             if detailed:
                 destination_seconds += time.monotonic() - phase
             continue
-        digest = _write_history_archive(target, archived, checkpoint)
+        digest = _write_history_archive(
+            target,
+            archived,
+            checkpoint,
+            **(
+                {
+                    "before_replace": lambda: guarded_purge.attest_replacement(
+                        ident, target, checkpoint
+                    )
+                }
+                if guarded_purge is not None and checkpoint is not None
+                else {}
+            ),
+        )
         if detailed:
             now = time.monotonic()
             archive_seconds += now - phase
             phase = now
         if checkpoint == digest:
+            if guarded_purge is not None:
+                # The checkpoint is only a write optimization, not authority
+                # to remove the source when the native host copy is gone/stale.
+                verify_host_archive(path, data, archived)
+                guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
             counts["unchanged"] += 1
             continue
         if report is not None:
             report.phase = "host archive replacement"
         if ident in state.get("host_sessions", {}):
-            if opencode_compat.native(archived):
+            if guarded_purge is not None:
+                guarded_purge.attest_delete(ident, archived["info"]["id"])
+            elif opencode_compat.native(archived):
                 guard_host_archive_children(path, data, archived["info"]["id"])
             # Mainline import appends new messages but does not update existing
             # parts or metadata. Replace only this namespaced archive copy.
@@ -4421,6 +4714,7 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
                 capture=True,
                 check=False,
                 timeout=60,
+                **({"private": True} if guarded_purge is not None else {}),
             )
         run(
             host_command(data, "--pure", "import", str(target)),
@@ -4428,6 +4722,7 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             cwd=path.parent / "controller",
             capture=True,
             timeout=60,
+            **({"private": True} if guarded_purge is not None else {}),
         )
         if opencode_compat.native(archived):
             if report is not None:
@@ -4438,6 +4733,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         state["synced"][ident] = digest
         state.setdefault("host_sessions", {})[ident] = archived["info"]["id"]
         atomic_json(session_file(path), state)
+        if guarded_purge is not None:
+            guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
         counts["updated"] += 1
         if detailed:
             destination_seconds += time.monotonic() - phase
@@ -4463,6 +4760,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             flush=True,
         )
     if pending:
+        if pending_reasons:
+            report.pending_reasons = pending_reasons
         raise HistoryPending(
             f"{len(pending)} session(s) not settled yet: "
             + "; ".join(dict.fromkeys(pending))
@@ -4528,11 +4827,19 @@ _HISTORY_PHASES = frozenset(
         "verified checkpoint write",
     )
 )
+_HISTORY_SOURCE_INSPECT_FIRST = ("project-state", "migration-state", "push-state")
 
 
 def _report_history_result(report, *, recovered, error):
-    """Emit the only concise archive outcome, after required cleanup."""
+    """Emit the final archive outcome after required cleanup."""
+    concise = lifecycle_output.concise()
     reason = report.reason
+    source_refusal = getattr(error, "history_source_category", None)
+    inspect_source = (
+        report.manual
+        and not report.recovery_attempted
+        and source_refusal in _HISTORY_SOURCE_INSPECT_FIRST
+    )
     interruption = " Interrupted work may be incomplete." if report.interrupted else ""
     if reason == "cleanup-unverified":
         level, outcome = "error", "failure"
@@ -4563,7 +4870,6 @@ def _report_history_result(report, *, recovered, error):
         status = "History partially synced" if report.verified else "History not synced"
         detail = _HISTORY_FAILURE_DETAILS.get(reason, "verification did not finish")
         guidance = interruption
-        source_refusal = getattr(error, "history_source_category", None)
         quiet_refused = (
             reason == "sync-failed"
             and report.manual
@@ -4584,25 +4890,43 @@ def _report_history_result(report, *, recovered, error):
                 "independently verify the destination before any retry."
             )
         elif quiet_refused:
+            next_step = (
+                "Inspect the native state before retrying."
+                if inspect_source
+                else "For a compatible stopped workspace, use 'oc-box sync --persisted'."
+            )
             message = (
                 f"{status}: the private history source refused ({source_refusal}). "
-                "Container data retained; standalone export was not retried. "
-                "For a compatible stopped workspace, use 'oc-box sync --persisted'."
+                f"Container data retained; standalone export was not retried. {next_step}"
             )
         elif reason == "pending" and report.manual:
-            diagnostics = (
-                "oc-box sync --persisted --lifecycle-diagnostics"
-                if report.recovery_attempted
-                else "oc-box sync --lifecycle-diagnostics"
-            )
+            if report.recovery_attempted:
+                pending_guidance = (
+                    "Repeating an unchanged sync cannot settle unfinished native history. "
+                    "Use 'oc-box sync --persisted --lifecycle-diagnostics' "
+                    "for the fixed source reason and timings."
+                )
+            else:
+                pending_guidance = "Sync does not settle unfinished work. Resolve it in OpenCode before syncing again."
+                if concise:
+                    pending_guidance += " Use 'oc-box sync --lifecycle-diagnostics' for pending reasons and timings."
+                elif report.pending_reasons:
+                    details = "; ".join(
+                        f"{opencode_v2_io.PENDING_REASONS[key]}: {count}"
+                        for key, count in sorted(report.pending_reasons.items())
+                    )
+                    pending_guidance = f"Pending reasons: {details}. {pending_guidance}"
+                if report.review_interrupted:
+                    pending_guidance += (
+                        " To review interrupted subagent runs, reopen this workspace and run "
+                        "'oc-box sync --repair-interrupted' in a second host terminal."
+                    )
             message = (
                 f"{status}: {detail}.{guidance} "
                 f"Newly verified: {report.updated_sessions}; "
                 f"already checkpointed: {report.unchanged_sessions}; "
                 f"pending: {report.pending_sessions}. "
-                "Container data and prior archives retained. Repeating an unchanged "
-                "sync cannot settle unfinished native history. Use "
-                f"'{diagnostics}' for the fixed source reason and timings."
+                f"Container data and prior archives retained. {pending_guidance}"
             )
         elif report.manual and report.recovery_attempted:
             message = (
@@ -4629,7 +4953,11 @@ def _report_history_result(report, *, recovered, error):
         reason=reason,
         outcome=outcome,
     )
-    if lifecycle_output.concise():
+    if (
+        concise
+        or inspect_source
+        or (report.manual and not report.recovery_attempted and reason == "pending")
+    ):
         if error is not None:
             error.history_outcome_reported = True
         try:
@@ -4831,6 +5159,21 @@ def _quiet_sync_mounts(data, info):
     return None
 
 
+def _interrupted_repair_hint_stopped(data, initial_info):
+    ident = initial_info.get("Id") if isinstance(initial_info, dict) else None
+    if not isinstance(ident, str) or re.fullmatch(r"[a-f0-9]{64}", ident) is None:
+        return False
+    try:
+        final = _inspect_sync_container(data, ident)
+        return (
+            history_recovery.verified_container_state(final, running=False)
+            and final["Id"] == ident
+            and _quiet_sync_mounts(data, final) is not None
+        )
+    except (BoxError, OSError, ValueError, KeyError):
+        return False
+
+
 def _capture_quiet_sync_binding(data):
     """Pin the original already-stopped resource before ordinary startup."""
     engine_env = maintenance_host_env()
@@ -4906,7 +5249,8 @@ def _bind_first_history_sync(path, data):
         or _QUIET_SYNC_BINDING.get() is not None
         or _history_overlap_engine_conflict()
         or workspace_service.live_connection() is not None
-        or data.get("opencode_version") not in opencode_v2_io.HISTORY_SOURCE_24
+        or data.get("opencode_version")
+        not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES
         or data.get("ready") is not True
         or data.get("podman_args")
         or data.get("devices")
@@ -5094,7 +5438,7 @@ def launch_environment(
         {**data, "container": quiet_binding.container} if quiet_binding else None
     )
     manual_closing_source = client_returned = owner_closed = False
-    error, owner = None, None
+    error, owner, pressure_monitor = None, None, None
     stop_token, source, cleanup_data = None, None, data
     control_refusal = "control-unavailable"
     if guarded:
@@ -5127,6 +5471,30 @@ def launch_environment(
                 if guarded
                 else start_container(path, manual_source or data)
             )
+        if args.command in ("start", "reset", "web"):
+            if __package__:
+                from . import resource_monitor
+            else:
+                import resource_monitor
+            pressure_monitor = resource_monitor.start(
+                sys.modules[__name__], path, data, initial_info, stop_token=stop_token
+            )
+            try:
+                auto_limits = resource_monitor.read_policy(path)
+            except (OSError, ValueError):
+                startup_output.line(
+                    "oc-box: Resource policy could not be verified; automatic increases are off.",
+                    file=sys.stderr,
+                )
+            else:
+                if auto_limits and (
+                    pressure_monitor is None or not pressure_monitor.allow_updates
+                ):
+                    startup_output.line(
+                        "oc-box: Automatic resource increases are unavailable for this run; "
+                        "check the workspace's local cgroup v2 and runtime settings.",
+                        file=sys.stderr,
+                    )
         migration = runtime_safeguard.entrypoint_migration
         if guarded and migration.needs_bootstrap(data):
             install_baseline(data, guarded=guarded)
@@ -5147,6 +5515,18 @@ def launch_environment(
                     manual_source or data,
                     version,
                     **({"history_only": True} if args.command == "sync" else {}),
+                    **(
+                        {"activity_timeline": True}
+                        if args.command in ("start", "reset")
+                        and getattr(args, "_activity_timeline", False)
+                        else {}
+                    ),
+                    **(
+                        {"inline_timestamps": True}
+                        if args.command in ("start", "reset")
+                        and getattr(args, "_inline_timestamps", False)
+                        else {}
+                    ),
                     **(
                         {
                             "image_preview": True,
@@ -5243,7 +5623,14 @@ def launch_environment(
                 if history_reader.snapshot_profile(version) is None:
                     history_recovery.report_compatibility_refusal("unsupported-version")
             history_started = True
-            code = launch_client(path, data, args, version, exported, owner)
+            if pressure_monitor is not None:
+                pressure_monitor.owner = owner
+                pressure_monitor.active.set()
+            try:
+                code = launch_client(path, data, args, version, exported, owner)
+            finally:
+                if pressure_monitor is not None:
+                    pressure_monitor.active.clear()
             client_returned = True
         owner_closed = True
         if owner and report.attempted:
@@ -5312,7 +5699,19 @@ def launch_environment(
                 report.reason = "cleanup-unverified"
             elif report.reason != "cleanup-unverified":
                 report.reason = _history_failure_reason(exc)
-        if history_started and not concise and _first_history is None:
+        if (
+            history_started
+            and not concise
+            and _first_history is None
+            and not (
+                report.manual
+                and (
+                    report.reason == "pending"
+                    or getattr(exc, "history_source_category", None)
+                    in _HISTORY_SOURCE_INSPECT_FIRST
+                )
+            )
+        ):
             startup_output.line(
                 "oc-box: Container data retained. Retry with 'oc-box sync'.",
                 file=sys.stderr,
@@ -5320,6 +5719,8 @@ def launch_environment(
         raise
     finally:
         history_recovery.REPORT.reset(report_token)
+        if pressure_monitor is not None:
+            pressure_monitor.active.clear()
         try:
             if cleanup_data is data and (
                 quiet_binding is None or quiet_binding.start_requested
@@ -5338,6 +5739,13 @@ def launch_environment(
                                 )
                         else:
                             stop_container(cleanup_data)
+                            if report.review_interrupted:
+                                report.review_interrupted = (
+                                    report.reason == "pending"
+                                    and _interrupted_repair_hint_stopped(
+                                        cleanup_data, initial_info
+                                    )
+                                )
                 except BaseException as exc:
                     preserve = (
                         _first_history is not None
@@ -5373,13 +5781,19 @@ def launch_environment(
                                 file=sys.stderr,
                             )
                     elif not concise:
-                        startup_output.line(
-                            "oc-box: Shutdown could not be verified. "
-                            "Inspect the workspace before any retry."
-                            if _first_history is not None
-                            else "oc-box: Container data retained. Retry with 'oc-box sync'.",
-                            file=sys.stderr,
-                        )
+                        if _first_history is not None or report.manual:
+                            retry = (
+                                "before any retry."
+                                if _first_history is not None
+                                else "before retrying with 'oc-box sync'."
+                            )
+                            message = (
+                                "oc-box: Shutdown could not be verified. "
+                                f"Inspect the workspace {retry}"
+                            )
+                        else:
+                            message = "oc-box: Container data retained. Retry with 'oc-box sync'."
+                        startup_output.line(message, file=sys.stderr)
                     if not preserve:
                         raise
             elif cleanup_data is not data:
@@ -5409,17 +5823,24 @@ def launch_environment(
                         raise
         finally:
             _QUIET_SYNC_BINDING.reset(binding_token)
-            if report.attempted:
-                _report_history_result(report, recovered=recovered, error=error)
-                if (
-                    not concise
-                    and not recovered
-                    and report.reason is None
-                    and (
-                        manual_populated if args.command == "sync" else report.populated
-                    )
-                ):
-                    _announce_history_synced()
+            try:
+                if report.attempted:
+                    _report_history_result(report, recovered=recovered, error=error)
+                    if (
+                        not concise
+                        and not recovered
+                        and report.reason is None
+                        and (
+                            manual_populated
+                            if args.command == "sync"
+                            else report.populated
+                        )
+                    ):
+                        _announce_history_synced()
+            finally:
+                if pressure_monitor is not None:
+                    with contextlib.suppress(OSError, ValueError, RuntimeError):
+                        pressure_monitor.close()
     if recovered and not concise:
         history_recovery.announce_saved()
         _announce_history_synced(recovered=True)
@@ -5548,6 +5969,18 @@ def launch_client(path, data, args, version, exported, owner=None):
                     flush=True,
                 )
             file_open = effective_host_file_open(args, data)
+            activity_timeline = getattr(args, "_activity_timeline", False)
+            inline_timestamps = getattr(args, "_inline_timestamps", False)
+            if activity_timeline and owner is None:
+                startup_output.line(
+                    "oc-box: Activity timeline unavailable: a compatible native OpenCode 2.x TUI is required.",
+                    flush=True,
+                )
+            if inline_timestamps and owner is None:
+                startup_output.line(
+                    "oc-box: Inline timestamps unavailable: a compatible native OpenCode 2.x TUI is required.",
+                    flush=True,
+                )
             if file_open and owner is None:
                 if __package__:
                     from . import file_preview
@@ -5568,6 +6001,8 @@ def launch_client(path, data, args, version, exported, owner=None):
                     interactive=True,
                     ui_owner=True,
                     file_preview=file_open,
+                    **({"activity_timeline": True} if activity_timeline else {}),
+                    **({"inline_timestamps": True} if inline_timestamps else {}),
                 )
                 if owner
                 else exec_command(data, command, interactive=True),
@@ -5735,7 +6170,21 @@ def retain_archive_provenance(path, data):
         print(f"Private archive recovery provenance retained at {retired}.")
 
 
+_GUARDED_PURGE_RESELECT = (
+    "This workspace requires the exact guarded purge path. No resources were "
+    "removed. Reselect it with 'oc-box purge --workspace WORKSPACE_ID'."
+)
+
+
 def purge(path, data, args):
+    # This legacy removal path is only for unguarded workspaces. In particular
+    # a caller must never use it after a successful guarded history read.
+    if (
+        runtime_safeguard.current() is not None
+        or runtime_safeguard.load(sys.modules[__name__], path) is not None
+        or runtime_safeguard.entrypoint_migration.durable_registry(data)
+    ):
+        raise BoxError(_GUARDED_PURGE_RESELECT)
     if not data.get("restore_incomplete") or args.all or args.delete_sessions:
         try:
             dependencies.require("history")
@@ -5760,11 +6209,8 @@ def purge(path, data, args):
             + data["id"]
             + "' to retain project files and host history."
         )
-    guarded = runtime_safeguard.current()
-    if guarded:
-        check_guarded_exec_environment(data, guarded.engine_env)
     if not data.get("restore_incomplete") or args.all or args.delete_sessions:
-        release = guarded.record.version if guarded else detect_opencode_release()
+        release = detect_opencode_release()
         if opencode_compat.major(release) != opencode_compat.major(
             data.get("opencode_version", "1.0.0")
         ):
@@ -5783,12 +6229,7 @@ def purge(path, data, args):
     # Keep default purge history-preserving even if the previous exit was
     # interrupted. A failed sync leaves the volume intact for manual recovery.
     try:
-        if guarded:
-            guarded.begin(sys.modules[__name__], data)
-            guarded.start(sys.modules[__name__], data)
-            runtime_safeguard.verify_container(sys.modules[__name__], data)
-            sync_sessions(path, data)
-        elif (
+        if (
             not (args.delete_sessions or args.all)
             and not data.get("restore_incomplete")
             and inspect_owned(data)
@@ -5874,6 +6315,7 @@ def parser():
             "logs",
             "doctor",
             "completion",
+            "addon",
             "tui",
             "share",
             "attach",
@@ -5979,8 +6421,13 @@ def parser():
         help="with sync, use only a guarded snapshot of an existing stopped workspace",
     )
     result.add_argument(
+        "--repair-interrupted",
+        action="store_true",
+        help="with sync, guide repair of interrupted subagents on an existing live owner",
+    )
+    result.add_argument(
         "--distro",
-        help="distribution for a new environment; use 'reset --distro NAME' to switch",
+        help="distribution for a new environment; see 'oc-box reset --help' to switch",
     )
     group = result.add_mutually_exclusive_group()
     group.add_argument(
@@ -6131,6 +6578,34 @@ def parser():
         metavar="N",
         help="process limit, at least 32 (new workspace default: 2048)",
     )
+    result.add_argument(
+        "--plan",
+        dest="reset_plan",
+        action="store_true",
+        help="with reset, preview the selected action without engine probes or writes",
+    )
+    result.add_argument(
+        "--recreate",
+        dest="reset_recreate",
+        action="store_true",
+        help="with reset, explicitly rebuild the OS and launch OpenCode",
+    )
+    result.add_argument(
+        "--swap",
+        metavar="SIZE",
+        help="with reset, set a swap-only ceiling in addition to the RAM limit",
+    )
+    for option, metavar, resource in (
+        ("pids", "N|off", "task count"),
+        ("cpus", "N|off", "CPU cores"),
+        ("memory", "SIZE|off", "RAM"),
+        ("swap", "SIZE|off", "swap"),
+    ):
+        result.add_argument(
+            f"--auto-{option}-max",
+            metavar=metavar,
+            help=f"with reset, save a host-only ceiling for automatic {resource} increases; off disables it",
+        )
     result.add_argument(
         "--device",
         action="append",
@@ -6346,6 +6821,7 @@ _LOGGING_FLAGS = (
     "--journald",
     "--no-journald",
     "--lifecycle-diagnostics",
+    "--capture-preparation",
     "--verbose",
 )
 _LOGGING_SCOPE_ERROR = "Launcher logging options apply only to start, reset, stop, sync, terminal, and web."
@@ -6359,6 +6835,7 @@ def _logging_options_requested(args):
         args.journald is not None
         or args.log_dir is not None
         or args.lifecycle_diagnostics
+        or getattr(args, "capture_preparation", False)
         or args.verbose is not None
     )
 
@@ -6366,7 +6843,7 @@ def _logging_options_requested(args):
 def _informational_request(args):
     return any(
         getattr(args, name, False)
-        for name in ("status", "version", "about", "json", "table")
+        for name in ("status", "version", "about", "json", "table", "reset_plan")
     )
 
 
@@ -6403,10 +6880,49 @@ def _validate_table_options(args):
 
 
 def _validate_logging_options(args):
+    if getattr(args, "capture_preparation", False) and (
+        args.command not in ("start", "reset", "sync", "web")
+        or _informational_request(args)
+    ):
+        raise BoxError(
+            "--capture-preparation applies only to start, reset, sync, and web."
+        )
     if _logging_options_requested(args) and (
         args.command not in _LOGGING_COMMANDS or _informational_request(args)
     ):
         raise BoxError(_LOGGING_SCOPE_ERROR)
+
+
+def _validate_reset_options(args):
+    if args.command != "reset" and (
+        getattr(args, "reset_plan", False)
+        or getattr(args, "reset_recreate", False)
+        or any(
+            getattr(args, option, None) is not None
+            for option in (
+                "swap",
+                "auto_pids_max",
+                "auto_cpus_max",
+                "auto_memory_max",
+                "auto_swap_max",
+            )
+        )
+    ):
+        raise BoxError(
+            "--plan, --recreate, --swap and automatic resource ceilings apply only to reset."
+        )
+
+
+def _validate_interrupted_repair_options(args):
+    baseline = vars(parser().parse_args(["sync"]))
+    accepted = {"command", "project", "workspace", "repair_interrupted"}
+    if args.command != "sync" or any(
+        name not in accepted and value != baseline.get(name)
+        for name, value in vars(args).items()
+    ):
+        raise BoxError(
+            "--repair-interrupted applies only to sync with optional workspace selectors."
+        )
 
 
 def _has_launcher_logging_flag(arguments):
@@ -6466,6 +6982,12 @@ def main(argv=None):
         completion_parser().parse_args(arguments[1:])
         print((APP / "completions/oc-box").read_text(), end="")
         return 0
+    if arguments and arguments[0] == "addon":
+        if __package__:
+            from .workspace_preferences import addon_cli
+        else:
+            from workspace_preferences import addon_cli
+        return addon_cli(sys.modules[__name__], arguments[1:])
     if arguments and arguments[0] == "doctor":
         return dependencies.cli(arguments[1:])
     if arguments and arguments[0] in ("backup", "backup-info", "restore"):
@@ -6502,6 +7024,7 @@ def main(argv=None):
         args.log_dir = web.log_dir
         args.journald = web.journald
         args.lifecycle_diagnostics = web.lifecycle_diagnostics
+        args.capture_preparation = web.capture_preparation
         args.verbose = web.verbose
         workspace_service.preflight_port(web.port)
     else:
@@ -6517,6 +7040,7 @@ def main(argv=None):
                     args.command,
                     verbose=args.lifecycle_diagnostics,
                     console_level=args.verbose,
+                    capture_preparation=args.capture_preparation,
                 ),
             ):
                 return _main_command(args, argv)
@@ -6652,7 +7176,89 @@ def _stop_v2(path, data):
         raise BoxError(str(exc)) from None
 
 
+def _reset_request(path, data, args):
+    box = sys.modules[__name__]
+    if data.get("version") != 2:
+        raise BoxError("Reset requires a supported workspace registration.")
+    if data.get("restore_incomplete"):
+        raise BoxError(
+            "This workspace restore did not finish. Preserve its recovery staging before retrying into a new destination."
+        )
+    migration = runtime_safeguard.entrypoint_migration
+    if migration.FIELD in data:
+        raise BoxError(migration.PENDING)
+    if migration.RETIRE in data:
+        raise BoxError(migration.RETIRE_PENDING)
+    if migration.RECEIPT in data or runtime_safeguard.load(box, path) is not None:
+        raise BoxError(
+            "Reset is unavailable on a runtime-guarded workspace. Use guarded start or sync with the admitted version, or back up the workspace."
+        )
+    current_path, _ = find_workspace(data["project"])
+    if current_path != path:
+        raise BoxError(
+            "Project marker does not match the selected workspace; refusing to reset it. Use 'oc-box --status' to select the current workspace."
+        )
+    request = workspace_reset.request(box, args, data)
+    intent = workspace_reset.pending(box, path, data)
+    if (
+        intent is not None
+        and not args.reset_plan
+        and (request.mode != "fixed" or request.limits != intent["limits"])
+    ):
+        raise BoxError(workspace_reset.PENDING_MESSAGE)
+    if request.preferences:
+        saved = workspace_ui_preferences(path, data)
+        if (
+            request.mode in ("client", "recreate", "recreate-required")
+            and "host_clipboard_symlinks" in request.preferences
+            and not request.preferences.get(
+                "host_clipboard", saved.get("host_clipboard", False)
+            )
+        ):
+            raise BoxError(
+                "Clipboard symlink options require --host-clipboard or a saved enabled preference on a native launch."
+            )
+    if args.host_file_open is True and request.settings.get(
+        "podman_args", data.get("podman_args")
+    ):
+        raise BoxError("--host-file-open cannot be used with custom Podman arguments.")
+    return request, intent
+
+
+def _reset_without_launch(path, data, args, request):
+    box = sys.modules[__name__]
+    if os.environ.get("OC_BOX_CONTAINER") == "1":
+        raise BoxError("Run 'oc-box reset' from the host.")
+    lifecycle_output.bind_workspace(data["id"])
+    if request.mode == "preferences":
+        workspace_reset.save_preferences(box, path, data, request)
+        return 0
+    if request.mode == "policy":
+        workspace_reset.save_policy(box, path, request)
+        return 0
+    with workspace_lock(path):
+        selected, data = find_workspace(None, data["id"])
+        if selected != path or not data:
+            raise BoxError(
+                "The workspace registration changed; retry with the intended workspace."
+            )
+        rechecked, intent = _reset_request(path, data, args)
+        if request != rechecked:
+            raise BoxError(
+                "The reset plan changed during selection; retry after reviewing 'oc-box reset --plan'."
+            )
+        return workspace_reset.apply_fixed(box, path, data, request, intent)
+
+
 def _main_command(args, argv):
+    _validate_reset_options(args)
+    if getattr(args, "repair_interrupted", False):
+        _validate_interrupted_repair_options(args)
+        if __package__:
+            from . import interrupted_repair
+        else:
+            import interrupted_repair
+        return interrupted_repair.guide(sys.modules[__name__], args)
     if getattr(args, "repair_private_home", False) and (
         args.command != "repair" or not args.workspace or args.project is not None
     ):
@@ -6796,7 +7402,8 @@ def _main_command(args, argv):
         raise BoxError(
             "--host-file-open/--no-host-file-open apply only to native start/reset TUI clients."
         )
-    validate_host_file_open(args)
+    if args.command != "reset":
+        validate_host_file_open(args)
     if args.host_drop is not None and (
         args.command not in ("start", "reset")
         or args.status
@@ -6807,7 +7414,7 @@ def _main_command(args, argv):
         raise BoxError(
             "--host-drop/--no-host-drop apply only to native start/reset TUI clients."
         )
-    if args.host_drop is True:
+    if args.command != "reset" and args.host_drop is True:
         validate_host_drop()
     if (
         args.host_clipboard is not None or args.host_clipboard_symlinks is not None
@@ -6821,7 +7428,8 @@ def _main_command(args, argv):
         raise BoxError(
             "Host clipboard options apply only to native start/reset TUI clients."
         )
-    configure_host_clipboard(args)
+    if args.command != "reset":
+        configure_host_clipboard(args)
     if args.no_vault and (
         args.command not in ("start", "reset", "web")
         or args.status
@@ -6834,6 +7442,8 @@ def _main_command(args, argv):
         )
     if args.command == "completion":
         raise BoxError("Use 'oc-box completion bash' with no workspace options.")
+    if args.command == "addon":
+        raise BoxError("Use 'oc-box addon' first; see its --help.")
     if args.command == "doctor":
         raise BoxError(
             "Use 'oc-box doctor' first, followed by --json, --table or --feature; see its --help."
@@ -7136,7 +7746,41 @@ def _main_command(args, argv):
         return 0
     if args.command != "purge" and (args.all or args.delete_sessions or args.yes):
         raise BoxError("--all, --delete-sessions, and --yes apply only to purge.")
-    if args.command in ("start", "reset"):
+    reset_selection = None
+    backend_checked = False
+    if args.command == "reset":
+        # Preserve early launch-dependency diagnostics for the legacy invocation.
+        if not args.reset_plan and workspace_reset.legacy(args):
+            startup_output.configure(lambda: _startup_logo_choice(args))
+            with loading_stage("Checking rootless Podman", stage="backend"):
+                check_backend(feature="launch")
+            backend_checked = True
+        reset_selection = find_workspace(args.project, args.workspace)
+        path, data = reset_selection
+        if not data:
+            raise BoxError(
+                "No oc-box workspace registered here. Use 'oc-box list' or '--workspace ID'."
+            )
+        request, intent = _reset_request(path, data, args)
+        if args.reset_plan:
+            return workspace_reset.preview(request, intent)
+        if request.mode == "recreate-required":
+            raise BoxError(
+                "Changing the distribution, devices or Podman arguments requires 'oc-box reset --recreate'."
+            )
+        if request.mode == "unchanged":
+            print(
+                "Requested creation settings already match the registration; no rebuild."
+            )
+            return 0
+        if request.mode in ("preferences", "policy", "fixed"):
+            return _reset_without_launch(path, data, args, request)
+        args._reset_request = request
+        validate_host_file_open(args, data=data)
+        if args.host_drop is True:
+            validate_host_drop()
+        configure_host_clipboard(args)
+    if args.command in ("start", "reset") and not backend_checked:
         startup_output.configure(lambda: _startup_logo_choice(args))
     if args.command == "start" and os.environ.get("OC_BOX_CONTAINER") != "1":
         if __package__:
@@ -7155,6 +7799,21 @@ def _main_command(args, argv):
     web_attach_only = False
     stop_selection = None
     stop_v2 = False
+    purge_selection = None
+    if args.command == "purge":
+        purge_selection = find_workspace(args.project, args.workspace)
+        purge_path, selected = purge_selection
+        if selected and runtime_safeguard.load(sys.modules[__name__], purge_path):
+            # The separately locked route never queries an ambient engine or
+            # reuses the ordinary label-wide purge.
+            if __package__:
+                from . import guarded_purge
+            else:
+                import guarded_purge
+
+            return guarded_purge.purge(
+                sys.modules[__name__], purge_path, selected, args
+            )
     if args.command == "stop":
         stop_selection = find_workspace(args.project, args.workspace)
         _, selected = stop_selection
@@ -7173,7 +7832,7 @@ def _main_command(args, argv):
         if not web_attach_only:
             args._opencode_release = detect_opencode_release(isolated=True)
             _validate_web_release(args, args._opencode_release)
-    if not args.repair_private_home and not stop_v2:
+    if not args.repair_private_home and not stop_v2 and not backend_checked:
         with loading_stage("Checking rootless Podman", stage="backend"):
             check_backend(
                 **(
@@ -7191,10 +7850,14 @@ def _main_command(args, argv):
     if not getattr(args, "persisted", False):
         state_root().mkdir(parents=True, exist_ok=True, mode=0o700)
     path, data = (
-        web_selection
+        reset_selection
+        if reset_selection is not None
+        else web_selection
         if web_selection is not None
         else stop_selection
         if stop_selection is not None
+        else purge_selection
+        if purge_selection is not None
         else find_workspace(
             args.project, args.workspace, allow_identity_change=args.command == "repair"
         )
@@ -7236,6 +7899,13 @@ def _main_command(args, argv):
             "This workspace uses the retired experimental tool-routing design. Purge it with the older launcher before creating a new environment."
         )
     lifecycle_output.bind_workspace(data.get("id"))
+    if args.command in (
+        "start",
+        "sync",
+        "web",
+        "terminal",
+    ) and workspace_reset.pending(sys.modules[__name__], path, data):
+        raise BoxError(workspace_reset.PENDING_MESSAGE)
     # Explicit stop is usable from a second terminal. Tool calls
     # never auto-restart a stopped container; the running TUI can then be exited.
     if args.command == "stop":
@@ -7246,7 +7916,10 @@ def _main_command(args, argv):
         print("Container stopped; files, packages, and conversations retained.")
         return 0
     if (
-        args.command in ("start", "terminal", "web")
+        (
+            args.command in ("start", "terminal", "web")
+            or (reset_selection is not None and args._reset_request.mode == "client")
+        )
         and opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
         and not runtime_safeguard.entrypoint_migration.in_progress(data)
     ):
@@ -7286,7 +7959,7 @@ def _main_command(args, argv):
                 else:
                     from terminal_ui import run_tui as relay
                 return relay(command, env=command.environment, show_loading=False)
-        if args.command == "start" and workspace_service.controller_running(
+        if args.command in ("start", "reset") and workspace_service.controller_running(
             sys.modules[__name__], data
         ):
             if any(
@@ -7294,14 +7967,14 @@ def _main_command(args, argv):
                     args.new,
                     args.import_session,
                     args.model,
-                    args.distro,
+                    args.distro if reset_selection is None else None,
                     args.cpus,
                     args.memory,
                     args.pids_limit is not None,
-                    args.device,
-                    args.podman_arg,
-                    args.clear_devices,
-                    args.clear_podman_args,
+                    args.device if reset_selection is None else None,
+                    args.podman_arg if reset_selection is None else None,
+                    args.clear_devices if reset_selection is None else False,
+                    args.clear_podman_args if reset_selection is None else False,
                     args.no_vault,
                     args.image_preview is not None,
                     getattr(args, "runtime_guard", False),
@@ -7314,16 +7987,31 @@ def _main_command(args, argv):
                 )
             validate_host_file_open(args, data.get("opencode_version"), data)
             saved = workspace_ui_preferences(path, data)
+            defer = {"persist": False} if reset_selection is not None else {}
             configure_host_drop(
-                path, data, args, data.get("opencode_version"), saved=saved
+                path, data, args, data.get("opencode_version"), saved=saved, **defer
             )
             configure_host_clipboard_preferences(
-                path, data, args, data.get("opencode_version")
+                path, data, args, data.get("opencode_version"), **defer
             )
             configure_host_clipboard(args, data.get("opencode_version"))
             with workspace_service.attach(
                 sys.modules[__name__], path, data
             ) as connection:
+                if reset_selection is not None:
+                    workspace_reset.save_preferences(
+                        sys.modules[__name__], path, data, args._reset_request
+                    )
+                if saved.get("addons", {}).get("activity-timeline", False):
+                    startup_output.line(
+                        "oc-box: Activity timeline is available only on the owning TUI launch.",
+                        flush=True,
+                    )
+                if saved.get("addons", {}).get("inline-timestamps", False):
+                    startup_output.line(
+                        "oc-box: Inline timestamps are available only on the owning TUI launch.",
+                        flush=True,
+                    )
                 if (
                     saved.get("image_preview") is True
                     and connection.get("image_preview", False) is False
@@ -7415,9 +8103,24 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             raise BoxError(migration.RETIRE_PENDING)
     record = (
         runtime_safeguard.load(sys.modules[__name__], path)
-        if args.command in ("start", "reset", "sync", "web", "terminal", "purge")
+        if args.command in ("start", "sync", "web", "terminal", "purge")
         else None
     )
+    reset = None
+    if args.command == "reset":
+        reset, _ = _reset_request(path, data, args)
+        if reset != getattr(args, "_reset_request", reset):
+            raise BoxError(
+                "The reset plan changed during selection; retry after reviewing 'oc-box reset --plan'."
+            )
+    elif args.command in (
+        "start",
+        "sync",
+        "web",
+        "terminal",
+        "purge",
+    ) and workspace_reset.pending(sys.modules[__name__], path, data):
+        raise BoxError(workspace_reset.PENDING_MESSAGE)
     if args.command == "sync" and getattr(args, "persisted", False):
         if migration.RECEIPT in data and record is None:
             raise BoxError(
@@ -7460,6 +8163,8 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         credentials_open = True
 
     if guard:
+        if args.command == "purge":
+            raise BoxError(_GUARDED_PURGE_RESELECT)
         launch_context.enter_context(
             runtime_safeguard.admit(
                 sys.modules[__name__],
@@ -7489,6 +8194,12 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         configure_host_clipboard(args, version)
     if args.command in ("start", "reset"):
         saved = workspace_ui_preferences(path, data)
+        args._activity_timeline = saved.get("addons", {}).get(
+            "activity-timeline", False
+        )
+        args._inline_timestamps = saved.get("addons", {}).get(
+            "inline-timestamps", False
+        )
         if args.image_preview is None and saved.get("image_preview") is True:
             # Saved policy applies only to a new owner. V1 keeps ordinary
             # behavior with a notice; invalid V2 CLI settings fail before any preference
@@ -7507,12 +8218,36 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
                     "is required. The saved preference is unchanged.",
                     flush=True,
                 )
+        defer = {"persist": False} if reset is not None else {}
         configure_host_drop(
-            path, data, args, getattr(args, "_opencode_release", None), saved=saved
+            path,
+            data,
+            args,
+            getattr(args, "_opencode_release", None),
+            saved=saved,
+            **defer,
         )
         configure_host_clipboard_preferences(
-            path, data, args, getattr(args, "_opencode_release", None)
+            path, data, args, getattr(args, "_opencode_release", None), **defer
         )
+    if reset is not None and reset.mode == "client":
+        if args.no_vault:
+            version = (
+                getattr(args, "_opencode_release", None) or detect_opencode_release()
+            )
+            args._opencode_release = version
+            if opencode_compat.major(version) != 2:
+                raise BoxError("--no-vault requires native OpenCode 2.x.")
+        info = inspect_owned(data)
+        if info is None:
+            raise BoxError(_RESET_CONTAINER_MISSING)
+        ident = info.get("Id")
+        if type(ident) is not str or not re.fullmatch(r"[0-9a-f]{64}", ident):
+            raise BoxError(
+                "Could not verify the existing workspace container for reset."
+            )
+        token = _RESET_CONTAINER.set((data["container"], ident))
+        launch_context.callback(_RESET_CONTAINER.reset, token)
     if args.command in ("start", "reset", "web") and not credentials_open:
         # Validate/unlock before setup or reset changes the environment.
         # Wrong/missing credentials must never destroy the old OS.
@@ -7535,15 +8270,11 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             and distro_name(args.distro) != data["distro"]
         ):
             raise BoxError(
-                f"Existing workspace uses {data['distro']}. Use 'oc-box reset --distro {args.distro}' to switch."
+                f"Existing workspace uses {data['distro']}. Use 'oc-box reset --recreate --distro {args.distro}' to switch."
             )
-        configure_podman_options(data, args)
-        if args.command == "reset":
-            current_path, _ = find_workspace(data["project"])
-            if current_path != path:
-                raise BoxError(
-                    "Project marker does not match the selected workspace; refusing to reset it. Use 'oc-box --status' to select the current workspace."
-                )
+        if reset is None:
+            configure_podman_options(data, args)
+        elif reset.mode == "recreate":
             # Identity and credential validation take precedence; validate
             # CLI compatibility before deleting a working container.
             if (
@@ -7560,28 +8291,31 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
                 or credentials.has_unlocked_values()
             ):
                 check_private_output()
-            check_resource_controllers(data)
+            desired = workspace_reset.settings_for_recreation(data, reset, DISTROS)
+            check_resource_controllers(desired)
+            workspace_reset.save_preferences(sys.modules[__name__], path, data, reset)
             remove_resources(data, keep_home=True)
-            data["ready"] = False
-            data.pop(migration.RECEIPT, None)
-            # Reset rebuilds the distro, not the captured custom OS image.
-            # Keep any restored internal paths for the preserved home DB.
-            data["image"] = DISTROS[data["distro"]][0]
-            if args.distro:
-                data["distro"] = distro_name(args.distro)
-                data["image"] = DISTROS[data["distro"]][0]
-        for name in ("cpus", "memory"):
-            if getattr(args, name):
-                if args.command != "reset" and inspect_owned(data):
+            data = desired
+            atomic_json(path, data)
+        elif reset.mode == "client":
+            workspace_reset.save_preferences(sys.modules[__name__], path, data, reset)
+        else:
+            raise BoxError(
+                "Reset action changed before launch; retry 'oc-box reset --plan'."
+            )
+        if reset is None:
+            for name in ("cpus", "memory"):
+                if getattr(args, name):
+                    if inspect_owned(data):
+                        raise BoxError("Change resource limits using 'oc-box reset'.")
+                    data[name] = getattr(args, name)
+            if args.pids_limit is not None:
+                if args.pids_limit < 32:
+                    raise BoxError("--pids-limit must be at least 32.")
+                if inspect_owned(data):
                     raise BoxError("Change resource limits using 'oc-box reset'.")
-                data[name] = getattr(args, name)
-        if args.pids_limit is not None:
-            if args.pids_limit < 32:
-                raise BoxError("--pids-limit must be at least 32.")
-            if args.command != "reset" and inspect_owned(data):
-                raise BoxError("Change resource limits using 'oc-box reset'.")
-            data["pids"] = args.pids_limit
-        atomic_json(path, data)
+                data["pids"] = args.pids_limit
+            atomic_json(path, data)
         return launch(
             path,
             data,
@@ -7650,6 +8384,19 @@ def entrypoint():
                 flag = argument.partition("=")[0]
                 if flag.startswith("--ta") and "--table".startswith(flag):
                     raise BoxError(_STATUS_TABLE_ERROR)
+        if (
+            launch_options is None
+            and command in _JOURNALED_COMMANDS
+            and not informational
+        ):
+            for argument in arguments[1:]:
+                if argument == "--":
+                    break
+                flag = argument.partition("=")[0]
+                if flag.startswith("--rep") and "--repair-interrupted".startswith(flag):
+                    raise BoxError(
+                        "--repair-interrupted applies only to sync with optional workspace selectors."
+                    )
         if command == "tui" and not informational:
             if __package__:
                 from .tui import parser as dashboard_parser
@@ -7659,8 +8406,12 @@ def entrypoint():
             # activity journal. The dashboard parser uses only the stdlib.
             informational = dashboard_parser().parse_args(arguments[1:]).demo
         if launch_options is not None:
+            _validate_reset_options(launch_options)
             _validate_logging_options(launch_options)
             _validate_table_options(launch_options)
+            if getattr(launch_options, "repair_interrupted", False):
+                _validate_interrupted_repair_options(launch_options)
+                informational = True
             # Argparse accepts abbreviations such as --statu. The parsed
             # request, not the spelling in argv, determines read-only behavior.
             informational = informational or _informational_request(launch_options)
@@ -7701,6 +8452,7 @@ def entrypoint():
             command,
             verbose=launch_options.lifecycle_diagnostics,
             console_level=launch_options.verbose,
+            capture_preparation=launch_options.capture_preparation,
         )
         if journaled and command in _LOGGING_COMMANDS
         else contextlib.nullcontext()

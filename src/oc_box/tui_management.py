@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import sys
 from pathlib import Path
 
@@ -943,8 +944,10 @@ class ManagementActions:
         if request["action"] in tui_operations.ACTIONS:
             if __package__:
                 from .tui_backup_workflow import BackupWorkflow, private_ui_allowed
+                from .tui_operation_io import CoreDumpPolicyError
             else:
                 from tui_backup_workflow import BackupWorkflow, private_ui_allowed
+                from tui_operation_io import CoreDumpPolicyError
 
             self._maintenance_busy = True
             self._private_interaction = True
@@ -953,13 +956,16 @@ class ManagementActions:
                 private_ui_allowed(self)
                 self._embedded_operation = BackupWorkflow(self.backend.box, request)
                 self.push_screen(self._embedded_operation, self._embedded_finished)
-            except Exception:
+            except Exception as error:
                 self._maintenance_busy = self._private_interaction = False
                 self._embedded_operation = None
-                self._message(
-                    "Private backup input is unavailable. Disable dashboard debug, developer tools, "
-                    "and event logging; check private terminal support before retrying."
-                )
+                if isinstance(error, CoreDumpPolicyError):
+                    self._operation_failure(error, operation=operation)
+                else:
+                    self._message(
+                        "Private backup input is unavailable. Disable dashboard debug, developer tools, "
+                        "and event logging; check private terminal support before retrying."
+                    )
             return
         if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
             self._operation_failure(
@@ -1015,6 +1021,7 @@ class ManagementActions:
         operation = tui_operations.operation_tag(
             self._embedded_operation.transport.request["action"]
         )
+        policy_refused = getattr(self._embedded_operation, "_policy_refused", False)
         self._embedded_operation = None
         self._private_interaction = self._maintenance_busy = False
         if result is not None and result["code"] == 0:
@@ -1024,14 +1031,24 @@ class ManagementActions:
             )
         elif result is not None and result.get("notice"):
             if __package__:
-                from .tui_notifications import FailureNotice
+                from .tui_notifications import CORE_DUMP_POLICY_MESSAGE, FailureNotice
             else:
-                from tui_notifications import FailureNotice
+                from tui_notifications import CORE_DUMP_POLICY_MESSAGE, FailureNotice
 
-            self._show_failure_notice(FailureNotice(**result["notice"]))
+            notice = FailureNotice(**result["notice"])
+            if policy_refused and CORE_DUMP_POLICY_MESSAGE not in notice.message:
+                # This is local context, not a child acknowledgement. Preserve
+                # the child notice's cancellation/uncertainty and severity.
+                notice = replace(
+                    notice, message=f"{notice.message} {CORE_DUMP_POLICY_MESSAGE}"
+                )
+            self._show_failure_notice(notice)
         else:
             self._operation_failure(
-                operation=operation, dispatched=True, uncertain=True
+                operation=operation,
+                reason="core-dump-policy" if policy_refused else None,
+                dispatched=True,
+                uncertain=True,
             )
         self._management_refresh()
         self.action_refresh()

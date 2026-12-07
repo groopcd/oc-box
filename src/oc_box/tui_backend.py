@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -50,6 +50,23 @@ _ATTACH_REASONS = {
     "Workspace service is not ready; retry after startup.": "owner-unavailable",
     "Live service does not match this workspace/version/session.": "owner-mismatch",
 }
+_FIX_REVIEW_SECONDS = 60
+_FIX_REVIEWS_PER_STREAM = 64
+_FIX_WORKSPACE_STREAMS = 8192
+
+
+@dataclass(frozen=True)
+class _FixApproval:
+    review: object
+    epoch: tuple = field(repr=False)
+    expires: float | None
+
+
+@dataclass
+class _FixObservations:
+    latest: float = 0
+    approvals: dict = field(default_factory=dict)
+    retry_after: int | None = None
 
 
 class TerminalAttachmentError(DashboardError):
@@ -192,6 +209,9 @@ class DashboardBackend:
         self.box = box
         self._queries = _PrivateQueries(box)
         self.sampler = HostSampler()
+        self._fix_reviews = {}
+        self._fix_lock = threading.Lock()
+        self._fix_collection = 0
 
     def inventory(self):
         result = []
@@ -303,8 +323,111 @@ class DashboardBackend:
 
         tui_limit_apply.apply(self.box, draft, read_only=read_only, demo=demo)
 
+    def apply_fix(self, review, proposal, *, read_only, demo):
+        if __package__:
+            from . import resource_fix
+        else:
+            import resource_fix
+
+        if read_only is not False or demo is not False:
+            raise resource_fix.FixError("readonly")
+        if not resource_fix.valid_choice(review, proposal):
+            raise resource_fix.FixError("unavailable")
+        if type(review.observed_at) not in (int, float):
+            raise resource_fix.FixError("stale")
+        key = (review.workspace_id, review.state == "running")
+        with self._fix_lock:
+            stream = self._fix_reviews.get(key)
+            approval = stream.approvals.get(review.observed_at) if stream else None
+            if (
+                approval is None
+                or approval.review != review
+                or approval.expires is not None
+                and approval.expires < time.monotonic()
+            ):
+                raise resource_fix.FixError("stale")
+            del stream.approvals[review.observed_at]
+        if __package__:
+            from . import tui_resource_fix
+        else:
+            import tui_resource_fix
+
+        try:
+            tui_resource_fix.apply(self.box, review, proposal, epoch=approval.epoch)
+        except tui_resource_fix.StoppedRefusal:
+            with self._fix_lock:
+                if review.state != "running" and stream.latest == review.observed_at:
+                    # A collection already underway may have sampled before
+                    # the refusal. Only a later collection can issue anew.
+                    stream.retry_after = self._fix_collection
+            raise
+
+    def _issue_fix_approvals(self, reviews, collection, epoch_key):
+        now = time.monotonic()
+        with self._fix_lock:
+            for item, review, epoch in reviews:
+                live = review.state == "running"
+                key = (review.workspace_id, live)
+                stream = self._fix_reviews.get(key)
+                if stream is None:
+                    if len(self._fix_reviews) >= _FIX_WORKSPACE_STREAMS:
+                        continue
+                    stream = self._fix_reviews[key] = _FixObservations()
+                if review.observed_at < stream.latest:
+                    continue
+                if review.observed_at == stream.latest:
+                    prior = stream.approvals.get(review.observed_at)
+                    if prior is not None:
+                        issued = prior.review.collection_epoch
+                        if (
+                            (not live or epoch == prior.epoch)
+                            and replace(review, collection_epoch=issued) == prior.review
+                            and (prior.expires is None or prior.expires >= now)
+                        ):
+                            item[epoch_key] = issued
+                        continue
+                    if stream.retry_after is None or collection <= stream.retry_after:
+                        continue
+                else:
+                    stream.latest = review.observed_at
+                    stream.retry_after = None
+                if live:
+                    stream.approvals = {
+                        observed: approval
+                        for observed, approval in stream.approvals.items()
+                        if approval.expires >= now
+                    }
+                else:
+                    stream.approvals.clear()
+                if (
+                    epoch is not None
+                    and len(stream.approvals) < _FIX_REVIEWS_PER_STREAM
+                ):
+                    stream.retry_after = None
+                    item[epoch_key] = collection
+                    stream.approvals[review.observed_at] = _FixApproval(
+                        replace(review, collection_epoch=collection),
+                        epoch,
+                        now + _FIX_REVIEW_SECONDS if live else None,
+                    )
+
     def collect(self, *, scan_storage=False):
+        if __package__:
+            from . import resource_fix, resource_monitor, tui_resource_fix
+        else:
+            import resource_fix
+            import resource_monitor
+            import tui_resource_fix
+
+        with self._fix_lock:
+            self._fix_collection += 1
+            collection = self._fix_collection
         workspaces = self.inventory()
+        registrations = {data["id"]: (path, data) for path, data in workspaces}
+        before = {
+            ident: tui_resource_fix.observe_stop_epoch(path, data)
+            for ident, (path, data) in registrations.items()
+        }
 
         report = status_report.collect_reports(
             workspaces,
@@ -316,10 +439,38 @@ class DashboardBackend:
         # a dashboard data source: create arguments can contain private values.
         for item in report["workspaces"]:
             item.pop("podman_args", None)
+            item.pop(resource_fix._REVIEW_EPOCH, None)
             item["notes"] = [plain(note) for note in item.get("notes", [])]
         report["host"] = self.sampler.sample()
         report["inventory_skipped"] = getattr(self, "inventory_skipped", 0)
         report["host"]["filesystem"] = status_report.filesystem_usage(Path.home())
+        reviews = []
+        for item in report["workspaces"]:
+            review = resource_fix.plan(item)
+            if review is None or not any(
+                choice.available for choice in review.proposals
+            ):
+                continue
+            ident = review.workspace_id
+            epoch = before.get(ident)
+            if (
+                epoch is not None
+                and review.state == "running"
+                and not resource_monitor.owner_stop_matches(
+                    epoch[0],
+                    review.container_id,
+                    review.started_at,
+                    review.observed_at,
+                    epoch[1],
+                )
+            ):
+                epoch = None
+            if epoch is not None and epoch != tui_resource_fix.observe_stop_epoch(
+                *registrations[ident]
+            ):
+                epoch = None
+            reviews.append((item, review, epoch))
+        self._issue_fix_approvals(reviews, collection, resource_fix._REVIEW_EPOCH)
         return report
 
     def host_request(self, method, target, value=None):

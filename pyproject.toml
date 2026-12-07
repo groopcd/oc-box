@@ -69,7 +69,12 @@ oc_box = [
   "ui_state_tui.js",
   "ui_state_rpc.js",
   "ui_state_memory.js",
+  "resource_pressure_tui.js",
   "file_preview_tui.tsx",
+  "activity_timeline_tui.tsx",
+  "activity_timeline_events.mjs",
+  "inline_timestamps.mjs",
+  "inline_timestamps_tui.mjs",
 ]
 
 [tool.setuptools.data-files]

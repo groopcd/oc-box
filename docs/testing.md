@@ -140,6 +140,32 @@ bytes. `tests/test_uninstall_tty.py` covers the shared
 controlling-terminal reader and rejection of queued confirmation. Neither
 suite exercises the native removal and re-exec transport.
 
+For history-preserving **plain guarded purge**, the transcript projection
+audit used official stock OpenCode 2.4.0, 2.4.1 and 2.4.2 (upstream
+`44aed4fd1446`, `6f0514052a3c`, `fc31a4853179`) in disposable process-only
+stores. Native import provided the inline rows; a synthetic SQL fixture
+seeded the audited split-prefix/inline-tail layout without running a model
+or tool. Authenticated message list, per-ID GET and export agreed with SQL
+sequence order and ordered assistant content. Both native projections
+stripped the same extra stored part field; the independent guard refused.
+The 2.4.2 guarded path was test-only; the production version gate was not
+changed. No Podman, real workspace or host acceptance is implied.
+
+The bounded proof covers logical text user messages and settled assistant
+text, reasoning and completed text-only tool parts. It does not preserve
+physical split-row timestamps or ordinal numbers. Media, snapshots, other
+message/part forms, unsettled data and ambiguous ownership are refusals.
+The offline regressions include shared omission from both routes, changed
+payload at fixed session identity, and malformed or oversized transcripts.
+
+The independent SQLite inventory and transcript reads use exact `main`
+base-table scans, including the selected-session ownership subquery.
+Healthy covering indices are available in the query-plan fixtures: the
+ordinary plan can use them, while the guarded plan scans the base rows and
+produces the same inline/split transcript digests. The proof requires
+ordinary rowid tables; `NOT INDEXED` alone does not exclude secondary
+indices on `WITHOUT ROWID` layouts. This is not a database integrity check.
+
 A separate disposable rootless Podman 6.2.0/runc VM with signed packages
 verified that a never-started, synthetically fenced container survives an
 incorrect phrase, and that exact approval removes only its stopped container
@@ -197,19 +223,34 @@ override rather than replacing that selection.
 The npm upgrade fixture audits the generated public plugin SDK dependency tree at all
 reported severities before installing the resolved tree. An advisory or
 failed audit fails the job and therefore blocks PyPI publication through the
-reusable source gate. The selected V2 SDK scopes fixes to the affected
-dependency ranges for
-[glob](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4) and
-[minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249) to the SDK;
-old SDK caches prepared without those fixes are not reused. Deprecation
+reusable source gate. The launcher scopes dependency overrides for affected
+[glob](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4)
+([additional advisory](https://github.com/advisories/GHSA-qxr8-q827-836c)),
+[minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249)
+([additional advisories](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)
+and [literal escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4)),
+[cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), and
+[tar](https://github.com/advisories/GHSA-7c32-79xj-j3jp) versions to
+the selected V2 SDK. Old SDK caches prepared without those fixes are not reused. Deprecation
 warnings are not the advisory check. Updating the managed overrides invalidates
 the old copied lock, so other ranges in a custom profile can also re-resolve.
-For these releases, the launcher resolves the lock without package scripts
-and checks for the two affected ranges locally before `npm ci`; it refuses a
-resolution that reintroduces an affected version, even via a custom override.
+For managed installs, the launcher resolves the lock without package scripts
+and checks the resolved tree locally before `npm ci`. This check also refuses
+affected versions introduced by custom dependencies or overrides. The
+installed-tree check verifies on-disk versions for managed packages
+identified in either lock, including aliases.
 Managed resolution and `npm ci` use the same shallow layout: npm 10 can
 otherwise hoist scoped overrides into a lockfile that its own `ci` rejects.
-The unmanaged install path keeps npm's ordinary strategy.
+The SDK-scoped selectors include each fixed endpoint so npm can match an
+edge whose spec was already rewritten to that pin. SDK dependencies whose
+requirements permit the endpoint can use it; requirements strictly above it
+are unaffected. The unmanaged install path keeps npm's ordinary strategy.
+The experimental development release supports the public plugin SDK and
+verified native plugin installation with `tar` 8. The `pacote` copy in the
+managed SDK tree fails when called directly to extract a package: it expects
+the Node stream API from `tar` 7. Native OpenCode uses a separate bundled
+installer for its registry plugin path. The audited dependency graph and
+native fixture therefore cover different parts of startup.
 The CI audit does not inspect dependencies
 bundled inside upstream executables, distro packages, or private/user plugin
 and MCP dependency graphs; no private dependency names are sent to npm audit.
@@ -829,6 +870,43 @@ service-worker activation separately; HTTP/Node checks alone are not browser
 acceptance. Synthetic native/browser checks are not physical desktop gestures,
 rootless-Podman lifecycle, real-provider or security acceptance.
 
+### Previewing the native Activity Timeline
+
+From the checkout, run either mode in a terminal with the OpenCode binary you
+want to try:
+
+```sh
+python3 -B tests/smoke_activity_timeline_v2.py --opencode "$(command -v opencode)" --demo on
+python3 -B tests/smoke_activity_timeline_v2.py --opencode "$(command -v opencode)" --demo off
+```
+
+The demo saves the actual add-on switch in a temporary registration and opens
+the actual native TUI on preloaded synthetic history. In the enabled demo, use
+Ctrl+P and select **Open activity timeline**; in the disabled demo, the command
+is absent. Press Esc to close the panel and use **Exit the app** to leave. The
+client connects through a read-only loopback proxy with no configured model
+provider or credentials. The temporary registration, server and history are
+discarded on exit. The demo has no release allowlist: it attempts the native
+private service and synthetic session import, then opens the native TUI even
+if the add-on is unavailable. An executable without the private service/import
+behavior cannot show that synthetic session. This is a demo of the add-on and
+switch, not a Podman launch or an external-host acceptance run. Omitting
+`--demo` runs the automated provider-free fixture, including a deliberately
+missing add-on module.
+
+To preview the stock OpenCode inline add-on instead, add `--inline`:
+
+```sh
+python3 -B tests/smoke_activity_timeline_v2.py --opencode "$(command -v opencode)" --demo on --inline
+```
+
+The synthetic inline demo shows a prompt, shell command, edit, and recorded
+shell and subagent completion notices with exact native row identities.
+A grouped read is not labeled because it has no explicit tool row ID.
+`--inline` without `--demo` verifies the on, off, and missing-module paths
+with both plug-ins staged. This is native TUI testing, not an external
+Podman acceptance or a custom OpenCode build.
+
 ### Experimental host-image attachments
 
 `oc-box attach PATH --session ID` sends a host-authorized native image user
@@ -1314,9 +1392,12 @@ observations include:
   private in-dashboard masked editing backed by the actual child controlling
   TTY; no password can enter selectable Input/widget values/messages, UI
   selection/copy, protocol metadata, argv/env, plaintext files, logs or journals.
-  Verify debug/developer/event-logging refusal, core-dump suppression, prompt
-  readiness/echo fences, confirmation focus and queued-input isolation, Enter
-  refusal on the next authenticated metadata review, global clipboard/help/
+  Verify debug/developer/event-logging refusal, pre-prompt refusal for piped,
+  socket and unverifiable core policies, and a verified zero soft core-file
+  limit under file-mode policy in both manager and private child. Keep the
+  hard limit unchanged; it does not prove suppression for piped crashes.
+  Check prompt readiness/echo fences, confirmation focus and queued-input
+  isolation, Enter refusal on the next authenticated metadata review, global clipboard/help/
   palette/clear/navigation fences through child exit, and local focus traversal.
   Read-only/demo gates apply again
   at execution and source changes invalidate reviews.

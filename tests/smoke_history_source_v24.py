@@ -28,6 +28,7 @@ TABLES = (
     "job",
     "kv",
     "machine",
+    "project",
     "session_v2",
     "session_inbox",
     "session_message",
@@ -164,6 +165,18 @@ def run(binary, release):
             seed(request, IDS[0], project)
             seed(request, IDS[1], project, parent=IDS[0])
             seed(request, IDS[2], project)
+        if release == "2.4.2":
+            with (
+                contextlib.closing(sqlite3.connect(source_database(home))) as store,
+                store,
+            ):
+                # This old non-global project cannot be swept: its canonical
+                # directory is the same directory supplied by the source binding.
+                store.execute(
+                    "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+                    "VALUES ('synthetic-bound',?,1,1,'[]')",
+                    (str(project),),
+                )
         before = metadata(home)
         data = {
             "id": "b" * 32,
@@ -367,6 +380,19 @@ def run(binary, release):
                     "'{}','paused',1,1)",
                 ),
             )
+            if release == "2.4.2":
+                statements += (
+                    ("push-state", "INSERT INTO kv VALUES ('push:device:x','{}',1,1)"),
+                    (
+                        "project-state",
+                        "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+                        "VALUES ('synthetic-foreign','/oc-box-missing-checkout',1,1,'[]')",
+                    ),
+                    (
+                        "migration-state",
+                        "DELETE FROM migration WHERE id='20261010180456_project_time_archived'",
+                    ),
+                )
             clean_fallbacks = 0
             refusals = 0
             for index, (category, statement) in enumerate(statements):
@@ -439,7 +465,7 @@ def run(binary, release):
                     "A missing database was initialized or did not opt out cleanly.",
                 )
             clean_fallbacks += 1
-            other_release = next(iter(bridge.HISTORY_SOURCE_24 - {release}))
+            other_release = "2.4.0" if release == "2.4.1" else "2.4.1"
             try:
                 with (
                     patch.object(

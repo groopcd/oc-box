@@ -408,9 +408,11 @@ class HistorySource:
                 "version": self.data["opencode_version"],
                 "home": self.data["home"],
             }
+            if settings["version"] == "2.4.2":
+                settings["project"] = self.box.container_project(self.data)
             if self._scratch_binding is not None:
                 if (
-                    not self.exact
+                    settings["version"] not in bridge.HISTORY_SOURCE_SCRATCH_RELEASES
                     or type(self._scratch_binding) is not dict
                     or self._scratch_binding.get("home") != settings["home"]
                     or self._scratch_binding.get("version") != settings["version"]
@@ -683,18 +685,19 @@ def history_source(
 
     live = live_connection()
     version = data.get("opencode_version")
+    scoped = any(
+        option is not None
+        for option in (scratch_binding, engine_spawn, spawn_admission)
+    )
     if (
         live is not None
         or history_reader.current() is not None
         or history_recovery.FENCE.get() is not None
         or type(version) is not str
         or version not in opencode_v2_io.HISTORY_SOURCE_SUPPORTED
+        or (scoped and version not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES)
     ):
-        if (
-            scratch_binding is not None
-            or engine_spawn is not None
-            or spawn_admission is not None
-        ):
+        if scoped:
             raise box.BoxError(
                 "Private history source lease failed (scratch-unverified)."
             )
@@ -705,11 +708,7 @@ def history_source(
         if stopped_source is not True or (
             safeguard is not None and safeguard.current() is not None
         ):
-            if (
-                scratch_binding is not None
-                or engine_spawn is not None
-                or spawn_admission is not None
-            ):
+            if scoped:
                 raise box.BoxError(
                     "Private history source lease failed (scratch-unverified)."
                 )
@@ -872,6 +871,8 @@ def client_command(
     force_tty=False,
     ui_owner=False,
     file_preview=False,
+    activity_timeline=False,
+    inline_timestamps=False,
     engine_env=None,
 ):
     """No host pass_env, auth refresh, profiles, or vault unlock on attach.
@@ -965,6 +966,20 @@ def client_command(
                 binding["ownerClient"] if ui_owner else secrets.token_hex(16)
             )
             names["OC_BOX_UI_STATE_GENERATION"] = binding["generation"]
+        if ui_owner and activity_timeline:
+            # The panel only needs local TUI capabilities. UI-state reporting
+            # may be unavailable even when the native client can load the panel.
+            names["OC_BOX_ACTIVITY_TIMELINE"] = "1"
+            startup_output.line(
+                "oc-box: Activity timeline requested (look for Open activity timeline in Ctrl+P).",
+                flush=True,
+            )
+        if ui_owner and inline_timestamps:
+            names["OC_BOX_INLINE_TIMESTAMPS"] = "1"
+            startup_output.line(
+                "oc-box: Inline timestamps requested (matched transcript rows only).",
+                flush=True,
+            )
         if file_preview:
             if __package__:
                 from . import file_preview as preview, file_preview_host
@@ -2008,7 +2023,7 @@ class AttachedControl:
 
 
 @contextlib.contextmanager
-def _attach_control(box, path, data, *, named=None):
+def _attach_control(box, path, data, *, named=None, create_runtime=True):
     """Hold the original connected stream, never acquire a second lease.
 
     Borrowers must not close it, read additional replies, or treat a same-user
@@ -2029,7 +2044,11 @@ def _attach_control(box, path, data, *, named=None):
     try:
         stream.settimeout(5)
         stream.connect(
-            str(socket_path(box, data) if named is None else named.owner.address)
+            str(
+                socket_path(box, data, **({} if create_runtime else {"create": False}))
+                if named is None
+                else named.owner.address
+            )
         )
         peer_pid, uid, _ = struct.unpack(
             "3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -2363,11 +2382,11 @@ class Gateway:
         safeguard = getattr(box, "runtime_safeguard", None)
         guarded = safeguard.current() if safeguard and container is not None else None
         environment = getattr(guarded, "engine_env", None)
+        if environment is None:
+            environment = _borrowed_device_engine(data, container)
         if container is not None and (
             environment is not None or (isinstance(data, dict) and data.get("devices"))
         ):
-            if environment is None:
-                environment = _borrowed_device_engine(data, container)
             if environment is None:
                 raise box.BoxError(
                     "Private workspace relay lost its local engine binding."
@@ -2575,7 +2594,8 @@ class Gateway:
                 child.wait(timeout=3)
 
 
-def web_session(box, data, connection, args):
+@contextlib.contextmanager
+def open_web_session(box, data, connection, args):
     live = live_connection()
     if connection.get("web_mode") == _NAMED_ONLY or (
         live is not None
@@ -2656,6 +2676,11 @@ def web_session(box, data, connection, args):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+        yield gateway
+
+
+def web_session(box, data, connection, args):
+    with open_web_session(box, data, connection, args) as gateway:
         try:
             opener = build_opener(ProxyHandler({}))
             authorization = (

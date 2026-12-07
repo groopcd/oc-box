@@ -7,10 +7,11 @@ oc-box - persistent rootless Podman environments for mainline OpenCode.
 ## Synopsis
 
 ```text
-oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-OPTIONS]
+oc-box [start] [--project PATH | --workspace ID] [START-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box stop [--project PATH | --workspace ID] [LIFECYCLE-LOG-OPTIONS]
-oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS]
-oc-box reset [--project PATH | --workspace ID] [RESET-OPTIONS] [LIFECYCLE-LOG-OPTIONS]
+oc-box sync [--project PATH | --workspace ID] [--persisted | [--cpus N] [--memory SIZE] [--pids-limit N]] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box sync --repair-interrupted [--project PATH | --workspace ID]
+oc-box reset [--project PATH | --workspace ID] [--plan] [--recreate] [RESET-OPTIONS] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box repair [--project PATH | --workspace ID]
 oc-box repair --workspace ID --private-home
 oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG-OPTIONS]
@@ -24,10 +25,12 @@ oc-box distros
 oc-box doctor [--json | --table] [--feature FEATURE]...
 oc-box runtime-check VERSION
 oc-box completion bash
-oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS]
+oc-box addon [NAME [on|off]] [--project PATH | --workspace ID]
+oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box --status [--project PATH | --workspace ID] [--json | --table]
 oc-box status [--project PATH | --workspace ID] [--json | --table]
-oc-box logs [--journald | --log-dir PATH] [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [--tail] [-f | --follow] [--json | --table]
+oc-box logs [--log-dir PATH] [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [--tail [--details]] [-f | --follow] [--json | --table]
+oc-box logs --journald [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [-f | --follow] [--json | --table]
 oc-box logs [--log-dir PATH] --path
 oc-box tui [--project PATH | --workspace ID] [--read-only] [--demo]
 oc-box upgrade [--check | --force] [--stable | --devel] [--vault] [--tui]
@@ -51,7 +54,7 @@ oc-box COMMAND --help
 
 The command defaults to `start`. For the shared launcher commands, such as
 `start`, `reset`, `stop`, `sync` and `terminal`, options may appear before or
-after the command. Put dedicated commands (`attach`, `backup`, `backup-info`,
+after the command. Put dedicated commands (`addon`, `attach`, `backup`, `backup-info`,
 `completion`, `doctor`, `logs`, `preferences`, `restore`, `secrets`, `share`,
 `tui` and `web`) first. Run the launcher on the host as your regular user,
 without sudo. It manages rootless Podman; container root is mapped to the
@@ -112,7 +115,9 @@ the native terminal and browser UIs are not changed. During a cold start or
 reset, image fetching and package installation show one short line for each
 task instead of printing the installers' output. Use `oc-box logs --tail`
 to see which tasks started, their results, and how long they took, or use
-`oc-box logs --tail -f` to watch from another terminal. If you used a one-time
+`oc-box logs --tail -f` to watch from another terminal. To save extra structured
+preparation diagnostics on a specific launch, use `--capture-preparation` and
+read them with `oc-box logs --tail --details`. If you used a one-time
 `--log-dir`, use that same directory when reading the log. Native host drops and
 clipboard importing print one short line each when enabled. Use
 `oc-box start --verbose` for the full behavior, limits and clipboard symlink policy.
@@ -173,6 +178,61 @@ paths. It never edits shell startup files automatically.
 source <(oc-box completion bash)
 ```
 
+### addon
+
+List the bundled native TUI add-ons, each with its saved workspace setting
+and default. By default the command selects the current directory's registered
+workspace. Without a registered workspace it can list defaults, but saving a
+switch requires an existing workspace. `--project PATH` and `--workspace ID`
+select a different workspace. Both Activity Timeline and Inline timestamps are
+disabled by default and can be enabled independently.
+
+```sh
+oc-box addon
+oc-box addon activity-timeline on
+oc-box addon activity-timeline off
+oc-box addon inline-timestamps on
+oc-box addon inline-timestamps off
+```
+
+The switch persists in host-only workspace preferences. It does not start
+Podman, unlock credentials, or change OpenCode configuration. It applies to the
+next owning native TUI launch, not to an already open client or an attach-only
+client. `off` disables the add-on; no uninstall or config edit is needed. When
+enabled, oc-box prints a one-line startup request, not a confirmation that the
+native TUI loaded it. There is no exact-version requirement for the add-on. If
+the native TUI cannot load it or lacks its session-panel APIs, the ordinary
+launch continues and the saved switch is unchanged.
+
+In an open session, use `Ctrl+P` and select `Open activity timeline`, or use
+`/activity-timeline`. The panel shows full local dates, times to the second,
+and UTC offsets for prompt and assistant message creation and tool invocations.
+A tool invocation timestamp is the native recorded call time, not an
+independently observed execution start. If only creation was recorded, the
+panel labels the invocation time unknown rather than using the completion time.
+
+This is a recent-activity view, not an audit log: it shows up to 200 events
+from the newest 200 loaded messages in the current session, considering the
+last 128 parts of each assistant message. It does not fetch older messages,
+traverse child sessions, or display prompt text, tool arguments, or tool results.
+It reads the TUI's existing message metadata without changing messages or
+making any requests to a model, so it adds no model tokens. It uses the public
+V2 session-panel API when available and does not affect OpenCode 1.x, the browser
+UI, or the oc-box manager.
+
+The `inline-timestamps` add-on adds a separate date and time line below matched
+rows in the main transcript. It uses stock OpenCode without a binary patch or
+an exact-version allowlist. It can label prompt rows, tool rows with explicit
+native tool-call IDs, and shell and subagent `finished` notices that OpenCode
+maps to their exact transcript rows. A finished notice shows when it was
+recorded in the conversation, which can differ from when the work ended.
+The add-on skips pending notices, grouped summaries, ambiguous rows, and
+layouts it cannot recognize; it never matches displayed text or guesses by
+row order. Native verbosity and grouping affect which tool rows are
+identifiable. If a tool's invocation was not recorded, a displayed creation
+time is labeled. It does not alter saved messages or add model tokens. The
+separate Activity Timeline panel remains available.
+
 ### doctor
 
 Report prerequisites by feature, missing commands, and installation commands for
@@ -227,9 +287,10 @@ oc-box runtime-check 2.4.0
 The check uses disposable local rootless Podman containers and public package
 downloads. It requires a pinned official tool image in the local rootless
 store; if it is missing, the check prints the exact one-time pull command.
-It prepares the exact native CLI and matching SDK with oc-box's
-generated Build permissions plugin, then checks required plugin activation in
-an offline synthetic project. It does not open a real project, private home,
+It prepares the exact official primary `opencode` executable and matching SDK
+with oc-box's generated Build permissions plugin, then checks required plugin
+activation in an offline synthetic project. It does not validate installation
+of secondary CLI aliases. It does not open a real project, private home,
 host OpenCode store or vault, or run the user's plugins or providers. It does
 not enroll or change any workspace. A pass does not certify every workspace,
 credential backend, platform, or future OpenCode integration. The console
@@ -301,9 +362,9 @@ Pipes and `TERM=dumb` receive neither badge nor padding.
 The container OpenCode version is verified against the host on every launch;
 there is no automatic switch to another release. Routine OpenCode upgrades do
 not enroll a workspace into the runtime safeguard or require the disposable
-probe. Use `oc-box runtime-check VERSION` to run that check independently, or
-`oc-box start --runtime-guard` to require it when enrolling or advancing a
-protected workspace.
+probe. Use `oc-box runtime-check VERSION` to check the primary executable
+independently, or `oc-box start --runtime-guard` to require the probe with the
+owning install's alias checks when enrolling or advancing a protected workspace.
 
 On an already enrolled workspace, plain owning `start` warns on a forward
 stable OpenCode change and continues without the disposable probe. It still
@@ -690,11 +751,12 @@ this attachment feature.
 
 ### sync
 
-Refresh host conversation archives without opening the TUI. Requires an
-existing workspace and an intact project directory. It starts or recreates the
-container if needed, prepares its runtime/configuration, discovers saved
-sessions, exports them, and imports separate namespaced archive copies into the
-host database. It stops the container afterward, even if it had been running.
+Ordinary `sync` refreshes host conversation archives without opening the TUI.
+It requires an existing workspace and an intact project directory. It starts or
+recreates the container if needed, prepares its runtime/configuration,
+discovers saved sessions, exports them, and imports separate namespaced
+archive copies into the host database. It stops the container afterward, even
+if it had been running.
 
 When recreating a missing container for a registered workspace, `sync` can save
 and apply `--cpus`, `--memory`, and `--pids-limit` overrides. It refuses explicit
@@ -742,7 +804,7 @@ Treat generated host conversations as archive mirrors, not bidirectional working
 copies. Do not edit them or create native children while sync runs: the child
 preflight and replacement are not an atomic transaction with unrelated host clients.
 
-An active oc-box launcher holds a workspace lock, so exit it before syncing.
+An active oc-box launcher holds a workspace lock, so exit it before ordinary `sync`.
 Use this after an OpenCode crash, missed exit-time sync, or host restart.
 Sync failure preserves container data; retry after resolving the error.
 For a quiet native 2.3.0 source, manual sync can reuse one private, unregistered
@@ -756,7 +818,7 @@ to replay an uncertain pass. The optimized source has a ten-minute active-lease
 budget with separate bounded startup/cleanup; verified per-session progress is
 retained if a later operation fails.
 
-On stock native 2.4.0 and 2.4.1, the reusable source requires a previously
+On stock native 2.4.0, 2.4.1, and 2.4.2, the reusable source requires a previously
 ready workspace whose original container was positively observed stopped
 before this invocation started it. The launcher binds the same immutable
 container ID and local engine before startup and keeps that binding through
@@ -765,7 +827,11 @@ checks the exact native process. Positively identified pre-start ineligibility
 can keep the previous ordinary path after clean helper exit; an unverified
 store, native startup or cleanup failure cannot. Runtime-guarded workspaces
 do not use this optimization. This does not bypass ordinary preparation for
-`sync` without `--persisted`.
+`sync` without `--persisted`. On 2.4.2, admission also checks the stock
+migration journal and refuses pending V1 migration or persisted push state.
+Every active non-global project's canonical checkout must be the existing
+verified project bind, so native startup cannot sweep an unrelated checkout.
+Project, migration, or push-state refusals require inspection before retrying.
 
 This optimization does not apply to existing owners or post-stop recovery
 readers, and does not change their readiness/stop guarantees. Destination
@@ -787,10 +853,15 @@ use `oc-box logs --project ~/devel/demo --level debug --limit 40`.
 
 V2 exports are checked against the paginated projected transcript. An unfinished
 tail assistant, running user shell/compaction, or changing transcript leaves that
-session pending, while other sessions can still synchronize. In an inactive
-session, an unfinished assistant followed by settled messages is superseded:
-sync mirrors native's export and annotates the omitted count. The exception is
-refused while that session is active. See the Sessions and recovery section.
+session pending, while other sessions can still synchronize. On a supported
+ordinary pass, recognized unfinished-assistant-tail reasons can prompt a
+suggestion to review `oc-box sync --repair-interrupted` after cleanup is
+verified. The suggestion does not establish that the workspace or session
+qualifies for repair.
+
+In an inactive session, an unfinished assistant followed by settled messages is
+superseded: sync mirrors native's export and annotates the omitted count. The
+exception is refused while that session is active. See the Sessions and recovery section.
 History archives are not full backups of pending input, execution state, or
 persistent shell terminals; use encrypted workspace backup for full private state.
 
@@ -799,6 +870,48 @@ oc-box sync --project ~/devel/demo
 oc-box sync --workspace WORKSPACE_ID
 oc-box sync --persisted --project ~/devel/demo
 ```
+
+### Guided repair of an interrupted subagent
+
+Run `oc-box sync --repair-interrupted` from an interactive host terminal while
+the selected workspace already has a verified ordinary private OpenCode
+**2.4.2** owner running. The guide accepts only the usual workspace selectors.
+It attaches to that owner without starting or preparing the workspace,
+refreshing configuration or credentials, or unlocking the vault. If ordinary
+`sync` has stopped the workspace, the guide cannot attach. The guide does not
+scan the full history or touch the archives.
+
+```sh
+oc-box sync --repair-interrupted --project ~/devel/demo
+```
+
+* The guide uses job and session metadata and a targeted checked export to
+  verify exactly one saved subagent job still marked running. Its session must
+  have an unfinished assistant tail and be a direct child of an editable root
+  at the exact internal workspace directory. The guide refuses activity in
+  the child or parent, queued input, further descendants, revert state, shell
+  work or compaction.
+* Confirm the exact target in the terminal. The guide then opens the existing
+  parent conversation through the local native browser flow. In the parent, use
+  the scoped native Full Code Mode interrupt shown by the guide, then use
+  native `subagent` with the exact child session ID and agent shown, so the
+  request goes to the same child. Review and submit these actions yourself.
+  The guide does not change configuration, schedule actions, cancel native
+  work or submit prompts.
+* If Full Code Mode is unavailable, the guide gives separate instructions for
+  enabling it for this workspace only with your explicit approval. Restore
+  the previous setting afterward if you enable it. The guide never enables
+  it for you.
+* After your actions, the guide checks that the original assistant reply is still
+  present and complete, that the child is idle with no remaining jobs,
+  execution claims or inbox items, and that a fresh checked export succeeds.
+  Changed or uncertain state leaves the repair pending; the guide never
+  replays the actions automatically.
+
+Wait for the guide to close its browser relay and release its client lease
+before using normal Quit in the owner. The normal owner exit handles archival.
+The guide shows a command for one ordinary `oc-box sync` if exit-time sync
+does not finish. Run it only after the owner has exited.
 
 ### web — browser interface
 
@@ -1407,7 +1520,11 @@ workspace. Unknown and unlimited values cannot be adjusted. Changing workspace
 or observing a different baseline discards the draft.
 
 Apply uses local rootless Podman and verifies the same running container on
-cgroup v2. It does not restart the container or update saved oc-box settings.
+cgroup v2. When the runtime places the process in a verified subgroup of the
+Podman scope, monitoring accounts for both levels and live updates require
+matching resource limits. A tighter independent subgroup limit can reduce
+headroom and make live edits unavailable. Apply does not restart the container
+or update saved oc-box settings.
 Podman may retain the new limit if that same container is stopped and started;
 recreating it uses the saved settings. Lowering memory can interrupt workloads.
 If a competing operation or container exit prevents verification after
@@ -1418,6 +1535,27 @@ rollback.
 
 The workspace table uses only supplied project/state/CPU/RAM data and explicit
 private-home scan results. Stopped/unknown readings are not fabricated zeros.
+The top **Workspaces** card summarizes pressure for every running workspace,
+including unavailable observations. The inventory **Monitor** column and
+**Pressure details** cover the same running workspaces. In **Selected
+workspace**, expand **Resource pressure** for live and saved limits, headroom,
+peaks, denials, policy ceilings, and the last update outcome. Pausing the
+dashboard does not pause monitoring. Disk size scans are still explicit.
+
+**Fix** sits next to **Apply** and is greyed out unless the selected workspace
+has a warning or critical pressure reading. Select it to review one proposed
+limit increase at a time. Edit the target within the stated bounds to preview the
+matching `podman update` or `oc-box reset` command. The displayed command is
+for manual use; the dashboard does not execute it through a shell. **Apply**
+changes only the chosen limit after rechecking the exact workspace and
+container; **Cancel** closes the review. A live
+increase needs verified host and parent cgroup headroom and does not change
+the saved setting. A permanent increase applies and saves a fixed limit only
+on the verified stopped container. Stop the workspace normally first, then
+select it and use **Fix** on its retained warning. The review does not start,
+stop, or rebuild the workspace. Demo and read-only mode show proposals with
+Apply disabled.
+
 The retained-activity card shows existing oc-box journal categories only; it does
 not load external logs, inspect agent calls or add GPU/token/cost telemetry.
 Storage/Backup use scoped cards while retaining all explicit action reviews.
@@ -1548,6 +1686,10 @@ recording protection is not promised. Secrets never enter clipboard actions,
 widget values/messages, protocol metadata, argv, environment, plaintext files
 or journals. Private operations refuse Textual debug, developer tools and
 event-file logging. Clipboard/navigation shortcuts are fenced until child exit.
+Dashboard backup, inspection and restore also require a verifiable file-based
+Linux core-dump policy and a zero soft core-file size limit. Piped, socket
+or unverified policies are refused before password input. oc-box does not
+change the host's crash policy or fall back to a different prompt.
 For password confirmation, click its box or Shift+Tab before typing; queued
 first-password text is discarded.
 
@@ -1698,28 +1840,63 @@ exit
 
 ### reset
 
-Recreate the environment's container OS, then launch OpenCode and resume work.
-Exit the active workspace launcher first. Reset removes the owned container
-and owned networks while retaining the private home/session volume and any
-other workspace-owned volumes, project,
-Git history, unfinished edits, session IDs, and resume metadata. Installed system
-packages and files outside the project/private home must be recreated; running
-processes stop. Baseline tools and OpenCode are reinstalled automatically.
-Normal V2 reset resolves the current global vault or explicit credential policy
-before deleting the old container. Wrong passphrase, corrupt configured vault,
-missing crypto support, or missing selected credentials abort before deletion.
-`--no-vault` opts out of vault delivery for this V2 reset only, not future starts.
+Use `reset --plan` with the intended options to see which action is needed.
+The preview validates the registration and options without inspecting Podman,
+unlocking credentials, or writing state. `reset --help` groups options by
+effect and does not resolve a workspace.
 
-Use reset to change distro, CPU/RAM/process limits, devices, or extra Podman
-settings. These are not live updates in oc-box, even though Podman itself can
-update some limits. No purge is required. Native binaries cached in the home
-may need reinstalling when switching distributions, especially to/from Alpine.
+| Action | Options and effect |
+|---|---|
+| **Save only** | `--auto-pids-max`, `--auto-cpus-max`, `--auto-memory-max`, and `--auto-swap-max` set host-only automatic ceilings. Standalone host drop and clipboard switches set future-client preferences. These operations do not start a client or change the container. |
+| **Open a client using the existing container** | `--new`, `--resume`, `--model`, `--no-vault`, and host file-open and image-preview switches use the corresponding `start` semantics. Start-only changes may require the existing owner and its clients to exit. A client-scoped switch is never applied to a running client. |
+| **Apply fixed limits in place** | `--cpus`, `--memory`, `--swap`, and `--pids-limit` apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. |
+| **Recreate and launch** | Plain `reset` (including selector-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require `--recreate`. Use that flag when you deliberately want to rebuild while changing other settings. |
+
+Save automatic ceilings separately from other reset changes. Apply fixed limits
+separately from client or preference switches unless deliberately rebuilding.
+A refused or uncertain in-place update never falls back to recreation.
+
+Recreation removes the owned container and networks after the owning launcher
+exits. It retains the project, private home/session volume, other workspace
+volumes, and session IDs. It discards system packages and other files in the
+container OS layer; baseline tools and OpenCode are reinstalled when it
+launches. Native binaries cached in the home may need reinstalling when
+switching distributions. A V2 rebuilding launch verifies its credential
+policy before removal. `--no-vault` changes delivery for that launch only.
+Guarded workspaces retain their existing reset refusals.
 
 ```sh
 oc-box reset --project ~/devel/demo --cpus 8 --memory 16g
-oc-box reset --project ~/devel/demo --distro ubuntu
-oc-box reset --project ~/devel/demo --device /dev/accel/accel0
+oc-box reset --project ~/devel/demo --plan --distro ubuntu
+oc-box reset --project ~/devel/demo --recreate --distro ubuntu
+oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
 ```
+
+**Automatic resource increases**
+
+The host monitor measures task count (including threads), CPU quota and
+throttling, memory and swap on supported local Linux cgroup v2 workspaces.
+It checks visible parent limits and tracks pressure independently of the
+dashboard. In compatible native OpenCode V2 terminals, warnings and the
+**Resource status** command use the workspace's private advisory snapshot.
+The plugin has no authority to make host changes.
+
+Automatic increases are off until a finite ceiling is saved for that resource.
+Use task counts, fractional cores, and binary RAM or swap sizes:
+
+```sh
+oc-box reset --project ~/devel/demo --auto-pids-max 4096 \
+  --auto-cpus-max 8 --auto-memory-max 16g --auto-swap-max 4g
+oc-box reset --project ~/devel/demo --auto-swap-max off
+```
+
+Increases are bounded to 512 tasks, half a core, or 1 GiB per step, with a
+30-second cooldown per resource. They require a verified ordinary running
+workspace and sufficient host and ancestor headroom. There is no automatic
+decrease, host swap configuration, or disk change. An unverified update
+pauses further automatic changes for that container run. Live changes do not
+change the saved workspace baseline. Podman may retain a live change across a
+stop/start of the same container; recreation uses the saved limits.
 
 ### repair
 
@@ -1791,6 +1968,53 @@ active workspaces and do not appear in list/status. They allow a host archive
 that still names the old controller directory to be imported later. They may
 contain private conversation content, just like host archives. The explicit
 `--delete-sessions` and `--all` variants do not create this recovery copy.
+
+For a runtime-guarded workspace, plain purge is history-preserving only. It
+requires the original stopped container and private home on the verified
+local rootless Podman 6.2.0 overlay/SQLite profile. The native runtime must
+be ready, use the canonical CLI layout, and satisfy the audited OpenCode
+2.4.0/2.4.1 quiet-history contract. Device mappings, extra Podman options,
+and uncertain transitions are not admitted. No runtime is installed and no
+vault or provider credentials are refreshed.
+
+The guarded path uses one verified Podman store throughout the final history
+sync and stopped-state check. Only then can it remove the exact container
+and private home, one at a time, without force. It verifies both absences
+before retiring the registration intact, including its runtime fence and
+recovery archives. It removes the matching project marker only after
+retirement succeeds. A refused sync or stop
+does not authorize removal; an unverified removal stops the sequence and
+leaves the active registration and private evidence for inspection. There
+is no automatic fallback to `--discard-guarded`.
+
+Before replacing a host archive, the guarded sync checks that the current
+native copy still matches its last verified private archive. An edited, moved
+or unverified copy is not authorized for replacement. JSON booleans and numbers
+are distinct in that comparison and in native readback after import. Guarded
+purge also refuses a destination where opening OpenCode could import legacy
+credentials.
+Do not edit the selected host archive or its native store during the operation.
+
+The guarded history check compares native session metadata and ordered
+transcripts against the stored SQLite rows. It verifies text-only user messages,
+settled assistant text and reasoning, and completed tool calls with text-only
+output. Attachments, unsettled or unsupported entries, omitted stored data, and
+over-limit histories refuse before removal.
+
+The whole-home check refuses alternate or unaccounted native stores,
+out-of-project sessions, and staged native reverts. Ordinary in-home
+symlinks are accepted only when their targets are covered by the same
+verified inventory; a link outside the audited home is not followed.
+If the retained project is mounted inside the private home, purge checks the
+exact project bind without opening its contents. It separately verifies that
+the covered location on the original bare home volume stays absent or empty
+through startup, inventory, and removal. Links into the retained bind and
+mounts over native data, configuration, or state are refused.
+
+Do not change the workspace or its storage with direct Podman or filesystem
+commands during guarded purge. Launcher locks serialize oc-box operations;
+Podman does not offer an atomic compare-and-remove for a volume's filesystem
+identity.
 
 `--delete-sessions` additionally deletes the recorded host archive copies, not
 an original host conversation imported into oc-box. `--all` additionally deletes
@@ -1965,6 +2189,18 @@ keeps the ordinary activity log compatible with older launchers. Preparation
 records are not mirrored to the system journal. `--tail` cannot be combined
 with `--journald` or `--path`.
 
+Add `--details` to `--tail` to include retained records written by invocations
+that used `--capture-preparation`. These records use their own bounded private
+ring at `preparation-details/activity.jsonl` under the selected log directory
+and are never mirrored. npm codes and omission counts are published when the
+installer exits; native check outcomes appear when they can be verified.
+Detail JSON lines use the `preparation.detail` event and add fixed `step`,
+`source`, and `code` fields, with numerical counts, duration, or exit status
+where available. Severity and workspace filters apply to both rings, and
+`--limit` caps the combined initial output. With `-f`, newly observed entries
+are ordered by timestamp within each poll. A record written late can appear
+after a previously displayed record with a later timestamp.
+
 By default, show the latest 100 retained entries at `info` or above.
 `--level debug` includes lower-severity stage detail; `--level warn` or
 `--level error` narrows the output. Alternatively use `--verbose=LEVEL`. Bare
@@ -2004,6 +2240,7 @@ oc-box logs
 oc-box logs --verbose=ALL
 oc-box logs --tail
 oc-box logs --tail -f
+oc-box logs --tail --details -f --project ~/devel/demo --table
 oc-box logs --path
 oc-box logs --log-dir ~/.local/state/oc-box-diagnostics --path
 oc-box logs --project ~/devel/demo --level debug --limit 50
@@ -2907,6 +3144,13 @@ activity, then exit. Add `-f` (or `--follow`) to watch new preparation records
 live. This is read-only, uses a separate ring under the same private log directory
 (including any `--log-dir` override), and does not show raw installer streams.
 
+### --details
+
+For private `logs --tail`, include fixed-category records saved with
+`--capture-preparation` alongside the task summaries. It supports the same
+selectors, severity filters, output formats, and follow mode as `--tail`.
+It requires `--tail` and cannot be combined with `--journald` or `--path`.
+
 ### --journald
 
 For `start` (including when the command is omitted), `reset`, `stop`, `sync`,
@@ -2943,6 +3187,23 @@ invocation of `start` (including when the command is omitted), `reset`,
 no saved diagnostic setting. This option does not change native OpenCode output,
 journaling or lifecycle results. See [Launcher diagnostics](#launcher-diagnostics).
 
+### --capture-preparation
+
+For `start` (including when omitted), `reset`, `sync` and `web`, save extra
+structured diagnostics from the preparation tasks that run during this
+invocation. Capture is off by default. It records allowlisted npm error codes
+from selected quiet npm installers and explicit results from instrumented
+native preparation checks. Unrecognized npm lines can contribute to
+aggregate omission counts. The detail journal stores structured fields
+rather than raw output or redacted copies of installer lines.
+
+Bare `--verbose` and `--verbose=ALL` keep the original live installer streams
+on the console. With `--capture-preparation`, the launcher skips npm stream
+classification in this mode and warns when that preparation runs; structured
+check records can still be saved. If capture is unavailable, the launcher
+warns and continues the original preparation. Read retained details with
+`oc-box logs --tail --details`.
+
 ### --verbose[=LEVEL]
 
 For `start` (including when omitted), `reset`, `stop`, `sync`, `terminal` and
@@ -2970,7 +3231,7 @@ It never changes the verbosity of an owning launcher; put `--verbose` on
 For `logs`, display the effective private `activity.jsonl` pathname without
 reading or creating the journal. Use `oc-box logs --path` alone or with
 `--log-dir PATH`, not with `--journald`, workspace filters, `-f`/`--follow`,
-`--tail`, `--verbose`, `--json`, or `--table`. `--level` and `--limit` have no effect
+`--tail`, `--details`, `--verbose`, `--json`, or `--table`. `--level` and `--limit` have no effect
 when showing a path.
 
 ### --about
@@ -3010,11 +3271,11 @@ Choose a supported distro for a new environment. The default matches the host
 ID when supported; openSUSE Tumbleweed/Slowroll use Tumbleweed, other openSUSE
 variants use Leap, and unknown hosts fall back to Tumbleweed. The image is a
 distribution userland, not an exact clone of host packages or snapshot date.
-Changing an existing workspace requires `reset --distro NAME`.
+Changing an existing workspace requires `reset --recreate --distro NAME`.
 
 ```sh
 oc-box --project ~/devel/demo --distro tumbleweed
-oc-box reset --project ~/devel/demo --distro debian
+oc-box reset --project ~/devel/demo --recreate --distro debian
 ```
 
 ### --check
@@ -3763,12 +4024,34 @@ ordinary preparation, resource changes and native execution are not admitted.
 This option does not fall back to ordinary `sync` if the snapshot is refused.
 It cannot declare earlier unfinished work complete.
 
+### --repair-interrupted
+
+With `sync` only, review one interrupted subagent through an already-running
+verified ordinary private OpenCode 2.4.2 owner. Requires an interactive host
+terminal. Only `--project PATH` or `--workspace ID` may accompany the option;
+it cannot be combined with `--persisted` or other sync options. See
+[Guided repair of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
+
+### --plan
+
+With `reset` only, preview the action for the registered workspace and the
+requested options, including `--recreate` if supplied. The preview validates
+the registration and options without inspecting Podman, unlocking credentials,
+or writing state.
+
+### --recreate
+
+With `reset` only, explicitly rebuild the container OS and launch OpenCode.
+Use it to change the distribution, device mappings, or additional Podman
+create options, or to apply fixed limits as part of a rebuild. The project,
+private home, and session history are retained; OS-layer changes are discarded.
+
 ### --cpus NUMBER
 
 Set the CPU quota in core units; fractions such as `2.5` are accepted by Podman.
-Default: `4`. Set at creation or reset. Existing containers, even stopped ones,
-require reset to change it; oc-box does not call `podman update`. Values are
-validated by Podman. `0` requests no CPU quota where supported.
+Default: `4`. On a supported stopped container, `reset --cpus` applies a
+finite quota in place and saves it. `0` requests no CPU quota at creation or
+with explicit `reset --recreate`, where supported.
 `sync` can save a new value when recreating a missing container for a registered workspace.
 
 ```sh
@@ -3778,10 +4061,11 @@ oc-box reset --project ~/devel/demo --cpus 8
 ### --memory SIZE
 
 Set the memory limit using Podman size syntax, such as `512m`, `8g`, or `16g`.
-Default: `8g`. Set at creation or reset; not a live update. The value is saved
-for future launches. Limits require delegated cgroup controllers. Podman
-validates the size and kernel support. `0` requests no memory limit where
-supported. There is no automatic project/volume disk quota.
+Default: `8g`. On a supported stopped container, `reset --memory` applies a
+finite page-aligned limit in place and saves it. `0` requests no memory
+limit at creation or with explicit `reset --recreate`, where supported.
+Limits require delegated cgroup controllers. There is no automatic
+project/volume disk quota.
 `sync` can save a new value when recreating a missing container for a registered workspace.
 
 ```sh
@@ -3790,22 +4074,56 @@ oc-box reset --project ~/devel/demo --memory 16g
 
 ### --pids-limit NUMBER
 
-Set the container's process limit; default `2048`. oc-box requires at least
-`32`. Set at creation or reset; changing an existing container requires reset.
+Set the container's task limit (threads included); default `2048`. oc-box
+requires at least `32`. On a supported stopped container, `reset --pids-limit`
+sets the limit in place and saves it.
 `sync` can save a new value when recreating a missing container for a registered workspace.
 Example: `oc-box reset --project ~/devel/demo --pids-limit 4096`.
+
+### --swap SIZE
+
+Reset-only. Set the swap allowance independently of RAM. Use a page-aligned
+binary size such as `2g`; `0` disables workspace swap. The workspace needs a
+finite RAM limit, and the host must already support swap accounting. Use
+`--auto-swap-max SIZE|off` to control automatic increases separately.
+
+### --auto-pids-max N|off
+
+With `reset` only, save a host-side ceiling for automatic task increases.
+Use a whole task count from 1 to 2147483647 (including threads), or `off` to
+disable automatic task increases. Automatic ceilings can be saved together,
+separately from other reset changes, without starting a client or changing
+the container.
+
+### --auto-cpus-max N|off
+
+With `reset` only, save a host-side ceiling for automatic CPU quota increases.
+Use a positive number of cores up to 1024, with up to three decimal places,
+or `off` to disable automatic CPU increases.
+
+### --auto-memory-max SIZE|off
+
+With `reset` only, save a host-side ceiling for automatic RAM increases.
+Use a positive binary size such as `16g` that resolves to whole bytes, up
+to 1 PiB, or `off` to disable automatic RAM increases.
+
+### --auto-swap-max SIZE|off
+
+With `reset` only, save a host-side ceiling for automatic swap increases
+independently of RAM. Use a positive binary size such as `4g` that resolves
+to whole bytes, up to 1 PiB, or `off` to disable automatic swap increases.
 
 ### --device MAPPING
 
 Add a persistent Podman mapping, repeatable. Supports
 `/host/device[:/container/device][:rwm]` and CDI `vendor/class=name`.
 New settings append to saved mappings; identical strings are deduplicated.
-Changing existing mappings requires reset. Use `--clear-devices` to replace or
+Changing existing mappings requires `reset --recreate`. Use `--clear-devices` to replace or
 remove them. Host permissions, SELinux, and installed driver userland still
 apply; device mapping alone does not install an NPU/GPU SDK.
 
 ```sh
-oc-box reset --project ~/devel/demo --device /dev/accel/accel0
+oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
 oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 ```
 
@@ -3821,11 +4139,11 @@ Remove old/conflicting options with `--clear-podman-args` when replacing them.
 The following are reserved by oc-box: `--name`, `--label`, `--label-file`,
 `--cidfile`, `--replace`, `--rm`, `--entrypoint`, `--workdir`, `--user`,
 `--rootfs`, `--pod`, and `--pod-id-file`. Use oc-box's dedicated CPU, memory,
-and process flags instead of forwarding their Podman equivalents. Options are
+swap, and task flags instead of forwarding their Podman equivalents. Options are
 for `podman create`, not global Podman flags or arguments after the image.
 
 ```sh
-oc-box reset --project ~/devel/demo \
+oc-box reset --project ~/devel/demo --recreate \
   --podman-arg=--shm-size=1g \
   --podman-arg=--ulimit=memlock=-1:-1
 ```
@@ -3837,21 +4155,21 @@ host's rootless permissions determine which settings are available.
 ### --clear-devices
 
 Clear all saved `--device` mappings before adding any new ones on this command.
-Use during reset for an existing container. It does not remove a device passed
+Use with `reset --recreate` for an existing container. It does not remove a device passed
 as a raw Podman option; use `--clear-podman-args` for that list.
 
 ```sh
-oc-box reset --project ~/devel/demo --clear-devices
-oc-box reset --project ~/devel/demo --clear-devices --device /dev/accel/accel1
+oc-box reset --project ~/devel/demo --recreate --clear-devices
+oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 ```
 
 ### --clear-podman-args
 
-Clear saved additional Podman options before appending replacements. Use during
-reset for an existing container. It leaves the dedicated device list unchanged.
+Clear saved additional Podman options before appending replacements. Use with
+`reset --recreate` for an existing container. It leaves the dedicated device list unchanged.
 
 ```sh
-oc-box reset --project ~/devel/demo --clear-podman-args \
+oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
   --podman-arg=--shm-size=2g
 ```
 
@@ -3904,7 +4222,8 @@ terminal (V2 attach)    kept      shared current session kept; owner controls st
 web (V2)               kept      shared current session kept; sync/stop on last client
 attach (V2 direct)     kept      image message retained kept; existing owner only
 attach (V2 broker)     kept      disclosed data retained kept; lease until broker exits
-reset                  kept      kept, same session ID  rebuilt
+reset (settings only)  kept      kept                   kept
+reset (rebuild)        kept      kept, same session ID  rebuilt
 purge                  kept      deleted                deleted
 purge --delete-sessions kept      deleted                deleted
 purge --all            deleted   deleted                deleted
@@ -3916,9 +4235,10 @@ Shared base images are retained by all operations. Stop/reset do not checkpoint
 running processes. Packages installed in the private home survive reset;
 system-wide packages do not. No command currently manages Btrfs snapshots.
 
-CPU, RAM, process, distro, and mapping changes require reset for existing
-containers. A stop/start alone reuses the old create-time settings. Avoid
-changing resources directly through Podman if metadata consistency is required.
+CPU, RAM, swap and task limit changes can be saved on a verified stopped
+container in place. Distro and mapping changes require `reset --recreate`.
+A stop/start alone reuses the container's current settings; a Podman-only
+change does not update the saved workspace baseline.
 An active launcher holds a nonblocking workspace lock; sync, reset,
 repair, maintenance terminals, and purge require that launcher to exit. V1
 start also requires that launcher to exit. V2
@@ -4019,11 +4339,12 @@ can still be lost. Retry missed archival with `oc-box sync`.
 
 OpenCode 2.x history exports are checked for unsettled messages. A running direct
 shell or compaction and an unfinished assistant message at the end of a session
-are refused with a fixed reason
-(`OpenCode 2.x history is unsettled; retry sync after completion.`); that session
-keeps its last good archives, every other session is still synchronized, and
-`sync` returns nonzero with the number of pending sessions. Retry after the work
-finishes. An unfinished assistant message that the session has already moved past
+are refused; that session keeps its last good archives, every other session is
+still synchronized, and `sync` returns nonzero with the number of pending
+sessions. `sync --lifecycle-diagnostics` reports counts by fixed pending reason
+when the bridge can provide one, with no titles, IDs, or content. Sync does not
+settle unfinished work. Resolve it in OpenCode before syncing again. An
+unfinished assistant message that the session has already moved past
 (settled messages follow it in an idle session) never settles on its own, and
 native OpenCode omits it from its export. This is typical of history migrated
 from OpenCode 1.x after an interrupted or killed turn; 2.x itself settles an
@@ -4131,7 +4452,7 @@ is already allowed, SELinux is not enforcing, or the container explicitly
 bypasses labeling. CDI devices receive the SELinux check, not a host-path check.
 
 ```sh
-oc-box reset --project ~/devel/npu \
+oc-box reset --project ~/devel/npu --recreate \
   --device /dev/accel/accel0 \
   --podman-arg=--runtime=crun \
   --podman-arg=--group-add=keep-groups
@@ -4636,8 +4957,8 @@ podman ps -a --filter label=io.oc-box.managed=true
 
 ### Grow an existing environment without losing progress
 
-Exit its client before reset. Preserve source, private home, and session IDs,
-but reinstall project-specific system packages afterward:
+Exit its client and verify the container is stopped. Supported in-place limit
+changes preserve the container, including project-specific system packages:
 
 ```sh
 oc-box reset --project ~/devel/demo --cpus 8 --memory 16g --pids-limit 4096
@@ -4656,7 +4977,7 @@ Import once; normal launches use the saved container session afterward.
 ### Replace persistent hardware settings
 
 ```sh
-oc-box reset --project ~/devel/npu --clear-devices --device /dev/accel/accel0 \
+oc-box reset --project ~/devel/npu --recreate --clear-devices --device /dev/accel/accel0 \
   --clear-podman-args --podman-arg=--runtime=crun \
   --podman-arg=--group-add=keep-groups
 ```
@@ -4693,6 +5014,13 @@ oc-box sync --project ~/devel/demo --verbose=warn
 Use `oc-box logs --tail -f` in a second terminal to watch preparation
 tasks and their outcomes. The launch form `--verbose=ALL` also shows live
 installer streams; the `logs` form does not change a running launcher.
+For retained, structured preparation diagnostics:
+
+```sh
+oc-box start --project ~/devel/demo --capture-preparation
+oc-box logs --tail --details -f --project ~/devel/demo
+```
+
 From a source checkout, run `python3 tools/demo_preparation_logs.py` to see
 both modes with synthetic subprocesses and a disposable private journal, with
 no Podman, real workspaces or OpenCode sessions involved.

@@ -9,10 +9,11 @@ import shutil
 import subprocess
 
 if __package__:
-    from . import dependencies, workspace_identity
+    from . import dependencies, resource_monitor, workspace_identity
 else:
     import workspace_identity
     import dependencies
+    import resource_monitor
 
 LABEL = "io.oc-box.workspace"
 
@@ -217,11 +218,14 @@ def collect_workspace(path, data, *, podman, session_state, now, scan_storage=Tr
             "pids": data.get("pids"),
         },
         "metrics": None,
+        "pressure": None,
+        "last_pressure": None,
         "effective_limits": None,
         "configured_limits": {
             "cpu_cores": data.get("cpus"),
             "memory_bytes": memory_limit(data.get("memory", "")),
             "pids": data.get("pids"),
+            "swap_bytes": number(data.get("swap")),
         },
         "mounts": [],
         "storage": {
@@ -322,6 +326,17 @@ def collect_workspace(path, data, *, podman, session_state, now, scan_storage=Tr
                 }
             )
             report["storage"]["writable_layer_bytes"] = number(info.get("SizeRw"))
+            if report["state"] == "running":
+                report["pressure"] = resource_monitor.read_status(
+                    path, report["container_id"], report["started_at"]
+                )
+            elif report["state"] in ("stopped", "exited"):
+                report["last_pressure"] = resource_monitor.read_status(
+                    path,
+                    report["container_id"],
+                    report["started_at"],
+                    allow_stale=True,
+                )
             report["storage"]["rootfs_bytes"] = number(info.get("SizeRootFs"))
             report["mounts"] = [
                 {

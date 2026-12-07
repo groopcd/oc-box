@@ -12,16 +12,18 @@ import tempfile
 import textwrap
 import unittest
 import zipfile
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import (
     AbstractBasicAuthHandler,
     AbstractDigestAuthHandler,
     ProxyHandler,
 )
 
+from tools import check_published_release as published
 from tools import check_release
 from tools import check_release_artifacts as artifacts
 
@@ -29,7 +31,7 @@ from tools import check_release_artifacts as artifacts
 APP = Path(__file__).resolve().parents[1]
 
 
-class ReleaseArtifactTests(unittest.TestCase):
+class ReleaseArtifactFixture:
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="oc-box-artifact-gate-")
         self.addCleanup(temporary.cleanup)
@@ -168,6 +170,8 @@ class ReleaseArtifactTests(unittest.TestCase):
             **changes,
         }
 
+
+class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
     def test_feature_branch_build_only_checks_both_channels_without_assets_or_network(
         self,
     ):
@@ -731,7 +735,7 @@ class ReleaseArtifactTests(unittest.TestCase):
             workflow.count(
                 'gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG"'
             ),
-            2,
+            3,
         )
         for name in (
             "validated-identity.json",
@@ -745,6 +749,99 @@ class ReleaseArtifactTests(unittest.TestCase):
         self.assertNotIn("path: dist/*\n", workflow)
         self.assertIn("id-token: write", workflow)
         self.assertIn("name: pypi", workflow)
+
+    def test_workflow_skips_rebuild_or_transfer_only_for_verified_publication(self):
+        workflow = (APP / ".github/workflows/publish.yml").read_text()
+        early = workflow.split("name: Verify any existing PyPI publication", 1)[1]
+        late = workflow.split(
+            "name: Revalidate clean source and bind exact release artifacts", 1
+        )[1]
+        steps = {
+            "candidate": textwrap.dedent(
+                early.split("run: |\n", 1)[1].split("\n  source:", 1)[0]
+            ),
+            "artifacts": textwrap.dedent(
+                late.split("run: |\n", 1)[1].split("\n      - uses:", 1)[0]
+            ),
+        }
+        fake_bin = self.work / "publication-bin"
+        fake_bin.mkdir()
+        scripts = {
+            "gh": '#!/bin/sh\nprintf "{}\\n"\n',
+            "python": (
+                '#!/bin/sh\nprintf "%s\\n" "$1" >> "$CALLS"\n'
+                'case "$1" in\n'
+                "  tools/check_published_release.py)\n"
+                '    printf "%s\\n" "$VERDICT"\n'
+                '    test "$VERIFIER_FAIL" = 0 ;;\n'
+                "  tools/check_release_artifacts.py) exit 0 ;;\n"
+                '  tools/check_release.py) test "$CATALOGUED" = true ;;\n'
+                "  *) exit 99 ;;\nesac\n"
+            ),
+        }
+        for name, script in scripts.items():
+            path = fake_bin / name
+            path.write_text(script)
+            path.chmod(0o700)
+
+        for step, script in steps.items():
+            cases = [
+                ("true", "0", "true"),
+                ("false", "0", "true"),
+                ("unexpected", "0", "true"),
+                ("true", "1", "true"),
+            ]
+            if step == "artifacts":
+                cases.append(("false", "0", "false"))
+            for verdict, failure, listed in cases:
+                with self.subTest(
+                    step=step, verdict=verdict, failure=failure, listed=listed
+                ):
+                    work = self.work / f"{step}-{verdict}-{failure}-{listed}"
+                    work.mkdir()
+                    output, calls = work / "output", work / "calls"
+                    result = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", script],
+                        cwd=work,
+                        env={
+                            "PATH": f"{fake_bin}:/usr/bin:/bin",
+                            "RELEASE_TAG": "v1.7.123.dev0",
+                            "RUNNER_TEMP": str(work),
+                            "GITHUB_OUTPUT": str(output),
+                            "GITHUB_STEP_SUMMARY": str(work / "summary"),
+                            "PUBLISH_REQUESTED": "true",
+                            "VERDICT": verdict,
+                            "VERIFIER_FAIL": failure,
+                            "CATALOGUED": listed,
+                            "CALLS": str(calls),
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    expected = ["tools/check_published_release.py"]
+                    new_artifacts = step == "artifacts" and verdict == "false"
+                    if new_artifacts:
+                        expected.extend(
+                            (
+                                "tools/check_release_artifacts.py",
+                                "tools/check_release.py",
+                            )
+                        )
+                    if verdict == "unexpected" or failure == "1" or listed == "false":
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(output.exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        if new_artifacts:
+                            self.assertEqual(
+                                output.read_text(), "publish_validated=true\n"
+                            )
+                        else:
+                            self.assertEqual(
+                                output.read_text(), f"already_published={verdict}\n"
+                            )
+                    self.assertEqual(calls.read_text().splitlines(), expected)
 
     def test_live_tag_recheck_refuses_missing_moved_or_ambiguous_tags(self):
         workflow = (APP / ".github/workflows/publish.yml").read_text()
@@ -915,6 +1012,290 @@ class AnonymousAssetDownloadTests(unittest.TestCase):
             ):
                 with self.subTest(tag=tag, name=name), self.assertRaises(ValueError):
                     artifacts.download_digest(tag, name, 3)
+
+
+class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.select_channel("devel")
+        self.release = self.publication()
+        self.paths = self.write_archives()
+        self.version = self.identity["distribution_version"]
+        self.endpoint = f"https://pypi.org/pypi/oc-box/{self.version}/json"
+        self.release_path = self.work / "release.json"
+        previous_cwd = Path.cwd()
+        self.addCleanup(os.chdir, previous_cwd)
+        os.chdir(self.root)
+
+    def metadata(self):
+        return {
+            "info": {"name": "oc-box", "version": self.version, "yanked": False},
+            "urls": [
+                {
+                    "filename": path.name,
+                    "packagetype": kind,
+                    "size": path.stat().st_size,
+                    "digests": {
+                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest()
+                    },
+                    "url": "https://files.pythonhosted.org/packages/aa/bb/"
+                    + "0" * 60
+                    + "/"
+                    + path.name,
+                    "yanked": False,
+                }
+                for path, kind in zip(self.paths, ("bdist_wheel", "sdist"))
+            ],
+        }
+
+    def response(self, url, data, *, status=200, **headers):
+        class Response(io.BytesIO):
+            def geturl(self):
+                return url
+
+        response = Response(data)
+        response.status = status
+        response.headers = Message()
+        for key, value in headers.items():
+            response.headers[key.replace("_", "-")] = str(value)
+        return response
+
+    def routes(self, metadata):
+        return {
+            self.endpoint: self.response(
+                self.endpoint,
+                json.dumps(metadata).encode(),
+                Content_Type="application/json",
+            ),
+            **{
+                file["url"]: self.response(
+                    file["url"], path.read_bytes(), Content_Length=path.stat().st_size
+                )
+                for path, file in zip(self.paths, metadata["urls"])
+            },
+        }
+
+    def error(self, url, code):
+        return HTTPError(url, code, "private-server-detail", Message(), io.BytesIO())
+
+    def run_cli(self, routes, *, expected, tag=None):
+        self.release_path.write_text(json.dumps(self.release))
+        observed = []
+        stdout, stderr = io.StringIO(), io.StringIO()
+
+        def offline_open(opener, request, timeout):
+            observed.append((opener, request, timeout))
+            result = routes[request.full_url]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with (
+            patch(
+                "urllib.request.OpenerDirector.open",
+                autospec=True,
+                side_effect=offline_open,
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            arguments = [
+                "--tag",
+                tag or self.identity["tag"],
+                "--release-json",
+                str(self.release_path),
+            ]
+            if expected is None:
+                with self.assertRaises(SystemExit) as exit_context:
+                    published.main(arguments)
+                self.assertEqual(exit_context.exception.code, 1)
+            else:
+                self.assertEqual(published.main(arguments), 0)
+        self.assertEqual(stdout.getvalue(), "" if expected is None else expected + "\n")
+        self.assertEqual(
+            stderr.getvalue(),
+            "Published release verification refused; verify source, PyPI files and GitHub assets.\n"
+            if expected is None
+            else "",
+        )
+        return observed
+
+    def test_exact_published_pair_matches_present_github_assets(self):
+        metadata = self.metadata()
+        for assets in ([], self.paths[:1], self.paths):
+            with self.subTest(attached_count=len(assets)):
+                self.release["assets"] = [self.asset(path) for path in assets]
+                routes = self.routes(metadata)
+                with patch.dict(
+                    os.environ,
+                    {
+                        "HTTPS_PROXY": "http://synthetic-user:secret@proxy.invalid",
+                        "PERSONAL_GITHUB_TOKEN": "synthetic-token",
+                        "GH_TOKEN": "synthetic-token",
+                    },
+                ):
+                    observed = self.run_cli(routes, expected="true")
+                self.assertEqual(
+                    [request.full_url for _, request, _ in observed], list(routes)
+                )
+                for opener, request, timeout in observed:
+                    self.assertEqual(timeout, 20)
+                    self.assertEqual(request.get_method(), "GET")
+                    self.assertIn("no-cache", request.get_header("Cache-control"))
+                    self.assertEqual(request.get_header("Accept-encoding"), "identity")
+                    self.assertIsNone(request.get_header("Authorization"))
+                    self.assertIsNone(request.get_header("Proxy-authorization"))
+                    self.assertTrue(
+                        any(
+                            isinstance(handler, published.NoRedirect)
+                            for handler in opener.handlers
+                        )
+                    )
+                    for handler in opener.handlers:
+                        if isinstance(handler, ProxyHandler):
+                            self.assertEqual(handler.proxies, {})
+                        self.assertNotIsInstance(
+                            handler,
+                            (AbstractBasicAuthHandler, AbstractDigestAuthHandler),
+                        )
+
+    def test_only_direct_exact_version_404_reports_absence(self):
+        observed = self.run_cli(
+            {self.endpoint: self.error(self.endpoint, 404)}, expected="false"
+        )
+        self.assertEqual(
+            [request.full_url for _, request, _ in observed], [self.endpoint]
+        )
+        for response in (
+            self.error("https://pypi.org/pypi/oc-box/json", 404),
+            self.error(self.endpoint, 429),
+            self.error(self.endpoint, 503),
+            URLError("private-server-detail"),
+            self.response(self.endpoint, b"{}", status=203),
+        ):
+            with self.subTest(response=response):
+                observed = self.run_cli({self.endpoint: response}, expected=None)
+                self.assertEqual(len(observed), 1)
+        # A redirect cannot turn another resource's 404 into a fresh publish.
+        with self.assertRaises(ValueError):
+            published.NoRedirect().redirect_request(
+                None, None, 302, "", {}, "https://pypi.org/pypi/oc-box/json"
+            )
+
+    def test_source_and_release_inventory_are_required_before_lookup(self):
+        self.assertEqual(self.run_cli({}, expected=None, tag="v1.2.3"), [])
+        self.release["assets"] = [{"name": None}]
+        self.assertEqual(self.run_cli({}, expected=None), [])
+        self.release["assets"] = []
+        self.source.write_bytes(self.source.read_bytes() + b"# dirty\n")
+        self.assertEqual(self.run_cli({}, expected=None), [])
+
+    def test_refuses_incomplete_or_unexpected_pypi_inventory_before_download(self):
+        for body in (b"null", b"{", b'{"urls":[],"urls":[]}'):
+            with self.subTest(body=body):
+                response = self.response(
+                    self.endpoint, body, Content_Type="application/json"
+                )
+                self.assertEqual(
+                    len(self.run_cli({self.endpoint: response}, expected=None)), 1
+                )
+
+        mutations = {
+            "wrong-project": lambda data: data["info"].update(name="other"),
+            "wrong-version": lambda data: data["info"].update(version="1.2.3"),
+            "yanked-version": lambda data: data["info"].update(yanked=True),
+            "partial": lambda data: data["urls"].pop(),
+            "extra": lambda data: data["urls"].append(data["urls"][0]),
+            "duplicate": lambda data: data["urls"].__setitem__(1, data["urls"][0]),
+            "foreign-file": lambda data: data["urls"][0].update(filename="foreign.whl"),
+            "wrong-kind": lambda data: data["urls"][0].update(packagetype="sdist"),
+            "yanked-file": lambda data: data["urls"][1].update(yanked=True),
+            "oversize-file": lambda data: data["urls"][0].update(
+                size=artifacts.MAX_ARCHIVE + 1
+            ),
+            "unknown-checksum": lambda data: data["urls"][0].update(
+                digests={"md5": "0" * 32}
+            ),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(mutation=name):
+                metadata = self.metadata()
+                mutate(metadata)
+                response = self.response(
+                    self.endpoint,
+                    json.dumps(metadata).encode(),
+                    Content_Type="application/json",
+                )
+                self.assertEqual(
+                    len(self.run_cli({self.endpoint: response}, expected=None)), 1
+                )
+
+        for change in (
+            lambda url: url.replace("https:", "http:"),
+            lambda url: url.replace(
+                "files.pythonhosted.org", "files.pythonhosted.org.invalid"
+            ),
+            lambda url: url.replace(
+                "files.pythonhosted.org", "user@files.pythonhosted.org"
+            ),
+            lambda url: url + "?token=private",
+            lambda url: url + "#fragment",
+            lambda url: url.replace("/aa/", "/../"),
+            lambda url: url.replace(self.paths[0].name, self.paths[1].name),
+        ):
+            metadata = self.metadata()
+            file = metadata["urls"][0]
+            file["url"] = change(file["url"])
+            with self.subTest(url=file["url"]):
+                self.assertEqual(
+                    len(self.run_cli(self.routes(metadata), expected=None)), 1
+                )
+
+    def test_refuses_missing_or_differing_downloads_and_assets(self):
+        metadata = self.metadata()
+        wheel = self.paths[0].read_bytes()
+        url = metadata["urls"][0]["url"]
+        for response in (
+            self.error(url, 404),
+            self.response(url, wheel[:-1]),
+            self.response(url, wheel + b"x"),
+            self.response(url, b"x" + wheel[1:]),
+            self.response(url, wheel, Content_Length=len(wheel) + 1),
+            self.response(url, wheel, Content_Encoding="gzip"),
+            self.response("https://untrusted.invalid/file", wheel),
+        ):
+            with self.subTest(response=response):
+                routes = self.routes(metadata)
+                routes[url] = response
+                self.assertEqual(len(self.run_cli(routes, expected=None)), 2)
+
+        self.release["assets"] = [
+            self.asset(self.paths[0], digest="sha256:" + "0" * 64)
+        ]
+        self.assertEqual(len(self.run_cli(self.routes(metadata), expected=None)), 3)
+        self.release["assets"] = []
+        # Even canonical files agreeing with PyPI's hashes must bind to the tag.
+        self.write_archives(change=self.mutate_json("wheel", "commit", "0" * 40))
+        self.assertEqual(
+            len(self.run_cli(self.routes(self.metadata()), expected=None)), 3
+        )
+
+    def test_refuses_oversized_or_misframed_pypi_json(self):
+        for response in (
+            self.response(
+                self.endpoint,
+                b"x" * (artifacts.MAX_RELEASE_JSON + 1),
+                Content_Type="application/json",
+            ),
+            self.response(
+                self.endpoint, b"{}", Content_Type="application/json", Content_Length=32
+            ),
+            self.response(self.endpoint, b"{}", Content_Type="text/html"),
+        ):
+            with self.subTest(response=response):
+                self.assertEqual(
+                    len(self.run_cli({self.endpoint: response}, expected=None)), 1
+                )
 
 
 if __name__ == "__main__":

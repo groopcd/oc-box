@@ -1,21 +1,26 @@
 """Metadata/pipe safety matrices for ordinary pass-local source reuse."""
 
 import contextlib
+from copy import deepcopy
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_box import history_reader, history_recovery, oc_box
+from oc_box import guarded_discard, history_reader, history_recovery, oc_box
 from oc_box import opencode_v2_io as bridge, workspace_service as service
+from oc_box import runtime_safeguard
 from test_history_reader import (
     AUTOMATION_SCHEMA,
     BoxError,
@@ -55,6 +60,1018 @@ SCHEMAS_24 = (
     "time_compacting INTEGER, time_busy INTEGER, time_idle INTEGER, "
     "resume_attempts INTEGER NOT NULL DEFAULT 0)",
 )
+SCHEMAS_242 = (
+    "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)",
+    "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, "
+    "name TEXT, icon_url TEXT, icon_url_override TEXT, icon_color TEXT, "
+    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, "
+    "time_initialized INTEGER, time_active INTEGER NOT NULL DEFAULT 0, "
+    "time_archived INTEGER, sandboxes TEXT NOT NULL, commands TEXT)",
+    "CREATE TABLE worktree (project_id TEXT NOT NULL, directory TEXT NOT NULL, "
+    "strategy TEXT, time_created INTEGER NOT NULL, PRIMARY KEY (project_id,directory))",
+)
+SYNTHETIC_MIGRATIONS = tuple(f"00000000000000_synthetic_{i:02}" for i in range(64))
+
+
+EMPTY_METADATA = bridge._purge_metadata_signature(None)[0]
+PURGE_SESSION_SCHEMA = "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT, metadata TEXT)"
+PURGE_TRANSCRIPT_SCHEMAS = (
+    "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+    "type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, "
+    "time_updated INTEGER NOT NULL, data TEXT NOT NULL)",
+    "CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, "
+    "ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, "
+    "time_updated INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(message_id, ordinal))",
+)
+
+
+def empty_transcript(sid):
+    return bridge._purge_transcript_signature(sid, [])
+
+
+def list_empty_transcripts(request, project, ids, deadline):
+    return bridge._purge_session_inventory(
+        request,
+        project,
+        ids,
+        deadline,
+        transcripts={sid: empty_transcript(sid) for sid in ids},
+    )
+
+
+def export_empty_transcript(request, sid, expected, deadline):
+    return bridge._purge_checked_export(
+        request,
+        sid,
+        expected,
+        deadline,
+        transcript=empty_transcript(sid),
+    )
+
+
+@contextlib.contextmanager
+def capture_projection_reads(db):
+    statements = []
+    db.set_trace_callback(statements.append)
+    try:
+        yield statements
+    finally:
+        db.set_trace_callback(None)
+
+
+def assert_projection_base_scans(test, db, statements, tables):
+    seen = set()
+    plans = []
+    for sql in statements:
+        if not sql.startswith("SELECT ") or "FROM main.sqlite_master" in sql:
+            continue
+        names = re.findall(r'FROM main\."(\w+)" NOT INDEXED', sql)
+        test.assertEqual(len(names), sql.count("FROM "), sql)
+        plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql)]
+        for name in names:
+            test.assertTrue(
+                any(re.search(rf"\bSCAN (?:main\.)?{name}\b", step) for step in plan),
+                plan,
+            )
+        test.assertFalse(
+            any("USING" in step and "INDEX" in step for step in plan), plan
+        )
+        seen.update(names)
+        plans.extend(plan)
+    test.assertEqual(seen, tables)
+    return plans
+
+
+class GuardedPurgeInventoryTests(unittest.TestCase):
+    def test_native_unfiltered_pages_require_exact_sql_coverage_and_terminal_cursor(
+        self,
+    ):
+        project = "/synthetic/project"
+        root = {
+            "id": "ses_parent",
+            "location": {"directory": project},
+            "time": {"updated": 1, "archived": 2},
+        }
+        child = {
+            "id": "ses_child",
+            "location": {"directory": project},
+            "time": {"updated": 2},
+            "parentID": root["id"],
+        }
+        page = {"data": [root], "cursor": {"next": "next/one", "previous": "prev"}}
+        subsequent = {
+            "data": [child],
+            "cursor": {"next": "next/two", "previous": "prev"},
+        }
+        done = {"data": [], "cursor": {"next": None, "previous": None}}
+        ids = dict.fromkeys((root["id"], child["id"]), EMPTY_METADATA)
+        request = Mock(side_effect=[page, subsequent, done])
+        deadline = time.monotonic() + 5
+        self.assertEqual(
+            list_empty_transcripts(request, project, ids, deadline),
+            {
+                "scope": bridge.PURGE_INVENTORY_SCOPE,
+                "sessions": [
+                    {
+                        **value,
+                        "metadataDigest": EMPTY_METADATA,
+                        "transcriptDigest": empty_transcript(value["id"]),
+                    }
+                    for value in (root, child)
+                ],
+            },
+        )
+        self.assertEqual(
+            [call.args for call in request.call_args_list],
+            [
+                ("GET", "/api/session?order=asc&limit=100"),
+                ("GET", "/api/session?order=asc&limit=100&cursor=next%2Fone"),
+                ("GET", "/api/session?order=asc&limit=100&cursor=next%2Ftwo"),
+            ],
+        )
+        self.assertTrue(
+            all(call.kwargs["deadline"] == deadline for call in request.call_args_list)
+        )
+        empty = Mock(return_value=done)
+        self.assertEqual(
+            list_empty_transcripts(empty, project, {}, deadline)["sessions"],
+            [],
+        )
+        for reason, values, expected in (
+            ("missing SQL ID", [page, done], ids),
+            ("foreign SQL ID", [page], {child["id"]: EMPTY_METADATA}),
+            ("early terminator", [{"data": [root], "cursor": done["cursor"]}], ids),
+            ("wrong empty cursor", [{"data": [], "cursor": {}}], {}),
+            ("duplicate", [page, {**subsequent, "data": [root]}], ids),
+            ("cursor cycle", [page, {**subsequent, "cursor": page["cursor"]}], ids),
+        ):
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(
+                    bridge.FixedError, "complete native history inventory"
+                ):
+                    list_empty_transcripts(
+                        Mock(side_effect=values), project, expected, deadline
+                    )
+
+    def test_sql_corroboration_refuses_legacy_or_outside_native_rows(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as database:
+            project = "/synthetic/project"
+            database.execute(PURGE_SESSION_SCHEMA)
+            database.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
+            self.assertEqual(bridge._purge_store_inventory(database, project), {})
+            database.execute(
+                "INSERT INTO session_v2 VALUES (?, ?, NULL, NULL)",
+                ("ses_saved", project),
+            )
+            self.assertEqual(
+                bridge._purge_store_inventory(database, project),
+                {"ses_saved": EMPTY_METADATA},
+            )
+            database.execute(
+                "INSERT INTO session_v2 VALUES ('ses_other', '/synthetic/other', NULL, NULL)"
+            )
+            with self.assertRaisesRegex(bridge.FixedError, "outside the workspace"):
+                bridge._purge_store_inventory(database, project)
+            database.execute("DELETE FROM session_v2 WHERE id = 'ses_other'")
+            database.execute("INSERT INTO session VALUES ('ses_legacy')")
+            with self.assertRaisesRegex(
+                bridge.FixedError, "exactly one verified native history store"
+            ):
+                bridge._purge_store_inventory(database, project)
+
+    def test_inventory_scans_main_tables_with_healthy_secondary_indices(self):
+        project = "/synthetic/project"
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute(PURGE_SESSION_SCHEMA)
+            for table in ("session", "message", "part"):
+                db.execute(f'CREATE TABLE "{table}" (id TEXT PRIMARY KEY, extra TEXT)')
+                db.execute(f'CREATE INDEX "healthy_{table}" ON "{table}" (extra)')
+            db.executemany(
+                "INSERT INTO session_v2 VALUES (?, ?, NULL, ?)",
+                [
+                    ("ses_saved", project, '{"value":true}'),
+                    ("ses_empty", project, None),
+                ],
+            )
+            expected = bridge._purge_store_inventory(db, project)
+            db.execute("CREATE INDEX healthy_inventory ON session_v2(id, metadata)")
+            db.execute("CREATE INDEX healthy_revert ON session_v2(revert)")
+            ordinary = db.execute(
+                "EXPLAIN QUERY PLAN SELECT id, CAST(metadata AS BLOB) FROM session_v2 LIMIT 100"
+            ).fetchall()
+            self.assertTrue(
+                any("healthy_inventory" in row[3] for row in ordinary), ordinary
+            )
+            with capture_projection_reads(db) as reads:
+                self.assertEqual(bridge._purge_store_inventory(db, project), expected)
+            assert_projection_base_scans(
+                self, db, reads, {"session_v2", "session", "message", "part"}
+            )
+
+    def test_inventory_refuses_without_rowid_session_or_legacy_table(self):
+        for legacy, reason in (
+            (False, bridge.PURGE_METADATA_SCHEMA),
+            (True, bridge.PURGE_HOME_SCOPE),
+        ):
+            with (
+                self.subTest(legacy=legacy),
+                contextlib.closing(sqlite3.connect(":memory:")) as db,
+            ):
+                db.execute(PURGE_SESSION_SCHEMA + ("" if legacy else " WITHOUT ROWID"))
+                if legacy:
+                    db.execute(
+                        "CREATE TABLE session (id TEXT PRIMARY KEY) WITHOUT ROWID"
+                    )
+                with self.assertRaises(bridge.FixedError) as error:
+                    bridge._purge_store_inventory(db, "/synthetic/project")
+                self.assertEqual(str(error.exception), reason)
+
+    def test_staged_revert_is_refused_in_sql_inventory_and_raw_native_export(self):
+        project, sid = "/synthetic/project", "ses_saved"
+        # Stock Session.Info carries the revert object, including its boundary
+        # and optionally files/patches. Those values must not enter a diagnostic.
+        staged = {
+            "messageID": "msg_boundary",
+            "files": [
+                {
+                    "file": "synthetic-private-name",
+                    "status": "modified",
+                    "patch": "synthetic-private-patch",
+                    "additions": 1,
+                    "deletions": 0,
+                }
+            ],
+        }
+        with contextlib.closing(sqlite3.connect(":memory:")) as database:
+            database.execute(PURGE_SESSION_SCHEMA)
+            database.execute(
+                "INSERT INTO session_v2 VALUES (?, ?, NULL, NULL)", (sid, project)
+            )
+            self.assertEqual(
+                bridge._purge_store_inventory(database, project), {sid: EMPTY_METADATA}
+            )
+            for value in (json.dumps(staged), "null", "malformed-private-value"):
+                with self.subTest(value=value):
+                    database.execute("UPDATE session_v2 SET revert = ?", (value,))
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_store_inventory(database, project)
+                    self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
+
+        info = {
+            "id": sid,
+            "location": {"directory": project},
+            "time": {"updated": 1},
+            "revert": staged,
+        }
+        listing = Mock(
+            return_value={
+                "data": [info],
+                "cursor": {"next": "next", "previous": "prev"},
+            }
+        )
+        with self.assertRaises(bridge.FixedError) as error:
+            list_empty_transcripts(
+                listing, project, {sid: EMPTY_METADATA}, time.monotonic() + 5
+            )
+        self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
+        request = Mock(
+            side_effect=[
+                {"data": [], "cursor": {"next": None, "previous": None}},
+                {"data": {"info": info, "messages": []}},
+            ]
+        )
+        with self.assertRaises(bridge.FixedError) as error:
+            export_empty_transcript(request, sid, EMPTY_METADATA, time.monotonic() + 5)
+        self.assertEqual(str(error.exception), bridge.PURGE_REVERT)
+
+    def test_persisted_metadata_must_match_native_list_and_the_exact_export_identity(
+        self,
+    ):
+        project, sid = "/synthetic/project", "ses_saved"
+        public = {
+            "list": [True, 1, None, {"number": 0.125}],
+            "text": "synthetic \u0394",
+        }
+        stored = {**public, "synthetic_hidden": {"state": "not for diagnostics"}}
+        info = {"id": sid, "location": {"directory": project}, "time": {"updated": 1}}
+        end = {"data": [], "cursor": {"next": None, "previous": None}}
+        deadline = time.monotonic() + 5
+
+        def listing(metadata):
+            return Mock(
+                side_effect=[
+                    {
+                        "data": [{**info, **metadata}],
+                        "cursor": {"next": "n", "previous": "p"},
+                    },
+                    end,
+                ]
+            )
+
+        def exporting(metadata, *, ident=sid):
+            return Mock(
+                side_effect=[
+                    end,
+                    {
+                        "data": {
+                            "info": {**info, **metadata, "id": ident},
+                            "messages": [],
+                        }
+                    },
+                ]
+            )
+
+        with contextlib.closing(sqlite3.connect(":memory:")) as database:
+            database.execute(PURGE_SESSION_SCHEMA)
+            database.execute(
+                "INSERT INTO session_v2 VALUES (?, ?, NULL, ?)",
+                (sid, project, json.dumps(stored)),
+            )
+            hidden = bridge._purge_store_inventory(database, project)
+            for native in ({"metadata": public}, {}):
+                with self.subTest(missing="metadata" not in native):
+                    with self.assertRaises(bridge.FixedError) as error:
+                        list_empty_transcripts(
+                            listing(native), project, hidden, deadline
+                        )
+                    self.assertEqual(
+                        str(error.exception), bridge.PURGE_METADATA_PROJECTION
+                    )
+                    with self.assertRaises(bridge.FixedError) as error:
+                        export_empty_transcript(
+                            exporting(native), sid, hidden[sid], deadline
+                        )
+                    self.assertEqual(
+                        str(error.exception), bridge.PURGE_METADATA_PROJECTION
+                    )
+            database.execute(
+                "UPDATE session_v2 SET metadata=?",
+                (json.dumps(public, sort_keys=True),),
+            )
+            preserved = bridge._purge_store_inventory(database, project)
+        wire = list_empty_transcripts(
+            listing({"metadata": public}), project, preserved, deadline
+        )
+        self.assertEqual(
+            wire["sessions"],
+            [
+                {
+                    **info,
+                    "metadataDigest": preserved[sid],
+                    "transcriptDigest": empty_transcript(sid),
+                }
+            ],
+        )
+        self.assertNotIn("synthetic_hidden", json.dumps(wire))
+        self.assertNotIn("synthetic \\u0394", json.dumps(wire))
+        export = export_empty_transcript(
+            exporting({"metadata": public}), sid, preserved[sid], deadline
+        )
+        self.assertEqual(
+            export["info"]["metadata"], public
+        )  # Only the private archive carries values.
+        with self.assertRaisesRegex(
+            bridge.FixedError, "complete native history inventory"
+        ):
+            export_empty_transcript(
+                exporting({"metadata": public}, ident="ses_other"),
+                sid,
+                preserved[sid],
+                deadline,
+            )
+        with self.assertRaises(bridge.FixedError) as error:
+            list_empty_transcripts(
+                listing({"metadata": None}), project, preserved, deadline
+            )
+        self.assertEqual(str(error.exception), bridge.PURGE_METADATA_SCHEMA)
+
+    def test_metadata_preflight_refuses_invalid_or_unrepresentable_sql_before_projection(
+        self,
+    ):
+        project = "/synthetic/project"
+        for definition in (
+            "",
+            ", metadata BLOB",
+            ", metadata TEXT GENERATED ALWAYS AS ('{}')",
+        ):
+            with (
+                self.subTest(definition=definition),
+                contextlib.closing(sqlite3.connect(":memory:")) as db,
+            ):
+                db.execute(
+                    f"CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, revert TEXT{definition})"
+                )
+                with self.assertRaises(bridge.FixedError) as error:
+                    bridge._purge_store_inventory(db, project)
+                self.assertEqual(str(error.exception), bridge.PURGE_METADATA_SCHEMA)
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute(PURGE_SESSION_SCHEMA)
+            db.execute(
+                "INSERT INTO session_v2 VALUES ('ses_saved', ?, NULL, NULL)", (project,)
+            )
+            for raw in (
+                "null",
+                "[]",
+                "not-json",
+                b"\xff",
+                '{"duplicate":1,"duplicate":2}',
+                '{"value":NaN}',
+                '{"value":1.00000000000000000000001}',
+                '{"value":-0}',
+                '{"value":9007199254740992}',
+                '{"value":"\\ud800"}',
+            ):
+                with self.subTest(raw=raw):
+                    db.execute("UPDATE session_v2 SET metadata=?", (raw,))
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_store_inventory(db, project)
+                    self.assertEqual(str(error.exception), bridge.PURGE_METADATA_SCHEMA)
+        with self.assertRaises(bridge.FixedError) as error:
+            bridge._purge_decode_json(b'{"metadata":{"x":1,"x":2}}')
+        self.assertEqual(str(error.exception), bridge.PURGE_METADATA_SCHEMA)
+        sign = bridge._purge_metadata_signature
+        self.assertNotEqual(sign({"value": True}), sign({"value": 1}))
+        self.assertNotEqual(sign(None), sign({}))
+        self.assertEqual(
+            sign(bridge._purge_decode_json(b'{"value":1.00}')), sign({"value": 1})
+        )
+
+    def test_metadata_has_independent_row_aggregate_and_decode_bounds(self):
+        project = "/synthetic/project"
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute(PURGE_SESSION_SCHEMA)
+            db.executemany(
+                "INSERT INTO session_v2 VALUES (?, ?, NULL, ?)",
+                [
+                    (sid, project, '{"value": "synthetic"}')
+                    for sid in ("ses_one", "ses_two")
+                ],
+            )
+            for name, limit in (
+                ("_PURGE_METADATA_ROW_BYTES", 16),
+                ("_PURGE_METADATA_TOTAL_BYTES", 30),
+            ):
+                with self.subTest(name=name), patch.object(bridge, name, limit):
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_store_inventory(db, project)
+                    self.assertEqual(str(error.exception), bridge.PURGE_METADATA_LIMIT)
+        for name, limit, value in (
+            ("_PURGE_METADATA_DEPTH", 2, {"nested": [[True]]}),
+            ("_PURGE_METADATA_NODES", 3, {"a": [1, 2, 3]}),
+            ("_PURGE_METADATA_ROW_BYTES", 11, {"a": "\u0394\u0394\u0394"}),
+        ):
+            with self.subTest(name=name), patch.object(bridge, name, limit):
+                with self.assertRaises(bridge.FixedError) as error:
+                    bridge._purge_metadata_signature(value)
+                self.assertEqual(str(error.exception), bridge.PURGE_METADATA_LIMIT)
+
+    def test_project_cover_proves_the_bare_subtree_independently_of_the_project(self):
+        with tempfile.TemporaryDirectory() as name, contextlib.ExitStack() as stack:
+            root = Path(name)
+            parent = root / "volume"
+            bare = parent / "_data"
+            bare.mkdir(parents=True)
+            project = root / "retained"
+            project.mkdir()
+            (project / "retained.sqlite").touch()
+            engine = SimpleNamespace(stack=stack, check_namespace=Mock())
+            reviewed = SimpleNamespace(
+                scope=(None, None, (str(root),)),
+                volume=(
+                    "volume",
+                    guarded_discard._identity(bare),
+                    None,
+                    guarded_discard._identity(parent),
+                ),
+            )
+            parts = ("area", "project")
+
+            def proof():
+                return guarded_discard._ProjectCover(
+                    engine, str(project), reviewed, parts
+                )
+
+            absent = proof()
+            absent.recheck()
+            hidden = bare.joinpath(*parts)
+            hidden.mkdir(parents=True)
+            with self.assertRaises(guarded_discard.Refused):
+                absent.recheck()
+            empty = proof()
+            empty.recheck()
+            data = {"home": "/home/example", "project": str(project)}
+            for directory, expected in (
+                ("/home/example/area/project", True),
+                ("/home/example/area/other", False),
+            ):
+                self.assertEqual(
+                    guarded_discard._project_cover_matches(
+                        empty, engine, data, directory, reviewed.volume
+                    ),
+                    expected,
+                )
+            self.assertEqual(
+                empty.binding,
+                (
+                    *guarded_discard._identity(bare)[:2],
+                    *guarded_discard._identity(project)[:2],
+                ),
+            )
+            engine.check_namespace.assert_called_with(
+                ((str(parent), reviewed.volume[3]), (str(bare), empty.home.stamp))
+            )
+            hidden_store = hidden / "undisclosed"
+            hidden_store.touch()
+            with self.assertRaises(guarded_discard.Refused):
+                empty.recheck()
+            with self.assertRaises(guarded_discard.Refused):
+                proof()
+            hidden_store.unlink()
+            hidden.rmdir()
+            hidden.symlink_to(project, target_is_directory=True)
+            with self.assertRaises(guarded_discard.Refused):
+                proof()
+
+    def test_home_scope_exempts_only_the_verified_retained_project_mount(self):
+        with tempfile.TemporaryDirectory() as name:
+            home = Path(name)
+            project = home / "src" / "project with space"
+            project.mkdir(parents=True)
+            (project / "retain.sqlite").write_bytes(b"SQLite format 3\0")
+            home_info, project_info = home.stat(), project.stat()
+            home_pair = (home_info.st_dev, home_info.st_ino)
+            project_pair = (project_info.st_dev, project_info.st_ino)
+            home_mount = guarded_discard._identity(home)[2]
+            project_mount = home_mount + 1000000
+            project_name = str(project).replace(" ", r"\040")
+            home_line = f"{home_mount} 1 1:1 / {home} rw - ext4 /dev/test rw\n"
+            project_line = (
+                f"{project_mount} {home_mount} 1:1 / {project_name} rw "
+                "- ext4 /dev/test rw\n"
+            )
+            extra = ""
+            real_open = open
+
+            def kernel(path, *args, **kwargs):
+                if path == "/proc/self/mountinfo":
+                    return io.BytesIO((home_line + project_line + extra).encode())
+                if isinstance(path, str) and path.startswith("/proc/self/fdinfo/"):
+                    info = os.fstat(int(path.rsplit("/", 1)[1]))
+                    if (info.st_dev, info.st_ino) == project_pair:
+                        return io.StringIO(f"mnt_id:\t{project_mount}\n")
+                return real_open(path, *args, **kwargs)
+
+            def walk(target=project, binding=(*home_pair, *project_pair)):
+                bridge._purge_home_scope(
+                    home, time.monotonic() + 5, retained=(str(target), list(binding))
+                )
+
+            with patch("builtins.open", side_effect=kernel):
+                with self.assertRaises(bridge.FixedError):
+                    bridge._purge_home_scope(home, time.monotonic() + 5)
+                walk()
+                with self.assertRaises(bridge.FixedError):
+                    walk(binding=(*home_pair, project_pair[0], project_pair[1] + 1))
+                with self.assertRaises(bridge.FixedError):
+                    walk(target=home / ".local" / "share")
+                alias = home / "alias"
+                alias.symlink_to("src/project with space")
+                with self.assertRaises(bridge.FixedError):
+                    walk()
+                alias.unlink()
+                extra = (
+                    f"{project_mount + 1} {project_mount} 1:1 / {project_name}/extra "
+                    "rw - ext4 /dev/test rw\n"
+                )
+                with self.assertRaises(bridge.FixedError):
+                    walk()
+
+    def test_whole_home_refuses_unknown_named_and_extensionless_stores_without_opening_them(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            canonical = home / ".local/share/opencode/oc-box-v2.db"
+            canonical.parent.mkdir(parents=True)
+            canonical.write_bytes(b"SQLite format 3\0")
+            ordinary = home / "nested"
+            ordinary.mkdir()
+            (ordinary / "example").write_text("ordinary synthetic contents")
+            bridge._purge_home_scope(home, time.monotonic() + 5)
+            for name, signature in (
+                (".local/share/opencode/opencode.db", b"legacy"),
+                ("nested/custom-native-db-name", b"SQLite format 3\0"),
+                ("nested/orphaned-custom-name", b"\x37\x7f\x06\x82" + b"\0" * 12),
+                ("nested/other.sqlite-journal", b"unverifiable"),
+            ):
+                with self.subTest(name=name):
+                    alternative = home / name
+                    alternative.write_bytes(signature)
+                    with self.assertRaisesRegex(
+                        bridge.FixedError, "exactly one verified native history store"
+                    ):
+                        bridge._purge_home_scope(home, time.monotonic() + 5)
+                    alternative.unlink()
+            (ordinary / "storage/session").mkdir(parents=True)
+            with self.assertRaisesRegex(
+                bridge.FixedError, "exactly one verified native history store"
+            ):
+                bridge._purge_home_scope(home, time.monotonic() + 5)
+
+    def test_home_scope_accepts_accounted_npm_and_other_in_home_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            node = home / "node_modules"
+            program = node / ".store" / "tool" / "cli"
+            program.parent.mkdir(parents=True)
+            program.write_text("synthetic tool contents")
+            (node / ".bin").mkdir()
+            (node / "tool").symlink_to(".store/tool")
+            (node / ".bin/tool").symlink_to("../tool/cli")
+            (home / "absolute").symlink_to(program)
+            (home / "nested").mkdir()
+            (home / "nested" / "root").symlink_to("..")
+            bridge._purge_home_scope(home, time.monotonic() + 5)
+
+            # A second native store cannot be concealed by an otherwise valid
+            # alias to its in-home directory.
+            (program.parent / "custom-store").write_bytes(b"SQLite format 3\0")
+            with self.assertRaisesRegex(bridge.FixedError, "exactly one verified"):
+                bridge._purge_home_scope(home, time.monotonic() + 5)
+
+    def test_home_scope_refuses_unaccounted_links_without_opening_targets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home, outside = root / "home", root / "home-layer"
+            home.mkdir()
+            outside.mkdir()
+            hidden = outside / "secret-native-store"
+            hidden.write_bytes(b"synthetic-private-prefix")
+            (home / "ordinary").write_text("ordinary synthetic contents")
+            alias = home / "alias"
+
+            real_open = open
+
+            def watched_open(path, *args, **kwargs):
+                name = os.fspath(path)
+                target = (
+                    os.readlink(name) if name.startswith("/proc/self/fd/") else name
+                )
+                self.assertFalse(
+                    target.startswith(str(outside)), "outside contents opened"
+                )
+                return real_open(path, *args, **kwargs)
+
+            for target in (
+                hidden,
+                "../home-layer/secret-native-store",
+                outside,
+                "missing",
+                "alias",
+                "ordinary/subpath",
+                "../home/ordinary",
+            ):
+                with (
+                    self.subTest(target=target),
+                    patch("builtins.open", side_effect=watched_open),
+                ):
+                    alias.symlink_to(target)
+                    with self.assertRaises(bridge.FixedError) as error:
+                        bridge._purge_home_scope(home, time.monotonic() + 5)
+                    self.assertEqual(str(error.exception), bridge.PURGE_HOME_SCOPE)
+                    alias.unlink()
+
+            # Refuse even a home path whose final leaf is ordinary if an
+            # ancestor would traverse a symlink.
+            (outside / "pretend-home").mkdir()
+            alias.symlink_to(outside)
+            with patch("builtins.open", side_effect=watched_open):
+                with self.assertRaises(bridge.FixedError):
+                    bridge._purge_home_scope(
+                        alias / "pretend-home", time.monotonic() + 5
+                    )
+
+    def test_home_scope_refuses_legacy_storage_alias_and_retargeted_link(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            data = home / "ordinary"
+            data.mkdir()
+            storage = home / "storage"
+            storage.symlink_to("ordinary")
+            bridge._purge_home_scope(home, time.monotonic() + 5)
+            (data / "session").mkdir()
+            with self.assertRaisesRegex(bridge.FixedError, "exactly one verified"):
+                bridge._purge_home_scope(home, time.monotonic() + 5)
+            (data / "session").rmdir()
+
+            readlink = os.readlink
+
+            def retarget(name, **kwargs):
+                original = readlink(name, **kwargs)
+                self.assertEqual(name, "")
+                storage.unlink()
+                storage.symlink_to("/synthetic/outside")
+                return original
+
+            with patch.object(bridge.os, "readlink", side_effect=retarget):
+                with self.assertRaisesRegex(bridge.FixedError, "exactly one verified"):
+                    bridge._purge_home_scope(home, time.monotonic() + 5)
+
+
+class GuardedPurgeTranscriptTests(unittest.TestCase):
+    sid = "ses_transcript"
+    other = "ses_other"
+    user = "msg_z_user"
+    assistant = "msg_a_assistant"
+    text = {"type": "text", "text": "synthetic content"}
+    tool = {
+        "type": "tool",
+        "id": "call_fixture",
+        "name": "synthetic",
+        "time": {"created": 3, "completed": 4},
+        "state": {
+            "status": "completed",
+            "input": {"value": True},
+            "content": [{"type": "text", "text": "synthetic tool output"}],
+        },
+    }
+
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        for schema in PURGE_TRANSCRIPT_SCHEMAS:
+            self.db.execute(schema)
+        self.user_data = {"time": {"created": 2}, "text": "synthetic input"}
+        self.assistant_data = {
+            "time": {"created": 3, "completed": 4},
+            "agent": "build",
+            "model": {"providerID": "fixture", "id": "fake"},
+            "content": [{"type": "reasoning", "text": "synthetic tail"}],
+        }
+        self.db.executemany(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (self.user, self.sid, "user", 3, 2, 2, json.dumps(self.user_data)),
+                (
+                    self.assistant,
+                    self.sid,
+                    "assistant",
+                    7,
+                    3,
+                    4,
+                    json.dumps(self.assistant_data),
+                ),
+            ],
+        )
+        self.db.executemany(
+            "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    self.assistant,
+                    self.sid,
+                    2,
+                    "text",
+                    None,
+                    3,
+                    4,
+                    json.dumps(self.text),
+                ),
+                (
+                    self.assistant,
+                    self.sid,
+                    6,
+                    "tool",
+                    self.tool["id"],
+                    3,
+                    4,
+                    json.dumps(self.tool),
+                ),
+            ],
+        )
+        self.expected = [
+            {**self.user_data, "id": self.user, "type": "user"},
+            {
+                **self.assistant_data,
+                "id": self.assistant,
+                "type": "assistant",
+                "content": [self.text, self.tool, *self.assistant_data["content"]],
+            },
+        ]
+        self.ids = {self.sid, self.other}
+
+    def transcript(self):
+        return bridge._purge_store_transcripts(self.db, self.ids)[self.sid]
+
+    def test_seq_order_and_split_prefix_inline_tail_project_to_same_typed_payload(self):
+        result = bridge._purge_store_transcripts(self.db, self.ids)
+        sig = bridge._purge_transcript_signature
+        self.assertEqual(
+            result,
+            {self.sid: sig(self.sid, self.expected), self.other: sig(self.other, [])},
+        )
+        self.assertEqual(
+            bridge._purge_store_transcripts(self.db, self.ids, selected=self.sid),
+            {self.sid: result[self.sid]},
+        )
+        self.assertNotEqual(sig(self.sid, self.expected[::-1]), result[self.sid])
+        self.assertNotEqual(sig(self.other, self.expected), result[self.sid])
+
+    def test_transcript_scans_base_rows_and_ownership_subquery_without_logical_drift(
+        self,
+    ):
+        expected = bridge._purge_store_transcripts(self.db, self.ids)
+        self.db.execute(
+            "CREATE INDEX healthy_message_scope ON session_message(session_id, seq, id, type, data)"
+        )
+        self.db.execute(
+            "CREATE INDEX healthy_part_scope ON session_part(session_id, message_id, ordinal, type, call_id, data)"
+        )
+        ordinary = self.db.execute(
+            "EXPLAIN QUERY PLAN SELECT id, CAST(data AS BLOB) "
+            "FROM session_message WHERE session_id=? COLLATE BINARY ORDER BY seq, id LIMIT 100",
+            (self.sid,),
+        ).fetchall()
+        self.assertTrue(
+            any("healthy_message_scope" in row[3] for row in ordinary), ordinary
+        )
+
+        for layout in ("split", "inline"):
+            with self.subTest(layout=layout):
+                if layout == "inline":
+                    data = {
+                        **self.assistant_data,
+                        "content": self.expected[1]["content"],
+                    }
+                    self.db.execute(
+                        "UPDATE session_message SET data=? WHERE id=?",
+                        (json.dumps(data), self.assistant),
+                    )
+                    self.db.execute("DELETE FROM session_part")
+                with capture_projection_reads(self.db) as reads:
+                    self.assertEqual(
+                        bridge._purge_store_transcripts(self.db, self.ids), expected
+                    )
+                    self.assertEqual(
+                        bridge._purge_store_transcripts(
+                            self.db, self.ids, selected=self.sid
+                        ),
+                        {self.sid: expected[self.sid]},
+                    )
+                self.assertTrue(
+                    any(
+                        'IN (SELECT id FROM main."session_message" NOT INDEXED' in sql
+                        for sql in reads
+                    )
+                )
+                plan = assert_projection_base_scans(
+                    self, self.db, reads, {"session_message", "session_part"}
+                )
+                self.assertIn("USE TEMP B-TREE FOR ORDER BY", plan)
+
+    def test_transcript_refuses_without_rowid_parts_even_with_expected_columns(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            messages, parts = PURGE_TRANSCRIPT_SCHEMAS
+            db.execute(messages)
+            db.execute(parts + " WITHOUT ROWID")
+            db.execute(
+                "CREATE INDEX healthy_part_scope ON session_part(session_id, message_id)"
+            )
+            with self.assertRaises(bridge.FixedError) as error:
+                bridge._purge_store_transcripts(db, self.ids)
+            self.assertEqual(str(error.exception), bridge.PURGE_TRANSCRIPT_SCHEMA)
+
+    def test_independent_sql_proof_rejects_shared_omissions_and_export_only_changes(
+        self,
+    ):
+        digest = self.transcript()
+        finish = {"data": [], "cursor": {"next": None, "previous": None}}
+        no_part = deepcopy(self.expected)
+        del no_part[1]["content"][0]
+        changed = deepcopy(self.expected)
+        changed[1]["content"][1]["state"]["input"]["value"] = 1
+
+        def verify(listed, exported):
+            page = {"data": listed, "cursor": {"next": "n", "previous": "p"}}
+            export = {"data": {"info": {"id": self.sid}, "messages": exported}}
+            return bridge._purge_checked_export(
+                Mock(side_effect=[page, finish, export]),
+                self.sid,
+                EMPTY_METADATA,
+                time.monotonic() + 5,
+                transcript=digest,
+            )
+
+        self.assertEqual(
+            verify(self.expected, self.expected)["messages"], self.expected
+        )
+        for case, listed, exported in (
+            ("shared missing message", self.expected[:1], self.expected[:1]),
+            ("shared missing part", no_part, no_part),
+            ("shared reordered IDs", self.expected[::-1], self.expected[::-1]),
+            ("export missing part", self.expected, no_part),
+            ("export changes boolean to number", self.expected, changed),
+        ):
+            with self.subTest(case=case):
+                with self.assertRaises(bridge.FixedError) as error:
+                    verify(listed, exported)
+                self.assertEqual(
+                    str(error.exception), bridge.PURGE_TRANSCRIPT_PROJECTION
+                )
+
+    def test_sql_refuses_ambiguous_malformed_or_unsupported_rows(self):
+        for name, sql, args in (
+            (
+                "orphan",
+                "UPDATE session_part SET message_id='msg_missing' WHERE ordinal=2",
+                (),
+            ),
+            (
+                "wrong scope",
+                "UPDATE session_part SET session_id=? WHERE ordinal=2",
+                (self.other,),
+            ),
+            (
+                "user owns part",
+                "UPDATE session_part SET message_id=? WHERE ordinal=2",
+                (self.user,),
+            ),
+            (
+                "mismatched type",
+                "UPDATE session_part SET type='reasoning' WHERE ordinal=2",
+                (),
+            ),
+            (
+                "mismatched call",
+                "UPDATE session_part SET call_id='different' WHERE ordinal=6",
+                (),
+            ),
+            (
+                "ambiguous call",
+                "UPDATE session_message SET data=? WHERE id=?",
+                (
+                    json.dumps({**self.assistant_data, "content": [self.tool]}),
+                    self.assistant,
+                ),
+            ),
+            (
+                "duplicate sequence",
+                "UPDATE session_message SET seq=3 WHERE id=?",
+                (self.assistant,),
+            ),
+            (
+                "broken JSON",
+                "UPDATE session_part SET data='not-json-private' WHERE ordinal=2",
+                (),
+            ),
+            (
+                "duplicate JSON key",
+                "UPDATE session_part SET data=? WHERE ordinal=2",
+                ('{"type":"text","text":"one","text":"two"}',),
+            ),
+            (
+                "unfinished assistant",
+                "UPDATE session_message SET data=? WHERE id=?",
+                (
+                    json.dumps({**self.assistant_data, "time": {"created": 3}}),
+                    self.assistant,
+                ),
+            ),
+            (
+                "unproved snapshot",
+                "UPDATE session_message SET data=? WHERE id=?",
+                (json.dumps({**self.assistant_data, "snapshot": {}}), self.assistant),
+            ),
+            (
+                "unproved media",
+                "UPDATE session_message SET data=? WHERE id=?",
+                (json.dumps({**self.user_data, "files": [{}]}), self.user),
+            ),
+            ("unknown schema", "ALTER TABLE session_part ADD extra TEXT", ()),
+        ):
+            with self.subTest(name=name):
+                self.db.execute("SAVEPOINT change")
+                try:
+                    self.db.execute(sql, args)
+                    with self.assertRaises(bridge.FixedError) as error:
+                        self.transcript()
+                    self.assertEqual(
+                        str(error.exception), bridge.PURGE_TRANSCRIPT_SCHEMA
+                    )
+                finally:
+                    self.db.execute("ROLLBACK TO change")
+                    self.db.execute("RELEASE change")
+
+    def test_transcript_row_count_and_payload_bounds(self):
+        for name, limit in (
+            ("_PURGE_TRANSCRIPT_ROW_BYTES", 8),
+            ("_PURGE_TRANSCRIPT_BYTES", 128),
+            ("_PURGE_TRANSCRIPT_MESSAGES", 1),
+            ("_PURGE_TRANSCRIPT_PARTS", 2),
+        ):
+            with self.subTest(name=name), patch.object(bridge, name, limit):
+                with self.assertRaises(bridge.FixedError) as error:
+                    self.transcript()
+                self.assertEqual(str(error.exception), bridge.PURGE_TRANSCRIPT_LIMIT)
 
 
 class DatabaseTests(unittest.TestCase):
@@ -309,28 +1326,48 @@ class Database24Tests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="history-source-24-")
         self.addCleanup(temporary.cleanup)
         self.database = Path(temporary.name) / "source.db"
+        self.project = Path(temporary.name) / "project"
+        self.project.mkdir()
         self.guards = {**vars(history_reader), "_check_system_config": Mock()}
+        digest = hashlib.sha256(
+            "".join(ident + "\n" for ident in SYNTHETIC_MIGRATIONS).encode()
+        )
+        scope = patch.object(
+            history_reader, "_HISTORY_SOURCE_242_MIGRATIONS", digest.hexdigest()
+        )
+        scope.start()
+        self.addCleanup(scope.stop)
 
     def create(self):
         self.database.unlink(missing_ok=True)
         with contextlib.closing(sqlite3.connect(self.database)) as connection:
-            for schema in SCHEMAS_24:
+            for schema in SCHEMAS_24 + SCHEMAS_242:
                 connection.execute(schema)
+            connection.executemany(
+                "INSERT INTO migration VALUES (?,1)",
+                ((ident,) for ident in SYNTHETIC_MIGRATIONS),
+            )
+            connection.commit()
 
-    def update(self, statement):
+    def update(self, statement, params=()):
         with (
             contextlib.closing(sqlite3.connect(self.database)) as connection,
             connection,
         ):
-            connection.execute(statement)
+            connection.execute(statement, params)
 
     def check(self, version="2.4.0", **options):
         return bridge.history_source_database(
-            self.guards, self.database, version=version, **options
+            self.guards,
+            self.database,
+            version=version,
+            project=str(self.project),
+            **options,
         )
 
     def test_exact_profiles_and_empty_durable_state(self):
-        self.assertEqual(bridge.HISTORY_SOURCE_24, {"2.4.0", "2.4.1"})
+        self.assertEqual(bridge.HISTORY_SOURCE_24, {"2.4.0", "2.4.1", "2.4.2"})
+        self.assertEqual(bridge.HISTORY_SOURCE_SCRATCH_RELEASES, {"2.4.0", "2.4.1"})
         self.create()
         self.update("INSERT INTO session_v2 (id,time_idle,time_busy) VALUES ('s',2,1)")
         before = self.database.read_bytes()
@@ -338,6 +1375,52 @@ class Database24Tests(unittest.TestCase):
             with self.subTest(release=release):
                 self.assertIsNone(self.check(release))
         self.assertEqual(self.database.read_bytes(), before)
+
+    def test_242_push_state_in_wal_is_a_refusal_before_and_after_admission(self):
+        self.create()
+        self.update("INSERT INTO kv VALUES ('push;unrelated','{}',1,1)")
+        self.assertIsNone(self.check("2.4.2", preflight=True))
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("INSERT INTO kv VALUES ('push:sent:synthetic','{}',1,1)")
+            writer.commit()
+            for preflight in (True, False):
+                with (
+                    self.subTest(preflight=preflight),
+                    self.assertRaisesRegex(bridge.HistorySourceError, "^push-state$"),
+                ):
+                    self.check("2.4.2", preflight=preflight)
+            self.assertEqual(writer.execute("SELECT COUNT(*) FROM kv").fetchone(), (2,))
+
+    def test_242_sweep_must_not_see_an_unbound_canonical_checkout(self):
+        self.create()
+        insert = (
+            "INSERT INTO project (id,worktree,time_created,time_updated,time_archived,"
+            "sandboxes) VALUES (?,?,1,1,?,'[]')"
+        )
+        self.update(insert, ("bound", str(self.project), None))
+        self.update(insert, ("global", "/synthetic/other", None))
+        self.update(insert, ("archived", "/synthetic/other", 2))
+        self.assertIsNone(self.check("2.4.2", preflight=True))
+        self.update(insert, ("foreign", "/synthetic/other", None))
+        before = self.database.read_bytes()
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+            self.check("2.4.2", preflight=True)
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_242_incomplete_migration_cannot_add_unchecked_projects(self):
+        self.create()
+        self.update("CREATE TABLE session (id TEXT PRIMARY KEY)")
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^migration-state$"):
+            self.check("2.4.2", preflight=True)
+        self.update(
+            "INSERT INTO kv VALUES ('migration.v1-v2','{\"phase\":\"completed\"}',1,1)"
+        )
+        self.assertIsNone(self.check("2.4.2", preflight=True))
+        self.update("UPDATE migration SET id = id || char(0) || 'unrecognized'")
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^migration-state$"):
+            self.check("2.4.2", preflight=True)
 
     def test_r24_default_guard_never_treats_durable_work_as_quiet(self):
         cases = (
@@ -652,7 +1735,7 @@ class LeaseTests(unittest.TestCase):
             popen.assert_not_called()
 
     def test_exact_read_client_uses_only_bound_engine_and_private_stdin(self):
-        data = {**DATA, "opencode_version": "2.4.1", "project": "/synthetic/project"}
+        data = {**DATA, "opencode_version": "2.4.2", "project": "/synthetic/project"}
         child = self.child()
         token = service.LIFECYCLE_LOCK.set(object())
         self.addCleanup(service.LIFECYCLE_LOCK.reset, token)
@@ -834,9 +1917,9 @@ class LeaseTests(unittest.TestCase):
             popen.assert_not_called()
 
     def test_r24_selection_is_exact_explicit_locked_and_pinned(self):
-        data = {**DATA, "opencode_version": "2.4.1"}
+        data = {**DATA, "opencode_version": "2.4.2"}
         with patch.object(service.subprocess, "Popen") as popen:
-            for version in (None, "2.4.0", "2.4.1", "2.4.2", "2.4.1+modified"):
+            for version in ("2.4.0", "2.4.1", "2.4.2"):
                 for stopped in (False, 1):
                     with service.history_source(
                         self.box,
@@ -844,15 +1927,28 @@ class LeaseTests(unittest.TestCase):
                         stopped_source=stopped,
                     ) as selected:
                         self.assertIsNone(selected)
-            with service.history_source(
-                self.box, {**data, "opencode_version": "2.4.2"}, stopped_source=True
-            ) as selected:
-                self.assertIsNone(selected)
+            for version in (None, "2.4.3", "2.4.2+modified"):
+                with service.history_source(
+                    self.box, {**data, "opencode_version": version}, stopped_source=True
+                ) as selected:
+                    self.assertIsNone(selected)
             with self.assertRaisesRegex(BoxError, "source-not-stopped"):
                 with service.history_source(self.box, data, stopped_source=True):
                     self.fail("An unlocked source must not start.")
             token = service.LIFECYCLE_LOCK.set(object())
             try:
+                # The exact serial source does not qualify scratch or scoped
+                # engine admission; reject before any worker receives inputs.
+                for options in (
+                    {"scratch_binding": {"version": "2.4.2", "home": data["home"]}},
+                    {"engine_spawn": Mock()},
+                    {"spawn_admission": Mock()},
+                ):
+                    with self.assertRaisesRegex(BoxError, "scratch-unverified"):
+                        with service.history_source(
+                            self.box, data, stopped_source=True, **options
+                        ):
+                            self.fail("A scoped 2.4.2 source must not start.")
                 with self.assertRaisesRegex(BoxError, r"\(source\)"):
                     with service.history_source(
                         self.box,
@@ -881,9 +1977,10 @@ if trailing:
 sys.exit(int(status))
 """
         self.box.captured_output = lambda **_: tempfile.TemporaryFile()
+        self.box.container_project = lambda _: "/synthetic/project"
         token = service.LIFECYCLE_LOCK.set(object())
         self.addCleanup(service.LIFECYCLE_LOCK.reset, token)
-        data = {**DATA, "opencode_version": "2.4.0"}
+        data = {**DATA, "opencode_version": "2.4.2"}
         for response, trailing, code, expected in (
             ({"endpoint": ENDPOINT}, "", 0, None),
             ({"endpoint": ENDPOINT}, "private-sentinel", 0, "cleanup-failed"),
@@ -891,6 +1988,7 @@ sys.exit(int(status))
             ({"fallback": "queued-work"}, "private-sentinel", 0, "cleanup-failed"),
             ({"fallback": "queued-work"}, "", 2, "cleanup-failed"),
             ({"fallback": "schedule-present"}, "", 0, "startup-response"),
+            ({"fallback": "push-state"}, "", 0, "startup-response"),
         ):
             with self.subTest(expected=expected):
                 command = self.box.ContainerCommand(
@@ -1522,6 +2620,36 @@ print("flat-history-source-ok")
 
 
 class DeadlineTests(unittest.TestCase):
+    def test_exact_native_source_disables_redirects_for_all_requests(self):
+        class Native(FakeChild):
+            @property
+            def returncode(self):
+                return self.status
+
+        child = Native(json.dumps({"url": ENDPOINT["url"]}).encode() + b"\n")
+        self.addCleanup(child.dispose)
+        request = Mock(return_value={"data": {"status": "completed"}})
+        exit_info = {}
+        with (
+            patch.object(bridge.subprocess, "Popen", return_value=child),
+            patch.object(bridge, "endpoint_request", return_value=request) as endpoint,
+            patch.object(
+                bridge,
+                "_wait_exact_child",
+                side_effect=lambda proc, timeout: proc.wait(timeout=timeout),
+            ),
+            bridge.server(
+                "synthetic-native",
+                exact_history_source=True,
+                exit_info=exit_info,
+            ) as source,
+        ):
+            self.assertIs(source, request)
+            self.assertTrue(source.alive())
+        self.assertEqual(endpoint.call_args.args[0]["url"], ENDPOINT["url"])
+        self.assertEqual(endpoint.call_args.kwargs, {"no_redirect": True})
+        self.assertEqual(exit_info, {"code": 0, "forced": False})
+
     def test_near_deadline_migration_or_prepublication_failure_gets_full_reap_budget(
         self,
     ):
@@ -1787,6 +2915,370 @@ class RemoteTests(unittest.TestCase):
                     bridge.history_source_lease("synthetic-native")
                 execute.assert_not_called()
                 native.assert_not_called()
+
+
+class GuardedPurgeSourceTests(unittest.TestCase):
+    def test_sealed_wrapper_hands_its_verified_descriptor_to_purge_worker(self):
+        # Enter the real worker and stop at its version check. Only the
+        # unrelated database and discovery environment are synthetic.
+        driver = """
+import errno, os, runpy, sys
+
+main = runpy.run_path(sys.argv[1])["main"]
+worker = main.__globals__
+worker["history_source_database"] = lambda *args, **kwargs: None
+binary = sys.argv[3]
+inherited = None
+if binary.startswith(f"/proc/{os.getpid()}/fd/"):
+    inherited = int(binary.rsplit("/", 1)[1])
+    assert os.get_inheritable(inherited)
+try:
+    main(sys.argv[2:])
+except worker["HistorySourceError"] as error:
+    if inherited is not None:
+        try:
+            os.fstat(inherited)
+        except OSError as closed:
+            assert closed.errno == errno.EBADF
+        else:
+            raise AssertionError(f"{error.category}: wrapper descriptor not closed")
+    print(error.category)
+else:
+    raise AssertionError("The inert version probe must not start a native service")
+"""
+        guards = """
+import contextlib, os, sys
+
+class Refusal(Exception):
+    pass
+
+def _check_24_host_service(deadline):
+    pass
+
+def _remote_environment(home, *, version):
+    return contextlib.nullcontext((home, {"HOME": home, "PATH": "/usr/bin:/bin"}))
+
+def _check_version(output, version):
+    assert output.strip() != version  # The inert ELF is not OpenCode.
+    prefix = f"/proc/{os.getpid()}/fd/"
+    assert sys.argv[3].startswith(prefix)
+    fd = int(sys.argv[3][len(prefix):])
+    assert not os.get_inheritable(fd)  # The same descriptor is still pinned.
+    raise Refusal()
+"""
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            prefix = root / "runtime"
+            target = prefix / "lib/node_modules/@opencode/cli/bin/opencode.exe"
+            target.parent.mkdir(parents=True)
+            elf = Path("/usr/bin/true").read_bytes()
+            target.write_bytes(elf)
+            target.chmod(0o700)
+            alias = prefix / "bin/opencode"
+            alias.parent.mkdir()
+            alias.symlink_to("../lib/node_modules/@opencode/cli/bin/opencode.exe")
+            digest = hashlib.sha256(elf).hexdigest()
+            worker = root / "worker.py"
+            worker.write_text(
+                guarded_discard._history_worker_source(oc_box.PACKAGE), encoding="utf-8"
+            )
+            arguments = [
+                *runtime_safeguard.SYSTEM_HELPER,
+                "-c",
+                driver,
+                str(worker),
+                "guarded-purge-history",
+                str(alias),
+            ]
+            wrong = "0" * 64
+            with patch.object(runtime_safeguard, "PREFIX", str(prefix)):
+                bound = runtime_safeguard.bound_command(arguments, digest)
+                wrong_wrapper = runtime_safeguard.bound_command(arguments, wrong)
+
+            with target.open("rb") as foreign:
+                foreign_path = f"/proc/{os.getpid()}/fd/{foreign.fileno()}"
+                for label, command, expected_digest, outcome in (
+                    ("verified", bound, digest, (0, "unsupported-version\n")),
+                    ("wrong worker digest", bound, wrong, (0, "identity\n")),
+                    ("wrong wrapper digest", wrong_wrapper, digest, (126, "")),
+                    (
+                        "another process",
+                        [*arguments[:-1], foreign_path],
+                        digest,
+                        (0, "identity\n"),
+                    ),
+                ):
+                    with self.subTest(case=label):
+                        request = {
+                            "guards": guards,
+                            "version": "2.4.1",
+                            "home": str(root),
+                            "digest": expected_digest,
+                            "directory": str(root),
+                            "action": "export",
+                            "session": "ses_synthetic",
+                        }
+                        result = subprocess.run(
+                            command,
+                            input=json.dumps(request) + "\n",
+                            env={"HOME": str(root), "PATH": "/usr/bin:/bin"},
+                            cwd=root,
+                            text=True,
+                            capture_output=True,
+                            timeout=15,
+                        )
+                        self.assertEqual(
+                            (result.returncode, result.stdout), outcome, result.stderr
+                        )
+                        self.assertEqual(result.stderr, "")
+
+    def test_one_shot_never_publishes_endpoints_or_replies_before_verified_cleanup(
+        self,
+    ):
+        # Pinning and execution are mocked, but the worker still stats the
+        # path. Use a private file instead of the CI interpreter's permissions.
+        source = tempfile.TemporaryDirectory()
+        self.addCleanup(source.cleanup)
+        binary = str(Path(source.name) / "opencode")
+        Path(binary).touch(mode=0o700, exist_ok=False)
+        settings = {
+            "guards": "PINNED_GUARDS",
+            "version": "2.4.1",
+            "home": DATA["home"],
+            "digest": "a" * 64,
+            "directory": "/synthetic/project",
+            "action": "sessions",
+            "session": None,
+        }
+        for mode, reason in (
+            ("success", None),
+            ("unknown", "payload"),
+            ("queued", "queued-work"),
+            ("cleanup", "cleanup-failed"),
+            ("late-revert", bridge.PURGE_REVERT),
+            ("reaped-revert", bridge.PURGE_REVERT),
+            ("invalid-metadata", bridge.PURGE_METADATA_SCHEMA),
+            ("late-metadata", bridge.PURGE_METADATA_CHANGED),
+            ("late-transcript", bridge.PURGE_TRANSCRIPT_CHANGED),
+        ):
+            with self.subTest(mode=mode):
+                payload = {
+                    **settings,
+                    "version": "2.4.2" if mode == "unknown" else settings["version"],
+                }
+                events, output, request = [], io.StringIO(), Mock()
+
+                def guard(*args, **kwargs):
+                    events.append("metadata")
+                    if mode == "queued":
+                        return "queued-work"
+                    kwargs["purge_inventory"](database)
+                    return None
+
+                def stage():
+                    database.execute(
+                        "UPDATE session_v2 SET revert = ?",
+                        (json.dumps({"messageID": "msg_synthetic", "files": []}),),
+                    )
+
+                def guards(code, namespace):
+                    self.assertEqual(code, "PINNED_GUARDS")
+                    namespace.update(
+                        _check_version=history_reader._check_version,
+                        _check_24_host_service=lambda *args: events.append("service"),
+                        Refusal=history_reader.Refusal,
+                    )
+
+                @contextlib.contextmanager
+                def server(
+                    selected, *, exit_info, startup_deadline, exact_history_source
+                ):
+                    self.assertTrue(exact_history_source)
+                    self.assertEqual(selected, binary)
+                    events.append("service-start")
+                    try:
+                        yield request
+                    finally:
+                        self.assertEqual(output.getvalue(), "")
+                        events.append("service-reaped")
+                        exit_info.update(code=0, forced=mode == "cleanup")
+                        if mode == "reaped-revert":
+                            stage()
+
+                def read_inventory(
+                    selected, directory, expected, deadline, *, transcripts
+                ):
+                    self.assertIs(selected, request)
+                    self.assertEqual(directory, settings["directory"])
+                    self.assertEqual(expected, {"sessynthetic": EMPTY_METADATA})
+                    self.assertEqual(
+                        transcripts, {"sessynthetic": empty_transcript("sessynthetic")}
+                    )
+                    events.append("inventory")
+                    if mode == "late-revert":
+                        stage()
+                    if mode == "late-metadata":
+                        database.execute(
+                            "UPDATE session_v2 SET metadata=?",
+                            (json.dumps({"new": 1}),),
+                        )
+                    if mode == "late-transcript":
+                        database.execute(
+                            "INSERT INTO session_message VALUES "
+                            "('msg_late','sessynthetic','user',1,1,1,?)",
+                            (
+                                json.dumps(
+                                    {"time": {"created": 1}, "text": "synthetic input"}
+                                ),
+                            ),
+                        )
+                    return {
+                        "scope": bridge.PURGE_INVENTORY_SCOPE,
+                        "sessions": [
+                            {
+                                "id": "sessynthetic",
+                                "metadataDigest": EMPTY_METADATA,
+                                "transcriptDigest": empty_transcript("sessynthetic"),
+                            }
+                        ],
+                    }
+
+                with (
+                    contextlib.closing(sqlite3.connect(":memory:")) as database,
+                    patch.dict(os.environ, {}, clear=True),
+                    patch.object(bridge.sys, "stdout", output),
+                    patch.object(
+                        bridge,
+                        "_history_source_payload",
+                        return_value=json.dumps(payload).encode() + b"\n",
+                    ),
+                    patch.object(bridge, "exec", side_effect=guards, create=True),
+                    patch.object(
+                        bridge,
+                        "require_control_pipe",
+                        side_effect=AssertionError("not a lease"),
+                    ),
+                    patch.object(
+                        bridge,
+                        "write_control_record",
+                        side_effect=AssertionError("no endpoint"),
+                    ),
+                    patch.object(bridge, "history_source_database", side_effect=guard),
+                    patch.object(
+                        bridge,
+                        "_purge_home_scope",
+                        side_effect=lambda *args: events.append("home-scope"),
+                    ),
+                    patch.object(
+                        bridge,
+                        "_pinned_history_source_binary",
+                        return_value=contextlib.nullcontext((binary, lambda: None)),
+                    ) as pin,
+                    patch.object(
+                        bridge,
+                        "_history_source_environment",
+                        return_value=contextlib.nullcontext(
+                            ("/", {}, "/synthetic/scratch")
+                        ),
+                    ),
+                    patch.object(bridge.os, "chdir"),
+                    patch.object(
+                        bridge.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=0, stdout="2.4.1"),
+                    ),
+                    patch.object(
+                        bridge,
+                        "_history_source_24_identity",
+                        side_effect=lambda *args: events.append("identity"),
+                    ),
+                    patch.object(
+                        bridge,
+                        "history_source_quiet",
+                        side_effect=lambda *args, **kwargs: events.append("quiet"),
+                    ),
+                    patch.object(bridge, "server", side_effect=server),
+                    patch.object(
+                        bridge, "_purge_session_inventory", side_effect=read_inventory
+                    ),
+                ):
+                    database.execute(PURGE_SESSION_SCHEMA)
+                    for schema in PURGE_TRANSCRIPT_SCHEMAS:
+                        database.execute(schema)
+                    database.execute(
+                        "INSERT INTO session_v2 VALUES ('sessynthetic', ?, NULL, ?)",
+                        (
+                            settings["directory"],
+                            "[]" if mode == "invalid-metadata" else None,
+                        ),
+                    )
+                    if reason is None:
+                        bridge.history_source_lease(binary, purge_read=True)
+                    elif reason in (
+                        bridge.PURGE_REVERT,
+                        bridge.PURGE_METADATA_SCHEMA,
+                        bridge.PURGE_METADATA_CHANGED,
+                        bridge.PURGE_TRANSCRIPT_CHANGED,
+                    ):
+                        with self.assertRaises(bridge.FixedError) as error:
+                            bridge.history_source_lease(binary, purge_read=True)
+                        self.assertEqual(str(error.exception), reason)
+                    else:
+                        with self.assertRaisesRegex(bridge.HistorySourceError, reason):
+                            bridge.history_source_lease(binary, purge_read=True)
+                if mode == "unknown":
+                    self.assertEqual(events, [])
+                    pin.assert_not_called()
+                elif mode == "queued":
+                    self.assertNotIn("service-start", events)
+                elif mode == "invalid-metadata":
+                    self.assertEqual(events, ["home-scope", "service", "metadata"])
+                    pin.assert_not_called()
+                else:
+                    self.assertEqual(
+                        events,
+                        [
+                            "home-scope",
+                            "service",
+                            "metadata",
+                            "metadata",
+                            "service-start",
+                            "identity",
+                            "quiet",
+                            "metadata",
+                            "inventory",
+                            "identity",
+                            "quiet",
+                            "metadata",
+                            "service-reaped",
+                        ]
+                        + (["metadata"] if mode in ("success", "reaped-revert") else [])
+                        + (["home-scope"] if mode == "success" else []),
+                    )
+                    self.assertEqual(
+                        pin.call_args.args[:2], (binary, settings["digest"])
+                    )
+                self.assertEqual(
+                    output.getvalue(),
+                    json.dumps(
+                        {
+                            "scope": bridge.PURGE_INVENTORY_SCOPE,
+                            "sessions": [
+                                {
+                                    "id": "sessynthetic",
+                                    "metadataDigest": EMPTY_METADATA,
+                                    "transcriptDigest": empty_transcript(
+                                        "sessynthetic"
+                                    ),
+                                }
+                            ],
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                    if mode == "success"
+                    else "",
+                )
 
 
 if __name__ == "__main__":

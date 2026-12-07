@@ -33,6 +33,7 @@ DEFAULT_HOST_CLIPBOARD = False
 DEFAULT_HOST_CLIPBOARD_SYMLINKS = True
 DEFAULT_STARTUP_LOGO = "graphics"
 STARTUP_LOGOS = ("ascii", "graphics")
+ADDON_DEFAULTS = {"activity-timeline": False, "inline-timestamps": False}
 FILE_NAME = "ui-preferences.json"
 LOCK_NAME = ".ui-preferences.lock"
 MAX_BYTES = 16 * 1024
@@ -53,6 +54,7 @@ INVALID_VALUE = "Host drop preference must be a boolean."
 INVALID_CLIPBOARD_VALUE = "Host clipboard preferences must be booleans."
 INVALID_HOST_FILE_OPEN = "Host file open preference must be a boolean."
 INVALID_IMAGE_PREVIEW = "Image preview preference must be a boolean."
+INVALID_ADDON = "A known add-on and a boolean setting are required."
 INVALID_STARTUP_LOGO = "Startup logo preference must be ascii or graphics."
 UNSAFE_STORAGE = "Workspace preference storage is unsafe or unavailable."
 BUSY = "Workspace preferences are busy; retry the command."
@@ -358,6 +360,7 @@ def _preferences(directory):
     if raw is None:
         return {"host_drop": DEFAULT_HOST_DROP}, None
     value = _decode(raw)
+    addons = value.get("addons", {}) if isinstance(value, dict) else None
     if (
         not isinstance(value, dict)
         or type(value.get("version")) is not int
@@ -365,6 +368,10 @@ def _preferences(directory):
         or value.get("workspace") != directory.workspace_id
         or type(value.get("host_drop")) is not bool
         or ("startup_logo" in value and value["startup_logo"] not in STARTUP_LOGOS)
+        or not isinstance(addons, dict)
+        or any(
+            name in addons and type(addons[name]) is not bool for name in ADDON_DEFAULTS
+        )
         or any(
             name in value and type(value[name]) is not bool
             for name in (
@@ -397,21 +404,21 @@ def enabled(workspace_path, workspace_id):
     return read(workspace_path, workspace_id)["host_drop"]
 
 
-def _check_lock(directory, fd):
+def _check_lock(directory, fd, name=LOCK_NAME):
     info = os.fstat(fd)
     _file_info(info, private=True, maximum=0)
-    entry = os.stat(LOCK_NAME, dir_fd=directory.fd, follow_symlinks=False)
+    entry = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
     if _stamp(entry) != _stamp(info):
         raise PreferenceError(UNSAFE_STORAGE)
 
 
 @contextmanager
-def _locked(directory):
+def _locked(directory, name=LOCK_NAME):
     fd = None
     try:
         directory.check()
         try:
-            existing = os.stat(LOCK_NAME, dir_fd=directory.fd, follow_symlinks=False)
+            existing = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
         except FileNotFoundError:
             existing = None
         if existing is not None:
@@ -419,7 +426,7 @@ def _locked(directory):
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
         if existing is not None:
             fd = os.open(
-                LOCK_NAME,
+                name,
                 flags,
                 dir_fd=directory.fd,
             )
@@ -428,7 +435,7 @@ def _locked(directory):
         else:
             try:
                 fd = os.open(
-                    LOCK_NAME,
+                    name,
                     flags | os.O_CREAT | os.O_EXCL,
                     0o600,
                     dir_fd=directory.fd,
@@ -438,8 +445,8 @@ def _locked(directory):
                 if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
                     os.fchmod(fd, 0o600)
             except FileExistsError:
-                fd = os.open(LOCK_NAME, flags, dir_fd=directory.fd)
-        _check_lock(directory, fd)
+                fd = os.open(name, flags, dir_fd=directory.fd)
+        _check_lock(directory, fd, name)
         deadline = time.monotonic() + LOCK_TIMEOUT
         while True:
             try:
@@ -450,7 +457,7 @@ def _locked(directory):
                     raise PreferenceError(BUSY) from None
                 time.sleep(LOCK_POLL)
         directory.check()
-        _check_lock(directory, fd)
+        _check_lock(directory, fd, name)
         yield fd
     finally:
         _close(fd)
@@ -471,9 +478,9 @@ def _encode(value):
         raise PreferenceError(INVALID_DATA) from None
 
 
-def _unchanged(directory, expected):
+def _unchanged(directory, expected, name=FILE_NAME):
     try:
-        current = os.stat(FILE_NAME, dir_fd=directory.fd, follow_symlinks=False)
+        current = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
     except FileNotFoundError:
         current = None
     if (expected is None) != (current is None):
@@ -484,9 +491,88 @@ def _unchanged(directory, expected):
             raise PreferenceError(UNSAFE_STORAGE)
 
 
-def _write(directory, lock_fd, value, previous):
+class _OwnedIntent:
+    """Durably publish one no-replace intent and pin its inode for exact removal."""
+
+    def __init__(self, box, path, workspace, name):
+        self.box, self.path, self.workspace, self.name = box, path, workspace, name
+        self.fd = None
+        self.directory = None
+        self.raw = None
+        self.published = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        _close(self.fd)
+
+    def _read_owned(self, directory):
+        if self.directory != directory.identity:
+            raise PreferenceError(UNSAFE_STORAGE)
+        raw, info = _read_file(directory, self.name, private=True, maximum=2048)
+        if raw is not None and (
+            self.fd is None
+            or raw != self.raw
+            or _stamp(info) != _stamp(os.fstat(self.fd))
+            or self.published is not None
+            and _stamp(info) != self.published
+        ):
+            raise PreferenceError(UNSAFE_STORAGE)
+        return info
+
+    def publish(self, value):
+        self.raw = _encode(value)
+        with _directory(self.path, self.workspace) as directory:
+            self.directory = directory.identity
+            with self.box._atomic_json_file(
+                self.path.with_name(self.name), binary=True, durable=True, replace=False
+            ) as stream:
+                # Even if publication or its directory fsync fails, retain
+                # ownership of this inode until the caller classifies dispatch.
+                self.fd = os.dup(stream.fileno())
+                stream.write(self.raw)
+            directory.check()
+            info = self._read_owned(directory)
+            if info is None:
+                raise PreferenceError(SAVE_UNVERIFIED)
+            self.published = _stamp(info)
+
+    def remove(self, registry, *, never_dispatched=False):
+        with _directory(self.path, self.workspace) as directory:
+            current, info = _read_file(
+                directory, "workspace.json", private=False, maximum=MAX_REGISTRY_BYTES
+            )
+            if current is None or _decode(current) != registry:
+                raise PreferenceError(UNSAFE_STORAGE)
+            intent = self._read_owned(directory)
+            if intent is None:
+                # A failed publication before link left no canonical intent.
+                if never_dispatched and self.published is None:
+                    return
+                raise PreferenceError(SAVE_UNVERIFIED)
+            directory.check()
+            if _stamp(
+                os.stat("workspace.json", dir_fd=directory.fd, follow_symlinks=False)
+            ) != _stamp(info):
+                raise PreferenceError(UNSAFE_STORAGE)
+            _unchanged(directory, intent, self.name)
+            os.unlink(self.name, dir_fd=directory.fd)
+            os.fsync(directory.fd)
+
+
+def _write(
+    directory,
+    lock_fd,
+    value,
+    previous,
+    *,
+    name=FILE_NAME,
+    lock_name=LOCK_NAME,
+    durable=True,
+):
     raw = _encode(value)
-    temporary = ".ui-preferences-" + secrets.token_hex(16) + ".tmp"
+    temporary = "." + name.removesuffix(".json") + "-" + secrets.token_hex(16) + ".tmp"
     fd = None
     identity = None
     try:
@@ -504,24 +590,24 @@ def _write(directory, lock_fd, value, previous):
             if written <= 0:
                 raise OSError
             remaining = remaining[written:]
-        os.fsync(fd)
+        if durable:
+            os.fsync(fd)
         info = os.fstat(fd)
         _file_info(info, private=True, maximum=MAX_BYTES)
         if info.st_size != len(raw):
             raise PreferenceError(SAVE_UNVERIFIED)
         directory.check()
         directory.registration()
-        _check_lock(directory, lock_fd)
-        _unchanged(directory, previous)
+        _check_lock(directory, lock_fd, lock_name)
+        _unchanged(directory, previous, name)
         entry = os.stat(temporary, dir_fd=directory.fd, follow_symlinks=False)
         if _stamp(entry) != _stamp(info):
             raise PreferenceError(UNSAFE_STORAGE)
-        os.replace(
-            temporary, FILE_NAME, src_dir_fd=directory.fd, dst_dir_fd=directory.fd
-        )
-        os.fsync(directory.fd)
+        os.replace(temporary, name, src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
+        if durable:
+            os.fsync(directory.fd)
         directory.check()
-        saved = os.stat(FILE_NAME, dir_fd=directory.fd, follow_symlinks=False)
+        saved = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
         _file_info(saved, private=True, maximum=MAX_BYTES)
         if _stamp(saved) != _stamp(os.fstat(fd)):
             raise PreferenceError(SAVE_UNVERIFIED)
@@ -556,6 +642,7 @@ def set_preferences(
     host_file_open=None,
     image_preview=None,
     startup_logo=None,
+    addon=None,
 ):
     """Atomically save explicit choices, preserving other fields under the lock."""
     updates = {}
@@ -574,19 +661,30 @@ def set_preferences(
         if startup_logo not in STARTUP_LOGOS:
             raise PreferenceError(INVALID_STARTUP_LOGO)
         updates["startup_logo"] = startup_logo
+    if addon is not None and (
+        not isinstance(addon, tuple)
+        or len(addon) != 2
+        or not isinstance(addon[0], str)
+        or addon[0] not in ADDON_DEFAULTS
+        or type(addon[1]) is not bool
+    ):
+        raise PreferenceError(INVALID_ADDON)
+
+    def apply(current):
+        value = {**current, "version": 1, "workspace": workspace_id, **updates}
+        if addon is not None:
+            name, enabled = addon
+            value["addons"] = {**current.get("addons", {}), name: enabled}
+        return value
+
     with _directory(workspace_path, workspace_id) as directory:
         # Refuse pre-existing unsafe/corrupt state before creating even the lock.
         initial, _ = _preferences(directory)
-        _encode({**initial, "version": 1, "workspace": workspace_id, **updates})
+        _encode(apply(initial))
         with _locked(directory) as lock_fd:
             directory.registration()
             current, previous = _preferences(directory)
-            value = {
-                **current,
-                "version": 1,
-                "workspace": workspace_id,
-                **updates,
-            }
+            value = apply(current)
             _write(directory, lock_fd, value, previous)
             return value
 
@@ -705,25 +803,92 @@ def _table(value, source, changed):
     return status + "\n\n" + cli_table.fields(scope)
 
 
+def _registered(box, project, workspace, *, allow_missing=False):
+    if workspace is not None and not _ID.fullmatch(workspace):
+        raise PreferenceError(INVALID_WORKSPACE)
+    try:
+        path, data = box.find_workspace(project, workspace)
+    except Exception:
+        raise PreferenceError(INVALID_WORKSPACE) from None
+    if allow_missing and path is None and data is None:
+        return None, None
+    ident = data.get("id") if isinstance(data, dict) else None
+    if (
+        path is None
+        or not isinstance(ident, str)
+        or not _ID.fullmatch(ident)
+        or (workspace is not None and ident != workspace)
+    ):
+        raise PreferenceError(INVALID_WORKSPACE)
+    return path, ident
+
+
+def addon_cli(box, args):
+    parser = argparse.ArgumentParser(
+        prog="oc-box addon",
+        description="List native TUI add-ons or save a workspace switch for future owning launches.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("name", nargs="?", choices=tuple(ADDON_DEFAULTS))
+    parser.add_argument("setting", nargs="?", choices=("on", "off"))
+    selectors = parser.add_mutually_exclusive_group()
+    selectors.add_argument("--project", type=Path, metavar="PATH")
+    selectors.add_argument("--workspace", metavar="ID")
+    args = parser.parse_args(args)
+    if os.environ.get("OC_BOX_CONTAINER") == "1":
+        raise box.BoxError("Run 'oc-box addon' on the host.")
+    try:
+        path, ident = _registered(
+            box,
+            args.project,
+            args.workspace,
+            allow_missing=args.setting is None
+            and args.project is None
+            and args.workspace is None,
+        )
+        if args.setting is not None:
+            value = set_preferences(
+                path, ident, addon=(args.name, args.setting == "on")
+            )
+        else:
+            value = read(path, ident) if path is not None else {}
+    except PreferenceError as error:
+        raise box.BoxError(str(error)) from None
+    if __package__:
+        from . import cli_table
+    else:
+        import cli_table
+
+    def status(enabled):
+        return "enabled" if enabled else "disabled"
+
+    print(
+        cli_table.render(
+            ("ADD-ON", "SETTING", "DEFAULT"),
+            (
+                (
+                    name,
+                    status(value.get("addons", {}).get(name, default)),
+                    status(default),
+                )
+                for name, default in ADDON_DEFAULTS.items()
+                if args.name is None or args.name == name
+            ),
+        )
+    )
+    if path is None:
+        print("No registered workspace selected; showing defaults.")
+    elif args.setting is not None:
+        print("Saved for the next owning TUI launch; current clients unchanged.")
+    return 0
+
+
 def cli(box, args):
     args = parser().parse_args(args)
     if os.environ.get("OC_BOX_CONTAINER") == "1":
         raise box.BoxError(HOST_ONLY)
     try:
-        if args.workspace is not None and not _ID.fullmatch(args.workspace):
-            raise PreferenceError(INVALID_WORKSPACE)
-        try:
-            path, data = box.find_workspace(args.project, args.workspace)
-        except Exception:
-            raise PreferenceError(INVALID_WORKSPACE) from None
-        if (
-            path is None
-            or not isinstance(data, dict)
-            or not isinstance(data.get("id"), str)
-            or not _ID.fullmatch(data["id"])
-            or (args.workspace is not None and data["id"] != args.workspace)
-        ):
-            raise PreferenceError(INVALID_WORKSPACE)
+        path, ident = _registered(box, args.project, args.workspace)
         updates = {
             name: getattr(args, name) == "on"
             for name in (
@@ -739,9 +904,7 @@ def cli(box, args):
             updates["startup_logo"] = args.startup_logo
         changed = bool(updates)
         value = (
-            set_preferences(path, data["id"], **updates)
-            if changed
-            else read(path, data["id"])
+            set_preferences(path, ident, **updates) if changed else read(path, ident)
         )
     except PreferenceError as error:
         raise box.BoxError(str(error)) from None

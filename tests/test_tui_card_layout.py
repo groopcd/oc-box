@@ -175,7 +175,7 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 table = app.query_one("#workspace-card")
                 self.assertFalse(inspector.collapsed)
                 self.assertGreater(inspector.region.x, table.region.x)
-                self.assertEqual(len(app.query_one("#workspaces").columns), 5)
+                self.assertEqual(len(app.query_one("#workspaces").columns), 6)
                 await pilot.resize_terminal(80, 24)
                 await pilot.pause()
                 self.assertTrue(inspector.collapsed)

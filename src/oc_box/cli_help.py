@@ -18,7 +18,7 @@ _COMMAND_GROUPS = (
             ("start", "Start or resume OpenCode (default)"),
             ("stop", "Stop a workspace container without removing it"),
             ("sync", "Archive workspace conversations to the host"),
-            ("reset", "Rebuild the container OS, then launch OpenCode"),
+            ("reset", "Plan or change an existing workspace; rebuild explicitly"),
             ("repair", "Repair the registered project directory identity"),
             ("purge", "Remove workspace resources"),
             (
@@ -64,6 +64,7 @@ _COMMAND_GROUPS = (
             ("upgrade", "Check for or install a launcher update"),
             ("--uninstall", "Review or remove the verified launcher installation"),
             ("completion", "Print the Bash completion script"),
+            ("addon", "Read or save a workspace add-on switch"),
         ),
     ),
 )
@@ -86,7 +87,28 @@ _OPTION_GROUPS = {
         ),
     ),
     "sync-resources": ("Container resource limits", _RESOURCE_KEYS),
-    "sync-mode": ("History source", ("persisted",)),
+    "reset-options": (
+        "Preview or explicitly rebuild",
+        ("reset_plan", "reset_recreate"),
+    ),
+    "reset-limits": ("Fixed limits (stopped, no rebuild)", (*_RESOURCE_KEYS, "swap")),
+    "reset-creation": (
+        "Creation settings (changes require --recreate)",
+        ("distro", "device", "podman_arg", "clear_devices", "clear_podman_args"),
+    ),
+    "reset-preferences": (
+        "Future-client preferences (no rebuild)",
+        ("host_drop", "host_clipboard", "host_clipboard_symlinks"),
+    ),
+    "reset-client": (
+        "Native client and launch choices (no rebuild)",
+        ("new", "resume", "model", "image_preview", "host_file_open", "no_vault"),
+    ),
+    "auto-limits": (
+        "Optional automatic resource ceilings",
+        ("auto_pids_max", "auto_cpus_max", "auto_memory_max", "auto_swap_max"),
+    ),
+    "sync-mode": ("History and guided repair", ("persisted", "repair_interrupted")),
     "native": (
         "Native terminal UI",
         (
@@ -106,6 +128,7 @@ _OPTION_GROUPS = {
         "Lifecycle logging",
         ("log_dir", "journald", "lifecycle_diagnostics", "verbose"),
     ),
+    "preparation": ("Preparation diagnostics", ("capture_preparation",)),
     "terminal": ("Terminal mode", ("maintenance",)),
     "private-home": ("Private home", ("repair_private_home",)),
     "status": ("Output", ("json", "table")),
@@ -125,12 +148,30 @@ _OPTION_GROUPS = {
     "help": ("Help", ("-h",)),
 }
 
-_LAUNCH_GROUPS = ("workspace", "session", "container", "native", "vault", "logging")
+_LAUNCH_GROUPS = (
+    "workspace",
+    "session",
+    "container",
+    "native",
+    "vault",
+    "logging",
+    "preparation",
+)
 _COMMAND_SCOPES = {
     "start": (*_LAUNCH_GROUPS, "runtime-guard"),
-    "reset": _LAUNCH_GROUPS,
+    "reset": (
+        "workspace",
+        "reset-options",
+        "reset-limits",
+        "auto-limits",
+        "reset-creation",
+        "reset-preferences",
+        "reset-client",
+        "logging",
+        "preparation",
+    ),
     "stop": ("workspace", "logging"),
-    "sync": ("workspace", "sync-mode", "sync-resources", "logging"),
+    "sync": ("workspace", "sync-mode", "sync-resources", "logging", "preparation"),
     "terminal": ("workspace", "terminal", "logging"),
     "repair": ("workspace", "private-home"),
     "purge": ("workspace", "purge"),
@@ -140,8 +181,6 @@ _COMMAND_SCOPES = {
     "list": (),
     "distros": (),
 }
-_SCOPE_OMISSIONS = {"reset": ("import_session",)}
-
 _WORKSPACE_NOTE = "With no workspace selector, use the current directory."
 _LOGGING_NOTE = "Logging options apply to this invocation only."
 _LAUNCH_REQUIREMENTS = "Run on the Linux host as a regular user with rootless Podman and native OpenCode installed."
@@ -154,10 +193,12 @@ _COMMAND_NOTES = {
         _LOGGING_NOTE,
     ),
     "reset": (
-        _LAUNCH_REQUIREMENTS,
         _WORKSPACE_NOTE,
-        "Rebuilding retains the project, private home, and session history.",
-        "Exit the owning client first. System packages installed in the old container must be recreated.",
+        "Without change options, reset still rebuilds and launches. Changed distro, device or Podman options require --recreate.",
+        "Rebuilding keeps the project, private home and sessions. Exit the owning client first; packages installed in the old OS are lost.",
+        "Fixed resource changes by themselves require a stopped container and a verified in-place update. They do not launch OpenCode.",
+        "Save automatic ceilings separately. Standalone host drop and clipboard options save future-client preferences without launching.",
+        "Session, model, vault, host file-open and image-preview options use the existing container unless you ask to rebuild.",
         _LOGGING_NOTE,
     ),
     "stop": (_WORKSPACE_NOTE, _LOGGING_NOTE),
@@ -209,7 +250,7 @@ _COMMAND_NOTES = {
 }
 _COMMAND_EXAMPLES = {
     "start": "oc-box start --project ~/devel/demo --new",
-    "reset": "oc-box reset --project ~/devel/demo --cpus 8",
+    "reset": "oc-box reset --plan --project ~/devel/demo --cpus 8",
     "stop": "oc-box stop --project ~/devel/demo",
     "sync": "oc-box sync --project ~/devel/demo",
     "terminal": "oc-box terminal --maintenance --project ~/devel/demo",
@@ -288,11 +329,10 @@ class LauncherParser(argparse.ArgumentParser):
             namespace.command = "start"
         return namespace, extras
 
-    def _actions_for(self, keys, omit=()):
+    def _actions_for(self, keys):
         return [
             action
             for key in keys
-            if key not in omit
             for action in self._actions
             if action.help is not argparse.SUPPRESS
             and (key == action.dest or key in action.option_strings)
@@ -328,9 +368,8 @@ class LauncherParser(argparse.ArgumentParser):
         return formatter.format_help()
 
     def _command_sections(self, command):
-        omit = _SCOPE_OMISSIONS.get(command, ())
         return [
-            (title, self._actions_for(keys, omit))
+            (title, self._actions_for(keys))
             for title, keys in (
                 _OPTION_GROUPS[name] for name in (*_COMMAND_SCOPES[command], "help")
             )

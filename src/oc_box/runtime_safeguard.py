@@ -45,6 +45,11 @@ _RELEASE = re.compile(r"2\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\Z")
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 PREFIX = "/opt/oc-box/runtime"
 SYSTEM_HELPER = ("/usr/bin/python3", "-I", "-S", "-B")
+_PASSIVE_MOUNT_PROBE = (
+    'for directory; do test -d "$directory" && test -r "$directory" '
+    '&& test -w "$directory" && /bin/ls -A "$directory" >/dev/null '
+    "|| exit 1; done"
+)
 _HOST_PROBE_PATH = "/usr/local/bin:/usr/bin:/bin"
 _MAX_BINARY = 512 * 1024 * 1024
 _ISSUE_URL = "https://github.com/groopcd/oc-box/issues/new"
@@ -90,11 +95,11 @@ def cli(box, arguments):
     if release_key(args.version) is None:
         parser.error("VERSION must be an exact stable 2.x.y release.")
     with startup_output.invocation(), lifecycle_output.invocation("runtime-check"):
-        preflight(box, args.version)
+        preflight(box, args.version, native_preflight.check_release)
     return 0
 
 
-def preflight(box, version, *, expected=None):
+def preflight(box, version, check, *, expected=None):
     with lifecycle_output.preparation(
         "native-preflight",
         quiet=True,
@@ -108,7 +113,7 @@ def preflight(box, version, *, expected=None):
                 if lifecycle_output.concise()
                 else contextlib.nullcontext()
             ):
-                digest = native_preflight.check(box, version)
+                digest = check(box, version)
                 if (
                     not isinstance(digest, str)
                     or not _HASH.fullmatch(digest)
@@ -208,7 +213,7 @@ def _candidate_digest(box, path, host, version, *, recheck):
                 report.update(outcome="refused", reason=previous.category)
             raise _preflight_error(box, version, previous.category, remembered=True)
         try:
-            return preflight(box, version, expected=host.digest)
+            return preflight(box, version, native_preflight.check, expected=host.digest)
         except box.BoxError as failure:
             exc = failure.__cause__
             if (
@@ -663,6 +668,7 @@ class Admission:
     transition: bool
     launching: bool = True
     engine_env: dict | None = None
+    require_current_start_token: bool = False
 
     def _engine_options(self):
         return {"env": self.engine_env} if self.engine_env is not None else {}
@@ -761,7 +767,7 @@ class Admission:
         box.atomic_json(self.path, updated, durable=True)
         data.update(updated)
 
-    def start(self, box, data):
+    def start(self, box, data, *, verify_transition=None):
         try:
             staged = entrypoint_migration.RETIRE in data
             saved = guarded_devices.paths(data)
@@ -794,7 +800,14 @@ class Admission:
                     ),
                 )
                 self._unchanged(box)
-                workspace_control.mark_uncertain(self.path)
+                if self.require_current_start_token:
+                    if not workspace_control.mark_uncertain_if_current(
+                        self.path, self.stop_token
+                    ):
+                        self._unchanged(box)
+                        raise box.BoxError("The guarded start token changed.")
+                else:
+                    workspace_control.mark_uncertain(self.path)
                 box.podman(
                     *prefix,
                     "start",
@@ -817,6 +830,8 @@ class Admission:
                     raise box.BoxError(
                         "Could not verify the staged replacement running; the original is retained."
                     )
+                if verify_transition is not None:
+                    verify_transition()
                 workspace_control.finish_transition(self.path)
                 self._unchanged(box)
             # A restored base image may not have Python before bootstrap.
@@ -833,9 +848,7 @@ class Admission:
                     self.record.container,
                     "/bin/sh",
                     "-c",
-                    'for directory; do test -d "$directory" && test -r "$directory" '
-                    '&& test -w "$directory" && /bin/ls -A "$directory" >/dev/null '
-                    "|| exit 1; done",
+                    _PASSIVE_MOUNT_PROBE,
                     "oc-box",
                     box.container_project(data),
                     data["home"],
@@ -1024,7 +1037,7 @@ def admit(
         raise box.BoxError(
             "The replacement OS needs baseline setup. Use owning 'oc-box start'."
         )
-    if command not in ("start", "web", "sync", "purge"):
+    if command not in ("start", "web", "sync"):
         raise box.BoxError(
             "This operation is unavailable on a runtime-guarded workspace. "
             "Use guarded start or sync with the admitted version, or back up the workspace."
@@ -1068,7 +1081,7 @@ def admit(
     try:
         saved = guarded_devices.paths(data)
         if saved:
-            if command == "purge" or getattr(args, "persisted", False):
+            if getattr(args, "persisted", False):
                 raise box.BoxError(
                     "This guarded operation requires a workspace without device mappings. "
                     "Keep the mappings; ordinary guarded startup and live history sync are separate."
@@ -1086,12 +1099,6 @@ def admit(
         )
     if previous is None and command != "start":
         raise box.BoxError("Use owning 'oc-box start --runtime-guard' to enroll.")
-    if command == "purge" and (not previous.ready or args.all or args.delete_sessions):
-        raise box.BoxError(
-            "Only plain history-preserving purge with the verified runtime is supported "
-            "by this path. To discard a stopped workspace without starting it, use "
-            "'oc-box purge --workspace WORKSPACE_ID --discard-guarded' and confirm."
-        )
     if retirement_env is None:
         retirement_env = (
             engine_env
@@ -1163,12 +1170,6 @@ def admit(
             raise box.BoxError(
                 "The prior container transition is uncertain. No native launch was admitted. "
                 "Inspect the stopped resources and preserve a backup; do not reset or downgrade to bypass the fence."
-                + (
-                    " To discard without startup, use 'oc-box purge --workspace "
-                    "WORKSPACE_ID --discard-guarded' and confirm."
-                    if command == "purge"
-                    else ""
-                )
             ) from None
         raise box.BoxError(str(exc)) from None
     if converting:

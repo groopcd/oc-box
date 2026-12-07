@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from oc_box import update_channels
 from tools import check_release
 
 
@@ -97,6 +98,43 @@ class ReleaseChannelTests(unittest.TestCase):
                 tag=tag,
                 release={**release, "prerelease": False},
             )
+
+    def test_publishing_requires_matching_public_updater_selection(self):
+        identity = {
+            "release_channel": "devel",
+            "tag": "v1.9.761.dev0",
+            "distribution_version": "1.9.761.dev0",
+        }
+        selected = {
+            "channel": "devel",
+            "tag": "v1.9.761.dev0",
+            "version": "1.9.761.dev0",
+        }
+        with patch.object(
+            update_channels, "available_releases", return_value={"devel": selected}
+        ):
+            check_release.require_listed(identity)
+        for stale in (
+            None,
+            {**selected, "version": "1.9.725.dev0", "tag": "v1.9.725.dev0"},
+        ):
+            with (
+                self.subTest(stale=stale),
+                patch.object(
+                    update_channels, "available_releases", return_value={"devel": stale}
+                ),
+                self.assertRaisesRegex(ValueError, "PyPI publication is withheld"),
+            ):
+                check_release.require_listed(identity)
+        with (
+            patch.object(
+                update_channels,
+                "available_releases",
+                side_effect=update_channels.ChannelError("unavailable"),
+            ),
+            self.assertRaisesRegex(ValueError, "PyPI publication is withheld"),
+        ):
+            check_release.require_listed(identity)
 
     def test_build_only_allows_feature_branch_without_release_or_lineage(self):
         self.git("checkout", "-b", "feature/package-work")

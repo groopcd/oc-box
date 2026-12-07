@@ -206,6 +206,56 @@ class SessionSyncTests(unittest.TestCase):
             else:
                 self.assertIn("verification did not finish", errors.getvalue())
 
+    def test_manual_source_state_refusal_requires_inspection_in_both_output_modes(self):
+        release = "2.4.2"
+        data = {**self.data, "ready": True, "opencode_version": release}
+        binding = SimpleNamespace(
+            container="a" * 64, start_requested=True, start_verified=True
+        )
+        args = SimpleNamespace(
+            command="sync", _opencode_release=release, import_session=None
+        )
+        for reason in ("project-state", "migration-state", "push-state"):
+            for verbose in (False, True):
+                error = workspace_service.HistorySource(box, data).fail(reason)
+                with (
+                    self.subTest(reason=reason, diagnostic=verbose),
+                    lifecycle_output.invocation(
+                        "sync", self.root / "state", verbose=verbose
+                    ),
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                    patch.dict(
+                        os.environ,
+                        {"OC_BOX_STATE_HOME": str(self.root / "state")},
+                        clear=True,
+                    ),
+                    patch.object(box, "check_private_output"),
+                    patch.object(
+                        box, "loading_stage", return_value=contextlib.nullcontext()
+                    ),
+                    patch.object(
+                        box, "_capture_quiet_sync_binding", return_value=binding
+                    ),
+                    patch.object(box, "start_container"),
+                    patch.object(box, "prepare_runtime"),
+                    patch.object(box, "_verify_quiet_sync_source"),
+                    patch.object(box, "_stop_quiet_sync_source") as stop,
+                    patch.object(
+                        workspace_service, "history_source", side_effect=error
+                    ),
+                    patch.object(box, "sync_sessions") as sync,
+                    self.assertRaises(box.BoxError) as raised,
+                ):
+                    box.launch_environment(self.path, data, args)
+                stop.assert_called_once_with({**data, "container": binding.container})
+                sync.assert_not_called()
+                self.assertIs(raised.exception, error)
+                self.assertTrue(error.history_outcome_reported)
+                (line,) = stderr.getvalue().splitlines()
+                self.assertIn(f"private history source refused ({reason})", line)
+                self.assertIn("Inspect the native state before retrying.", line)
+                self.assertNotIn("'oc-box sync", line)
+
     def test_concise_outcome_waits_for_native_verification_source_and_final_stop(self):
         cases = {
             "live": ("start", "History synced.", None),
@@ -229,6 +279,11 @@ class SessionSyncTests(unittest.TestCase):
                 "sync",
                 "History not synced: some sessions were still unsettled.",
                 box.HistoryPending,
+            ),
+            "pending-stop": (
+                "sync",
+                "History sync cleanup could not be verified.",
+                box.BoxError,
             ),
             "unverified": (
                 "sync",
@@ -263,7 +318,15 @@ class SessionSyncTests(unittest.TestCase):
         }
         matrix = [(case, False) for case in cases] + [
             (case, True)
-            for case in ("live-omissions", "owner-close", "owner-exit", "final-stop")
+            for case in (
+                "live-omissions",
+                "partial",
+                "unsettled",
+                "pending-stop",
+                "owner-close",
+                "owner-exit",
+                "final-stop",
+            )
         ]
         legacy_success = "Session history synced to your normal host OpenCode database."
         for case, verbose in matrix:
@@ -282,7 +345,7 @@ class SessionSyncTests(unittest.TestCase):
                 omitted = case.endswith("-omissions")
                 pending = self.session("ses_pending_private")
                 infos = [] if case == "empty" else [good]
-                if case == "partial":
+                if case in ("partial", "pending-stop"):
                     infos.insert(0, pending)
                 elif case == "unsettled":
                     infos = [pending]
@@ -307,7 +370,9 @@ class SessionSyncTests(unittest.TestCase):
 
                 def export(_data, ident):
                     if ident == pending["id"]:
-                        raise box.HistoryPending("private-pending-error")
+                        error = box.HistoryPending("private-pending-error")
+                        error.history_pending_reason = "assistant-tail"
+                        raise error
                     result = {"info": copy.deepcopy(good), "messages": []}
                     if omitted:
                         result[v2.INTERRUPTED] = {"assistant": 2}
@@ -336,9 +401,10 @@ class SessionSyncTests(unittest.TestCase):
                     self.assertIsNone(workspace_service.live_connection())
                     self.assertFalse(stdout.getvalue().startswith("History synced."))
                     self.assertNotIn(legacy_success, stdout.getvalue())
+                    self.assertNotIn("Pending reasons:", stderr.getvalue())
                     if not verbose:
                         self.assertEqual(stderr.getvalue(), "")
-                    if case == "final-stop":
+                    if case in ("final-stop", "pending-stop"):
                         raise box.BoxError("private-stop-error")
 
                 def record(event, **details):
@@ -389,8 +455,12 @@ class SessionSyncTests(unittest.TestCase):
                             getattr(
                                 raised.exception, "history_outcome_reported", False
                             ),
-                            not verbose,
+                            not verbose or case in ("partial", "unsettled"),
                         )
+                        if case == "pending-stop":
+                            self.assertEqual(
+                                str(raised.exception), "private-stop-error"
+                            )
                 if verbose:
                     self.assertIn("oc-box: History sync summary:", stdout.getvalue())
                     self.assertEqual(
@@ -399,6 +469,20 @@ class SessionSyncTests(unittest.TestCase):
                     )
                     if omitted:
                         self.assertIn("omits from its export", stdout.getvalue())
+                    if case in ("partial", "unsettled"):
+                        self.assertIn(
+                            "Pending reasons: unfinished assistant message "
+                            "at the end of the session: 1.",
+                            stderr.getvalue(),
+                        )
+                        self.assertNotIn(pending["id"], stderr.getvalue())
+                    elif case == "pending-stop":
+                        self.assertIn(
+                            "Inspect the workspace before retrying with 'oc-box sync'.",
+                            stderr.getvalue(),
+                        )
+                        self.assertNotIn("Retry with 'oc-box sync'", stderr.getvalue())
+                        self.assertNotIn("Pending reasons:", stderr.getvalue())
                 else:
                     lines = [
                         line
@@ -409,6 +493,17 @@ class SessionSyncTests(unittest.TestCase):
                     self.assertTrue(lines[0].startswith(message), lines)
                     self.assertNotIn("private-", lines[0])
                     self.assertNotIn("Interrupted work may be incomplete", lines[0])
+                if case in ("partial", "unsettled"):
+                    self.assertEqual(stderr.getvalue().count(message), 1)
+                    self.assertIn("pending: 1.", stderr.getvalue())
+                    self.assertIn(
+                        "Sync does not settle unfinished work.", stderr.getvalue()
+                    )
+                    self.assertNotIn("Retry with 'oc-box sync'", stderr.getvalue())
+                    self.assertNotIn("private-pending-error", stderr.getvalue())
+                    self.assertEqual(
+                        "--lifecycle-diagnostics" in stderr.getvalue(), not verbose
+                    )
                 self.assertEqual(
                     events[-3:], ["lease closed", "final stop", "history.result"]
                 )
@@ -1252,6 +1347,22 @@ class SessionSyncTests(unittest.TestCase):
             self.assertEqual(v2.fixed_message(result.stderr), marker)
             self.assertNotIn("Traceback", result.stderr)
 
+    def test_pending_reason_is_closed_and_paired_with_the_latest_fixed_error(self):
+        fixed = v2.MARKER + v2.UNSETTLED + "\n"
+        detail = v2.PENDING_REASON_MARKER + "assistant-tail\n"
+        changed = v2.MARKER + v2.CHANGED + "\n"
+        self.assertEqual(v2.pending_reason(fixed + detail), "assistant-tail")
+        self.assertEqual(v2.pending_reason(fixed + detail + changed), "source-changed")
+        for stderr in (
+            fixed,
+            detail,
+            fixed + v2.PENDING_REASON_MARKER + "private-native-text",
+            fixed + "other diagnostic\n" + detail,
+            detail + fixed,
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(v2.pending_reason(stderr), "unavailable")
+
     def test_history_failures_show_fixed_reasons_never_private_output(self):
         def failed(stderr, code=1):
             return subprocess.CompletedProcess([], code, "", stderr)
@@ -1631,10 +1742,11 @@ class SessionSyncTests(unittest.TestCase):
     def test_quiet_24_manual_sync_pins_proven_stopped_source_and_verifies_final_stop(
         self,
     ):
-        data = {**self.data, "ready": True, "opencode_version": "2.4.1"}
+        release = "2.4.2"
+        data = {**self.data, "ready": True, "opencode_version": release}
         box.atomic_json(self.path, data)
         args = SimpleNamespace(
-            command="sync", _opencode_release="2.4.1", import_session=None
+            command="sync", _opencode_release=release, import_session=None
         )
         ident = "a" * 64
         stopped = {

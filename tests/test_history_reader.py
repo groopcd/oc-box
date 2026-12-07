@@ -1064,6 +1064,62 @@ class SystemConfigGuardTests(unittest.TestCase):
 
 
 class EnvironmentTests(unittest.TestCase):
+    def test_guarded_purge_does_not_authorize_new_database_with_legacy_auth(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            data_home = Path(temporary)
+            native = data_home / "opencode"
+            native.mkdir()
+            candidate = native / "missing.db"
+            # A dangling symlink must also be treated as potential legacy auth.
+            legacy = native / "auth.json"
+            legacy.symlink_to(data_home / "never-read")
+            box = fake_box()
+            box.run.side_effect = [
+                SimpleNamespace(stdout="2.4.1\n"),
+                SimpleNamespace(stdout=str(candidate) + "\n"),
+            ]
+            with (
+                patch.object(reader, "_check_system_config"),
+                patch.object(reader, "_check_24_host_service"),
+                patch.object(reader, "_check_24_blobs"),
+                self.assertRaisesRegex(BoxError, "host-legacy-auth"),
+            ):
+                reader.assert_host_safe(
+                    box,
+                    None,
+                    {**DATA, "opencode_version": "2.4.1"},
+                    {"XDG_DATA_HOME": str(data_home)},
+                    lambda: 5,
+                    purge_destination=True,
+                )
+            self.assertTrue(legacy.is_symlink())
+            self.assertFalse(candidate.exists())
+
+    def test_guarded_purge_requires_completed_legacy_auth_migration_evidence(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
+            connection.execute(
+                "CREATE TABLE migration(id TEXT PRIMARY KEY, time_completed)"
+            )
+            identity = "20260805200742_import_legacy_credentials"
+            for value, completed in (
+                (None, False),
+                ("old", False),
+                (0, False),
+                (10, True),
+            ):
+                with self.subTest(completed=value):
+                    connection.execute("DELETE FROM migration")
+                    if value is not None:
+                        connection.execute(
+                            "INSERT INTO migration VALUES(?, ?)", (identity, value)
+                        )
+                    if completed:
+                        reader._require_completed_legacy_auth_import(connection)
+                    else:
+                        with self.assertRaisesRegex(reader.Refusal, "host-legacy-auth"):
+                            reader._require_completed_legacy_auth_import(connection)
+
     def setUp(self):
         system = patch.object(reader, "_check_system_config")
         system.start()

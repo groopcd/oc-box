@@ -5,6 +5,7 @@ memory/pipes; a fresh --stdio server never elects or modifies a shared service.
 """
 
 import base64
+import builtins
 import contextlib
 import hashlib
 from http.client import HTTPConnection
@@ -84,6 +85,25 @@ INVENTORY = "Invalid OpenCode 2.x session inventory."
 INVENTORY_ENTRY = "Invalid OpenCode 2.x session inventory entry."
 INVENTORY_INCONSISTENT = "Inconsistent OpenCode 2.x session inventory."
 INVENTORY_CURSOR = "Invalid OpenCode 2.x session inventory cursor."
+PURGE_HOME_SCOPE = (
+    "Guarded purge requires exactly one verified native history store in the private home; "
+    "preserve any other or unverified history separately."
+)
+PURGE_PROJECT_SCOPE = "Guarded purge found native history outside the workspace project; preserve it separately."
+PURGE_INVENTORY = "Guarded purge could not verify a complete native history inventory."
+PURGE_REVERT = (
+    "Guarded purge found a staged native revert; resolve it in OpenCode before purging."
+)
+PURGE_METADATA_SCHEMA = "Guarded purge found unsupported session metadata."
+PURGE_METADATA_LIMIT = "Guarded purge session metadata exceeds the verification limits."
+PURGE_METADATA_PROJECTION = "Guarded purge found persisted session metadata missing or different in the native projection."
+PURGE_METADATA_CHANGED = "Guarded purge session metadata changed during verification."
+PURGE_TRANSCRIPT_SCHEMA = (
+    "Guarded purge found an unsupported stored transcript or part layout."
+)
+PURGE_TRANSCRIPT_LIMIT = "Guarded purge transcript exceeds the verification limits."
+PURGE_TRANSCRIPT_PROJECTION = "Guarded purge found persisted transcript data missing or different in the native projection."
+PURGE_TRANSCRIPT_CHANGED = "Guarded purge transcript changed during verification."
 HISTORY = "Invalid OpenCode 2.x projected history."
 HISTORY_MESSAGE = "Invalid OpenCode 2.x projected message."
 HISTORY_INCONSISTENT = "Inconsistent OpenCode 2.x projected history."
@@ -109,6 +129,18 @@ FIXED_MESSAGES = frozenset(
         INVENTORY_ENTRY,
         INVENTORY_INCONSISTENT,
         INVENTORY_CURSOR,
+        PURGE_HOME_SCOPE,
+        PURGE_PROJECT_SCOPE,
+        PURGE_INVENTORY,
+        PURGE_REVERT,
+        PURGE_METADATA_SCHEMA,
+        PURGE_METADATA_LIMIT,
+        PURGE_METADATA_PROJECTION,
+        PURGE_METADATA_CHANGED,
+        PURGE_TRANSCRIPT_SCHEMA,
+        PURGE_TRANSCRIPT_LIMIT,
+        PURGE_TRANSCRIPT_PROJECTION,
+        PURGE_TRANSCRIPT_CHANGED,
         HISTORY,
         HISTORY_MESSAGE,
         HISTORY_INCONSISTENT,
@@ -125,6 +157,18 @@ FIXED_MESSAGES = frozenset(
 PENDING_MESSAGES = frozenset((UNSETTLED, CHANGED))
 INTERRUPTED = "ocBoxInterrupted"
 MARKER = "oc-box-fixed: "
+PENDING_REASON_MARKER = "oc-box-history-pending: "
+UNSETTLED_REASONS = {
+    "assistant-tail": "unfinished assistant message at the end of the session",
+    "running-shell": "direct shell still marked running",
+    "running-compaction": "compaction still marked running",
+    "active-session": "session still active with unfinished assistant history",
+}
+PENDING_REASONS = {
+    **UNSETTLED_REASONS,
+    "source-changed": "source changed during export",
+    "unavailable": "reason unavailable",
+}
 
 
 class FixedError(ValueError):
@@ -135,12 +179,40 @@ class FixedError(ValueError):
         super().__init__(message)
 
 
+class UnsettledExport(FixedError):
+    """Keep the original fixed refusal and an allowlisted diagnostic reason."""
+
+    def __init__(self, reason):
+        assert reason in UNSETTLED_REASONS
+        super().__init__(UNSETTLED)
+        self.reason = reason
+
+
 def fixed_message(stderr):
     """Return the whitelisted explanation from a failed bridge, else None."""
     for line in reversed((stderr or "").splitlines()):
         if line.startswith(MARKER) and line[len(MARKER) :] in FIXED_MESSAGES:
             return line[len(MARKER) :]
     return None
+
+
+def pending_reason(stderr):
+    """Read an allowlisted detail paired with the latest fixed refusal."""
+    lines = (stderr or "").splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if not line.startswith(MARKER) or line[len(MARKER) :] not in FIXED_MESSAGES:
+            continue
+        if line == MARKER + CHANGED:
+            return "source-changed"
+        if line == MARKER + UNSETTLED and index + 1 < len(lines):
+            detail = lines[index + 1]
+            if detail.startswith(PENDING_REASON_MARKER):
+                reason = detail[len(PENDING_REASON_MARKER) :]
+                if reason in UNSETTLED_REASONS:
+                    return reason
+        break
+    return "unavailable"
 
 
 def _deadline_timeout(deadline, maximum=60):
@@ -150,7 +222,9 @@ def _deadline_timeout(deadline, maximum=60):
     return min(maximum, remaining)
 
 
-def _deadline_http(parsed, method, path, data, headers, deadline, *, max_body=None):
+def _deadline_http(
+    parsed, method, path, data, headers, deadline, *, max_body=None, decode=None
+):
     """Public HTTPConnection socket access keeps every I/O within one budget."""
     connection = HTTPConnection(
         parsed.hostname, parsed.port, timeout=_deadline_timeout(deadline)
@@ -202,7 +276,7 @@ def _deadline_http(parsed, method, path, data, headers, deadline, *, max_body=No
             if max_body is not None:
                 if headers.get_all("Content-Length") != [str(len(body))]:
                     raise FixedError(READINESS)
-                value = named_native_json(body)
+                value = (decode or named_native_json)(body)
             else:
                 value = json.loads(body) if body else None
             _deadline_timeout(deadline)
@@ -276,15 +350,29 @@ def endpoint_request(endpoint, *, no_redirect=False):
         handlers.append(_NoHistoryRedirect())
     opener = build_opener(*handlers)
 
-    def request(method, path, data=None, *, deadline=None, max_body=None, raw=False):
+    def request(
+        method, path, data=None, *, deadline=None, max_body=None, raw=False, decode=None
+    ):
         headers = {"Authorization": auth, "Content-Type": "application/json"}
         encoded = json.dumps(data).encode() if data is not None else None
-        if raw and (deadline is not None or max_body is not None):
+        if (
+            raw
+            and (deadline is not None or max_body is not None)
+            or decode is not None
+            and (deadline is None or max_body is None)
+        ):
             raise FixedError(READINESS)
         if deadline is not None:
             if max_body is not None:
                 return _deadline_http(
-                    parsed, method, path, encoded, headers, deadline, max_body=max_body
+                    parsed,
+                    method,
+                    path,
+                    encoded,
+                    headers,
+                    deadline,
+                    max_body=max_body,
+                    **({"decode": decode} if decode is not None else {}),
                 )
             return _deadline_http(parsed, method, path, encoded, headers, deadline)
         if max_body is not None:
@@ -471,13 +559,13 @@ def checked_export(request, ident, *, export_request=None):
                 raise FixedError(HISTORY_MESSAGE)
             if message["id"] in identities:
                 raise FixedError(HISTORY_INCONSISTENT)
-            if message.get("type") in ("shell", "compaction") and (
-                message.get("status") == "running"
-            ):
-                raise FixedError(UNSETTLED)
+            kind = message.get("type")
+            if kind in ("shell", "compaction") and message.get("status") == "running":
+                raise UnsettledExport(
+                    "running-shell" if kind == "shell" else "running-compaction"
+                )
             trailing_unfinished = (
-                message.get("type") == "assistant"
-                and message.get("time", {}).get("completed") is None
+                kind == "assistant" and message.get("time", {}).get("completed") is None
             )
             identities.add(message["id"])
             if trailing_unfinished:
@@ -493,7 +581,7 @@ def checked_export(request, ident, *, export_request=None):
             raise FixedError(HISTORY_CURSOR)
         cursors.add(cursor)
     if trailing_unfinished:
-        raise FixedError(UNSETTLED)
+        raise UnsettledExport("assistant-tail")
     response = (request if export_request is None else export_request)(
         "GET", "/api/experimental/session/" + quote(ident, safe="") + "/export"
     )
@@ -508,7 +596,7 @@ def checked_export(request, ident, *, export_request=None):
         if not isinstance(activity, dict) or not isinstance(activity.get("data"), dict):
             raise FixedError(ACTIVITY)
         if ident in activity["data"]:
-            raise FixedError(UNSETTLED)
+            raise UnsettledExport("active-session")
         exported = {**exported, INTERRUPTED: {"assistant": omitted}}
     return exported
 
@@ -606,7 +694,10 @@ def server(
                     raise HistorySourceError("identity") from None
             else:
                 address = json.loads(line)["url"]
-            request = endpoint_request({"url": address, "password": password})
+            request = endpoint_request(
+                {"url": address, "password": password},
+                **({"no_redirect": True} if exact_history_source else {}),
+            )
             request.alive = lambda: child.poll() is None
             # Private within this worker; never trust a requested or
             # independently discovered process as the child just launched.
@@ -765,7 +856,24 @@ def refresh_credentials(binary, entries):
                 )
 
 
-HISTORY_SOURCE_24 = frozenset(("2.4.0", "2.4.1"))
+# Ordinary serial admission does not widen either guarded profile.
+HISTORY_SOURCE_SCRATCH_RELEASES = frozenset(("2.4.0", "2.4.1"))
+HISTORY_SOURCE_PURGE_RELEASES = frozenset(("2.4.0", "2.4.1"))
+HISTORY_SOURCE_24 = frozenset(("2.4.0", "2.4.1", "2.4.2"))
+PURGE_INVENTORY_SCOPE = "oc-box.private-home-v2/3"
+PURGE_INVENTORY_LIMIT = 10000
+_PURGE_METADATA_ROW_BYTES = 64 * 1024
+_PURGE_METADATA_TOTAL_BYTES = 8 * 1024 * 1024
+_PURGE_METADATA_NODES = 8192
+_PURGE_METADATA_DEPTH = 32
+_PURGE_SAFE_INTEGER = (1 << 53) - 1
+_PURGE_EXPORT_BODY_BYTES = 64 * 1024 * 1024
+_PURGE_TRANSCRIPT_ROW_BYTES = 64 * 1024
+_PURGE_TRANSCRIPT_BYTES = 16 * 1024 * 1024
+_PURGE_TRANSCRIPT_MESSAGES = 10000
+_PURGE_TRANSCRIPT_PARTS = 20000
+_PURGE_HOME_ENTRY_LIMIT = 100000
+_PURGE_HOME_LINK_BYTES = 16 * 1024 * 1024
 HISTORY_SOURCE_SUPPORTED = HISTORY_SOURCE_24 | {"2.3.0"}
 HISTORY_SOURCE_MAX_PAYLOAD = 131072
 HISTORY_SOURCE_MARKER = "oc-box-history-source: "
@@ -801,6 +909,9 @@ HISTORY_SOURCE_ERRORS = frozenset(
         "execution-present",
         "execution-schema",
         "video-state",
+        "push-state",
+        "project-state",
+        "migration-state",
         "machine-schema",
         "machine-state",
         "blob-state",
@@ -831,6 +942,273 @@ def _source_stat_identity(info):
     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink)
 
 
+def _purge_home_scope(home, deadline, *, retained=None):
+    """Prove scope for stock on-disk native stores, not arbitrary backup files."""
+    home = os.fspath(home)
+    if (
+        not home.startswith("/")
+        or home == "/"
+        or home.startswith("//")
+        or os.path.normpath(home) != home
+    ):
+        raise FixedError(PURGE_HOME_SCOPE)
+    canonical = (".local", "share", "opencode", "oc-box-v2.db")
+    allowed = {
+        canonical,
+        canonical[:-1] + ("oc-box-v2.db-wal",),
+        canonical[:-1] + ("oc-box-v2.db-shm",),
+    }
+    legacy_kinds = ("session", "message", "part")
+    legacy = {("storage", kind) for kind in legacy_kinds}
+    entries, links = {(): (True, None)}, []
+    count = link_bytes = 0
+    observation = None
+    project_seen = False
+
+    def mount_id(fd):
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+            for line in info:
+                if line.startswith("mnt_id:\t"):
+                    return int(line.partition("\t")[2])
+        raise FixedError(PURGE_HOME_SCOPE)
+
+    def stamp(info):
+        return _source_stat_identity(info), info.st_size, info.st_ctime_ns
+
+    flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+
+    def open_home():
+        # O_NOFOLLOW on the final leaf alone would still follow an ancestor.
+        fd = os.open("/", flags | os.O_DIRECTORY)
+        try:
+            for name in home.strip("/").split("/"):
+                next_fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+            return os.open(".", directory, dir_fd=fd)
+        finally:
+            os.close(fd)
+
+    def walk(fd, parts, mount):
+        nonlocal count, link_bytes, project_seen
+        before = stamp(os.fstat(fd))
+        if len(parts) > 64 or mount_id(fd) != mount:
+            raise FixedError(PURGE_HOME_SCOPE)
+        with os.scandir(fd) as children:
+            for entry in children:
+                count += 1
+                _deadline_timeout(deadline)
+                if count > _PURGE_HOME_ENTRY_LIMIT:
+                    raise FixedError(PURGE_HOME_SCOPE)
+                name = entry.name
+                location = (*parts, name)
+                # V1 also used per-session JSON under storage/. A separately
+                # named SQLite store is possible via OPENCODE_DB or XDG. Never
+                # open it as a database or follow aliases to look for history.
+                if location[-2:] in legacy or (
+                    location not in allowed
+                    and re.search(
+                        r"\.(?:db|sqlite3?)(?:-(?:wal|shm|journal))?$", name, re.I
+                    )
+                ):
+                    raise FixedError(PURGE_HOME_SCOPE)
+                child = os.open(name, flags, dir_fd=fd)
+                try:
+                    info = os.fstat(child)
+                    if location == project:
+                        if (
+                            project_seen
+                            or not stat.S_ISDIR(info.st_mode)
+                            or (mount_id(child), info.st_dev, info.st_ino)
+                            != observation[1]
+                        ):
+                            raise FixedError(PURGE_HOME_SCOPE)
+                        project_seen = True
+                        continue
+                    if (
+                        mount_id(child) != mount
+                        or (location in allowed and not stat.S_ISREG(info.st_mode))
+                        or (
+                            len(location) < len(canonical)
+                            and location == canonical[: len(location)]
+                            and not stat.S_ISDIR(info.st_mode)
+                        )
+                    ):
+                        raise FixedError(PURGE_HOME_SCOPE)
+                    if stat.S_ISDIR(info.st_mode):
+                        entries[location] = (True, None)
+                        readable = os.open(".", directory, dir_fd=child)
+                        try:
+                            walk(readable, location, mount)
+                        finally:
+                            os.close(readable)
+                    elif stat.S_ISLNK(info.st_mode):
+                        # Linux readlinkat with an empty name reads this pinned
+                        # symlink, not its target or a substituted directory entry.
+                        target = os.readlink("", dir_fd=child)
+                        size = len(os.fsencode(target))
+                        link_bytes += size
+                        if not 0 < size <= 4096 or link_bytes > _PURGE_HOME_LINK_BYTES:
+                            raise FixedError(PURGE_HOME_SCOPE)
+                        entries[location] = (False, target)
+                        links.append(location)
+                    elif stat.S_ISREG(info.st_mode):
+                        entries[location] = (False, None)
+                        # The filename is not authority: SQLite accepts
+                        # extensionless paths. Inspect only signature bytes.
+                        if location not in allowed and info.st_size >= 8:
+                            with open(
+                                f"/proc/self/fd/{child}", "rb", buffering=0
+                            ) as stream:
+                                header = stream.read(16)
+                            if (
+                                header.startswith(b"SQLite format 3\x00")
+                                or header[:4]
+                                in (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
+                                or header[:8] == b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+                            ):
+                                raise FixedError(PURGE_HOME_SCOPE)
+                    if stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) != stamp(
+                        info
+                    ):
+                        raise FixedError(PURGE_HOME_SCOPE)
+                finally:
+                    os.close(child)
+        if stamp(os.fstat(fd)) != before:
+            raise FixedError(PURGE_HOME_SCOPE)
+
+    def resolve(location):
+        # Resolve against the audited physical tree, not the live filesystem.
+        # No pathname selected by a symlink is ever opened or stat'ed.
+        parent, pending, hops, steps = location[:-1], [location[-1]], 0, 0
+        while pending:
+            _deadline_timeout(deadline)
+            steps += 1
+            if steps > 4096:
+                raise FixedError(PURGE_HOME_SCOPE)
+            name = pending.pop()
+            if name in ("", "."):
+                continue
+            if name == "..":
+                if not parent:
+                    raise FixedError(PURGE_HOME_SCOPE)
+                parent = parent[:-1]
+                continue
+            candidate = parent + (name,)
+            entry = entries.get(candidate)
+            if entry is None:
+                raise FixedError(PURGE_HOME_SCOPE)
+            is_directory, target = entry
+            if target is None:
+                if pending and not is_directory:
+                    raise FixedError(PURGE_HOME_SCOPE)
+                parent = candidate
+                continue
+            hops += 1
+            if hops > 40:
+                raise FixedError(PURGE_HOME_SCOPE)
+            if target.startswith("/"):
+                if target != home and not target.startswith(home + "/"):
+                    raise FixedError(PURGE_HOME_SCOPE)
+                parent, target = (), target[len(home) :]
+            pending.extend(reversed(target.split("/")))
+        return parent
+
+    try:
+        project, check = (
+            _purge_projection()["_retained_project"](home, *retained)
+            if retained is not None
+            else (None, None)
+        )
+        fd = open_home()
+        try:
+            original, mount = stamp(os.fstat(fd)), mount_id(fd)
+            if check is not None:
+                observation = check(os.fstat(fd), mount)
+            walk(fd, (), mount)
+            if check is not None and (
+                not project_seen or check(os.fstat(fd), mount) != observation
+            ):
+                raise FixedError(PURGE_HOME_SCOPE)
+            for location in links:
+                target = resolve(location)
+                # A physically innocent directory can be a legacy V1 store
+                # via an in-home alias named storage.
+                if location[-1] == "storage" and any(
+                    target + (kind,) in entries for kind in legacy_kinds
+                ):
+                    raise FixedError(PURGE_HOME_SCOPE)
+            current = open_home()
+            try:
+                if stamp(os.fstat(fd)) != original or (
+                    stamp(os.fstat(current)),
+                    mount_id(current),
+                ) != (original, mount):
+                    raise FixedError(PURGE_HOME_SCOPE)
+            finally:
+                os.close(current)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise FixedError(PURGE_HOME_SCOPE) from None
+
+
+def _purge_decode_json(raw):
+    return _purge_projection()["_purge_decode_json"](raw)
+
+
+def _purge_metadata_signature(value):
+    return _purge_projection()["_purge_metadata_signature"](value)
+
+
+def _purge_native_metadata(info):
+    return _purge_projection()["_purge_native_metadata"](info)
+
+
+def _purge_projection():
+    # Only the guarded invocation supplies this shipped source. An imported
+    # host bridge can read the same installed resource; no input-frame code.
+    source = globals().get("_guarded_purge_projection_source")
+    if source is None:
+        source = (
+            Path(__file__).with_name("purge_projection.py").read_text(encoding="utf-8")
+        )
+    scope = dict(globals())
+    builtins.exec(compile(source, "<oc-box purge projection>", "exec"), scope)
+    return scope
+
+
+def _purge_transcript_signature(session, messages):
+    return _purge_projection()["transcript_signature"](session, messages)
+
+
+def _purge_store_transcripts(connection, inventory, *, selected=None):
+    return _purge_projection()["store_transcripts"](
+        connection, inventory, selected=selected
+    )
+
+
+def _purge_store_inventory(connection, directory):
+    return _purge_projection()["_purge_store_inventory"](connection, directory)
+
+
+def _purge_no_native_revert(info):
+    return _purge_projection()["_purge_no_native_revert"](info)
+
+
+def _purge_session_inventory(request, directory, expected, deadline, *, transcripts):
+    return _purge_projection()["session_inventory"](
+        request, directory, expected, deadline, transcripts=transcripts
+    )
+
+
+def _purge_checked_export(request, ident, expected, deadline, *, transcript):
+    return _purge_projection()["checked_export"](
+        request, ident, expected, deadline, transcript=transcript
+    )
+
+
 def _history_source_24_paths(guards, database, deadline):
     """Check the audited blob root before following any SQLite sidecar path."""
     guards["_check_24_blobs"](database.parent, deadline)
@@ -855,32 +1233,16 @@ def _history_source_24_paths(guards, database, deadline):
 _SOURCE_ABSENT = object()
 
 
-def _history_source_24_queue_known(connection):
-    # Only the audited persisted user/queue envelope can opt out to legacy
-    # sync. Refuse orphaned, unknown, oversized, or malformed rows instead.
-    # Validate in SQLite without returning or logging any payload.
-    if connection.execute(
-        "SELECT 1 FROM session_inbox AS i LEFT JOIN session_v2 AS s "
-        "ON s.id=i.session_id WHERE s.id IS NULL "
-        "OR i.type != 'user' OR i.delivery != 'queue' "
-        "OR typeof(i.id) != 'text' OR typeof(i.session_id) != 'text' "
-        "OR substr(i.id,1,3) != 'msg' OR length(i.id) NOT BETWEEN 4 AND 256 "
-        "OR i.id GLOB '*[^A-Za-z0-9_-]*' "
-        "OR substr(i.session_id,1,3) != 'ses' "
-        "OR length(i.session_id) NOT BETWEEN 4 AND 256 "
-        "OR i.session_id GLOB '*[^A-Za-z0-9_-]*' "
-        "OR typeof(i.enqueued_seq) != 'integer' OR i.enqueued_seq < 0 "
-        "OR typeof(i.time_created) != 'integer' OR i.time_created < 0 "
-        "OR CASE WHEN typeof(i.payload) = 'text' "
-        "AND length(CAST(i.payload AS BLOB)) <= 1048576 AND json_valid(i.payload) "
-        "THEN json_type(i.payload,'$.text') IS NOT 'text' "
-        "OR (SELECT count(*) FROM json_each(i.payload)) != 1 ELSE 1 END LIMIT 1"
-    ).fetchone():
-        raise HistorySourceError("queue-metadata")
-
-
 def history_source_database(
-    guards, database, *, deadline=None, version="2.3.0", expected=None, preflight=False
+    guards,
+    database,
+    *,
+    deadline=None,
+    version="2.3.0",
+    expected=None,
+    preflight=False,
+    purge_inventory=None,
+    project=None,
 ):
     """Read execution metadata only; never initialize, migrate or edit a store.
 
@@ -1037,6 +1399,11 @@ def history_source_database(
                     "time_busy": "INTEGER",
                     "time_idle": "INTEGER",
                     **({"resume_attempts": "INTEGER"} if exact else {}),
+                    **(
+                        {"directory": "TEXT", "revert": "TEXT"}
+                        if purge_inventory is not None
+                        else {}
+                    ),
                 },
                 "id",
             )
@@ -1060,6 +1427,10 @@ def history_source_database(
                 # This validates all known jobs, and refuses unknown kinds,
                 # malformed recovery metadata and legacy jobs outright.
                 guards["_check_jobs"](connection, deadline)
+                if version == "2.4.2":
+                    refusal = guards["_history_source_242_refusal"](connection, project)
+                    if refusal is not None:
+                        raise HistorySourceError(refusal)
             jobs = connection.execute('SELECT 1 FROM "job" LIMIT 1').fetchone() or (
                 connection.execute(
                     "SELECT 1 FROM kv WHERE key LIKE 'job.background/%' LIMIT 1"
@@ -1081,8 +1452,12 @@ def history_source_database(
                 if exact or not jobs
                 else None
             )
-            if exact and queued:
-                _history_source_24_queue_known(connection)
+            if (
+                exact
+                and queued
+                and not guards["_history_source_24_queue_known"](connection)
+            ):
+                raise HistorySourceError("queue-metadata")
             claim = (
                 "SELECT 1 FROM session_v2 WHERE time_suspended IS NOT NULL "
                 "OR time_compacting IS NOT NULL "
@@ -1105,6 +1480,8 @@ def history_source_database(
                     raise HistorySourceError(fallback)
             elif connection.execute("SELECT 1 FROM schedule LIMIT 1").fetchone():
                 fallback = "schedule-present"
+            if fallback is None and purge_inventory is not None:
+                purge_inventory(connection)
             bound()
         verify(database.lstat())
         if deadline is not None:
@@ -1227,16 +1604,37 @@ def _history_source_environment(settings, guards, exact, retirement):
 
 
 @contextlib.contextmanager
-def _pinned_history_source_binary(binary, digest, deadline):
+def _pinned_history_source_binary(binary, digest, deadline, *, inherited=False):
     """For the guarded pass, verify stock bytes before any native execution."""
-    if digest is None:
+    if digest is None and not inherited:
         yield binary, lambda: None
         return
     fd = None
     try:
         if type(digest) is not str or re.fullmatch(r"[a-f0-9]{64}", digest) is None:
             raise HistorySourceError("identity")
-        fd = os.open(binary, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        if inherited:
+            import fcntl
+
+            # The sealed purge wrapper has already opened the canonical CLI
+            # and exec'd this worker in the same process. Own that descriptor
+            # directly; its proc name is only for executing the pinned file.
+            match = re.fullmatch(rf"/proc/{os.getpid()}/fd/([1-9][0-9]{{0,9}})", binary)
+            if match is None:
+                raise HistorySourceError("identity")
+            candidate = int(match[1])
+            if not 3 <= candidate < 2**31 or not os.get_inheritable(candidate):
+                raise HistorySourceError("identity")
+            fd = candidate
+            os.set_inheritable(fd, False)
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            expected = os.O_NONBLOCK | os.O_NOFOLLOW
+            if flags & (os.O_ACCMODE | os.O_PATH | expected) != expected:
+                raise HistorySourceError("identity")
+        else:
+            fd = os.open(
+                binary, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
         info = os.fstat(fd)
         before = (
             _source_stat_identity(info),
@@ -1294,7 +1692,7 @@ def _pinned_history_source_binary(binary, digest, deadline):
         os.close(fd)
 
 
-def history_source_lease(binary):
+def history_source_lease(binary, *, purge_read=False):
     """Container-only optional quiet source; never a recovery Reader or owner.
 
     The caller holds its normal workspace lifecycle lock. There is no shared
@@ -1311,11 +1709,33 @@ def history_source_lease(binary):
         raise HistorySourceError("payload")
     settings = json.loads(payload)
     fields = {"guards", "version", "home"}
+    purge_fields = fields | {"digest", "directory", "action", "session"}
+    if (
+        not purge_read
+        and isinstance(settings, dict)
+        and settings.get("version") == "2.4.2"
+    ):
+        fields.add("project")
+        project = settings.get("project")
+        if (
+            type(project) is not str
+            or not project.startswith("/")
+            or project.startswith("//")
+            or project == "/"
+            or os.path.normpath(project) != project
+            or len(os.fsencode(project)) > 4096
+            or any(char in project for char in "\0\r\n")
+        ):
+            raise HistorySourceError("payload")
     if (
         not isinstance(settings, dict)
+        or (purge_read and set(settings) - {"retained_project"} != purge_fields)
         or (
-            set(settings) != fields
-            and set(settings) != fields | {"scratch_binding", "scratch_source"}
+            not purge_read
+            and (
+                set(settings) != fields
+                and set(settings) != fields | {"scratch_binding", "scratch_source"}
+            )
         )
         or type(settings["version"]) is not str
         or settings["version"] not in HISTORY_SOURCE_SUPPORTED
@@ -1326,21 +1746,74 @@ def history_source_lease(binary):
         or "\0" in settings["home"]
     ):
         raise HistorySourceError("payload")
+    if purge_read and (
+        settings["version"] not in HISTORY_SOURCE_PURGE_RELEASES
+        or type(settings["digest"]) is not str
+        or not re.fullmatch(r"[a-f0-9]{64}", settings["digest"])
+        or type(settings["directory"]) is not str
+        or not settings["directory"].startswith("/")
+        or "\0" in settings["directory"]
+        or os.path.normpath(settings["directory"]) != settings["directory"]
+        or not (
+            settings["action"] == "sessions"
+            and settings["session"] is None
+            or settings["action"] == "export"
+            and type(settings["session"]) is str
+            and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", settings["session"])
+        )
+    ):
+        raise HistorySourceError("payload")
     if "scratch_binding" in settings and (
-        settings["version"] not in HISTORY_SOURCE_24
+        settings["version"] not in HISTORY_SOURCE_SCRATCH_RELEASES
         or type(settings["scratch_binding"]) is not dict
         or settings["scratch_binding"].get("version") != settings["version"]
         or settings["scratch_binding"].get("home") != settings["home"]
         or type(settings["scratch_source"]) is not str
     ):
         raise HistorySourceError("scratch-unverified")
-    descriptor = require_control_pipe()
+    descriptor = None if purge_read else require_control_pipe()
     guards = {"__name__": "oc_box_source_guards"}
     exec(settings["guards"], guards)
     database = Path(settings["home"]) / ".local/share/opencode/oc-box-v2.db"
     release = settings["version"]
     exact = release in HISTORY_SOURCE_24
+    inspect_scope = purge_read and settings["action"] == "sessions"
+    scope_options = {}
+    if "retained_project" in settings:
+        if not inspect_scope:
+            raise HistorySourceError("payload")
+        scope_options["retained"] = (
+            settings["directory"],
+            settings["retained_project"],
+        )
+    store_inventory = None
+    store_transcripts = None
+
+    def capture_inventory(connection):
+        nonlocal store_inventory, store_transcripts
+        inventory = _purge_store_inventory(connection, settings["directory"])
+        if (
+            store_inventory is not None
+            and inventory.keys() != store_inventory.keys()
+            or not inspect_scope
+            and settings["session"] not in inventory
+        ):
+            raise FixedError(PURGE_INVENTORY)
+        if store_inventory is not None and inventory != store_inventory:
+            raise FixedError(PURGE_METADATA_CHANGED)
+        transcripts = _purge_store_transcripts(
+            connection,
+            inventory,
+            selected=None if inspect_scope else settings["session"],
+        )
+        if store_transcripts is not None and transcripts != store_transcripts:
+            raise FixedError(PURGE_TRANSCRIPT_CHANGED)
+        store_inventory = inventory
+        store_transcripts = transcripts
+
     database_options = {}
+    if inspect_scope:
+        _purge_home_scope(settings["home"], startup_deadline, **scope_options)
     if exact:
         # A stale or active native registration is not permission to start a
         # second service on the source. Never discover it or read credentials.
@@ -1353,6 +1826,10 @@ def history_source_lease(binary):
             except FileNotFoundError:
                 expected = _SOURCE_ABSENT
             database_options = {"version": release, "expected": expected}
+            if purge_read:
+                database_options["purge_inventory"] = capture_inventory
+            elif release == "2.4.2":
+                database_options["project"] = project
         except guards["Refusal"] as error:
             raise HistorySourceError(error.category) from None
         except OSError:
@@ -1360,6 +1837,8 @@ def history_source_lease(binary):
     fallback = history_source_database(
         guards, database, deadline=startup_deadline, preflight=exact, **database_options
     )
+    if inspect_scope and fallback == "database-missing":
+        raise FixedError(PURGE_HOME_SCOPE)
     if fallback and not exact:
         write_control_record(descriptor, {"fallback": fallback})
         return
@@ -1374,7 +1853,10 @@ def history_source_lease(binary):
         raise HistorySourceError("identity")
     with (
         _pinned_history_source_binary(
-            binary, binding.get("stock_digest"), startup_deadline
+            binary,
+            settings["digest"] if purge_read else binding.get("stock_digest"),
+            startup_deadline,
+            inherited=purge_read,
         ) as (binary, recheck_binary),
         _history_source_environment(settings, guards, exact, retirement) as (
             root,
@@ -1427,7 +1909,7 @@ def history_source_lease(binary):
             if revalidated != fallback:
                 raise HistorySourceError("activity")
             if fallback:
-                if fallback not in HISTORY_SOURCE_24_FALLBACKS:
+                if purge_read or fallback not in HISTORY_SOURCE_24_FALLBACKS:
                     raise HistorySourceError(fallback)
                 write_control_record(descriptor, {"fallback": fallback})
                 return
@@ -1455,25 +1937,46 @@ def history_source_lease(binary):
             ):
                 raise HistorySourceError("activity")
             _deadline_timeout(startup_deadline)
-            ready = {"endpoint": request.endpoint}
-            if "scratch_binding" in settings:
-                ready["source"] = {"pid": request.child_pid, "cwd": str(root)}
-            write_control_record(descriptor, ready)
-            lease_deadline = time.monotonic() + 600
-            while request.alive():
-                if time.monotonic() >= lease_deadline:
-                    raise HistorySourceError("lease-timeout")
-                if select.select(
-                    [sys.stdin],
-                    [],
-                    [],
-                    min(0.1, max(0, lease_deadline - time.monotonic())),
-                )[0]:
-                    if os.read(0, 1):
-                        raise HistorySourceError("control")
-                    break
+            if purge_read:
+                # The caller requests one checked read, never an endpoint or
+                # control token. No fallback from this fenced native source.
+                value = (
+                    _purge_session_inventory(
+                        request,
+                        settings["directory"],
+                        store_inventory,
+                        startup_deadline,
+                        transcripts=store_transcripts,
+                    )
+                    if inspect_scope
+                    else _purge_checked_export(
+                        request,
+                        settings["session"],
+                        store_inventory[settings["session"]],
+                        time.monotonic() + 120,
+                        transcript=store_transcripts[settings["session"]],
+                    )
+                )
             else:
-                raise HistorySourceError("lease-ended")
+                ready = {"endpoint": request.endpoint}
+                if "scratch_binding" in settings:
+                    ready["source"] = {"pid": request.child_pid, "cwd": str(root)}
+                write_control_record(descriptor, ready)
+                lease_deadline = time.monotonic() + 600
+                while request.alive():
+                    if time.monotonic() >= lease_deadline:
+                        raise HistorySourceError("lease-timeout")
+                    if select.select(
+                        [sys.stdin],
+                        [],
+                        [],
+                        min(0.1, max(0, lease_deadline - time.monotonic())),
+                    )[0]:
+                        if os.read(0, 1):
+                            raise HistorySourceError("control")
+                        break
+                else:
+                    raise HistorySourceError("lease-ended")
             final_deadline = time.monotonic() + 5
             if exact:
                 _history_source_24_identity(
@@ -1493,6 +1996,10 @@ def history_source_lease(binary):
             history_source_database(
                 guards, database, deadline=final_deadline, **database_options
             )
+        if inspect_scope:
+            _purge_home_scope(settings["home"], time.monotonic() + 15, **scope_options)
+        if purge_read:
+            print(json.dumps(value, separators=(",", ":")), flush=True)
 
 
 def history_worker():
@@ -1757,6 +2264,10 @@ def main(argv):
             endpoint_request(settings["endpoint"]), settings["members"]
         )
         print(json.dumps(value), flush=True)
+    elif action == "interrupted-repair-probe" and (
+        probe := globals().get("_interrupted_repair_main")
+    ):
+        probe()
     elif action in ("lease", "named-lease", "guest-proof-lease"):
         descriptor = require_control_pipe()
         # Leave time for the owner-side control wait and service teardown.
@@ -1792,6 +2303,8 @@ def main(argv):
             raise FixedError(READINESS)
     elif action == "history-source":
         history_source_lease(binary)
+    elif action == "guarded-purge-history":
+        history_source_lease(binary, purge_read=True)
     elif action == "history-worker":
         history_worker()
     elif action == "plugins":
@@ -1847,6 +2360,8 @@ if __name__ == "__main__":
     except FixedError as error:
         # One of FIXED_MESSAGES only; the host re-checks it against the whitelist.
         print(MARKER + str(error), file=sys.stderr)
+        if isinstance(error, UnsettledExport):
+            print(PENDING_REASON_MARKER + error.reason, file=sys.stderr)
         sys.exit(2)
     except Exception:
         # Native errors can contain credential-bearing request/response data.
