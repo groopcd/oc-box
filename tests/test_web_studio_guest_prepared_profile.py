@@ -666,15 +666,18 @@ class PreparedProfileTests(unittest.TestCase):
             "generation-changed",
             "scope-replaced",
             "send-review",
+            "other-send-root",
         ):
             with self.subTest(case=case), ExitStack() as stack:
                 state, _, _, proof = self.profile_fixture(stack)
                 deadline = monotonic() + 5
-                if case == "send-review":
+                if case in ("send-review", "other-send-root"):
                     state._plan = replace(
                         state._plan,
                         native_send_review=prepared.NativeSendReview(
-                            _CHAT_ROOT, "fixture", "model"
+                            _CHAT_ROOT if case == "send-review" else "ses_other_root",
+                            "fixture",
+                            "model",
                         ),
                     )
                 held = stack.enter_context(state.prepare_workspace(deadline=deadline))
@@ -722,12 +725,14 @@ class PreparedProfileTests(unittest.TestCase):
                 handoff = prepared_carrier._review_terminal_intent(
                     held, _CHAT_ROOT, deadline=deadline
                 )
-                if case == "approved":
+                if case in ("approved", "send-review"):
                     self.assertIs(type(handoff), prepared.PreparedScope)
                     self.assertEqual(
                         handoff.terminal_intent, prepared.TerminalIntent(_CHAT_ROOT)
                     )
-                    self.assertIsNone(handoff.native_send_review)
+                    self.assertIs(
+                        handoff.native_send_review, original.native_send_review
+                    )
                     self.assertEqual(
                         handoff.run,
                         (self.data["id"], _CONTAINER, proof._run[1], proof._generation),
@@ -741,11 +746,11 @@ class PreparedProfileTests(unittest.TestCase):
                         held, "ses_different_root", deadline=deadline
                     )
                 )
-                if case == "send-review":
+                if case == "other-send-root":
                     open_terminal.assert_not_called()
                 else:
                     open_terminal.assert_called_once_with()
-                if case in ("send-review", "no-tty"):
+                if case in ("other-send-root", "no-tty"):
                     terminal.line.assert_not_called()
                 else:
                     terminal.line.assert_called_once()
@@ -789,8 +794,16 @@ class PreparedProfileTests(unittest.TestCase):
             held._scope = terminal
             with self.assertRaises(prepared_carrier.host.CustodyError):
                 prepared_carrier.build(held, deadline=deadline)
+            combined = replace(terminal, native_send_review=review)
+            combined_frame = prepared_wire.encode(combined)
+            self.assertEqual(prepared_wire.decode(combined_frame, scope.seal), combined)
             with self.assertRaises(prepared.PreparedProfileError):
-                prepared_wire.encode(replace(terminal, native_send_review=review))
+                prepared_wire.encode(
+                    replace(
+                        combined,
+                        native_send_review=replace(review, root="ses_other_root"),
+                    )
+                )
             for raw, seal in (
                 (frame, b"r" * 16),
                 (frame[:-1], scope.seal),
@@ -817,6 +830,9 @@ class PreparedProfileTests(unittest.TestCase):
             scope = replace(
                 held.current(deadline),
                 terminal_intent=prepared.TerminalIntent(_CHAT_ROOT),
+                native_send_review=prepared.NativeSendReview(
+                    _CHAT_ROOT, "fixture", "model"
+                ),
             )
             custody = object.__new__(prepared_carrier.Custody)
             custody._delivered, custody._sequence = True, 1

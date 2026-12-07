@@ -442,10 +442,13 @@ def _row(scope):
     review = scope.native_send_review
     intent = scope.terminal_intent
     if intent is not None:
-        _require(type(intent) is prepared.TerminalIntent and review is None)
+        _require(type(intent) is prepared.TerminalIntent)
         row.append([intent.root])
-    elif review is not None:
-        _require(type(review) is prepared.NativeSendReview)
+    if review is not None:
+        _require(
+            type(review) is prepared.NativeSendReview
+            and (intent is None or review.root == intent.root)
+        )
         row.append([review.root, review.provider_id, review.model_id])
     return row
 
@@ -468,14 +471,14 @@ def decode(frame, seal):
         run, token, cwd, home, evidence, *reviews = json.loads(
             body.rstrip(b"\0").decode("ascii")
         )
-        _require(len(reviews) <= 1)
         review = intent = None
         if terminal:
-            _require(len(reviews) == 1)
-            (row,) = reviews
+            _require(1 <= len(reviews) <= 2)
+            row, *reviews = reviews
             _require(type(row) is list and len(row) == 1)
             intent = prepared.TerminalIntent(*row)
-        elif reviews:
+        _require(len(reviews) <= 1)
+        if reviews:
             (row,) = reviews
             _require(type(row) is list and len(row) == 3)
             review = prepared.NativeSendReview(*row)

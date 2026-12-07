@@ -37,9 +37,9 @@ else:
     from web_guest_worker_drain import _PendingTerminal
 
 
-_PAYLOAD_SHA256 = "249a56da009d1231b60979f0c57bc71493826e461c3204dd43d3bf31a1f895a5"
+_PAYLOAD_SHA256 = "14a07e61ed8ccb0190c0afcf38fc71b174effa559b5e7351bd5670d21bbe3b36"
 _FIXTURE_PAYLOAD_SHA256 = (
-    "9e1b7eb57f7482f75fde9eb85c47392d1b2c00f87f0c3ded0d7930aea4696b8e"
+    "a9dcd5482ae26ffd1f00dd3ca0c38438bf2f0ae5a7326e082cecdebbb1716411"
 )
 _PACKED_LOADER = """\
 def _prepared_code():
@@ -342,8 +342,14 @@ def _review_terminal_intent(held, selected_root, *, deadline):
             == (run.workspace_id, run.container_id, run.started_at, run.generation)
             and scope.seal == plan.seal
             and scope.cwd == plan.workdir
-            and plan.native_send_review is None
-            and scope.native_send_review is None
+            and scope.native_send_review is plan.native_send_review
+            and (
+                scope.native_send_review is None
+                or (
+                    type(scope.native_send_review) is profile.NativeSendReview
+                    and scope.native_send_review.root == selected_root
+                )
+            )
             and scope.terminal_intent is None
         )
         profile._budget(deadline)
