@@ -77,6 +77,7 @@ class ProbePlan:
     server_pid: int
     executable_fd: int  # Borrowed, only while the caller still owns _Server.
     config: bytes  # Exactly one struct click_config in the sibling header.
+    original_pidfd: int = -1  # Borrowed from the same X connection's _Server.
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -331,7 +332,8 @@ def collect_output_click(
         )
         server.current()
         collect._remaining(deadline)
-        with arm_probe(ProbePlan(server.peer[0], server.exe, config)) as take_snapshot:
+        plan = ProbePlan(server.peer[0], server.exe, config, server.pidfd)
+        with arm_probe(plan) as take_snapshot:
             server.current()
             _require(
                 _sample_recipient(control, target, xres_opcode, deadline) == point,
