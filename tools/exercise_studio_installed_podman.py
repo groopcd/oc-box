@@ -7,6 +7,7 @@ yet enabled. An admitted handoff by itself is always INCOMPLETE.
 
 import argparse
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 import fcntl
 import hashlib
 from importlib import import_module
@@ -46,6 +47,7 @@ _FIXTURE_PACKAGE = "_installed_studio_fixture"
 _FOREGROUND_CONTROLS = _FIXTURE_PACKAGE + ".foreground_controls"
 _FOREGROUND_CASE = _FIXTURE_PACKAGE + ".foreground_case"
 _WORKSPACE_SETUP = _FIXTURE_PACKAGE + ".workspace_setup"
+_X11_INPUT = _FIXTURE_PACKAGE + ".x11_input"
 _BROWSERS = ("brave", "firefox")
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _COMPANIONS = (
@@ -1084,15 +1086,29 @@ class InstalledForeground:
         self._permission.close()
 
 
+@dataclass(frozen=True, slots=True)
+class ChatSendRouting:
+    """Scoped stock Xorg routing observation for one Chat slot."""
+
+    role: str
+    owner_tab_sha256: str
+    target_sha256: str
+
+
+def _routing_digest(*identity):
+    serialized = json.dumps(identity, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(serialized.encode("ascii")).hexdigest()
+
+
 class InstalledSendCase:
     """One staged case; only Brave can hand history to a second foreground.
 
     The live driver keeps the staged context until both children are done and
     owns each returned PTY and exact child, including refused grants and
-    uncertain shutdown. It drives individual Send slots through
-    ``foreground._controls.attempts`` and provides the independent graphical
-    and terminal evidence. ``collect_primary`` and ``collect_repeat`` return
-    only finalized native/provider fields by Send slot. Each takes custody of
+    uncertain shutdown. ``route_chat_send`` drives only the current Chat slot.
+    The driver provides the independent graphical and terminal evidence.
+    ``collect_primary`` and ``collect_repeat`` return only finalized
+    native/provider fields by Send slot. Each takes custody of
     the exact reap; no caller may wait on or poll those Popen objects first.
     """
 
@@ -1117,6 +1133,7 @@ class InstalledSendCase:
             handoff, staged, browser=browser, artifacts=artifacts
         )
         self._handoff, self._staged, self._fixture = handoff, staged, fixture
+        self._loader = loader
         self._browser, self._deadline = browser, deadline
         self._workspace = staged._workspace
         self._owner = os.getpid(), threading.current_thread()
@@ -1177,6 +1194,135 @@ class InstalledSendCase:
         self._advance("repeat", "spent")
         self._relay.deliver(self._plans["repeat"].held)
         self._phase = "delivered"
+
+    def route_chat_send(
+        self,
+        foreground,
+        browser,
+        tab,
+        *,
+        manager_url,
+        session,
+        window,
+        point,
+        devices,
+        deadline,
+    ):
+        """Route the approved Chat Send in the current owner's already browsed tab.
+
+        The admitted driver supplies the fragment-free manager URL from the
+        exact foreground's invitation and the separately reviewed seat, XID,
+        pointer position and XI2 devices. It owns enrollment, approval and the
+        draft. This returns routing digests after both witnesses retire; it
+        does not attest to DOM handling, the native turn or rendered views.
+        """
+        self._owned()
+        require(
+            self._handoff is _admitted_handoff
+            and sys.meta_path == [self._loader]
+            and os.getppid() == self._handoff.parent
+            and self._phase in ("primary", "delivered")
+        )
+        role = "primary" if self._phase == "primary" else "repeat"
+        current = self.primary if role == "primary" else self.repeat
+        plan = self._plans[role]
+        send = self._control_module.send
+        held = plan.held
+        require(
+            type(foreground) is InstalledForeground
+            and foreground is current
+            and foreground._controls is plan
+            and type(held) is send.HeldSendChild
+            and held._process is foreground.process
+            and plan._scope is self._relay._scope
+            and plan._spent
+            and plan._case_sha256 == hashlib.sha256(self._plan).hexdigest()
+        )
+        attempt = plan.attempts[0]
+        require(
+            type(attempt) is send.ParentSendAttempt
+            and attempt._wire.role == send._role(role)
+            and attempt.readback()
+            == send.SendChannelReadback(send.SendPhase.NEW, False)
+            and type(deadline) in (float, int)
+            and deadline
+            <= min(self._deadline, plan._expires / self._control_module._SECOND)
+            and devices is not None
+        )
+        send._deadline(deadline)
+
+        actor = self._loader.load(_X11_INPUT)
+        stock = actor.stock_window
+        require(
+            type(browser) is actor.stock_browser.StockBrowser
+            and type(tab) is stock._ExistingTab
+            and browser._binding is tab
+            and browser._navigation_started
+            and browser._browser == tab._browser == self._browser
+            and tab._armed
+            and tab._spent
+            and type(tab._child) is stock._Owned
+            and type(tab._manager) is stock._WindowBinding
+            and tab._manager._child is tab._child
+            and type(manager_url) is str
+            and manager_url == tab._url == tab._manager._url
+            and stock._MANAGER_URL.fullmatch(manager_url)
+        )
+        binding = tab._manager
+        pid = browser.check_current()
+        require(tab._child.pid == pid)
+
+        try:
+            attempt.bind(held, deadline=deadline)
+            attempt.wait_ready()
+            control = binding.acquire_send_control(deadline=deadline)
+            attempt.start()
+            routed = actor.route_chat_send(
+                browser,
+                binding,
+                control,
+                session=session,
+                window=window,
+                point=point,
+                devices=devices,
+                deadline=deadline,
+            )
+            if not (
+                type(routed) is actor.xorg_click_trace.RoutedClick
+                and browser._binding is tab
+                and tab._manager is binding
+                and (routed.target.pid, routed.target.window) == (pid, window)
+                and (routed.target.root_x, routed.target.root_y) == point
+                and (routed.device, routed.source) == devices
+            ):
+                raise actor.ClickUnconfirmed("x11-xtest-click-unconfirmed")
+            anchors = binding._anchors
+            owner_tab = _routing_digest(
+                "owner-tab",
+                plan._scope._wire(),
+                held._pid,
+                manager_url,
+                self._browser,
+                pid,
+                anchors.chrome,
+                anchors.document,
+            )
+            target = _routing_digest(
+                "chat-send",
+                owner_tab,
+                control.button,
+                routed.target.resource_base,
+                routed.target.window,
+                routed.target.root,
+                point,
+                routed.event_point,
+            )
+            attempt.finish()
+            attempt.wait_retired()
+            return ChatSendRouting(role, owner_tab, target)
+        except BaseException:
+            attempt.cancel()
+            raise
 
     def collect_repeat(self):
         """Return evidence from the exact repeat after delivering prior history."""

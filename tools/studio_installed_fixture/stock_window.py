@@ -1258,13 +1258,13 @@ class _WindowBinding:
             "reply_sha256": reply_sha,
         }
 
-    def acquire_send_control(self):
+    def acquire_send_control(self, *, deadline=float("inf")):
         """Return the repeatedly observed first-party Send endpoint; never invoke it."""
         try:
             anchors = self._anchors
-            with self._observation() as read:
+            with self._observation(deadline=deadline) as read:
                 path = _chat_send_path(read, anchors.document)
-            with self._observation() as read:
+            with self._observation(deadline=deadline) as read:
                 _require(
                     _chat_send_path(read, anchors.document) == path,
                     "stock-chat-send-binding-changed",
