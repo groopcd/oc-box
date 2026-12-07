@@ -11,7 +11,6 @@ from threading import current_thread, main_thread
 from time import monotonic, sleep
 
 if __package__:
-    from . import workspace_control
     from . import web_manager_native_pair as pairing, web_manager_owner as owners
     from . import web_manager_foreground_settings as settings_driver
     from . import web_manager_reservations as ports, web_studio_guest_owner as guest
@@ -32,7 +31,6 @@ if __package__:
     from .web_studio_guest_prepared_wire import TERMINAL_SECONDS
     from .web_studio_guest_resident_producer import HeldResidentOwner
 else:
-    import workspace_control
     import web_manager_native_pair as pairing
     import web_manager_foreground_settings as settings_driver
     import web_manager_owner as owners
@@ -59,7 +57,6 @@ else:
 _SLICE = 0.1
 # Requires pre-pair creator exclusion and installed browser/native acceptance.
 _WORKSPACE_TERMINAL_ENABLED = False
-_FIRST_TERMINAL_REVIEW_SECONDS = 60
 _CAPABILITIES = frozenset(
     {
         Capability.STATUS,
@@ -248,37 +245,9 @@ class _ForegroundLaunch:
             )
         )
 
-    def _review_first_terminal(self, terminal, root):
-        """A controlling-TTY decision before even reserving browser sockets."""
-        owner = self.owner
-        path, baseline = owner._producer._path, owner.stop_token
-        deadline = monotonic() + _FIRST_TERMINAL_REVIEW_SECONDS
-
-        def held():
-            return owner._control_withheld() and workspace_control.unchanged(
-                path, baseline
-            )
-
-        if not held():
-            return None
-        terminal.discard_typeahead()
-        terminal.write(
-            f"\nStudio terminal creation review for workspace {self._identity.workspace_id}\n"
-            f"Project: {owner.data['project']!a}\n"
-            f"Root session: {root}\n"
-            "Create this root's first native persistent terminal before browser pairing.\n"
-            "Enter alone continues without a terminal on this launch.\n"
-            "Type CREATE TERMINAL to approve this one attempt: ",
-            deadline=deadline,
-        )
-        answer = terminal.line(deadline=deadline, cancelled=lambda: not held())
-        terminal.check()
-        if not held():
-            return None
-        return monotonic() < deadline and answer in (
-            b"CREATE TERMINAL\n",
-            b"CREATE TERMINAL\r\n",
-        )
+    def _first_terminal_decision(self, root):
+        """Read only the original carrier's pre-spawn Terminal decision."""
+        return self.owner.custody._first_terminal_decision(root)
 
     def _retain_allocation(self, allocation):
         self.allocation = allocation
@@ -296,7 +265,7 @@ class _ForegroundLaunch:
             and resident_chat
             and Capability.SESSIONS in self._capabilities
         ):
-            decision = self._review_first_terminal(terminal, selected_root)
+            decision = self._first_terminal_decision(selected_root)
             if decision is None:
                 return Outcome.OWNER_LOST
             if decision is True:
