@@ -1,6 +1,7 @@
 """Pure evidence-shape tests; do not make or retain any live observations."""
 
 import copy
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -572,7 +573,7 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
                 manager["observation"]["binding"]["launcher_sha256"] = launcher
             self.reports.append({**self.record, "cases": [case]})
 
-    def coordinator(self, *, count=4, operator=None):
+    def coordinator(self, *, count=4, operator=None, input_changes=None):
         inputs = workers.BatchInputs(
             source_commit=self.admission["source"]["commit"],
             runner_commit=_RUNNER,
@@ -590,6 +591,8 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
                 )
             },
         )
+        if input_changes is not None:
+            inputs = replace(inputs, **input_changes)
         boot = workers._read_boot_id()
         plan = []
         snapshots = []
@@ -684,6 +687,20 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.intake(*self.coordinator())
                 row[key] = original
+
+    def test_matching_case_admissions_cannot_replace_common_dispatch_pins(self):
+        for changes in (
+            {"source_commit": "e" * 40},
+            {"runner_commit": "e" * 40},
+            {"native_sha256": sha("different installed native")},
+            {
+                "preflight_image_archive_sha256": sha(
+                    "different approved preflight image"
+                )
+            },
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.intake(*self.coordinator(input_changes=changes))
 
     def test_cross_worker_reuse_is_refused_even_when_bound_to_receipts(self):
         brave, firefox = (row["cases"][0] for row in self.reports[:2])

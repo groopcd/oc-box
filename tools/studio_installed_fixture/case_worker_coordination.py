@@ -605,3 +605,9 @@ class OrderedCaseWorkers:
         self._owned()
         _require(not self._stopped and len(self._receipts) == len(self._cases))
         return tuple(self._receipts)
+
+    def completed_batch(self):
+        """Return the common admitted pins with the verified ordered receipts."""
+        receipts = self.complete_receipts()
+        _require_current_boot(self._boot)
+        return self._inputs, receipts

@@ -44,6 +44,15 @@ _OBSERVATION_FIELDS = {
 }
 _WORKER_ADMISSION_MAX = 128 * 1024
 _WORKER_OBSERVATION_MAX = 64 * 1024
+_WORKER_COMMON_PINS = (
+    "exercise_sha256",
+    "wheel_sha256",
+    "sdist_sha256",
+    "native_sha256",
+    "podman_executable_sha256",
+    "image_archive_sha256",
+    "preflight_image_archive_sha256",
+)
 _CASE_FIELDS = {"name", "store_sha256", "checks", "owner_exits", "provider_requests"}
 _BROWSER_CASE_FIELDS = _CASE_FIELDS | {"manager", "send_attempts"}
 
@@ -948,7 +957,7 @@ def workspace_only_v2_worker_observations(
     Return private (worker receipt, sanitized case) pairs only.
     """
     require(type(coordinator) is coordination.OrderedCaseWorkers)
-    receipts = coordinator.complete_receipts()
+    inputs, receipts = coordinator.completed_batch()
     profile = WORKSPACE_ONLY_V2_PROFILE
     require(type(case_snapshots) is tuple and len(case_snapshots) == len(receipts))
     common_admission = None
@@ -961,7 +970,14 @@ def workspace_only_v2_worker_observations(
             handoff, receipt.admission_sha256, _WORKER_ADMISSION_MAX
         )
         require_workspace_only_handoff(admission, profile=profile)
-        require(admission["launcher_sha256"] == receipt.launcher_sha256)
+        require(
+            admission["launcher_sha256"] == receipt.launcher_sha256
+            and admission["source"]["commit"] == inputs.source_commit
+            and admission["runner"]["commit"] == inputs.runner_commit
+            and all(
+                admission[key] == getattr(inputs, key) for key in _WORKER_COMMON_PINS
+            )
+        )
         # The old joint envelope used one admission. Only the exact installed
         # launcher pin may vary in the per-account deployments.
         common = {
