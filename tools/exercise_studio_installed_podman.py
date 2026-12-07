@@ -330,11 +330,12 @@ def parent_options(runner_path, *, exercise=None):
     command = process_command(pid)
     require(command[1:5] == ["-I", "-S", "-B", str(runner_path)] and current() == pid)
     confirms = {"--confirm-disposable-host", "--confirm-frozen-candidate"}
+    switches = confirms | {"--allow-operator-original-send"}
     opts = {}
     args = iter(command[5:])
     for name in args:
         require(re.fullmatch(r"--[a-z][a-z0-9-]*", name) and name not in opts)
-        opts[name] = True if name in confirms else next(args)
+        opts[name] = True if name in switches else next(args)
     require(confirms <= opts.keys())
     return pid, opts
 
@@ -537,10 +538,12 @@ def admission(args, runner, contract, opts, runner_pins, *, profile=None):
         },
     }
     workspace_v2 = profile == contract.WORKSPACE_ONLY_V2_PROFILE
+    operator_original = "--allow-operator-original-send" in opts
     require(
         (args.preflight_image_archive is not None) == workspace_v2
         and ("--preflight-image-archive" in opts) == workspace_v2
         and ("--expect-preflight-image-sha256" in opts) == workspace_v2
+        and (not operator_original or workspace_v2)
     )
     if workspace_v2:
         require(
@@ -552,6 +555,9 @@ def admission(args, runner, contract, opts, runner_pins, *, profile=None):
         )
     if profile is not None:
         contract.require_workspace_only_handoff(receipt, profile=profile)
+        require(
+            receipt.get(contract.OPERATOR_ORIGINAL_POLICY, False) is operator_original
+        )
     else:
         require(
             type(receipt) is dict
