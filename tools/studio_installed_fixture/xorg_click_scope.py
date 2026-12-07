@@ -111,14 +111,18 @@ def _role_hit(tab, target, role, deadline, native_origin, root):
         return manager_panel_navigation.hit(
             binding, target, deadline, panel=panels[0], previous=None
         )
-    if role == "workspace-backup":
+    if role in ("workspace-backup", "workspace-restore"):
         try:
             from . import archive_workspace_button
+
+            hit = (
+                archive_workspace_button.hit
+                if role == "workspace-backup"
+                else archive_workspace_button.hit_restore
+            )
         except ImportError:
             raise DeliveryUnverified(_CATEGORY) from None
-        return archive_workspace_button.hit(
-            binding, target, deadline, enabled=True, previous=None
-        )
+        return hit(binding, target, deadline, enabled=True, previous=None)
     if role in ("primary", "repeat"):
         control = binding.acquire_send_control(deadline=deadline)
         return actor._hit(binding, control, target, deadline, enabled=True)

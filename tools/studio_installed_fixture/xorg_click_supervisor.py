@@ -51,6 +51,7 @@ _ROLES = {
     "show-panels": b"P",
     "return-chat": b"B",
     "workspace-backup": b"W",
+    "workspace-restore": b"T",
     **_PANEL_ROLE_TAGS,
 }
 _MEMBERS = (

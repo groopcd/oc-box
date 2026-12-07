@@ -353,6 +353,7 @@ class SupervisorTests(unittest.TestCase):
             ("show-panels", b"P"),
             ("return-chat", b"B"),
             ("workspace-backup", b"W"),
+            ("workspace-restore", b"T"),
             ("open-status", b"1"),
             ("open-sessions", b"2"),
             ("open-logs", b"3"),
