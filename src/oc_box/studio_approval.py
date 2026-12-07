@@ -23,6 +23,8 @@ _BOOT = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n")
 _MOUNT = re.compile(rb"^mnt_id:\t([1-9][0-9]{0,19})$", re.MULTILINE)
 _REVIEW = struct.Struct("!16s32sQ")
 _STAGE = struct.Struct("!16s32s32sQ")
+_STARTUP_NS = 75 * SECOND
+_STARTUP = struct.Struct("!c16s16sQ")
 
 
 class Unverified(ValueError):
@@ -126,15 +128,35 @@ class StageRequest:
         return cls(token.hex(), container.hex(), digest, cutoff)
 
 
+def _unnamed(endpoint, *, receive_credentials=True):
+    return (
+        endpoint.family == socket.AF_UNIX
+        and endpoint.type == socket.SOCK_SEQPACKET
+        and endpoint.getsockname() == endpoint.getpeername() == ""
+        and endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)
+        == receive_credentials
+    )
+
+
+def _owner_endpoint(endpoint):
+    return (
+        endpoint.family == socket.AF_UNIX
+        and endpoint.type == socket.SOCK_SEQPACKET
+        and endpoint.getsockname() == ""
+        and endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+    )
+
+
 class Wire:
     """A fixed-frame seqpacket endpoint with per-message kernel credentials."""
 
-    def __init__(self, endpoint, *, peer, pidfd):
+    def __init__(
+        self, endpoint, *, peer, pidfd, ready_sender=False, starting_owner=False
+    ):
         require(
-            endpoint.family == socket.AF_UNIX
-            and endpoint.type == socket.SOCK_SEQPACKET
-            and endpoint.getsockname() == endpoint.getpeername() == ""
-            and endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+            _owner_endpoint(endpoint)
+            if starting_owner
+            else _unnamed(endpoint, receive_credentials=not ready_sender)
         )
         self.endpoint, self.peer, self.pidfd = endpoint, peer, pidfd
         with open(f"/proc/thread-self/fdinfo/{pidfd}", "rb") as file:
@@ -166,9 +188,17 @@ class Wire:
     def send(self, frame, cutoff):
         self.remaining(cutoff)
         self.live()
-        require(self.endpoint.send(frame, socket.MSG_DONTWAIT) == len(frame))
+        credentials = _CREDS.pack(os.getpid(), os.getuid(), os.getgid())
+        require(
+            self.endpoint.sendmsg(
+                [frame],
+                [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)],
+                socket.MSG_DONTWAIT,
+            )
+            == len(frame)
+        )
 
-    def receive(self, size, cutoff):
+    def receive(self, size, cutoff, *, expect=()):
         poller = select.poll()
         poller.register(self.endpoint, select.POLLIN)
         poller.register(self.pidfd, select.POLLIN)
@@ -204,15 +234,44 @@ class Wire:
                     else []  # Clean EOF carries no credentials.
                 )
             )
+            if expect:
+                require(raw == expect)
         return raw
 
+    def server_start(self, boot, cutoff):
+        require(_unnamed(self.endpoint, receive_credentials=False))
+        cutoff = min(cutoff, monotonic_ns() + _STARTUP_NS)
+        challenge = os.urandom(16)
+        self.idle()
+        self.send(_STARTUP.pack(b"V", boot, challenge, cutoff), cutoff)
+        require(_unnamed(self.endpoint, receive_credentials=False))
+        self.endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        self.send(b"s" + challenge, cutoff)
+        self.receive(17, cutoff, expect=b"v" + challenge)
+        return cutoff
 
-def root_peer(endpoint):
+    def client_start(self, boot, deadline):
+        startup = self.receive(
+            _STARTUP.size, min(deadline, monotonic_ns() + _STARTUP_NS)
+        )
+        kind, observed_boot, challenge, cutoff = _STARTUP.unpack(startup)
+        # The server was verified unnamed before sending V. Its authenticated
+        # second send may already have autobound that *peer* by the time we
+        # read V; our own endpoint has not sent and must still be unnamed.
+        require(
+            kind == b"V" and observed_boot == boot and self.endpoint.getsockname() == ""
+        )
+        cutoff = min(deadline, cutoff)
+        require(self.receive(17, cutoff) == b"s" + challenge)
+        self.send(b"v" + challenge, cutoff)
+        return cutoff
+
+
+def root_peer(endpoint, *, ready_sender=False, starting_owner=False):
     require(
-        endpoint.family == socket.AF_UNIX
-        and endpoint.type == socket.SOCK_SEQPACKET
-        and endpoint.getsockname() == endpoint.getpeername() == ""
-        and endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+        _owner_endpoint(endpoint)
+        if starting_owner
+        else _unnamed(endpoint, receive_credentials=not ready_sender)
     )
     credentials = _CREDS.unpack(
         endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDS.size)
@@ -233,16 +292,16 @@ class Approval:
         fd = int(descriptor)
         os.set_inheritable(fd, False)
         endpoint = files.enter_context(socket.socket(fileno=fd))
-        credentials = root_peer(endpoint)
+        credentials = root_peer(endpoint, starting_owner=True)
         (pidfd,) = _FD.unpack(
             endpoint.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD, _FD.size)
         )
         files.callback(os.close, pidfd)
         os.set_inheritable(pidfd, False)
-        self.wire = Wire(endpoint, peer=credentials, pidfd=pidfd)
+        self.wire = Wire(endpoint, peer=credentials, pidfd=pidfd, starting_owner=True)
         self.boot = boot_identity()
-        self.wire.idle()
-        self.wire.send(b"B" + _REVIEW.pack(self.boot, review, deadline), deadline)
+        ready_cutoff = self.wire.client_start(self.boot, deadline)
+        self.wire.send(b"B" + _REVIEW.pack(self.boot, review, deadline), ready_cutoff)
         response = self.wire.receive(1 + _REVIEW.size, deadline)
         boot, digest, cutoff = _REVIEW.unpack(response[1:])
         require(response[:1] == b"S" and (boot, digest) == (self.boot, review))
@@ -252,7 +311,7 @@ class Approval:
         self.cutoff = cutoff
         self.stage = None
         self._admitted = self._started = False
-        self.revoked = False
+        self.revoked = self.completed = False
 
     def admit_stage(self, token, container, digest, budget):
         require(self.stage is None and boot_identity() == self.boot)
@@ -284,10 +343,29 @@ class Approval:
         self.wire.send(b"R" + frame, cutoff)
         for proof in (b"K", b"G"):
             require(self.wire.receive(1 + len(frame), cutoff) == proof + frame)
-        self.wire.receive(0, cutoff)
         require(boot_identity() == self.boot)
         self.wire.remaining(cutoff)
+        self.wire.idle()
+        self.wire.send(b"Q" + frame, cutoff)
+        require(self.wire.receive(1 + len(frame), cutoff) == b"q" + frame)
+        self.wire.idle()
         self.revoked = True
+
+    def complete(self, probe, *, removed):
+        require(
+            self.revoked
+            and not self.completed
+            and removed == probe
+            and boot_identity() == self.boot
+        )
+        frame = self.stage.pack() + bytes.fromhex(probe)
+        self.wire.idle()
+        self.wire.send(b"P" + frame, self.cutoff)
+        require(self.wire.receive(1 + len(frame), self.cutoff) == b"F" + frame)
+        self.wire.receive(0, self.cutoff)
+        self.wire.remaining(self.cutoff)
+        require(boot_identity() == self.boot)
+        self.completed = True
         self.cancel()
 
     def cancel(self):

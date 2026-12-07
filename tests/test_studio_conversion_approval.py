@@ -1,4 +1,5 @@
 from contextlib import ExitStack, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import hashlib
 import os
@@ -18,6 +19,26 @@ from tools.studio_installed_fixture import conversion_stage_egress as egress
 
 @skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open"), "Linux pidfds")
 class WireTests(TestCase):
+    def test_startup_validates_both_addresses_before_first_review(self):
+        current = (os.getpid(), os.getuid(), os.getgid())
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with left, right, ThreadPoolExecutor(max_workers=1) as worker:
+            right.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            sender = protocol.Wire(
+                left, peer=current, pidfd=self.pidfd, ready_sender=True
+            )
+            boot = b"b" * 16
+            with self.assertRaises(protocol.Unverified):
+                protocol.Wire(left, peer=current, pidfd=self.pidfd)
+            future = worker.submit(sender.server_start, boot, self.until)
+            owner = protocol.Wire(
+                right, peer=current, pidfd=self.pidfd, starting_owner=True
+            )
+            self.assertEqual(owner.client_start(boot, self.until), self.until)
+            self.assertEqual(future.result(timeout=2), self.until)
+            owner.send(b"B", self.until)
+            self.assertEqual(sender.receive(1, self.until), b"B")
+
     def setUp(self):
         files = self.enterContext(ExitStack())
         self.left, self.right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -166,7 +187,7 @@ class FixtureExchangeTests(TestCase):
         architecture = os.uname().machine
         if architecture not in native_preflight.STAGE_IMAGES:
             self.skipTest("dedicated native preflight architecture unavailable")
-        for refusal in (None, "wrong command", "established", "new", "reap"):
+        for refusal in (None, "wrong command", "established", "new", "reap", "probe"):
             with self.subTest(refusal=refusal):
                 boot = b"b" * 16
                 until = protocol.monotonic_ns() + 4 * protocol.SECOND
@@ -205,7 +226,14 @@ class FixtureExchangeTests(TestCase):
                 with ExitStack() as files:
                     socket_wire = Mock()
                     frame = request.pack()
-                    socket_wire.receive.side_effect = [b"A" + frame, b"R" + frame, b""]
+                    probe = b"P" + frame + b"p" * 32
+                    socket_wire.receive.side_effect = [
+                        b"A" + frame,
+                        b"R" + frame,
+                        b"Q" + frame,
+                        probe,
+                        b"",
+                    ]
                     fd = files.enter_context(open(__file__, "rb")).fileno()
                     owner = egress.HeldProcess(5, fd)
                     fence = registry._Fence(
@@ -229,12 +257,25 @@ class FixtureExchangeTests(TestCase):
                     events.removed.return_value = True
                     events.established.return_value = refusal != "established"
                     events.new.return_value = refusal != "new"
+                    events.probe_removed.return_value = refusal != "probe"
                     fence.verify_denied = events.verify_denied
                     fence.close = events.close
                     fence.reap_guardian = events.reap
+                    fence.withdraw_live = events.withdraw
+                    fence._guardian = Mock()
                     fence._active_binding = binding
                     files.enter_context(
                         patch.object(egress._Binding, "require_stage_exit", events.exit)
+                    )
+                    files.enter_context(
+                        patch.object(egress._Binding, "recheck", events.live)
+                    )
+                    files.enter_context(
+                        patch.object(
+                            supervisor.select,
+                            "select",
+                            return_value=([socket_wire.endpoint], [], []),
+                        )
                     )
                     files.enter_context(
                         patch.object(protocol, "boot_identity", return_value=boot)
@@ -251,6 +292,8 @@ class FixtureExchangeTests(TestCase):
                         events.removed,
                         events.established,
                         events.new,
+                        events.release,
+                        events.probe_removed,
                     )
                     args = dict(
                         boot=boot,
@@ -267,26 +310,36 @@ class FixtureExchangeTests(TestCase):
                                 call.args[0][:1]
                                 for call in socket_wire.send.call_args_list
                             ],
-                            [b"T", b"K", b"G"],
+                            [b"T", b"K", b"G", b"q", b"F"],
                         )
                         self.assertEqual(
-                            [call[0] for call in events.mock_calls][:8],
+                            [call[0] for call in events.mock_calls][:17],
                             [
                                 "verify_denied",
-                                "close",
-                                "exit",
-                                "removed",
+                                "live",
+                                "withdraw",
                                 "established",
                                 "new",
+                                "live",
                                 "verify_denied",
+                                "close",
                                 "reap",
+                                "release",
+                                "exit",
+                                "removed",
+                                "verify_denied",
+                                "verify_denied",
+                                "verify_denied",
+                                "probe_removed",
+                                "verify_denied",
                             ],
                         )
                     else:
                         with self.assertRaises(protocol.Unverified):
                             supervisor._stage(socket_wire, **args)
                         self.assertEqual(
-                            socket_wire.send.call_count, int(refusal != "wrong command")
+                            socket_wire.send.call_count,
+                            {"wrong command": 0, "probe": 4}.get(refusal, 1),
                         )
                         events.close.assert_called()
                         events.reap.assert_called()

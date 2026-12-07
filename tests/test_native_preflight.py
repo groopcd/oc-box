@@ -546,11 +546,12 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(self.engine.calls)
 
     @contextlib.contextmanager
-    def studio(self, *, admission=b"T", receipts=(b"K", b"G"), stage_clean=True):
+    def studio(
+        self, *, admission=b"T", receipts=(b"K", b"G"), stage_clean=True, finish=b"F"
+    ):
         sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with sender, receiver, open(sys.executable, "rb") as elf:
-            for endpoint in (sender, receiver):
-                endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             try:
                 (peerfd,) = wire._FD.unpack(
                     sender.getsockopt(
@@ -604,7 +605,8 @@ class PreflightTests(unittest.TestCase):
             observations = []
 
             def serve():
-                peer = wire.Wire(receiver, peer=creds, pidfd=pidfd)
+                peer = wire.Wire(receiver, peer=creds, pidfd=pidfd, ready_sender=True)
+                peer.server_start(boot, limit)
                 request = peer.receive(1 + wire._REVIEW.size, limit)
                 self.assertEqual(
                     request,
@@ -661,6 +663,23 @@ class PreflightTests(unittest.TestCase):
                     observations.append("removal")
                     for kind in receipts:
                         peer.send(kind + request[1:], limit)
+                    if receipts == (b"K", b"G"):
+                        self.assertEqual(
+                            peer.receive(len(request), limit), b"Q" + request[1:]
+                        )
+                        peer.send(b"q" + request[1:], limit)
+                        probe = b"P" + request[1:] + bytes.fromhex("d" * 64)
+                        self.assertEqual(peer.receive(len(probe), limit), probe)
+                        self.assertFalse(self.engine.objects or self.scratch.exists())
+                        observations.append("probe-cleanup")
+                        peer.send(finish + probe[1:], limit)
+                    elif receipts == (b"K", b"G", b"G"):
+                        # Depending on kernel scheduling the extra frame
+                        # either precedes Q or is rejected in place of q.
+                        with contextlib.suppress(wire.Unverified, ConnectionResetError):
+                            self.assertEqual(
+                                peer.receive(len(request), limit), b"Q" + request[1:]
+                            )
                     receiver.shutdown(socket.SHUT_WR)
                 peer.receive(0, limit)
 
@@ -690,7 +709,7 @@ class PreflightTests(unittest.TestCase):
     def test_studio_admits_before_attach_and_uses_original_engine_through_probe(self):
         with self.studio() as (check, observed, prefix):
             self.assertEqual(check(), PROOF)
-        self.assertEqual(observed, ["admission", "removal"])
+        self.assertEqual(observed, ["admission", "removal", "probe-cleanup"])
         self.assertTrue(all(command[0] == prefix for command in self.engine.calls))
         create = [args for _, _, args, _ in self.engine.calls if args[0] == "create"]
         self.assertEqual(len(create), 2)
@@ -749,6 +768,12 @@ class PreflightTests(unittest.TestCase):
                 self.assertEqual(
                     [args[0] for _, _, args, _ in self.engine.calls].count("create"), 1
                 )
+
+    def test_studio_cannot_return_probe_proof_without_final_deny_ack(self):
+        with self.studio(finish=b"X") as (check, observed, _):
+            with self.assertRaisesRegex(preflight.Refusal, "^studio-stage-revocation$"):
+                check()
+        self.assertEqual(observed, ["admission", "removal", "probe-cleanup"])
 
     def test_details_use_schema_and_leave_probe_protocol_unchanged(self):
         with self.details() as (reports, unavailable):

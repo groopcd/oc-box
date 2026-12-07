@@ -322,9 +322,26 @@ class _Fence:
         self._active_binding = None
         self._guardian_status = None
         self._first_pasta = self._daemon = None
+        self._launcher_attach = None
+        self._withdrawn = False
+        self._held = None
 
     def active_binding(self, binding):
-        _require(self._active_binding is binding and not self._closed)
+        _require(
+            self._active_binding is binding and not self._closed and not self._withdrawn
+        )
+
+    def withdraw_live(self, binding, *, deadline_ns):
+        """Cut traffic while the guardian and original traffic subjects are live."""
+        self.active_binding(binding)
+        _require(deadline_ns == self._deadline_ns and monotonic_ns() < deadline_ns)
+        self._guardian._live()
+        binding.recheck()
+        self._set()
+        self._withdrawn = True
+        self._guardian._live()
+        binding.recheck()
+        _require(monotonic_ns() < deadline_ns)
 
     def verify_denied(self):
         self._readback()
@@ -376,7 +393,17 @@ class _Fence:
         _require(seconds > 1)
         return seconds
 
-    def capture(self, expected, attach, pasta, podman_elf, pasta_elf, *, wait_status):
+    def capture(
+        self,
+        expected,
+        attach,
+        pasta,
+        podman_elf,
+        pasta_elf,
+        *,
+        wait_status,
+        launcher_attach=None,
+    ):
         """Move the supervised stock exec into the empty leaf before it runs.
 
         ``expected.init_pid`` may still be zero at this pre-start stop. All
@@ -399,6 +426,23 @@ class _Fence:
                 expected._debian_pasta.check(podman_elf, pasta_elf)
             podman_stamp = stage_egress._executable_stamp(os.fstat(podman_elf))
             pasta_stamp = stage_egress._executable_stamp(os.fstat(pasta_elf))
+            if launcher_attach is not None:
+                launcher = launcher_attach._live()
+                stage_egress._field(
+                    stage_egress._read(attach_proc / "status", 16384).splitlines(),
+                    b"PPid:",
+                    launcher_attach.pid,
+                )
+                _require(
+                    expected._debian_pasta is not None
+                    and stage_egress._argv(launcher) == attach_argv
+                    and stage_egress._executable_stamp((launcher / "exe").stat())
+                    == podman_stamp
+                )
+                self._launcher_attach = stage_egress.HeldProcess(
+                    launcher_attach.pid,
+                    stage_egress._retain(self._files, launcher_attach.pidfd),
+                )
             status = stage_egress._read(pasta_proc / "status", 16384).splitlines()
             stage_egress._field(status, b"PPid:", attach.pid)
             stage_egress._field(status, b"TracerPid:", os.getpid())
@@ -465,7 +509,8 @@ class _Fence:
             stage_egress._field(status, b"TracerPid:", os.getpid())
             group = b"0::/" + self._leaf.encode("ascii") + b"\n"
             _require(
-                stage_egress._read(proc / "cgroup", 4096) == group
+                b"State:\tt (tracing stop)" in status
+                and stage_egress._read(proc / "cgroup", 4096) == group
                 and stage_egress._read(child / "cgroup", 4096) == group
                 and set(_leaf_read(self._fd, "cgroup.procs").split())
                 == {str(member).encode("ascii") for member in (parent.pid, pid)}
@@ -495,16 +540,28 @@ class _Fence:
             and not select.select([self._wire, self._guardian.pidfd], [], [], 0)[0]
         )
 
-    def _wait_for_listener(self, token, until):
+    def _wait_for_listener(self, token, until, *, approval=None):
         remaining = max(0, until - monotonic_ns())
-        ready, _, _ = select.select(
-            [self._wire, self._guardian.pidfd], [], [], remaining / _NS
-        )
+        subjects = [self._wire, self._guardian.pidfd]
+        if approval is not None:
+            subjects.extend((approval.endpoint, approval.pidfd))
+        ready, _, _ = select.select(subjects, [], [], remaining / _NS)
         _require(ready == [self._wire] and monotonic_ns() < until)
         packet, _ = _control_packet(self._wire, 1 + _TOKEN_BYTES, self._guardian.pid)
         _require(packet == b"L" + token)
 
-    def activate(self, binding, daemon):
+    def hold_deadline(self):
+        _require(
+            not self._closed and not self._activation_attempted and self._held is None
+        )
+        packet, _ = _control_packet(self._wire, _TIMED.size, self._guardian.pid)
+        kind, until = _TIMED.unpack(packet)
+        now = monotonic_ns()
+        _require(kind == b"H" and now < until <= min(self._deadline_ns, now + _HOLD_NS))
+        self._held = packet
+        return until
+
+    def activate(self, binding, daemon, *, approval=None):
         """After the initial local lookup is held, admit private TCP to the peer.
 
         ``daemon`` is the pidfd returned by record_daemon_fork(); discovering
@@ -521,8 +578,12 @@ class _Fence:
                 and self._first_pasta._exited()
             )
             self._activation_attempted = True
+            if approval is not None:
+                approval.idle()
             self._guardian._live()
-            packet, _ = _control_packet(self._wire, _TIMED.size, self._guardian.pid)
+            packet = self._held
+            if packet is None:
+                packet, _ = _control_packet(self._wire, _TIMED.size, self._guardian.pid)
             kind, until = _TIMED.unpack(packet)
             now = monotonic_ns()
             _require(
@@ -540,6 +601,18 @@ class _Fence:
                     os.fstat(binding.attach.pidfd), os.fstat(self._attach.pidfd)
                 )
                 and binding.attach._live() == self._attach._live()
+                and (
+                    binding.launcher_attach is self._launcher_attach
+                    or (
+                        binding.launcher_attach is not None
+                        and self._launcher_attach is not None
+                        and binding.launcher_attach.pid == self._launcher_attach.pid
+                        and os.path.samestat(
+                            os.fstat(binding.launcher_attach.pidfd),
+                            os.fstat(self._launcher_attach.pidfd),
+                        )
+                    )
+                )
                 and binding.pasta.pid == daemon.pid
                 and os.path.samestat(
                     os.fstat(binding.pasta.pidfd), os.fstat(daemon.pidfd)
@@ -556,6 +629,8 @@ class _Fence:
             )
             self._readback(dns=self._dns_seconds)
             self._check_handoff(binding, daemon, until)
+            if approval is not None:
+                approval.idle()
             subjects = (binding.owner, binding.attach, binding.stage, binding.pasta)
             rights = struct.pack("=4i", *(process.pidfd for process in subjects))
             token = os.urandom(_TOKEN_BYTES)
@@ -567,12 +642,17 @@ class _Fence:
                 )
                 == 1 + _TOKEN_BYTES
             )
-            self._wait_for_listener(token, until)
+            if approval is None:
+                self._wait_for_listener(token, until)
+            else:
+                self._wait_for_listener(token, until, approval=approval)
             seconds = self._seconds(_MAX_SECONDS)
             # The firewall update and readback each have one command budget.
             self._check_handoff(binding, daemon, until - 2 * _COMMAND_TIME * _NS)
             self._set(dns=seconds, tls=seconds)
             self._check_handoff(binding, daemon, until)
+            if approval is not None:
+                approval.idle()
             _require(
                 self._wire.send(b"C" + token, socket.MSG_DONTWAIT) == 1 + _TOKEN_BYTES
             )
@@ -615,7 +695,17 @@ class _Fence:
 
 
 @contextmanager
-def kernel_fence(*, leaf, upstream, browser, interface, deadline_ns, control, guardian):
+def kernel_fence(
+    *,
+    leaf,
+    upstream,
+    browser,
+    interface,
+    deadline_ns,
+    control,
+    guardian,
+    approval=None,
+):
     """Refuse until a verified supervisor can safely install default deny."""
     _require_verified_supervisor(FenceUnverified)
     with ExitStack() as stack:
@@ -650,6 +740,8 @@ def kernel_fence(*, leaf, upstream, browser, interface, deadline_ns, control, gu
             status = stage_egress._read(guard._live() / "status", 16384).splitlines()
             stage_egress._field(status, b"PPid:", os.getpid())
             wire = stack.enter_context(control.dup())
+            if approval is not None:
+                approval.idle()
             fence = _Fence(
                 stack,
                 leaf,
@@ -667,6 +759,13 @@ def kernel_fence(*, leaf, upstream, browser, interface, deadline_ns, control, gu
             stack.callback(fence.close_and_reap)
             _require(not _nft("-f", "-", script=fence._rules.install()))
             fence._readback()
+            watched = [wire, guard.pidfd]
+            if approval is not None:
+                watched.extend((approval.endpoint, approval.pidfd))
+            ready = select.select(
+                watched, [], [], max(0, deadline_ns - monotonic_ns()) / _NS
+            )[0]
+            _require(ready == [wire] and monotonic_ns() < deadline_ns)
             packet, _ = _control_packet(wire, _TIMED.size, guard.pid)
             _require(packet == _TIMED.pack(b"R", deadline_ns))
             guard._live()
