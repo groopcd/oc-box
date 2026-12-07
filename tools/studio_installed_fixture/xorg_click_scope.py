@@ -17,7 +17,7 @@ from time import monotonic
 from . import stock_browser, stock_window, x11_collect as collect
 from . import xorg_click_trace as trace
 from .x11_delivery import DeliveryUnverified, Target, _require, _uint
-from .xorg_click_supervisor import ClickScope, _account, _HOME, _ROLES
+from .xorg_click_supervisor import ClickScope, _account, _HOME, _PANEL_ROLE_TAGS, _ROLES
 
 
 _CATEGORY = "xorg-click-placement-unverified"
@@ -99,6 +99,18 @@ def _role_hit(tab, target, role, deadline, native_origin, root):
     from . import x11_input as actor
 
     binding = tab._manager
+    if role in _PANEL_ROLE_TAGS:
+        try:
+            from . import manager_panel_navigation
+        except ImportError:
+            raise DeliveryUnverified(_CATEGORY) from None
+        panels = [
+            panel for panel in manager_panel_navigation.Panel if panel.value[0] == role
+        ]
+        _require(len(panels) == 1, _CATEGORY)
+        return manager_panel_navigation.hit(
+            binding, target, deadline, panel=panels[0], previous=None
+        )
     if role == "workspace-backup":
         try:
             from . import archive_workspace_button
