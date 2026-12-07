@@ -5,7 +5,7 @@ The pointer must already be on the approved control. XTEST routes through
 the current seat, so the final samples and dispatch are not atomic.
 """
 
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 from enum import Enum
 import os
 from pathlib import Path
@@ -15,6 +15,7 @@ from time import monotonic
 from weakref import WeakSet
 
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
+from . import xorg_click_loader, xorg_click_trace
 
 
 _ACTIVE = WeakSet()
@@ -210,14 +211,51 @@ def arm_chat_send(browser, binding, control, *, session, window, point, deadline
         yield dispatch
 
 
-def click_original_open_code(browser, tab, *, session, window, point, deadline):
+def route_chat_send(
+    browser, binding, control, *, session, window, point, devices, deadline
+):
+    """Witness one first-party Chat click at the exact Xorg XI2 output callsite.
+
+    The caller still owns tab enrollment and independent Send authorization.
+    Return a routing receipt only after probe and input connection teardown.
+    Neither a missing trace nor an unconfirmed click allows a second attempt.
+    """
+    delivery._require(
+        type(control) is stock_window.SendControl and devices is not None,
+        "x11-xtest-admission-unverified",
+    )
+    with _arm_button(
+        browser,
+        binding,
+        control,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=devices,
+    ) as (dispatch, target):
+        routed = _route_click(dispatch, target)
+    return routed
+
+
+def _route_click(dispatch, target):
+    routed = dispatch()
+    if type(routed) is not xorg_click_trace.RoutedClick or routed.target != target:
+        raise ClickUnconfirmed("x11-xtest-click-unconfirmed")
+    return routed
+
+
+def click_original_open_code(
+    browser, tab, *, session, window, point, deadline, xi2_devices=None
+):
     """Deliver one click on the outer page's Original OpenCode toggle from Chat.
 
     Use the original manually enrolled tab and reviewed XID with the pointer
-    already on the toggle. Success covers Xorg delivery, not iframe readiness.
+    already on the toggle. The default uses core delivery evidence; a pair
+    of reviewed XI2 IDs selects the separate stock output witness.
     On an unconfirmed click, end this attempt; do not reissue it.
     """
-    _click_view(
+    return _click_view(
         browser,
         tab,
         _ViewButton.ORIGINAL,
@@ -225,17 +263,20 @@ def click_original_open_code(browser, tab, *, session, window, point, deadline):
         window=window,
         point=point,
         deadline=deadline,
+        xi2_devices=xi2_devices,
     )
 
 
-def click_chat_refresh_transcript(browser, tab, *, session, window, point, deadline):
+def click_chat_refresh_transcript(
+    browser, tab, *, session, window, point, deadline, xi2_devices=None
+):
     """Deliver one click on the shown first-party Chat's Refresh transcript.
 
     Use the original manually enrolled tab and reviewed XID with the pointer
     already on Refresh. Observe the settled transcript separately.
     On an unconfirmed click, end this attempt; do not reissue it.
     """
-    _click_view(
+    return _click_view(
         browser,
         tab,
         _ViewButton.REFRESH,
@@ -243,10 +284,13 @@ def click_chat_refresh_transcript(browser, tab, *, session, window, point, deadl
         window=window,
         point=point,
         deadline=deadline,
+        xi2_devices=xi2_devices,
     )
 
 
-def _click_view(browser, tab, control, *, session, window, point, deadline):
+def _click_view(
+    browser, tab, control, *, session, window, point, deadline, xi2_devices
+):
     delivery._require(
         type(control) is _ViewButton
         and type(tab) is stock_window._ExistingTab
@@ -268,7 +312,10 @@ def _click_view(browser, tab, control, *, session, window, point, deadline):
             window=window,
             point=point,
             deadline=deadline,
+            xi2_devices=xi2_devices,
         ) as (dispatch, target):
+            if xi2_devices is not None:
+                return _route_click(dispatch, target)
             with x11.collect_click(
                 browser,
                 binding,
@@ -291,7 +338,9 @@ def _click_view(browser, tab, control, *, session, window, point, deadline):
 
 
 @contextmanager
-def _arm_button(browser, binding, control, *, session, window, point, deadline):
+def _arm_button(
+    browser, binding, control, *, session, window, point, deadline, xi2_devices=None
+):
     now = monotonic()
     delivery._require(
         type(browser) is stock_browser.StockBrowser
@@ -306,7 +355,19 @@ def _arm_button(browser, binding, control, *, session, window, point, deadline):
         and len(point) == 2
         and all(type(n) is int and 0 <= n <= 32767 for n in point)
         and type(deadline) in (float, int)
-        and now < deadline < float("inf"),
+        and now < deadline < float("inf")
+        and (
+            xi2_devices is None
+            or (
+                type(xi2_devices) is tuple
+                and len(xi2_devices) == 2
+                and all(
+                    type(device) is int and 1 < device <= 0xFFFF
+                    for device in xi2_devices
+                )
+                and xi2_devices[0] != xi2_devices[1]
+            )
+        ),
         "x11-xtest-admission-unverified",
     )
     deadline = min(deadline, now + x11._MAX_SECONDS)
@@ -386,7 +447,8 @@ def _arm_button(browser, binding, control, *, session, window, point, deadline):
                     x11._recipient(wire, xres, window, pid, bound) == base,
                     "x11-xtest-recipient-changed",
                 )
-                _core_window(wire, target, bound)
+                if xi2_devices is None:
+                    _core_window(wire, target, bound)
                 _primary_mapping(wire, bound)
                 x11._covers_document(wire, target, rect, bound)
                 x11._pointer(wire, target, bound)
@@ -412,17 +474,42 @@ def _arm_button(browser, binding, control, *, session, window, point, deadline):
                     raise delivery.DeliveryUnverified(
                         "x11-xtest-target-unverified"
                     ) from None
-                attempted = True
                 try:
-                    _press_release(wire, xtest, bound)
-                    sample(bound, expected=initial, enabled=False)
+                    witness = nullcontext()
+                    if xi2_devices is not None:
+                        device, source = xi2_devices
+                        witness = xorg_click_trace.collect_output_click(
+                            server,
+                            wire,
+                            target,
+                            xres_opcode=xres,
+                            device=device,
+                            source=source,
+                            arm_probe=xorg_click_loader.arm_probe,
+                            deadline=bound,
+                        )
+                    with witness as observed:
+                        if observed is not None:
+                            sample(bound, expected=initial, enabled=True)
+                        window = (
+                            nullcontext()
+                            if observed is None
+                            else observed.dispatch_window()
+                        )
+                        with window:
+                            attempted = True
+                            _press_release(wire, xtest, bound)
+                        sample(bound, expected=initial, enabled=False)
+                    return None if observed is None else observed.receipt
                 except (
                     OSError,
                     delivery.DeliveryUnverified,
                     stock_browser.BrowserUnverified,
                     stock_window.WindowUnverified,
                 ):
-                    raise ClickUnconfirmed("x11-xtest-click-unconfirmed") from None
+                    if attempted:
+                        raise ClickUnconfirmed("x11-xtest-click-unconfirmed") from None
+                    raise
 
             yield dispatch, target
     except (OSError, stock_browser.BrowserUnverified, stock_window.WindowUnverified):

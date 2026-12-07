@@ -1,6 +1,6 @@
 """Inert wire and target checks for the Studio XTEST actor; no display."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 import os
 from pathlib import Path
 import socket
@@ -198,8 +198,9 @@ class ScopedActorTests(unittest.TestCase):
             ):
                 stack.enter_context(patch.object(obj, name, **args))
 
-            def arm():
-                return actor.arm_chat_send(
+            def arm(*, routed=False):
+                run = actor.route_chat_send if routed else actor.arm_chat_send
+                return run(
                     browser,
                     binding,
                     control,
@@ -207,6 +208,7 @@ class ScopedActorTests(unittest.TestCase):
                     window=_TARGET.window,
                     point=(34, 56),
                     deadline=_due(),
+                    **({"devices": (2, 4)} if routed else {}),
                 )
 
             yield server, raw, read, arm
@@ -230,6 +232,73 @@ class ScopedActorTests(unittest.TestCase):
             self.assertEqual(read._query.call_count, 6)  # viewport + hit, three samples
             collect.assert_not_called()
             read.do_action.assert_not_called()
+
+    def test_routed_chat_spends_one_write_and_requires_trace_retirement(self):
+        for outcome in ("verified", "refuse-arm", "lost-teardown"):
+            with (
+                self.subTest(outcome=outcome),
+                self.fixture("no core selection") as (
+                    server,
+                    raw,
+                    _,
+                    arm,
+                ),
+            ):
+                phases = []
+                routed = actor.xorg_click_trace.RoutedClick(
+                    _TARGET, (10, 20), 2, 4, 25, 26
+                )
+
+                @contextmanager
+                def trace(
+                    _server,
+                    _wire,
+                    target,
+                    *,
+                    xres_opcode,
+                    device,
+                    source,
+                    arm_probe,
+                    deadline,
+                ):
+                    self.assertEqual((target, device, source), (_TARGET, 2, 4))
+                    self.assertIs(arm_probe, actor.xorg_click_loader.arm_probe)
+                    if outcome == "refuse-arm":
+                        raise delivery.DeliveryUnverified("synthetic refusal")
+                    phases.append("armed")
+
+                    @contextmanager
+                    def window():
+                        self.assertEqual(server.writes, [])
+                        yield
+                        self.assertEqual(server.writes, [_PRESS_RELEASE])
+                        phases.append("ordered-click")
+
+                    yield SimpleNamespace(dispatch_window=window, receipt=routed)
+                    phases.append("retired")
+                    if outcome == "lost-teardown":
+                        raise delivery.DeliveryUnverified("synthetic teardown failure")
+
+                with patch.object(
+                    actor.xorg_click_trace, "collect_output_click", side_effect=trace
+                ):
+                    if outcome == "verified":
+                        self.assertIs(arm(routed=True), routed)
+                    else:
+                        error = (
+                            delivery.DeliveryUnverified
+                            if outcome == "refuse-arm"
+                            else actor.ClickUnconfirmed
+                        )
+                        with self.assertRaises(error):
+                            arm(routed=True)
+                self.assertTrue(raw.closed)
+                if outcome == "refuse-arm":
+                    self.assertEqual(server.writes, [])
+                    self.assertEqual(phases, [])
+                else:
+                    self.assertEqual(server.writes, [_PRESS_RELEASE])
+                    self.assertEqual(phases, ["armed", "ordered-click", "retired"])
 
     def test_unknown_mode_scope_and_mapping_refuse_before_dispatch(self):
         for fault in (
@@ -327,7 +396,9 @@ _CHOICE, _CHAT_TOGGLE, _ORIGINAL_TOGGLE, _REFRESH, _FRAME = map(
 
 class FirstPartyViewGestureTests(unittest.TestCase):
     @contextmanager
-    def fixture(self, *, original=False, flattened=False, fault=None):
+    def fixture(
+        self, *, original=False, flattened=False, fault=None, core_delivery=True
+    ):
         server = SyntheticServer(fault)
         server.writes = []
         server.peer = (55, os.getuid(), os.getgid())
@@ -335,7 +406,7 @@ class FirstPartyViewGestureTests(unittest.TestCase):
         class ViewActorPeer(ActorPeer):
             def sendall(self, request):
                 super().sendall(request)
-                if request == _PRESS_RELEASE:
+                if request == _PRESS_RELEASE and core_delivery:
                     # The independent collector must already be armed.
                     server.gesture()
 
@@ -448,7 +519,7 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                     point=(34, 56),
                     deadline=_due(),
                 )
-                gesture(browser, **(arguments | overrides))
+                return gesture(browser, **(arguments | overrides))
 
             yield SimpleNamespace(
                 server=server,
@@ -480,6 +551,27 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                     ax.read.at_point.call_args_list, [call(_DOC, (34, 56))] * 3
                 )
                 self.assertNotIn(call(_SEND), ax.read.name.call_args_list)
+
+    def test_xi2_view_actions_do_not_fall_back_to_core_delivery(self):
+        routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
+
+        @contextmanager
+        def witness(*_args, **_kwargs):
+            yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
+
+        for original in (False, True):
+            with (
+                self.subTest(original=original),
+                self.fixture(original=original, core_delivery=False) as ax,
+                patch.object(x11, "collect_click") as core,
+                patch.object(
+                    actor.xorg_click_trace, "collect_output_click", side_effect=witness
+                ),
+            ):
+                self.assertIs(ax.click(xi2_devices=(2, 4)), routed)
+                self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
+                self.assertTrue(ax.raw.closed)
+                core.assert_not_called()
 
     def test_source_scope_hit_and_admission_are_required_before_send(self):
         for case in (
