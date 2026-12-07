@@ -82,6 +82,62 @@ class DuplexWorkerTests(unittest.TestCase):
             ) as proc:
                 yield listener, proc
 
+    def test_one_loan_uses_the_retained_peer_and_cannot_reopen(self):
+        program = """\
+import runpy, socket, sys
+source, loan, port, pid = sys.argv[1:]
+mod = runpy.run_path(source)
+stream = socket.socket(fileno=int(loan))
+stream.set_inheritable(False)
+mod["run_connected"](stream, int(port), int(pid))
+"""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            address = listener.getsockname()
+            with socket.create_connection(address, timeout=3) as connected:
+                peer, _ = listener.accept()
+                with (
+                    peer,
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-S",
+                            "-B",
+                            "-c",
+                            program,
+                            str(_SCRIPT),
+                            str(connected.fileno()),
+                            str(address[1]),
+                            str(os.getpid()),
+                        ],
+                        pass_fds=(connected.fileno(),),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                        env={},
+                    ) as proc,
+                ):
+                    connected.close()
+                    peer.settimeout(3)
+                    self._write(proc, _wire(worker.Op.OPEN, _TAG))
+                    self.assertEqual(self._frame(proc), (worker.Op.READY, _TAG))
+                    self._write(proc, _data(1, b"through original socket"))
+                    self.assertEqual(
+                        self._peer_read(peer, 23), b"through original socket"
+                    )
+                    self.assertEqual(
+                        self._frame(proc), (worker.Op.ACK, _SERIAL.pack(1) + _CREDIT)
+                    )
+                    self._cancel(proc)
+                    self._retired(proc)
+                    self.assertEqual(peer.recv(1), b"")
+                    listener.setblocking(False)
+                    with self.assertRaises(BlockingIOError):
+                        listener.accept()
+
     def _write(self, proc, data):
         remaining = memoryview(data)
         end = monotonic() + 3
