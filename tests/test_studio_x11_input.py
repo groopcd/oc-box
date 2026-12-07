@@ -457,12 +457,22 @@ class ScopedActorTests(unittest.TestCase):
 _CHOICE, _CHAT_TOGGLE, _ORIGINAL_TOGGLE, _REFRESH, _FRAME = map(
     _ref, ("choice", "chat_toggle", "original_toggle", "refresh", "frame_host")
 )
+_IFRAME, _NATIVE = map(_ref, ("iframe", "native_document"))
+_MANAGER_URL = f"http://manager.{'a' * 32}.localhost:8080/studio"
+_ORIGIN = f"http://native.{'a' * 32}.localhost:8081"
+_ROOT = "sesSynthetic"
 
 
 class FirstPartyViewGestureTests(unittest.TestCase):
     @contextmanager
     def fixture(
-        self, *, original=False, flattened=False, fault=None, core_delivery=True
+        self,
+        *,
+        original=False,
+        flattened=False,
+        fault=None,
+        core_delivery=True,
+        return_to_chat=False,
     ):
         server = SyntheticServer(fault)
         server.writes = []
@@ -487,12 +497,16 @@ class FirstPartyViewGestureTests(unittest.TestCase):
         tab = object.__new__(stock_window._ExistingTab)
         tab._armed = tab._spent = True
         tab._manager, tab._child = binding, binding._child
+        tab._url = _MANAGER_URL
+        browser._binding = tab
 
         children = {
             _DOC: [_MAIN],
             _MAIN: [_FRAME, _CHOICE, _CHAT],
             _CHOICE: [_CHAT_TOGGLE, _ORIGINAL_TOGGLE],
             _CHAT: [_REFRESH, _SEND],
+            _FRAME: [_IFRAME],
+            _IFRAME: [_NATIVE],
         }
         if flattened:
             children[_MAIN] = [_FRAME, _CHAT_TOGGLE, _ORIGINAL_TOGGLE, _CHAT]
@@ -505,6 +519,8 @@ class FirstPartyViewGestureTests(unittest.TestCase):
             _ORIGINAL_TOGGLE: "toggle button",
             _REFRESH: "push button",
             _SEND: "push button",
+            _IFRAME: "internal frame",
+            _NATIVE: "document web",
         }
         markup = {
             _MAIN: {"tag": "main"},
@@ -515,24 +531,34 @@ class FirstPartyViewGestureTests(unittest.TestCase):
             _ORIGINAL_TOGGLE: {"tag": "button", "id": "studio-open-stock"},
             _REFRESH: {"tag": "button", "id": "studio-refresh-chat"},
             _SEND: {"tag": "button", "class": "send"},
+            _IFRAME: {"tag": "iframe"},
         }
         names = {
             _CHAT: "Chat",
             _CHAT_TOGGLE: "Chat",
             _ORIGINAL_TOGGLE: "Original OpenCode",
             _REFRESH: "Refresh transcript",
+            _IFRAME: "Original OpenCode",
         }
         shown = (1 << stock_window._SHOWING) | (1 << stock_window._VISIBLE)
         enabled = (1 << stock_window._ENABLED) | (1 << stock_window._SENSITIVE)
-        target = _ORIGINAL_TOGGLE if original else _REFRESH
+        target = (
+            _CHAT_TOGGLE
+            if return_to_chat
+            else (_ORIGINAL_TOGGLE if original else _REFRESH)
+        )
         states = {}
 
         def state(node):
-            if node == _FRAME:
-                return shown if original and server.acted else 0
-            if original and server.acted and node == _CHAT:
-                return 0
-            return states.get(node, shown if server.acted else shown | enabled)
+            default = shown if server.acted else shown | enabled
+            show_original = (original and server.acted) or (
+                return_to_chat and not server.acted
+            )
+            if (node == _FRAME and not show_original) or (
+                node == _CHAT and show_original
+            ):
+                default = 0
+            return states.get(node, default)
 
         read = Mock()
         read.bus_id.return_value = _BUS_ID
@@ -542,6 +568,9 @@ class FirstPartyViewGestureTests(unittest.TestCase):
         read.name.side_effect = names.__getitem__
         read.state.side_effect = state
         read.at_point.return_value = target
+        read.document_url.return_value = stock_window._original_session_url(
+            _MANAGER_URL, _ORIGIN, _ROOT
+        )
         read._query.side_effect = lambda *args: b"0 0 100 100"
 
         @contextmanager
@@ -584,6 +613,11 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                     point=(34, 56),
                     deadline=_due(),
                 )
+                if return_to_chat:
+                    gesture = actor.click_chat_from_original
+                    arguments.update(
+                        native_origin=_ORIGIN, root=_ROOT, xi2_devices=(2, 4)
+                    )
                 return gesture(browser, **(arguments | overrides))
 
             yield SimpleNamespace(
@@ -637,6 +671,48 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                 self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
                 self.assertTrue(ax.raw.closed)
                 core.assert_not_called()
+
+    def test_return_from_exact_original_session_to_chat(self):
+        routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
+
+        @contextmanager
+        def witness(*_args, **_kwargs):
+            yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
+
+        for outcome in (
+            "success",
+            "different root",
+            "ambiguous view",
+            "unavailable trace",
+        ):
+            with (
+                self.subTest(outcome=outcome),
+                self.fixture(return_to_chat=True, core_delivery=False) as ax,
+                patch.object(x11, "collect_click") as core,
+                patch.object(
+                    actor.xorg_click_trace, "collect_output_click", side_effect=witness
+                ) as probe,
+            ):
+                if outcome == "success":
+                    self.assertIs(ax.click(), routed)
+                    self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
+                else:
+                    overrides = {}
+                    if outcome == "different root":
+                        overrides["root"] = "sesOther"
+                    elif outcome == "ambiguous view":
+                        ax.states[_CHAT] = ax.shown
+                    else:
+                        probe.side_effect = delivery.DeliveryUnverified(
+                            "synthetic refusal"
+                        )
+                    with self.assertRaises(
+                        (delivery.DeliveryUnverified, stock_window.WindowUnverified)
+                    ):
+                        ax.click(**overrides)
+                    self.assertFalse(ax.server.writes)
+                core.assert_not_called()
+                self.assertTrue(ax.raw.closed)
 
     def test_source_scope_hit_and_admission_are_required_before_send(self):
         for case in (

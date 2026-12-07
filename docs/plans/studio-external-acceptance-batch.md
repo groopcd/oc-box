@@ -596,6 +596,11 @@ synthetic coverage. Both unchanged stock browsers still need to demonstrate
 the required accessibility shape and independently rendered transcript, and
 the live Xorg supervisor is still required.
 
+The scoped return to Chat starts on the exact visible native session URL in
+that same tab. It requires stock XI2 delivery to the first-party Chat toggle
+and verifies afterward that Chat is visible and the Original frame is hidden.
+The gesture does not read either draft or verify the rendered transcript.
+
 ### Rendered conversation observation (source only)
 
 `binding.observe_rendered_turn(view, ...)` reuses that exact outer window
