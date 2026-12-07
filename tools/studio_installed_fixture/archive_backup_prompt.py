@@ -13,6 +13,16 @@ from . import foreground_invitation as tty
 _PATH = b"Absolute archive path on this host (Enter to decline): "
 _KIND = b"Type FULL or PORTABLE for the new backup: "
 _APPROVE = b"APPROVE ARCHIVE HANDOFF"
+_INSTRUCTION = (
+    b"Approval closes this Studio connection and starts the original "
+    b"owner's normal history and shutdown sequence. No writer will "
+    b"run unless its native exit, stop and release are verified. "
+    b"Studio rechecks the verified result connection before "
+    b"committing. A later disconnect does not cancel a committed handoff. "
+    b"The archive password stays on this terminal. The final result is "
+    b"printed here and can be shown by a verified browser result connection.\r\n"
+    b"Type APPROVE ARCHIVE HANDOFF and press Enter: "
+)
 _START = b"\x1b[?2004h"
 _CLEAR = b"\r\x1b[2K"
 _COLUMNS = 120
@@ -28,7 +38,7 @@ def _require(ok):
         raise BackupPromptUnverified()
 
 
-def _private_terminal(master, child, deadline):
+def _tty_flags(master, child, deadline):
     stamp = tty._binding(master, child)
     fd = fcntl.ioctl(master, tty._TIOCGPTPEER, os.O_RDONLY | os.O_NOCTTY | os.O_CLOEXEC)
     try:
@@ -36,20 +46,47 @@ def _private_terminal(master, child, deadline):
         _require(
             tty._identity(fd) == stamp
             and termios.tcgetwinsize(fd)[1] == _COLUMNS
-            and not flags
-            & (
-                termios.ECHO
-                | termios.ECHONL
-                | termios.ICANON
-                | termios.ISIG
-                | termios.IEXTEN
-            )
             and tty._binding(master, child) == stamp
             and monotonic() < deadline
         )
     finally:
         os.close(fd)
+    return stamp, flags
+
+
+def _private_terminal(master, child, deadline):
+    stamp, flags = _tty_flags(master, child, deadline)
+    _require(
+        not flags
+        & (
+            termios.ECHO
+            | termios.ECHONL
+            | termios.ICANON
+            | termios.ISIG
+            | termios.IEXTEN
+        )
+    )
     return stamp
+
+
+def _path(value):
+    return (
+        isinstance(value, Path)
+        and value.is_absolute()
+        and re.fullmatch(r"/[A-Za-z0-9_./-]{1,1000}", str(value))
+        and ".." not in value.parts
+    )
+
+
+def _phrase(value):
+    return type(value) is bytearray and re.fullmatch(rb"[a-f0-9]{32}", value)
+
+
+def _claim(master, child, workspace, project, root, deadline):
+    scope = tty._review_scope(master, child, workspace, project, root, deadline)
+    _require(not getattr(child, "_studio_archive_review_spent", False))
+    child._studio_archive_review_spent = True
+    return scope, tty._binding(master, child)
 
 
 def _masked(prompt, count):
@@ -90,31 +127,13 @@ def review_portable_backup(
 ):
     """Use only exact review and masked editor frames, never record a transcript."""
     try:
-        _require(
-            isinstance(output, Path)
-            and output.is_absolute()
-            and output.suffix == ".ocbox"
-            and re.fullmatch(r"/[A-Za-z0-9_./-]{1,1000}", str(output))
-            and ".." not in output.parts
-            and type(passphrase) is bytearray
-            and re.fullmatch(rb"[a-f0-9]{32}", passphrase)
-        )
-        scope = tty._review_scope(master, child, workspace, project, root, deadline)
-        _require(not getattr(child, "_studio_archive_review_spent", False))
-        child._studio_archive_review_spent = True
-        slave = tty._binding(master, child)
+        _require(_path(output) and output.suffix == ".ocbox" and _phrase(passphrase))
+        scope, slave = _claim(master, child, workspace, project, root, deadline)
         review = (
             b"Workspace: "
             + scope
             + f"Archive: {str(output)!a}\r\nBackup kind: portable\r\n".encode("ascii")
-            + b"Approval closes this Studio connection and starts the original "
-            b"owner's normal history and shutdown sequence. No writer will "
-            b"run unless its native exit, stop and release are verified. "
-            b"Studio rechecks the verified result connection before "
-            b"committing. A later disconnect does not cancel a committed handoff. "
-            b"The archive password stays on this terminal. The final result is "
-            b"printed here and can be shown by a verified browser result connection.\r\n"
-            b"Type APPROVE ARCHIVE HANDOFF and press Enter: "
+            + _INSTRUCTION
         )
         tty._review_sequence(
             master,

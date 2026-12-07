@@ -11,6 +11,7 @@ from .send_coordination import HeldSendChild, SendCoordinationRefused
 
 _CRED = struct.Struct("=iII")
 _PREFIX = {"brave": b"OSA1B", "firefox": b"OSA1F"}
+_OPERATIONS = {"workspace-backup": b"", "workspace-restore": b"T"}
 _MAX_SECONDS = 600
 
 
@@ -33,9 +34,9 @@ def _remaining(deadline):
 class ArchiveForegroundResult:
     """Keep the exact child and its original bootstrap socket through collection."""
 
-    def __init__(self, process, wire, browser):
+    def __init__(self, process, wire, browser, operation):
         self.held = HeldSendChild(process)  # Direct-child custody only; no Send slots.
-        self._wire, self._prefix = wire, _PREFIX[browser]
+        self._wire, self._prefix = wire, _PREFIX[browser] + _OPERATIONS[operation]
         self._phase = "new"
 
     def _receive(self, suffix, deadline):
@@ -95,12 +96,13 @@ class ArchiveForegroundResult:
             raise ArchiveForegroundUnverified() from None
 
 
-def _completed(installed, result, launch):
-    """Project only production-verified completion for the exact backup handoff."""
+def _completed(installed, result, launch, operation):
+    """Project only production-verified completion for the requested workspace writer."""
     if (
         type(result) is not installed.Result
         or launch is None
         or result.launch is not launch
+        or launch._terminal_binding is not None
         or result.step is not installed.Step.WORKSPACE_COMPLETE
         or result.browser is not installed.browser.Outcome.CLOSED
         or result.retained is not False
@@ -119,7 +121,10 @@ def _completed(installed, result, launch):
         type(handoff) is installed.actions._ResidentArchiveHandoff
         and type(handoff.audience) is installed.actions._ArchiveResultAudience
         and handoff.audience.operation
-        is installed.operations.Operation.WORKSPACE_BACKUP
+        is {
+            "workspace-backup": installed.operations.Operation.WORKSPACE_BACKUP,
+            "workspace-restore": installed.operations.Operation.WORKSPACE_RESTORE,
+        }[operation]
         and type(handoff.result) is installed.operations.LocalResult
         and handoff.result._entry.operation is handoff.audience.operation
         and handoff.result.status() == result.workspace_action
@@ -127,7 +132,7 @@ def _completed(installed, result, launch):
 
 
 @contextmanager
-def observe_console(handoff, wire, browser, *, workspace, root):
+def observe_console(handoff, wire, browser, *, operation, workspace, root):
     """Observe only the normal installed foreground, and send no private metadata."""
     from oc_box import oc_box as box, web_studio_installed as installed
     from oc_box.web_manager_archive_receiver import Receiver
@@ -140,7 +145,7 @@ def observe_console(handoff, wire, browser, *, workspace, root):
         and data["opencode_version"] == "2.4.1"
     )
     deadline = monotonic() + _MAX_SECONDS
-    prefix = _PREFIX[browser]
+    prefix = _PREFIX[browser] + _OPERATIONS[operation]
     launch = None
 
     def publish(suffix, until):
@@ -156,6 +161,7 @@ def observe_console(handoff, wire, browser, *, workspace, root):
         _require(
             launch is None
             and run._workspace_only is True
+            and run._terminal_binding is None
             and type(run._archive_receiver) is Receiver
         )
         publish(b"R", deadline)
@@ -171,7 +177,7 @@ def observe_console(handoff, wire, browser, *, workspace, root):
             if (
                 type(status.code) is int
                 and status.code == 0
-                and _completed(installed, observation.result, launch)
+                and _completed(installed, observation.result, launch, operation)
             ):
                 publish(b"C", deadline)
                 wire.shutdown(socket.SHUT_WR)
