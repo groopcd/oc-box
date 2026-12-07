@@ -72,6 +72,61 @@ class KernelPolicyTests(TestCase):
     def setUp(self):
         self.rules = fence._Rules(_LEAF, 42)
 
+    def test_first_exec_and_fork_are_distinct_real_ptrace_events(self):
+        import subprocess
+        import sys
+
+        # Use a dedicated tracer process. If it fails after arming EXITKILL,
+        # the kernel terminates its exact traced descendants.
+        script = """
+import ctypes, os, signal, sys
+from tools.studio_installed_fixture import conversion_registry_fence as fence
+
+ptrace = ctypes.CDLL(None, use_errno=True).ptrace
+pid = os.fork()
+if pid == 0:
+    if ptrace(0, 0, None, None):  # TRACEME
+        os._exit(77)
+    os.kill(os.getpid(), signal.SIGSTOP)
+    os.execv(sys.executable, [sys.executable, "-B", "-c",
+                             "import os; child = os.fork(); os._exit(0)"])
+
+_, status = os.waitpid(pid, 0)
+if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 77:
+    sys.exit(77)
+assert os.WIFSTOPPED(status)
+opts = 0x100000 | 0x10 | 0x02  # EXITKILL | TRACEEXEC | TRACEFORK
+if ptrace(0x4200, pid, None, ctypes.c_void_p(opts)):
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    raise RuntimeError("trace options unavailable")
+assert ptrace(7, pid, None, None) == 0
+_, status = os.waitpid(pid, 0)
+assert fence._stock_exec_stop(pid, status)
+try:
+    fence._forked_pid(pid, status)
+except fence.FenceUnverified:
+    pass
+else:
+    raise RuntimeError("exec admitted as fork")
+assert ptrace(7, pid, None, None) == 0
+_, status = os.waitpid(pid, 0)
+assert not fence._stock_exec_stop(pid, status)
+child = fence._forked_pid(pid, status)
+assert child > 1
+for observed in (pid, child):
+    os.kill(observed, signal.SIGKILL)
+for observed in (pid, child):
+    while not os.WIFSIGNALED(os.waitpid(observed, 0x40000000)[1]):
+        pass
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], capture_output=True, timeout=5
+        )
+        if result.returncode == 77:
+            self.skipTest("private child ptrace unavailable")
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
     def test_only_the_two_expiring_peer_ports_and_the_original_socket_leaf(self):
         self.assertEqual(self.rules.install().split(), _POLICY.split())
         self.rules.readback(_POLICY.encode(), 0, 0)
@@ -268,6 +323,9 @@ class KernelHandoffTests(TestCase):
             lease._dns_seconds = 3
             stage = egress.HeldProcess(13, fd)
             pasta = egress.HeldProcess(14, fd)
+            lease._first_pasta = Mock()
+            lease._first_pasta._exited.return_value = True
+            lease._daemon = None if mismatch == "daemon lineage" else pasta
             podman = fd
             if mismatch == "podman ELF":
                 podman = stack.enter_context(open(fence.__file__, "rb")).fileno()
@@ -437,6 +495,7 @@ class KernelHandoffTests(TestCase):
 
     def test_activation_cannot_change_attested_stage_inputs(self):
         self.assertEqual(self.exercise(captured_pid=12), ["revoke"])
+        self.assertEqual(self.exercise(mismatch="daemon lineage"), ["revoke"])
         for mismatch in ("script digest", "podman ELF"):
             with self.subTest(mismatch=mismatch):
                 self.assertEqual(self.exercise(mismatch=mismatch), ["revoke"])

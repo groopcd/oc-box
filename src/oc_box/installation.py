@@ -28,6 +28,7 @@ RUNTIME_FILES = (
     "runtime_safeguard.py",
     "entrypoint_migration.py",
     "studio_init_offer.py",
+    "studio_approval.py",
     "studio_session_provenance.py",
     "studio_stopped_projection.py",
     "studio_stopped_restore.py",
