@@ -12,8 +12,8 @@ IPv4 nameserver. Stock Podman and pasta run there; the browsers and decline
 never enter it. This component must run in that approval network namespace.
 
 The supervisor traces the known stock attach's children from birth. It must
-    call capture() at the *first* stock pasta PTRACE_EVENT_EXEC, before releasing
-    the stop, and record_daemon_fork() at its held PTRACE_EVENT_FORK. Use an audited
+call capture() at the *first* stock pasta PTRACE_EVENT_EXEC, before releasing
+the stop, and record_daemon_fork() at its held PTRACE_EVENT_FORK. Use an audited
 stock non-AVX2 CPU profile so pasta does not switch executables. The cgroup is
 a fresh, non-delegated, root-owned top-level leaf in the initial cgroup
 namespace. Neither the leaf nor the private netns is reused after any outcome.
@@ -25,8 +25,9 @@ Its exact process must acknowledge the listening socket before TCP admission;
 the guardian releases held DNS and serves only after verified policy readback.
 The nftables sets cut off even established private traffic when they expire.
 close() removes both permissions, observes the guardian exit, and leaves the
-default-deny chains installed until the supervisor destroys the namespace. The
-supervisor still needs independent packet-cutoff evidence before the probe.
+default-deny chains installed until the supervisor destroys the namespace.
+The witness-only permission is bounded to a single local TCP tuple after
+TLS/DNS withdrawal and cleared before guardian reap and probe admission.
 """
 
 from contextlib import ExitStack, contextmanager
@@ -64,6 +65,8 @@ _MAX_SECONDS = 600
 _HOLD_NS = 5 * _NS
 _TIMED = struct.Struct("!cQ")
 _TOKEN_BYTES = 16
+_WITNESS_PORTS = (49821, 49822, 49823, 49824)
+_WITNESS_TOKEN = 16
 _CREDENTIALS = struct.Struct("=3i")
 _FD = struct.Struct("=i")
 
@@ -78,8 +81,8 @@ def _require(ok):
 
 
 def _require_verified_supervisor(refusal):
-    # No stock capture, pinned link/routing proof or stage-to-probe revocation
-    # witness is wired into the runner. Guest root alone cannot admit this path.
+    # The isolated link and stock trace still require one measured, signed
+    # disposable-guest deployment. Guest root alone cannot admit this path.
     raise refusal(_PROOF_UNAVAILABLE)
 
 
@@ -131,14 +134,15 @@ def _control_packet(wire, size, sender, *, files=None, rights=0):
 
 
 class _Rules:
-    def __init__(self, leaf, inode):
+    def __init__(self, leaf, inode, *, witness=False):
         _require(type(leaf) is str and _LEAF.fullmatch(leaf))
         self.leaf = leaf
         self.inode = inode
+        self.witness = witness
 
     def _base(self, cgroup):
         yield f"table inet {_TABLE} {{"
-        for name in ("dns", "tls"):
+        for name in self._permissions():
             yield from (
                 f"set {name} {{",
                 "type ipv4_addr",
@@ -146,6 +150,11 @@ class _Rules:
                 "flags timeout",
                 "}",
             )
+        if self.witness:
+            for name in ("early", "established", "fresh", "control"):
+                yield f"counter {name} {{"
+                yield "packets 0 bytes 0"
+                yield "}"
         for chain, interface in (("output", "oifname"), ("input", "iifname")):
             yield f"chain {chain} {{"
             yield f"type filter hook {chain} priority -300; policy drop;"
@@ -160,21 +169,57 @@ class _Rules:
                     packet = (
                         f"ip saddr @{name} ip daddr {_LOCAL} {protocol} sport {port}"
                     )
+                if self.witness and name == "tls":
+                    # The diagnostic outside-leaf source port is reserved
+                    # exclusively for the short, local-only control window.
+                    side = "sport" if chain == "output" else "dport"
+                    packet += f" tcp {side} != {_WITNESS_PORTS[3]}"
                 yield f'{interface} "{_VETH}" {packet} accept'
+            if self.witness and chain == "output":
+                yield (
+                    f'{interface} "{_VETH}" ip saddr {_LOCAL} ip daddr @witness '
+                    f'tcp sport {_WITNESS_PORTS[3]} tcp dport 443 counter name "control" accept'
+                )
+            elif self.witness:
+                yield (
+                    f'{interface} "{_VETH}" ip saddr @witness ip daddr {_LOCAL} '
+                    f"tcp sport 443 tcp dport {_WITNESS_PORTS[3]} accept"
+                )
+            if self.witness:
+                for name, port in zip(
+                    ("early", "established", "fresh", "control"), _WITNESS_PORTS
+                ):
+                    if chain == "output":
+                        packet = f"ip saddr {_LOCAL} ip daddr {_PEER} tcp sport {port} tcp dport 443"
+                        if name != "control":
+                            packet += f" socket cgroupv2 level 1 {cgroup}"
+                        suffix = (
+                            ' counter name "' + name + '"' if name != "control" else ""
+                        )
+                        yield f'{interface} "{_VETH}" {packet}{suffix} drop'
+                    else:
+                        yield (
+                            f'{interface} "{_VETH}" ip saddr {_PEER} ip daddr {_LOCAL} '
+                            f"tcp sport 443 tcp dport {port} drop"
+                        )
             yield "}"
         yield from (
             "chain forward {",
             "type filter hook forward priority -300; policy drop;",
             "}",
-            "}",
         )
+        yield "}"
+
+    def _permissions(self):
+        return ("dns", "tls", "witness") if self.witness else ("dns", "tls")
 
     def install(self):
         return "\n".join(self._base(f'"{self.leaf}"')) + "\n"
 
-    def update(self, dns, tls):
+    def update(self, dns, tls, control=0):
         lines = []
-        for name, seconds in (("dns", dns), ("tls", tls)):
+        _require(not control or self.witness)
+        for name, seconds in zip(self._permissions(), (dns, tls, control)):
             _require(type(seconds) is int and 0 <= seconds <= _MAX_SECONDS)
             lines.append(f"flush set inet {_TABLE} {name}")
             if seconds:
@@ -183,7 +228,7 @@ class _Rules:
                 )
         return "\n".join(lines) + "\n"
 
-    def readback(self, raw, dns, tls):
+    def readback(self, raw, dns, tls, control=0):
         # Compare the complete numeric ruleset, including the drop policies.
         # The stock printer may show the cgroup path or the kernel inode ID.
         # Numeric time printout truncates to seconds. A lease below the least
@@ -191,17 +236,32 @@ class _Rules:
         observed = []
         found = {}
         counted = set()
+        counters = {}
+        current_counter = None
         current_set = None
         for line in raw.decode("ascii").splitlines():
             line = " ".join(line.split())
             if not line:
                 continue
-            if line in ("set dns {", "set tls {"):
+            if line in {f"set {name} {{" for name in self._permissions()}:
                 current_set = line.split()[1]
+            if self.witness and line.startswith("counter ") and line.endswith(" {"):
+                current_counter = line.split()[1]
+                _require(
+                    current_counter in ("early", "established", "fresh", "control")
+                )
+            if current_counter is not None and line.startswith("packets "):
+                match = re.fullmatch(r"packets ([0-9]{1,20}) bytes ([0-9]{1,20})", line)
+                _require(match and current_counter not in counters)
+                counters[current_counter] = tuple(map(int, match.groups()))
+                line = "packets 0 bytes 0"
             if line == "}":
                 current_set = None
+                current_counter = None
             if line == "size 1 # count 1":
-                _require(current_set in ("dns", "tls") and current_set not in counted)
+                _require(
+                    current_set in self._permissions() and current_set not in counted
+                )
                 counted.add(current_set)
                 line = "size 1"
             if line.startswith("elements"):
@@ -210,7 +270,9 @@ class _Rules:
                     line,
                 )
                 _require(
-                    match and current_set in ("dns", "tls") and current_set not in found
+                    match
+                    and current_set in self._permissions()
+                    and current_set not in found
                 )
                 timeout, expires = map(int, match.groups())
                 _require(0 < expires <= timeout)
@@ -220,8 +282,8 @@ class _Rules:
         expected = [line.rstrip(";") for line in self._base(f'"{self.leaf}"')]
         observed = [
             line.replace(
-                f"socket cgroupv2 level 1 {self.inode} accept",
-                f'socket cgroupv2 level 1 "{self.leaf}" accept',
+                f"socket cgroupv2 level 1 {self.inode} ",
+                f'socket cgroupv2 level 1 "{self.leaf}" ',
             ).rstrip(";")
             for line in observed
         ]
@@ -230,11 +292,16 @@ class _Rules:
             found
             == {
                 name: seconds
-                for name, seconds in (("dns", dns), ("tls", tls))
+                for name, seconds in zip(self._permissions(), (dns, tls, control))
                 if seconds
             }
             and counted <= found.keys()
         )
+        _require(
+            not self.witness
+            or counters.keys() == {"early", "established", "fresh", "control"}
+        )
+        return counters
 
 
 def _nft(*args, script=None):
@@ -305,7 +372,19 @@ def _forked_pid(pid, wait_status):
 
 class _Fence:
     def __init__(
-        self, files, leaf, fd, upstream, browser, interface, deadline_ns, wire, guardian
+        self,
+        files,
+        leaf,
+        fd,
+        upstream,
+        browser,
+        interface,
+        deadline_ns,
+        wire,
+        guardian,
+        *,
+        topology=None,
+        executable=None,
     ):
         self._files = files
         self._leaf, self._fd = leaf, fd
@@ -314,7 +393,9 @@ class _Fence:
         self._deadline_ns = deadline_ns
         self._wire = wire
         self._guardian = guardian
-        self._rules = _Rules(leaf, os.fstat(fd).st_ino)
+        self._topology = topology
+        self._nft_executable = executable
+        self._rules = _Rules(leaf, os.fstat(fd).st_ino, witness=topology is not None)
         self._expected = self._attach = self._podman_stamp = self._pasta_stamp = None
         self._dns_seconds = 0
         self._capture_attempted = self._activation_attempted = False
@@ -324,6 +405,7 @@ class _Fence:
         self._first_pasta = self._daemon = None
         self._launcher_attach = None
         self._withdrawn = False
+        self._control_seconds = 0
         self._held = None
 
     def active_binding(self, binding):
@@ -337,7 +419,11 @@ class _Fence:
         _require(deadline_ns == self._deadline_ns and monotonic_ns() < deadline_ns)
         self._guardian._live()
         binding.recheck()
-        self._set()
+        if self._rules.witness:
+            self._control_seconds = self._seconds(8)
+            self._set(control=self._control_seconds)
+        else:
+            self._set()
         self._withdrawn = True
         self._guardian._live()
         binding.recheck()
@@ -345,6 +431,11 @@ class _Fence:
 
     def verify_denied(self):
         self._readback()
+
+    def verify_empty_leaf(self):
+        self._scope()
+        _require(not _leaf_read(self._fd, "cgroup.procs"))
+        _require(not _leaf_read(self._fd, "cgroup.threads"))
 
     def reap_guardian(self):
         """Reap this exact direct child; pidfd readability alone is exit."""
@@ -377,14 +468,36 @@ class _Fence:
             and _leaf_read(self._fd, "cgroup.stat").splitlines()[:1]
             == [b"nr_descendants 0"]
         )
+        if self._topology is not None:
+            self._topology()
 
-    def _readback(self, dns=0, tls=0):
+    def _readback(self, dns=0, tls=0, control=0):
         self._scope()
-        self._rules.readback(_nft("-n", "-T", "-y", "list", "ruleset"), dns, tls)
+        return self._rules.readback(
+            self._native("-n", "-T", "-y", "list", "ruleset"), dns, tls, control
+        )
 
-    def _set(self, dns=0, tls=0):
-        _require(not _nft("-f", "-", script=self._rules.update(dns, tls)))
-        self._readback(dns, tls)
+    def _native(self, *args, script=None):
+        if self._nft_executable is None:
+            return _nft(*args, script=script)
+        return self._nft_executable.run(
+            args,
+            monotonic_ns() + _NS,
+            limit=8192,
+            input_bytes=None if script is None else script.encode("ascii"),
+        )
+
+    def cutoff_counters(self):
+        """Kernel evidence in addition to the independently observed peer packets."""
+        _require(self._rules.witness)
+        return self._readback(control=self._control_seconds)
+
+    def _set(self, dns=0, tls=0, control=0):
+        self._scope()
+        _require(
+            not self._native("-f", "-", script=self._rules.update(dns, tls, control))
+        )
+        self._readback(dns, tls, control)
 
     def _seconds(self, maximum):
         # Reserve time for the transaction; no refresh and no rounding up.
@@ -561,7 +674,7 @@ class _Fence:
         self._held = packet
         return until
 
-    def activate(self, binding, daemon, *, approval=None):
+    def activate(self, binding, daemon, *, approval=None, witness=None):
         """After the initial local lookup is held, admit private TCP to the peer.
 
         ``daemon`` is the pidfd returned by record_daemon_fork(); discovering
@@ -576,6 +689,12 @@ class _Fence:
                 and daemon is self._daemon
                 and self._first_pasta is not None
                 and self._first_pasta._exited()
+                and (
+                    witness is None
+                    or type(witness) is bytes
+                    and len(witness) == _WITNESS_TOKEN
+                )
+                and (self._rules.witness == (witness is not None))
             )
             self._activation_attempted = True
             if approval is not None:
@@ -634,13 +753,14 @@ class _Fence:
             subjects = (binding.owner, binding.attach, binding.stage, binding.pasta)
             rights = struct.pack("=4i", *(process.pidfd for process in subjects))
             token = os.urandom(_TOKEN_BYTES)
+            grant = b"G" + token + (witness or b"")
             _require(
                 self._wire.sendmsg(
-                    [b"G" + token],
+                    [grant],
                     [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)],
                     socket.MSG_DONTWAIT,
                 )
-                == 1 + _TOKEN_BYTES
+                == len(grant)
             )
             if approval is None:
                 self._wait_for_listener(token, until)
@@ -705,6 +825,8 @@ def kernel_fence(
     control,
     guardian,
     approval=None,
+    topology=None,
+    executable=None,
 ):
     """Refuse until a verified supervisor can safely install default deny."""
     _require_verified_supervisor(FenceUnverified)
@@ -732,6 +854,8 @@ def kernel_fence(
             for name in ("cgroup.procs", "cgroup.threads"):
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 _require(stat.S_ISREG(info.st_mode) and _private_root_owned(info))
+            if topology is not None:
+                _require(executable is not None and not os.fstat(fd).st_mode & 0o077)
             upstream_copy = stage_egress._retain(stack, upstream)
             browser_copy = stage_egress._retain(stack, browser)
             guard = stage_egress.HeldProcess(
@@ -752,12 +876,14 @@ def kernel_fence(
                 deadline_ns,
                 wire,
                 guard,
+                topology=topology,
+                executable=executable,
             )
             fence._scope()
             _require(not _leaf_read(fd, "cgroup.procs"))
-            _require(not _nft("-n", "list", "ruleset"))
+            _require(not fence._native("-n", "list", "ruleset"))
             stack.callback(fence.close_and_reap)
-            _require(not _nft("-f", "-", script=fence._rules.install()))
+            _require(not fence._native("-f", "-", script=fence._rules.install()))
             fence._readback()
             watched = [wire, guard.pidfd]
             if approval is not None:

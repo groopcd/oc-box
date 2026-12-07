@@ -31,21 +31,12 @@ from . import conversion_attach_trace as trace
 from . import conversion_registry_fence as registry
 from . import conversion_stage_egress as egress
 from .conversion_approval import ArmedStage
+from .conversion_registry_link import IsolatedLink, RegistryLink
 
 
 _VERSION = "2.4.1"
 _RELEASE = "conversion-stock-attach-unverified"
 _FD_NAME = re.compile(r"[3-9]|[1-9][0-9]{1,8}")
-
-
-@dataclass(frozen=True, slots=True, repr=False)
-class RegistryLink:
-    leaf: str
-    approval_ns: int
-    browser_ns: int
-    interface: int
-    control: object
-    guardian: egress.HeldProcess
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -279,10 +270,8 @@ class StockAttach:
     its ``container`` results are native inspect rows. ``exists``
     returns the exact engine exit 0 (present) or 1 (absent). All take
     ``deadline_ns=`` and must avoid competing Podman commands during the first
-    exec stop. ``observe_established`` pins a live flow during the grant;
-    ``established_denied`` and ``new_denied`` use independent packet evidence.
-    ``link`` allocates no public access by itself; its context supplies the
-    directly forked guardian and dedicated link until cleanup and reap.
+    exec stop. ``link`` is the fixed IsolatedLink, with the directly forked
+    guardian and the same cgroup, socket and packet evidence until cleanup.
     """
 
     def __init__(
@@ -300,17 +289,12 @@ class StockAttach:
         inspect,
         exists,
         link,
-        observe_established,
-        established_denied,
-        new_denied,
     ):
         self.box, self.owner, self.uid, self.boot = box, owner, uid, boot
         self.prefix, self.runtime = prefix, runtime
         self.podman_elf, self.pasta_elf = podman_elf, pasta_elf
         self.check_store, self.inspect, self.exists = check_store, inspect, exists
         self.link = link
-        self.observe_established = observe_established
-        self.established_denied, self.new_denied = established_denied, new_denied
         self._used = False
 
     def _current(self, wire, deadline):
@@ -350,6 +334,7 @@ class StockAttach:
             and isinstance(self.runtime, Path)
             and self.runtime.is_absolute()
             and protocol.Wire.remaining(deadline_ns) <= preflight._STAGE_SECONDS
+            and type(self.link) is IsolatedLink
         )
         self._used = True
         self._current(wire, deadline_ns)
@@ -390,7 +375,9 @@ class StockAttach:
                 except FileNotFoundError:
                     continue
                 raise protocol.Unverified()
-            link = files.enter_context(self.link(deadline_ns=deadline_ns))
+            link = files.enter_context(
+                self.link(deadline_ns=deadline_ns, approval=wire)
+            )
             protocol.require(type(link) is RegistryLink)
             fence = files.enter_context(
                 registry.kernel_fence(
@@ -402,9 +389,12 @@ class StockAttach:
                     control=link.control,
                     guardian=link.guardian,
                     approval=wire,
+                    topology=link.topology,
+                    executable=link.nft,
                 )
             )
             self._current(wire, deadline_ns)
+            link.witness.before(fence)
             _readback_directories(directories)
 
             def cancel():
@@ -417,25 +407,23 @@ class StockAttach:
                 trace.seize_owner(self.owner, wire, deadline_ns, abort=cancel)
             )
             files.callback(cancel)
-            live_flow = []
             ready_binding = []
+            observations = []
             artifacts = directories[1][1]
 
             @contextmanager
             def activate(*, deadline_ns):
-                protocol.require(deadline_ns == request.cutoff and not live_flow)
+                protocol.require(deadline_ns == request.cutoff and not ready_binding)
                 _readback_directories(directories)
                 traced.release_owner()
                 with self._activate(
                     files, traced, plan, debian, wire, fence, link, deadline_ns
                 ) as binding:
-                    live_flow.append(
-                        self.observe_established(binding, deadline_ns=deadline_ns)
-                    )
-                    protocol.require(live_flow[0] is not None)
+                    link.witness.observe(binding)
                     _ready_barrier(
                         binding, artifacts, self.uid, wire, fence, deadline_ns
                     )
+                    link.witness.prove_live()
                     ready_binding.append(binding)
                     yield binding
 
@@ -455,11 +443,14 @@ class StockAttach:
 
             def established(*, deadline_ns):
                 check_cutoff(deadline_ns)
-                return self.established_denied(live_flow[0], deadline_ns=deadline_ns)
+                protocol.require(not observations)
+                observations.extend(link.witness.deny(ready_binding[0]))
+                return observations[0]
 
             def new(*, deadline_ns):
                 check_cutoff(deadline_ns)
-                return self.new_denied(ready_binding[0], deadline_ns=deadline_ns)
+                protocol.require(len(observations) == 2)
+                return observations[1]
 
             def release(*, deadline_ns):
                 check_cutoff(deadline_ns)
@@ -471,6 +462,7 @@ class StockAttach:
                     probe != plan.container and preflight.SHA256.fullmatch(probe)
                 )
                 self._current(wire, deadline_ns)
+                fence.verify_empty_leaf()
                 return (
                     self._absent(probe, deadline_ns)
                     and self._absent(
@@ -478,6 +470,11 @@ class StockAttach:
                     )
                     and not os.path.lexists(plan.scratch)
                 )
+
+            def finish(*, deadline_ns):
+                protocol.Wire.remaining(deadline_ns)
+                link.retire_leaf()
+                protocol.Wire.remaining(deadline_ns)
 
             yield ArmedStage(
                 plan.reference,
@@ -491,6 +488,7 @@ class StockAttach:
                 new,
                 release,
                 probe_removed,
+                finish,
             )
 
     def _absent(self, target, deadline):
@@ -588,7 +586,7 @@ class StockAttach:
             browser=link.browser_ns,
             launcher_attach=direct,
         ) as binding:
-            fence.activate(binding, daemon, approval=wire)
+            fence.activate(binding, daemon, approval=wire, witness=link.witness.token)
             yield binding
 
     def _pin_python(self, files, proc, plan, deadline):
