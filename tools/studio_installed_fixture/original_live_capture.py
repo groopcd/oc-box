@@ -20,6 +20,7 @@ import termios
 from time import monotonic
 
 from . import original_area_capture as area
+from .original_pipewire_peer import PipeWireAdmission, _ServingProcess
 from . import original_visible_pair as pair
 from . import stock_browser, stock_window, x11_collect as x11
 
@@ -40,13 +41,12 @@ class DesktopAdmission:
     """Handoff from the independently admitted disposable desktop supervisor.
 
     Hold the compositor pidfd and the reviewed native worker open throughout.
-    `bus_peer` and `pipewire_peer` are the verified listener credentials, not
-    names or values guessed from the environment. For a socket-activated
-    endpoint the supervisor must also establish the admitted serving process
-    and its continued custody of the listener. `current` rechecks all those
-    pins, the stock GNOME/Xorg profile and the controlled PipeWire graph
-    policy, returning this exact admission. No environment or boolean opt-in
-    confers this authority.
+    `bus_peer` and `pipewire_peer` are verified listener credentials. The
+    separate `pipewire_server` carries the same boot as the ordered case
+    worker and the held original PipeWire main-process pidfd. `current`
+    rechecks those pins, the stock GNOME/Xorg profile and the controlled
+    PipeWire graph policy, returning this exact admission. Listener
+    credentials alone cannot authorize a crop.
     """
 
     session: str
@@ -58,6 +58,7 @@ class DesktopAdmission:
     worker_fd: int
     worker_sha256: str
     current: object
+    pipewire_server: PipeWireAdmission | None = None
 
 
 def _worker_image(admission):
@@ -368,6 +369,9 @@ class _SeatedSource:
         self.paths = {
             path: self._socket_stamp(path) for path in (self.bus, self.pipewire)
         }
+        self.pipewire_process = _ServingProcess(
+            admission.pipewire_server, files, deadline
+        )
         self.crops = ()
         self.retired = None
         stage = _geometry(self.wire, self.wire.root, deadline)
@@ -398,7 +402,7 @@ class _SeatedSource:
             x11._peer(wire) == peer and self._socket_stamp(path) == self.paths[path],
             _SEAT,
         )
-        return wire.fileno()
+        return wire
 
     def current(self, *, deadline):
         desktop, wire = self.admission, self.wire
@@ -417,6 +421,7 @@ class _SeatedSource:
             _SEAT,
         )
         self.server.current()
+        self.pipewire_process.current(deadline)
         x11._authority_current(self.authority, deadline)
         width, height = self.binding.stage_size
         area._require(
@@ -460,14 +465,31 @@ class _SeatedSource:
         )
         with ExitStack() as files:
             bus = self._connect(files, self.bus, desktop.bus_peer, frame)
-            fds = (bus, desktop.compositor_pidfd)
-            if rect:
-                fds += (
-                    self._connect(files, self.pipewire, desktop.pipewire_peer, frame),
-                )
-            return _run_worker(
-                self.image, packet, fds, kind=2 if rect else 1, deadline=end
+            fds = (bus.fileno(), desktop.compositor_pidfd)
+            if rect is None:
+                return _run_worker(self.image, packet, fds, kind=1, deadline=end)
+            connection = self._connect(
+                files, self.pipewire, desktop.pipewire_peer, frame
             )
+            peer = files.enter_context(
+                self.pipewire_process.accepted(connection, frame)
+            )
+            self.current(deadline=frame)
+            peer.recheck(frame)
+            # The parent retains the same client OFD until after native
+            # retirement, exact worker reap and the accepted endpoint recheck.
+            # The worker receives a duplicate; the parent sends no PW traffic.
+            serial, fd = _run_worker(
+                self.image, packet, (*fds, connection.fileno()), kind=2, deadline=end
+            )
+            try:
+                self.current(deadline=deadline)
+                peer.recheck(deadline)
+            except BaseException:
+                if fd is not None:
+                    os.close(fd)
+                raise
+            return serial, fd
 
     def record(self, request, *, deadline):
         self.retired = None
@@ -543,6 +565,7 @@ def observe_original_pair(
         and desktop.compositor_pidfd >= 3
         and area._ints(desktop.bus_peer, 3)
         and area._ints(desktop.pipewire_peer, 3)
+        and type(desktop.pipewire_server) is PipeWireAdmission
         and type(desktop.worker_fd) is int
         and desktop.worker_fd >= 3
         and type(desktop.worker_sha256) is str
