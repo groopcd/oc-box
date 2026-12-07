@@ -883,6 +883,60 @@ class FirstPartyViewGestureTests(unittest.TestCase):
             )
             core.assert_not_called()
 
+    def test_panel_choice_is_the_exact_unique_button_in_the_approved_navigation(self):
+        panel = actor.manager_panel_navigation.Panel.BACKUPS
+        routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
+        button, duplicate = _ref("backup_panel"), _ref("duplicate_backup_panel")
+
+        @contextmanager
+        def witness(*_args, **kwargs):
+            self.assertEqual(
+                kwargs["arm_probe"].keywords, {"action_role": "open-backups"}
+            )
+            yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
+
+        for multiple in (False, True):
+            with (
+                self.subTest(multiple=multiple),
+                self.fixture(approve_panels=True, core_delivery=False) as ax,
+                patch.object(
+                    actor.xorg_click_trace, "collect_output_click", side_effect=witness
+                ),
+            ):
+                ax.states[_PANELS] = ax.shown
+                ax.children[_PANELS] = [button, duplicate] if multiple else [button]
+                for node in ax.children[_PANELS]:
+                    ax.roles[node] = "push button"
+                    ax.markup[node] = {"tag": "button"}
+                    ax.states[node] = ax.shown | ax.enabled
+                original_name = ax.read.name.side_effect
+                ax.read.name.side_effect = lambda node: (
+                    "Backup/Restore"
+                    if node in ax.children[_PANELS]
+                    else original_name(node)
+                )
+                ax.read.at_point.return_value = button
+
+                def choose():
+                    return actor.route_workspace_panel(
+                        ax.browser,
+                        ax.tab,
+                        panel=panel,
+                        session="c12",
+                        window=_TARGET.window,
+                        point=(34, 56),
+                        deadline=_due(),
+                        xi2_devices=(2, 4),
+                    )
+
+                if multiple:
+                    with self.assertRaises(delivery.DeliveryUnverified):
+                        choose()
+                    self.assertFalse(ax.server.writes)
+                else:
+                    self.assertIs(choose(), routed)
+                    self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
+
     def test_source_scope_hit_and_admission_are_required_before_send(self):
         for case in (
             "label only",
