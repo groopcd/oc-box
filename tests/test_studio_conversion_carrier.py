@@ -271,6 +271,7 @@ class CarrierTests(TestCase):
             worker = carrier._Worker(None, None, (), lambda: None)
             worker.process = proc
             worker.pidfd = os.pidfd_open(proc.pid)
+            worker._exec_verified = True
             files.callback(os.close, worker.pidfd)
             self.assertEqual(
                 select.select([worker.pidfd], [], [], 3)[0], [worker.pidfd]
@@ -283,6 +284,33 @@ class CarrierTests(TestCase):
             proc.returncode = None
             self.assertEqual(proc.wait(timeout=3), 0)
             worker.require_reaped()
+
+    def test_fork_to_exec_timeout_keeps_exact_child_for_cleanup(self):
+        bridge = SimpleNamespace(
+            carrier=os.getpid(),
+            plan=SimpleNamespace(batch=Path.cwd(), environment={}),
+        )
+        worker = carrier._Worker(bridge, None, (), lambda: None)
+
+        def never_exec():
+            signal.pause()
+
+        import signal
+
+        try:
+            with self.assertRaises(protocol.Unverified):
+                worker._fork_worker(
+                    ("/usr/bin/false",),
+                    never_exec,
+                    (),
+                    (),
+                    monotonic_ns() + 200_000_000,
+                )
+            self.assertIsNotNone(worker.pidfd)
+            self.assertFalse(worker._exec_verified)
+        finally:
+            worker.close()
+        self.assertEqual(worker.process.returncode, -signal.SIGKILL)
 
     def test_exact_ancestry_and_role_commands_are_checked_from_live_processes(self):
         with TemporaryDirectory() as directory, ExitStack() as files:
@@ -402,7 +430,7 @@ class CarrierTests(TestCase):
         bridge = SimpleNamespace(identity=SimpleNamespace(uid=23, gid=24))
         worker = carrier._Worker(bridge, None, (), Mock())
         with (
-            patch.object(carrier.subprocess, "Popen") as launch,
+            patch.object(carrier._Worker, "_fork_worker") as launch,
             self.assertRaises(protocol.Unverified),
         ):
             worker.spawn(SimpleNamespace(name="conversion-decline"), 8, 15)

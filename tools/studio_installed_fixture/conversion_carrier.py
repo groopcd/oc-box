@@ -8,7 +8,6 @@ import select
 import signal
 import socket
 import struct
-import subprocess
 from threading import active_count, current_thread, main_thread
 
 from oc_box import studio_approval as protocol
@@ -141,7 +140,7 @@ class Bridge:
             protocol.require(raw == _READY)
             holder = _Worker(self, response, tuple(fds), files.close)
             try:
-                result = dispatch(holder.spawn, self.deadline / protocol.SECOND)
+                result = dispatch(holder.spawn, self.deadline)
                 holder.require_reaped()
             finally:
                 holder.close()
@@ -291,12 +290,21 @@ def _exercise_chain(files, plan, identity, worker, pid, scope, net, loans):
     return _Ancestry(tuple(chain), pid, scope, net, identity, plan.common[0])
 
 
+@dataclass(slots=True)
+class ScopedWorkerProcess:
+    """The direct fork whose exact wait remains with the ordered carrier."""
+
+    pid: int
+    returncode: int | None = None
+
+
 class _Worker:
     def __init__(self, bridge, response, loans, retire_loans):
         self.bridge, self.response, self.loans = bridge, response, loans
         self.retire_loans = retire_loans
         self.process = self.pidfd = None
         self._started = False
+        self._exec_verified = False
 
     def spawn(self, case, result_fd, deadline):
         bridge = self.bridge
@@ -341,33 +349,13 @@ class _Worker:
             os.setresgid(identity.gid, identity.gid, identity.gid)
             os.setresuid(identity.uid, identity.uid, identity.uid)
 
-        interrupted = False
-
-        def interrupt(*_):
-            nonlocal interrupted
-            interrupted = True
-
-        previous = signal.signal(signal.SIGINT, interrupt)
-        try:
-            self.process = subprocess.Popen(
-                bridge.plan.argv("worker", result_fd, self.loans),
-                env=bridge.plan.environment,
-                cwd=bridge.plan.batch,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                preexec_fn=place,
-                pass_fds=(result_fd, *self.loans, cgroup, net),
-            )
-        finally:
-            try:
-                self.retire_loans()
-            finally:
-                signal.signal(signal.SIGINT, previous)
-        if interrupted:
-            raise KeyboardInterrupt
-        self.pidfd = os.pidfd_open(self.process.pid)
+        self._fork_worker(
+            bridge.plan.argv("worker", result_fd, self.loans),
+            place,
+            (result_fd, *self.loans, cgroup, net),
+            self.loans + (result_fd,),
+            bridge.deadline,
+        )
         _send(
             self.response,
             _PLACED.pack(b"W", self.process.pid, result_fd, *self.loans),
@@ -375,8 +363,72 @@ class _Worker:
         )
         return self.process
 
+    def _fork_worker(self, argv, place, keep, forwarded, deadline_ns):
+        """Retain the original PID before placement or exec can block."""
+        bridge = self.bridge
+        interrupted = False
+
+        def interrupt(*_):
+            nonlocal interrupted
+            interrupted = True
+
+        with ExitStack() as files:
+            reader, status = os.pipe2(os.O_CLOEXEC)
+            files.callback(os.close, reader)
+            writer = files.enter_context(os.fdopen(status, "wb", buffering=0))
+            entries = os.listdir("/proc/self/fd")
+            protocol.require(len(entries) <= 256)
+            inherited = {status, *keep, 0, 1, 2}
+            previous = signal.signal(signal.SIGINT, interrupt)
+            try:
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        signal.signal(signal.SIGINT, signal.SIG_DFL)
+                        for fd in map(int, entries):
+                            if fd not in inherited:
+                                with suppress(OSError):
+                                    os.close(fd)
+                        os.setsid()
+                        os.chdir(bridge.plan.batch)
+                        place()
+                        # Changing credentials clears parent-death custody.
+                        protocol.require(
+                            guest._LIBC.prctl(1, signal.SIGKILL, 0, 0, 0) == 0
+                            and os.getppid() == bridge.carrier
+                        )
+                        with open("/dev/null", "r+b", buffering=0) as null:
+                            for fd in (0, 1, 2):
+                                os.dup2(null.fileno(), fd)
+                        for fd in forwarded:
+                            os.set_inheritable(fd, True)
+                        protocol.Wire.remaining(deadline_ns)
+                        os.execve(argv[0], argv, bridge.plan.environment)
+                    except BaseException:
+                        with suppress(OSError):
+                            writer.write(b"X")
+                    os._exit(1)
+                self.process = ScopedWorkerProcess(pid)
+                self.pidfd = os.pidfd_open(pid)
+            finally:
+                try:
+                    writer.close()
+                    self.retire_loans()
+                finally:
+                    signal.signal(signal.SIGINT, previous)
+            if interrupted:
+                raise KeyboardInterrupt
+            _await(reader, egress.HeldProcess(pid, self.pidfd), deadline_ns)
+            protocol.require(os.read(reader, 1) == b"")
+            protocol.Wire.remaining(deadline_ns)
+            self._exec_verified = True
+
     def require_reaped(self):
-        protocol.require(self.process is not None and self.process.returncode == 0)
+        protocol.require(
+            self._exec_verified
+            and self.process is not None
+            and self.process.returncode == 0
+        )
         protocol.require(select.select([self.pidfd], [], [], 0)[0] == [self.pidfd])
         try:
             os.waitid(os.P_PIDFD, self.pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -400,11 +452,21 @@ class _Worker:
                     is None
                 ):
                     with suppress(ProcessLookupError):
-                        signal.pidfd_send_signal(fd, signal.SIGINT)
-                try:
-                    self.process.wait(timeout=_CLEANUP_SECONDS)
-                except subprocess.TimeoutExpired:
-                    raise protocol.Unverified() from None
+                        signal.pidfd_send_signal(
+                            fd, signal.SIGINT if self._exec_verified else signal.SIGKILL
+                        )
+                protocol.require(
+                    select.select([fd], [], [], _CLEANUP_SECONDS)[0] == [fd]
+                )
+                status = os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG)
+                protocol.require(
+                    status is not None and status.si_pid == self.process.pid
+                )
+                self.process.returncode = (
+                    status.si_status
+                    if status.si_code == os.CLD_EXITED
+                    else -status.si_status
+                )
         finally:
             if self.pidfd is not None:
                 os.close(self.pidfd)

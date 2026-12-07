@@ -352,7 +352,6 @@ def collect_loan(
         archive = files.enter_context(os.fdopen(sdk_fd, "rb"))
         os.set_inheritable(sdk_fd, False)
         _require(type(cutoff_ns) is int)
-        cutoff_ns = min(cutoff_ns, int(deadline * protocol.SECOND))
         protocol.Wire.remaining(cutoff_ns)
         info = os.fstat(sdk_fd)
         _require(

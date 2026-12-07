@@ -73,7 +73,8 @@ def _complete(approver, result, deadline_ns, *, retire_scope, reviewed_guest):
     guest.reap(approver, deadline_ns)
     retire_scope()
     protocol.Wire.remaining(deadline_ns)
-    protocol.require(reviewed_guest() is True)
+    protocol.require(reviewed_guest(deadline_ns=deadline_ns) is True)
+    protocol.Wire.remaining(deadline_ns)
     return CompletedApproval(result)
 
 
@@ -466,10 +467,12 @@ def run(
         and type(measurements) is Measurements
         and type(plan) is carrier.OrderedPlan
         and measurements.warm_sdk == identity.warm_sdk
-        and reviewed_guest() is True
         and egress._network(Path("/proc/thread-self/ns/net"))
         == egress._net_identity(topology.initial_net)
     )
+    protocol.Wire.remaining(deadline_ns)
+    protocol.require(reviewed_guest(deadline_ns=deadline_ns) is True)
+    protocol.Wire.remaining(deadline_ns)
     plan = plan.bind(batch, identity, deadline_ns=deadline_ns)
     protocol.require(plan.common[7] == measurements.interpreter)
     topology.identities()

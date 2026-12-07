@@ -305,8 +305,7 @@ class _Trace:
                 return
             if os.WIFSTOPPED(status):
                 event = self._event(status)
-                if strict:
-                    protocol.require(event != _EXEC)
+                protocol.require(event != _EXEC)
                 if event in (_FORK, _VFORK, _CLONE):
                     child, process = self._birth(tid, cleanup_deadline=deadline)
                     if strict:

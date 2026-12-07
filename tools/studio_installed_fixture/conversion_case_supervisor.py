@@ -25,7 +25,7 @@ from . import conversion_registry_link, conversion_stage_egress as egress
 
 
 _BIND = struct.Struct("!c32s16sIIQ")
-_TASK = struct.Struct("!c32sI")
+_TASK = struct.Struct("!c32sIQ")
 _RECEIPT = struct.Struct("!c32s32s32s40s40s")
 _REFUSAL = "conversion-approval-supervisor-unavailable"
 
@@ -234,7 +234,7 @@ class Nursery:
                 and digest == identity.digest()
                 and boot == identity.boot
                 and (uid, gid) == (identity.uid, identity.gid)
-                and cutoff <= deadline_ns
+                and cutoff == deadline_ns
             )
             protocol.Wire.remaining(cutoff)
             self.approval, self.cutoff, self.identity, self.digest = (
@@ -308,7 +308,7 @@ class Nursery:
         self._files.callback(os.close, fd)
         task = egress.HeldProcess(pid, fd)
         task._live()
-        self.wire.send(_TASK.pack(b"Y", self.digest, pid), self.cutoff)
+        self.wire.send(_TASK.pack(b"Y", self.digest, pid, self.cutoff), self.cutoff)
         self._owner = task
 
     def staged(self, original, replacement):
@@ -341,10 +341,12 @@ class Nursery:
             and not self._finished
         )
         self.wire.idle()
-        self.wire.send(_TASK.pack(b"D", self.digest, self._owner.pid), self.cutoff)
+        self.wire.send(
+            _TASK.pack(b"D", self.digest, self._owner.pid, self.cutoff), self.cutoff
+        )
         _require(
             self.wire.receive(_TASK.size, self.cutoff)
-            == _TASK.pack(b"E", self.digest, self._owner.pid)
+            == _TASK.pack(b"E", self.digest, self._owner.pid, self.cutoff)
         )
         self.wire.receive(0, self.cutoff)
         self.wire.endpoint.shutdown(socket.SHUT_WR)
@@ -491,6 +493,10 @@ class Supervisor:
                 ready_sender=True,
             )
             wire.server_start(identity.boot, deadline_ns)
+            _require(
+                ancestry.current() is True
+                and egress._network(worker._live() / "ns/net") == ancestry.net
+            )
             digest = identity.digest()
             wire.send(
                 _BIND.pack(
@@ -498,8 +504,10 @@ class Supervisor:
                 ),
                 deadline_ns,
             )
-            kind, stamp, pid = _TASK.unpack(wire.receive(_TASK.size, deadline_ns))
-            _require(kind == b"Y" and stamp == digest)
+            kind, stamp, pid, cutoff = _TASK.unpack(
+                wire.receive(_TASK.size, deadline_ns)
+            )
+            _require(kind == b"Y" and stamp == digest and cutoff == deadline_ns)
             task = _pinned_owner(files, worker, pid, identity)
 
             def current(*, deadline_ns):
@@ -585,7 +593,8 @@ class Supervisor:
             wire.idle()
             wire.send(proof.pack(digest), deadline_ns)
             _require(
-                wire.receive(_TASK.size, deadline_ns) == _TASK.pack(b"D", digest, pid)
+                wire.receive(_TASK.size, deadline_ns)
+                == _TASK.pack(b"D", digest, pid, deadline_ns)
                 and task._exited()
                 and ancestry.current() is True
                 and self.released(proof, deadline_ns=deadline_ns) is True
@@ -593,7 +602,7 @@ class Supervisor:
             wire.idle()
             # This acknowledges owner retirement only. The root carrier
             # consumes the ordered result after final deny and scope cleanup.
-            wire.send(_TASK.pack(b"E", digest, pid), deadline_ns)
+            wire.send(_TASK.pack(b"E", digest, pid, deadline_ns), deadline_ns)
             control.shutdown(socket.SHUT_WR)
             wire.receive(0, deadline_ns)
 
