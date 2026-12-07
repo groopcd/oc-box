@@ -106,11 +106,9 @@ def _resident_lease(binding):
     return None
 
 
-def _resident_socket_client(resident):
+def _bound_socket_client(owner, identity):
     """Select the original carrier's transport before any worker can spawn."""
-    if resident is None:
-        return None
-    custody = resident.owner.custody
+    custody = owner.custody
     held = getattr(custody, "_held", None)
     channel = getattr(custody, "_terminal_socket_client", None)
     scope = getattr(held, "_scope", None)
@@ -124,7 +122,6 @@ def _resident_socket_client(resident):
         if channel is not None:
             raise GuestExecError()
         return None
-    identity = resident.identity
     if (
         type(intent) is not web_studio_guest_prepared_profile.TerminalIntent
         or type(channel) is not web_studio_guest_terminal_loan.OwnerSocketClient
@@ -301,7 +298,11 @@ class _DuplexProcess:
             resident = _resident_lease(binding)
             if not current(deadline):
                 raise GuestExecError()
-            channel = _resident_socket_client(resident)
+            channel = (
+                None
+                if resident is None
+                else _bound_socket_client(resident.owner, resident.identity)
+            )
             command = _command(binding) if channel is None else None
             owner = binding.owner.owner
             with workspace_control.admission(
@@ -311,7 +312,8 @@ class _DuplexProcess:
                     raise GuestExecError()
                 if resident is not None and (
                     resident.current(deadline, inspect=True) is not binding.identity
-                    or _resident_socket_client(resident) is not channel
+                    or _bound_socket_client(resident.owner, resident.identity)
+                    is not channel
                     or not current(deadline)
                 ):
                     raise GuestExecError()

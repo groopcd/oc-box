@@ -146,6 +146,7 @@ RUNTIME_FILES = (
     "web_studio_guest_prepared_work.py",
     "web_studio_guest_root_preflight.py",
     "web_studio_guest_prepared_carrier.py",
+    "web_studio_guest_terminal_attachment.py",
     "web_studio_guest_terminal_authority.py",
     "web_studio_guest_terminal_exit.py",
     "web_studio_guest_terminal_loan.py",

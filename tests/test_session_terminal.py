@@ -1,13 +1,20 @@
+import base64
+import hashlib
 from io import BytesIO
 import json
 import os
 import socket
 import struct
+from threading import Thread
+from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
 from oc_box import session_terminal as terminal
+from oc_box import tui_terminal
+from oc_box import web_studio_guest_terminal_attachment as borrowed_terminal
 
 
 def frame(payload, opcode=2, final=True):
@@ -600,6 +607,174 @@ class SessionTerminalTests(unittest.TestCase):
                             output.call_args_list,
                             [call(b"checkpoint"), call(text(exited)[1])],
                         )
+
+    def test_counted_minted_client_uses_one_loan_for_metadata_upgrade_and_exit(self):
+        session, cwd, pty_id, attachment = "ses_fixture", "/project", "pty_a", "T" * 24
+        root = "/api/session/" + session
+        listing = f"/api/experimental/session/{session}/terminal"
+        detail = "/api/experimental/persistent-pty/" + pty_id
+        info = {
+            "id": pty_id,
+            "sessionID": session,
+            "cwd": cwd,
+            "pid": 42,
+            "status": "running",
+        }
+        secret = b"A" * 43
+        auth = b"Basic " + base64.b64encode(b"opencode:" + secret)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            address = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            responses = {
+                "/api/info": {
+                    "version": "2.4.1",
+                    "pid": 135,
+                    "urls": [address],
+                    "capabilities": {"persistentPty": True},
+                },
+                root: {
+                    "data": {
+                        "id": session,
+                        "projectID": "project_exact",
+                        "location": {"directory": cwd},
+                        "time": {"created": 1, "updated": 2},
+                    }
+                },
+                detail: {"data": info},
+                listing: {"data": [info]},
+                listing + "/read": {"data": None},
+                detail + "/snapshot": {
+                    "data": {
+                        "info": {**info, "output": {"tail": 12}},
+                        "checkpoint": "Y2hlY2twb2ludA==",
+                    }
+                },
+            }
+            stream = socket.create_connection(listener.getsockname(), timeout=3)
+            peer, _ = listener.accept()
+            marks, errors = [], []
+
+            def service():
+                try:
+                    with peer, peer.makefile("rb") as reader:
+                        peer.settimeout(4)
+
+                        def request():
+                            method, target, protocol = (
+                                reader.readline(4096).decode("ascii").split()
+                            )
+                            fields = {}
+                            for _ in range(20):
+                                line = reader.readline(4096)
+                                if line == b"\r\n":
+                                    break
+                                key, value = line.split(b":", 1)
+                                fields[key.lower()] = value.strip()
+                            self.assertEqual((method, protocol), ("GET", "HTTP/1.1"))
+                            self.assertEqual(fields[b"authorization"], auth)
+                            marks.append(target)
+                            return target, fields
+
+                        for path, reply in responses.items():
+                            target, _ = request()
+                            self.assertEqual(target, path)
+                            body = json.dumps(reply).encode()
+                            peer.sendall(
+                                b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Type: application/json\r\n"
+                                + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                                + body
+                            )
+                        target, fields = request()
+                        route = urlsplit(target)
+                        self.assertEqual(route.path, detail + "/connect")
+                        self.assertEqual(
+                            parse_qs(route.query),
+                            {
+                                "cursor": ["12"],
+                                "role": ["controller"],
+                                "attachment_id": [attachment],
+                                "takeover": ["false"],
+                                "input_protocol": ["1"],
+                            },
+                        )
+                        key = fields[b"sec-websocket-key"]
+                        accept = base64.b64encode(
+                            hashlib.sha1(
+                                key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+                                usedforsecurity=False,
+                            ).digest()
+                        )
+                        events = [
+                            {
+                                "type": "attached",
+                                "attachmentID": attachment,
+                                "inputProtocol": 1,
+                                "role": "controller",
+                                "info": info,
+                                "replay": {"endOffset": 12},
+                            },
+                            {"type": "replay_complete", "endOffset": 12},
+                            {"type": "exited", "exitCode": 0, "finalOffset": 13},
+                        ]
+                        peer.sendall(
+                            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                            + b"Sec-WebSocket-Accept: "
+                            + accept
+                            + b"\r\n\r\n"
+                            + b"".join(
+                                frame(json.dumps(event).encode(), opcode=1)
+                                for event in events
+                            )
+                            + frame(b"\x03\xe8", opcode=8)
+                        )
+                except Exception as error:
+                    errors.append(error)
+
+            provider = Thread(target=service)
+            client = tui_terminal.LocalPTY()
+            attempt = SimpleNamespace(
+                terminal=SimpleNamespace(
+                    identity=SimpleNamespace(
+                        endpoint=address, native_pid=135, version="2.4.1"
+                    ),
+                    session_id=session,
+                    directory=cwd,
+                    pty_id=pty_id,
+                    pty_pid=42,
+                ),
+                minted_project="project_exact",
+                attachment_id=attachment,
+            )
+            provider.start()
+            try:
+                channel = Mock()
+                channel.take.return_value = stream
+                with borrowed_terminal.prepare_child(
+                    channel, attempt, secret.decode(), deadline=monotonic() + 3
+                ) as (argv, fds):
+                    self.assertNotIn(secret.decode(), argv)
+                    self.assertTrue(all(not os.get_inheritable(fd) for fd in fds))
+                    client.connect(argv, {}, _pass_fds=fds)
+                self.assertEqual(stream.fileno(), -1)
+                channel.take.assert_called_once()
+                self.assertEqual(
+                    client.process.wait(timeout=5), terminal.RESIDENT_MINTED_EXITED_ZERO
+                )
+                self.assertEqual(client.read(), b"checkpoint")
+                self.assertEqual(
+                    client.returncode, terminal.RESIDENT_MINTED_EXITED_ZERO
+                )
+                self.assertEqual(marks[:-1], list(responses))
+                listener.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    listener.accept()
+            finally:
+                stream.close()
+                client.disconnect()
+                provider.join(timeout=5)
+            self.assertFalse(provider.is_alive())
+            self.assertEqual(errors, [])
 
     def test_new_session_shell_uses_server_environment_not_connecting_client_values(
         self,
