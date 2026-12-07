@@ -812,7 +812,8 @@ class StockOriginalSendQualificationTests(unittest.TestCase):
                     if flattened:
                         ax.children[_ACTIONS][-1] = _SEND
                         del ax.children[_TIP]
-                    self.assertIsNone(self.qualify(tab))
+                    target = self.qualify(tab)
+                    self.assertEqual(target[1][-1], _SEND)
                     self.assertEqual(ax.query.call_args_list.count(_HIT), 2)
                     self.assertEqual(
                         ax.query.call_args_list.count(_url_query(_ORIGINAL, spec[1])), 4
@@ -825,6 +826,12 @@ class StockOriginalSendQualificationTests(unittest.TestCase):
                         call(_EDITOR), stock_window._Read.name.call_args_list
                     )
                     self.assertNotIn(call(_ALT), stock_window._Read.name.call_args_list)
+                    tab.original_send_remains(
+                        target,
+                        native_origin=_NATIVE_ORIGIN,
+                        root="sesSeed",
+                        deadline=monotonic() + 10,
+                    )
 
     def test_unbound_tab_invalid_point_and_unbound_sibling_fail_before_reads(self):
         for bind, overrides in (

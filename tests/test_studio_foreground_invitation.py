@@ -45,9 +45,19 @@ class ForegroundInvitationTests(unittest.TestCase):
     def test_reads_exact_live_pty_and_refuses_another_attempt(self):
         master, slave = pty.openpty()
         os.set_blocking(master, False)
-        program = (
-            "import os, sys; os.write(1, bytes.fromhex(sys.argv[1])); os.read(0, 1)"
-        )
+        program = """\
+import os, socket, sys
+listeners = []
+for _ in range(2):
+    stream = socket.socket()
+    stream.bind(('127.0.0.1', 0))
+    stream.listen()
+    listeners.append(stream)
+manager, native = (stream.getsockname()[1] for stream in listeners)
+raw = bytes.fromhex(sys.argv[1]).replace(b':12345', f':{manager}'.encode())
+os.write(1, raw)
+os.read(0, 1)
+"""
         try:
             with subprocess.Popen(
                 [
@@ -69,7 +79,13 @@ class ForegroundInvitationTests(unittest.TestCase):
                 held = HeldSendChild(process)
                 try:
                     frame = invitation.take(master, held, deadline=monotonic() + 3)
-                    self.assertEqual(frame.take(), _LINK.decode("ascii"))
+                    self.assertEqual(
+                        frame.take(),
+                        frame.manager_url + "#" + _LINK.split(b"#")[1].decode("ascii"),
+                    )
+                    self.assertRegex(
+                        frame.native_origin, r"^http://native\.a{32}\.localhost:[0-9]+$"
+                    )
                     with self.assertRaises(invitation.InvitationRefused):
                         invitation.take(master, held, deadline=monotonic() + 3)
                 finally:

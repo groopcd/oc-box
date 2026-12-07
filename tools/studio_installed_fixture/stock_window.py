@@ -1327,7 +1327,8 @@ class _ExistingTab:
         The fixture supplies the pinned stock 2.4.1 instance's sibling origin,
         root and a previously selected screen point independently of these
         reads. A normal return only means two scoped AX samples agreed. It
-        carries no target reference, input authority, or acceptance evidence.
+        returns the pinned structural target for an independently reviewed
+        operator attempt. It grants no input or acceptance authority.
         """
         binding = self._manager
         url = _original_session_url(self._url, native_origin, root)
@@ -1350,6 +1351,17 @@ class _ExistingTab:
                 _original_send_path(read, document, url, point) == first,
                 "stock-original-send-binding-changed",
             )
+        return first
+
+    def original_send_remains(self, target, *, native_origin, root, deadline):
+        """After Send, keep the same visible native iframe and document."""
+        binding = self._manager
+        url = _original_session_url(self._url, native_origin, root)
+        _require(binding is not None and url is not None, _ORIGINAL_SEND_UNVERIFIED)
+        outer = binding._anchors.document
+        with binding._observation(deadline=deadline) as read:
+            view = _studio_view_path(_TurnTree(read, outer), outer, url)
+            _require(view == target[0], "stock-original-send-binding-changed")
 
     def _close(self):
         self._child = self._blank._child = None
