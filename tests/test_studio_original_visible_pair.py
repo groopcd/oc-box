@@ -241,6 +241,21 @@ class VisiblePairTests(unittest.TestCase):
         self.assertNotIn(call(fixture.refs["assistant_text"]), calls)
         self.assertEqual(fx._text_queries(fixture), [])
 
+    def test_proposes_the_exact_review_rectangles_without_reading_bodies(self):
+        with _fixture(fx._BROWSERS[0]) as (ax, tab, _, _):
+            self.assertEqual(
+                pair.plan_visible_pair_crops(
+                    tab,
+                    native_origin=fx._NATIVE_ORIGIN,
+                    root="sesSeed",
+                    seed_point=_SEED_POINT,
+                    copy_point=_COPY_POINT,
+                    deadline=monotonic() + 10,
+                ),
+                _CROPS,
+            )
+            self.assert_no_bodies(ax)
+
     def test_scoped_pair_compares_twice_and_returns_only_digest_fields(self):
         for spec in fx._BROWSERS:
             with self.subTest(browser=spec[0]), _fixture(spec) as (ax, tab, _, add):
