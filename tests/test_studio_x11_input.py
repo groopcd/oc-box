@@ -702,6 +702,7 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                 states=states,
                 shown=shown,
                 enabled=enabled,
+                browser=browser,
                 tab=tab,
             )
 
@@ -838,6 +839,49 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                     self.assertFalse(ax.server.writes)
                 core.assert_not_called()
                 self.assertTrue(ax.raw.closed)
+
+    def test_workspace_backup_uses_its_exact_stock_role_and_same_card_readback(self):
+        routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
+
+        @contextmanager
+        def witness(*_args, **kwargs):
+            self.assertEqual(
+                kwargs["arm_probe"].keywords, {"action_role": "workspace-backup"}
+            )
+            yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
+
+        path = (_DOC, _ref("backup_card"), _ref("backup_request"))
+        with (
+            self.fixture(core_delivery=False) as ax,
+            patch.object(
+                actor.archive_workspace_button, "hit", return_value=path
+            ) as hit,
+            patch.object(
+                actor.xorg_click_trace, "collect_output_click", side_effect=witness
+            ),
+            patch.object(x11, "collect_click") as core,
+        ):
+            self.assertIs(
+                actor.route_workspace_backup(
+                    ax.browser,
+                    ax.tab,
+                    session="c12",
+                    window=_TARGET.window,
+                    point=(34, 56),
+                    deadline=_due(),
+                    xi2_devices=(2, 4),
+                ),
+                routed,
+            )
+            self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
+            self.assertEqual(
+                [
+                    (row.kwargs["enabled"], row.kwargs["previous"])
+                    for row in hit.call_args_list
+                ],
+                [(True, None), (True, path), (True, path), (False, path)],
+            )
+            core.assert_not_called()
 
     def test_source_scope_hit_and_admission_are_required_before_send(self):
         for case in (
