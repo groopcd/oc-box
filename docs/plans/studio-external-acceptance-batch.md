@@ -192,6 +192,11 @@ copy and its candidate Git blob. The exercise accepts `--source`, `--expect-comm
 `--opencode-v2`, `--image-archive`, `--podman`, `--brave` and `--firefox`.
 V2 also requires the private staged `--preflight-image-archive`; earlier
 profiles do not accept it.
+Only the earlier profiles can adjudicate the single exercise's private
+observation file. For v2 the runner requires the live ordered worker
+coordinator, its current-boot receipts and the exact same-invocation case
+snapshots before assembling the public-shape summary. The ordered supervisor
+is still unavailable, so the v2 route fails closed before dispatch.
 Do not import checkout runtime code to exercise the installed owner. Use the
 absolute admitted launcher and the approved retained wrapper from **that
 installation** (`web_studio_installed.run_workspace` via its reviewed

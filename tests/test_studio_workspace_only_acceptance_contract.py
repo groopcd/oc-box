@@ -656,6 +656,12 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
         self.assertEqual(
             pairs, tuple(zip(coordinator.complete_receipts(), expected["cases"]))
         )
+        self.assertEqual(
+            contract.workspace_only_v2_worker_summary(
+                coordinator, snapshots, _ADMISSION_SHA, oracle, coordination=workers
+            ),
+            expected,
+        )
         for substitute in (
             snapshots[:-1],
             snapshots[::-1],
