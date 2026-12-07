@@ -36,7 +36,10 @@ from oc_box.web_studio_guest import GuestGrant
 from oc_box import web_studio_guest_binding as bindings
 from oc_box.web_studio_guest_native_host import Ready
 from oc_box.web_studio_guest_owner import GuestOwnerIdentity
+from oc_box.web_studio_guest_prepared_carrier import _TerminalBinding, _TerminalPin
+from oc_box.web_studio_guest_prepared_profile import PreparedScope, TerminalIntent
 from oc_box.web_studio_guest_resident_producer import HeldResidentOwner
+from oc_box.web_studio_guest_terminal_loan import OwnerSocketClient, SEAL_SIZE
 from fixture_context import ContextTestCase
 from test_web_manager_terminal_commands import detach, resize, typed_input
 from test_web_manager_terminal_frames import FixtureEmulator
@@ -752,6 +755,82 @@ class PumpTests(ContextTestCase):
         )
         self.addCleanup(fixture.peer_stream.close)
         return fixture, broker, upgrade
+
+    def test_approved_broker_spawns_only_the_original_loan_under_admission(self):
+        fixture, broker, upgrade = self._prepared_terminal_fixture()
+        identity, custody = fixture.identity, fixture.owner.custody
+        target = fixture.prepared_terminal
+        scope = PreparedScope(
+            (
+                identity.workspace_id,
+                identity.container_id,
+                identity.started_at,
+                identity.generation,
+            ),
+            b"S" * SEAL_SIZE,
+            target.directory,
+            "/private",
+            None,
+            terminal_intent=TerminalIntent(target.session_id),
+        )
+        channel = object.__new__(OwnerSocketClient)
+        channel._seal, channel._port = scope.seal, 8126
+        custody._held = SimpleNamespace(_scope=scope)
+        custody._terminal_socket_client = channel
+        custody._seal = scope.seal
+        custody._first_terminal = _TerminalBinding(
+            _TerminalPin(None, target.session_id), target
+        )
+        custody._terminal_uncertain = False
+        command = ["fixed-borrowed-client"]
+        descriptors = (123, 124)
+        events = []
+
+        @contextmanager
+        def loan(chosen, attempt, password, *, deadline):
+            self.assertIs(chosen, channel)
+            self.assertIs(attempt.terminal, target)
+            self.assertEqual(password, fixture.owner.ready.password)
+            self.assertGreater(deadline, monotonic())
+            fixture.proc.retire.assert_called_once()
+            self.assertIsNone(broker.prepared.native_attempt)
+            events.append("loan")
+            try:
+                yield command, descriptors
+            finally:
+                events.append("closed")
+
+        def start(argv, env, **options):
+            self.assertEqual(events, ["loan"])
+            self.assertIs(argv, command)
+            self.assertEqual(env, {})
+            self.assertEqual(options["_pass_fds"], descriptors)
+            self.assertIs(broker.prepared.native_attempt.terminal, target)
+            events.append("spawn")
+
+        self.pty.connect.side_effect = start
+        with (
+            patch.object(resident.attachment, "prepare_child", side_effect=loan),
+            patch.object(
+                resident, "_command", side_effect=AssertionError("legacy exec")
+            ),
+        ):
+            self._review_on_foreground(
+                fixture, broker, lambda **_: b"CONNECT TERMINAL\n"
+            )
+            peer = fixture.peer_stream
+            self.assertEqual(self.read_exact(peer, len(upgrade.reply)), upgrade.reply)
+            self.assertEqual(
+                self.read_exact(peer, 2 + stream._HEADER.size),
+                b"\x82\x09"
+                + stream._HEADER.pack(b"OMS\x01", stream.Record.LOCAL_CLIENT, 0),
+            )
+            self.assertEqual(events, ["loan", "spawn", "closed"])
+            peer.close()
+            result = fixture.replies.get(timeout=2)
+            self.assertIs(type(result), stream.StreamResult)
+            self.assertFalse(result.activity_confirmed)
+            self.assertIsNone(broker.prepared._native_exit)
 
     def test_broker_only_attaches_to_the_prepared_pty_after_typed_connect_review(self):
         # Owner admission is synthetic. The terminal must preserve that
