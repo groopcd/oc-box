@@ -73,6 +73,15 @@ def observed_cpu_limit(limits):
     return None
 
 
+def configured_limits(data):
+    return {
+        "cpu_cores": data.get("cpus"),
+        "memory_bytes": memory_limit(data.get("memory", "")),
+        "pids": data.get("pids"),
+        "swap_bytes": number(data.get("swap")),
+    }
+
+
 def uptime(started, now):
     try:
         # Podman uses RFC3339Nano; Python 3.10 accepts only fixed-width
@@ -221,12 +230,7 @@ def collect_workspace(path, data, *, podman, session_state, now, scan_storage=Tr
         "pressure": None,
         "last_pressure": None,
         "effective_limits": None,
-        "configured_limits": {
-            "cpu_cores": data.get("cpus"),
-            "memory_bytes": memory_limit(data.get("memory", "")),
-            "pids": data.get("pids"),
-            "swap_bytes": number(data.get("swap")),
-        },
+        "configured_limits": configured_limits(data),
         "mounts": [],
         "storage": {
             "writable_layer_bytes": None,

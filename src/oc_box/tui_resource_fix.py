@@ -1,6 +1,7 @@
-"""Apply one explicit dashboard resource increase on the host."""
+"""Apply reviewed dashboard resource changes on the host."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 import fcntl
 import os
 import time
@@ -14,7 +15,9 @@ if __package__:
         resource_monitor as monitor,
         resource_sampler as sampler,
         runtime_safeguard,
+        status_report,
         tui_limit_apply,
+        tui_limits,
         workspace_control as control,
         workspace_preferences,
         workspace_reset,
@@ -28,7 +31,9 @@ else:
     import resource_monitor as monitor
     import resource_sampler as sampler
     import runtime_safeguard
+    import status_report
     import tui_limit_apply
+    import tui_limits
     import workspace_control as control
     import workspace_preferences
     import workspace_reset
@@ -212,6 +217,170 @@ def _lifetime(path):
                 yield
             finally:
                 workspace_service.LIFECYCLE_LOCK.reset(held)
+
+
+@dataclass(frozen=True)
+class SavedLimitsReview:
+    target: actuator.ReviewedTarget
+    limits: tuple[tuple[str, int], ...]
+
+
+@contextmanager
+def _saved_stopped(box, target):
+    path, data = target.record.row.record_path, target.record.data
+    with _lifetime(path):
+        target.verify_registration(box)
+        target.verify_stop()
+        pending = workspace_reset.pending(box, path, data)
+        if pending is not None:
+            raise _saved_pending(data["id"], pending)
+        yield path, data
+
+
+def _saved_pending(workspace, intent):
+    changes = {
+        workspace_reset._ENGINE_LIMITS[name]: value
+        for name, value in intent["limits"].items()
+    }
+    command = resource_fix.fixed_command(workspace, changes)
+    message = (
+        "A stopped limit change is pending. Inspect the current limits and "
+        "confirm the pending change before reissuing the same fixed-limit command."
+    )
+    if command is not None:
+        message += "\nRecorded request: " + command
+    return tui_limits.SavedLimitError(message)
+
+
+def _saved_target(box, selection):
+    record = tui_limit_apply._workspace_record(box, selection.workspace_id)
+    if record.row.project != selection.project or not selection.matches_configured(
+        status_report.configured_limits(record.data)
+    ):
+        raise actuator.LimitError("stale")
+    stop_token = actuator.stop_observation(record.row.record_path, record.data)
+    return actuator.ReviewedTarget(
+        record,
+        selection.container_id,
+        selection.state,
+        selection.started_at,
+        None,
+        None,
+        stop_token,
+    )
+
+
+def _saved_refusal(error):
+    return tui_limits.SavedLimitError(
+        {
+            "stale": "The workspace or its limits changed. Refresh Status and review the limits again.",
+            "busy": "The workspace is busy. Wait for the host operation to finish.",
+        }.get(
+            getattr(error, "reason", None),
+            "A verified in-place limit change is unavailable for this workspace.",
+        )
+    )
+
+
+def _saved_host(read_only, demo):
+    if (
+        read_only is not False
+        or demo is not False
+        or os.environ.get("OC_BOX_CONTAINER") == "1"
+    ):
+        raise tui_limits.SavedLimitError("This view cannot change workspace limits.")
+
+
+def _check_saved_creation(box, data, limits):
+    merged = {**data, **workspace_reset._saved_values(limits)}
+    if "swap" in merged and limits.keys() & {"memory", "swap"}:
+        try:
+            workspace_reset.swap_total(box, merged)
+        except box.BoxError:
+            raise tui_limits.SavedLimitError(
+                "Explicit swap requires a positive saved RAM limit."
+            ) from None
+    options = merged.get("podman_args", [])
+    if limits.keys() & {"cpus", "swap"}:
+        legacy_cpu = workspace_reset.cpu_create_args(merged["cpus"])[0] == "--cpus"
+        for option in options:
+            box.validate_podman_arg(
+                option, legacy_swap="swap" not in merged, legacy_cpu=legacy_cpu
+            )
+    if "memory" in limits and "swap" not in merged:
+        for option in reversed(options):
+            name, _, value = option.partition("=")
+            if name != "--memory-swap":
+                continue
+            combined = workspace_reset.memory_bytes(value)
+            if value != "-1" and (combined is None or 0 < combined < limits["memory"]):
+                raise tui_limits.SavedLimitError(
+                    "RAM would exceed the saved custom Podman RAM-plus-swap limit on recreation."
+                )
+            break
+
+
+def prepare_saved(box, selection, limits, *, read_only, demo):
+    """Bind a requested settings edit to the exact stopped Podman snapshot."""
+    _saved_host(read_only, demo)
+    try:
+        target = _saved_target(box, selection)
+        changes = {
+            workspace_reset._ENGINE_LIMITS[name]: value
+            for name, value in limits.items()
+        }
+        with _saved_stopped(box, target) as (path, data):
+            _check_saved_creation(box, data, limits)
+            witness = actuator.offline(
+                box, path, data, changes, reviewed=target, preview=True
+            )
+        return SavedLimitsReview(
+            replace(target, stopped_witness=witness), tuple(limits.items())
+        )
+    except tui_limits.SavedLimitError:
+        raise
+    except Exception as error:
+        raise _saved_refusal(error) from None
+
+
+def apply_saved(box, review, *, read_only, demo):
+    """Use the fixed-reset transaction, including its durable recovery intent."""
+    _saved_host(read_only, demo)
+    target = review.target
+    if target.dispatch.started or target.dispatch.verified_noop:
+        raise tui_limits.SavedLimitError(
+            "This review was already used. Review the limits again."
+        )
+    request = workspace_reset.Request("fixed", limits=dict(review.limits))
+    try:
+        with _saved_stopped(box, target) as (path, data):
+            result = workspace_reset.apply_fixed(
+                box, path, data, request, None, reviewed=target
+            )
+            if type(result) is not int or result != 0:
+                raise workspace_reset.PendingUpdateError()
+    except tui_limits.SavedLimitError:
+        raise
+    except Exception as error:
+        if isinstance(error, workspace_reset.PendingUpdateError) or (
+            target.dispatch.started or target.dispatch.verified_noop
+        ):
+            path, data = target.record.row.record_path, target.record.data
+            try:
+                pending = workspace_reset.pending(box, path, data)
+            except (OSError, ValueError, box.BoxError):
+                pending = None
+            if (
+                pending is not None
+                and pending["witness"]["container"] == target.container
+                and pending["limits"] == request.limits
+            ):
+                raise _saved_pending(data["id"], pending) from None
+            raise tui_limits.SavedLimitError(
+                "Saving limits could not be verified. Check the stopped container "
+                "and saved settings before making another change."
+            ) from None
+        raise _saved_refusal(error) from None
 
 
 def _permanent(box, path, target, review, proposal):

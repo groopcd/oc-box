@@ -311,7 +311,7 @@ class DashboardSelectionTests(unittest.IsolatedAsyncioTestCase):
             app.action_settings()
             await pilot.pause()
             modal = app.screen
-            for title in ("Monitoring", "Resources · information only"):
+            for title in ("Monitoring", "Workspace limits"):
                 with self.subTest(caption=title):
                     label = next(
                         widget

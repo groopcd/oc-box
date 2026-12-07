@@ -9,9 +9,11 @@ import time
 
 if __package__:
     from . import file_preview_io as linux, history_overlap_domains
+    from .resource_monitor_guest import CRITICAL_PERCENT, WARNING_PERCENT
 else:
     import file_preview_io as linux
     import history_overlap_domains
+    from resource_monitor_guest import CRITICAL_PERCENT, WARNING_PERCENT
 
 
 _DIR = os.O_PATH | os.O_DIRECTORY
@@ -23,6 +25,7 @@ _UNLIMITED = -1
 _MIN_INTERVAL_NS = 250_000_000
 _MAX_INTERVAL_NS = 60_000_000_000
 _SAMPLE_NS = 2_000_000_000
+_AUTO_CONSTRAINED_PERCENT = 95
 _LEVELS = ("healthy", "unavailable", "warning", "critical")
 _GAUGES = {
     "tasks": (b"pids", (b"pids.events.local", b"pids.events")),
@@ -397,9 +400,9 @@ def _level(used, limit):
         return "unavailable"
     if limit == _UNLIMITED or used == limit == 0:
         return "healthy"
-    if used * 100 >= limit * 95:
+    if used * 100 >= limit * CRITICAL_PERCENT:
         return "critical"
-    if used * 100 >= limit * 80:
+    if used * 100 >= limit * WARNING_PERCENT:
         return "warning"
     return "healthy"
 
@@ -467,8 +470,13 @@ def _row(
     )
     new_denials = _delta(leaf.denials, previous.get("denials")) if comparable else None
     local_denial = bool(new_denials and leaf.denial_scope == "local") or subgroup_denied
-    level = _level(leaf.used, leaf.limit)
-    constrained = kind == "finite" and (level == "critical" or local_denial)
+    # Display levels and the opt-in automatic update trigger are independent.
+    constrained = kind == "finite" and (
+        local_denial
+        or leaf.used is not None
+        and leaf.used > 0
+        and leaf.used * 100 >= limit * _AUTO_CONSTRAINED_PERCENT
+    )
     if cpu_intervals is not None:
         constrained = kind == "finite" and cpu_intervals >= 2
     constraints = (leaf, *parents)

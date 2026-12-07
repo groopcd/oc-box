@@ -25,6 +25,8 @@ INTERVAL = 2
 HOST_FRESH_SECONDS = 5
 RESOURCES = ("tasks", "cpu", "memory", "swap")
 LEVELS = ("unavailable", "healthy", "warning", "critical")
+WARNING_PERCENT = 75
+CRITICAL_PERCENT = 90
 COUNTS = ("used", "limit", "headroom", "peak", "denials")
 OUTCOMES = ("applied", "unavailable", "unverified", "ceiling", "reserve")
 DIRECTORY = "oc-box-pressure"
@@ -260,9 +262,9 @@ def _resource(used=None, limit=None, peak=None, denials=None, *, event=None):
         if limit == 0:
             if used > 0:
                 level = "critical"
-        elif used * 100 >= limit * 95:
+        elif used * 100 >= limit * CRITICAL_PERCENT:
             level = "critical"
-        elif used * 100 >= limit * 80:
+        elif used * 100 >= limit * WARNING_PERCENT:
             level = "warning"
     if event is not None:
         level = max(level, event, key=LEVELS.index)

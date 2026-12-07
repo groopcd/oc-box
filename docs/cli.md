@@ -1554,7 +1554,11 @@ including unavailable observations. The inventory **Monitor** column and
 **Pressure details** cover the same running workspaces. In **Selected
 workspace**, expand **Resource pressure** for live and saved limits, headroom,
 peaks, denials, policy ceilings, and the last update outcome. Pausing the
-dashboard does not pause monitoring. Disk size scans are still explicit.
+dashboard does not pause monitoring. Usage at or above 75% of the applicable
+limit is a warning and at or above 90% is critical. Kernel denials, sustained
+throttling, and pressure on shared parent limits can also raise the severity.
+These display thresholds do not change the triggers for opt-in automatic limit
+increases. Disk size scans are still explicit.
 
 **Fix** sits next to **Apply** and is greyed out unless the selected workspace
 has a warning or critical pressure reading. Select it to review one proposed
@@ -1595,7 +1599,7 @@ All preferences appear directly in the Settings tab, without an extra window
 or duplicate monitoring controls. The categorized inline form covers
 Monitoring (auto-refresh/interval), Display
 (built-in Textual theme/details), Sessions (scope/text filter only, no automatic
-connection), Logs (follow/source/severity/search), read-only Resources (saved/observed),
+connection), Logs (follow/source/severity/search),
 and read-only Safety/terminals (CLI-selected mode). **Reset to defaults** fills
 the form with factory dashboard preferences; click Apply to activate them, or
 Revert/Escape to discard the reset. Defaults include one-second automatic refresh,
@@ -1605,10 +1609,17 @@ favorites, retained logs or the CLI-selected safety mode. Revert/Escape discards
 Apply changes only allowlisted dashboard preferences **for this session**, with
 no persistence or logging. Search text is never persisted. These preferences cannot
 weaken `--read-only`, modify OpenCode `cli.json` or host settings, or change
-workspace resources or credentials. Live CPU/RAM updates are a separate explicit
-action in Status. Storage quotas, resizes and graphroot/runroot moves remain
-deferred. Explicit CLI `reset` remains outside the manager; there is no
-resource-control RPC or resource-editing service extension.
+workspace resources or credentials.
+
+In Settings → **Workspace limits**, select a stopped workspace in the header,
+enter any fixed CPU (cores), RAM, task count, or swap-only limit, then choose
+**Review limits** and confirm. Blank fields keep their settings; `0` disables
+swap. RAM and swap sizes accept units such as `8g` and `512m`. The dashboard
+verifies the exact stopped container before saving changes in place. The saved
+limits also apply to future recreations. The container stays stopped, and demo
+and read-only views cannot save. Temporary live CPU/RAM updates are available
+in Status. Storage quotas, resizes, and graphroot/runroot moves remain outside
+these controls.
 
 The Monitoring refresh field accepts any whole number from 1 to 60 seconds,
 default 1. Invalid or blank entries show inline feedback and apply none of the
