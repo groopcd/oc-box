@@ -1157,6 +1157,7 @@ class InstalledSendCase:
         self._phase = "new"
         self._plans = {}
         self._manager_urls = {}
+        self._native_origins = {}
         self.primary = self.repeat = None
 
     def _owned(self):
@@ -1227,6 +1228,7 @@ class InstalledSendCase:
         reader = self._loader.load(_FOREGROUND_INVITATION)
         invitation = reader.take(foreground.master, plan.held, deadline=deadline)
         self._manager_urls[role] = invitation.manager_url
+        self._native_origins[role] = invitation.native_origin
         return invitation
 
     def route_chat_send(
