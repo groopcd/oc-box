@@ -1270,8 +1270,8 @@ was captured. The 2.4 profile also retains its unsettled-history route. On
 ordinary workspaces with the audited stock Linux x64 OpenCode 2.4.3
 executable, a confirmed live connection loss during inventory or export after
 the quiet check can request the same one-attempt recovery. This does not include
-timeouts during host archive writes or verification. Unclassified failures do
-not enable a retry. Explicit
+timeouts during host archive writes or verification. Unclassified failures,
+including an outer Podman command timeout, do not enable this retry. Explicit
 compatibility or Reader refusals and failed/uncertain source cleanup are not
 retried automatically; unexpected programming/data-shape errors do not enable
 this route. It does not broaden legacy or unsupported-version recovery.

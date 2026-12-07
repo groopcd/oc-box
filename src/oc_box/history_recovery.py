@@ -608,16 +608,16 @@ def journal_reason(reason):
 def exit_retry_eligible(box, data, failure):
     """Route one archival attempt, never authorize live reads or normal startup.
 
-    The minor profile selects the safety contract, not a per-patch allowlist.
-    On 2.4 a request that failed after the normal quiet gate must have failed
-    at a positively known source boundary, not while mutating the destination.
+    Recovery of a 2.4 live read failure requires the exact audited disconnect.
+    An outer command timeout cannot establish which operation or cleanup failed.
     """
     if local_cleanup_unverified(failure) or (
         getattr(failure, "history_destination_cleanup_failed", False)
         or getattr(failure, "history_write_intent_unresolved", False)
     ):
         return False
-    profile = history_reader.snapshot_profile(data.get("opencode_version"))
+    release = data.get("opencode_version")
+    profile = history_reader.snapshot_profile(release)
     if profile == history_reader.SNAPSHOT_24 and (
         getattr(failure, "history_compatibility_category", None) is not None
         or getattr(failure, "history_reader_category", None) is not None
@@ -630,7 +630,9 @@ def exit_retry_eligible(box, data, failure):
     if profile == history_reader.SNAPSHOT_24:
         return isinstance(failure, box.HistoryPending) or (
             isinstance(failure, box.BoxError)
+            and release == "2.4.3"
             and getattr(failure, "history_source_read_failed", False) is True
+            and getattr(failure, "history_audited_disconnect", False) is True
         )
     return (
         isinstance(failure, box.BoxError)
@@ -1070,6 +1072,7 @@ def _recover(box, path, data, source, runtime, already_stopped, audited_disconne
             "snapshot-incomplete": "pending",
             "stop-requested": "stop-requested",
             "deadline": "snapshot-timeout" if snapshot_started else "timeout",
+            "reader-deadline": "snapshot-timeout" if snapshot_started else "timeout",
             "write-unresolved": "destination-unverified",
             "reader-video-state": "video-state",
             "reader-machine-state": "machine-state",

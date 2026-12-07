@@ -33,11 +33,19 @@ class AdmittedProcessTests(unittest.TestCase):
         error = oc_box.BoxError("History source read failed.")
         error.__cause__ = timeout
         error.history_source_read_failed = True
-        for release in ("2.3.0", "2.4.1"):
-            with self.subTest(release=release):
+        for release, audited, eligible in (
+            ("2.3.0", False, True),
+            ("2.4.1", False, False),
+            ("2.4.3", False, False),
+            ("2.4.3", True, True),
+        ):
+            with self.subTest(release=release, audited=audited):
                 data = {"opencode_version": release}
+                error.history_audited_disconnect = audited
                 timeout.history_local_cleanup_failed = False
-                self.assertTrue(recovery.exit_retry_eligible(oc_box, data, error))
+                self.assertIs(
+                    recovery.exit_retry_eligible(oc_box, data, error), eligible
+                )
                 timeout.history_local_cleanup_failed = True
                 self.assertFalse(recovery.exit_retry_eligible(oc_box, data, error))
                 self.assertEqual(

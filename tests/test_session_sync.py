@@ -1635,6 +1635,7 @@ class SessionSyncTests(unittest.TestCase):
         for case, live, quiet, code, message, eligible in (
             ("live", connection, False, 2, marker, True),
             ("wrong-exit", connection, False, 1, marker, False),
+            ("not-ready", connection, False, 2, v2.MARKER + v2.NOT_READY, False),
             ("schema", connection, False, 2, v2.MARKER + v2.INVENTORY, False),
             ("unrecognized", connection, False, 2, marker + " synthetic detail", False),
             ("standalone", None, False, 2, marker, False),
@@ -1662,6 +1663,10 @@ class SessionSyncTests(unittest.TestCase):
                         box.run_v2_history(data, "sessions")
                     self.assertIs(
                         getattr(raised.exception, "history_source_read_failed", False),
+                        eligible or case == "not-ready",
+                    )
+                    self.assertIs(
+                        getattr(raised.exception, "history_audited_disconnect", False),
                         eligible,
                     )
                     self.assertEqual(
@@ -1678,6 +1683,28 @@ class SessionSyncTests(unittest.TestCase):
                     )
             finally:
                 box._QUIET_SYNC_BINDING.reset(token)
+
+    def test_24_live_outer_command_timeout_does_not_authorize_reader(self):
+        data = {**self.data, "opencode_version": "2.4.3"}
+        connection = {
+            "workspace": data["id"],
+            "url": "http://127.0.0.1:12345",
+            "password": "synthetic-only",
+        }
+        failure = box.BoxError("The history helper command timed out.")
+        failure.__cause__ = subprocess.TimeoutExpired("synthetic", 180)
+        with (
+            patch.object(workspace_service, "live_connection", return_value=connection),
+            patch.object(box, "exec_command", return_value=["ordinary", "sessions"]),
+            patch.object(box, "run", side_effect=failure) as run,
+            self.assertRaises(box.BoxError) as raised,
+        ):
+            box.run_v2_history(data, "sessions")
+        run.assert_called_once()
+        self.assertIs(raised.exception, failure)
+        self.assertTrue(failure.history_source_read_failed)
+        self.assertFalse(getattr(failure, "history_audited_disconnect", False))
+        self.assertFalse(box.history_recovery.exit_retry_eligible(box, data, failure))
 
     def test_boxed_bridge_contract_refusals_never_authorize_generic_automatic_retry(
         self,

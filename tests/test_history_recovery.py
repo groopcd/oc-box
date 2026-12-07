@@ -1461,24 +1461,28 @@ for line in sys.stdin:
         self.assertFalse(recovery.ADMITTED.get())
 
     def test_snapshot_timeout_has_separate_cleanup_budget(self):
-        for wrapped, cleanup_flag in (
-            (False, None),
-            (True, None),
-            (True, "history_source_cleanup_failed"),
-            (True, "history_destination_cleanup_failed"),
+        for failure_kind, cleanup_flag in (
+            ("direct", None),
+            ("wrapped", None),
+            ("reader", None),
+            ("wrapped", "history_source_cleanup_failed"),
+            ("wrapped", "history_destination_cleanup_failed"),
         ):
-            with self.subTest(wrapped=wrapped, cleanup_flag=cleanup_flag):
+            with self.subTest(failure_kind=failure_kind, cleanup_flag=cleanup_flag):
                 self.running = True
                 self.calls.clear()
                 self.output = io.StringIO()
                 now = [0.0]
 
                 def expire(*_args, **_kwargs):
+                    if failure_kind == "reader":
+                        # Per-action deadline can expire with pass time remaining.
+                        raise recovery.history_reader._boxed(box, "deadline")
                     now[0] += recovery.SNAPSHOT_BUDGET + 1
                     try:
                         recovery.remaining()
                     except recovery.RecoveryError as error:
-                        if not wrapped:
+                        if failure_kind == "direct":
                             raise
                         failure = box.BoxError("private-sentinel")
                         if cleanup_flag is not None:
@@ -1503,6 +1507,10 @@ for line in sys.stdin:
                 self.assertEqual(
                     report.reason,
                     "cleanup-unverified" if cleanup_flag else "snapshot-timeout",
+                )
+                self.assertEqual(
+                    recovery.journal_reason(report.reason),
+                    "cleanup-unverified" if cleanup_flag else "timeout",
                 )
                 lease.assert_called_once()
                 sync.assert_called_once()

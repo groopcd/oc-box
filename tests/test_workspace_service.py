@@ -1908,11 +1908,15 @@ class WorkspaceServiceTests(unittest.TestCase):
         source_read = box.BoxError("fixed-source-read-error")
         source_read.history_retryable = True
         source_read.history_source_read_failed = True
+        audited_disconnect = box.BoxError("fixed-audited-disconnect")
+        audited_disconnect.history_audited_disconnect = True
+        audited_disconnect.history_source_read_failed = True
         destination_timeout = box.BoxError("fixed-destination-timeout")
         destination_timeout.__cause__ = subprocess.TimeoutExpired("synthetic", 1)
         cases = [
             (retryable, True),
             (source_read, True),
+            (audited_disconnect, True),
             (destination_timeout, True),
             (box.BoxError("unclassified-error"), False),
             (box.HistoryPending("fixed-pending-error"), True),
@@ -1980,10 +1984,12 @@ class WorkspaceServiceTests(unittest.TestCase):
                                 or (
                                     release in ("2.4.0", "2.4.1", "2.4.2", "2.4.3")
                                     and stage == "sync"
-                                    and (
-                                        error is source_read
-                                        or isinstance(error, box.HistoryPending)
-                                    )
+                                    and isinstance(error, box.HistoryPending)
+                                )
+                                or (
+                                    release == "2.4.3"
+                                    and stage == "sync"
+                                    and error is audited_disconnect
                                 )
                             )
                             self.assertEqual(

@@ -1440,11 +1440,12 @@ retains its unsettled-history route.  On ordinary workspaces with the
 audited stock Linux x64 OpenCode 2.4.3 executable, a confirmed live
 connection loss during inventory or export after the quiet check can
 request the same one-attempt recovery.  This does not include timeouts
-during host archive writes or verification.  Unclassified failures do
-not enable a retry.  Explicit compatibility or Reader refusals and
-failed/uncertain source cleanup are not retried automatically;
-unexpected programming/data-shape errors do not enable this route.  It
-does not broaden legacy or unsupported-version recovery.
+during host archive writes or verification.  Unclassified failures,
+including an outer Podman command timeout, do not enable this retry.
+Explicit compatibility or Reader refusals and failed/uncertain source
+cleanup are not retried automatically; unexpected programming/data-shape
+errors do not enable this route.  It does not broaden legacy or
+unsupported-version recovery.
 
 After the owner closes normally and all clients detach, oc-box verifies
 and stops the same existing, ready container.  If stop intent is
@@ -6074,20 +6075,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5765
 Node: Commands11745
-Node: Options185645
-Node: Lifecycle and persistence257355
-Node: Distribution images259774
-Node: Sessions and recovery264851
-Node: Devices and host permissions271537
-Node: Resource reports273894
-Node: Configuration and environment276005
-Node: Files287386
-Node: Exit status298296
-Node: Examples299704
-Node: Troubleshooting301872
-Node: Installation and manuals314539
-Node: Authors and license324729
-Node: See also325336
+Node: Options185691
+Node: Lifecycle and persistence257401
+Node: Distribution images259820
+Node: Sessions and recovery264897
+Node: Devices and host permissions271583
+Node: Resource reports273940
+Node: Configuration and environment276051
+Node: Files287432
+Node: Exit status298342
+Node: Examples299750
+Node: Troubleshooting301918
+Node: Installation and manuals314585
+Node: Authors and license324775
+Node: See also325382
 
 End Tag Table
 
