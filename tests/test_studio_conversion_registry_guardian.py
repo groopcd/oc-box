@@ -112,7 +112,7 @@ class RegistryDNSTests(TestCase):
             held, token, lifetime, until = guardian._hold(
                 dns, control, 100, deadline, stack
             )
-            grant.assert_called_once_with(control, 100, stack)
+        grant.assert_called_once_with(control, 100, stack, witnesses=False)
         self.assertEqual(held, {1: (_query(7), addr), 28: (_query(8, 28), addr)})
         self.assertEqual(token, b"token")
         self.assertEqual(lifetime, [10, 11, 12, 13])

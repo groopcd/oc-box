@@ -14,7 +14,8 @@ come from the expected process. The guardian sends R with the absolute lease
 deadline after binding the private resolver, then H with the hold deadline on
 the first held registry query. Once the live stage and DNS-only kernel policy
 agree, the fence sends G with a fresh token and the original owner, attach,
-stage and pasta pidfds. Only after restricted resolution and a successful
+stage and pasta pidfds. The measured isolated link also supplies a separate
+token for the reserved, local-only TCP witnesses. Only after restricted resolution and a successful
 bind and listen does the guardian send L with that token. The fence may then
 admit TCP, verify its rules, and send C with the same token. Until C the
 guardian neither answers DNS nor accepts connections. EOF or any extra frame
@@ -43,6 +44,8 @@ from .conversion_registry_fence import (
     _PEER,
     _TIMED,
     _TOKEN_BYTES,
+    _WITNESS_PORTS,
+    _WITNESS_TOKEN,
     _control_packet,
     _require_guest_root,
     _require_verified_supervisor,
@@ -175,9 +178,13 @@ def _abort_on_close(stream):
     stream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("=2i", 1, 0))
 
 
-def _grant(control, parent, files):
+def _grant(control, parent, files, *, witnesses=False):
     payload, descriptors = _control_packet(
-        control, 1 + _TOKEN_BYTES, parent, files=files, rights=4
+        control,
+        1 + _TOKEN_BYTES + (_WITNESS_TOKEN if witnesses else 0),
+        parent,
+        files=files,
+        rights=4,
     )
     _require(payload.startswith(b"G"))
     identities = set()
@@ -189,10 +196,12 @@ def _grant(control, parent, files):
         stamp = info.st_dev, info.st_ino
         _require(stamp not in identities)
         identities.add(stamp)
+    if witnesses:
+        return payload[1 : 1 + _TOKEN_BYTES], descriptors, payload[1 + _TOKEN_BYTES :]
     return payload[1:], descriptors
 
 
-def _hold(dns, control, parent, deadline, files):
+def _hold(dns, control, parent, deadline, files, *, witnesses=False):
     pending = {}
     until = deadline
     while True:
@@ -200,8 +209,8 @@ def _hold(dns, control, parent, deadline, files):
         _require(monotonic_ns() < until)
         if control in ready:
             _require(pending)
-            token, descriptors = _grant(control, parent, files)
-            return pending, token, descriptors, until
+            grant = _grant(control, parent, files, witnesses=witnesses)
+            return pending, *grant, until
         _require(dns in ready)
         packet, peer = dns.recvfrom(513)
         _require(peer[0] == _LOCAL)
@@ -317,11 +326,52 @@ class _Tunnel:
         return None if len(self.eof) == 2 else budget
 
 
-def _serve(dns, listener, closed, uplink, addresses, deadline):
+class _Witness:
+    """Fixed local echo. Reserved source ports can never open an uplink."""
+
+    def __init__(self, client, token, deadline, maximum):
+        self.client, self.token, self.deadline = client, token, deadline
+        self.remaining = maximum
+        self.read = bytearray()
+        self.write = memoryview(b"")
+
+    def close(self):
+        self.client.close()
+
+    def interests(self):
+        if self.write:
+            return [], [self.client], self.deadline
+        return [self.client], [], self.deadline
+
+    def advance(self, ready, writable, budget):
+        if self.client in writable:
+            self.write = self.write[self.client.send(self.write) :]
+            if not self.write and not self.remaining:
+                # This bounded connection is complete. A graceful close lets
+                # the final echo reach the client without an abortive RST.
+                self.client.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("=2i", 0, 0)
+                )
+                return None
+        if self.client in ready:
+            raw = self.client.recv(2 * _WITNESS_TOKEN - len(self.read))
+            if not raw:
+                return None
+            self.read.extend(raw)
+            if len(self.read) == 2 * _WITNESS_TOKEN:
+                _require(self.read[:_WITNESS_TOKEN] == self.token)
+                self.write = memoryview(bytes(self.read))
+                self.read.clear()
+                self.remaining -= 1
+        return budget
+
+
+def _serve(dns, listener, closed, uplink, addresses, deadline, *, witness=None):
     active = []
     budget = _BYTES
     queries = 0
     connections = 0
+    seen_witnesses = set()
     try:
         while True:
             _require(monotonic_ns() < deadline)
@@ -361,13 +411,23 @@ def _serve(dns, listener, closed, uplink, addresses, deadline):
                     )
                     _abort_on_close(client)
                     client.setblocking(False)
-                    address = addresses[connections % len(addresses)]
-                    new = _Tunnel(client, uplink, address, deadline)
+                    if peer[1] in _WITNESS_PORTS:
+                        _require(witness is not None and peer[1] not in seen_witnesses)
+                        seen_witnesses.add(peer[1])
+                        new = _Witness(
+                            client,
+                            witness,
+                            deadline,
+                            3 if peer[1] == _WITNESS_PORTS[1] else 1,
+                        )
+                    else:
+                        address = addresses[connections % len(addresses)]
+                        new = _Tunnel(client, uplink, address, deadline)
+                        connections += 1
                 except BaseException:
                     client.close()
                     raise
                 active.append(new)
-                connections += 1
     finally:
         for tunnel in active:
             tunnel.close()
@@ -383,6 +443,7 @@ def serve(
     uplink_ifindex,
     resolver,
     deadline_ns,
+    witnesses=False,
 ):
     """Refuse until a verified supervisor can admit a dedicated guardian."""
     _require_verified_supervisor(GuardianUnverified)
@@ -420,9 +481,15 @@ def serve(
             )
             dns.bind((_PEER, 53))
             _announce(control, deadline_ns)
-            first, token, lifetime, until = _hold(
-                dns, control, parent, deadline_ns, files
-            )
+            if witnesses:
+                first, token, lifetime, witness, until = _hold(
+                    dns, control, parent, deadline_ns, files, witnesses=True
+                )
+            else:
+                first, token, lifetime, until = _hold(
+                    dns, control, parent, deadline_ns, files
+                )
+                witness = None
             closed = [control, *lifetime]
             _require(not select.select(closed, [], [], 0)[0])
             addresses = _resolve(uplink, resolver, closed, until)
@@ -442,6 +509,8 @@ def serve(
                     monotonic_ns() < until and not select.select(closed, [], [], 0)[0]
                 )
                 dns.sendto(_reply(packet), peer)
-            _serve(dns, listener, closed, uplink, addresses, deadline_ns)
+            _serve(
+                dns, listener, closed, uplink, addresses, deadline_ns, witness=witness
+            )
     except (OSError, ValueError, struct.error):
         raise GuardianUnverified(_REFUSAL) from None

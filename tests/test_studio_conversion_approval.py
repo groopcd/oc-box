@@ -187,7 +187,15 @@ class FixtureExchangeTests(TestCase):
         architecture = os.uname().machine
         if architecture not in native_preflight.STAGE_IMAGES:
             self.skipTest("dedicated native preflight architecture unavailable")
-        for refusal in (None, "wrong command", "established", "new", "reap", "probe"):
+        for refusal in (
+            None,
+            "wrong command",
+            "established",
+            "new",
+            "reap",
+            "probe",
+            "cleanup",
+        ):
             with self.subTest(refusal=refusal):
                 boot = b"b" * 16
                 until = protocol.monotonic_ns() + 4 * protocol.SECOND
@@ -258,6 +266,8 @@ class FixtureExchangeTests(TestCase):
                     events.established.return_value = refusal != "established"
                     events.new.return_value = refusal != "new"
                     events.probe_removed.return_value = refusal != "probe"
+                    if refusal == "cleanup":
+                        events.finish.side_effect = protocol.Unverified()
                     fence.verify_denied = events.verify_denied
                     fence.close = events.close
                     fence.reap_guardian = events.reap
@@ -294,6 +304,7 @@ class FixtureExchangeTests(TestCase):
                         events.new,
                         events.release,
                         events.probe_removed,
+                        events.finish,
                     )
                     args = dict(
                         boot=boot,
@@ -313,7 +324,7 @@ class FixtureExchangeTests(TestCase):
                             [b"T", b"K", b"G", b"q", b"F"],
                         )
                         self.assertEqual(
-                            [call[0] for call in events.mock_calls][:17],
+                            [call[0] for call in events.mock_calls][:18],
                             [
                                 "verify_denied",
                                 "live",
@@ -321,9 +332,9 @@ class FixtureExchangeTests(TestCase):
                                 "established",
                                 "new",
                                 "live",
-                                "verify_denied",
                                 "close",
                                 "reap",
+                                "verify_denied",
                                 "release",
                                 "exit",
                                 "removed",
@@ -332,6 +343,7 @@ class FixtureExchangeTests(TestCase):
                                 "verify_denied",
                                 "probe_removed",
                                 "verify_denied",
+                                "finish",
                             ],
                         )
                     else:
@@ -339,7 +351,9 @@ class FixtureExchangeTests(TestCase):
                             supervisor._stage(socket_wire, **args)
                         self.assertEqual(
                             socket_wire.send.call_count,
-                            {"wrong command": 0, "probe": 4}.get(refusal, 1),
+                            {"wrong command": 0, "probe": 4, "cleanup": 4}.get(
+                                refusal, 1
+                            ),
                         )
                         events.close.assert_called()
                         events.reap.assert_called()
