@@ -12,12 +12,14 @@ from threading import Lock, current_thread
 from time import monotonic, monotonic_ns
 
 if __package__:
+    from .web_studio_guest_resident_authority import SEAL_SIZE
     from . import web_studio_guest_terminal_peer as native
 else:
+    from web_studio_guest_resident_authority import SEAL_SIZE
     import web_studio_guest_terminal_peer as native
 
 
-_FRAME = Struct("!4s32sQ16sQ")
+_FRAME = Struct(f"!4s{SEAL_SIZE}sQ16sQ")
 _CRED = Struct("=iII")
 _FD = Struct("=i")
 _SECOND = 1_000_000_000
@@ -49,7 +51,7 @@ def _pack(tag, seal, serial, nonce, until):
 
 
 def _seal(seal):
-    _require(type(seal) is bytes and len(seal) == 32 and any(seal))
+    _require(type(seal) is bytes and len(seal) == SEAL_SIZE and any(seal))
 
 
 def private_pair():

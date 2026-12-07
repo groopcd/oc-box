@@ -37,7 +37,7 @@ loan.native._OriginalTerminalPeer.connect = open_socket
 held = object.__new__(loan.native._OriginalTerminalPeer)
 server = loan.OwnerSocketServer(
     wire, held, host_pid=host, host_uid=os.getuid(), host_gid=os.getgid(),
-    seal=b"S" * 32, deadline=monotonic() + 4,
+    seal=b"S" * loan.SEAL_SIZE, deadline=monotonic() + 4,
 )
 try:
     if mode == "ok":
@@ -130,7 +130,7 @@ class TerminalLoanTests(unittest.TestCase):
             pidfd=pidfd,
             uid=os.getuid(),
             gid=os.getgid(),
-            seal=b"S" * 32,
+            seal=b"S" * loan.SEAL_SIZE,
             port=listener.getsockname()[1],
             deadline=monotonic() + 4,
         )
@@ -194,7 +194,9 @@ class TerminalLoanTests(unittest.TestCase):
             client = self._client(endpoint, child, pidfd, listener)
             try:
                 until = int((monotonic() + 2) * loan._SECOND)
-                endpoint.send(loan._pack(b"TSQ1", b"S" * 32, 2, b"X" * 16, until))
+                endpoint.send(
+                    loan._pack(b"TSQ1", b"S" * loan.SEAL_SIZE, 2, b"X" * 16, until)
+                )
                 self.assertTrue(select.select([child.stdout], [], [], 2)[0])
                 self.assertEqual(child.stdout.readline(), b"refused\n")
                 listener.setblocking(False)
@@ -211,7 +213,7 @@ class TerminalLoanTests(unittest.TestCase):
             client = self._client(endpoint, child, pidfd, listener)
             try:
                 until = int((monotonic() + 2) * loan._SECOND)
-                frame = loan._pack(b"TSQ1", b"S" * 32, 1, b"X" * 16, until)
+                frame = loan._pack(b"TSQ1", b"S" * loan.SEAL_SIZE, 1, b"X" * 16, until)
                 endpoint.sendmsg(
                     [frame],
                     [

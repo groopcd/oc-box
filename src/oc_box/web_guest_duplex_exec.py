@@ -17,7 +17,9 @@ if __package__:
         web_guest_worker_drain,
         web_named_native_profile,
         web_studio_guest_binding,
+        web_studio_guest_prepared_profile,
         web_studio_send,
+        web_studio_guest_terminal_loan,
         workspace_control,
     )
 else:
@@ -26,7 +28,9 @@ else:
     import web_guest_worker_drain
     import web_named_native_profile
     import web_studio_guest_binding
+    import web_studio_guest_prepared_profile
     import web_studio_send
+    import web_studio_guest_terminal_loan
     import workspace_control
 
 
@@ -100,6 +104,58 @@ def _resident_lease(binding):
     if type(binding) is web_studio_guest_binding._ManagedBinding:
         return binding._resident
     return None
+
+
+def _resident_socket_client(resident):
+    """Select the original carrier's transport before any worker can spawn."""
+    if resident is None:
+        return None
+    custody = resident.owner.custody
+    held = getattr(custody, "_held", None)
+    channel = getattr(custody, "_terminal_socket_client", None)
+    scope = getattr(held, "_scope", None)
+    if (
+        held is not None
+        and type(scope) is not web_studio_guest_prepared_profile.PreparedScope
+    ):
+        raise GuestExecError()
+    intent = None if scope is None else scope.terminal_intent
+    if intent is None:
+        if channel is not None:
+            raise GuestExecError()
+        return None
+    identity = resident.identity
+    if (
+        type(intent) is not web_studio_guest_prepared_profile.TerminalIntent
+        or type(channel) is not web_studio_guest_terminal_loan.OwnerSocketClient
+        or channel._seal != scope.seal
+        or channel._seal != custody._seal
+        or channel._port
+        != web_named_native_profile.named_native_port(identity.endpoint)
+        or scope.run
+        != (
+            identity.workspace_id,
+            identity.container_id,
+            identity.started_at,
+            identity.generation,
+        )
+    ):
+        raise GuestExecError()
+    if __package__:
+        from .web_studio_guest_prepared_carrier import _TerminalBinding
+    else:
+        from web_studio_guest_prepared_carrier import _TerminalBinding
+
+    bound = custody._first_terminal
+    if (
+        type(bound) is not _TerminalBinding
+        or custody._terminal_uncertain is not False
+        or bound.created.identity is not identity
+        or bound.created.session_id != intent.root
+        or bound.created.directory != scope.cwd
+    ):
+        raise GuestExecError()
+    return channel
 
 
 def _observe_native(tunnel, resident, check, deadline):
@@ -191,79 +247,53 @@ class _DuplexProcess:
             raise GuestExecError()
         self._spent = True
 
-    def start_verified_socket(self, binding, stream, *, deadline, current, running):
-        """Adopt one prior authenticated carrier loan into the counted worker.
-
-        The original carrier must exclusively supply the socket before call.
-        This branch takes ownership even on refusal, never opens a listening
-        socket, and never uses ordinary guest exec as a fallback.
-        """
-        if type(stream) is not socket.socket:
-            raise GuestExecError()
+    def _spawn_socket_worker(self, channel, *, deadline, current):
+        until = min(deadline, monotonic() + web_studio_guest_terminal_loan._WINDOW)
+        stream = channel.take(deadline=until)
         with stream:
-            self._begin(deadline)
-            try:
-                resident = _resident_lease(binding)
-                if resident is None or not current(deadline):
-                    raise GuestExecError()
-                port = web_named_native_profile.named_native_port(
-                    binding.identity.endpoint
-                )
-                fd = stream.fileno()
-                if (
-                    fd < 3
-                    or os.get_inheritable(fd)
-                    or stream.family != socket.AF_INET
-                    or stream.type != socket.SOCK_STREAM
-                    or stream.getpeername() != ("127.0.0.1", port)
-                    or stream.getsockname()[0] != "127.0.0.1"
-                ):
-                    raise GuestExecError()
-                source = _worker_source()
-                bootstrap = "source = " + repr(source) + "\n" + _LOAN_WORKER
-                with workspace_control.admission(
-                    resident.owner.owner.path,
-                    timeout=min(2.0, max(0.0, deadline - monotonic())),
-                ):
-                    if (
-                        not current(deadline)
-                        or resident.current(deadline, inspect=True)
-                        is not binding.identity
-                        or not current(deadline)
-                    ):
-                        raise GuestExecError()
-                    self._attempted = True
-                    self._child = subprocess.Popen(
-                        [
-                            sys.executable,
-                            "-I",
-                            "-S",
-                            "-B",
-                            "-c",
-                            bootstrap,
-                            str(fd),
-                            str(port),
-                        ],
-                        env={},
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        bufsize=0,
-                        close_fds=True,
-                        pass_fds=(fd,),
-                        cwd="/",
-                        start_new_session=True,
-                    )
-                    stream.close()
-                    self._tunnel = web_guest_duplex_host.DuplexHost(self._child)
-                if not current(deadline):
-                    raise GuestExecError()
-                _observe_native(self._tunnel, resident, running, deadline)
-                if not current(deadline):
-                    raise GuestExecError()
-                return self._tunnel
-            except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-                raise GuestExecError() from None
+            fd, port = stream.fileno(), channel._port
+            if (
+                not current(deadline)
+                or fd < 3
+                or os.get_inheritable(fd)
+                or stream.family != socket.AF_INET
+                or stream.type != socket.SOCK_STREAM
+                or stream.getpeername() != ("127.0.0.1", port)
+                or stream.getsockname()[0] != "127.0.0.1"
+            ):
+                raise GuestExecError()
+            bootstrap = "source = " + repr(_worker_source()) + "\n" + _LOAN_WORKER
+            if not current(deadline):
+                raise GuestExecError()
+            self._attempted = True
+            self._child = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-B", "-c", bootstrap, str(fd), str(port)],
+                env={},
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                close_fds=True,
+                pass_fds=(fd,),
+                cwd="/",
+                start_new_session=True,
+            )
+
+    def _spawn_exec_worker(self, command):
+        # Set before Popen. A startup exception does not prove that no exact
+        # exec entered the container.
+        self._attempted = True
+        self._child = subprocess.Popen(
+            command,
+            env=command.environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            close_fds=True,
+            cwd="/",
+            start_new_session=True,
+        )
 
     def start(self, binding, *, deadline, current, running=None):
         self._begin(deadline)
@@ -271,7 +301,8 @@ class _DuplexProcess:
             resident = _resident_lease(binding)
             if not current(deadline):
                 raise GuestExecError()
-            command = _command(binding)
+            channel = _resident_socket_client(resident)
+            command = _command(binding) if channel is None else None
             owner = binding.owner.owner
             with workspace_control.admission(
                 owner.path, timeout=min(2.0, max(0.0, deadline - monotonic()))
@@ -280,23 +311,16 @@ class _DuplexProcess:
                     raise GuestExecError()
                 if resident is not None and (
                     resident.current(deadline, inspect=True) is not binding.identity
+                    or _resident_socket_client(resident) is not channel
                     or not current(deadline)
                 ):
                     raise GuestExecError()
-                # Set before Popen. A startup exception does not prove that no
-                # exact exec entered the container.
-                self._attempted = True
-                self._child = subprocess.Popen(
-                    command,
-                    env=command.environment,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    bufsize=0,
-                    close_fds=True,
-                    cwd="/",
-                    start_new_session=True,
-                )
+                if channel is None:
+                    self._spawn_exec_worker(command)
+                else:
+                    self._spawn_socket_worker(
+                        channel, deadline=deadline, current=current
+                    )
                 self._tunnel = web_guest_duplex_host.DuplexHost(self._child)
             if not current(deadline):
                 raise GuestExecError()
@@ -369,20 +393,7 @@ class GuestDuplexExec:
             and monotonic() < deadline
         )
 
-    def start(self, *, deadline, _verified_socket=None):
-        if _verified_socket is not None:
-            if type(_verified_socket) is not socket.socket:
-                raise GuestExecError()
-            with _verified_socket:
-                if _resident_lease(self._binding) is None:
-                    raise GuestExecError()
-                return self._process.start_verified_socket(
-                    self._binding,
-                    _verified_socket,
-                    deadline=deadline,
-                    current=self._live,
-                    running=lambda: self._live(deadline),
-                )
+    def start(self, *, deadline):
         if _resident_lease(self._binding) is None:
             return self._process.start(
                 self._binding, deadline=deadline, current=self._live
