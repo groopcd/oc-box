@@ -26,9 +26,16 @@ from time import monotonic
 
 _ORDER = ("brave", "firefox", "conversion-decline", "conversion-approve")
 _BROWSERS = _ORDER[:2]
+_CASE_NAMES = dict(zip(("b", "f", "d", "a"), _ORDER, strict=True))
+_CASE_DIRS = {name: leaf for leaf, name in _CASE_NAMES.items()}
 _CASE_ACCOUNTS = dict(
     zip(_ORDER, ("brave", "firefox", "brave", "firefox"), strict=True)
 )
+_RUN_PREFIX = "so-"
+_BATCH_PREFIX = "studio-external-"
+_TEMP_SUFFIX = r"[a-z0-9_]{8}"
+_RUN_NAME = re.compile(_RUN_PREFIX + _TEMP_SUFFIX)
+_BATCH_NAME = re.compile(_BATCH_PREFIX + _TEMP_SUFFIX)
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _BOOT_PATH = Path("/proc/sys/kernel/random/boot_id")
 _NAMESPACES = ("user", "pid", "mnt", "net", "cgroup", "uts", "ipc", "time")
@@ -53,6 +60,14 @@ _PODMAN = Path("/usr/bin/podman")
 # contract. A release changing the platform image needs independent review.
 _PREFLIGHT_MANIFEST = "69c6e263db01e9946c7743bbbe9f7b1ba0df384d27ec09e08e5832d6acd3daf3"
 _NATIVE_PREFLIGHT = "src/oc_box/native_preflight.py"
+_CONVERSION_SOCKET_REFUSAL = (
+    "The ordered conversion controller socket path is too long. "
+    "Use a shorter work directory on the reviewed block filesystem."
+)
+
+
+class _ConversionSocketTooLong(ValueError):
+    """Fixed diagnostic; do not emit the account's runtime path."""
 
 
 def _require(condition):
@@ -478,7 +493,8 @@ class _StageChannel:
             self.parent = os.getppid()
             self.full_checks = role == "full"
             case = _stage_credentials(coordination, os.getuid(), os.getgid())
-            name = self.batch.parent.name
+            name = _CASE_NAMES.get(self.batch.parent.name)
+            _require(name is not None)
             account = pwd.getpwnam("studio-" + _CASE_ACCOUNTS[name])
             _require(
                 role in _STAGE_ROLES
@@ -486,7 +502,8 @@ class _StageChannel:
                 and (case.uid, case.gid) == (account.pw_uid, account.pw_gid)
                 and args.ordered_disposable_guest
                 and self.batch.parent == args.work_dir
-                and re.fullmatch(r"studio-external-[a-z0-9_]{8}", self.batch.name)
+                and _RUN_NAME.fullmatch(self.batch.parent.parent.name)
+                and _BATCH_NAME.fullmatch(self.batch.name)
                 and self.parent > 1
                 and not os.getgroups()
                 and os.getsid(0) == os.getpid()
@@ -636,7 +653,8 @@ def _prepare(runner, coordination, interpreter, options, account, batch, role, b
 def _new_run(path, run_mount):
     # Root-owned searchable ancestors expose no receipt contents. Only the
     # fixed case account can write its own new work parent and batch.
-    run = Path(tempfile.mkdtemp(prefix="studio-ordered-", dir=path))
+    run = Path(tempfile.mkdtemp(prefix=_RUN_PREFIX, dir=path))
+    _require(_RUN_NAME.fullmatch(run.name))
     run.chmod(0o711)
     fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
@@ -661,13 +679,33 @@ def _new_run(path, run_mount):
 
 
 def _new_case(run, name, account, run_mount):
-    parent = run / name
+    parent = run / _CASE_DIRS[name]
     parent.mkdir(mode=0o700)
-    batch = Path(tempfile.mkdtemp(prefix="studio-external-", dir=parent))
-    _require(_disk(parent) == _disk(batch) == run_mount)
+    batch = Path(tempfile.mkdtemp(prefix=_BATCH_PREFIX, dir=parent))
+    _require(
+        _BATCH_NAME.fullmatch(batch.name) and _disk(parent) == _disk(batch) == run_mount
+    )
     for path in (batch, parent):
         os.chown(path, account.pw_uid, account.pw_gid, follow_symlinks=False)
     return batch
+
+
+def _require_conversion_socket(batch, name, uid):
+    # Decline uses batch/d/r; approval uses batch/a/r. Match the installed
+    # workspace controller's real decimal UID and 24-hex-character socket.
+    runtime = batch / _CASE_DIRS[name] / "r"
+    address = runtime / f"oc-box-live-{uid}" / ("0" * 24 + ".sock")
+    if len(os.fsencode(address)) >= 108:
+        raise _ConversionSocketTooLong(_CONVERSION_SOCKET_REFUSAL)
+
+
+def _require_conversion_placement(run, accounts):
+    # mkdtemp adds exactly eight ASCII bytes to each batch name. Check
+    # both conversions before any staging child, using their measured UIDs.
+    for name in _ORDER[2:]:
+        uid = accounts[_CASE_ACCOUNTS[name]][0].pw_uid
+        batch = run / _CASE_DIRS[name] / (_BATCH_PREFIX + "0" * 8)
+        _require_conversion_socket(batch, name, uid)
 
 
 def _reserve_conversion(runner, coordination, name, account, batch, mount, boot):
@@ -1177,6 +1215,7 @@ def supervise(runner, argv, args):
                         runner, contract, case, batch, shared, source_git, interpreter
                     )
                     if case.name not in _BROWSERS:
+                        _require_conversion_socket(batch, case.name, case.uid)
                         root = batch / runner._CONVERSION_STORE
                         _require(_disk(root) == mount)
                         # The coordinator enforces the transition to a live
@@ -1194,10 +1233,15 @@ def supervise(runner, argv, args):
                         )
 
             try:
+                phase = "guest-conversion-controller-path"
+                _require_conversion_placement(run, accounts)
+                phase = "guest-private-preparations"
                 for index, name in enumerate(_ORDER):
                     recheck()
                     account = accounts[_CASE_ACCOUNTS[name]][0]
                     batch = _new_case(run, name, account, mount)
+                    if name not in _BROWSERS:
+                        _require_conversion_socket(batch, name, account.pw_uid)
                     placements[name] = (
                         batch,
                         _fingerprint(batch.parent.lstat()),
@@ -1379,7 +1423,10 @@ def supervise(runner, argv, args):
                     profile=profile,
                 )
                 runner.new_json(output / "result.json", result)
-            except (Exception, KeyboardInterrupt):
+            except (Exception, KeyboardInterrupt) as error:
+                if isinstance(error, _ConversionSocketTooLong):
+                    phase = "guest-conversion-controller-path"
+                    print(_CONVERSION_SOCKET_REFUSAL, file=sys.stderr)
                 result.update(
                     verdict="INCOMPLETE",
                     external_acceptance_established=False,
