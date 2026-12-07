@@ -492,6 +492,7 @@ def check_archives(directory):
             "tools/studio_installed_fixture/studio_area_snapshot.h",
             "tools/studio_installed_fixture/original_area_worker.c",
             "tools/studio_installed_fixture/original_live_capture.py",
+            "tools/studio_installed_fixture/original_pipewire_peer.py",
             "tools/studio_installed_fixture/xorg_click_trace.bpf.c",
             "tools/studio_installed_fixture/xorg_click_trace.h",
             "docs/mockups/web-manager.html",

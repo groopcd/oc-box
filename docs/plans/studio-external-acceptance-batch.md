@@ -791,10 +791,25 @@ executable. The signed Debian source profile is Mutter 48.7 and PipeWire
 `pipewire_area_consumer.c` with the guest's reviewed toolchain and
 `pkg-config --cflags --libs libsystemd libpipewire-0.3`. The supervisor
 retains the independently derived worker digest and rechecks the live desktop
-and graph policy. On stock socket activation, the listener's `SO_PEERCRED`
-can identify the user systemd manager; the supervisor must also establish the
-actual same-seat PipeWire server's custody of that listener. A socket path,
-PID or successful PipeWire round trip alone does not prove this.
+and graph policy. It supplies `DesktopAdmission.pipewire_server` as
+`PipeWireAdmission(pid, pidfd, boot)`: the held original PipeWire user-unit
+main process and the exact admitted boot bytes from the ordered case worker.
+The adapter matches the signed server executable, exact stock user-service
+cgroup and argv, same login credentials and kernel namespaces, and live
+pidfd. The active logind seat is checked separately because the user service
+belongs to the user manager rather than the graphical session scope.
+
+For each crop, the Unix socket listener's `SO_PEERCRED` may identify the user
+systemd manager. A single-socket `UNIX_DIAG_PEER` lookup joins the held client
+inode and kernel cookie to the accepted peer inode. The reverse exact lookup
+must point back to the client; the bounded fd check is confined to the one
+pinned PipeWire process. The parent holds an inode-only `O_PATH` pin on the
+matching accepted fd and retains its own client fd while passing the same
+connection to the worker. After native retirement and exact reap it rechecks
+both kernel socket cookies, the original server fd, seat and graph admission
+before using the crop. There is no socket dump or fallback to listener trust.
+Missing `unix_diag`, denied procfs fd access, a different activation owner or
+broken connection all leave the visual result unavailable.
 
 The adapter checks logind, the stock Xorg connection and authority, root
 dimensions, XRes owner, browser focus and stage containment, and refuses
