@@ -332,7 +332,8 @@ class ArchiveArtifactTests(unittest.TestCase):
                     sqlite=sqlite,
                     deadline=monotonic() + 70,
                 )
-                artifact.verify(output, **args)
+                verified = artifact.verify(output, **args)
+                artifact.recheck(verified, deadline=args["deadline"])
                 with self.assertRaises(artifact.BackupArtifactUnverified):
                     artifact.verify(
                         output, **{**args, "sqlite": (b"x" * 32, None, None)}
@@ -341,6 +342,8 @@ class ArchiveArtifactTests(unittest.TestCase):
                     stream.write(bytes(tarfile.RECORDSIZE))
                 with self.assertRaises(artifact.BackupArtifactUnverified):
                     artifact.verify(output, **args)
+                with self.assertRaises(artifact.BackupArtifactUnverified):
+                    artifact.recheck(verified, deadline=args["deadline"])
             self.assertTrue(output.path.is_file())
 
 

@@ -1,6 +1,7 @@
 """Inert X11 protocol fixtures; no desktop connection, input, or tracing."""
 
 from contextlib import contextmanager, ExitStack
+from enum import Enum
 import socket
 from struct import pack, pack_into
 import sys
@@ -320,12 +321,44 @@ class ProbeTests(unittest.TestCase):
                 )
                 self.assertEqual(seen.kwargs, {"enabled": True, "previous": None})
 
-    def test_backup_role_does_not_admit_other_archive_actions(self):
+    def test_workspace_restore_rechecks_only_the_restore_request_hit(self):
+        deadline = monotonic() + 5
+        changed_path = (*_HIT[:-1], ("fixture", "/replacement"))
+        helper = SimpleNamespace(
+            hit=Mock(side_effect=AssertionError),
+            hit_restore=Mock(side_effect=[_HIT, _HIT, changed_path]),
+        )
+        package = sys.modules[placement.__package__]
+        with (
+            self._inert(_script() * 3) as (raw, _),
+            self._source(raw, expected_hit=None) as (browser, tab),
+            patch.object(package, "archive_workspace_button", helper, create=True),
+            placement.bind_click_scope(
+                browser,
+                tab,
+                session="2",
+                action_role="workspace-restore",
+                point=_POINT,
+                deadline=deadline,
+            ) as bound,
+        ):
+            scope = bound.scope
+            self.assertEqual(scope.role, "workspace-restore")
+            with self.assertRaisesRegex(DeliveryUnverified, "placement-unverified"):
+                bound.recheck(deadline=deadline)
+            self.assertEqual(helper.hit_restore.call_count, 3)
+            for seen in helper.hit_restore.call_args_list:
+                self.assertEqual(seen.args, (tab._manager, scope.target, deadline))
+                self.assertEqual(seen.kwargs, {"enabled": True, "previous": None})
+            helper.hit.assert_not_called()
+
+    def test_only_closed_archive_actions_are_admitted(self):
         browser, tab = self._stocks()
         with patch.object(placement, "_account", side_effect=AssertionError):
             for role in (
-                "workspace-restore",
                 "session-backup",
+                "workspace-restore-other",
+                "Restore workspace",
                 "workspace-backup-other",
             ):
                 with self.subTest(role=role), self.assertRaises(DeliveryUnverified):
@@ -338,6 +371,68 @@ class ProbeTests(unittest.TestCase):
                         deadline=monotonic() + 5,
                     ):
                         self.fail("unreviewed archive action accepted")
+
+    def test_each_panel_binding_rechecks_its_exact_panel(self):
+        panels = Enum(
+            "Panel",
+            {
+                "STATUS": ("open-status", "Status"),
+                "SESSIONS": ("open-sessions", "Sessions"),
+                "LOGS": ("open-logs", "Logs"),
+                "STORAGE": ("open-storage", "Storage"),
+                "BACKUPS": ("open-backups", "Backup/Restore"),
+                "TERMINALS": ("open-terminals", "Terminals"),
+            },
+        )
+        package = sys.modules[placement.__package__]
+        for panel in panels:
+            role = panel.value[0]
+            deadline = monotonic() + 5
+            changed_path = (*_HIT[:-1], ("fixture", "/replacement"))
+            helper = SimpleNamespace(
+                Panel=panels, hit=Mock(side_effect=[_HIT, _HIT, changed_path])
+            )
+            with (
+                self.subTest(role=role),
+                self._inert(_script() * 3) as (raw, _),
+                self._source(raw, expected_hit=None) as (browser, tab),
+                patch.object(package, "manager_panel_navigation", helper, create=True),
+                placement.bind_click_scope(
+                    browser,
+                    tab,
+                    session="2",
+                    action_role=role,
+                    point=_POINT,
+                    deadline=deadline,
+                ) as bound,
+            ):
+                self.assertEqual(bound.scope.role, role)
+                with self.assertRaisesRegex(DeliveryUnverified, "placement-unverified"):
+                    bound.recheck(deadline=deadline)
+                self.assertEqual(helper.hit.call_count, 3)
+                for seen in helper.hit.call_args_list:
+                    self.assertEqual(seen.kwargs, {"panel": panel, "previous": None})
+
+    def test_custom_panel_caption_or_action_is_refused_before_opening_a_socket(self):
+        browser, tab = self._stocks()
+        with patch.object(placement, "_account", side_effect=AssertionError):
+            for role in (
+                "Status",
+                "Backup/Restore",
+                "open-backup",
+                "open-restore",
+                "open-custom",
+            ):
+                with self.subTest(role=role), self.assertRaises(DeliveryUnverified):
+                    with placement.bind_click_scope(
+                        browser,
+                        tab,
+                        session="2",
+                        action_role=role,
+                        point=_POINT,
+                        deadline=monotonic() + 5,
+                    ):
+                        self.fail("unreviewed panel action accepted")
 
     def test_actor_recheck_refuses_changed_viewport_before_emitting_arm(self):
         deadline = monotonic() + 5

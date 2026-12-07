@@ -1,6 +1,7 @@
 """Read-only authentication of one fresh synthetic portable workspace archive."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from itertools import islice
@@ -28,6 +29,15 @@ _FIXTURE_PROJECT = {"fixture.txt": sha256(b"Synthetic Studio workspace\n").diges
 class BackupArtifactUnverified(ValueError):
     def __init__(self):
         super().__init__("installed-workspace-backup-artifact-unverified")
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _VerifiedPortable:
+    path: Path
+    stamp: tuple
+    digest: bytes
+    manifest: dict
+    sqlite: tuple
 
 
 def _require(ok):
@@ -117,6 +127,31 @@ def destination(batch):
             yield output
     except (OSError, backup_crypto.BackupError):
         raise BackupArtifactUnverified() from None
+
+
+def reopened(verified):
+    """Reopen only the reviewed directory, with the same fixed publication name."""
+    return backup_crypto.reviewed_directory(verified.path.parent, verified.stamp[0])
+
+
+def cipher_digest(source, deadline):
+    source.seek(0)
+    digest = sha256()
+    while block := source.read(256 * 1024):
+        _require(monotonic() < deadline)
+        digest.update(block)
+    return digest.digest()
+
+
+def recheck(verified, *, deadline):
+    with reopened(verified) as fd:
+        output = _Destination(verified.path, fd)
+        with output.open_published() as (stream, _):
+            _require(
+                backup_crypto._file_stamp(os.fstat(stream.fileno()))
+                == verified.stamp[1]
+                and cipher_digest(stream, deadline) == verified.digest
+            )
 
 
 def _components(source, size, deadline):
@@ -269,6 +304,14 @@ def verify(output, *, age, passphrase, data, sqlite, deadline):
                     },
                     deadline,
                 )
+            result = _VerifiedPortable(
+                output.path,
+                (output._parent, backup_crypto._file_stamp(os.fstat(source.fileno()))),
+                cipher_digest(source, deadline),
+                manifest,
+                sqlite,
+            )
+        return result
     except Exception:
         raise BackupArtifactUnverified() from None
 
@@ -288,7 +331,7 @@ def verify_stopped_archive(original, output, *, age, passphrase, deadline):
             project, home, deadline=min(deadline, monotonic() + 10)
         ) as pins:
             snapshot = prepared._snapshot_sqlite(pins, min(deadline, monotonic() + 10))
-            verify(
+            result = verify(
                 output,
                 age=age,
                 passphrase=passphrase,
@@ -301,5 +344,6 @@ def verify_stopped_archive(original, output, *, age, passphrase, deadline):
                 == snapshot.digests
             )
         original.require_stopped(deadline=deadline)
+        return result
     except Exception:
         raise BackupArtifactUnverified() from None

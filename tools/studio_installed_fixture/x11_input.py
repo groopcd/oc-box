@@ -16,7 +16,7 @@ from struct import pack, unpack_from
 from time import monotonic
 from weakref import WeakSet
 
-from . import archive_workspace_button
+from . import archive_workspace_button, manager_panel_navigation
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
 from . import xorg_click_loader, xorg_click_trace
 
@@ -33,9 +33,6 @@ _LAUNCH_STATUS = stock_window.MarkupStep(
 _PANELS_BUTTON = stock_window.MarkupStep(
     "button", frozenset({"push button"}), ("id", "studio-approval-check")
 )
-_PANELS_NAV = stock_window.MarkupStep(
-    "nav", frozenset({"landmark"}), ("id", "studio-approved-panels")
-)
 _REVIEWED_DOCUMENT = (
     "Manager document verified. Type APPROVE in the launcher terminal, "
     "then select Show approved panels here."
@@ -49,6 +46,11 @@ class _ViewButton(Enum):
     REFRESH = ("studio-refresh-chat", "Refresh transcript", "push button")
     PANELS = ("studio-approval-check", "Show approved panels", "push button")
     WORKSPACE_BACKUP = ("workspace-backup", "Request: Back up workspace", "push button")
+    WORKSPACE_RESTORE = (
+        "workspace-restore",
+        "Request: Restore workspace",
+        "push button",
+    )
 
 
 _VIEW_ROLES = {
@@ -57,6 +59,7 @@ _VIEW_ROLES = {
     _ViewButton.REFRESH: "refresh-chat",
     _ViewButton.PANELS: "show-panels",
     _ViewButton.WORKSPACE_BACKUP: "workspace-backup",
+    _ViewButton.WORKSPACE_RESTORE: "workspace-restore",
 }
 
 
@@ -251,7 +254,7 @@ def _panels_hit(binding, target, deadline, *, enabled, previous):
         path = tree.path(document, (stock_window._MAIN, _LAUNCH_STATUS))
         main, status = path[1:]
         gate = tree.locate(main, _PANELS_BUTTON)
-        nav = tree.locate(main, _PANELS_NAV)
+        nav = tree.locate(main, manager_panel_navigation.NAV)
         if not enabled and (gate is None or not stock_window._shown(read, gate)):
             # The trusted gesture may immediately hide its own button. The
             # settled state must still be in the same original outer main.
@@ -504,6 +507,43 @@ def route_workspace_backup(
     )
 
 
+def route_workspace_restore(
+    browser, tab, *, session, window, point, deadline, xi2_devices
+):
+    """Witness the restore proposal without providing its host approval."""
+    delivery._require(xi2_devices is not None, "x11-studio-view-tab-unverified")
+    return _click_view(
+        browser,
+        tab,
+        _ViewButton.WORKSPACE_RESTORE,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def route_workspace_panel(
+    browser, tab, *, panel, session, window, point, deadline, xi2_devices
+):
+    """Navigate to an already approved panel; prove the resulting view separately."""
+    delivery._require(
+        type(panel) is manager_panel_navigation.Panel and xi2_devices is not None,
+        "x11-studio-view-tab-unverified",
+    )
+    return _click_view(
+        browser,
+        tab,
+        panel,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
 def _click_view(
     browser,
     tab,
@@ -517,7 +557,7 @@ def _click_view(
     original_url=None,
 ):
     delivery._require(
-        type(control) is _ViewButton
+        type(control) in (_ViewButton, manager_panel_navigation.Panel)
         and type(tab) is stock_window._ExistingTab
         and type(browser) is stock_browser.StockBrowser
         and browser._binding is tab
@@ -529,6 +569,11 @@ def _click_view(
         "x11-studio-view-tab-unverified",
     )
     binding = tab._manager
+    role = (
+        control.value[0]
+        if type(control) is manager_panel_navigation.Panel
+        else _VIEW_ROLES[control]
+    )
     attempted = False
     try:
         with _arm_button(
@@ -541,7 +586,7 @@ def _click_view(
             deadline=deadline,
             xi2_devices=xi2_devices,
             original_url=original_url,
-            action_role=None if xi2_devices is None else _VIEW_ROLES[control],
+            action_role=None if xi2_devices is None else role,
         ) as (dispatch, target):
             if xi2_devices is not None:
                 return _route_click(dispatch, target)
@@ -584,7 +629,13 @@ def _arm_button(
     delivery._require(
         type(browser) is stock_browser.StockBrowser
         and type(binding) is stock_window._WindowBinding
-        and type(control) in (stock_window.SendControl, _ViewButton, _OriginalSend)
+        and type(control)
+        in (
+            stock_window.SendControl,
+            _ViewButton,
+            _OriginalSend,
+            manager_panel_navigation.Panel,
+        )
         and ((control is _ViewButton.CHAT) == (type(original_url) is str))
         and ((xi2_devices is not None) == (type(action_role) is str))
         and browser._binding
@@ -697,12 +748,28 @@ def _arm_button(
                         enabled=enabled,
                         previous=None if expected is None else expected[1],
                     )
-                elif control is _ViewButton.WORKSPACE_BACKUP:
-                    path = archive_workspace_button.hit(
+                elif control in (
+                    _ViewButton.WORKSPACE_BACKUP,
+                    _ViewButton.WORKSPACE_RESTORE,
+                ):
+                    hit = (
+                        archive_workspace_button.hit
+                        if control is _ViewButton.WORKSPACE_BACKUP
+                        else archive_workspace_button.hit_restore
+                    )
+                    path = hit(
                         binding,
                         target,
                         bound,
                         enabled=enabled,
+                        previous=None if expected is None else expected[1],
+                    )
+                elif type(control) is manager_panel_navigation.Panel:
+                    path = manager_panel_navigation.hit(
+                        binding,
+                        target,
+                        bound,
+                        panel=control,
                         previous=None if expected is None else expected[1],
                     )
                 else:

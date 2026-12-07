@@ -66,6 +66,35 @@ class OrderedExerciseTests(unittest.TestCase):
                 runner_path, options["--expect-runner-commit"], ordered=True
             )
 
+    def test_retained_foreground_requires_exact_original_runner_trailer(self):
+        runner_path = Path("/synthetic/runner/tools/run_studio_external_acceptance.py")
+        digest = "a" * 64
+        runner = SimpleNamespace(
+            workspace_only_v2_exercise_bootstrap=lambda _: (runner_path, digest)
+        )
+        tail = ["brave", "1000", "1000", "case-pin"]
+        words = ("--source", "/synthetic/source", exercise._CASE_EXERCISE, "8", *tail)
+        command = [
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-B",
+            str(runner_path),
+            "--source",
+            "/synthetic/source",
+            exercise._CASE_RUNNER,
+            "9",
+            *tail,
+        ]
+        with patch.object(exercise, "process_command", return_value=command) as process:
+            exercise._check_ordered_foreground(runner, runner_path, 123, digest, words)
+            process.assert_called_with(123, maximum=32 * 1024)
+            command[-1] = "other-case-pin"
+            with self.assertRaises(ValueError):
+                exercise._check_ordered_foreground(
+                    runner, runner_path, 123, digest, words
+                )
+
     def test_no_fixture_dispatch_without_all_live_drivers_and_matching_store(self):
         profile = contract.WORKSPACE_ONLY_V2_PROFILE
         handoff = SimpleNamespace(profile=profile, receipt_sha="a" * 64)

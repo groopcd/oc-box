@@ -1,17 +1,25 @@
-"""Original-document hit test for the one portable-workspace proposal click."""
+"""Original-document hit tests for closed portable-workspace proposal clicks."""
 
 from . import archive_result_witness as result, stock_window as ax
 
 
 _MOUNT = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-workspace-actions"))
 _TOOLBAR = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-toolbar"))
-_NAME = "Request: Back up workspace"
-_WAITING = "Back up workspace: " + result._WAITING
-_CATEGORY = "stock-workspace-backup-click-unverified"
+_CATEGORY = "stock-workspace-archive-click-unverified"
 
 
 def hit(binding, target, deadline, *, enabled, previous):
-    """Sample the exact request control before/after its stock Xorg delivery."""
+    """Sample the exact backup control before/after stock Xorg delivery."""
+    return _hit(binding, target, deadline, enabled, previous, "workspace-backup")
+
+
+def hit_restore(binding, target, deadline, *, enabled, previous):
+    """Sample the distinct restore control before/after stock Xorg delivery."""
+    return _hit(binding, target, deadline, enabled, previous, "workspace-restore")
+
+
+def _hit(binding, target, deadline, enabled, previous, operation):
+    label = result._LABELS[operation]
     document = binding._anchors.document
     with binding._observation(deadline=deadline) as read:
         tree = ax._TurnTree(read, document)
@@ -23,7 +31,7 @@ def hit(binding, target, deadline, *, enabled, previous):
             for node, role in tree.children(toolbar[-1])
             if role in ("push button", "button")
             and read.markup(node).get("tag") == "button"
-            and read.name(node) == _NAME
+            and read.name(node) == f"Request: {label}"
         ]
         ax._require(len(buttons) == 1, _CATEGORY)
         (button,) = buttons
@@ -47,8 +55,8 @@ def hit(binding, target, deadline, *, enabled, previous):
                     tree.body(status, copy)[1] is not None
                     for copy in (
                         result._NO_REQUEST,
-                        result._BACKUP_REQUEST_PENDING,
-                        _WAITING,
+                        result._WORKSPACE_PENDING[operation],
+                        f"{label}: {result._WAITING}",
                     )
                 ),
                 _CATEGORY,

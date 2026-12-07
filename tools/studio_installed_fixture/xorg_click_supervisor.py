@@ -34,6 +34,14 @@ _CATEGORY = "xorg-trace-scope-unverified"
 _ROLE_CATEGORY = "xorg-trace-action-role-unverified"
 _DEPLOYMENT = "xorg-trace-deployment-unverified"
 _ACTOR_PLAN = b"XCG2"
+_PANEL_ROLE_TAGS = {
+    "open-status": b"1",
+    "open-sessions": b"2",
+    "open-logs": b"3",
+    "open-storage": b"4",
+    "open-backups": b"5",
+    "open-terminals": b"6",
+}
 _ROLES = {
     "primary": b"C",
     "primary_original_open_code": b"O",
@@ -43,6 +51,8 @@ _ROLES = {
     "show-panels": b"P",
     "return-chat": b"B",
     "workspace-backup": b"W",
+    "workspace-restore": b"T",
+    **_PANEL_ROLE_TAGS,
 }
 _MEMBERS = (
     "xorg_click_loader",

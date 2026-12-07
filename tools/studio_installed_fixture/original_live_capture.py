@@ -2,7 +2,6 @@
 
 from array import array
 from contextlib import ExitStack
-from dataclasses import dataclass
 import fcntl
 from hashlib import sha256
 import os
@@ -20,7 +19,7 @@ import termios
 from time import monotonic
 
 from . import original_area_capture as area
-from .original_pipewire_peer import PipeWireAdmission, _ServingProcess
+from .original_pipewire_peer import PipeWireAdmission
 from . import original_visible_pair as pair
 from . import stock_browser, stock_window, x11_collect as x11
 
@@ -34,31 +33,6 @@ _MAX_WORKER = 1024**2
 _MFD_EXEC = getattr(os, "MFD_EXEC", 0x0010)  # Linux UAPI, before Python exported it.
 _REAP_RESERVE = 0.25
 _NATIVE_LIMIT = 8
-
-
-@dataclass(frozen=True, repr=False, eq=False, slots=True)
-class DesktopAdmission:
-    """Handoff from the independently admitted disposable desktop supervisor.
-
-    Hold the compositor pidfd and the reviewed native worker open throughout.
-    `bus_peer` and `pipewire_peer` are verified listener credentials. The
-    separate `pipewire_server` carries the same boot as the ordered case
-    worker and the held original PipeWire main-process pidfd. `current`
-    rechecks those pins, the stock GNOME/Xorg profile and the controlled
-    PipeWire graph policy, returning this exact admission. Listener
-    credentials alone cannot authorize a crop.
-    """
-
-    session: str
-    window: int
-    compositor: tuple  # (pid, uid, gid)
-    compositor_pidfd: int
-    bus_peer: tuple
-    pipewire_peer: tuple
-    worker_fd: int
-    worker_sha256: str
-    current: object
-    pipewire_server: PipeWireAdmission | None = None
 
 
 def _worker_image(admission):
@@ -319,27 +293,26 @@ def _clear_above(wire, window, crops, deadline):
     raise area.AreaUnverified(_SEAT)
 
 
-class _SeatedSource:
-    def __init__(self, browser, tab, admission, files, deadline):
-        self.browser, self.tab, self.admission = browser, tab, admission
-        self.manager = tab._manager
+class _X11Window:
+    def __init__(self, browser, tab, session, window, display, files, deadline):
+        self.browser, self.tab, self.manager = browser, tab, tab._manager
+        self.session, self.window, self.display = session, window, display
         self.env = stock_browser._environment(browser._home, browser._desktop)
-        display = self.env.get("DISPLAY", "")
         area._require(
             self.env.get("XDG_CURRENT_DESKTOP") == "GNOME"
             and self.env.get("XDG_SESSION_TYPE") == "x11"
+            and self.env.get("DISPLAY") == display
             and re.fullmatch(r":(?:0|[1-9][0-9]{0,2})", display)
             and "XAUTHORITY" in self.env,
             _SEAT,
         )
-        self.display = display
-        self.image = _worker_image(admission)
-        files.callback(os.close, self.image)
-        self.seat = x11._login_session(admission.session, display, deadline)
         number = display[1:]
         path = x11._X_SOCKETS / ("X" + number)
         raw = x11._connect(files, path, deadline)
         self.server = x11._Server(files, path, raw)
+        self.seat = x11._login_session(
+            session, display, deadline, server_pid=self.server.peer[0]
+        )
         cookie, self.authority = x11._authority(
             files,
             Path(self.env["XAUTHORITY"]),
@@ -358,26 +331,69 @@ class _SeatedSource:
             _SEAT,
         )
         self.pid = browser.check_current()
-        self.base = x11._recipient(
-            self.wire, self.xres, admission.window, self.pid, deadline
-        )
-        self.runtime = Path(self.env["XDG_RUNTIME_DIR"])
-        area._require(stock_browser._private_member(self.runtime, stat.S_ISDIR), _SEAT)
-        self.bus, self.pipewire = (
-            self.runtime / name for name in ("bus", "pipewire-0")
-        )
-        self.paths = {
-            path: self._socket_stamp(path) for path in (self.bus, self.pipewire)
-        }
-        self.pipewire_process = _ServingProcess(
-            admission.pipewire_server, files, deadline
-        )
-        self.crops = ()
-        self.retired = None
+        self.base = x11._recipient(self.wire, self.xres, window, self.pid, deadline)
         stage = _geometry(self.wire, self.wire.root, deadline)
         area._require(stage[0:2] == (0, 0) and stage[4] == 0, _SEAT)
+        self.stage = stage
+        self.check(deadline)
+        with self.manager._observation(deadline=deadline) as read:
+            document = pair._rect(read, self.manager._anchors.document)
+            area._require(
+                _window_rect(self.wire, window, deadline, border=False).contains(
+                    document
+                ),
+                _SEAT,
+            )
+
+    def check(self, deadline, crops=()):
+        wire, window = self.wire, self.window
+        self.server.current()
+        x11._authority_current(self.authority, deadline)
+        area._require(
+            x11._login_session(
+                self.session, self.display, deadline, server_pid=self.server.peer[0]
+            )
+            == self.seat
+            and self.browser._binding is self.tab
+            and self.tab._manager is self.manager
+            and self.manager._child is self.tab._child
+            and self.tab._child.pid == self.browser.check_current() == self.pid
+            and _geometry(wire, wire.root, deadline) == self.stage
+            and window != wire.root
+            and x11._focus(wire, deadline) == window
+            and _attributes(wire, window, deadline) == (1, 2)
+            and x11._recipient(wire, self.xres, window, self.pid, deadline)
+            == self.base,
+            _SEAT,
+        )
+        if crops:
+            rect = _window_rect(wire, window, deadline, border=False)
+            area._require(all(rect.contains(crop, 1) for crop in crops), _SEAT)
+            _clear_above(wire, window, crops, deadline)
+
+
+class _SeatedSource:
+    def __init__(self, browser, tab, admission, files, deadline):
+        self.admission, self.manager = admission, tab._manager
+        self.window = admission._window
+        area._require(self.window.browser is browser and self.window.tab is tab, _SEAT)
+        self.image = _worker_image(admission)
+        files.callback(os.close, self.image)
+        profile = admission._lease.profile
+        self.bus, self.pipewire = profile.session_bus.path, profile.pipewire.path
+        self.paths = {
+            self.bus: profile.session_bus.stamp,
+            self.pipewire: profile.pipewire.stamp,
+        }
+        self.pipewire_process = admission._lease.serving
+        self.crops = ()
+        self.retired = None
         self.binding = area.AreaBinding(
-            self.seat, admission, self.paths[self.pipewire], self.manager, stage[2:4]
+            self.window.seat,
+            admission,
+            self.paths[self.pipewire],
+            self.manager,
+            self.window.stage[2:4],
         )
         self.current(deadline=deadline)
         self.serial, _ = self._worker(deadline=deadline)
@@ -405,38 +421,13 @@ class _SeatedSource:
         return wire
 
     def current(self, *, deadline):
-        desktop, wire = self.admission, self.wire
         area._require(
-            desktop.current(deadline=deadline) is desktop
-            and x11._login_session(
-                desktop.session, self.display, deadline, server_pid=self.server.peer[0]
-            )
-            == self.seat
-            and self.browser._binding is self.tab
-            and self.tab._manager is self.manager
-            and self.manager._child is self.tab._child
-            and self.tab._child.pid == self.browser.check_current() == self.pid
+            self.admission.current(deadline=deadline) is self.admission
             and self._socket_stamp(self.bus) == self.paths[self.bus]
             and self._socket_stamp(self.pipewire) == self.paths[self.pipewire],
             _SEAT,
         )
-        self.server.current()
-        self.pipewire_process.current(deadline)
-        x11._authority_current(self.authority, deadline)
-        width, height = self.binding.stage_size
-        area._require(
-            _geometry(wire, wire.root, deadline) == (0, 0, width, height, 0)
-            and desktop.window != wire.root
-            and x11._focus(wire, deadline) == desktop.window
-            and _attributes(wire, desktop.window, deadline) == (1, 2)
-            and x11._recipient(wire, self.xres, desktop.window, self.pid, deadline)
-            == self.base,
-            _SEAT,
-        )
-        if self.crops:
-            window = _window_rect(wire, desktop.window, deadline, border=False)
-            area._require(all(window.contains(crop, 1) for crop in self.crops), _SEAT)
-            _clear_above(wire, desktop.window, self.crops, deadline)
+        self.window.check(deadline, self.crops)
         return self.binding
 
     def scope(self, rects, deadline):
@@ -545,9 +536,12 @@ def observe_original_pair(
     deadline,
 ):
     """One exact operator review followed by two independently sampled roles."""
+    from .original_capture_admission import DesktopAdmission
+
     area._require(
         type(desktop) is DesktopAdmission
-        and callable(desktop.current)
+        and desktop._browser is browser
+        and desktop._tab is tab
         and type(browser) is stock_browser.StockBrowser
         and type(tab) is stock_window._ExistingTab
         and browser._binding is tab
@@ -578,7 +572,7 @@ def observe_original_pair(
     try:
         stock_browser._driver_process()
         area._require(resource.getrlimit(resource.RLIMIT_CORE) == (0, 0), _SEAT)
-        area._require(desktop.current(deadline=deadline) is desktop, _SEAT)
+        desktop.claim(owner_tab_sha256, deadline=deadline)
         signal.pidfd_send_signal(desktop.compositor_pidfd, 0)
         proc = f"/proc/self/fdinfo/{desktop.compositor_pidfd}"
         with open(proc, "rb") as stream:

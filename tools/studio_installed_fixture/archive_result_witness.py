@@ -23,6 +23,11 @@ _WAITING = (
 _COMPLETED = "The host verified completion."
 _NO_REQUEST = "No operation requested."
 _BACKUP_REQUEST_PENDING = "Back up workspace: Sending request for local host review…"
+_RESTORE_REQUEST_PENDING = "Restore workspace: Sending request for local host review…"
+_WORKSPACE_PENDING = {
+    "workspace-backup": _BACKUP_REQUEST_PENDING,
+    "workspace-restore": _RESTORE_REQUEST_PENDING,
+}
 _CARD = ax.MarkupStep("section", ax._STRUCTURE, ("class", "workspace-manager-card"))
 _STATUS = ax.MarkupStep("p", frozenset({"status bar"}))
 
@@ -47,7 +52,7 @@ class ArchiveResultWitness:
             and (
                 settle_until is None
                 or (
-                    operation == "workspace-backup"
+                    operation in _WORKSPACE_PENDING
                     and type(settle_until) in (float, int)
                     and now < settle_until <= min(deadline, now + 10)
                 )
@@ -55,6 +60,7 @@ class ArchiveResultWitness:
         )
         self._tab, self._binding = tab, tab._manager
         self._label = _LABELS[operation]
+        self._pending = _WORKSPACE_PENDING.get(operation)
         self._deadline = deadline
         self._spent = False
         mount = (
@@ -87,7 +93,7 @@ class ArchiveResultWitness:
                     return body, True
                 _require(
                     settle_until is not None
-                    and read.name(body[-1]) in (_NO_REQUEST, _BACKUP_REQUEST_PENDING)
+                    and read.name(body[-1]) in (_NO_REQUEST, self._pending)
                 )
                 return body, False
 
