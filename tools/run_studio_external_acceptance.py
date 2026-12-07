@@ -23,6 +23,7 @@ import pwd
 import re
 import resource
 import shutil
+import select
 import signal
 import socket
 import stat
@@ -58,6 +59,9 @@ _CASE_COLLECTOR = "run_workspace_only_v2_case"
 _LOCAL_CASE_RUNNER = "--ordered-case-runner-fd"
 _LOCAL_CASE_EXERCISE = "--ordered-case-exercise-fd"
 _ORIGINAL_CAPTURE_SLOT = "original-capture-fd-v1"
+_XORG_ACTOR_SLOT = "xorg-actor-fd-v1"
+_SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux amd64 UAPI.
+_EXERCISE_XORG_BROKER = "_installed_studio_fixture.xorg_click_broker"
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _CONVERSION_STORE = "conversion-store"
 _CONVERSION_DIRS = (
@@ -911,6 +915,28 @@ class GuestCaseBatch(NamedTuple):
     boot: bytes
 
 
+class XorgActorControl(NamedTuple):
+    """The root monitor's actor-side socket prepared for one browser case."""
+
+    control: socket.socket
+    supervisor_pid: int
+
+
+def _check_xorg_actor_endpoints(endpoints):
+    if endpoints is None:
+        return
+    require(type(endpoints) is dict and endpoints.keys() == set(_BROWSERS))
+    identities = set()
+    for endpoint in endpoints.values():
+        require(
+            type(endpoint) is XorgActorControl
+            and type(endpoint.control) is socket.socket
+        )
+        info = os.fstat(endpoint.control.fileno())
+        identities.add((info.st_dev, info.st_ino))
+    require(len(identities) == len(_BROWSERS))
+
+
 @dataclass(frozen=True, repr=False, slots=True)
 class _CaseExerciseContext:
     runner: Path
@@ -928,21 +954,96 @@ class _CaseExerciseContext:
     _capture_loan: object
     _case_name: str
     _descriptor_cleanup: ExitStack
+    _actor_loan: object = None
+    _source_inputs: object = None
+    _case_binding: object = None
+    _deadline: float = 0
 
     def take_original_capture(self):
         """Take the root receiver exactly once; the caller must consume it."""
+        return self._take_browser_socket(self._capture_loan)
+
+    def take_xorg_actor(self):
+        """Construct the sealed fixture's actor broker from the exact case loan."""
+        try:
+            return self._take_xorg_actor()
+        except (AttributeError, OSError, ValueError, struct.error):
+            raise Refused("case-xorg-actor-loan-unverified") from None
+
+    def _take_xorg_actor(self):
+        with ExitStack() as files:
+            require(
+                self._actor_loan is not None
+                and self._source_inputs is not None
+                and self._case_binding is not None
+            )
+            broker = sys.modules.get(_EXERCISE_XORG_BROKER)
+            require(type(broker) is ModuleType)
+            inputs = broker.BatchInputs(
+                **{
+                    key: getattr(self._source_inputs, key)
+                    for key in broker.BatchInputs.__dataclass_fields__
+                }
+            )
+            case = broker.CaseBinding(
+                **{
+                    key: getattr(self._case_binding, key)
+                    for key in broker.CaseBinding.__dataclass_fields__
+                }
+            )
+            require(
+                case.name == self._case_name
+                and case.admission_sha256 == self.admission_sha256
+            )
+            wire = self._take_browser_socket(self._actor_loan, cleanup=files)
+            pid = self._actor_loan._supervisor
+            (pidfd,) = struct.unpack(
+                "=i",
+                wire.getsockopt(
+                    socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("=i")
+                ),
+            )
+            files.callback(os.close, pidfd)
+            watch = select.poll()
+            watch.register(pidfd, select.POLLIN)
+            with open(f"/proc/self/fdinfo/{pidfd}", "rb") as info:
+                raw = info.read(513)
+            require(
+                pidfd >= 3
+                and not os.get_inheritable(pidfd)
+                and not watch.poll(0)
+                and len(raw) <= 512
+                and raw.splitlines().count(f"Pid:\t{pid}".encode()) == 1
+                and raw.splitlines().count(f"NSpid:\t{pid}".encode()) == 1
+            )
+            action = broker.ActorActionBroker(
+                wire,
+                inputs=inputs,
+                case=case,
+                boot=self.boot,
+                supervisor_pid=pid,
+                supervisor_pidfd=pidfd,
+                deadline=int(self._deadline * 1e9),
+            )
+            files.callback(action.close)
+            self._descriptor_cleanup.enter_context(files.pop_all())
+            return action
+
+    def _take_browser_socket(self, loan, *, cleanup=None):
         require(
-            self._capture_loan is not None
+            loan is not None
             and self._case_name in _BROWSERS
             and os.getppid() == self.parent_pid
         )
-        fd = self._capture_loan._take(self._case_name)
+        fd = loan._take(self._case_name)
         try:
             wire = socket.socket(fileno=fd)
         except BaseException:
             os.close(fd)
             raise
-        return self._descriptor_cleanup.enter_context(wire)
+        return (self._descriptor_cleanup if cleanup is None else cleanup).enter_context(
+            wire
+        )
 
 
 def _guest_root_path(path, *, directory=False):
@@ -1322,6 +1423,7 @@ def _run_workspace_only_v2_cases(
     oracle=None,
     capture_dir=None,
     capture_sessions=None,
+    xorg_actor_endpoints=None,
 ):
     """Run the live ordered worker exchange in the privileged guest supervisor."""
     require(type(invocation) is GuestCaseBatch)
@@ -1362,6 +1464,7 @@ def _run_workspace_only_v2_cases(
         and isinstance(capture_dir, Path)
     )
     _guest_root_path(capture_dir, directory=True)
+    _check_xorg_actor_endpoints(xorg_actor_endpoints)
     common = {
         key: value for key, value in admission.items() if key != "launcher_sha256"
     }
@@ -1468,6 +1571,7 @@ def _run_workspace_only_v2_cases(
 
         with ExitStack() as stack:
             capture = None
+            actor = None
             if case.name in _BROWSERS:
                 source = _guest_root_path(
                     Path(launch_options["--source"]), directory=True
@@ -1516,6 +1620,16 @@ def _run_workspace_only_v2_cases(
                     )
                 )
                 receiver.detach()
+                if xorg_actor_endpoints is not None:
+                    endpoint = xorg_actor_endpoints[case.name]
+                    actor = stack.enter_context(
+                        coordination.XorgActorLoan(
+                            endpoint.control.fileno(),
+                            case.name,
+                            endpoint.supervisor_pid,
+                        )
+                    )
+                    endpoint.control.detach()
             child = stack.enter_context(
                 coordination.DirectCaseChild(
                     argv,
@@ -1527,6 +1641,7 @@ def _run_workspace_only_v2_cases(
                         "extra_groups": (),
                     },
                     original_capture=capture,
+                    xorg_actor=actor,
                 )
             )
             coordinator.accept_next(
@@ -1633,6 +1748,22 @@ def _case_child_modules(context):
     return coordination, contract, runner, runner_path
 
 
+def _xorg_actor_words(words):
+    if _XORG_ACTOR_SLOT not in words:
+        return words, None, None
+    require(
+        len(words) >= 19
+        and words[-6] == _ORIGINAL_CAPTURE_SLOT
+        and words[0] in _BROWSERS
+        and words[-3] == _XORG_ACTOR_SLOT
+        and words.count(_XORG_ACTOR_SLOT) == 1
+        and all(re.fullmatch(r"[1-9][0-9]{0,9}", word) for word in words[-2:])
+    )
+    fd, supervisor = map(int, words[-2:])
+    require(3 <= fd < 2**31 and 1 < supervisor < 2**31)
+    return words[:-3], fd, supervisor
+
+
 def _original_capture_words(words):
     require(
         words and words[0] in (*_BROWSERS, "conversion-decline", "conversion-approve")
@@ -1665,6 +1796,19 @@ def _original_capture_loan(wire, coordination, case, supervisor):
         yield loan
 
 
+@contextmanager
+def _xorg_actor_loan(wire, coordination, case, supervisor):
+    if wire is None:
+        require(supervisor is None)
+        yield None
+        return
+    require(case.name in _BROWSERS)
+    loan = coordination.XorgActorLoan(wire.fileno(), case.name, supervisor)
+    wire.detach()
+    with loan:
+        yield loan
+
+
 def _workspace_only_v2_child(
     coordination,
     role,
@@ -1674,26 +1818,37 @@ def _workspace_only_v2_child(
     collect=None,
     capture_fd=None,
     capture_supervisor=None,
+    actor_fd=None,
+    actor_supervisor=None,
 ):
     with ExitStack() as capture_cleanup:
-        capture_wire = None
-        if capture_fd is not None:
+        capture_wire = actor_wire = None
+        with ExitStack() as inherited:
             try:
-                capture_wire = socket.socket(fileno=capture_fd)
+                if capture_fd is not None:
+                    capture_wire = inherited.enter_context(
+                        socket.socket(fileno=capture_fd)
+                    )
+                if actor_fd is not None:
+                    actor_wire = inherited.enter_context(socket.socket(fileno=actor_fd))
             except BaseException:
-                os.close(capture_fd)
+                if capture_fd is not None and capture_wire is None:
+                    os.close(capture_fd)
+                if actor_fd is not None and actor_wire is None:
+                    os.close(actor_fd)
                 raise
-            capture_cleanup.enter_context(capture_wire)
-        return _workspace_only_v2_child_checked(
-            coordination,
-            role,
-            fd,
-            argv,
-            collect,
-            capture_cleanup,
-            capture_wire,
-            capture_supervisor,
-        )
+            return _workspace_only_v2_child_checked(
+                coordination,
+                role,
+                fd,
+                argv,
+                collect,
+                capture_cleanup,
+                capture_wire,
+                capture_supervisor,
+                actor_wire,
+                actor_supervisor,
+            )
 
 
 def _workspace_only_v2_child_checked(
@@ -1705,6 +1860,8 @@ def _workspace_only_v2_child_checked(
     capture_cleanup,
     capture_wire,
     capture_supervisor,
+    actor_wire,
+    actor_supervisor,
 ):
     """Own the private upstream channel and the next exact direct-child wait."""
     context = _case_child_arguments(argv)
@@ -1767,6 +1924,9 @@ def _workspace_only_v2_child_checked(
         _original_capture_loan(
             capture_wire, coordination, case, capture_supervisor
         ) as capture,
+        _xorg_actor_loan(
+            actor_wire, coordination, case, actor_supervisor
+        ) as xorg_actor,
     ):
 
         def recheck(*, initializing):
@@ -1807,13 +1967,16 @@ def _workspace_only_v2_child_checked(
                 *case.runner_argv,
                 _LOCAL_CASE_RUNNER,
             )
-            parent_words, _, parent_supervisor = _original_capture_words(
+            parent_words, parent_actor_fd, parent_actor = _xorg_actor_words(
                 command_line[len(runner_command) + 1 :]
             )
+            parent_words, _, parent_supervisor = _original_capture_words(parent_words)
             require(
                 command_line[: len(runner_command)] == runner_command
                 and parent_words == tuple(argv)
                 and parent_supervisor == capture_supervisor
+                and parent_actor == actor_supervisor
+                and (parent_actor_fd is None) == (xorg_actor is None)
                 and os.getppid() == parent
             )
             store_root = None if case.name in _BROWSERS else batch / _CONVERSION_STORE
@@ -1839,6 +2002,10 @@ def _workspace_only_v2_child_checked(
                     _capture_loan=capture,
                     _case_name=case.name,
                     _descriptor_cleanup=capture_cleanup,
+                    _actor_loan=xorg_actor,
+                    _source_inputs=inputs,
+                    _case_binding=binding,
+                    _deadline=deadline,
                 ),
             )
             stock = initial[2]
@@ -1881,6 +2048,7 @@ def _workspace_only_v2_child_checked(
                 cwd=batch,
                 env=_case_environment(case, batch),
                 original_capture=capture,
+                xorg_actor=xorg_actor,
             ) as child:
                 result, data = coordination._exchange(
                     inputs, binding, boot, deadline, child.spawn, snapshot_required=True
@@ -1900,7 +2068,8 @@ def _case_child_entry(role, before, after, *, collect=None):
     fd = int(after[0])
     require(fd >= 3 and os.get_inheritable(fd))
     os.set_inheritable(fd, False)
-    words, capture_fd, supervisor = _original_capture_words(after[1:])
+    words, actor_fd, actor_supervisor = _xorg_actor_words(after[1:])
+    words, capture_fd, supervisor = _original_capture_words(words)
     if capture_fd is not None:
         require(
             capture_fd != fd
@@ -1908,7 +2077,20 @@ def _case_child_entry(role, before, after, *, collect=None):
             and not os.path.samestat(os.fstat(capture_fd), os.fstat(fd))
         )
         os.set_inheritable(capture_fd, False)
+    actor_adopted = False
     try:
+        if actor_fd is not None:
+            require(
+                capture_fd is not None
+                and actor_fd not in (fd, capture_fd)
+                and os.get_inheritable(actor_fd)
+                and all(
+                    not os.path.samestat(os.fstat(actor_fd), os.fstat(other))
+                    for other in (fd, capture_fd)
+                )
+            )
+            os.set_inheritable(actor_fd, False)
+            actor_adopted = True
         context = _case_child_arguments(words)
         expected = (
             context.case.runner_argv
@@ -1917,6 +2099,8 @@ def _case_child_entry(role, before, after, *, collect=None):
         )
         require(tuple(before) == expected)
     except BaseException:
+        if actor_adopted:
+            os.close(actor_fd)
         if capture_fd is not None:
             os.close(capture_fd)
         raise
@@ -1928,6 +2112,8 @@ def _case_child_entry(role, before, after, *, collect=None):
         collect=collect,
         capture_fd=capture_fd,
         capture_supervisor=supervisor,
+        actor_fd=actor_fd,
+        actor_supervisor=actor_supervisor,
     )
 
 
@@ -1954,7 +2140,8 @@ def workspace_only_v2_exercise_bootstrap(argv):
     require(type(argv) in (list, tuple) and argv.count(_LOCAL_CASE_EXERCISE) == 1)
     split = argv.index(_LOCAL_CASE_EXERCISE)
     options = _case_options(argv[:split])
-    words, _, _ = _original_capture_words(argv[split + 2 :])
+    words, _, _ = _xorg_actor_words(argv[split + 2 :])
+    words, _, _ = _original_capture_words(words)
     context = _case_child_arguments(words)
     require(tuple(argv[:split]) == context.case.exercise_argv[1:])
     return _guest_root_path(

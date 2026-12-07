@@ -120,8 +120,10 @@ class ForegroundClicks:
     def archive(self, case, role, point, *, deadline):
         """Route the original archive card's proposal without authorizing a writer."""
         routes = {
-            "workspace-backup": "request_backup",
-            "workspace-restore": "request_restore",
+            "workspace-backup": ("workspace-backup", "request_backup"),
+            "workspace-restore": ("workspace-restore", "request_restore"),
+            "session-backup-select": ("session-backup", "select_tree"),
+            "session-backup-request": ("session-backup", "request_backup"),
         }
         actor.delivery._require(
             type(role) is str
@@ -129,14 +131,14 @@ class ForegroundClicks:
             and case.foreground is self._foreground
             and case._stock_browser is self._browser
             and case._tab is self._tab
-            and case._operation == role,
+            and case._operation == routes[role][0],
             _CATEGORY,
         )
         return self._run(
             role,
             point,
             deadline,
-            getattr(case, routes[role]),
+            getattr(case, routes[role][1]),
             scope={},
             device_name="xi2_devices",
         )

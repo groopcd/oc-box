@@ -22,7 +22,12 @@ from oc_box import (
     workspace_control,
 )
 
-from . import archive_backup_artifact as artifact, stock_store, workspace_setup
+from . import (
+    archive_backup_artifact as artifact,
+    archive_stopped_history,
+    stock_store,
+    workspace_setup,
+)
 
 
 _SHA = re.compile(r"[a-f0-9]{64}")
@@ -48,6 +53,8 @@ class _RestoreSource:
         _require(
             type(original) is workspace_setup.PreparedSendWorkspace
             and type(archive) is artifact._VerifiedPortable
+            and type(archive.history) is bytes
+            and len(archive.history) == 32
             and archive.path == handoff.args.batch / "workspace-backup/portable.ocbox"
             and path == original.path
             and data["id"]
@@ -62,6 +69,7 @@ class _RestoreSource:
         )
         self._handoff, self._owner = handoff, os.getpid()
         self._setup_retired = self._claimed = False
+        self._shared_setup = False
         self.store, self.container_id, self.root = (
             original.store,
             original.container_id,
@@ -69,6 +77,7 @@ class _RestoreSource:
         )
         self.path, self.data = path, data
         self.workspace_id = original.workspace_id
+        self._original = original
         self.home, self.archive = original.staged._paths[1], archive
         self.age_sha256 = age_sha256
         self._passphrase = bytearray(passphrase)
@@ -90,12 +99,13 @@ class _RestoreSource:
         )
         self._claimed = True
 
-    def release_backup_setup(self, handoff):
+    def release_backup_setup(self, handoff, *, shared=False):
         self._current()
         _require(
             self._handoff is handoff and not self._setup_retired and not self._claimed
         )
         self._setup_retired = True
+        self._shared_setup = shared
 
     def close(self):
         self._current()
@@ -148,7 +158,7 @@ def _original_stopped(row, ident):
     return state["StartedAt"], state["FinishedAt"], state["ExitCode"]
 
 
-def _stopped_home(project, home, mounts, root, *, deadline):
+def _stopped_home(project, home, mounts, root, *, deadline, include_history=False):
     bound = min(deadline, monotonic() + root_probe._LIMIT_SECONDS)
     with prepared.pin(project, home, deadline=bound) as pins:
         snapshot = prepared._snapshot_sqlite(pins, bound).digests
@@ -167,6 +177,10 @@ def _stopped_home(project, home, mounts, root, *, deadline):
             (row.st_dev, row.st_ino)
             for row in (os.fstat(pins.cwd), os.fstat(pins.home))
         )
+        if include_history:
+            digest = archive_stopped_history.observe(pins, bound)
+            _require(prepared._snapshot_sqlite(pins, bound).digests == snapshot)
+            return snapshot, identity, digest
     return snapshot, identity
 
 
@@ -182,6 +196,7 @@ class _RestoreWitness:
         self.destination = handoff.args.batch / "restored-workspace"
         self._image = box.DISTROS[source.data["distro"]][0]
         self._initial = self._released = None
+        self._created = None
         self._deadline = deadline
 
     def _current(self):
@@ -254,10 +269,15 @@ class _RestoreWitness:
             and fence.lookup(source.path, source.data["id"]).status
             is fence.Status.ABSENT
         )
-        sqlite, identity = _stopped_home(
-            mounts[0], mounts[2], mounts, source.root, deadline=self._deadline
+        sqlite, identity, digest = _stopped_home(
+            mounts[0],
+            mounts[2],
+            mounts,
+            source.root,
+            deadline=self._deadline,
+            include_history=True,
         )
-        return state, sqlite, identity
+        return state, sqlite, identity, digest
 
     def _inventory(self, *, restored=None):
         source = self.source
@@ -287,7 +307,11 @@ class _RestoreWitness:
             self._require_image()
             self._inventory()
             self._initial = self._source_stopped()
-            _require(self._initial[1] == self.source.archive.sqlite)
+            _require(
+                self._initial[3] == self.source.archive.history
+                if self.source._shared_setup
+                else self._initial[1] == self.source.archive.sqlite
+            )
             self.check_review()
         except Exception:
             raise RestoreUnverified() from None
@@ -308,8 +332,17 @@ class _RestoreWitness:
             _require(
                 entrypoint_migration._generation(stopped[0][0])
                 > entrypoint_migration._generation(self._initial[0][0])
-                and stopped[1:] == self._initial[1:]
+                and stopped[2] == self._initial[2]
+                and (
+                    stopped[3] == self._initial[3] == self.source.archive.history
+                    if self.source._shared_setup
+                    else stopped[1] == self._initial[1]
+                )
             )
+            # The native owner may checkpoint the same logical history into a
+            # different SQLite file layout. The original stopped source at
+            # review must preserve content; the freshly restored files must
+            # still match the archived bytes exactly.
             self._released = stopped
 
     def summary(self):
@@ -402,8 +435,36 @@ class _RestoreWitness:
             artifact.recheck(source.archive, deadline=self._deadline)
             self._require_image()
             self._current()
+            self._created = path, data, row["Id"], home, row["State"], mounts, identity
         except Exception:
             raise RestoreUnverified() from None
+
+    def _workspace_addition(self, store, deadline):
+        """Recheck the exact never-started addition using the original setup's pins."""
+        self.source._current()
+        _require(self._created is not None)
+        path, data, container, home, state, mounts, identity = self._created
+        _require(
+            box.find_workspace(self.destination) == (path, data)
+            and box.find_workspace(workspace_id=data["id"]) == (path, data)
+            and fence.lookup(path, data["id"]).status is fence.Status.ABSENT
+        )
+        command = ("container", "inspect", "--", container)
+        store.check(deadline)
+        (row,) = store._engine._json(command, deadline)
+        backups._require_stopped(row, created=True)
+        _require(
+            row["Id"] == container
+            and row["State"] == state
+            and _metadata(data, row) == mounts
+        )
+        store._volume(data, Path(home), deadline)
+        sqlite, current = _stopped_home(
+            mounts[0], home, mounts, self.source.root, deadline=deadline
+        )
+        _require(current == identity and sqlite == self.source.archive.sqlite)
+        store.check(deadline)
+        return container, data["home_volume"]
 
 
 def _project_digest(project):

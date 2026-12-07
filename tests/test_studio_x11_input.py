@@ -849,16 +849,24 @@ class FirstPartyViewGestureTests(unittest.TestCase):
             yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
 
         path = (_DOC, _ref("archive_card"), _ref("archive_request"))
-        for role, method, route in (
-            ("workspace-backup", "hit", actor.route_workspace_backup),
-            ("workspace-restore", "hit_restore", actor.route_workspace_restore),
+        for control, route in (
+            (actor._ViewButton.WORKSPACE_BACKUP, actor.route_workspace_backup),
+            (actor._ViewButton.WORKSPACE_RESTORE, actor.route_workspace_restore),
+            (
+                actor._ViewButton.SESSION_BACKUP_SELECT,
+                actor.route_session_backup_select,
+            ),
+            (
+                actor._ViewButton.SESSION_BACKUP_REQUEST,
+                actor.route_session_backup_request,
+            ),
         ):
+            role = actor._VIEW_ROLES[control]
+            hit = Mock(return_value=path)
             with (
                 self.subTest(role=role),
                 self.fixture(core_delivery=False) as ax,
-                patch.object(
-                    actor.archive_workspace_button, method, return_value=path
-                ) as hit,
+                patch.dict(actor._ARCHIVE_HITS, {control: hit}),
                 patch.object(
                     actor.xorg_click_trace, "collect_output_click", side_effect=witness
                 ),

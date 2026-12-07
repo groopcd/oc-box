@@ -53,6 +53,8 @@ _ROLES = {
     "check-original-turn": b"K",
     "workspace-backup": b"W",
     "workspace-restore": b"T",
+    "session-backup-select": b"S",
+    "session-backup-request": b"Q",
     **_PANEL_ROLE_TAGS,
 }
 _MEMBERS = (

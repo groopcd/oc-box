@@ -4,6 +4,7 @@ from . import archive_result_witness as result, stock_window as ax
 
 
 _MOUNT = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-workspace-actions"))
+_SESSION_MOUNT = ax.MarkupStep("div", ax._STRUCTURE, ("id", result._SESSION_MOUNT))
 _TOOLBAR = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-toolbar"))
 _CATEGORY = "stock-workspace-archive-click-unverified"
 
@@ -18,12 +19,25 @@ def hit_restore(binding, target, deadline, *, enabled, previous):
     return _hit(binding, target, deadline, enabled, previous, "workspace-restore")
 
 
-def _hit(binding, target, deadline, enabled, previous, operation):
+def hit_session_backup(binding, target, deadline, *, enabled, previous):
+    """Sample only the separate session-backup request card."""
+    return _hit(
+        binding,
+        target,
+        deadline,
+        enabled,
+        previous,
+        "session-backup",
+        mount=_SESSION_MOUNT,
+    )
+
+
+def _hit(binding, target, deadline, enabled, previous, operation, *, mount=_MOUNT):
     label = result._LABELS[operation]
     document = binding._anchors.document
     with binding._observation(deadline=deadline) as read:
         tree = ax._TurnTree(read, document)
-        card = tree.path(document, (ax._MAIN, _MOUNT, result._CARD))
+        card = tree.path(document, (ax._MAIN, mount, result._CARD))
         status = tree.path(card[-1], (result._STATUS,))
         toolbar = tree.path(card[-1], (_TOOLBAR,))
         buttons = [
@@ -55,7 +69,7 @@ def _hit(binding, target, deadline, enabled, previous, operation):
                     tree.body(status, copy)[1] is not None
                     for copy in (
                         result._NO_REQUEST,
-                        result._WORKSPACE_PENDING[operation],
+                        result._REQUEST_PENDING[operation],
                         f"{label}: {result._WAITING}",
                     )
                 ),

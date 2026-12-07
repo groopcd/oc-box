@@ -168,6 +168,7 @@ class ArchivePromptTests(unittest.TestCase):
     ):
         events = []
         case = object.__new__(exercise.InstalledWorkspaceBackup)
+        case._history_check = None
         case._owned = Mock()
         case._phase, case._deadline = "armed", monotonic() + 10
         case._handoff = SimpleNamespace(

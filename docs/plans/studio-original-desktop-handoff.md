@@ -97,3 +97,53 @@ the browser's rendered Original crops. Any missing loan, unsupported response,
 changed identity, missing capability or uncertain retirement leaves the visual
 result unavailable. Do not send descriptors, raw coordinates, process data or
 pixels to a host report.
+
+## Separate ordered Xorg actor endpoint
+
+The Xorg trace broker uses a second browser-only endpoint. Its root monitor
+must create `xorg_click_broker.private_pair()` itself, keep the monitor side,
+and forward only the actor side to the admitted ordered root supervisor.
+The peer remains an unnamed, non-inheritable UNIX `SOCK_SEQPACKET`. Leave
+`SO_PASSCRED` disabled on the actor side until the exercise constructs the
+broker; the Original capture receiver is a different socket with credentials
+already enabled for its queued root packet.
+
+Supply `xorg_actor_endpoints` to `_run_workspace_only_v2_cases` as an exact
+two-key map: `{"brave": XorgActorControl(brave_peer, brave_monitor_pid),
+"firefox": XorgActorControl(firefox_peer, firefox_monitor_pid)}`. The supervisor
+owns unspent endpoints through failure and keeps each monitor alive for its
+case. The ordered runner transfers each actor endpoint once with the exact
+child launch, closing its own copy after each spawn. The internal browser
+tail is:
+
+```text
+... original-capture-fd-v1 <capture-fd> <capture-root-pid> \
+    xorg-actor-fd-v1 <actor-fd> <root-monitor-pid>
+```
+
+Workers parse and set close-on-exec before forwarding; the two sockets and
+the result socket must have distinct kernel identities. Neither conversion
+case accepts an Xorg actor argument.
+
+In the sealed exercise, load
+`_installed_studio_fixture.xorg_click_broker` through the candidate fixture
+loader, then call `context.take_xorg_actor()` once. It returns the exact
+`ActorActionBroker` using that module's own `BatchInputs` and `CaseBinding`
+types, scoped to the authenticated ordered case and its absolute monotonic
+deadline. It obtains the live root monitor pidfd with `SO_PEERPIDFD`; there
+is no PID-only fallback. Close the broker before leaving the case. The
+ordered accessor has no public path, environment selector or report-channel
+authority. A capture-only deployment can omit the map; the Xorg accessor
+then refuses.
+
+The transport does not start or drive a root monitor. That monitor must
+own `RootActionBroker` and its exact loader child waits on its own root
+process main thread. It supplies the broker's pinned Python, fixture sources,
+and BPF object bytes and the fixed, independently reviewed `Action(role,
+point)` sequence for the exact browser account. Before serving it must bind
+the exact live `ExerciseProcess` and its original runner using independent
+argv/script expectations and retained pidfds. Each `serve_next` still needs
+the donor's `StockSeat` with held original stock browser and Xorg pidfds and
+the independently admitted session/display. Scope changes, bad/residual
+steps, monitor loss, and absent guest authority refuse. An endpoint alone
+does not schedule a click.
