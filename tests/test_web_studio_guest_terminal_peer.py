@@ -1,0 +1,211 @@
+"""Real kernel socket/FD checks using synthetic, directly retained children."""
+
+import base64
+from contextlib import contextmanager
+import os
+import select
+import socket
+import subprocess
+import sys
+from threading import Thread
+from time import monotonic
+import unittest
+
+from oc_box import web_studio_guest_terminal_peer as terminal
+from oc_box.web_studio_guest_native_startup import NativeIdentity
+
+
+_PASSWORD = "A" * 43
+_AUTH = b"Authorization: Basic " + base64.b64encode(b"opencode:" + _PASSWORD.encode())
+_SERVICE = r"""
+import json
+import os
+import socket
+import sys
+
+mode = sys.argv[1]
+
+def listen(port=0):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 3)
+    sock.bind(("127.0.0.1", port))
+    sock.listen()
+    return sock
+
+listener = listen()
+port = listener.getsockname()[1]
+print(port, flush=True)
+if mode == "replace":
+    assert sys.stdin.buffer.read(1) == b"R"
+    listener.close()
+    listener = listen(port)
+    print("replaced", flush=True)
+
+with listener, listener.accept()[0] as stream:
+    stream.settimeout(3)
+    raw = bytearray()
+    while not raw.endswith(b"\r\n\r\n"):
+        data = stream.recv(1024)
+        assert data and len(raw) < 4096
+        raw.extend(data)
+    assert raw.startswith(b"GET /api/info HTTP/1.1\r\n")
+    assert bytes.fromhex(sys.argv[2]) in raw.split(b"\r\n")
+    print("authenticated", flush=True)
+    info = {
+        "version": "2.4.1",
+        "pid": os.getpid() + int(mode == "wrong-pid"),
+        "hostname": "synthetic",
+        "urls": ["http://127.0.0.1:" + str(port)],
+        "paths": {"tmp": "/tmp/synthetic"},
+        "capabilities": {"persistentPty": True},
+    }
+    body = json.dumps(info).encode()
+    head = [
+        b"HTTP/1.1 200 OK",
+        b"Connection: keep-alive",
+        b"Content-Type: application/json",
+        b"Content-Length: " + str(len(body)).encode(),
+    ]
+    if mode == "ambiguous":
+        head.append(head[-1])
+    stream.sendall(b"\r\n".join(head) + b"\r\n\r\n" + body)
+    if stream.recv(1) == b"X":
+        stream.sendall(b"Y")
+    assert stream.recv(1) == b""
+    print("eof", flush=True)
+"""
+
+
+class TerminalPeerTests(unittest.TestCase):
+    @contextmanager
+    def _child(self, source, args=(), *, pass_fds=()):
+        with subprocess.Popen(
+            (sys.executable, "-I", "-S", "-B", "-c", source, *args),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=pass_fds,
+            env={},
+            bufsize=0,
+        ) as child:
+            try:
+                yield child
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=3)
+
+    def _line(self, child):
+        self.assertTrue(select.select([child.stdout], [], [], 3)[0])
+        return child.stdout.readline()
+
+    @contextmanager
+    def _peer(self, child, port):
+        identity = NativeIdentity(f"http://127.0.0.1:{port}", child.pid, "2.4.1")
+        original = os.open(sys.executable, os.O_PATH | os.O_CLOEXEC)
+        try:
+            with terminal.pin_original_peer(
+                child, identity, original, _PASSWORD, deadline=monotonic() + 3
+            ) as peer:
+                yield peer
+        finally:
+            os.close(original)
+
+    def test_kernel_verified_connection_reuses_the_probe_socket_without_inheritance(
+        self,
+    ):
+        with self._child(_SERVICE, ("ok", _AUTH.hex())) as child:
+            with self._peer(child, int(self._line(child))) as peer:
+                with peer.connect(deadline=monotonic() + 3) as stream:
+                    self.assertEqual(self._line(child), b"authenticated\n")
+                    self.assertFalse(os.get_inheritable(stream.fileno()))
+                    # Exec even without close_fds still cannot inherit the
+                    # socket, and the server needn't accept a new connection.
+                    target = os.readlink(f"/proc/self/fd/{stream.fileno()}")
+                    result = subprocess.run(
+                        (
+                            sys.executable,
+                            "-I",
+                            "-S",
+                            "-B",
+                            "-c",
+                            "import os, sys\n"
+                            "try: target = os.readlink('/proc/self/fd/' + sys.argv[1])\n"
+                            "except FileNotFoundError: target = None\n"
+                            "sys.exit(target == sys.argv[2])\n",
+                            str(stream.fileno()),
+                            target,
+                        ),
+                        close_fds=False,
+                        timeout=3,
+                    )
+                    self.assertEqual(result.returncode, 0)
+                    stream.sendall(b"X")
+                    self.assertEqual(stream.recv(1), b"Y")
+                self.assertEqual(stream.fileno(), -1)
+                self.assertEqual(self._line(child), b"eof\n")
+            with self.assertRaises(terminal.TerminalPeerError):
+                with peer.connect(deadline=monotonic() + 3):
+                    self.fail("retired peer reopened")
+            self.assertEqual(child.wait(timeout=3), 0)
+
+    def test_matching_listener_does_not_authorize_a_foreign_acceptor(self):
+        # The exact child and the competitor retain the same listener (such
+        # as via an inherited fd), but only the competitor accepts this TCP
+        # connection. It must receive no credentials or complete HTTP line.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 3)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(3)
+            borrowed = listener.fileno()
+            with self._child(
+                "import sys; print('holding', flush=True); sys.stdin.buffer.read()",
+                pass_fds=(borrowed,),
+            ) as child:
+                self.assertEqual(self._line(child), b"holding\n")
+                observed = []
+
+                def competitor():
+                    with listener.accept()[0] as stream:
+                        stream.settimeout(3)
+                        observed.append(stream.recv(256))
+                        observed.append(stream.recv(256))
+
+                worker = Thread(target=competitor)
+                worker.start()
+                try:
+                    with self._peer(child, listener.getsockname()[1]) as peer:
+                        with self.assertRaises(terminal.TerminalPeerError):
+                            with peer.connect(deadline=monotonic() + 0.8):
+                                self.fail("foreign acceptor reached HTTP admission")
+                finally:
+                    worker.join(timeout=4)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(observed, [b"G", b""])
+
+    def test_same_pid_and_port_do_not_authorize_replaced_listener(self):
+        with self._child(_SERVICE, ("replace", _AUTH.hex())) as child:
+            with self._peer(child, int(self._line(child))) as peer:
+                child.stdin.write(b"R")
+                self.assertEqual(self._line(child), b"replaced\n")
+                for _ in range(2):
+                    with self.assertRaises(terminal.TerminalPeerError):
+                        with peer.connect(deadline=monotonic() + 3):
+                            self.fail("replaced listener was admitted")
+                self.assertFalse(select.select([child.stdout], [], [], 0)[0])
+
+    def test_peer_authentication_refuses_wrong_pid_or_ambiguous_framing(self):
+        for mode in ("wrong-pid", "ambiguous"):
+            with (
+                self.subTest(mode=mode),
+                self._child(_SERVICE, (mode, _AUTH.hex())) as child,
+            ):
+                with self._peer(child, int(self._line(child))) as peer:
+                    with self.assertRaises(terminal.TerminalPeerError):
+                        with peer.connect(deadline=monotonic() + 3):
+                            self.fail("invalid response authorized the loan")
+                    self.assertEqual(self._line(child), b"authenticated\n")
+                    self.assertEqual(self._line(child), b"eof\n")
+                self.assertEqual(child.wait(timeout=3), 0)
