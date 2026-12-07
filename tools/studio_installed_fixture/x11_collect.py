@@ -52,6 +52,27 @@ def _stamp(path):
     return stock_window._file_stamp(path.lstat())
 
 
+def _xtest_version(wire, opcode, deadline):
+    request = pack("<BBHBxH", opcode, 0, 2, 2, 2)
+    reply = wire.exchange(request, deadline).reply
+    _require(
+        len(reply) == 32 and (reply[1], unpack_from("<H", reply, 8)[0]) == (2, 2),
+        "x11-xtest-version-unverified",
+    )
+
+
+def _primary_mapping(wire, deadline):
+    reply = wire.exchange(b"\x75\x00\x01\x00", deadline).reply  # GetPointerMapping
+    count = reply[1]
+    _require(
+        count > 0
+        and len(reply) == 32 + ((count + 3) & ~3)
+        and reply[32] == 1
+        and reply[32 : 32 + count].count(1) == 1,
+        "x11-primary-button-mapping-unverified",
+    )
+
+
 def _login_session(session, display, deadline, *, server_pid=None, seat_uid=None):
     """Read an existing active, local seat0 session without bus activation."""
     category = "x11-local-session-unverified"

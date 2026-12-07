@@ -19,6 +19,7 @@ from weakref import WeakSet
 from . import archive_session_button, archive_workspace_button, manager_panel_navigation
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
 from . import xorg_click_loader, xorg_click_trace
+from .x11_collect import _primary_mapping, _xtest_version
 
 
 _ACTIVE = WeakSet()
@@ -116,27 +117,6 @@ class _OriginalSend:
 
 class ClickUnconfirmed(RuntimeError):
     """A dispatch may have taken effect. Never retry this action."""
-
-
-def _xtest_version(wire, opcode, deadline):
-    request = pack("<BBHBxH", opcode, 0, 2, 2, 2)
-    reply = wire.exchange(request, deadline).reply
-    delivery._require(
-        len(reply) == 32 and (reply[1], unpack_from("<H", reply, 8)[0]) == (2, 2),
-        "x11-xtest-version-unverified",
-    )
-
-
-def _primary_mapping(wire, deadline):
-    reply = wire.exchange(b"\x75\x00\x01\x00", deadline).reply  # GetPointerMapping
-    count = reply[1]
-    delivery._require(
-        count > 0
-        and len(reply) == 32 + ((count + 3) & ~3)
-        and reply[32] == 1
-        and reply[32 : 32 + count].count(1) == 1,
-        "x11-primary-button-mapping-unverified",
-    )
 
 
 def _core_window(wire, target, deadline):

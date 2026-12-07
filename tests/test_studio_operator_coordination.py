@@ -308,14 +308,28 @@ class KernelChannel(unittest.TestCase):
                 self.terminal.reset_mock()
                 self.terminal.crop.side_effect = [True, mode != "pair-decline-second"]
                 channel, peer = self.launch(mode, scope=scope)
+                observed = []
+
+                def action_ready(step):
+                    self.assertEqual(
+                        self.terminal.prepare.call_args.args,
+                        ("brave", step, plan.point(step)),
+                    )
+                    observed.append(step)
+
+                def serve():
+                    return channel.serve(
+                        peer,
+                        self.terminal,
+                        primary_plan=plan,
+                        action_ready=action_ready,
+                    )
+
                 if mode == "pair-wrong-crop":
                     with self.assertRaises(operator.OperatorRefused):
-                        channel.serve(peer, self.terminal, primary_plan=plan)
+                        serve()
                 else:
-                    self.assertIs(
-                        channel.serve(peer, self.terminal, primary_plan=plan),
-                        mode == "pair-success",
-                    )
+                    self.assertIs(serve(), mode == "pair-success")
                 self.assertEqual(
                     self.process.wait(timeout=3), 0 if mode == "pair-success" else 19
                 )
@@ -339,6 +353,12 @@ class KernelChannel(unittest.TestCase):
                             for call in self.terminal.prepare.call_args_list
                         )
                     )
+                self.assertEqual(
+                    observed,
+                    list(operator._PRIMARY_ACTIONS)[
+                        : 8 if mode == "pair-success" else 6
+                    ],
+                )
 
     def test_wrong_pidfd_does_not_reach_the_terminal(self):
         channel, peer = self.launch("success")

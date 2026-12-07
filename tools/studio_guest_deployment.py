@@ -47,6 +47,11 @@ _GUEST_FLAGS = {
     "--expect-guest-boot-id",
     "--expect-guest-disk-uuid",
 }
+_BROWSER_FLAGS = {
+    "--studio-browser-plan",
+    "--expect-studio-browser-plan-sha256",
+    "--studio-xorg-object",
+}
 _STAGE_SECONDS = 65 * 60
 _COPY_SECONDS = 10 * 60
 _GUEST_STAGE = "--internal-ordered-stage-fd"
@@ -443,7 +448,7 @@ def _preflight_manifest(contract, archive, deadline):
 def _runner_argv(options, work, *, guest=False):
     words = []
     for key, value in options.items():
-        if key in _GUEST_FLAGS and not guest:
+        if key in _BROWSER_FLAGS or (key in _GUEST_FLAGS and not guest):
             continue
         words.append(key)
         if value is not True:
@@ -1032,6 +1037,17 @@ def supervise(runner, argv, args):
     )
     profile = contract.WORKSPACE_ONLY_V2_PROFILE
     _require(runner.source_profile(source_git, contract) == profile)
+    _require(runner._SHA.fullmatch(args.expect_studio_browser_plan_sha256))
+    _, plan_bytes = runner.read_pin(
+        runner._guest_root_path(args.studio_browser_plan),
+        maximum=8192,
+        expected=args.expect_studio_browser_plan_sha256,
+        read=True,
+    )
+    browser_review = (
+        contract.load_json(plan_bytes),
+        runner._guest_root_path(args.studio_xorg_object),
+    )
     _require(args.expect_image_sha256 != args.expect_preflight_image_sha256)
     paths = _fresh_inputs(runner, contract, args, source, checkout, _PODMAN)
     native_pin = preflight._native_digest(paths["opencode_v2"])
@@ -1117,27 +1133,13 @@ def supervise(runner, argv, args):
         "test_deps_sha256": args.expect_test_deps_sha256,
         "security_sha256": args.expect_security_sha256,
     }
-    for field, directory in (
-        ("exercise_fixtures_sha256", runner._FIXTURES),
-        ("exercise_provider_donors_sha256", "tests"),
+    for field, files in (
+        ("exercise_fixtures_sha256", runner.fixture_sources(source_git)),
+        ("exercise_provider_donors_sha256", runner._provider_sources(source_git)),
     ):
-        if directory == "tests":
-            files = tuple(runner._provider_sources(source_git).values())
-        else:
-            files = tuple(
-                os.fsdecode(entry)
-                for entry in source_git(
-                    "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", runner._FIXTURES
-                ).split(b"\0")
-                if entry
-            )
-        _require(
-            0 < len(files) <= 64
-            and all(Path(path).parent.as_posix() == directory for path in files)
-        )
         approved[field] = {
-            Path(path).name: runner.source_file(source_git, source, path)
-            for path in files
+            leaf: runner.source_file(source_git, source, path)
+            for leaf, path in files.items()
         }
     formats = contract.WORKSPACE_ONLY_FORMATS[profile]
     os.umask(0o077)
@@ -1375,6 +1377,7 @@ def supervise(runner, argv, args):
                     oracle=oracle,
                     capture_dir=run,
                     capture_sessions={name: accounts[name][-1] for name in _BROWSERS},
+                    browser_review=browser_review,
                 )
                 phase = "live-observations"
                 result["observations"] = contract.workspace_only_v2_worker_summary(

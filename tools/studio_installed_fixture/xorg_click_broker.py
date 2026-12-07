@@ -308,11 +308,9 @@ def _stock_cookie(files, task, seat, uid, deadline):
 
 def _control_sample(control, case, seat, action, claimed, deadline):
     """Independently derive the route; the claimed AX extent is no authority."""
-    from . import x11_input as actor
-
     until = deadline / trace._NS
     xres, xi, xtest = scope_probe._extensions(control, until)
-    actor._xtest_version(control, xtest, until)
+    collect._xtest_version(control, xtest, until)
     window = collect._pointer_leaf(control, control.root, action.point, until)
     _require(
         collect._focus(control, until) == window and window != control.root,
@@ -325,7 +323,7 @@ def _control_sample(control, case, seat, action, claimed, deadline):
     viewport = collect._covers_document(control, target, claimed.document_rect, until)
     _require(viewport == claimed.viewport, _NO_PLACEMENT)
     devices = scope_probe._devices(control, xi, until)
-    actor._primary_mapping(control, until)
+    collect._primary_mapping(control, until)
     point = trace._sample_recipient(control, target, xres, until)
     _require(
         point == (action.point[0] - viewport[0], action.point[1] - viewport[1]),

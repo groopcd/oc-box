@@ -649,7 +649,9 @@ class OperatorCase:
         finally:
             self._loan.close()
 
-    def serve(self, peer, terminal, *, manager_url=None, primary_plan=None):
+    def serve(
+        self, peer, terminal, *, manager_url=None, primary_plan=None, action_ready=None
+    ):
         """Serve only the root terminal's ``invitation`` and ``crop`` methods.
 
         The caller supplies the independently pinned exact exercise, retains
@@ -657,7 +659,10 @@ class OperatorCase:
         ``manager_url`` may be a separately known fragment-free origin.
         Otherwise it is taken only from the authenticated, reviewed exercise,
         which has already checked its exact installed owner and listeners.
-        A True return means only this crop approval completed over the wire.
+        A True return means the operator exchange retired. For a paired plan
+        the root runner can service its independent scheduled action after
+        issuing that preparation acknowledgement; the actor is then free to
+        measure its placement and request the already scheduled loan.
         Supply the review's full case deadline; its TTY approval is additionally
         capped at sixty seconds. The grounded window owner rechecks its own
         bindings after this channel retires.
@@ -672,6 +677,7 @@ class OperatorCase:
             _require(
                 type(primary_plan) is PrimaryPlan if paired else primary_plan is None
             )
+            _require(action_ready is None or (paired and callable(action_ready)))
             if manager_url is not None:
                 _manager(manager_url)
             exercise = _Exercise(scope, peer, self._domain, deadline)
@@ -754,6 +760,8 @@ class OperatorCase:
                             step,
                             primary_plan,
                         )
+                        if action_ready is not None and step in _PRIMARY_ACTIONS:
+                            action_ready(step)
                 end = _frame(_LAST, binding, origin)
                 _require(receive() == end and receive() == b"")
                 wire.send(_frame(_RETIRED, binding, origin))

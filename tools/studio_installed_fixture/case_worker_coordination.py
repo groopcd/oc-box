@@ -14,7 +14,7 @@ proves provenance and order of private receipts and their exact observation
 bytes. It cannot produce a release result or admit live execution.
 """
 
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, fields
 from hashlib import sha256
 from math import ceil
@@ -57,6 +57,7 @@ _CANCEL_SECONDS = 240
 _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 _ORIGINAL_CAPTURE_SLOT = "original-capture-fd-v1"
 _XORG_ACTOR_SLOT = "xorg-actor-fd-v1"
+_OPERATOR_SLOT = "studio-operator-fd-v1"
 
 
 class CaseWorkerRefused(ValueError):
@@ -445,6 +446,46 @@ class XorgActorLoan(_BrowserEndpoint):
     _category = "case-xorg-actor-loan-unverified"
 
 
+class StudioOperatorLoan(_BrowserEndpoint):
+    """The original root supervisor's separate operator endpoint."""
+
+    _category = "case-studio-operator-loan-unverified"
+
+
+def _operator_words(words):
+    if _OPERATOR_SLOT not in words:
+        return words, None, None
+    _require(
+        len(words) >= 22
+        and words[0] in _BROWSERS
+        and words[-6] == _XORG_ACTOR_SLOT
+        and words[-3] == _OPERATOR_SLOT
+        and words.count(_OPERATOR_SLOT) == 1
+        and all(re.fullmatch(r"[1-9][0-9]{0,9}", word) for word in words[-2:]),
+        StudioOperatorLoan._category,
+    )
+    fd, supervisor = map(int, words[-2:])
+    _require(3 <= fd < 2**31 and 1 < supervisor < 2**31, StudioOperatorLoan._category)
+    return words[:-3], fd, supervisor
+
+
+def _adopt_operator(fd, result, capture, actor):
+    if fd is None:
+        return
+    others = (result, capture, actor)
+    _require(
+        capture is not None
+        and actor is not None
+        and fd not in others
+        and os.get_inheritable(fd)
+        and all(
+            not os.path.samestat(os.fstat(fd), os.fstat(other)) for other in others
+        ),
+        StudioOperatorLoan._category,
+    )
+    os.set_inheritable(fd, False)
+
+
 def _xorg_actor_words(words):
     if _XORG_ACTOR_SLOT not in words:
         return words, None, None
@@ -517,6 +558,7 @@ class DirectCaseChild:
         credentials=None,
         original_capture=None,
         xorg_actor=None,
+        studio_operator=None,
     ):
         self._argv, self._cwd, self._env = argv, cwd, env
         self._credentials = {} if credentials is None else credentials
@@ -530,8 +572,20 @@ class DirectCaseChild:
             or (type(xorg_actor) is XorgActorLoan and original_capture is not None),
             XorgActorLoan._category,
         )
-        self._capture = original_capture
-        self._xorg_actor = xorg_actor
+        _require(
+            studio_operator is None
+            or (
+                type(studio_operator) is StudioOperatorLoan
+                and xorg_actor is not None
+                and studio_operator._supervisor == original_capture._supervisor
+            ),
+            StudioOperatorLoan._category,
+        )
+        self._loans = (
+            (_ORIGINAL_CAPTURE_SLOT, original_capture),
+            (_XORG_ACTOR_SLOT, xorg_actor),
+            (_OPERATOR_SLOT, studio_operator),
+        )
 
     def spawn(self, case, fd, deadline):
         _require(
@@ -540,26 +594,15 @@ class DirectCaseChild:
             and _remaining(deadline)
             and not os.get_inheritable(fd)
         )
-        capture = None if self._capture is None else self._capture._check(case.name)
-        _require(
-            capture is None
-            or (
-                capture != fd and not os.path.samestat(os.fstat(capture), os.fstat(fd))
-            ),
-            "case-capture-loan-unverified",
-        )
-        actor = None if self._xorg_actor is None else self._xorg_actor._check(case.name)
-        _require(
-            actor is None
-            or (
-                actor not in (fd, capture)
-                and all(
-                    not os.path.samestat(os.fstat(actor), os.fstat(other))
-                    for other in (fd, capture)
+        distinct = [os.fstat(fd)]
+        for _, loan in self._loans:
+            if loan is not None:
+                stamp = os.fstat(loan._check(case.name))
+                _require(
+                    not any(os.path.samestat(stamp, prior) for prior in distinct),
+                    loan._category,
                 )
-            ),
-            XorgActorLoan._category,
-        )
+                distinct.append(stamp)
 
         def interrupt(*_):
             self._interrupted = True
@@ -568,49 +611,28 @@ class DirectCaseChild:
         # Do not set a signal mask that an exec'd worker could inherit.
         previous = signal.signal(signal.SIGINT, interrupt)
         try:
-            argv = self._argv(case, fd, deadline)
-            descriptors = (fd,)
-            if capture is not None:
-                capture = self._capture._take(case.name)
-                descriptors += (capture,)
-                # Appended after all reviewed case words. This is a slot in
-                # the internal exec protocol, never a user flag or authority.
-                argv = [
-                    *argv,
-                    _ORIGINAL_CAPTURE_SLOT,
-                    str(capture),
-                    str(self._capture._supervisor),
-                ]
-            if actor is not None:
-                actor = self._xorg_actor._take(case.name)
-                descriptors += (actor,)
-                argv = [
-                    *argv,
-                    _XORG_ACTOR_SLOT,
-                    str(actor),
-                    str(self._xorg_actor._supervisor),
-                ]
-            self._child = Popen(
-                argv,
-                cwd=self._cwd,
-                env=self._env,
-                stdin=DEVNULL,
-                stdout=DEVNULL,
-                stderr=DEVNULL,
-                start_new_session=True,
-                pass_fds=descriptors,
-                **self._credentials,
-            )
+            with ExitStack() as transferred:
+                argv = self._argv(case, fd, deadline)
+                descriptors = [fd]
+                for slot, loan in self._loans:
+                    if loan is not None:
+                        descriptor = loan._take(case.name)
+                        transferred.callback(os.close, descriptor)
+                        descriptors.append(descriptor)
+                        argv = [*argv, slot, str(descriptor), str(loan._supervisor)]
+                self._child = Popen(
+                    argv,
+                    cwd=self._cwd,
+                    env=self._env,
+                    stdin=DEVNULL,
+                    stdout=DEVNULL,
+                    stderr=DEVNULL,
+                    start_new_session=True,
+                    pass_fds=tuple(descriptors),
+                    **self._credentials,
+                )
         finally:
-            try:
-                try:
-                    if actor is not None and self._xorg_actor._fd is None:
-                        os.close(actor)
-                finally:
-                    if capture is not None and self._capture._fd is None:
-                        os.close(capture)
-            finally:
-                signal.signal(signal.SIGINT, previous)
+            signal.signal(signal.SIGINT, previous)
         if self._interrupted:
             raise KeyboardInterrupt
         return self._child
@@ -1042,14 +1064,21 @@ def _worker_main(argv):
     fd = int(argv[0])
     _require(fd >= 3 and os.get_inheritable(fd))
     os.set_inheritable(fd, False)
-    words, actor_fd, actor_supervisor = _xorg_actor_words(argv[3:])
+    words, operator_fd, operator_supervisor = _operator_words(argv[3:])
+    words, actor_fd, actor_supervisor = _xorg_actor_words(words)
     # The worker is the first Python code run after exec. Set CLOEXEC before
     # executing or importing the separately pinned runner.
     root_capture = _adopt_capture(words, fd, root_parent=True)
     actor_adopted = False
+    operator_adopted = False
     try:
         _adopt_xorg_actor(actor_fd, fd, root_capture[1])
         actor_adopted = actor_fd is not None
+        _require(
+            operator_supervisor in (None, root_capture[2]), StudioOperatorLoan._category
+        )
+        _adopt_operator(operator_fd, fd, root_capture[1], actor_fd)
+        operator_adopted = operator_fd is not None
         runner, expected = Path(argv[1]), argv[2]
         _require(runner.is_absolute() and runner.resolve(strict=True) == runner)
         _require(_hex(expected))
@@ -1060,12 +1089,14 @@ def _worker_main(argv):
         module.__file__ = str(runner)
         exec(compile(code, str(runner), "exec"), module.__dict__)
     except BaseException:
+        if operator_adopted:
+            os.close(operator_fd)
         if actor_adopted:
             os.close(actor_fd)
         if root_capture[1] is not None:
             os.close(root_capture[1])
         raise
-    actor = (
+    extra = (
         {}
         if actor_fd is None
         else {
@@ -1073,6 +1104,8 @@ def _worker_main(argv):
             "actor_supervisor": actor_supervisor,
         }
     )
+    if operator_fd is not None:
+        extra.update(operator_fd=operator_fd, operator_supervisor=operator_supervisor)
     return module._workspace_only_v2_child(
         sys.modules[__name__],
         "worker",
@@ -1080,7 +1113,7 @@ def _worker_main(argv):
         root_capture[0],
         capture_fd=root_capture[1],
         capture_supervisor=root_capture[2],
-        **actor,
+        **extra,
     )
 
 

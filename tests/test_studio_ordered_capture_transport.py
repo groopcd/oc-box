@@ -15,6 +15,7 @@ from unittest.mock import patch
 from tools import run_studio_external_acceptance as runner
 from tools.studio_installed_fixture import case_worker_coordination as workers
 from tools.studio_installed_fixture import original_capture_admission as admission
+from tools.studio_installed_fixture import operator_coordination as operator
 
 
 _BOOT = b"c2d1a987-1437-4dab-912e-94323a32fb17\n"
@@ -64,22 +65,26 @@ hop, result, *words = sys.argv[2:]
 result = int(result)
 assert os.get_inheritable(result)
 os.set_inheritable(result, False)
+words, operator_fd, operator_root = runner._operator_words(words)
 words, actor_fd, monitor = runner._xorg_actor_words(words)
 verified_words, descriptor, root = runner._original_capture_words(words)
 assert descriptor is not None and descriptor != result
 assert os.get_inheritable(descriptor)
 os.set_inheritable(descriptor, False)
 workers._adopt_xorg_actor(actor_fd, result, descriptor)
+workers._adopt_operator(operator_fd, result, descriptor, actor_fd)
 case = runner._case_child_arguments(verified_words).case
 deadline = runner._case_child_arguments(verified_words).deadline
 with ExitStack() as files:
     loan = files.enter_context(workers.OriginalCaptureLoan(descriptor, case.name, root))
     actor = None if actor_fd is None else files.enter_context(
         workers.XorgActorLoan(actor_fd, case.name, monitor))
+    studio_operator = None if operator_fd is None else files.enter_context(
+        workers.StudioOperatorLoan(operator_fd, case.name, operator_root))
     # A normal exec with no pass_fds does not get either private channel.
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c",
         "import os,sys\nfor v in sys.argv[1:]:\n try: os.fstat(int(v))\n except OSError: continue\n raise AssertionError('inherited private fd')",
-        str(descriptor), str(result), *(() if actor_fd is None else (str(actor_fd),))],
+         *(str(fd) for fd in (descriptor, result, actor_fd, operator_fd) if fd is not None)],
         check=True, timeout=3)
     if hop != "exercise":
         def argv(_case, fd, _deadline):
@@ -89,10 +94,10 @@ with ExitStack() as files:
         # Supply the same staged test code, never the real guest desktop.
         sys.argv_code = open(os.environ["STUDIO_TEST_SCRIPT"], encoding="utf-8").read()
         with workers.DirectCaseChild(argv, cwd="/", env=os.environ, original_capture=loan,
-                                     xorg_actor=actor) as child:
+                                      xorg_actor=actor, studio_operator=studio_operator) as child:
             next_child = child.spawn(case, result, deadline)
             assert next_child.wait(timeout=4) == 0
-        for closed in (descriptor, actor_fd):
+        for closed in (descriptor, actor_fd, operator_fd):
             if closed is None: continue
             try: os.fstat(closed)
             except OSError: pass
@@ -108,7 +113,8 @@ with ExitStack() as files:
             Path("/synthetic"), "", "", os.getppid(), (), {},
             case.admission_sha256, case.launcher_sha256, workers._read_boot_id(), None, case.store_sha256,
             "0"*40, loan, case.name, files,
-            _actor_loan=actor, _source_inputs=inputs, _case_binding=binding, _deadline=deadline)
+             _actor_loan=actor, _operator_loan=studio_operator, _source_inputs=inputs,
+             _case_binding=binding, _deadline=deadline)
         with context.take_original_capture() as wire:
             assert not wire.get_inheritable()
             raw, loans, peer = admission._receive(wire, files, deadline)
@@ -130,6 +136,15 @@ with ExitStack() as files:
             except runner.Refused: pass
             else: raise AssertionError("replayed actor endpoint")
             peer.close()
+        if studio_operator is not None:
+            fixture = import_module("_installed_studio_fixture.operator_coordination")
+            fixture._boot = workers._read_boot_id
+            with context.take_studio_operator() as peer:
+                assert type(peer) is fixture.ExerciseOperator
+                assert peer.primary_plan.actions()[0] == ("show-panels", (4, 5))
+                try: context.take_studio_operator()
+                except runner.Refused: pass
+                else: raise AssertionError("replayed operator endpoint")
         with socket.socket(fileno=result) as only_result:
             only_result.send(b"exercise consumed capture")
 """
@@ -293,7 +308,13 @@ class OrderedCaptureTransportTests(unittest.TestCase):
     def test_distinct_live_root_monitor_actor_descends_and_consumes_once(self):
         self._round_trip(actor_enabled=True)
 
-    def _round_trip(self, *, actor_enabled):
+    @unittest.skipUnless(
+        os.getuid() == os.getgid() == 0, "kernel authenticates root operator loans"
+    )
+    def test_operator_endpoint_descends_separately_and_is_consumed_once(self):
+        self._round_trip(actor_enabled=True, operator_enabled=True)
+
+    def _round_trip(self, *, actor_enabled, operator_enabled=False):
         with (
             TemporaryDirectory(prefix="studio-capture-descent-") as temp,
             ExitStack() as files,
@@ -352,6 +373,19 @@ class OrderedCaptureTransportTests(unittest.TestCase):
                     workers.XorgActorLoan(actor_fd, case.name, os.getpid())
                 )
                 endpoint.detach()
+            studio_operator = None
+            if operator_enabled:
+                host, borrower = socket.socketpair(
+                    socket.AF_UNIX, socket.SOCK_SEQPACKET
+                )
+                for stream in (host, borrower):
+                    files.enter_context(stream)
+                host.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                operator_fd = borrower.fileno()
+                studio_operator = files.enter_context(
+                    workers.StudioOperatorLoan(operator_fd, case.name, os.getpid())
+                )
+                borrower.detach()
             since = monotonic() + 10
 
             def argv(_case, fd, deadline):
@@ -380,6 +414,7 @@ class OrderedCaptureTransportTests(unittest.TestCase):
                     },
                     original_capture=transfer,
                     xorg_actor=actor,
+                    studio_operator=studio_operator,
                 )
             )
             process = child.spawn(case, result.fileno(), since)
@@ -393,6 +428,47 @@ class OrderedCaptureTransportTests(unittest.TestCase):
                 monitor.send(b"root actor challenge")
                 self.assertEqual(monitor.recv(128), b"actor response")
                 self.assertEqual(monitor.recv(1), b"")
+            if operator_enabled:
+                with self.assertRaises(OSError):
+                    os.fstat(operator_fd)
+                # Use the real child protocol and kernel credentials; the
+                # separately tested root handler owns the graphical TTY.
+                host.settimeout(4)
+                ready, controls, flags, _ = host.recvmsg(256, socket.CMSG_SPACE(12))
+                self.assertFalse(flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+                self.assertEqual(len(controls), 1)
+                level, kind, data = controls[0]
+                self.assertEqual(
+                    (level, kind), (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)
+                )
+                pid, uid, gid = struct.unpack("=iII", data)
+                self.assertEqual((uid, gid), (case.uid, case.gid))
+                scope = operator.CaseScope(
+                    case.name,
+                    "primary",
+                    uid,
+                    gid,
+                    workers._read_boot_id(),
+                    case.admission_sha256,
+                    "3" * 64,
+                    case.launcher_sha256,
+                    case.store_sha256,
+                    slot="primary-pair",
+                )
+                self.assertEqual(
+                    ready, operator._frame(operator._READY, scope._binding())
+                )
+                wire = operator._Wire(host, peer_pid=pid, uid=uid, gid=gid)
+                challenge = scope._binding() + b"t" * 32
+                wire.send(operator._frame(operator._HELLO, challenge))
+                pidfd = os.pidfd_open(pid)
+                files.callback(os.close, pidfd)
+                self.assertEqual(
+                    wire.receive(pidfd, since, lambda _: None),
+                    operator._frame(operator._BOUND, challenge),
+                )
+                plan = operator.PrimaryPlan("a" * 64, "b" * 64, ((4, 5),) * 12)
+                wire.send(operator._frame(operator._PLAN, challenge, plan._pack()))
             parent.settimeout(8)
             self.assertEqual(parent.recv(256), b"exercise consumed capture")
             self.assertEqual(parent.recv(1), b"")

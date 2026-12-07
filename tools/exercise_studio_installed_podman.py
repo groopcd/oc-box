@@ -833,7 +833,7 @@ def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
         source_git, args.source, _EXERCISE, expected=receipt["exercise_sha256"]
     )
     fixtures = receipt["exercise_fixtures_sha256"]
-    require(type(fixtures) is dict and len(fixtures) <= 96)
+    require(type(fixtures) is dict and 0 < len(fixtures) <= 82)
     tracked = source_git(
         "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", runner._FIXTURES
     ).split(b"\0")
