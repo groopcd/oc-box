@@ -2233,9 +2233,11 @@ def host_command(data, *arguments):
     guarded = runtime_safeguard.current()
     if guarded is not None and release != guarded.record.version:
         raise BoxError("Host OpenCode release does not match the guarded workspace.")
+    audited_host = getattr(history_reader.current(), "audited_host", None)
+    host = guarded.host if guarded is not None else audited_host
     return opencode_compat.command(
         release,
-        guarded.host.command(sys.modules[__name__]) if guarded else "opencode",
+        host.command(sys.modules[__name__]) if host is not None else "opencode",
         arguments,
     )
 
@@ -3466,8 +3468,22 @@ def run_v2_history(data, action, **settings):
             raise error
         error = BoxError(message or fallback)
         if message == opencode_v2_io.HISTORY_TRANSPORT:
+            profile = history_reader.snapshot_profile(data.get("opencode_version"))
             error.history_source_read_failed = (
-                live_export_transport and result.returncode == 2
+                live_export_transport
+                and type(result.returncode) is int
+                and result.returncode == 2
+                and (
+                    profile == "2.3"
+                    or (
+                        data.get("opencode_version") == "2.4.3"
+                        and runtime_safeguard.current() is None
+                    )
+                )
+            )
+            error.history_audited_disconnect = (
+                error.history_source_read_failed
+                and profile == history_reader.SNAPSHOT_24
             )
         elif message is not None and message != opencode_v2_io.NOT_READY:
             error.history_contract_refusal = True
@@ -4286,7 +4302,7 @@ def sync_sessions(path, data, *, announce=True, first_overlap=None):
             "history.pass",
             level="debug",
             stage=source_mode,
-            reason=reason,
+            reason=history_recovery.journal_reason(reason),
             outcome="success" if reason is None else "failure",
             duration_ms=int(max(0, min(time.monotonic() - started, 9999)) * 1000),
             metrics={key: min(count, 9999) for key, count in counts.items()},
@@ -4845,6 +4861,11 @@ _HISTORY_FAILURE_DETAILS = {
     "timeout": "OpenCode activity did not settle",
     "snapshot-timeout": "the post-stop history copy reached its time limit",
     "destination-unverified": "an earlier host archive write could not be verified",
+    "engine-unverified": "the local rootless Podman engine could not be verified",
+    "migration-state": "the OpenCode store migration state could not be verified",
+    "project-state": "an OpenCode project checkout could not be verified",
+    "push-state": "the OpenCode store contains durable push state",
+    "space-state": "the OpenCode store's space epoch could not be verified",
     "unsupported-version": "this OpenCode version is not supported for post-stop recovery",
     "video-state": "the OpenCode store contains durable video state",
     "machine-state": "the OpenCode store contains paired-machine state",
@@ -4880,7 +4901,7 @@ def _report_history_result(report, *, recovered, error):
         level, outcome = "error", "failure"
         retry = (
             "before any retry."
-            if (report.manual and report.recovery_attempted)
+            if report.recovery_attempted
             or getattr(error, "history_write_intent_unresolved", False)
             else "before retrying with 'oc-box sync'."
         )
@@ -4987,12 +5008,13 @@ def _report_history_result(report, *, recovered, error):
         "history.result",
         level=level,
         stage="history-recovery" if report.recovery_attempted else "history-sync",
-        reason=reason,
+        reason=history_recovery.journal_reason(reason),
         outcome=outcome,
     )
     if (
         concise
         or inspect_source
+        or reason == "destination-unverified"
         or (report.manual and not report.recovery_attempted and reason == "pending")
     ):
         if error is not None:
@@ -5704,7 +5726,17 @@ def launch_environment(
             cleanup_data = {**data, "container": source.container_id}
             report.recovery_attempted = True
             recovered = (
-                history_recovery.recover(sys.modules[__name__], path, data, source)
+                history_recovery.recover(
+                    sys.modules[__name__],
+                    path,
+                    data,
+                    source,
+                    **(
+                        {"audited_disconnect": True}
+                        if getattr(failure, "history_audited_disconnect", False)
+                        else {}
+                    ),
+                )
                 is True
             )
             if recovered:
@@ -6121,6 +6153,10 @@ def launch_client(path, data, args, version, exported, owner=None):
                 history_reader.snapshot_profile(version) != history_reader.SNAPSHOT_24
                 or source_ready
                 or isinstance(exc, HistoryWaitTimeout)
+            )
+            and (
+                not getattr(exc, "history_audited_disconnect", False)
+                or args.command in ("start", "reset")
             )
             and history_recovery.exit_retry_eligible(sys.modules[__name__], data, exc)
         ):

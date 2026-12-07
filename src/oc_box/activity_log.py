@@ -148,8 +148,6 @@ STAGES = frozenset(
 REASONS = frozenset(
     {
         "timeout",
-        "snapshot-timeout",
-        "destination-unverified",
         "transport",
         "pending",
         "verification",

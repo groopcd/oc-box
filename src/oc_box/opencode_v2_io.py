@@ -121,6 +121,7 @@ GUEST_OWNER_VERSION = "2.4.1"
 HISTORY_WORKER_CONTROL = 65536
 HISTORY_WORKER_PAYLOAD = 1073741824
 HISTORY_WORKER_TIMEOUT = 600
+HISTORY_WORKER_ACTION_TIMEOUT = 180
 FIXED_MESSAGES = frozenset(
     (
         ENDPOINT,
@@ -2049,11 +2050,13 @@ def history_worker():
         del pending[: end + 1]
         return json.loads(line.decode("utf-8"))
 
-    def reply(header, body=b""):
+    def reply(header, body=b"", *, end=None):
         for content in ((json.dumps(header) + "\n").encode("utf-8"), body):
             view = memoryview(content)
             while view:
-                budget = _deadline_timeout(deadline, 180)
+                budget = _deadline_timeout(
+                    deadline if end is None else end, HISTORY_WORKER_ACTION_TIMEOUT
+                )
                 if not select.select([], [outgoing], [], budget)[1]:
                     raise FixedError(NOT_READY)
                 try:
@@ -2095,14 +2098,18 @@ def history_worker():
         reply({"protocol": HISTORY_WORKER_PROTOCOL})
 
         def bounded_request(method, path):
-            return request(method, path, deadline=deadline)
+            return request(method, path, deadline=action_deadline)
 
         sequence = 1
         while True:
+            action_deadline = deadline
             try:
                 message = control()
                 if message is eof:
                     return
+                action_deadline = min(
+                    deadline, time.monotonic() + HISTORY_WORKER_ACTION_TIMEOUT
+                )
                 if (
                     not isinstance(message, dict)
                     or type(message.get("id")) is not int
@@ -2131,14 +2138,14 @@ def history_worker():
                     raise FixedError(WORKER)
             except FixedError as error:
                 reason = str(error)
-                reply({"id": sequence, "error": reason})
+                reply({"id": sequence, "error": reason}, end=action_deadline)
                 if reason not in PENDING_MESSAGES:
                     raise
             except Exception:
-                reply({"id": sequence, "error": WORKER})
+                reply({"id": sequence, "error": WORKER}, end=action_deadline)
                 raise FixedError(WORKER) from None
             else:
-                reply({"id": sequence, "size": len(body)}, body)
+                reply({"id": sequence, "size": len(body)}, body, end=action_deadline)
                 del value, body
             sequence += 1
     except FixedError:

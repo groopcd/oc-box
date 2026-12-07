@@ -352,6 +352,7 @@ class HistoryRecoveryTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()) as output,
                     contextlib.redirect_stderr(io.StringIO()) as errors,
                     patch.object(box, "check_private_output"),
+                    box.workspace_lock(self.path),
                     patch.object(
                         box, "run", side_effect=self.run_stopped_preflight_command
                     ),
@@ -658,6 +659,7 @@ for line in sys.stdin:
             "saved": (0, "Available history synced.", None),
             "source-disconnect": (0, "Available history synced.", None),
             "source-disconnect-nonzero": (7, "Available history synced.", None),
+            "source-disconnect-23": (0, "Available history synced.", None),
             "nonzero-client": (7, "Available history synced.", None),
             "unknown-client": (1, "Available history synced.", None),
             "foreground": (1, "Available history synced.", None),
@@ -722,7 +724,9 @@ for line in sys.stdin:
             with self.subTest(case=case, diagnostic=verbose):
                 self.running = True
                 self.calls.clear()
-                if source_disconnected:
+                if case == "source-disconnect-23":
+                    release = "2.3.2"
+                elif source_disconnected:
                     release = "2.4.3"
                 else:
                     release = "2.3.2" if case == "foreground" else "2.2.7"
@@ -798,6 +802,19 @@ for line in sys.stdin:
 
                 def run(argv, **kwargs):
                     if argv[0] == "podman":
+                        if argv[1:] == ["info", "--format=json"]:
+                            self.assertTrue(source_disconnected)
+                            self.assertEqual(release, "2.4.3")
+                            self.assertEqual(kwargs["env"], box.maintenance_host_env())
+                            return subprocess.CompletedProcess(
+                                argv,
+                                0,
+                                '{"host":{"serviceIsRemote":false,"security":{"rootless":true}}}',
+                                "",
+                            )
+                        if source_disconnected and release == "2.4.3":
+                            self.assertEqual(argv[1], "--remote=false")
+                            argv = [argv[0], *argv[2:]]
                         return self.run_command(argv, **kwargs)
                     if argv[0] == "fixture-export":
                         self.assertTrue(source_disconnected)
@@ -859,12 +876,18 @@ for line in sys.stdin:
                 def record(event, **details):
                     if event == "history.result":
                         self.assertEqual(self.calls[-1], "final stop")
-                        self.record("history result")
+                    self.record("history result")
 
                 self.inject = inject
                 stdout, stderr = io.StringIO(), io.StringIO()
                 original_export = box.export_container_session
+                audited = source_disconnected and release == "2.4.3"
+                host_binary = SimpleNamespace(
+                    digest=recovery.history_reader._DISCONNECT_READER_243_DIGEST
+                )
+                reader_factory = Mock(return_value=self.reader)
                 boundaries = (
+                    box.workspace_lock(self.path),
                     lifecycle_output.invocation(
                         "start", self.root / "state", verbose=verbose
                     ),
@@ -879,6 +902,12 @@ for line in sys.stdin:
                     patch.object(resource_monitor, "start", return_value=None),
                     patch.object(box, "prepare_runtime"),
                     patch.object(box, "check_private_output"),
+                    patch.object(
+                        box.runtime_safeguard,
+                        "pinned_host",
+                        side_effect=lambda _box: contextlib.nullcontext(host_binary),
+                    ),
+                    patch.object(recovery.history_reader, "assert_host_safe"),
                     patch.object(
                         box,
                         "run_native_tui",
@@ -908,9 +937,7 @@ for line in sys.stdin:
                             0, clock[0] + delay
                         ),
                     ),
-                    patch.object(
-                        recovery.history_reader, "Reader", return_value=self.reader
-                    ),
+                    patch.object(recovery.history_reader, "Reader", new=reader_factory),
                     patch.object(box, "list_container_sessions", return_value=[info]),
                     patch.object(
                         box,
@@ -928,7 +955,9 @@ for line in sys.stdin:
                         patch.object(lifecycle_output, "record", side_effect=record)
                     )
                     self.assertEqual(
-                        box.launch_environment(self.path, self.data, args), code
+                        box.launch_environment(self.path, self.data, args),
+                        code,
+                        stderr.getvalue(),
                     )
                 result = [
                     call.kwargs
@@ -953,6 +982,10 @@ for line in sys.stdin:
                     self.assertEqual(
                         [(item["outcome"], item["reason"]) for item in passes],
                         [("failure", "transport"), ("success", None)],
+                    )
+                    self.assertEqual(
+                        reader_factory.call_args.kwargs.get("audited_host"),
+                        host_binary if audited else None,
                     )
                 else:
                     wait = next(
@@ -1211,6 +1244,8 @@ for line in sys.stdin:
         sync.assert_not_called()
         with self.assertRaises(workspace_control.ControlError):
             workspace_control.require_certain(self.path)
+        self.assertIn("cleanup could not be verified", self.output.getvalue())
+        self.assertNotIn("oc-box sync", self.output.getvalue())
         self.assertNotIn("private-sentinel", self.output.getvalue())
 
     def test_missing_transition_fence_prevents_start(self):
@@ -1287,7 +1322,7 @@ for line in sys.stdin:
         lease.assert_not_called()
         sync.assert_not_called()
         self.assertEqual(workspace_control.capture(self.path), self.source.stop_token)
-        self.assertIn(report.reason, activity_log.REASONS)
+        self.assertIn(recovery.journal_reason(report.reason), activity_log.REASONS)
         self.assertEqual(report.reason, "destination-unverified")
         self.assertEqual(pending.read_bytes(), original)
         with journal as held:
@@ -1382,7 +1417,12 @@ for line in sys.stdin:
                 self.assertEqual(self.calls.count("start"), 1)
                 self.assertEqual(self.calls.count("stop"), 2)
                 output = self.output.getvalue()
-                self.assertIn("oc-box sync", output)
+                self.assertIn(
+                    "inspect the workspace on the host before any retry"
+                    if cleanup_failure
+                    else "oc-box sync",
+                    output,
+                )
                 self.assertNotIn("snapshots were synchronized", output)
                 self.assertNotIn("private-sentinel", output)
                 self.assertEqual("Check for an oc-box update first" in output, guidance)
@@ -1392,7 +1432,7 @@ for line in sys.stdin:
                     self.assertIn("if it is older than a supported release", output)
                     self.assertIn("do not reset or downgrade state", output)
                 if cleanup_failure:
-                    self.assertIn("cleanup-unverified", output)
+                    self.assertIn("cleanup could not be verified", output)
                 else:
                     self.assertEqual(self.calls[-2:], ["stop", "inspect-stopped"])
 
@@ -1509,8 +1549,9 @@ for line in sys.stdin:
         self.inject = fail
         result, _lease, _sync = self.recover()
         self.assertFalse(result)
-        self.assertIn("cleanup-unverified", self.output.getvalue())
-        self.assertIn("oc-box sync", self.output.getvalue())
+        self.assertIn("cleanup could not be verified", self.output.getvalue())
+        self.assertIn("inspect the workspace on the host", self.output.getvalue())
+        self.assertNotIn("oc-box sync", self.output.getvalue())
         self.assertNotIn("snapshots were synchronized", self.output.getvalue())
 
     def test_saved_devices_do_not_admit_a_guarded_reader(self):

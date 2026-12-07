@@ -21,6 +21,7 @@ from oc_box import history_reader as reader, oc_box as launcher
 from oc_box import (
     history_recovery,
     native_runtime_guard,
+    opencode_v2_io as bridge,
     runtime_safeguard,
     workspace_control,
     workspace_service,
@@ -1820,6 +1821,43 @@ class ReaderTests(unittest.TestCase):
             self.assertTrue(call.kwargs["private"])
             self.assertEqual(call.kwargs["timeout"], 4)
 
+    def test_audited_reader_includes_exact_wire_profile_and_requires_eof(self):
+        self.box.container_project = Mock(return_value="/example/project")
+        for trailing in (b"", b"\n"):
+            with self.subTest(trailing=bool(trailing)):
+                lease = reader.Reader(
+                    self.box,
+                    {**DATA, "opencode_version": "2.4.3"},
+                    remaining=self.remaining,
+                    audited_host=object(),
+                )
+                child = self.child()
+
+                def wait(*, timeout):
+                    if trailing:
+                        os.write(child.outgoing, trailing)
+                    return FakeChild.wait(child, timeout=timeout)
+
+                outcome = (
+                    self.assertRaisesRegex(BoxError, "cleanup-failed")
+                    if trailing
+                    else contextlib.nullcontext()
+                )
+                with (
+                    patch.object(reader.subprocess, "Popen", return_value=child),
+                    patch.object(child, "wait", side_effect=wait),
+                    outcome,
+                    lease,
+                ):
+                    pass
+                payload = json.loads(child.stdin.saved)
+                self.assertIs(payload["audited_startup"], True)
+                self.assertEqual(payload["project"], "/example/project")
+                namespace = {"__name__": "oc_box_history_bridge"}
+                exec(payload["bridge"], namespace)
+                self.assertEqual(namespace["named_native_port"](ENDPOINT["url"]), 23456)
+                self.assertIsNone(reader.current())
+
     def test_source_command_clears_container_env_and_never_uses_host_provider_values(
         self,
     ):
@@ -2337,6 +2375,68 @@ class RemoteHelperTests(unittest.TestCase):
             )
         guard.assert_not_called()
         self.assertTrue(all(not root.exists() for root in roots))
+
+    def test_history_worker_body_uses_fresh_action_deadline_within_pass(self):
+        action_timeout, pass_timeout = 6, 24
+        clock = [0]
+        body_budgets = []
+
+        def connection_for(*chunks):
+            connection = Mock()
+            response = Mock(status=200)
+            response.isclosed.side_effect = [False] * len(chunks) + [True]
+            timeline = iter(chunks)
+
+            def read_chunk(_maximum):
+                body_budgets.append(connection.sock.settimeout.call_args.args[0])
+                clock[0], chunk = next(timeline)
+                return chunk
+
+            response.read1.side_effect = read_chunk
+            connection.getresponse.return_value = contextlib.nullcontext(response)
+            return connection
+
+        first = connection_for((5, b'{"data":[],"cursor":{}}'))
+        # The second action starts at 5. Its first chunk arrives past the
+        # first deadline (6), and the final chunk arrives past its own (11).
+        second = connection_for((8, b'{"data":[],'), (12, b'"cursor":{}}'))
+        records = (
+            {"endpoint": ENDPOINT, "directory": "/synthetic", "timeout": pass_timeout},
+            {"id": 1, "action": "sessions"},
+            {"id": 2, "action": "sessions"},
+        )
+        request_fd, send_fd = os.pipe()
+        response_fd, reply_fd = os.pipe()
+        with (
+            os.fdopen(request_fd, "rb") as requests,
+            os.fdopen(response_fd, "rb") as responses,
+        ):
+            with os.fdopen(send_fd, "wb") as sender:
+                for record in records:
+                    sender.write(json.dumps(record).encode() + b"\n")
+            with (
+                os.fdopen(reply_fd, "wb") as replies,
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(bridge.sys, "stdin", requests),
+                patch.object(bridge.sys, "stdout", replies),
+                patch.object(
+                    bridge, "time", SimpleNamespace(monotonic=lambda: clock[0])
+                ),
+                patch.object(bridge, "HISTORY_WORKER_ACTION_TIMEOUT", action_timeout),
+                patch.object(bridge, "HISTORY_WORKER_TIMEOUT", pass_timeout),
+                patch.object(bridge, "HTTPConnection", side_effect=[first, second]),
+                self.assertRaises(bridge.FixedError) as failure,
+            ):
+                bridge.history_worker()
+            handshake, header, body = responses.read().split(b"\n", 2)
+
+        self.assertEqual(str(failure.exception), bridge.NOT_READY)
+        self.assertEqual(body_budgets, [6, 6, 3])
+        self.assertEqual(
+            json.loads(handshake), {"protocol": bridge.HISTORY_WORKER_PROTOCOL}
+        )
+        self.assertEqual(json.loads(header), {"id": 1, "size": 2})
+        self.assertEqual(body, b"[]")
 
     def test_public_module_top_level_imports_are_only_stdlib(self):
         tree = ast.parse(Path(reader.__file__).read_text())

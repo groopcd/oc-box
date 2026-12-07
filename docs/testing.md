@@ -1610,11 +1610,16 @@ contract, image-job and incompatible-metadata refusals.
 
 Positively classified transport and unsettled-history failures during live
 wait/sync may route once on the known 2.3.x profile with a captured safe
-source. On 2.4.x, test an actual source connection loss during a checked
+source. On audited stock 2.4.3, test an actual source connection loss during a checked
 inventory/export after successful quiet sampling. A prior host archive write
 intent must block recovery before its stop/start transition, and a stop request
 before the atomic reservation must win. Unclassified failures, host writes
-and uncertain cleanup do not enable this retry.
+and uncertain cleanup do not enable this retry. Check both exact executable
+identities and native stores before opening them. Cover incomplete SQL and V1
+migrations, committed push state, absent or malformed Space epochs, unsafe
+sidecars, and canonical-project refusals separately. Verify a full response
+cannot extend the per-action deadline and that a timed-out start leaves
+cleanup unverified even when a subsequent inspect reports stopped.
 Explicit compatibility and
 Reader refusals or uncertain source cleanup must not retry; `KeyError` and
 `ValueError` must not become broad automatic-retry triggers. Require clean owner

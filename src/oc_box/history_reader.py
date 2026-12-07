@@ -68,6 +68,12 @@ GUARD_CATEGORIES = frozenset(
         "deadline",
         "system-config",
         "unsupported-version",
+        "push-state",
+        "migration-state",
+        "project-state",
+        "space-state",
+        "runtime-executable-unverified",
+        "cleanup-failed",
     )
 )
 CATEGORIES = GUARD_CATEGORIES | frozenset(
@@ -81,7 +87,6 @@ CATEGORIES = GUARD_CATEGORIES | frozenset(
         "startup-timeout",
         "startup-failed",
         "startup-response",
-        "cleanup-failed",
         "reader-ended",
         "client-command",
         "reader-reuse",
@@ -89,7 +94,6 @@ CATEGORIES = GUARD_CATEGORIES | frozenset(
         "foreground-active",
         "active-query",
         "reader-source",
-        "runtime-executable-unverified",
         "history-command",
         "history-response",
         "history-cleanup",
@@ -199,15 +203,32 @@ def _history_source_24_queue_known(connection):
 _HISTORY_SOURCE_242_MIGRATIONS = (
     "8f8c35cabeb6bf03da9a818c7f0bfbcdb6deff336abb32637bd0393393c082eb"
 )
+# Exact audited Linux x64 stock build and sorted SQL inventory of 2.4.3.
+# Later releases can change startup behavior without changing the 2.4 major profile.
+_DISCONNECT_READER_243_DIGEST = (
+    "a96b460eb050b92ae49ab6598d6652790870c8e211c325ad907f89ebd54ea184"
+)
+_DISCONNECT_READER_243_MIGRATIONS = (
+    "e332ba68457f4ae457792da15d2bab29b917fcf182411e264f3a4836b1644fd0"
+)
 
 
 def _history_source_242_refusal(connection, project):
     """Return a lease-only refusal category using the stdin-supplied guards."""
-    # Stock 2.4.2 starts push watchers even for an unregistered stdio server.
+    return _startup_state_refusal(
+        connection, (project,), 64, _HISTORY_SOURCE_242_MIGRATIONS
+    )
+
+
+def _startup_state_refusal(
+    connection, projects, migration_count, migration_digest, *, deadline=None
+):
+    # Stock 2.4.2 and 2.4.3 start push watchers even for unregistered servers.
     # Refuse persisted settings, devices, bells and sent records without
     # reading their values or opting out to standalone.
     if connection.execute(
-        "SELECT 1 FROM kv WHERE key >= 'push:' AND key < 'push;' LIMIT 1"
+        "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'push:' "
+        "AND key COLLATE BINARY < 'push;' LIMIT 1"
     ).fetchone():
         return "push-state"
     try:
@@ -220,11 +241,14 @@ def _history_source_242_refusal(connection, project):
     except Refusal:
         return "migration-state"
     migrations = connection.execute(
-        "SELECT CASE WHEN typeof(id)='text' THEN substr(CAST(id AS BLOB),1,81) END "
-        "FROM migration ORDER BY id COLLATE BINARY LIMIT 65"
+        "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) <= 80 "
+        "AND (?=0 OR (typeof(time_completed)='integer' AND time_completed>0)) "
+        "THEN CAST(id AS BLOB) END "
+        "FROM migration ORDER BY id COLLATE BINARY LIMIT ?",
+        (deadline is not None, migration_count + 1),
     ).fetchall()
     if (
-        len(migrations) != 64
+        len(migrations) != migration_count
         or any(
             type(ident) is not bytes
             or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
@@ -233,20 +257,22 @@ def _history_source_242_refusal(connection, project):
         or hashlib.sha256(
             b"".join(ident + b"\n" for (ident,) in migrations)
         ).hexdigest()
-        != _HISTORY_SOURCE_242_MIGRATIONS
+        != migration_digest
     ):
         return "migration-state"
+    legacy = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
+    ).fetchone()
+    marker = connection.execute(
+        "SELECT CASE WHEN typeof(kv.value)='text' "
+        "AND length(CAST(kv.value AS BLOB)) <= 256 "
+        "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
+        "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END "
+        "FROM kv WHERE key COLLATE BINARY='migration.v1-v2'"
+    ).fetchone()
     if (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
-        ).fetchone()
-        and not connection.execute(
-            "SELECT 1 FROM kv WHERE key='migration.v1-v2' AND CASE "
-            "WHEN typeof(kv.value)='text' AND length(CAST(kv.value AS BLOB)) <= 256 "
-            "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
-            "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END"
-        ).fetchone()
-    ):
+        legacy is not None or (deadline is not None and marker is not None)
+    ) and marker != (1,):
         return "migration-state"
     try:
         _table_schema(
@@ -281,21 +307,85 @@ def _history_source_242_refusal(connection, project):
             },
             "job-schema",
         )
-        # Only the existing immutable project bind can witness a canonical
-        # checkout. Don't follow paths from SQLite or infer safety from age.
-        if project is None or not stat.S_ISDIR(
-            os.stat(project, follow_symlinks=False).st_mode
-        ):
-            return "project-state"
-    except (Refusal, OSError):
+        if deadline is not None:
+            # Sweep decodes every linked-worktree row, but a valid canonical
+            # checkout makes the linked paths irrelevant to its decision.
+            count = connection.execute(
+                "SELECT count(*) FROM (SELECT 1 FROM worktree LIMIT 4097)"
+            ).fetchone()[0]
+            if (
+                count > 4096
+                or connection.execute(
+                    "SELECT 1 FROM worktree WHERE typeof(project_id)!='text' "
+                    "OR length(CAST(project_id AS BLOB)) NOT BETWEEN 1 AND 256 "
+                    "OR typeof(directory)!='text' "
+                    "OR length(CAST(directory AS BLOB)) NOT BETWEEN 1 AND 4096 "
+                    "OR substr(directory,1,1)!='/' OR instr(directory,char(0)) "
+                    "OR (strategy IS NOT NULL AND (typeof(strategy)!='text' "
+                    "OR length(CAST(strategy AS BLOB))>256)) "
+                    "OR typeof(time_created)!='integer' OR time_created<0 LIMIT 1"
+                ).fetchone()
+            ):
+                return "project-state"
+        # Every candidate path comes from the launcher, not from SQLite.
+        for path in projects:
+            if deadline is None:
+                if path is None or not stat.S_ISDIR(
+                    os.stat(path, follow_symlinks=False).st_mode
+                ):
+                    return "project-state"
+            else:
+                with _native_directory(Path(path), deadline, "project-state") as fd:
+                    if fd is None:
+                        return "project-state"
+    except Refusal as error:
+        return "deadline" if error.category == "deadline" else "project-state"
+    except OSError:
         return "project-state"
+    allowed = ",".join("?" for _ in projects)
     if connection.execute(
         "SELECT 1 FROM project WHERE time_archived IS NULL AND ("
         "typeof(id) != 'text' OR (id COLLATE BINARY != 'global' AND "
-        "(typeof(worktree) != 'text' OR worktree COLLATE BINARY != ?))) LIMIT 1",
-        (project,),
+        f"(typeof(worktree) != 'text' OR worktree COLLATE BINARY NOT IN ({allowed})))) LIMIT 1",
+        projects,
     ).fetchone():
         return "project-state"
+
+
+def _check_space_epoch(connection):
+    _table_schema(
+        connection,
+        "space",
+        {
+            "space": ("TEXT", True, True),
+            "key": ("TEXT", True, True),
+            "value": ("TEXT", False, False),
+            "revision": ("INTEGER", True, False),
+        },
+        "space-state",
+    )
+    primary = {
+        row[1]: row[5] for row in connection.execute("PRAGMA table_xinfo('space')")
+    }
+    if (primary["space"], primary["key"]) != (1, 2) or connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' "
+        "AND tbl_name COLLATE NOCASE='space' LIMIT 1"
+    ).fetchone():
+        raise Refusal("space-state")
+    rows = connection.execute(
+        "SELECT CASE WHEN typeof(revision)='integer' AND revision=0 "
+        "AND typeof(value)='text' AND length(CAST(value AS BLOB))=36 THEN value END "
+        "FROM space WHERE space COLLATE BINARY='' AND key COLLATE BINARY='epoch' LIMIT 2"
+    ).fetchall()
+    if (
+        len(rows) != 1
+        or not isinstance(rows[0][0], str)
+        or not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            rows[0][0],
+        )
+    ):
+        raise Refusal("space-state")
 
 
 def _check_scheduler(connection, profile):
@@ -603,7 +693,7 @@ def _check_24_state(connection):
 
 
 @contextlib.contextmanager
-def _native_directory(root, deadline, category):
+def _native_directory(root, deadline, category, *, owner=True):
     """Traverse native storage paths without following links; None is absent."""
     root = Path(root)
     if not root.is_absolute() or ".." in root.parts:
@@ -622,7 +712,8 @@ def _native_directory(root, deadline, category):
                     return
                 os.close(fd)
                 fd = child
-            _native_directory_identity(os.fstat(fd), category)
+            if owner:
+                _native_directory_identity(os.fstat(fd), category)
             yield fd
         finally:
             os.close(fd)
@@ -758,6 +849,7 @@ def _check_database(
     timeout=1,
     version=None,
     require_completed_legacy_auth=False,
+    startup_projects=None,
 ):
     """Inspect scheduler and explicitly selected job metadata without mutation.
 
@@ -778,7 +870,7 @@ def _check_database(
     except FileNotFoundError:
         if require_completed_legacy_auth:
             raise Refusal("host-legacy-auth") from None
-        if allow_missing:
+        if allow_missing and startup_projects is None:
             return
         raise Refusal("database-missing") from None
     except OSError:
@@ -790,6 +882,31 @@ def _check_database(
         or before.st_mode & 0o022
     ):
         raise Refusal("database-unsafe")
+    if startup_projects is not None:
+        if (
+            not path.is_absolute()
+            or os.path.normpath(os.fspath(path)) != os.fspath(path)
+            or stat.S_IMODE(before.st_mode) != 0o600
+        ):
+            raise Refusal("database-unsafe")
+        with _native_directory(path.parent, deadline, "database-unsafe") as parent:
+            if parent is None:
+                raise Refusal("database-unsafe")
+            for suffix in ("-wal", "-shm", "-journal"):
+                try:
+                    info = os.stat(
+                        path.name + suffix, dir_fd=parent, follow_symlinks=False
+                    )
+                except FileNotFoundError:
+                    continue
+                if (
+                    suffix == "-journal"
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                ):
+                    raise Refusal("database-unsafe")
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with contextlib.ExitStack() as stack:
@@ -825,6 +942,23 @@ def _check_database(
                 _check_jobs(connection, deadline)
             if profile == SNAPSHOT_24:
                 _check_24_state(connection)
+            if startup_projects is not None:
+                if version != "2.4.3":
+                    raise Refusal("unsupported-version")
+                if connection.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+                    raise Refusal("database-unsafe")
+                reason = _startup_state_refusal(
+                    connection,
+                    startup_projects,
+                    65,
+                    _DISCONNECT_READER_243_MIGRATIONS,
+                    deadline=deadline,
+                )
+                if reason is not None:
+                    raise Refusal(reason)
+                _check_space_epoch(connection)
+                if time.monotonic() >= deadline:
+                    raise Refusal("deadline")
             if require_completed_legacy_auth:
                 _require_completed_legacy_auth_import(connection)
             after = path.lstat()
@@ -940,7 +1074,15 @@ def _probe_host_version(box, executable, release, env, remaining):
 
 
 def assert_host_safe(
-    box, path, data, env, remaining, *, admission=None, purge_destination=False
+    box,
+    path,
+    data,
+    env,
+    remaining,
+    *,
+    admission=None,
+    purge_destination=False,
+    audited_host=None,
 ):
     """Fence a destination before native projection; never query a host service.
 
@@ -954,6 +1096,9 @@ def assert_host_safe(
         _check_system_config()
         release = data["opencode_version"]
         result_env = fence_environment(env, version=release)
+        if audited_host is None:
+            audited_host = getattr(CURRENT.get(), "audited_host", None)
+        audited_startup = audited_host is not None
         legacy_auth_input = False
         if snapshot_profile(release) == SNAPSHOT_24:
             _check_24_host_service(time.monotonic() + _budget(remaining, 1))
@@ -974,14 +1119,22 @@ def assert_host_safe(
                     raise Refusal("host-legacy-auth") from None
                 else:
                     legacy_auth_input = True
-        command = box.host_command(data, "debug", "paths", "db")
-        stream = EXPORTS.get()
-        if stream is None:
-            _probe_host_version(box, command[0], release, result_env, remaining)
+        if audited_startup:
+            if (
+                release != "2.4.3"
+                or audited_host.digest != _DISCONNECT_READER_243_DIGEST
+            ):
+                raise Refusal("runtime-executable-unverified")
+            command = [audited_host.command(box), "debug", "paths", "db"]
         else:
-            stream.check_host_version(
-                path, command[0], release, result_env, remaining, admission
-            )
+            command = box.host_command(data, "debug", "paths", "db")
+            stream = EXPORTS.get()
+            if stream is None:
+                _probe_host_version(box, command[0], release, result_env, remaining)
+            else:
+                stream.check_host_version(
+                    path, command[0], release, result_env, remaining, admission
+                )
         result = box.run(
             command,
             env=result_env,
@@ -1001,16 +1154,29 @@ def assert_host_safe(
             raise Refusal("host-database-path")
         _check_database(
             candidate,
-            allow_missing=not legacy_auth_input,
+            allow_missing=not legacy_auth_input and not audited_startup,
             timeout=_budget(remaining, 1),
             version=data["opencode_version"],
+            **(
+                {
+                    "startup_projects": (
+                        str(path.parent / "controller"),
+                        data["project"],
+                    )
+                }
+                if audited_startup
+                else {}
+            ),
             **({"require_completed_legacy_auth": True} if legacy_auth_input else {}),
         )
         return result_env
     except Refusal as error:
         raise _boxed(box, error.category) from None
-    except (OSError, ValueError, subprocess.SubprocessError, box.BoxError):
-        raise _boxed(box, "host-database-probe") from None
+    except (OSError, ValueError, subprocess.SubprocessError, box.BoxError) as error:
+        failure = _boxed(box, "host-database-probe")
+        if getattr(error, "history_local_cleanup_failed", False) is True:
+            failure.history_local_cleanup_failed = True
+        raise failure from None
 
 
 @contextlib.contextmanager
@@ -1039,6 +1205,67 @@ def _remote_environment(home, *, version=None):
         yield root, env
 
 
+@contextlib.contextmanager
+def _stock_243_executable(binary, deadline):
+    """Open the fixed private runtime and execute only its verified ELF."""
+    prefix = Path("/opt/oc-box/runtime")
+    if binary != str(prefix / "bin/opencode"):
+        raise Refusal("runtime-executable-unverified")
+    with contextlib.ExitStack() as stack:
+        try:
+            path = Path(binary).resolve(strict=True)
+            if not path.is_relative_to(prefix):
+                raise Refusal("runtime-executable-unverified")
+            with _native_directory(
+                path.parent, deadline, "runtime-executable-unverified", owner=False
+            ) as parent:
+                if parent is None:
+                    raise Refusal("runtime-executable-unverified")
+                fd = os.open(
+                    path.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                    dir_fd=parent,
+                )
+                stack.callback(os.close, fd)
+            before = os.fstat(fd)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or not before.st_mode & 0o111
+                or before.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022)
+                or not 1 <= before.st_size <= 512 * 1024 * 1024
+                or os.pread(fd, 4, 0) != b"\x7fELF"
+            ):
+                raise Refusal("runtime-executable-unverified")
+
+            def stamp(info):
+                return (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_mode,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                )
+
+            digest = hashlib.sha256()
+            remaining = before.st_size
+            while remaining:
+                if time.monotonic() >= deadline:
+                    raise Refusal("deadline")
+                part = os.read(fd, min(1024 * 1024, remaining))
+                if not part:
+                    raise Refusal("runtime-executable-unverified")
+                remaining -= len(part)
+                digest.update(part)
+            if digest.hexdigest() != _DISCONNECT_READER_243_DIGEST or stamp(
+                os.fstat(fd)
+            ) != stamp(before):
+                raise Refusal("runtime-executable-unverified")
+        except (OSError, RuntimeError):
+            raise Refusal("runtime-executable-unverified") from None
+        yield f"/proc/{os.getpid()}/fd/{fd}"
+
+
 def _remote(argv):
     action, home, *arguments = argv
     password = os.environ.get("OPENCODE_PASSWORD") if action == "command" else None
@@ -1058,11 +1285,26 @@ def _remote(argv):
             raise Refusal("unsupported-version")
         _check_system_config()
         release = settings["version"]
+        audited_startup = settings.get("audited_startup") is True
+        project = settings.get("project")
+        if audited_startup and (
+            release != "2.4.3"
+            or not isinstance(project, str)
+            or not os.path.isabs(project)
+            or os.path.normpath(project) != project
+            or "\0" in project
+            or len(project) > 4096
+        ):
+            raise Refusal("startup-payload")
         if snapshot_profile(release) == SNAPSHOT_24:
             _check_24_blobs(Path(home) / ".local/share/opencode", time.monotonic() + 1)
+        if audited_startup:
+            os.environ["XDG_STATE_HOME"] = home + "/.local/state"
+            _check_24_host_service(time.monotonic() + 1)
         _check_database(
             Path(home) / ".local/share/opencode/oc-box-v2.db",
             version=settings["version"],
+            **({"startup_projects": (project,)} if audited_startup else {}),
         )
     elif action != "command":
         raise Refusal("startup-payload")
@@ -1073,33 +1315,66 @@ def _remote(argv):
         if password is not None:
             os.environ["OPENCODE_PASSWORD"] = password
         if action == "command":
-            # Keep the temporary discovery roots alive until the client exits.
+            # A normal command has no scope marker; the audited route does
+            # not run an unaudited executable for its native idle probes.
+            if arguments[:1] == ["--audited-2.4.3"]:
+                arguments = arguments[1:]
+                if arguments[:1] == ["/opt/oc-box/runtime/bin/opencode"]:
+                    with _stock_243_executable(
+                        arguments[0], time.monotonic() + 10
+                    ) as pinned:
+                        return subprocess.call([pinned, *arguments[1:]], env=os.environ)
+                if arguments[:1] == ["python3"]:
+                    arguments[0] = "/usr/bin/python3"
             return subprocess.call(arguments, env=os.environ)
         if snapshot_profile(settings.get("version")) is None:
             raise Refusal("unsupported-version")
-        version = subprocess.run(
-            [arguments[0], "--version"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if version.returncode != 0:
-            raise Refusal("unsupported-version")
-        _check_version(version.stdout, settings["version"])
-        namespace = {"__name__": "oc_box_history_bridge"}
-        exec(settings["bridge"], namespace)
-        # Reuse only its unregistered serve --stdio server; no managed-service
-        # discovery/restart continuity, which can resume native 2.3.x subagents.
-        # The public bridge owns/reaps the one native child.
-        exit_info = {}
-        with namespace["server"](arguments[0], exit_info=exit_info) as request:
-            print(json.dumps(request.endpoint), flush=True)
-            while request.alive():
-                if select.select([sys.stdin], [], [], 0.1)[0] and not os.read(0, 4096):
-                    break
-        if exit_info != {"code": 0, "forced": False}:
-            raise Refusal("cleanup-failed")
+        with (
+            _stock_243_executable(arguments[0], time.monotonic() + 10)
+            if audited_startup
+            else contextlib.nullcontext(arguments[0])
+        ) as executable:
+            version = subprocess.run(
+                [executable, "--version"],
+                env=(
+                    {**env, "XDG_DATA_HOME": str(root / "home")}
+                    if audited_startup
+                    else env
+                ),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if version.returncode != 0:
+                raise Refusal("unsupported-version")
+            _check_version(version.stdout, settings["version"])
+            namespace = {"__name__": "oc_box_history_bridge"}
+            exec(settings["bridge"], namespace)
+            # Reuse only its unregistered serve --stdio server; no managed-service
+            # discovery/restart continuity, which can resume native 2.3.x subagents.
+            exit_info = {}
+            try:
+                with namespace["server"](
+                    executable,
+                    exit_info=exit_info,
+                    **({"exact_history_source": True} if audited_startup else {}),
+                ) as request:
+                    print(json.dumps(request.endpoint), flush=True)
+                    while request.alive():
+                        if select.select([sys.stdin], [], [], 0.1)[0] and not os.read(
+                            0, 4096
+                        ):
+                            break
+            except ValueError as error:
+                if (
+                    audited_startup
+                    and isinstance(error, namespace["HistorySourceError"])
+                    and error.category == "cleanup-failed"
+                ):
+                    raise Refusal("cleanup-failed") from None
+                raise
+            if exit_info != {"code": 0, "forced": False}:
+                raise Refusal("cleanup-failed")
     return 0
 
 
@@ -1172,7 +1447,7 @@ class _Exports:
         self.failed = True
         return _boxed(self.box, category)
 
-    def deadline(self, maximum=180):
+    def deadline(self, maximum):
         return time.monotonic() + _budget(self.reader.remaining, maximum)
 
     def write(self, payload, deadline):
@@ -1195,6 +1470,11 @@ class _Exports:
 
     def read(self, size, deadline, *, line=False):
         while True:
+            timeout = min(
+                deadline - time.monotonic(), _budget(self.reader.remaining, 180)
+            )
+            if timeout <= 0:
+                raise self.fail("deadline")
             if line:
                 end = self.buffer.find(b"\n")
                 if end >= 0:
@@ -1209,11 +1489,6 @@ class _Exports:
                 value = bytes(self.buffer[:size])
                 del self.buffer[:size]
                 return value
-            timeout = min(
-                deadline - time.monotonic(), _budget(self.reader.remaining, 180)
-            )
-            if timeout <= 0:
-                raise self.fail("deadline")
             if select.select([self.child.stdout], [], [], min(0.1, timeout))[0]:
                 try:
                     chunk = os.read(
@@ -1306,7 +1581,7 @@ class _Exports:
             payload = (json.dumps(packet) + "\n").encode()
             if len(payload) > bridge.HISTORY_WORKER_CONTROL:
                 raise self.fail("history-command")
-            deadline = self.deadline()
+            deadline = self.deadline(bridge.HISTORY_WORKER_ACTION_TIMEOUT)
             with self.box.history_recovery.admit():
                 self.write(payload, min(deadline, time.monotonic() + 5))
             response = json.loads(self.read(4096, deadline, line=True))
@@ -1329,7 +1604,9 @@ class _Exports:
             ):
                 raise self.fail("history-response")
             value = self.read(response["size"], deadline).decode("utf-8")
-            _budget(self.reader.remaining, 180)
+            if time.monotonic() >= deadline:
+                raise self.fail("deadline")
+            _budget(self.reader.remaining, bridge.HISTORY_WORKER_ACTION_TIMEOUT)
             return subprocess.CompletedProcess([], 0, value, "")
         except Refusal as error:
             raise self.fail(error.category) from None
@@ -1468,10 +1745,21 @@ def export_pass(box, data):
 class Reader:
     """One unregistered private native lease; never retry the same instance."""
 
-    def __init__(self, box, data, *, remaining, runtime_digest=None, engine_env=None):
+    def __init__(
+        self,
+        box,
+        data,
+        *,
+        remaining,
+        runtime_digest=None,
+        engine_env=None,
+        audited_host=None,
+    ):
         self.box, self.data, self.remaining = box, dict(data), remaining
         self._runtime_digest = runtime_digest
         self._engine_env = None if engine_env is None else dict(engine_env)
+        self.audited_startup = audited_host is not None
+        self.audited_host = audited_host
         self.child = self.errors = self.error_file = None
         self.connection = None
         self.tokens = []
@@ -1575,7 +1863,15 @@ class Reader:
             self.data["home"],
             *arguments,
         ]
-        if self._runtime_digest is not None:
+        if self.audited_startup:
+            if self.box.CONTAINER_OPENCODE != "/opt/oc-box/runtime/bin/opencode":
+                raise Refusal("runtime-executable-unverified")
+            # Ordinary npm may install a symlink without the guarded layout;
+            # the remote lease hashes and executes the descriptor it opened.
+            command[0] = "/usr/bin/python3"
+            if action == "command":
+                command.insert(len(command) - len(arguments), "--audited-2.4.3")
+        elif self._runtime_digest is not None:
             # Host-only import. The unchanged, isolated guard replaces the
             # native path with its verified descriptor before the Reader can
             # execute a version probe, server, or subsequent export helper.
@@ -1611,7 +1907,8 @@ class Reader:
                 if line.startswith(MARKER) and line[len(MARKER) :] in GUARD_CATEGORIES
             ),
             "runtime-executable-unverified"
-            if self._runtime_digest is not None and self.child.returncode == 126
+            if (self._runtime_digest is not None or self.audited_startup)
+            and self.child.returncode == 126
             else "startup-failed",
         )
 
@@ -1668,6 +1965,13 @@ class Reader:
                 or not self.data["home"].startswith("/")
             ):
                 raise Refusal("reader-source")
+            bridge_source = (self.box.PACKAGE / "opencode_v2_io.py").read_text()
+            if self.audited_startup:
+                if __package__:
+                    from .web_named_native_profile import named_native_worker_source
+                else:
+                    from web_named_native_profile import named_native_worker_source
+                bridge_source = named_native_worker_source(bridge_source)
             deadline = time.monotonic() + _budget(self.remaining, 45)
             command = self._helper_command("lease", [self.box.CONTAINER_OPENCODE])
             self.errors = self.box.captured_output(private=True)
@@ -1684,8 +1988,16 @@ class Reader:
             payload = (
                 json.dumps(
                     {
-                        "bridge": (self.box.PACKAGE / "opencode_v2_io.py").read_text(),
+                        "bridge": bridge_source,
                         "version": self.data["opencode_version"],
+                        **(
+                            {
+                                "audited_startup": True,
+                                "project": self.box.container_project(self.data),
+                            }
+                            if self.audited_startup
+                            else {}
+                        ),
                     }
                 ).encode()
                 + b"\n"
@@ -1802,6 +2114,11 @@ class Reader:
                         self.child.wait(timeout=5)
                         raise _boxed(self.box, "cleanup-failed") from None
                     if code != 0:
+                        raise _boxed(self.box, "cleanup-failed")
+                    if self.audited_startup and (
+                        not select.select([self.child.stdout], [], [], 0)[0]
+                        or os.read(self.child.stdout.fileno(), 1) != b""
+                    ):
                         raise _boxed(self.box, "cleanup-failed")
                 finally:
                     if self.child.stdout:

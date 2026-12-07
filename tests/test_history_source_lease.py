@@ -71,6 +71,8 @@ SCHEMAS_242 = (
     "strategy TEXT, time_created INTEGER NOT NULL, PRIMARY KEY (project_id,directory))",
 )
 SYNTHETIC_MIGRATIONS = tuple(f"00000000000000_synthetic_{i:02}" for i in range(64))
+SYNTHETIC_MIGRATION_243 = "00000000000000_synthetic_64"
+SYNTHETIC_EPOCH = "12345678-1234-4234-8234-123456789abc"
 
 
 EMPTY_METADATA = bridge._purge_metadata_signature(None)[0]
@@ -1365,6 +1367,49 @@ class Database24Tests(unittest.TestCase):
             **options,
         )
 
+    def create_243(self):
+        self.create()
+        self.database.chmod(0o600)
+        with contextlib.closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",)
+            )
+        self.update("INSERT INTO migration VALUES (?,1)", (SYNTHETIC_MIGRATION_243,))
+        self.update(
+            "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
+            "revision INTEGER NOT NULL, PRIMARY KEY (space,key))"
+        )
+        self.update("INSERT INTO space VALUES ('','epoch',?,0)", (SYNTHETIC_EPOCH,))
+
+    def inspect_243(self, *, projects=None, **options):
+        if projects is None:
+            projects = (self.project,)
+        before = self.database.read_bytes() if self.database.exists() else None
+        migrations = (*SYNTHETIC_MIGRATIONS, SYNTHETIC_MIGRATION_243)
+        digest = hashlib.sha256(
+            "".join(ident + "\n" for ident in migrations).encode()
+        ).hexdigest()
+        try:
+            with patch.object(
+                history_reader, "_DISCONNECT_READER_243_MIGRATIONS", digest
+            ):
+                history_reader._check_database(
+                    self.database,
+                    version="2.4.3",
+                    startup_projects=tuple(str(path) for path in projects),
+                    **options,
+                )
+        finally:
+            if before is None:
+                self.assertFalse(self.database.exists())
+            else:
+                self.assertEqual(self.database.read_bytes(), before)
+
+    def assert_243_refused(self, category, **options):
+        with self.assertRaises(history_reader.Refusal) as caught:
+            self.inspect_243(**options)
+        self.assertEqual(caught.exception.category, category)
+
     def test_exact_profiles_and_empty_durable_state(self):
         self.assertEqual(bridge.HISTORY_SOURCE_24, {"2.4.0", "2.4.1", "2.4.2"})
         self.assertEqual(bridge.HISTORY_SOURCE_SCRATCH_RELEASES, {"2.4.0", "2.4.1"})
@@ -1421,6 +1466,134 @@ class Database24Tests(unittest.TestCase):
         self.update("UPDATE migration SET id = id || char(0) || 'unrecognized'")
         with self.assertRaisesRegex(bridge.HistorySourceError, "^migration-state$"):
             self.check("2.4.2", preflight=True)
+
+    def test_243_reader_requires_exact_completed_migration_journal(self):
+        self.assert_243_refused("database-missing", allow_missing=True)
+        self.create_243()
+        self.inspect_243()
+
+        for case, statement, parameters in (
+            (
+                "old 64-row inventory",
+                "DELETE FROM migration WHERE id=?",
+                (SYNTHETIC_MIGRATION_243,),
+            ),
+            ("missing journal table", "DROP TABLE migration", ()),
+            ("unfinished migration", "UPDATE migration SET time_completed=0", ()),
+            (
+                "extra migration",
+                "INSERT INTO migration VALUES ('00000000000000_synthetic_65',1)",
+                (),
+            ),
+            ("same count, different IDs", "UPDATE migration SET id=id || '_other'", ()),
+        ):
+            with self.subTest(case=case):
+                self.create_243()
+                self.update(statement, parameters)
+                self.assert_243_refused("migration-state")
+
+        self.create_243()
+        self.update("CREATE TABLE session (id TEXT PRIMARY KEY)")
+        self.assert_243_refused("migration-state")
+        self.update(
+            "INSERT INTO kv VALUES ('migration.v1-v2',?,1,1)", ('{"phase":"pending"}',)
+        )
+        self.assert_243_refused("migration-state")
+        self.update(
+            "UPDATE kv SET value=? WHERE key='migration.v1-v2'",
+            ('{"phase":"completed"}',),
+        )
+        self.inspect_243()
+
+    def test_243_reader_refuses_unverified_database_sidecars(self):
+        self.create_243()
+        self.database.chmod(0o644)
+        self.assert_243_refused("database-unsafe")
+        self.database.chmod(0o600)
+        link_target = self.database.with_name("unrelated")
+        link_target.write_bytes(b"unmodified")
+        sidecar = self.database.with_name(self.database.name + "-wal")
+        sidecar.symlink_to(link_target)
+        self.assert_243_refused("database-unsafe")
+        self.assertEqual(link_target.read_bytes(), b"unmodified")
+
+    def test_243_reader_refuses_any_push_key_in_wal(self):
+        self.create_243()
+        wal = self.database.with_name(self.database.name + "-wal")
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            with writer:
+                writer.execute("INSERT INTO kv VALUES ('push;unrelated','{}',1,1)")
+            self.inspect_243()
+            for key in (
+                "push:",
+                "push:settings",
+                "push:sent:synthetic",
+                "push:unknown",
+            ):
+                with self.subTest(key=key):
+                    with writer:
+                        writer.execute("DELETE FROM kv WHERE key != 'push;unrelated'")
+                        writer.execute(
+                            "INSERT INTO kv VALUES (?, 'not-json', 1, 1)", (key,)
+                        )
+                    before = wal.read_bytes()
+                    self.assert_243_refused("push-state")
+                    self.assertEqual(wal.read_bytes(), before)
+
+    def test_243_reader_requires_the_reserved_space_epoch(self):
+        self.create_243()
+        self.inspect_243()
+        for case, statement, parameters in (
+            ("missing table", "DROP TABLE space", ()),
+            ("missing reserved row", "UPDATE space SET space='another-space'", ()),
+            (
+                "malformed UUID",
+                "UPDATE space SET value=?",
+                ("g2345678-1234-4234-8234-123456789abc",),
+            ),
+            (
+                "non-v4 UUID",
+                "UPDATE space SET value=?",
+                ("12345678-1234-1234-8234-123456789abc",),
+            ),
+            (
+                "non-RFC variant",
+                "UPDATE space SET value=?",
+                ("12345678-1234-4234-1234-123456789abc",),
+            ),
+            ("nonzero revision", "UPDATE space SET revision=1", ()),
+            (
+                "trigger",
+                "CREATE TRIGGER epoch_trigger AFTER UPDATE ON space BEGIN SELECT 1; END",
+                (),
+            ),
+        ):
+            with self.subTest(case=case):
+                self.create_243()
+                self.update(statement, parameters)
+                self.assert_243_refused("space-state")
+
+    def test_243_reader_requires_independently_bound_canonical_checkouts(self):
+        self.create_243()
+        insert = (
+            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+            "VALUES (?,?,1,1,'[]')"
+        )
+        self.update(insert, ("bound", str(self.project)))
+        self.update(
+            "INSERT INTO worktree VALUES ('bound',?,NULL,1)",
+            (str(self.project.with_name("missing-linked")),),
+        )
+        self.inspect_243()
+
+        restored = self.project.with_name("restored")
+        self.update(insert, ("restored", str(restored)))
+        self.assert_243_refused("project-state", projects=(self.project, restored))
+        restored.mkdir()
+        self.assert_243_refused("project-state")
+        self.inspect_243(projects=(self.project, restored))
 
     def test_r24_default_guard_never_treats_durable_work_as_quiet(self):
         cases = (

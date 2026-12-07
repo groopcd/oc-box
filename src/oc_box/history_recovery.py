@@ -421,6 +421,7 @@ class Source:
     mount_signature: tuple
     runtime_digest: str | None = None
     strict_resources: bool = False
+    engine_env: dict | None = None
 
 
 def _signature(box, data, info, *, attach_only=False, migration_source=False):
@@ -588,6 +589,22 @@ def local_cleanup_unverified(error):
     )
 
 
+def journal_reason(reason):
+    """Keep detailed console reasons compatible with older journal writers."""
+    if reason == "snapshot-timeout":
+        return "timeout"
+    if reason in (
+        "destination-unverified",
+        "engine-unverified",
+        "migration-state",
+        "project-state",
+        "push-state",
+        "space-state",
+    ):
+        return "verification"
+    return reason
+
+
 def exit_retry_eligible(box, data, failure):
     """Route one archival attempt, never authorize live reads or normal startup.
 
@@ -620,6 +637,7 @@ def exit_retry_eligible(box, data, failure):
         and (
             isinstance(failure, box.HistoryPending)
             or getattr(failure, "history_retryable", False) is True
+            or getattr(failure, "history_source_read_failed", False) is True
             or isinstance(failure.__cause__, subprocess.TimeoutExpired)
         )
         and profile == "2.3"
@@ -680,13 +698,26 @@ def report_skipped(reasons):
         startup_output.line(f"oc-box: {message}", file=sys.stderr)
 
 
-def _command(box, arguments):
+def _command(box, arguments, *, engine_env=None, local=False):
     return box.run(
-        ["podman", *arguments],
-        env=box.maintenance_host_env(),
+        [
+            "podman",
+            *(("--remote=false",) if local else ()),
+            *arguments,
+        ],
+        env=box.maintenance_host_env() if engine_env is None else engine_env,
         capture=True,
         private=True,
         timeout=min(20, remaining()),
+    )
+
+
+def _source_command(box, source, arguments):
+    return _command(
+        box,
+        arguments,
+        engine_env=source.engine_env,
+        local=source.engine_env is not None,
     )
 
 
@@ -696,7 +727,9 @@ def _inspect(box, path, data, source, *, running):
     if selected != path or not box.workspace_identity.same_project(data, project):
         raise RecoveryError("project-identity")
     response = json.loads(
-        _command(box, ["container", "inspect", source.container_id]).stdout
+        _source_command(
+            box, source, ["container", "inspect", source.container_id]
+        ).stdout
     )
     if not isinstance(response, list) or len(response) != 1:
         raise RecoveryError("invalid-container")
@@ -737,7 +770,7 @@ def _unchanged(path, source):
 
 
 def _stop(box, path, data, source):
-    _command(box, ["stop", "--time", "10", source.container_id])
+    _source_command(box, source, ["stop", "--time", "10", source.container_id])
     _inspect(box, path, data, source, running=False)
 
 
@@ -801,13 +834,22 @@ def stopped_source(box, path, data, version, *, guarded=None):
         ) from None
 
 
-def recover(box, path, data, source, *, already_stopped=False):
+def recover(
+    box, path, data, source, *, already_stopped=False, audited_disconnect=False
+):
     """Return whether checked persisted history and recovery cleanup completed.
 
     Caller keeps the lifecycle lock and original client result. All mutations
     use the captured immutable ID, and no new container or volume is created.
     Cleanup has its own budget even if the snapshot budget has expired.
     """
+    with contextlib.ExitStack() as runtime:
+        return _recover(
+            box, path, data, source, runtime, already_stopped, audited_disconnect
+        )
+
+
+def _recover(box, path, data, source, runtime, already_stopped, audited_disconnect):
     category, saved, transitioned = "unavailable", False, False
     compatibility_reason = None
     transition_verified = False
@@ -828,11 +870,66 @@ def recover(box, path, data, source, *, already_stopped=False):
         # pinned. Pass the same binding to the Reader's direct subprocesses.
         guarded = box.runtime_safeguard.current()
         engine_env = guarded.engine_env if guarded is not None else None
+        audited_host = None
+        if audited_disconnect:
+            lock = workspace_service.LIFECYCLE_LOCK.get()
+            if lock is None or lock[0] != path:
+                raise RecoveryError("control-state")
+            if (
+                already_stopped
+                or guarded is not None
+                or data.get("opencode_version") != "2.4.3"
+                or data.get("devices")
+                or any(
+                    name.startswith(
+                        ("CONTAINER_", "CONTAINERS_", "PODMAN_", "STORAGE_")
+                    )
+                    or name == "DOCKER_HOST"
+                    for name in os.environ
+                )
+            ):
+                raise RecoveryError("unsupported-version")
+            try:
+                audited_host = runtime.enter_context(
+                    box.runtime_safeguard.pinned_host(box)
+                )
+            except box.BoxError:
+                raise RecoveryError("runtime-executable-unverified") from None
+            if audited_host.digest != history_reader._DISCONNECT_READER_243_DIGEST:
+                raise RecoveryError("runtime-executable-unverified")
+            with budget(TRANSITION_BUDGET):
+                # Verify the same implicit route used by the ordinary owner
+                # before explicitly selecting local mode for every retry command.
+                engine_env = box.maintenance_host_env()
+                try:
+                    result = _command(
+                        box, ["info", "--format=json"], engine_env=engine_env
+                    )
+                    host = json.loads(result.stdout)["host"]
+                    if (
+                        host["serviceIsRemote"] is not False
+                        or host["security"]["rootless"] is not True
+                    ):
+                        raise ValueError
+                except (box.BoxError, OSError, ValueError, KeyError, TypeError):
+                    raise RecoveryError("engine-unverified") from None
+            source = replace(source, strict_resources=True, engine_env=engine_env)
+            with budget(TRANSITION_BUDGET), commands(path, source):
+                history_reader.assert_host_safe(
+                    box,
+                    path,
+                    data,
+                    box.host_cli_env(path),
+                    remaining,
+                    audited_host=audited_host,
+                )
         with workspace_control.admission(path, timeout=5), budget(TRANSITION_BUDGET):
             _unchanged(path, source)
             _inspect(box, path, data, source, running=not already_stopped)
             volumes = json.loads(
-                _command(box, ["volume", "inspect", data["home_volume"]]).stdout
+                _source_command(
+                    box, source, ["volume", "inspect", data["home_volume"]]
+                ).stdout
             )
             if (
                 not isinstance(volumes, list)
@@ -866,7 +963,7 @@ def recover(box, path, data, source, *, already_stopped=False):
             if not workspace_control.mark_uncertain_if_current(path, source.stop_token):
                 raise RecoveryError("stop-requested")
             transitioned = True
-            _command(box, ["start", source.container_id])
+            _source_command(box, source, ["start", source.container_id])
             _inspect(box, path, data, source, running=True)
             workspace_control.finish_transition(path)
             transition_verified = True
@@ -895,9 +992,19 @@ def recover(box, path, data, source, *, already_stopped=False):
                 remaining=remaining,
                 runtime_digest=source.runtime_digest,
                 engine_env=engine_env,
+                **({"audited_host": audited_host} if audited_host is not None else {}),
             ) as reader:
                 reader.assert_idle()
                 _unchanged(path, source)
+                if audited_host is not None:
+                    history_reader.assert_host_safe(
+                        box,
+                        path,
+                        pinned,
+                        box.host_cli_env(path),
+                        remaining,
+                        audited_host=audited_host,
+                    )
                 box.sync_sessions(path, pinned, announce=False)
                 reader.assert_idle()
                 _unchanged(path, source)
@@ -947,7 +1054,7 @@ def recover(box, path, data, source, *, already_stopped=False):
                 if report is not None:
                     report.reason = "cleanup-unverified"
                 raise
-            if already_stopped and not transition_verified:
+            if not transition_verified:
                 # Seeing a stopped container now does not resolve a possibly
                 # still-pending engine start. Its persistent fence stays set.
                 saved, category = False, "cleanup-unverified"
@@ -969,6 +1076,12 @@ def recover(box, path, data, source, *, already_stopped=False):
             "reader-blob-state": "blob-state",
             "reader-host-service-state": "host-service-state",
             "reader-runtime-executable-unverified": "verification",
+            "runtime-executable-unverified": "verification",
+            "engine-unverified": "engine-unverified",
+            "reader-migration-state": "migration-state",
+            "reader-project-state": "project-state",
+            "reader-push-state": "push-state",
+            "reader-space-state": "space-state",
         }.get(category, compatibility_category(compatibility_reason) or "sync-failed")
     if report is not None:
         report.reason = reason
@@ -976,7 +1089,7 @@ def recover(box, path, data, source, *, already_stopped=False):
         "history.recovery",
         level="debug",
         stage="history-recovery",
-        reason=reason,
+        reason=journal_reason(reason),
         outcome="success" if saved else "failure",
         duration_ms=int(max(0, min(time.monotonic() - started, 9999)) * 1000),
     )
@@ -988,7 +1101,12 @@ def recover(box, path, data, source, *, already_stopped=False):
         else f"Persisted history snapshot unavailable ({category}). "
         "Container data retained; ordinary startup was not attempted."
     )
-    if category == "write-unresolved":
+    if category == "cleanup-unverified":
+        failure_message = (
+            "Persisted-history cleanup could not be verified. Container data "
+            "retained; inspect the workspace on the host before any retry."
+        )
+    elif category == "write-unresolved":
         failure_message = (
             "Persisted-history snapshot refused: a host archive write is unresolved. "
             "Independently verify the destination before any retry."
