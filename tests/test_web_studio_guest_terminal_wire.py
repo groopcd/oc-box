@@ -162,7 +162,15 @@ class TerminalWireTests(unittest.TestCase):
             pid=31, url="http://127.0.0.1:12345", version="2.4.1"
         )
         selected = terminal.NativeTerminal(identity, _ROOT, "pty_fixture", _DIR, 47)
-        scope = SimpleNamespace(native_send_review=review, cwd=_DIR)
+        scope = SimpleNamespace(
+            native_send_review=review,
+            terminal_intent=(
+                None
+                if case == "prepair-no-intent"
+                else supervisor.prepared.TerminalIntent(_ROOT)
+            ),
+            cwd=_DIR,
+        )
         pinned = False
         stopped = False
         posts = []
@@ -312,6 +320,8 @@ class TerminalWireTests(unittest.TestCase):
                 _owner=SimpleNamespace(
                     _prepared_owner=owner,
                     _path=Path("/synthetic/registry"),
+                    _baseline="synthetic-stop-token",
+                    _owner=owner.owner,
                     _managed_gateway=None,
                     _reviewed_gateway=None,
                 ),
@@ -387,6 +397,7 @@ class TerminalWireTests(unittest.TestCase):
                     "retirement_gate",
                     Mock(side_effect=lambda *a, **k: nullcontext()),
                 ),
+                (carrier.workspace_control, "unchanged", lambda *_: not stopped),
             ):
                 stack.enter_context(patch.object(source, name, value))
             if prepair and case != "prepair-unqualified":
@@ -623,6 +634,7 @@ class TerminalWireTests(unittest.TestCase):
             "prepair-proof-replaced-before-bind",
             "prepair-proof-lost-at-bind-ack",
             "prepair-no-review",
+            "prepair-no-intent",
             "prepair-allocated",
             "prepair-root",
             "prepair-busy",
