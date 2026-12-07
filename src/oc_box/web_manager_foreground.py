@@ -521,11 +521,17 @@ class _ForegroundLaunch:
             scope = self.owner.owner._retained_studio
             observation = getattr(scope, "_installed_observation", None)
             if observation is not None and not manager_terminal:
+                if __package__:
+                    from .web_studio_installed import _InstalledObservation
+                else:
+                    from web_studio_installed import _InstalledObservation
+
                 # The archive fixture can use the same pinned observer without
                 # starting a shell. Missing review never counts as a decline.
                 custody = self.owner.custody
                 if not (
                     Capability.SESSIONS in self._capabilities
+                    and type(observation) is _InstalledObservation
                     and type(custody) is Custody
                     and custody._first_terminal_decision(selected_root) is False
                 ):
