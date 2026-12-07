@@ -1474,7 +1474,12 @@ def main(argv=None):
             phase = "live-observations"
             read_pin(receipt, maximum=_ADMISSION_MAX, expected=receipt_sha)
             result["observations"] = contract.workspace_only_v2_worker_summary(
-                coordinator, snapshots, receipt_sha, oracle, coordination=coordination
+                coordinator,
+                snapshots,
+                report,
+                receipt_sha,
+                oracle,
+                coordination=coordination,
             )
             result.update(exercise_exit=0, exercise_cancelled=False)
         else:

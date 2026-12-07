@@ -658,10 +658,24 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
         )
         self.assertEqual(
             contract.workspace_only_v2_worker_summary(
-                coordinator, snapshots, _ADMISSION_SHA, oracle, coordination=workers
+                coordinator,
+                snapshots,
+                self.admission,
+                _ADMISSION_SHA,
+                oracle,
+                coordination=workers,
             ),
             expected,
         )
+        with self.assertRaises(ValueError):
+            contract.workspace_only_v2_worker_summary(
+                coordinator,
+                snapshots,
+                {**self.admission, contract.OPERATOR_ORIGINAL_POLICY: True},
+                _ADMISSION_SHA,
+                oracle,
+                coordination=workers,
+            )
         for substitute in (
             snapshots[:-1],
             snapshots[::-1],
