@@ -38,6 +38,13 @@ site = batch / "site"
 commit, admission = "b" * 40, "a" * 64
 workspace, root = "a" * 32, "sesSynthetic"
 
+def archive_operation_for(mode):
+    if mode.startswith("archive-stock-restore"):
+        return "workspace-restore"
+    if mode.startswith("archive-stock-session"):
+        return "session-backup"
+    return "workspace-backup"
+
 def fixture(name):
     return SimpleNamespace(**runpy.run_path(str(batch / name)))
 
@@ -96,9 +103,7 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
                 assert not stock_send and not case_plan and loans is None
                 assert os.environ == stock_environment(handoff.runner, batch, browser=wanted)
                 assert not os.get_inheritable(archive_wire.fileno())
-                assert archive_operation == (
-                    "workspace-restore" if mode.startswith("archive-stock-restore") else "workspace-backup"
-                )
+                assert archive_operation == archive_operation_for(mode)
             return handoff, None
         scope["admit_exercise"] = admit
         scope["__file__"] = str(batch / "inputs/exercise.py")
@@ -404,9 +409,8 @@ def parent():
         with entry.fixture_modules(handoff) if browser is not None else nullcontext() as load:
             try:
                 held = entry.InstalledForeground(
-                    handoff, workspace, root, archive_browser=browser, archive_operation=(
-                        "workspace-restore" if mode.startswith("archive-stock-restore") else "workspace-backup"
-                    ),
+                    handoff, workspace, root, archive_browser=browser,
+                    archive_operation=archive_operation_for(mode),
                 )
             except ValueError:
                 assert mode == "archive-stock-wrong-registry"
@@ -475,7 +479,7 @@ def parent():
                 elif mode.startswith("archive-invalid-"):
                     suffix = {
                         "code": b"X", "extra": b"BB", "loan": b"B", "replay": b"B",
-                        "operation": b"BS",
+                        "operation": b"BD",
                     }[mode.rsplit("-", 1)[1]]
                     packet = b"OSFA" + permit[4:] + suffix
                     if mode == "archive-invalid-loan":
@@ -504,16 +508,24 @@ def archive_parent(foreground, archive, mode):
         assert os.write(foreground.master, b"APPROVE ARCHIVE HANDOFF\\n") == 24
         if mode == "archive-stock-reaped":
             assert foreground.process.wait(timeout=5) == 0
-        assert result.collect(deadline=deadline) is True
+        current = result.collect(deadline=deadline)
+        if mode == "archive-stock-session":
+            from _installed_studio_fixture import archive_session_scope
+            assert current == archive_session_scope.sha256_payload(
+                {"source": {"origin": "workspace", "store": workspace,
+                            "id": archive_session_scope.ROOT}, "sessions": [{"A": 1}, {"B": 2}]}
+            )
+        else:
+            assert current is True
     except archive.ArchiveForegroundUnverified as refusal:
         assert str(refusal) == "installed-archive-foreground-unverified"
-        assert mode not in ("archive-stock-brave", "archive-stock-firefox", "archive-stock-restore")
+        assert mode not in ("archive-stock-brave", "archive-stock-firefox", "archive-stock-restore", "archive-stock-session")
         if mode != "archive-stock-reaped":
             code = foreground.reap_archive(deadline=deadline)
             assert code == (7 if mode == "archive-stock-nonzero" else 0)
         print("refused")
     else:
-        assert mode in ("archive-stock-brave", "archive-stock-firefox", "archive-stock-restore")
+        assert mode in ("archive-stock-brave", "archive-stock-firefox", "archive-stock-restore", "archive-stock-session")
         assert foreground.process.returncode == result.held.exit_code == 0
         print("verified")
     try:
@@ -568,6 +580,7 @@ from time import monotonic
 import os
 
 from .web_manager_archive_receiver import Receiver
+from .web_studio_guest_prepared_carrier import _SessionTreeResult
 
 class Result(S): pass
 class Release(S): pass
@@ -608,22 +621,41 @@ def exercise_console():
     action = op.SESSION_BACKUP if mode == "archive-stock-other-operation" else op.WORKSPACE_BACKUP
     if mode in ("archive-stock-restore", "archive-stock-backup-with-restore-result"):
         action = op.WORKSPACE_RESTORE
+    if mode.startswith("archive-stock-session") and mode != "archive-stock-session-with-backup-result":
+        action = op.SESSION_BACKUP
     workspace_action = Status(
         state=operations.State.FAILED if mode == "archive-stock-writer" else operations.State.COMPLETED,
     )
     launch = S(_workspace_only=True, _archive_receiver=Receiver(), _terminal_binding=None)
+    launch.state = S(_reads=S(_session_backup_proposals=object()))
     launch._workspace_handoff = Handoff(
         audience=Audience(operation=action),
         result=LocalResult(outcome=workspace_action, _entry=S(operation=action)),
     )
     assert observation.service(launch, deadline=monotonic() + 5) is True
     assert os.read(0, 64) == b"APPROVE ARCHIVE HANDOFF\\n"
+    history = WorkspaceHistoryReceipt()
+    if action is op.SESSION_BACKUP:
+        from _installed_studio_fixture import archive_session_scope as scope
+        launch._identity = object()
+        launch._history = history.source = S(identity=launch._identity)
+        launch.transport = S(_selected_project="a", _selected=S(directory="/synthetic/project", session="sesSynthetic"))
+        handoff = launch._workspace_handoff
+        handoff.session_backup = S(root=scope.ROOT, members=(
+            (scope.ROOT, None, "a", "/synthetic/project", None, None),
+            (scope.CHILD, scope.ROOT, "a", "/synthetic/project", None, None),
+        ))
+        handoff.actions = S(_checked_backup_exports=lambda *_: [{"A": 1}, {"B": 2}])
+        launch.owner = S(custody=S(_checked=history.source, _tree_result=_SessionTreeResult(
+            source=history.source, handoff=handoff, path_kind=None,
+            matched=mode != "archive-stock-session-unmatched",
+        )))
     if mode != "archive-stock-exit-only":
         observation.result = Result(
             launch=S() if mode == "archive-stock-other-launch" else launch,
             step=Step.WORKSPACE_COMPLETE, browser=browser.Outcome.CLOSED,
             retained=False, interrupted=False,
-            history=WorkspaceHistoryReceipt(), release=Release(verdict=DrainReview.VERIFIED),
+            history=history, release=Release(verdict=DrainReview.VERIFIED),
             workspace_action=workspace_action,
             archive_receiver_retirement=(
                 ArchiveReceiverRetirement.UNCONFIRMED
@@ -822,6 +854,15 @@ class InstalledForegroundTests(unittest.TestCase):
             members = {
                 "web_studio_installed.py": _ARCHIVE_RUNTIME,
                 "web_manager_archive_receiver.py": b"class Receiver: pass\n",
+                "web_studio_guest_prepared_carrier.py": (
+                    b"from types import SimpleNamespace\nclass _SessionTreeResult(SimpleNamespace): pass\n"
+                ),
+                "web_studio_guest_prepared_wire.py": b"class TreePathKind:\n    NULL = 1\n    EMPTY = 2\n",
+                "session_backups.py": (
+                    b"import json\n"
+                    b"def _json(value): return json.dumps(value, sort_keys=True).encode('ascii')\n"
+                    b"def _review(value): assert len(value['sessions']) == 2\n"
+                ),
             }
             for name, code in members.items():
                 (product / name).write_bytes(code)
@@ -835,6 +876,7 @@ class InstalledForegroundTests(unittest.TestCase):
             pins = {}
             for name in (
                 "archive_foreground.py",
+                "archive_session_scope.py",
                 "foreground_case.py",
                 "foreground_controls.py",
                 "send_coordination.py",
@@ -996,6 +1038,17 @@ class InstalledForegroundTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assertEqual(
                     self.run_process(f"archive-stock-{reason}"), (b"refused\n", True)
+                )
+
+    def test_session_backup_requires_a_checked_tree_from_the_original_release(self):
+        self.assertEqual(
+            self.run_process("archive-stock-session"), (b"verified\n", True)
+        )
+        for reason in ("unmatched", "with-backup-result"):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    self.run_process(f"archive-stock-session-{reason}"),
+                    (b"refused\n", True),
                 )
 
     def test_bad_role_descriptors_refuse_before_loading_child_code(self):

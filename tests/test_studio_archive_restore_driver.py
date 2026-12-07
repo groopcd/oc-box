@@ -328,11 +328,19 @@ class RestoreResourceTests(unittest.TestCase):
         check._require_image = Mock()
         check._volume = lambda row: original_home if row is original else restored_home
         check._initial = (_BEFORE, None), snapshots, ((0, 1), (0, 2))
-        check._released = (_STARTED, _FINISHED, 143), snapshots, check._initial[2]
+        check._released = (
+            (_STARTED, _FINISHED, 143),
+            snapshots,
+            check._initial[2],
+            b"z" * 32,
+        )
 
-        def snapshot(project, home, *_args, **_options):
+        def snapshot(project, home, *_args, **options):
             if project == original["project"]:
-                return snapshots, check._initial[2]
+                result = snapshots, check._initial[2]
+                return (
+                    (*result, b"z" * 32) if options.get("include_history") else result
+                )
             return ((b"y" * 32, None, None) if damage == "changed-db" else snapshots), (
                 (0, 3),
                 (0, 4),
@@ -393,6 +401,7 @@ class RestoreResourceTests(unittest.TestCase):
         )
         case = object.__new__(exercise.InstalledWorkspaceRestore)
         case._owned = Mock()
+        case._history_check = None
         case._phase, case._deadline = "armed", monotonic() + 10
         case._original, case.foreground = source, Mock(master=3)
         case._restore = Mock(destination=_TARGET)
