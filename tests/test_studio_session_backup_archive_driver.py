@@ -240,7 +240,13 @@ class SessionArchiveOrderingTests(unittest.TestCase):
         case._owned = Mock()
         case._route_control = Mock()
         case._phase, case._deadline = "ready", monotonic() + 5
-        options = dict(session=object(), window=12, point=(20, 30), xi2_devices=(2, 4))
+        options = dict(
+            session=object(),
+            window=12,
+            point=(20, 30),
+            xi2_devices=(2, 4),
+            deadline=monotonic() + 2,
+        )
         with self.assertRaises(ValueError):
             case.request_backup(**options)
         case._route_control.assert_not_called()
@@ -250,8 +256,8 @@ class SessionArchiveOrderingTests(unittest.TestCase):
         )
         case.request_backup(**options)
         self.assertEqual(case._phase, "proposed")
-        self.assertEqual(
-            case._route_control.call_args.args, ("route_session_backup_request",)
+        case._route_control.assert_called_with(
+            "route_session_backup_request", **options
         )
         with self.assertRaises(ValueError):
             case.select_tree(**options)

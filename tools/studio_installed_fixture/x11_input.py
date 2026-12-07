@@ -16,7 +16,7 @@ from struct import pack, unpack_from
 from time import monotonic
 from weakref import WeakSet
 
-from . import archive_workspace_button, manager_panel_navigation
+from . import archive_session_button, archive_workspace_button, manager_panel_navigation
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
 from . import xorg_click_loader, xorg_click_trace
 
@@ -52,6 +52,16 @@ class _ViewButton(Enum):
         "push button",
     )
     CHECK_ORIGINAL = ("studio-check-turn", "Check turn", "push button")
+    SESSION_BACKUP_SELECT = (
+        "session-backup-select",
+        "Select for backup",
+        "push button",
+    )
+    SESSION_BACKUP_REQUEST = (
+        "session-backup-request",
+        "Request: Back up sessions",
+        "push button",
+    )
 
 
 _VIEW_ROLES = {
@@ -62,6 +72,14 @@ _VIEW_ROLES = {
     _ViewButton.WORKSPACE_BACKUP: "workspace-backup",
     _ViewButton.WORKSPACE_RESTORE: "workspace-restore",
     _ViewButton.CHECK_ORIGINAL: "check-original-turn",
+    _ViewButton.SESSION_BACKUP_SELECT: "session-backup-select",
+    _ViewButton.SESSION_BACKUP_REQUEST: "session-backup-request",
+}
+_ARCHIVE_HITS = {
+    _ViewButton.WORKSPACE_BACKUP: archive_workspace_button.hit,
+    _ViewButton.WORKSPACE_RESTORE: archive_workspace_button.hit_restore,
+    _ViewButton.SESSION_BACKUP_SELECT: archive_session_button.hit_select,
+    _ViewButton.SESSION_BACKUP_REQUEST: archive_session_button.hit_request,
 }
 
 
@@ -561,6 +579,40 @@ def route_workspace_restore(
     )
 
 
+def route_session_backup_select(
+    browser, tab, *, session, window, point, deadline, xi2_devices
+):
+    """Select only the separately seeded session backup tree on the original tab."""
+    delivery._require(xi2_devices is not None, "x11-studio-view-tab-unverified")
+    return _click_view(
+        browser,
+        tab,
+        _ViewButton.SESSION_BACKUP_SELECT,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def route_session_backup_request(
+    browser, tab, *, session, window, point, deadline, xi2_devices
+):
+    """Propose only the selected tree backup; host review remains separate."""
+    delivery._require(xi2_devices is not None, "x11-studio-view-tab-unverified")
+    return _click_view(
+        browser,
+        tab,
+        _ViewButton.SESSION_BACKUP_REQUEST,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
 def route_workspace_panel(
     browser, tab, *, panel, session, window, point, deadline, xi2_devices
 ):
@@ -788,16 +840,8 @@ def _arm_button(
                         enabled=enabled,
                         previous=None if expected is None else expected[1],
                     )
-                elif control in (
-                    _ViewButton.WORKSPACE_BACKUP,
-                    _ViewButton.WORKSPACE_RESTORE,
-                ):
-                    hit = (
-                        archive_workspace_button.hit
-                        if control is _ViewButton.WORKSPACE_BACKUP
-                        else archive_workspace_button.hit_restore
-                    )
-                    path = hit(
+                elif type(control) is _ViewButton and control in _ARCHIVE_HITS:
+                    path = _ARCHIVE_HITS[control](
                         binding,
                         target,
                         bound,

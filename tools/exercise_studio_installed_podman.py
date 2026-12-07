@@ -2054,10 +2054,13 @@ class _InstalledWorkspaceArchive:
             window=window,
             point=point,
             xi2_devices=xi2_devices,
+            deadline=deadline,
         )
         self._phase = "proposed"
 
-    def _route_control(self, name, *, session, window, point, xi2_devices):
+    def _route_control(
+        self, name, *, session, window, point, xi2_devices, deadline=None
+    ):
         actor, _, pid = _bound_manager_tab(
             self._loader,
             self._stock_browser,
@@ -2557,7 +2560,7 @@ class InstalledSessionBackup(_InstalledWorkspaceArchive):
         seed = self._loader.load(_ARCHIVE_SESSION_SEED)
         self._stopped = seed.snapshot(self._original, self._deadline)
 
-    def select_tree(self, *, session, window, point, xi2_devices):
+    def select_tree(self, *, session, window, point, xi2_devices, deadline=None):
         self._advance("ready")
         self._route_control(
             "route_session_backup_select",
@@ -2565,10 +2568,11 @@ class InstalledSessionBackup(_InstalledWorkspaceArchive):
             window=window,
             point=point,
             xi2_devices=xi2_devices,
+            deadline=deadline,
         )
         self._phase = "selected"
 
-    def request_backup(self, *, session, window, point, xi2_devices):
+    def request_backup(self, *, session, window, point, xi2_devices, deadline=None):
         self._advance("selected")
         self._route_control(
             "route_session_backup_request",
@@ -2576,6 +2580,7 @@ class InstalledSessionBackup(_InstalledWorkspaceArchive):
             window=window,
             point=point,
             xi2_devices=xi2_devices,
+            deadline=deadline,
         )
         self._phase = "proposed"
 
