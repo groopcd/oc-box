@@ -573,7 +573,9 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
                 manager["observation"]["binding"]["launcher_sha256"] = launcher
             self.reports.append({**self.record, "cases": [case]})
 
-    def coordinator(self, *, count=4, operator=None, input_changes=None):
+    def coordinator(
+        self, *, count=4, operator=None, input_changes=None, digest_only=False
+    ):
         inputs = workers.BatchInputs(
             source_commit=self.admission["source"]["commit"],
             runner_commit=_RUNNER,
@@ -607,14 +609,17 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
             snapshots.append((handoff_bytes, data))
             plan.append(
                 workers.CaseBinding(
-                    name, account, account, handoff_sha, self.launchers[name]
+                    name,
+                    account,
+                    account,
+                    handoff_sha,
+                    self.launchers[name],
+                    None if digest_only else self.stores[name],
                 )
             )
-            stock = None
-            if index < 2:
-                stock = workers._StockIdentity(
-                    boot, tuple((1, index * 6 + inode) for inode in range(1, 7))
-                )
+            stock = workers._StockIdentity(
+                boot, tuple((1, index * 6 + inode) for inode in range(1, 7))
+            )
             results.append(
                 workers._Observation(
                     sha256(data).hexdigest(),
@@ -632,19 +637,38 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
         coordinator = workers.OrderedCaseWorkers(
             inputs, tuple(plan), boot=boot, deadline=monotonic() + 10
         )
-        with patch.object(workers, "_exchange", side_effect=results):
-            for _ in range(count):
-                coordinator.accept_next(None)
-        return coordinator, tuple(snapshots)
+        replies = (
+            results
+            if digest_only
+            else [
+                (result, data)
+                for result, (_, data) in zip(results, snapshots, strict=True)
+            ]
+        )
+        with patch.object(workers, "_exchange", side_effect=replies):
+            for result, (handoff, _) in zip(
+                results[:count], snapshots[:count], strict=True
+            ):
+                if digest_only:
+                    coordinator.accept_next(None)
+                else:
+                    coordinator.accept_next(
+                        None,
+                        snapshot_required=True,
+                        expected_stock=result.stock,
+                        expected_store_sha256=result.store_sha256,
+                        admission_bytes=handoff,
+                    )
+        return (coordinator,)
 
-    def intake(self, coordinator, snapshots):
+    def intake(self, coordinator):
         return contract.workspace_only_v2_worker_observations(
-            coordinator, snapshots, oracle, coordination=workers
+            coordinator, oracle, coordination=workers
         )
 
     def test_completed_coordinator_binds_and_adjudicates_exact_case_bytes(self):
-        coordinator, snapshots = self.coordinator()
-        pairs = self.intake(coordinator, snapshots)
+        (coordinator,) = self.coordinator()
+        pairs = self.intake(coordinator)
         expected, complete = contract.workspace_only_observations(
             json.dumps(self.record).encode(),
             self.admission,
@@ -659,7 +683,6 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
         self.assertEqual(
             contract.workspace_only_v2_worker_summary(
                 coordinator,
-                snapshots,
                 self.admission,
                 _ADMISSION_SHA,
                 oracle,
@@ -670,54 +693,47 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             contract.workspace_only_v2_worker_summary(
                 coordinator,
-                snapshots,
                 {**self.admission, contract.OPERATOR_ORIGINAL_POLICY: True},
                 _ADMISSION_SHA,
                 oracle,
                 coordination=workers,
             )
-        for substitute in (
-            snapshots[:-1],
-            snapshots[::-1],
-            ((snapshots[0][0], snapshots[0][1] + b"\n"), *snapshots[1:]),
-            (
-                (snapshots[0][0], json.dumps(expected["cases"][0]).encode()),
-                *snapshots[1:],
-            ),
-        ):
-            with self.assertRaises(ValueError):
-                self.intake(coordinator, substitute)
         with self.assertRaises(ValueError):
-            self.intake(coordinator.complete_receipts(), snapshots)
+            self.intake(coordinator.complete_receipts())
         with self.assertRaises(workers.CaseWorkerRefused):
             self.intake(*self.coordinator(count=3))
+        with self.assertRaises(workers.CaseWorkerRefused):
+            self.intake(*self.coordinator(digest_only=True))
 
     def test_dispatch_requires_current_case_custody_before_advancing(self):
-        coordinator, snapshots = self.coordinator()
-        receipt = coordinator.complete_receipts()[0]
-        data = snapshots[0][1]
-        runner._check_observed_case(contract, receipt, data)
+        def verify(count):
+            contract.require_workspace_only_v2_worker_prefix(
+                *self.coordinator(count=count),
+                oracle,
+                coordination=workers,
+                batch_admission=self.admission,
+            )
 
-        for change in ("cleanup", "verdict", "other-case"):
-            with self.subTest(change=change):
-                report = json.loads(data)
-                if change == "cleanup":
-                    report["cases"][0]["checks"]["private_store_custody_confirmed"] = (
-                        False
-                    )
-                elif change == "verdict":
-                    report["verdict"] = "PASS"
-                else:
-                    report["cases"][0]["name"] = "firefox"
-                changed = json.dumps(report).encode()
+        verify(1)
+        report = self.reports[0]
+        case = report["cases"][0]
+        for subject, key, change in (
+            (case["checks"], "private_store_custody_confirmed", False),
+            (case["send_attempts"]["primary"]["views"], "chat", None),
+            (case, "manager", None),
+            (case, "repeat_owner", None),
+            (case, "deferred_session_merge", None),
+            (case, "name", "firefox"),
+        ):
+            with self.subTest(key=key):
+                original = subject[key]
+                subject[key] = change
                 with self.assertRaises(ValueError):
-                    runner._check_observed_case(
-                        contract,
-                        replace(
-                            receipt, observation_sha256=sha256(changed).hexdigest()
-                        ),
-                        changed,
-                    )
+                    verify(1)
+                subject[key] = original
+        report["verdict"] = "PASS"
+        with self.assertRaises(ValueError):
+            verify(1)
 
     def test_ordinary_invocation_cannot_enter_privileged_guest_dispatch(self):
         with (
@@ -773,6 +789,13 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
                 second_row[key] = first_row[key]
                 with self.assertRaises(ValueError):
                     self.intake(*self.coordinator())
+                with self.assertRaises(ValueError):
+                    contract.require_workspace_only_v2_worker_prefix(
+                        *self.coordinator(count=2),
+                        oracle,
+                        coordination=workers,
+                        batch_admission=self.admission,
+                    )
                 second_row[key] = original
         second["native"]["assistant_id_sha256"] = first["native"]["assistant_id_sha256"]
         firefox["history"]["primary_stopped_turns_sha256"] = (
