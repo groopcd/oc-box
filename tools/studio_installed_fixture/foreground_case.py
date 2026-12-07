@@ -169,7 +169,13 @@ def observe_console(handoff, controls, plan, *, workspace, root, result):
                     "installed-foreground-send-unverified"
                 ) from None
             if exit_status.code == 0:
-                result.publish(browser=browser, evidence=service.finalize(observation))
+                evidence = service.finalize(observation)
+                if controls.role == "repeat":
+                    result.publish(
+                        browser=browser, evidence=evidence, repeat=service.repeat_proof
+                    )
+                else:
+                    result.publish(browser=browser, evidence=evidence)
             raise
         # The installed console must return its actual exit through SystemExit.
         raise send.ForegroundSendRefused("installed-foreground-send-unverified")

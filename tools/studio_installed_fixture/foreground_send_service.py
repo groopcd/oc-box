@@ -91,6 +91,8 @@ class ForegroundSendService:
         _require(type(controls.sends) is dict and tuple(controls.sends) == self._roles)
         self._attempts = tuple(controls.sends.values())
         self._stack = ExitStack()
+        self._repeat_pins = ExitStack()
+        self._repeat_history = self.repeat_proof = None
         self._binding = self._retained = self._observation = self._grant = None
         self._witness = self._providers = self._stock = self._until = None
         self._qualification = self._checked = self._bootstrap = None
@@ -202,6 +204,11 @@ class ForegroundSendService:
             received = self._release.receive(run, self._root)
             witness = PreparedSendWitness(run, self._root, repeat_release=received)
             _require(witness._repeat_release.child is self._release)
+            from .repeat_owner_history import RepeatOwnerHistory
+
+            self._repeat_history = RepeatOwnerHistory(
+                self._repeat_pins, witness, deadline=deadline
+            )
         else:
             original = wire.profile("primary_original_open_code")
             witness = PreparedSendWitness(
@@ -325,6 +332,8 @@ class ForegroundSendService:
             self._check_controls()
             if len(self._native) != len(self._roles):
                 return False
+            if self._repeat_history is not None:
+                self._repeat_history.capture_live(deadline=until)
             self._stack.close()
             self._ready = True
             return True
@@ -406,6 +415,10 @@ class ForegroundSendService:
                 else:
                     _require(witness._primary_complete())
                     witness._require_workspace_release(result)
+            else:
+                self.repeat_proof = self._repeat_history.finalized(
+                    result, retained, deadline=self._control_deadline
+                )
             return evidence
         except Exception:
             raise ForegroundSendRefused(
@@ -418,4 +431,7 @@ class ForegroundSendService:
     def __exit__(self, *_):
         _require(current_thread() is main_thread() and os.getpid() == self._pid)
         self._closed = True
-        self._stack.close()
+        try:
+            self._stack.close()
+        finally:
+            self._repeat_pins.close()

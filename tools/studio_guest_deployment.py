@@ -984,6 +984,19 @@ def _validate_preparation(runner, contract, record, *, full, security_pin):
     )
 
 
+def _exercise_file_pins(runner, source_git, source):
+    return {
+        field: {
+            leaf: runner.source_file(source_git, source, path)
+            for leaf, path in files.items()
+        }
+        for field, files in (
+            ("exercise_fixtures_sha256", runner.fixture_sources(source_git)),
+            ("exercise_provider_donors_sha256", runner._provider_sources(source_git)),
+        )
+    }
+
+
 def supervise(runner, argv, args):
     """Prepare the four deployments and produce the sole batch result."""
     options = runner._case_options(
@@ -1133,14 +1146,7 @@ def supervise(runner, argv, args):
         "test_deps_sha256": args.expect_test_deps_sha256,
         "security_sha256": args.expect_security_sha256,
     }
-    for field, files in (
-        ("exercise_fixtures_sha256", runner.fixture_sources(source_git)),
-        ("exercise_provider_donors_sha256", runner._provider_sources(source_git)),
-    ):
-        approved[field] = {
-            leaf: runner.source_file(source_git, source, path)
-            for leaf, path in files.items()
-        }
+    approved.update(_exercise_file_pins(runner, source_git, source))
     with runner._capture_modules(
         source, args.expect_commit, approved["exercise_fixtures_sha256"], browser=True
     ) as modules:

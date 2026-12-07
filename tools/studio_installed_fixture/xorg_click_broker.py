@@ -110,18 +110,25 @@ class ExerciseProcess:
     script: Path
 
 
-def _case_digest(inputs, case, boot):
+def _case_digest(inputs, case, boot, *, owner_role="primary"):
     _require(
         type(inputs) is BatchInputs
         and type(case) is CaseBinding
         and case.name in ("brave", "firefox")
+        and type(owner_role) is str
+        and (
+            owner_role == "primary" or (owner_role == "repeat" and case.name == "brave")
+        )
         and type(boot) is bytes
         and _BOOT.fullmatch(boot),
         _CATEGORY,
     )
-    return sha256(
-        b"oc-box/studio/xorg-action-broker/v1\0" + _binding(inputs, case, boot)
-    ).digest()
+    domain = (
+        b"oc-box/studio/xorg-action-broker/v1\0"
+        if owner_role == "primary"
+        else b"oc-box/studio/xorg-repeat-action-broker/v1\0"
+    )
+    return sha256(domain + _binding(inputs, case, boot)).digest()
 
 
 def _schedule(actions, browser):
@@ -476,6 +483,7 @@ class RootActionBroker(_Endpoint):
         pins,
         object_bytes,
         deadline,
+        owner_role="primary",
     ):
         super().__init__(control)
         self._files = ExitStack()
@@ -490,8 +498,17 @@ class RootActionBroker(_Endpoint):
                     _CATEGORY,
                 )
                 _case_live(deadline)
-                self._digest = _case_digest(inputs, case, boot)
+                self._digest = _case_digest(inputs, case, boot, owner_role=owner_role)
                 self._actions = _schedule(actions, case.name)
+                if owner_role == "repeat":
+                    roles = tuple(action.role for action in self._actions)
+                    _require(
+                        roles.count("repeat") == 1
+                        and not {"primary", "primary_original_open_code"}.intersection(
+                            roles
+                        ),
+                        _CATEGORY,
+                    )
                 _same_case_account(case)
                 setup_deadline = min(
                     deadline / trace._NS,
@@ -687,13 +704,23 @@ class ActorActionBroker(_Endpoint):
     """The exact installed exercise's control endpoint, never forwarded."""
 
     def __init__(
-        self, control, *, inputs, case, boot, supervisor_pid, supervisor_pidfd, deadline
+        self,
+        control,
+        *,
+        inputs,
+        case,
+        boot,
+        supervisor_pid,
+        supervisor_pidfd,
+        deadline,
+        owner_role="primary",
     ):
         super().__init__(control)
         try:
             with _fixed_errors():
                 _case_live(deadline)
-                self._digest = _case_digest(inputs, case, boot)
+                self._digest = _case_digest(inputs, case, boot, owner_role=owner_role)
+                self._owner_role = owner_role
                 uid, gid = _same_case_account(case)
                 _require(
                     os.getuid() == os.geteuid() == uid

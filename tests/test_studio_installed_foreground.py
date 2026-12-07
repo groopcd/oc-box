@@ -704,10 +704,13 @@ def observe_console(handoff, controls, plan, *, workspace, root, result):
     child, scope = controls.release, controls.scope
     # This synthetic process supplies no actual browser/native/provider
     # evidence. It proves transport, custody and the join with the real relay.
+    repeat = None
     if controls.role == "repeat":
+        from hashlib import sha256
+        epoch = ["c" * 64, "d" * 64]
         with child._use():
             request = wire.release._encode(
-                wire.release._REQUEST, {"binding": scope._wire(), "epoch": ["c" * 64, "d" * 64]},
+                wire.release._REQUEST, {"binding": scope._wire(), "epoch": epoch},
             )
             wire.release._write_one(child._sock, request, child._current)
             packet = wire.release._read_one(
@@ -716,17 +719,20 @@ def observe_console(handoff, controls, plan, *, workspace, root, result):
             assert wire.release._projection(packet, scope).provider_receipt_sha256s == (
                 "3" * 64, "6" * 64,
             )
+        repeat = dict.fromkeys(wire._REPEAT_PROOF_FIELDS, "a" * 64)
+        repeat["repeat_verified_prior_stop_receipt_sha256"] = sha256(packet).hexdigest()
+        repeat["repeat_reaped_owner_sha256"] = wire.release.owner_digest(epoch)
     assert os.read(0, 1) == b"\\n"
     try:
         yield
     except SystemExit as status:
         assert type(status.code) is int and status.code == 0
-        emit_result(mode, browser, controls, result)
+        emit_result(mode, browser, controls, result, repeat)
         if mode == "result-nonzero":
             raise SystemExit(7)
         raise
 
-def emit_result(mode, browser, controls, result):
+def emit_result(mode, browser, controls, result, repeat):
     role, scope, child = controls.role, controls.scope, controls.release
     evidence = {}
     for label, (user, assistant, provider) in zip(
@@ -775,7 +781,7 @@ def emit_result(mode, browser, controls, result):
         "result-brave", "result-firefox", "result-no-history", "result-mismatch",
         "result-already-reaped", "result-nonzero",
     ):
-        result.publish(browser=browser, evidence=evidence)
+        result.publish(browser=browser, evidence=evidence, repeat=repeat)
         return
 
     record = wire._result_record(scope, role, browser, result._case_sha256, evidence)

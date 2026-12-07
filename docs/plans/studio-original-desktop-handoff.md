@@ -156,3 +156,14 @@ broker uses `PrimaryPlan.actions()` in its fixed order. The object must
 match the existing stock Xorg BPF SHA-256; the runner does not build or
 select a replacement. The installed production input verifier remains
 closed; this transport does not establish live browser acceptance.
+
+Brave repeat is a separate owner and stock window on the same stopped
+workspace. The exercise can consume `context.take_studio_repeat()` only
+after the primary's ordinary browser exit, exact owner reap, and stopped
+readback. The accessor must return a fresh `ActorActionBroker` and
+`ExerciseOperator` for the same case, with broker owner role `repeat`,
+operator slot `repeat-workflow`, and the fixed `RepeatPlan`. The repeat
+monitor must bind the new stock browser process and use that plan's
+`actions()`; it must not reset or reuse
+the primary broker. The current privileged runner supplies only the primary
+pair, so the missing repeat loan leaves the ordered case incomplete.

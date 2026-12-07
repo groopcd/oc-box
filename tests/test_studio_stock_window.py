@@ -912,6 +912,22 @@ class InstalledDraftContinuityTests(unittest.TestCase):
                 with self.assertRaises(stock_window.WindowUnverified):
                     witness.complete()
 
+    def test_repeat_prompt_must_replace_the_chat_draft_after_both_samples(self):
+        with self.fixture(_BROWSERS[0]) as (ax, witness, show, drafts, _):
+            expected = "Synthetic reviewed repeat prompt."
+            show("chat")
+            with self.assertRaises(stock_window.WindowUnverified):
+                witness.require_chat_prompt(expected)
+            for view in ("original", "chat", "original"):
+                show(view)
+            self.assertTrue(witness.complete())
+            ax.states[_CHAT], ax.states[_HOST] = ax.shown, 0
+            with self.assertRaises(stock_window.WindowUnverified):
+                witness.require_chat_prompt(expected)
+            drafts[_DRAFT] = expected
+            witness.require_chat_prompt(expected)
+            self.assertEqual(drafts[_EDITOR], _ORIGINAL_DRAFT)
+
 
 class InstalledManualEnrollmentTests(unittest.TestCase):
     def test_blank_tab_can_settle_once_without_redeeming_the_invitation_in_code(self):

@@ -441,10 +441,16 @@ class Composition(unittest.TestCase):
             ("9" * 64, "f" * 64),
         )
         self.fixture.approved = True
+        from tools.studio_installed_fixture import repeat_owner_history
+
+        history = Mock()
         with (
             patch.object(service.release, "_write_one") as request,
             patch.object(service.release, "_read_one", return_value=b"synthetic"),
             patch.object(service.release, "_projection", return_value=projection),
+            patch.object(
+                repeat_owner_history, "RepeatOwnerHistory", return_value=history
+            ),
         ):
             self.step(observation)
         self.assertTrue(observation._complete)
@@ -463,6 +469,8 @@ class Composition(unittest.TestCase):
         )
         self.released(observation)
         self.assertEqual(tuple(joined.finalize(observation)), ("repeat",))
+        history.capture_live.assert_called_once()
+        history.finalized.assert_called_once()
         self.publish.assert_not_called()
 
     def test_rejects_foreign_scope_and_service_calls_outside_the_wait(self):

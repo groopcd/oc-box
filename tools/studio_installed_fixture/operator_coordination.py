@@ -35,6 +35,7 @@ _SLOTS = {
     "primary_original_open_code": "primary",
     "repeat": "repeat",
     "primary-pair": "primary",
+    "repeat-workflow": "repeat",
 }
 _PRIMARY_ACTIONS = {
     "show-panels": "show-panels",
@@ -62,6 +63,39 @@ _PAIR_STEPS = (
     "return-chat",
     "chat-refresh-original",
     "chat-visible-original",
+    "close-browser",
+)
+_REPEAT_ACTIONS = {
+    "show-panels": "show-panels",
+    "repeat-open-draft": "open-original",
+    "repeat-chat-draft-check": "return-chat",
+    "repeat-original-draft-check": "open-original",
+    "repeat-chat-for-send": "return-chat",
+    "repeat-send": "repeat",
+    "repeat-refresh": "refresh-chat",
+    "repeat-open-result": "open-original",
+    "repeat-return-chat": "return-chat",
+}
+_REPEAT_CROPS = {"crop-repeat": "repeat"}
+REPEAT_CHAT_DRAFT = "Synthetic repeat Chat draft 61"
+REPEAT_ORIGINAL_DRAFT = "Synthetic repeat Original draft 67"
+_REPEAT_STEPS = (
+    "show-panels",
+    "repeat-chat-draft",
+    "repeat-open-draft",
+    "repeat-original-draft",
+    "repeat-chat-draft-check",
+    "repeat-chat-preserved",
+    "repeat-original-draft-check",
+    "repeat-original-preserved",
+    "repeat-chat-for-send",
+    "repeat-send",
+    "repeat-refresh",
+    "repeat-chat-visible",
+    "repeat-open-result",
+    "repeat-original-visible",
+    "crop-repeat",
+    "repeat-return-chat",
     "close-browser",
 )
 _BOOT = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n")
@@ -219,6 +253,7 @@ class PrimaryPlan:
         "original-copy",
     )
     _WIRE = struct.Struct(f"!32s32s{len(_POINTS) * 2}H")
+    _ACTIONS, _STEPS, _CROPS = _PRIMARY_ACTIONS, _PAIR_STEPS, _PAIR_CROPS
 
     def __post_init__(self):
         _require(
@@ -240,9 +275,7 @@ class PrimaryPlan:
 
     def actions(self):
         """The exact ordered (broker role, screen point) schedule."""
-        return tuple(
-            (role, self.point(step)) for step, role in _PRIMARY_ACTIONS.items()
-        )
+        return tuple((role, self.point(step)) for step, role in self._ACTIONS.items())
 
     def _pack(self):
         return self._WIRE.pack(
@@ -259,6 +292,18 @@ class PrimaryPlan:
             second.hex(),
             tuple(zip(points[::2], points[1::2], strict=True)),
         )
+
+
+class RepeatPlan(PrimaryPlan):
+    """Brave's repeat schedule and only its three extra visual hits."""
+
+    __slots__ = ()
+    _POINTS = (*_REPEAT_ACTIONS, "repeat-editor", "repeat-seed", "repeat-copy")
+    _WIRE = struct.Struct(f"!32s32s{len(_POINTS) * 2}H")
+    _ACTIONS, _STEPS, _CROPS = _REPEAT_ACTIONS, _REPEAT_STEPS, _REPEAT_CROPS
+
+
+_WORKFLOWS = {"primary-pair": PrimaryPlan, "repeat-workflow": RepeatPlan}
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -283,7 +328,7 @@ class CaseScope:
             and type(self.owner_role) is str
             and type(self.slot) is str
             and _SLOTS.get(self.slot) == self.owner_role
-            and (self.slot != "repeat" or self.browser == "brave")
+            and (self.owner_role != "repeat" or self.browser == "brave")
             and _unsigned(self.uid)
             and self.uid != 0
             and _unsigned(self.gid)
@@ -650,7 +695,14 @@ class OperatorCase:
             self._loan.close()
 
     def serve(
-        self, peer, terminal, *, manager_url=None, primary_plan=None, action_ready=None
+        self,
+        peer,
+        terminal,
+        *,
+        manager_url=None,
+        primary_plan=None,
+        repeat_plan=None,
+        action_ready=None,
     ):
         """Serve only the root terminal's ``invitation`` and ``crop`` methods.
 
@@ -673,11 +725,17 @@ class OperatorCase:
         with self._host, _private_errors():
             scope, deadline = self._scope, self._deadline
             _require(type(peer) is ExercisePeer)
-            paired = scope.slot == "primary-pair"
+            workflow = _WORKFLOWS.get(scope.slot)
+            plan = primary_plan if scope.slot == "primary-pair" else repeat_plan
             _require(
-                type(primary_plan) is PrimaryPlan if paired else primary_plan is None
+                (primary_plan is None or scope.slot == "primary-pair")
+                and (repeat_plan is None or scope.slot == "repeat-workflow")
+                and (plan is None if workflow is None else type(plan) is workflow)
             )
-            _require(action_ready is None or (paired and callable(action_ready)))
+            _require(
+                action_ready is None
+                or (workflow is not None and callable(action_ready))
+            )
             if manager_url is not None:
                 _manager(manager_url)
             exercise = _Exercise(scope, peer, self._domain, deadline)
@@ -696,8 +754,8 @@ class OperatorCase:
             binding += secrets.token_bytes(32)
             wire.send(_frame(_HELLO, binding))
             _require(receive() == _frame(_BOUND, binding))
-            if paired:
-                wire.send(_frame(_PLAN, binding, primary_plan._pack()))
+            if plan is not None:
+                wire.send(_frame(_PLAN, binding, plan._pack()))
                 self._prepare(
                     wire,
                     receive,
@@ -707,7 +765,7 @@ class OperatorCase:
                     b"",
                     0,
                     "blank",
-                    primary_plan,
+                    plan,
                 )
             prefix = _frame(_INVITE, binding)
             packet = receive()
@@ -734,9 +792,9 @@ class OperatorCase:
             wire.quiet()
             wire.send(_frame(_SHOWN, binding, origin))
 
-            if paired:
-                for index, step in enumerate(_PAIR_STEPS, 1):
-                    if step in _PAIR_CROPS:
+            if plan is not None:
+                for index, step in enumerate(plan._STEPS, 1):
+                    if step in plan._CROPS:
                         if not self._pair_crop(
                             wire,
                             receive,
@@ -745,7 +803,7 @@ class OperatorCase:
                             binding,
                             origin,
                             index,
-                            step,
+                            plan._CROPS[step],
                         ):
                             return False
                     else:
@@ -758,9 +816,9 @@ class OperatorCase:
                             origin,
                             index,
                             step,
-                            primary_plan,
+                            plan,
                         )
-                        if action_ready is not None and step in _PRIMARY_ACTIONS:
+                        if action_ready is not None and step in plan._ACTIONS:
                             action_ready(step)
                 end = _frame(_LAST, binding, origin)
                 _require(receive() == end and receive() == b"")
@@ -812,7 +870,7 @@ class OperatorCase:
         until = min(
             self._deadline, monotonic() + (20 if step == "close-browser" else 60)
         )
-        point = plan.point(step) if step in _PRIMARY_ACTIONS else None
+        point = plan.point(step) if step in plan._ACTIONS else None
         _require(
             terminal.prepare(self._scope.browser, step, point, deadline=until) is True,
             "studio-operator-preparation-unverified",
@@ -822,7 +880,7 @@ class OperatorCase:
         wire.send(_frame(_PREPARED, binding, key))
 
     def _pair_crop(
-        self, wire, receive, current, terminal, binding, origin, index, step
+        self, wire, receive, current, terminal, binding, origin, index, slot
     ):
         key = origin + bytes([index])
         prefix = _frame(_CROP, binding, key)
@@ -834,7 +892,7 @@ class OperatorCase:
         deadline = min(self._deadline, monotonic() + _REVIEW_SECONDS)
         answer = terminal.crop(
             self._scope.browser,
-            _PAIR_CROPS[step],
+            slot,
             review.stage,
             review.rects,
             deadline=deadline,
@@ -901,16 +959,17 @@ class ExerciseOperator:
                     )
                     self._binding = hello[len(_MAGIC) + 1 :]
                     self._wire.send(_frame(_BOUND, self._binding))
-                    self._primary_plan = None
-                    self._primary_index = 0
-                    if scope.slot == "primary-pair":
+                    self._plan = None
+                    self._index = 0
+                    workflow = _WORKFLOWS.get(scope.slot)
+                    if workflow is not None:
                         prefix = _frame(_PLAN, self._binding)
                         packet = self._receive(deadline)
                         _require(
                             packet.startswith(prefix)
-                            and len(packet) == len(prefix) + PrimaryPlan._WIRE.size
+                            and len(packet) == len(prefix) + workflow._WIRE.size
                         )
-                        self._primary_plan = PrimaryPlan._unpack(packet[len(prefix) :])
+                        self._plan = workflow._unpack(packet[len(prefix) :])
                 except BaseException:
                     os.close(self._pidfd)
                     raise
@@ -939,19 +998,27 @@ class ExerciseOperator:
     @property
     def primary_plan(self):
         self._current(self._deadline)
-        _require(type(self._primary_plan) is PrimaryPlan)
-        return self._primary_plan
+        _require(type(self._plan) is PrimaryPlan)
+        return self._plan
+
+    @property
+    def repeat_plan(self):
+        self._current(self._deadline)
+        _require(type(self._plan) is RepeatPlan)
+        return self._plan
+
+    def crop_role(self, step):
+        return self._plan._CROPS.get(step) if self._plan is not None else None
 
     def _pair_step(self, step, deadline):
         self._current(deadline)
         _require(
-            self._primary_plan is not None
+            self._plan is not None
             and deadline <= self._deadline
-            and ("blank", *_PAIR_STEPS)[self._primary_index : self._primary_index + 1]
-            == (step,)
+            and ("blank", *self._plan._STEPS)[self._index : self._index + 1] == (step,)
             and (self._origin is None) == (step == "blank")
         )
-        return (self._origin or b"") + bytes([self._primary_index])
+        return (self._origin or b"") + bytes([self._index])
 
     def prepare(self, step, *, deadline):
         """Wait for one exact manual preparation, without sending graphical input."""
@@ -959,12 +1026,12 @@ class ExerciseOperator:
         try:
             with _private_errors():
                 key = self._pair_step(step, deadline)
-                _require(step not in _PAIR_CROPS)
+                _require(step not in self._plan._CROPS)
                 self._wire.send(_frame(_PREPARE, self._binding, key))
                 _require(
                     self._receive(deadline) == _frame(_PREPARED, self._binding, key)
                 )
-                self._primary_index += 1
+                self._index += 1
         except BaseException:
             self.close()
             raise
@@ -975,7 +1042,7 @@ class ExerciseOperator:
         try:
             with _private_errors():
                 _require(self._origin is None and type(invitation) is Invitation)
-                _require(self._primary_plan is None or self._primary_index == 1)
+                _require(self._plan is None or self._index == 1)
                 deadline = self._deadline if deadline is None else deadline
                 _require(monotonic() < deadline <= self._deadline)
                 origin = sha256(invitation.manager_url.encode("ascii")).digest()
@@ -1006,9 +1073,9 @@ class ExerciseOperator:
                     "studio-operator-crop-unverified",
                 )
                 proposal = review._pack()
-                if self._primary_plan is not None:
+                if self._plan is not None:
                     key = self._pair_step(step, deadline)
-                    _require(step in _PAIR_CROPS)
+                    _require(step in self._plan._CROPS)
                     self._wire.send(_frame(_CROP, self._binding, key) + proposal)
                     _require(
                         self._receive(deadline)
@@ -1017,7 +1084,7 @@ class ExerciseOperator:
                         ),
                         "studio-operator-crop-unverified",
                     )
-                    self._primary_index += 1
+                    self._index += 1
                     needs_close = False
                     return
                 _require(step is None)
@@ -1044,16 +1111,22 @@ class ExerciseOperator:
                 self.close()
 
     def finish_primary(self, *, deadline):
+        self._finish(PrimaryPlan, deadline)
+
+    def finish_repeat(self, *, deadline):
+        self._finish(RepeatPlan, deadline)
+
+    def _finish(self, workflow, deadline):
         """Retire the one-use channel; browser and owner reap are separate."""
         self._owned()
         try:
             with _private_errors():
                 self._current(deadline)
                 _require(
-                    self._primary_plan is not None
+                    type(self._plan) is workflow
                     and self._origin is not None
                     and deadline <= self._deadline
-                    and self._primary_index == len(_PAIR_STEPS) + 1
+                    and self._index == len(self._plan._STEPS) + 1
                 )
                 self._wire.send(_frame(_LAST, self._binding, self._origin))
                 self._wire.sock.shutdown(socket.SHUT_WR)

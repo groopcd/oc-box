@@ -64,6 +64,22 @@ def _claimed(role="show-panels", *, pid=_BROWSER_PID, server=_XORG_PID):
 
 
 class FrameTests(unittest.TestCase):
+    def test_brave_repeat_cannot_use_the_primary_broker_binding(self):
+        inputs = broker.BatchInputs(
+            *(
+                f"{index:x}" * (40 if name.endswith("_commit") else 64)
+                for index, name in enumerate(broker.BatchInputs.__dataclass_fields__)
+            )
+        )
+        case = broker.CaseBinding("brave", 1234, 1234, "a" * 64, "b" * 64, "c" * 64)
+        original = broker._case_digest(inputs, case, _BOOT)
+        repeat = broker._case_digest(inputs, case, _BOOT, owner_role="repeat")
+        self.assertNotEqual(original, repeat)
+        with self.assertRaises(DeliveryUnverified):
+            broker._case_digest(
+                inputs, replace(case, name="firefox"), _BOOT, owner_role="repeat"
+            )
+
     def test_placement_wire_is_fixed_and_refuses_extra_or_inconsistent_geometry(self):
         claimed = _claimed()
         raw = claimed.encode()

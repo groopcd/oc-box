@@ -120,11 +120,11 @@ def _drive_tab(
     chat_turn("primary_original_open_code")
 
 
-def _reap_refused(case, owner, browser, deadline):
+def _reap_refused(case, owner, browser, deadline, *, role="primary"):
     """Retire only exact children that can be measured without another action."""
     pending = []
     if owner is not None:
-        controls = case._plans["primary"]
+        controls = case._plans[role]
         for cancel in (owner.refuse, controls.close):
             try:
                 cancel()
@@ -181,6 +181,7 @@ def _retire_refused(
     deadline,
     *,
     interrupted,
+    role="primary",
 ):
     """Attempt each owned cleanup once; keep the workspace pins on uncertainty."""
 
@@ -200,7 +201,7 @@ def _retire_refused(
                     close()
                 except (Exception, KeyboardInterrupt):
                     failed = True
-            _reap_refused(case, owner, browser, deadline)
+            _reap_refused(case, owner, browser, deadline, role=role)
             _verify_stopped(original, deadline)
         finally:
             signal.signal(signal.SIGINT, previous)

@@ -4,30 +4,70 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from tools import run_studio_external_acceptance as runner
+from tools import exercise_studio_installed_podman as exercise
 from tools import studio_browser_supervision as supervision
 from tools import studio_guest_deployment as deployment
 from tools.studio_installed_fixture import operator_coordination as operator
 
 
 class FixtureManifestTests(unittest.TestCase):
-    def test_current_manifest_fits_exact_bound_and_rejects_an_addition(self):
+    def test_real_indexed_manifest_passes_all_three_checks_and_staged_drift_refuses(
+        self,
+    ):
+        source = Path(runner.__file__).parents[1]
+        tree = (
+            subprocess.check_output(["git", "write-tree"], cwd=source).decode().strip()
+        )
+
         def git(*argv):
-            return subprocess.check_output(["git", *argv])
+            # Only this offline test substitutes the exact staged tree for HEAD.
+            actual = [
+                tree + arg[4:] if arg == "HEAD" or arg.startswith("HEAD:") else arg
+                for arg in argv
+            ]
+            return subprocess.check_output(["git", *actual], cwd=source)
 
         current = runner.fixture_sources(git)
-        self.assertEqual(len(current), 82)
+        self.assertLessEqual(len(current), 96)
         self.assertIn("browser_case.py", current)
+        self.assertIn("browser_repeat.py", current)
+        issued = deployment._exercise_file_pins(runner, git, source)[
+            "exercise_fixtures_sha256"
+        ]
+        self.assertEqual(current.keys(), issued.keys())
+        with TemporaryDirectory() as temp:
+            args = SimpleNamespace(source=source, fixture_dir=Path(temp) / "fixtures")
+            pinned = runner.fixture_inputs(git, source, args.fixture_dir)
+            self.assertEqual(issued, pinned)
+            exercise.pinned_fixture_inputs(args, runner, issued, git)
+            unknown = args.fixture_dir / "unreviewed.py"
+            unknown.write_bytes(b"unexpected")
+            with self.assertRaises(ValueError):
+                exercise.pinned_fixture_inputs(args, runner, issued, git)
+            unknown.unlink()
+            with self.assertRaises(ValueError):
+                exercise.pinned_fixture_inputs(
+                    args, runner, {**issued, "browser_case.py": "0" * 64}, git
+                )
         original = git("ls-tree", "-r", "-z", "HEAD", "--", runner._FIXTURES)
-        additional = (
-            f"100644 blob {'a' * 40}\t{runner._FIXTURES}/unreviewed.py".encode() + b"\0"
+        additional = [
+            f"100644 blob {'a' * 40}\t{runner._FIXTURES}/unreviewed-{index}.py\0".encode()
+            for index in range(97 - len(current))
+        ]
+        self.assertEqual(
+            len(
+                runner.fixture_sources(lambda *_: original + b"".join(additional[:-1]))
+            ),
+            96,
         )
         with self.assertRaises(runner.Refused):
-            runner.fixture_sources(lambda *_: original + additional)
+            runner.fixture_sources(lambda *_: original + b"".join(additional))
 
     def test_malformed_tree_refuses_before_copying_any_file(self):
         def entry(mode, path):

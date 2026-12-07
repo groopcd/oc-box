@@ -12,7 +12,8 @@ import termios
 from threading import current_thread, main_thread
 from time import monotonic
 
-from .operator_coordination import _PRIMARY_ACTIONS
+from .operator_coordination import _PRIMARY_ACTIONS, _REPEAT_ACTIONS
+from .operator_coordination import REPEAT_CHAT_DRAFT, REPEAT_ORIGINAL_DRAFT
 
 
 _CATEGORY = "studio-operator-terminal-unverified"
@@ -35,6 +36,20 @@ _PRIMARY_INSTRUCTIONS = {
     "chat-refresh-original": "Position the pointer on Refresh transcript.",
     "chat-visible-original": "Leave the second fixture turn visible in Chat.",
     "close-browser": "Close the exact fixture window from the stock browser UI.",
+    "repeat-chat-draft": f"Type only this unsent Chat draft: {REPEAT_CHAT_DRAFT}",
+    "repeat-open-draft": "Position the pointer on Original OpenCode.",
+    "repeat-original-draft": f"Type only this unsent Original draft: {REPEAT_ORIGINAL_DRAFT}",
+    "repeat-chat-draft-check": "Position the pointer on Chat.",
+    "repeat-chat-preserved": "Leave the previously entered Chat draft visible without editing it.",
+    "repeat-original-draft-check": "Position the pointer on Original OpenCode.",
+    "repeat-original-preserved": "Leave the previously entered Original draft visible without editing it.",
+    "repeat-chat-for-send": "Position the pointer on Chat.",
+    "repeat-send": "Replace the Chat draft with the reviewed repeat fixture line. Position the pointer on Send.",
+    "repeat-refresh": "Position the pointer on Refresh transcript.",
+    "repeat-chat-visible": "Leave the repeat turn visible in Chat.",
+    "repeat-open-result": "Position the pointer on Original OpenCode.",
+    "repeat-original-visible": "Leave the repeat turn and its Copy response control visible in Original OpenCode.",
+    "repeat-return-chat": "Position the pointer on Chat.",
 }
 
 
@@ -188,7 +203,8 @@ class _Terminal:
         _require(
             browser in ("brave", "firefox")
             and step in _PRIMARY_INSTRUCTIONS
-            and (point is not None) == (step in _PRIMARY_ACTIONS)
+            and (point is not None)
+            == (step in _PRIMARY_ACTIONS or step in _REPEAT_ACTIONS)
         )
         if point is not None:
             _require(

@@ -70,6 +70,7 @@ _BROWSERS = ("brave", "firefox")
 _ORIGINAL_CAPTURE_ADMISSION = _FIXTURE_PACKAGE + ".original_capture_admission"
 _XORG_CLICK_BROKER = _FIXTURE_PACKAGE + ".xorg_click_broker"
 _BROWSER_CASE = _FIXTURE_PACKAGE + ".browser_case"
+_BROWSER_REPEAT = _FIXTURE_PACKAGE + ".browser_repeat"
 _OPERATOR_COORDINATION = _FIXTURE_PACKAGE + ".operator_coordination"
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _COMPANIONS = (
@@ -114,6 +115,7 @@ _WORKSPACE_ONLY_V2_BLOCKERS = (
 )
 _admitted_handoff = None
 _admitted_browser_primary = None
+_admitted_browser_repeat = None
 
 # The only code run before examining the inherited permission. It is an inline
 # stdlib-only program, so there is no mutable child-script path to execute.
@@ -807,6 +809,21 @@ def installed_identity(args, runner, source_git, identity, receipt, contract):
     return site
 
 
+def pinned_fixture_inputs(args, runner, fixtures, source_git):
+    tracked = runner.fixture_sources(source_git)
+    require(
+        type(fixtures) is dict
+        and tracked.keys() == fixtures.keys()
+        and {path.name for path in args.fixture_dir.iterdir()} == fixtures.keys()
+    )
+    for name, digest in fixtures.items():
+        require(type(digest) is str and runner._SHA.fullmatch(digest))
+        path = args.fixture_dir / name
+        private(path, read_only=True)
+        runner.read_pin(path, maximum=_MIB, expected=digest)
+        runner.source_file(source_git, args.source, tracked[name], expected=digest)
+
+
 def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
     engine = prerequisite._system_podman()
     require(engine == args.podman)
@@ -832,29 +849,7 @@ def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
     runner.source_file(
         source_git, args.source, _EXERCISE, expected=receipt["exercise_sha256"]
     )
-    fixtures = receipt["exercise_fixtures_sha256"]
-    require(type(fixtures) is dict and 0 < len(fixtures) <= 82)
-    tracked = source_git(
-        "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", runner._FIXTURES
-    ).split(b"\0")
-    require(
-        {record.decode("ascii") for record in tracked if record}
-        == {f"{runner._FIXTURES}/{name}" for name in fixtures}
-        and {path.name for path in args.fixture_dir.iterdir()} == fixtures.keys()
-    )
-    for name, digest in fixtures.items():
-        require(
-            re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,100}", name)
-            and name not in runner._PROVIDER_DONORS
-            and type(digest) is str
-            and runner._SHA.fullmatch(digest)
-        )
-        path = args.fixture_dir / name
-        private(path, read_only=True)
-        runner.read_pin(path, maximum=_MIB, expected=digest)
-        runner.source_file(
-            source_git, args.source, f"{runner._FIXTURES}/{name}", expected=digest
-        )
+    pinned_fixture_inputs(args, runner, receipt["exercise_fixtures_sha256"], source_git)
     runner.check_provider_inputs(
         source_git,
         args.source,
@@ -1087,7 +1082,13 @@ class InstalledForeground:
             require(
                 controls is not None
                 and controls._browser == primary[1]
-                and controls._role == "primary"
+                and (
+                    controls._role == "primary"
+                    or (
+                        controls._role == "repeat"
+                        and _admitted_browser_repeat is handoff
+                    )
+                )
                 and archive_browser is None
             )
         else:
@@ -1383,6 +1384,7 @@ class InstalledSendCase:
         self._archive_handoff = False
         self._archive_sequence = None
         self.primary = self.repeat = None
+        self.repeat_admission = None
 
     def _owned(self):
         require(self._owner == (os.getpid(), threading.current_thread()))
@@ -1431,7 +1433,7 @@ class InstalledSendCase:
         # would block the browser from reaching that document.
         require("repeat" in self._reviewed_panels)
         self._advance("repeat", "spent")
-        self._relay.deliver(self._plans["repeat"].held)
+        self.repeat_admission = self._relay.deliver(self._plans["repeat"].held)
         self._phase = "delivered"
 
     def bind_draft_witness(self, foreground, browser, tab, *, deadline):
@@ -1610,7 +1612,10 @@ class InstalledSendCase:
             require(operator is not None)
         if operator is not None:
             module = self._loader.load(_OPERATOR_COORDINATION)
-            require(module._PAIR_CROPS.get(operator_step) == slot)
+            require(
+                type(operator) is module.ExerciseOperator
+                and operator.crop_role(operator_step) == slot
+            )
         views = self._views.setdefault(slot, {})
         require("original_open_code" not in views)
         views["original_open_code"] = None  # Spend the separate capture decision.
@@ -1820,7 +1825,15 @@ class InstalledSendCase:
     def collect_repeat(self):
         """Return evidence from the exact repeat after delivering prior history."""
         self._advance("delivered", "spent")
-        evidence = self._plans["repeat"]._collect_result()
+        controls = self._plans["repeat"]
+        evidence = controls._collect_result()
+        proof, admission = controls.repeat_proof, self.repeat_admission
+        require(
+            type(admission) is self._control_module.release.RepeatAdmission
+            and proof["repeat_reaped_owner_sha256"] == admission.repeat_owner_sha256
+            and proof["repeat_verified_prior_stop_receipt_sha256"]
+            == admission.primary_stop_receipt_sha256
+        )
         self._native_results["repeat"] = json.dumps(evidence, separators=(",", ":"))
         return evidence
 
@@ -3359,6 +3372,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                 expected_store_sha256=context.store_sha256,
             ) as (original, case):
                 require(original.store.store_sha256 == context.store_sha256)
+                repeat = None
                 try:
                     result = browser_case.run_primary(
                         handoff,
@@ -3370,9 +3384,30 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                         deadline=deadline,
                         cleanup_deadline=cleanup_deadline,
                     )
+                    require(
+                        type(result) is browser_case.PrimaryObservation
+                        and result.store is original.store
+                    )
+                    if name == "brave":
+                        repeat = _run_retained_repeat(
+                            loader,
+                            handoff,
+                            context,
+                            desktop,
+                            click_broker,
+                            operator_module,
+                            scope,
+                            plan,
+                            original,
+                            case,
+                            result,
+                            deadline,
+                            cleanup_deadline,
+                            contract,
+                        )
                 except browser_case.BrowserCustodyUnverified:
                     print(
-                        "Installed Studio exercise INCOMPLETE: browser-primary-custody-retained",
+                        "Installed Studio exercise INCOMPLETE: browser-custody-retained",
                         file=sys.stderr,
                     )
                     # Keep the original browser, owner, PTY and store pins until
@@ -3382,16 +3417,86 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                             signal.pause()
                         except KeyboardInterrupt:
                             continue
-                require(
-                    type(result) is browser_case.PrimaryObservation
-                    and result.store is original.store
-                )
         finally:
             _admitted_browser_primary = None
-        return _primary_browser_observation(handoff, contract, name, result)
+        return _primary_browser_observation(
+            handoff, contract, name, result, repeat=repeat
+        )
 
 
-def _primary_browser_observation(handoff, contract, name, result):
+def _run_retained_repeat(
+    loader,
+    handoff,
+    context,
+    desktop,
+    primary_broker,
+    module,
+    primary_scope,
+    plan,
+    original,
+    case,
+    prior,
+    deadline,
+    cleanup_deadline,
+    contract,
+):
+    global _admitted_browser_repeat
+    take_repeat = getattr(context, "take_studio_repeat", None)
+    if take_repeat is None:
+        print(
+            "Installed Studio exercise INCOMPLETE: brave-repeat-loans-unavailable",
+            file=sys.stderr,
+        )
+        return None
+    require(_admitted_browser_repeat is None and primary_broker._closed)
+    broker, operator = take_repeat()
+    actions = loader.load(_XORG_CLICK_BROKER)
+    require(
+        type(broker) is actions.ActorActionBroker
+        and type(operator) is module.ExerciseOperator
+    )
+    with broker, operator:
+        scope = module.CaseScope(
+            "brave",
+            "repeat",
+            primary_scope.uid,
+            primary_scope.gid,
+            primary_scope.boot,
+            primary_scope.admission_sha256,
+            primary_scope.exercise_sha256,
+            primary_scope.launcher_sha256,
+            primary_scope.store_sha256,
+            slot="repeat-workflow",
+        )
+        require(
+            broker is not primary_broker
+            and broker._case == primary_broker._case
+            and operator._scope == scope
+        )
+        repeat = loader.load(_BROWSER_REPEAT)
+        _admitted_browser_repeat = handoff
+        try:
+            result = repeat.run_repeat(
+                handoff,
+                original,
+                case,
+                prior,
+                desktop,
+                broker,
+                operator,
+                conmon_sha256=plan.conmon_sha256,
+                crun_sha256=plan.crun_sha256,
+                contract=contract,
+                deadline=deadline,
+                cleanup_deadline=cleanup_deadline,
+            )
+            require(type(result) is repeat.RepeatObservation)
+            return result
+        finally:
+            _admitted_browser_repeat = None
+
+
+def _primary_browser_observation(handoff, contract, name, result, *, repeat=None):
     checks, _, _ = contract.WORKSPACE_ONLY_V2_CASES[name]
     attempts = dict.fromkeys(contract._SEND_ROLES[name])
     require(tuple(result.sends) == ("primary", "primary_original_open_code"))
@@ -3415,6 +3520,20 @@ def _primary_browser_observation(handoff, contract, name, result):
     }
     if name == "brave":
         case["repeat_owner"] = None
+        if repeat is not None:
+            case["owner_exits"]["repeat"] = repeat.owner_exit
+            case["repeat_owner"] = repeat.owner
+            case["send_attempts"]["repeat"] = repeat.send
+            case["provider_requests"] += repeat.send["provider_requests"]
+            case["history"] = {
+                "primary_stopped_turns_sha256": None,
+                "host_mirror": dict.fromkeys(
+                    ("before", *contract.WORKSPACE_ONLY_V2_CASES[name][1])
+                ),
+                **repeat.history,
+            }
+            case["checks"]["repeat_same_resources_new_owner"] = True
+            case["checks"]["repeat_final_drained_reaped_stopped_and_unlocked"] = True
     data = json.dumps(
         {
             "format": contract.WORKSPACE_ONLY_V2_LIVE_FORMAT,
