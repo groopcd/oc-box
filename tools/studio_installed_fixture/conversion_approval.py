@@ -1,7 +1,7 @@
 """Wire endpoint for the verified disposable Studio approval supervisor.
 
 The root supervisor creates an anonymous seqpacket pair with SO_PASSCRED
-on both ends. It gives the installed owner exclusive custody of its endpoint,
+on the owner's endpoint only. It gives the installed owner exclusive custody of its endpoint,
 retains the original owner pidfd, and checks the real affirmative PTY review.
 Its network must already be isolated before the owner starts. No names,
 credentials, or transport descriptors travel in this exchange.
@@ -22,6 +22,9 @@ The established-flow witness requires a live path observed before cutoff and
 independent packet evidence of its denial at withdrawal. The new-flow witness
 requires a fresh attempt on that same enforced path. Closed process descriptors,
 an empty stage or the retained nftables rules are not either packet witness.
+There is no separate network teardown at R. The supervisor withdraws while the
+real stage is at its completion barrier, then waits for exact stage removal.
+P/F completes only after the original no-network probe and scratch cleanup.
 
 The live entry remains closed until a supervisor can supply that custody and
 effective established/new-flow witnesses. This module has no case verdict.
@@ -30,6 +33,7 @@ effective established/new-flow witnesses. This module has no case verdict.
 from dataclasses import dataclass
 import hashlib
 import os
+import select
 import socket
 from typing import Callable
 
@@ -50,14 +54,28 @@ class ArmedStage:
     removed: Callable
     established_denied: Callable
     new_denied: Callable
+    release: Callable
+    probe_removed: Callable
 
 
 def _require_same_boot(boot):
     protocol.require(protocol.boot_identity() == boot)
 
 
-def _review(wire, *, owner, target, boot, outer_cutoff, elf, store, storage, recheck):
-    raw = wire.receive(1 + protocol._REVIEW.size, outer_cutoff)
+def _review(
+    wire,
+    *,
+    owner,
+    target,
+    boot,
+    outer_cutoff,
+    ready_cutoff=None,
+    elf,
+    store,
+    storage,
+    recheck,
+):
+    raw = wire.receive(1 + protocol._REVIEW.size, ready_cutoff or outer_cutoff)
     claimed_boot, claimed_review, offered = protocol._REVIEW.unpack(raw[1:])
     cutoff = min(outer_cutoff, offered)
     protocol.Wire.remaining(cutoff)
@@ -81,6 +99,35 @@ def _review(wire, *, owner, target, boot, outer_cutoff, elf, store, storage, rec
     wire.idle()
     wire.send(b"S" + protocol._REVIEW.pack(boot, expected, cutoff), cutoff)
     return cutoff
+
+
+def _hold_probe(wire, fence, armed, stage_frame, cutoff, boot):
+    """Keep verifying retained deny until the owner's exact probe is removed."""
+    while True:
+        _require_same_boot(boot)
+        fence.verify_denied()
+        protocol.Wire.remaining(cutoff)
+        ready = select.select(
+            [wire.endpoint, wire.pidfd],
+            [],
+            [],
+            min(0.25, protocol.Wire.remaining(cutoff)),
+        )[0]
+        if ready:
+            protocol.require(ready == [wire.endpoint])
+            break
+    raw = wire.receive(1 + len(stage_frame) + 32, cutoff)
+    probe = raw[-32:].hex()
+    protocol.require(
+        raw[:-32] == b"P" + stage_frame
+        and armed.probe_removed(probe, deadline_ns=cutoff) is True
+    )
+    _require_same_boot(boot)
+    fence.verify_denied()
+    wire.idle()
+    wire.send(b"F" + raw[1:], cutoff)
+    wire.endpoint.shutdown(socket.SHUT_WR)
+    wire.receive(0, cutoff)
 
 
 def _stage(wire, *, boot, owner, cutoff, debian, store, arm_stage):
@@ -146,25 +193,37 @@ def _stage(wire, *, boot, owner, cutoff, debian, store, arm_stage):
                     )
                 )
                 fence.active_binding(binding)
-                protocol.require(wire.receive(1 + len(frame), deadline) == b"R" + frame)
-                fence.close()
-                binding.require_stage_exit()
+                binding.recheck()
+                _require_same_boot(boot)
+                wire.idle()
+                fence.withdraw_live(binding, deadline_ns=deadline)
                 protocol.require(
-                    armed.removed(deadline_ns=deadline) is True
-                    and armed.established_denied(deadline_ns=deadline) is True
+                    armed.established_denied(deadline_ns=deadline) is True
                     and armed.new_denied(deadline_ns=deadline) is True
                 )
+                binding.recheck()
+                fence._guardian._live()
+                wire.idle()
                 fence.verify_denied()
+                fence.close()
                 status = fence.reap_guardian()
                 protocol.require(
                     status.si_code == os.CLD_EXITED and status.si_status == 0
                 )
+                armed.release(deadline_ns=deadline)
+                protocol.require(wire.receive(1 + len(frame), deadline) == b"R" + frame)
+                binding.require_stage_exit()
+                protocol.require(armed.removed(deadline_ns=deadline) is True)
                 _require_same_boot(boot)
+                fence.verify_denied()
                 wire.idle()
                 wire.send(b"K" + frame, deadline)
                 wire.send(b"G" + frame, deadline)
-                wire.endpoint.shutdown(socket.SHUT_WR)
-                wire.receive(0, deadline)
+                protocol.require(wire.receive(1 + len(frame), deadline) == b"Q" + frame)
+                fence.verify_denied()
+                wire.idle()
+                wire.send(b"q" + frame, deadline)
+            _hold_probe(wire, fence, armed, frame, cutoff, boot)
         finally:
             fence.close_and_reap()
 
@@ -197,24 +256,32 @@ def serve(
                 and type(gid) is int
                 and uid > 0
                 and gid > 0
-                and protocol.root_peer(control) == (os.getpid(), 0, 0)
+                and protocol.root_peer(control, ready_sender=True)
+                == (os.getpid(), 0, 0)
                 and len(store) == 3
             )
             _require_same_boot(boot)
             owner._live()
-            wire = protocol.Wire(control, peer=(owner.pid, uid, gid), pidfd=owner.pidfd)
+            wire = protocol.Wire(
+                control,
+                peer=(owner.pid, uid, gid),
+                pidfd=owner.pidfd,
+                ready_sender=True,
+            )
             protocol.Wire.remaining(deadline_ns)
             debian = egress._identify_debian_pasta(
                 podman_elf,
                 pasta_elf,
                 deadline=deadline_ns / protocol.SECOND,
             )
+            ready_cutoff = wire.server_start(boot, deadline_ns)
             cutoff = _review(
                 wire,
                 owner=owner,
                 target=target,
                 boot=boot,
                 outer_cutoff=deadline_ns,
+                ready_cutoff=ready_cutoff,
                 elf=protocol.file_stamp(os.fstat(podman_elf)),
                 store=store,
                 storage=storage,
