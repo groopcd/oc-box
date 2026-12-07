@@ -345,6 +345,8 @@ class StockBrowser:
                 self._browser, self._process, self._pins[-1][0], **plan
             ) as binding:
                 self.check_current()
+                # Retain the exact current tab/window, not just a busy flag.
+                self._binding = binding
                 yield binding
                 self.check_current()
         finally:
