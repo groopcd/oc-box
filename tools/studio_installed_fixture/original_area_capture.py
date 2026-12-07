@@ -194,8 +194,11 @@ class AreaCapture:
     partial creation). Require positive session closure from the pinned Mutter
     owner and retirement of the exact PipeWire stream and consumer before
     returning a matched ``RetiredArea``. This handoff cannot infer backend proof
-    from pixels or authenticate its callbacks. No live backend/reviewer is
-    provided here.
+    from pixels or authenticate its callbacks. The fixture's
+    ``mutter_record_area.h`` component can supply the node for the exact
+    request and verify its Mutter session closure. Future live wiring must
+    independently pin the seat, compositor and PipeWire connection, verify
+    the exact node and consumer retirement, and supply operator review.
     """
 
     def __init__(

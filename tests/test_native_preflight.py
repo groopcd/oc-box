@@ -1,5 +1,6 @@
 import base64
 import contextlib
+from dataclasses import replace
 import gzip
 import hashlib
 import io
@@ -269,6 +270,8 @@ class _Engine:
         self.interrupt = False
         self.refuse_stop = False
         self.refuse_remove = False
+        self.disappear_after_exit = False
+        self.reuse_removed_name = False
         self.bad_label = False
         self.bad_mount = False
         self.ambiguous_create = False
@@ -345,6 +348,8 @@ class _Engine:
                 {},
                 row["network"],
             )
+            if self.disappear_after_exit and row["state"]["Status"] == "exited":
+                del self.objects[row["name"]]
             return 0, "".join(json.dumps(value) + "\n" for value in fields).encode()
         if args[0] == "start":
             row = self.find(args[-1])
@@ -371,7 +376,10 @@ class _Engine:
         if args[0] == "rm":
             if self.refuse_remove:
                 return 125, b""
-            del self.objects[self.find(args[-1])["name"]]
+            name = self.find(args[-1])["name"]
+            row = self.objects.pop(name)
+            if self.reuse_removed_name:
+                self.objects[name] = {**row, "id": "e" * 64}
             return 0, b""
         raise AssertionError(args[:2])
 
@@ -508,6 +516,158 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(env["HOME"], str(self.scratch / "home"))
         self.assertFalse(self.scratch.exists())
         self.assertFalse(self.engine.objects)
+
+    def test_ordinary_and_standalone_checks_do_not_consult_studio_receipt(self):
+        with patch.object(preflight, "_read_studio_stage_revocation") as receive:
+            for check in (preflight.check, preflight.check_release):
+                with self.subTest(check=check.__name__):
+                    self.scratch.mkdir(exist_ok=True)
+                    self.assertEqual(check(box, VERSION), PROOF)
+        receive.assert_not_called()
+
+    def test_studio_receipt_is_after_exact_removal_and_before_offline_create(self):
+        second = 1_000_000_000
+        now = 10 * second
+        stage_id = "c" * 64
+
+        def receive(stage):
+            commands = [args for _, _, args, _ in self.engine.calls]
+            (create,) = [cmd for cmd in commands if cmd[0] == "create"]
+            name = create[create.index("--name") + 1]
+            self.assertIn("--network=pasta:--no-map-gw", create)
+            self.assertIn(f"{preflight._LABEL}={stage.token}", create)
+            self.assertEqual(name, f"oc-box-native-preflight-{stage.token}-stage")
+            self.assertEqual(stage.container_id, stage_id)
+            self.assertEqual(stage.deadline_ns, now + 210 * second)
+            self.assertEqual(
+                commands[-3:],
+                [
+                    ("rm", stage_id),
+                    ("container", "exists", stage_id),
+                    ("container", "exists", name),
+                ],
+            )
+            self.assertFalse(self.engine.objects)
+            return preflight._StudioStageRevocation(stage, stage)
+
+        with (
+            patch.object(preflight.time, "monotonic_ns", return_value=now),
+            patch.object(
+                preflight, "_read_studio_stage_revocation", side_effect=receive
+            ) as handoff,
+        ):
+            self.assertEqual(
+                preflight._check_studio_approval(
+                    box, VERSION, deadline_ns=now + 300 * second
+                ),
+                PROOF,
+            )
+        handoff.assert_called_once()
+        create = [args for _, _, args, _ in self.engine.calls if args[0] == "create"]
+        self.assertEqual(len(create), 2)
+        self.assertIn("--network=none", create[1])
+        attach = [
+            limits["timeout"]
+            for _, _, args, limits in self.engine.calls
+            if args[0] == "start"
+        ]
+        self.assertEqual(attach, [210, 100])
+        self.assertFalse(self.engine.objects)
+        self.assertFalse(self.scratch.exists())
+
+    def test_studio_missing_unbound_partial_or_late_receipts_never_create_probe(self):
+        second = 1_000_000_000
+        expires = 60 * second
+        for kind in (
+            "unserved",
+            "kernel-only",
+            "guardian-only",
+            "replay",
+            "late",
+            "channel-lost",
+        ):
+            with self.subTest(receipt=kind):
+                self.scratch.mkdir(exist_ok=True)
+                self.engine.calls.clear()
+
+                def receive(stage):
+                    self.assertEqual(stage.deadline_ns, expires)
+                    if kind == "channel-lost":
+                        raise EOFError("private diagnostic")
+                    kernel, guardian = stage, stage
+                    if kind == "kernel-only":
+                        guardian = None
+                    elif kind == "guardian-only":
+                        kernel = None
+                    elif kind == "replay":
+                        guardian = replace(
+                            stage
+                        )  # Identical fields, different request.
+                    elif kind == "late":
+                        clock.return_value = expires
+                    return preflight._StudioStageRevocation(kernel, guardian)
+
+                wire = (
+                    contextlib.nullcontext()
+                    if kind == "unserved"
+                    else patch.object(
+                        preflight, "_read_studio_stage_revocation", side_effect=receive
+                    )
+                )
+                with (
+                    patch.object(
+                        preflight.time, "monotonic_ns", return_value=10 * second
+                    ) as clock,
+                    wire as handoff,
+                    self.assertRaises(preflight.Refusal) as caught,
+                ):
+                    preflight._check_studio_approval(box, VERSION, deadline_ns=expires)
+                if handoff is not None:
+                    handoff.assert_called_once()
+                error = caught.exception
+                self.assertEqual(error.category, "studio-stage-revocation")
+                self.assertEqual(str(error), "studio-stage-revocation")
+                self.assertFalse(error._timed_out)
+                self.assertIsNone(error.proof)
+                self.assertIsNone(error.exit_code)
+                self.assertEqual(
+                    [args[0] for _, _, args, _ in self.engine.calls].count("create"), 1
+                )
+                self.assertFalse(self.engine.objects)
+                self.assertFalse(self.scratch.exists())
+
+    def test_studio_never_consults_receipt_without_successful_exact_removal(self):
+        for setting, value, category, timed_out, retain in (
+            ("timeout_phase", "stage", "stage", True, False),
+            ("disappear_after_exit", True, "studio-stage-revocation", False, False),
+            ("refuse_remove", True, "cleanup", False, True),
+            ("reuse_removed_name", True, "cleanup", False, True),
+        ):
+            with self.subTest(setting=setting):
+                self.engine.calls.clear()
+                self.engine.objects.clear()
+                scratch = self.scratch.with_name(setting)
+                scratch.mkdir()
+                with (
+                    patch.object(
+                        preflight.tempfile, "mkdtemp", return_value=str(scratch)
+                    ),
+                    patch.object(self.engine, setting, value),
+                    patch.object(preflight, "_read_studio_stage_revocation") as receive,
+                    self.assertRaises(preflight.Refusal) as caught,
+                ):
+                    preflight._check_studio_approval(
+                        box,
+                        VERSION,
+                        deadline_ns=preflight.time.monotonic_ns() + 60_000_000_000,
+                    )
+                receive.assert_not_called()
+                self.assertEqual(caught.exception.category, category)
+                self.assertEqual(caught.exception._timed_out, timed_out)
+                self.assertEqual(scratch.exists(), retain)
+                self.assertEqual(
+                    [args[0] for _, _, args, _ in self.engine.calls].count("create"), 1
+                )
 
     def test_details_use_schema_and_leave_probe_protocol_unchanged(self):
         with self.details() as (reports, unavailable):
