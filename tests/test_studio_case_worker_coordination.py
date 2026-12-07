@@ -9,6 +9,7 @@ import signal
 import socket
 from subprocess import DEVNULL, Popen
 import sys
+import tempfile
 from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
@@ -20,6 +21,7 @@ from tools.studio_installed_fixture.stock_store import StockStoreProof
 _FILE = Path(__file__).resolve()
 _BOOT = workers._read_boot_id()
 _OTHER_BOOT = b"44443322-2211-4400-6600-ddccbbaa9988\n"
+_SNAPSHOT = b'{"closed":"observation bytes"}\n'
 _CASES = ("brave", "firefox", "conversion-decline", "conversion-approve")
 _ACCOUNTS = ((61001, 61001), (61002, 61002))
 _REFUSED = workers.CaseWorkerRefused
@@ -97,6 +99,7 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
         "raw",
         "rights",
         "old-peer-boot",
+        "altered-snapshot",
     }:
         # Deliberately send from below the worker API so the *receiver* has to
         # enforce message boundaries and kernel credentials.
@@ -115,6 +118,8 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
                 packet = packet[:boot_at] + _OTHER_BOOT + packet[boot_at + len(_BOOT) :]
             if mode == "oversize":
                 packet += b"x" * workers._LIMIT
+            if mode == "altered-snapshot":
+                packet += _SNAPSHOT
             if mode == "descendant":
                 pid = os.fork()
                 if pid == 0:
@@ -139,6 +144,8 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
         inputs = replace(inputs, wheel_sha256=_digest("alternate wheel"))
     if mode == "wrong-parent":
         parent_gid += 1
+    if mode == "snapshot":
+        result = replace(result, observation_sha256=sha256(_SNAPSHOT).hexdigest())
     checked_inputs, checked_case = inputs, case
     if mode == "final-native-drift":
         checked_inputs = replace(inputs, native_sha256=_digest("alternate native"))
@@ -167,6 +174,7 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
         operator_original_receipt_sha256=(
             _digest("separate Original gesture") if mode == "operator" else None
         ),
+        snapshot=_SNAPSHOT if mode == "snapshot" else None,
     )
     try:
         with workers._WorkerChannel(
@@ -179,6 +187,39 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
             deadline=deadline,
         ) as channel:
             assert not os.get_inheritable(fd)
+            if mode in ("relay-worker", "relay-runner", "relay-missing"):
+                child_mode = {
+                    "relay-worker": "relay-runner",
+                    "relay-runner": "snapshot",
+                    "relay-missing": "missing",
+                }[mode]
+
+                def child_argv(_case, loan, cutoff):
+                    return [
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        "-B",
+                        "-c",
+                        _PYTHON,
+                        str(_FILE),
+                        *map(str, (loan, name, uid, gid, uid, gid, cutoff, child_mode)),
+                    ]
+
+                with (
+                    workers._fixed_errors(),
+                    workers.DirectCaseChild(child_argv, cwd="/", env={}) as child,
+                ):
+                    nested, data = workers._exchange(
+                        inputs,
+                        case,
+                        _BOOT,
+                        deadline,
+                        child.spawn,
+                        snapshot_required=True,
+                    )
+                channel._forward(inputs, case, nested, data)
+                return 0
             channel._publish(**publish)
             try:
                 channel._publish(**publish)
@@ -219,11 +260,12 @@ class OrderTests(unittest.TestCase):
         with self.assertRaises(_REFUSED):
             batch.complete_receipts()
 
-        def result(inputs, case, boot, deadline, received_spawn):
+        def result(inputs, case, boot, deadline, received_spawn, *, snapshot_required):
             self.assertEqual(inputs, _inputs())
             self.assertEqual(boot, _BOOT)
             self.assertGreater(deadline, monotonic())
             self.assertIs(received_spawn, spawn)
+            self.assertFalse(snapshot_required)
             return _worker_result(case.name)
 
         with patch.object(workers, "_exchange", side_effect=result) as exchange:
@@ -397,6 +439,169 @@ class WorkerProcessTests(unittest.TestCase):
             _digest("separate Original gesture"),
         )
         self.assertEqual(self.processes[-1].returncode, 0)
+
+    def test_live_exchange_requires_the_same_in_packet_snapshot(self):
+        case = _case("brave", self.account)
+        for mode in ("snapshot", "good", "altered-snapshot"):
+
+            def spawn(binding, fd, deadline):
+                return self.spawn(binding, fd, deadline, mode=mode)
+
+            with self.subTest(mode=mode):
+                batch = workers.OrderedCaseWorkers(
+                    _inputs(),
+                    (
+                        case,
+                        _plan()[1],
+                        _case("conversion-decline", self.account),
+                        _plan()[3],
+                    ),
+                    boot=_BOOT,
+                    deadline=monotonic() + 5,
+                )
+                stock = _worker_result("brave").stock
+                if mode == "snapshot":
+                    receipt, snapshot = batch.accept_next(
+                        spawn, snapshot_required=True, expected_stock=stock
+                    )
+                    self.assertEqual(
+                        receipt.observation_sha256, sha256(_SNAPSHOT).hexdigest()
+                    )
+                    self.assertEqual(snapshot, _SNAPSHOT)
+                else:
+                    with self.assertRaises(_REFUSED):
+                        batch.accept_next(
+                            spawn, snapshot_required=True, expected_stock=stock
+                        )
+                self.assertEqual(self.processes[-1].returncode, 0)
+
+    def test_nested_runner_and_exercise_must_each_close_and_reap(self):
+        for mode in ("relay-worker", "relay-missing"):
+
+            def spawn(case, fd, deadline):
+                return self.spawn(case, fd, deadline, mode=mode)
+
+            with self.subTest(mode=mode):
+
+                def exchange():
+                    with workers._fixed_errors():
+                        return workers._exchange(
+                            _inputs(),
+                            _case("brave", self.account),
+                            _BOOT,
+                            monotonic() + 6,
+                            spawn,
+                            snapshot_required=True,
+                        )
+
+                if mode == "relay-worker":
+                    receipt, data = exchange()
+                    self.assertEqual(
+                        receipt.observation_sha256, sha256(data).hexdigest()
+                    )
+                    self.assertEqual(data, _SNAPSHOT)
+                else:
+                    with self.assertRaises(_REFUSED):
+                        exchange()
+                self.assertEqual(self.processes[-1].returncode, 0)
+
+    @unittest.skipUnless(os.getuid() == 0, "offline privileged supervisor process")
+    def test_exact_worker_executable_refuses_a_changed_runner_pin(self):
+        case = _case("brave", self.account)
+        result = _worker_result("brave")
+        inputs = tuple(
+            getattr(_inputs(), field.name) for field in fields(workers.BatchInputs)
+        )
+        runner_code = f"""
+def _workspace_only_v2_child(coordination, role, fd, argv):
+    assert role == "worker"
+    inputs = coordination.BatchInputs(*{inputs!r})
+    case = coordination.CaseBinding(*{(case.name, case.uid, case.gid, case.admission_sha256, case.launcher_sha256)!r})
+    boot = {_BOOT!r}
+    stock = coordination._StockIdentity(boot, {result.stock.directories!r})
+    result = coordination._Observation(
+        {sha256(_SNAPSHOT).hexdigest()!r}, {result.store_sha256!r},
+        {result.podman_version!r}, 0, 0, False, stock,
+    )
+    with coordination._WorkerChannel(
+        fd, inputs, case, boot, supervisor_uid={os.getuid()}, supervisor_gid={os.getgid()},
+        deadline=float(argv[0]), already_cloexec=True,
+    ) as channel:
+        channel._forward(inputs, case, result, {_SNAPSHOT!r})
+    return 0
+""".encode()
+        credentials = {"user": case.uid, "group": case.gid, "extra_groups": ()}
+        with tempfile.TemporaryDirectory(
+            dir="/tmp", prefix="studio-worker-exec-"
+        ) as scratch:
+            root = Path(scratch)
+            root.chmod(0o755)
+            runner_path = root / "runner.py"
+            runner_path.write_bytes(runner_code)
+            runner_path.chmod(0o444)
+            for correct in (True, False):
+                with self.subTest(correct=correct):
+                    pin = sha256(runner_code).hexdigest() if correct else "0" * 64
+
+                    def argv(_case, fd, cutoff):
+                        return [
+                            sys.executable,
+                            "-I",
+                            "-S",
+                            "-B",
+                            workers.__file__,
+                            str(fd),
+                            runner_path,
+                            pin,
+                            str(cutoff),
+                        ]
+
+                    with workers.DirectCaseChild(
+                        argv,
+                        cwd="/",
+                        env={},
+                        credentials=credentials,
+                    ) as child:
+
+                        def exchange():
+                            return workers._exchange(
+                                _inputs(),
+                                case,
+                                _BOOT,
+                                monotonic() + 5,
+                                child.spawn,
+                                snapshot_required=True,
+                            )
+
+                        if correct:
+                            self.assertEqual(exchange()[1], _SNAPSHOT)
+                        else:
+                            with self.assertRaises(_REFUSED):
+                                exchange()
+                    self.assertEqual(child._child.returncode, 0 if correct else 1)
+
+    def test_managed_timeout_interrupts_and_reaps_the_exact_child(self):
+        case = _case("brave", self.account)
+        credentials = (
+            {"user": case.uid, "group": case.gid, "extra_groups": ()}
+            if os.getuid() == 0
+            else None
+        )
+
+        def argv(_case, _fd, _deadline):
+            return [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                "import signal; signal.pause()",
+            ]
+
+        child = workers.DirectCaseChild(argv, cwd="/", env={}, credentials=credentials)
+        with self.assertRaisesRegex(_REFUSED, "case-worker-timeout"), child:
+            workers._exchange(_inputs(), case, _BOOT, monotonic() + 0.25, child.spawn)
+        self.assertEqual(child._child.returncode, -signal.SIGINT)
 
     def test_refuses_missing_extra_replayed_unbound_or_incomplete_result(self):
         for mode in (
