@@ -87,7 +87,7 @@ with listener, listener.accept()[0] as stream:
         assert payload["cwd"] == "/fixture/project"
         assert payload["command"] == "/usr/bin/bash"
         assert payload["args"] == ["--noprofile", "--norc", "-i"]
-        assert payload["env"] == {}
+        assert payload["env"] == {"INPUTRC": "/etc/inputrc"}
         print("posted", flush=True)
         if mode in ("create", "create-surplus"):
             payload = json.dumps({"data": {

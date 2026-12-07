@@ -29,6 +29,7 @@ _MAX_BODY = 8192
 _PTY_ROUTE = re.compile(r"/api/experimental/persistent-pty/pty[A-Za-z0-9_-]{1,200}")
 _BASH = "/usr/bin/bash"
 _BASH_ARGS = ("--noprofile", "--norc", "-i")
+_BASH_INPUTRC = "/etc/inputrc"
 
 
 class TerminalPeerError(ValueError):
@@ -289,7 +290,7 @@ class _OriginalTerminalPeer:
                     "args": _BASH_ARGS,
                     "cwd": cwd,
                     "title": "Terminal",
-                    "env": {},
+                    "env": {"INPUTRC": _BASH_INPUTRC},
                     "size": {"cols": 80, "rows": 24},
                 }
             else:
