@@ -1,13 +1,14 @@
-"""Offline evidence reader for the stock Debian amd64 Studio Terminal profile.
+"""Readbacks for the stock Studio Terminal profile and placed tasks.
 
 The reviewed crun 1.21-1 saves the OCI config and the raw sock_filter array
 it uses for init/exec in its per-container state directory. A filter count,
 an OCI profile alone, or a file chosen by the workspace cannot establish
-the installed policy. This module neither locates the runtime state nor
-installs a filter or authorizes a launch.
+the installed policy. The parked OCI loader owns installation; these
+local readbacks neither install restrictions nor authorize a launch.
 """
 
 from contextlib import ExitStack
+import ctypes
 from hashlib import sha256
 import json
 import os
@@ -17,8 +18,10 @@ from struct import Struct
 
 if __package__:
     from . import web_studio_guest_prepared_profile as prepared
+    from .web_studio_guest_terminal_sibling import _LocalSibling
 else:
     import web_studio_guest_prepared_profile as prepared
+    from web_studio_guest_terminal_sibling import _LocalSibling
 
 
 _MAX_CONFIG_BYTES = 256 * 1024
@@ -29,6 +32,8 @@ _RETURN = 0x06  # Both the BPF_RET class and the BPF_RET | BPF_K opcode.
 _ERRNO_ENOSYS, _ALLOW = 0x00050026, 0x7FFF0000
 _STOCK_RETURNS = frozenset((0, 0x00050001, 0x00050016, _ERRNO_ENOSYS, _ALLOW))
 _CAP_FIELDS = (b"CapInh", b"CapPrm", b"CapEff", b"CapBnd", b"CapAmb")
+_PR_GET_DUMPABLE = 3
+_TASK_DIRECTORY = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 
 
 class TerminalOCIError(ValueError):
@@ -212,30 +217,83 @@ def read_original_seccomp(directory, *, profile_sha256, filter_sha256):
         raise TerminalOCIError() from None
 
 
+def _status_fields(status, names):
+    _require(
+        type(status) is bytes and 0 < len(status) <= 8192 and status.endswith(b"\n")
+    )
+    observed = {}
+    for line in status.split(b"\n"):
+        key, _, value = line.partition(b":")
+        if key in names:
+            _require(key not in observed)
+            observed[key] = value.strip(b" \t")
+    return observed
+
+
+def _read_status(task):
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open("status", flags, dir_fd=task), "rb") as stream:
+        return stream.read(8193)
+
+
+def _read_lsm_context(task):
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open("attr/current", flags, dir_fd=task), "rb") as stream:
+        raw = stream.read(513)
+    _require(0 < len(raw) <= 512)
+    # The supported primary LSM reports one ASCII label with at most one
+    # kernel terminator. Availability and label drift must be explicit.
+    _require(re.fullmatch(rb"[ -~]+[\n\0]?", raw) is not None)
+    return raw
+
+
+def _verify_restrictions(status, inherited_filters, *, parked):
+    _require(type(inherited_filters) is int and 0 <= inherited_filters < 4096)
+    expected = {
+        b"NoNewPrivs": b"1",
+        b"Seccomp": b"2",
+        b"Seccomp_filters": str(inherited_filters + 1).encode("ascii"),
+        **dict.fromkeys(_CAP_FIELDS, b"0000000000000000"),
+    }
+    if parked:
+        expected[b"Threads"] = b"1"
+    _require(_status_fields(status, expected) == expected)
+
+
+def _dumpable():
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = (ctypes.c_int, *(ctypes.c_ulong,) * 4)
+    return prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0)
+
+
 def verify_parked_status(status, *, inherited_filters):
     """Check pinned kernel status after a single trusted filter installation.
 
     The filter count corroborates installation, and does not identify the
     program or show which filters were inherited.
     """
-    _require(
-        type(status) is bytes
-        and 0 < len(status) <= 8192
-        and status.endswith(b"\n")
-        and type(inherited_filters) is int
-        and 0 <= inherited_filters < 4096
-    )
-    expected = {
-        b"Threads": b"1",
-        b"NoNewPrivs": b"1",
-        b"Seccomp": b"2",
-        b"Seccomp_filters": str(inherited_filters + 1).encode("ascii"),
-        **dict.fromkeys(_CAP_FIELDS, b"0000000000000000"),
-    }
-    observed = {}
-    for line in status.split(b"\n"):
-        key, _, value = line.partition(b":")
-        if key in expected:
-            _require(key not in observed)
-            observed[key] = value.strip(b" \t")
-    _require(observed == expected)
+    _verify_restrictions(status, inherited_filters, parked=True)
+
+
+def verify_placed_restrictions(sibling, original_label, *children, deadline):
+    """Corroborate a confirmed single-filter install in the local PID view."""
+    try:
+        _require(
+            type(sibling) is _LocalSibling
+            and type(original_label) is bytes
+            and sibling.census(*children, deadline=deadline) is sibling
+            and _dumpable() == 0
+        )
+        verify_parked_status(_read_status(sibling._task), inherited_filters=0)
+        _require(_read_lsm_context(sibling._task) == original_label)
+        with ExitStack() as tasks:
+            for child in children:
+                prepared._budget(deadline)
+                fd = os.open(str(child), _TASK_DIRECTORY, dir_fd=sibling._proc)
+                tasks.callback(os.close, fd)
+                _require(prepared._mount(fd) == prepared._mount(sibling._proc))
+                _verify_restrictions(_read_status(fd), 0, parked=False)
+                _require(_read_lsm_context(fd) == original_label)
+        _require(sibling.census(*children, deadline=deadline) is sibling)
+    except (OSError, ValueError, OverflowError):
+        raise TerminalOCIError() from None

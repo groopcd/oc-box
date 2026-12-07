@@ -84,7 +84,7 @@ with listener, listener.accept()[0] as stream:
     if mode == "ambiguous":
         head.append(head[-1])
     stream.sendall(b"\r\n".join(head) + b"\r\n\r\n" + body)
-    if mode.startswith("create"):
+    if mode.startswith("create") and mode != "create-blocked":
         method, payload = request(stream)
         assert method == b"POST /api/experimental/session/sesFixture/terminal HTTP/1.1"
         assert payload["cwd"] == "/fixture/project"
@@ -362,3 +362,26 @@ class TerminalPeerTests(unittest.TestCase):
                 self.assertEqual(self._line(child), b"posted\n")
                 self.assertEqual(self._line(child), b"eof\n")
                 self.assertEqual(child.wait(timeout=3), 0)
+
+    def test_loss_of_protection_after_authentication_sends_no_post(self):
+        route = "/api/experimental/session/sesFixture/terminal"
+        with (
+            self._child(_SERVICE, ("create-blocked", _AUTH.hex())) as child,
+            self._peer(child, int(self._line(child))) as peer,
+        ):
+            checks = []
+
+            def lost(_deadline):
+                self.assertEqual(self._line(child), b"authenticated\n")
+                checks.append(True)
+                raise terminal.TerminalPeerError()
+
+            request = peer.first_terminal_requests(
+                "sesFixture", "/fixture/project", before_dispatch=lost
+            )
+            for _ in range(2):
+                with self.assertRaises(terminal.TerminalPeerError):
+                    request("POST", route, deadline=monotonic() + 3)
+            self.assertEqual(checks, [True])
+            self.assertEqual(self._line(child), b"eof\n")
+            self.assertEqual(child.wait(timeout=3), 0)

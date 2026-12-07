@@ -240,7 +240,7 @@ class _OriginalTerminalPeer:
             finally:
                 self._borrowing = False
 
-    def first_terminal_requests(self, root, cwd):
+    def first_terminal_requests(self, root, cwd, *, before_dispatch=None):
         """Use only same-connection authentication for the fixed CREATE lane.
 
         The caller must first establish continuous creator exclusion. This
@@ -259,6 +259,7 @@ class _OriginalTerminalPeer:
             self._live
             and self._caller == (os.getpid(), current_thread())
             and not self._creation_lane_taken
+            and (before_dispatch is None or callable(before_dispatch))
         )
         self._creation_lane_taken = True
         session = f"/api/session/{root}"
@@ -304,7 +305,17 @@ class _OriginalTerminalPeer:
                     and (path in reads or (created is not None and path == created))
                 )
                 data = None
-            result = self._request(method, path, data, deadline, max_body)
+            if method == "POST" and before_dispatch is not None:
+                result = self._request(
+                    method,
+                    path,
+                    data,
+                    deadline,
+                    max_body,
+                    before_dispatch=before_dispatch,
+                )
+            else:
+                result = self._request(method, path, data, deadline, max_body)
             if method == "POST":
                 row = result.get("data")
                 _require(
@@ -409,7 +420,7 @@ class _OriginalTerminalPeer:
                 _transport=(request, upgrade),
             )
 
-    def _request(self, method, path, data, deadline, limit):
+    def _request(self, method, path, data, deadline, limit, *, before_dispatch=None):
         try:
             body = (
                 None
@@ -437,6 +448,8 @@ class _OriginalTerminalPeer:
                         + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
                         + body
                     )
+                if before_dispatch is not None:
+                    before_dispatch(deadline)
                 stream.settimeout(_budget(deadline))
                 stream.sendall(packet)
                 value = _http_json(stream, deadline, limit)
