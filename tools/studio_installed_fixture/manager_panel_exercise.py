@@ -1,0 +1,372 @@
+"""One bounded visit to the retained installed Studio manager's read views.
+
+Enter after the approved panels and the paired Original OpenCode root are
+shown. The ordered caller prepares each point on the private desktop; only
+the existing closed Xorg panel roles dispatch. AX observes initial views,
+not network traffic, a session catalog, an archive result or native PTY state.
+"""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from time import monotonic, sleep
+
+from oc_box.web_manager_terminal_view import valid_viewport_size
+
+from . import foreground_clicks, stock_terminal_window as terminal, stock_window as ax
+from .manager_panel_navigation import Panel
+from .send_coordination import HeldSendChild
+from .x11_delivery import Target
+from .xorg_click_trace import RoutedClick
+
+
+_CATEGORY = "installed-stock-manager-panel-unverified"
+_PANEL_SETTLE_SECONDS = 8
+_ORDER = (Panel.SESSIONS, Panel.LOGS, Panel.STORAGE, Panel.TERMINALS)
+_READ_MOUNT = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-status"))
+_TERMINAL_MOUNT = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-terminal"))
+_STATUS = ("p", "status bar")
+_BUTTON = ("button", "push button")
+_READY = (ax._ENABLED, ax._SENSITIVE)
+_READ_BUTTONS = {
+    Panel.STATUS: ("Refresh status",),
+    Panel.SESSIONS: ("Refresh sessions",),
+    Panel.LOGS: ("Refresh logs", "Follow logs"),
+    Panel.STORAGE: ("Refresh storage", "Measure usage"),
+}
+_LOCAL_CLIENT = (
+    "The host spawned a local terminal client. Native readiness and controller "
+    "ownership are not verified."
+)
+
+
+def _require(ok):
+    ax._require(ok, _CATEGORY)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ManagerPanelPlan:
+    """The four reviewed Xorg root points, in the order in `_ORDER`."""
+
+    points: tuple[tuple[int, int], ...]
+
+    def __post_init__(self):
+        _require(
+            type(self.points) is tuple
+            and len(self.points) == len(_ORDER)
+            and all(
+                type(point) is tuple
+                and len(point) == 2
+                and all(type(value) is int and 0 <= value <= 32767 for value in point)
+                for point in self.points
+            )
+        )
+
+    def actions(self):
+        """Exact (broker role, root point) suffix for the ordered caller."""
+        return tuple(
+            (panel.value[0], point)
+            for panel, point in zip(_ORDER, self.points, strict=True)
+        )
+
+
+def _nodes(tree, parent, tag_role, css_class=None):
+    tag, role = tag_role
+    roles = (role,) if type(role) is str else role
+    markup = {"tag": tag}
+    if css_class is not None:
+        markup["class"] = css_class
+    return tuple(
+        node
+        for node, kind in tree.children(parent)
+        if kind in roles
+        and tree.read.markup(node) == markup
+        and ax._shown(tree.read, node)
+    )
+
+
+def _one(nodes):
+    _require(len(nodes) == 1)
+    return nodes[0]
+
+
+def _button(tree, toolbar, label, *, css_class="workspace-action", enabled=True):
+    read = tree.read
+    node = _one(
+        tuple(
+            node
+            for node in _nodes(tree, toolbar, _BUTTON, css_class)
+            if read.name(node) == label
+        )
+    )
+    states = tuple(ax._has(read.state(node), bit) for bit in _READY)
+    _require(states == (enabled, enabled))
+    return node
+
+
+def _notice(tree, card, expected, *, status=True):
+    tag_role = _STATUS if status else ("p", "paragraph")
+    paths = []
+    for node in _nodes(tree, card, tag_role):
+        children = tree.children(node)
+        if not children:
+            continue  # Empty status regions may or may not be exposed.
+        path, digest = tree.body((node,), expected)
+        if digest is not None:
+            paths.append(path)
+    return _one(paths)
+
+
+@contextmanager
+def bind_docked_resize(witness, *, native_origin, root, columns, rows):
+    """Read the same dock before/after its separately authorized first resize.
+
+    Use after `observe_dock` and before pop-out. This is the panel's local
+    resize-and-viewport readback only. The caller still requires an admitted
+    action and the exact native PTY/attachment and size evidence separately.
+    """
+    _require(
+        type(witness) is terminal._TerminalWindow
+        and valid_viewport_size(columns, rows)
+        and witness._browser._binding is witness._tab
+    )
+    binding = witness._binding
+    original = ax._original_session_url(binding._url, native_origin, root)
+    _require(original is not None)
+    expected = (
+        f"Local resize and viewport confirmed at {columns} columns and {rows} rows; "
+        "native size was not verified."
+    )
+
+    def sample(resized):
+        with binding._observation(deadline=witness._deadline) as read:
+            document = witness._anchors.document
+            tree = ax._TurnTree(read, document)
+            view = ax._studio_view_path(tree, document, original)
+            panel, controls = terminal._manager_panel(read, document, phase="dock")
+            _require(
+                panel == witness._panel and witness._browser._binding is witness._tab
+            )
+            card = panel[-1]
+            written = tuple(
+                node for node in _nodes(tree, card, _STATUS) if tree.children(node)
+            )
+            client = _notice(tree, card, _LOCAL_CLIENT)
+            if resized:
+                update = _notice(tree, card, expected)
+                _require(written == (client[0], update[0]))
+            else:
+                _require(written == (client[0],))
+                update = None
+            return (view, panel, client), (controls, update)
+
+    try:
+        prior, _ = witness._settled(("dock",), lambda: sample(False))
+        yield
+        after, _ = witness._settled(("dock",), lambda: sample(True))
+        _require(prior == after)
+    except BaseException:
+        witness._phase = "closed"
+        raise
+
+
+def _initial_panel(tree, main, allowed):
+    read = tree.read
+    mounts = (
+        (tree.locate(main, _READ_MOUNT), False),
+        (tree.locate(main, _TERMINAL_MOUNT), True),
+    )
+    mount, is_terminal = _one(
+        tuple(
+            (node, kind)
+            for node, kind in mounts
+            if node is not None and ax._shown(read, node)
+        )
+    )
+    if is_terminal:
+        _require(Panel.TERMINALS in allowed)
+        panel = Panel.TERMINALS
+        card = _one(
+            _nodes(tree, mount, ("section", ax._STRUCTURE), "workspace-manager-card")
+        )
+        heading = _one(_nodes(tree, card, ("h3", "heading")))
+        _require(read.name(heading) == "Existing session terminal")
+    else:
+        root = tree.path(mount, (ax.MarkupStep("section", ax._STRUCTURE),))[-1]
+        card = _one(
+            _nodes(tree, root, ("div", ax._STRUCTURE), "workspace-manager-card")
+        )
+        # The unnamed header can be flattened by the stock AX exporter.
+        header = tree.locate(
+            root,
+            ax.MarkupStep(
+                "header", ax._STRUCTURE, ("class", "workspace-manager-view-head")
+            ),
+        )
+        _require(header is None or ax._shown(read, header))
+        heading = _one(
+            _nodes(tree, root if header is None else header, ("h2", "heading"))
+        )
+        caption = read.name(heading)
+        panel = _one(
+            tuple(
+                choice
+                for choice in allowed
+                if choice in _READ_BUTTONS and choice.value[1] == caption
+            )
+        )
+    toolbar = _one(
+        _nodes(tree, card, ("div", ax._STRUCTURE), "workspace-manager-toolbar")
+    )
+    if is_terminal:
+        controls = (
+            _button(tree, toolbar, "Request terminal attachment"),
+            _button(
+                tree,
+                toolbar,
+                "Open in new window",
+                css_class="workspace-manager-terminal-popout",
+                enabled=False,
+            ),
+        )
+        for css_class in (
+            "workspace-manager-terminal-dock",
+            "workspace-manager-terminal-input",
+        ):
+            surface = tree.locate(
+                card, ax.MarkupStep("div", ax._STRUCTURE, ("class", css_class))
+            )
+            _require(surface is None or not ax._shown(read, surface))
+        notice = _notice(tree, card, "No terminal attachment requested.")
+    else:
+        controls = tuple(
+            _button(tree, toolbar, label) for label in _READ_BUTTONS[panel]
+        )
+        notice = _notice(tree, card, "No snapshot requested.")
+        if panel is Panel.LOGS:
+            notice += _notice(tree, card, "Follow is off.")
+        if panel is Panel.STORAGE:
+            notice += _notice(
+                tree,
+                card,
+                "Refresh reads inventory without a size scan. Measure usage separately to check available sizes.",
+                status=False,
+            )
+    return panel, (mount, card, heading, controls, notice)
+
+
+class _PanelVisits:
+    def __init__(self, terminal_window, clicks, held, plan, window, original):
+        self._terminal = terminal_window
+        self._clicks, self._held, self._window = clicks, held, window
+        self._original = original
+        self._actions = plan.actions()
+        self._step = 0
+        self._spent = False
+        self._panel = Panel.STATUS
+        self._baseline = self._settled(self._panel, terminal_window._deadline)
+
+    def _live(self):
+        self._held._live()
+        _require(
+            self._clicks._foreground.process is self._held._process
+            and self._clicks._browser is self._terminal._browser
+            and self._clicks._tab is self._terminal._tab
+            and self._clicks._browser._binding is self._clicks._tab
+        )
+
+    def _sample(self, allowed, deadline):
+        window = self._terminal
+        window._current()
+        self._live()
+        with window._binding._observation(deadline=deadline) as read:
+            document = window._anchors.document
+            tree = ax._TurnTree(read, document)
+            root = ax._studio_view_path(tree, document, self._original)
+            panel, observed = _initial_panel(tree, root[1], allowed)
+        self._live()
+        window._current()
+        return panel, root, observed
+
+    def _settled(self, panel, deadline):
+        return self._terminal._settled(
+            ("original",), lambda: self._sample((panel,), deadline)
+        )
+
+    def _finish_visit(self, panel, deadline):
+        deadline = min(deadline, monotonic() + _PANEL_SETTLE_SECONDS)
+        prior, root, previous = self._baseline
+        while monotonic() < deadline:
+            arrived, now_root, observed = self._sample((prior, panel), deadline)
+            _require(now_root == root)
+            if arrived is panel:
+                _require(
+                    observed[1] != previous[1]
+                    and ((observed[0] != previous[0]) == (panel is Panel.TERMINALS))
+                    and self._settled(panel, deadline) == (arrived, now_root, observed)
+                )
+                return arrived, now_root, observed
+            # An already-delivered click can precede JS rendering, but only the
+            # exact untouched prior view may remain while awaiting the new one.
+            _require(observed == previous)
+            sleep(min(0.025, max(0, deadline - monotonic())))
+        raise ax.WindowUnverified(_CATEGORY)
+
+    def open_next(self, role, *, deadline):
+        """Spend the next prepared role once; return only its exact panel enum."""
+        _require(not self._spent)
+        self._spent = True
+        _require(
+            self._step < len(self._actions)
+            and type(role) is str
+            and role == self._actions[self._step][0]
+            and type(deadline) in (int, float)
+            and monotonic() < deadline <= self._terminal._deadline
+        )
+        _, point = self._actions[self._step]
+        panel = _ORDER[self._step]
+        _require(self._settled(self._panel, deadline) == self._baseline)
+        routed = self._clicks.click(role, point, deadline=deadline)
+        _require(
+            type(routed) is RoutedClick
+            and type(routed.target) is Target
+            and (routed.target.pid, routed.target.window)
+            == (self._terminal._tab._child.pid, self._window)
+            and (routed.target.root_x, routed.target.root_y) == point
+        )
+        self._baseline, self._panel = self._finish_visit(panel, deadline), panel
+        self._step += 1
+        self._spent = self._step == len(self._actions)
+        return panel
+
+
+@contextmanager
+def bind_manager_panels(clicks, held, plan, *, window, deadline):
+    """Use the paired primary stock tab while the Original native root is visible.
+
+    Supply the same `ForegroundClicks`, `HeldSendChild` and XID used for the
+    paired turn checks. The whole suffix has the existing Terminal window
+    witness's 90-second bound. This does not request any in-panel operation.
+    """
+    _require(
+        type(clicks) is foreground_clicks.ForegroundClicks
+        and type(held) is HeldSendChild
+        and clicks._foreground.process is held._process
+        and type(plan) is ManagerPanelPlan
+        and type(window) is int
+        and 3 < window <= 0x1FFFFFFF
+        and type(deadline) in (int, float)
+        and 0 < deadline - monotonic() <= terminal._MAX_SECONDS
+    )
+    browser, tab = clicks._browser, clicks._tab
+    with terminal.bind_terminal_window(
+        browser, tab, native_origin=clicks._origin, root=clicks._root, deadline=deadline
+    ) as witness:
+        original = ax._original_session_url(
+            witness._binding._url, clicks._origin, clicks._root
+        )
+        visits = _PanelVisits(witness, clicks, held, plan, window, original)
+        try:
+            yield visits
+            _require(visits._step == len(_ORDER))
+        finally:
+            visits._spent = True
