@@ -345,6 +345,19 @@ class NativeSendReview:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class TerminalIntent:
+    """The host's one reviewed root for Terminal, with no spawn authority."""
+
+    root: str
+
+    def __post_init__(self):
+        _require(
+            type(self.root) is str
+            and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", self.root)
+        )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class PreparedScope:
     run: tuple[str, str, str, str]
     seal: bytes
@@ -352,6 +365,7 @@ class PreparedScope:
     home: str
     evidence: PreparedEvidence
     native_send_review: NativeSendReview | None = None
+    terminal_intent: TerminalIntent | None = None
 
 
 class _Pins:
@@ -579,6 +593,9 @@ def _adopt_pins(authority, scope, *, deadline, verify_location=False):
             with ExitStack() as location:
                 if verify_location:
                     before, _ = _canonical_location(location, held, deadline)
+                # Review does not seal guest startup inputs or exclude
+                # competing creators. It cannot authorize this spawn.
+                _require(scope.terminal_intent is None)
                 _require(authority.before_spawn(deadline=deadline))
                 held.check(deadline)
                 _exclusive_resident()

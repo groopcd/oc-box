@@ -1,12 +1,14 @@
 """Fixed internal prepared exec; no installed launcher or peer-loss waiver."""
 
 from contextlib import contextmanager, ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import hashlib
 import os
 import re
 import select
+import termios
+from threading import current_thread, main_thread
 from time import monotonic
 
 if __package__:
@@ -35,9 +37,9 @@ else:
     from web_guest_worker_drain import _PendingTerminal
 
 
-_PAYLOAD_SHA256 = "ae2e5c6eef6bd5583d45f40c3ae300a0ff2540a6d8d63481e5bbb3203889e150"
+_PAYLOAD_SHA256 = "249a56da009d1231b60979f0c57bc71493826e461c3204dd43d3bf31a1f895a5"
 _FIXTURE_PAYLOAD_SHA256 = (
-    "0484466859f2b012ff33fbdd6b31e6fb42b267c798bfec2cefc5901feee16931"
+    "9e1b7eb57f7482f75fde9eb85c47392d1b2c00f87f0c3ded0d7930aea4696b8e"
 )
 _PACKED_LOADER = """\
 def _prepared_code():
@@ -294,13 +296,99 @@ def _pack_payload(payload, *, fixture):
     return loader
 
 
+def _review_terminal_intent(held, selected_root, *, deadline):
+    """Review once on the original unserved workspace, before arming exec."""
+    if __package__:
+        from . import studio_init_offer
+        from .web_studio_guest_resident_producer import _PreparedWorkspace
+    else:
+        import studio_init_offer
+        from web_studio_guest_resident_producer import _PreparedWorkspace
+
+    if type(held) is not _PreparedWorkspace or current_thread() is not main_thread():
+        return None
+    producer, scope = held._owner, held._scope
+    plan = producer._plan
+    owner, run = producer._owner, plan.target
+
+    def cancelled():
+        return (
+            producer._plan is not plan
+            or producer._owner is not owner
+            or held._scope is not scope
+            or producer._attempted
+            or producer._run is not None
+            or producer._child is not None
+            or producer._managed_gateway is not None
+            or held._provider_review is not None
+            or vars(owner).get(_FIXTURE_SCOPE) is not None
+            or not held._current
+            or not producer._foreground()
+            or not workspace_control.unchanged(producer._path, producer._baseline)
+        )
+
+    try:
+        _require(
+            producer._foreground()
+            and producer._prepared_requested
+            and not getattr(owner, "_terminal_review_attempted", False)
+        )
+        # Spend even on refusal or loss of the controlling TTY. Build may
+        # never fall through to ordinary startup on this prepared owner.
+        owner._terminal_review_attempted = True
+        _require(
+            not cancelled()
+            and scope.run
+            == (run.workspace_id, run.container_id, run.started_at, run.generation)
+            and scope.seal == plan.seal
+            and scope.cwd == plan.workdir
+            and plan.native_send_review is None
+            and scope.native_send_review is None
+            and scope.terminal_intent is None
+        )
+        profile._budget(deadline)
+        intent = profile.TerminalIntent(selected_root)
+        _require(held.current(deadline) is scope and not cancelled())
+        with studio_init_offer.terminal() as terminal:
+            if terminal is None:
+                return None
+            answer = studio_init_offer._ask(
+                terminal,
+                "\nStudio Terminal review for this launch only.\n"
+                f"Workspace: {scope.run[0]}\n"
+                f"Project: {producer._proof.data['project']!a}\n"
+                f"Root session: {intent.root}\n"
+                "Enter alone declines this attempt.\n"
+                "Type CREATE TERMINAL to record approval for this one attempt: ",
+                deadline=deadline,
+                cancelled=cancelled,
+            )
+            terminal.discard_typeahead()
+            if answer not in (b"CREATE TERMINAL\n", b"CREATE TERMINAL\r\n"):
+                return None
+            _require(held.current(deadline) is scope and not cancelled())
+            terminal.check()
+            profile._budget(deadline)
+        reviewed = replace(scope, terminal_intent=intent)
+        frame = prepared_wire.encode(reviewed)
+        _require(prepared_wire.decode(frame, plan.seal) == reviewed and not cancelled())
+        profile._budget(deadline)
+        return reviewed
+    except (OSError, EOFError, ValueError, termios.error):
+        return None
+
+
 def build(held, *, deadline):
-    scope = held.current(deadline)
+    # No installed carrier route until the original guest's creator
+    # exclusion is established before native startup and held through bind.
     owner = held._owner
+    _require(not getattr(owner._owner, "_terminal_review_attempted", False))
+    scope = held.current(deadline)
     plan = owner._plan
     _require(
         plan.native_binary == resident.NATIVE
         and scope.native_send_review is plan.native_send_review
+        and scope.terminal_intent is None
     )
     frame = prepared_wire.encode(scope)
     _require(prepared_wire.decode(frame, plan.seal) == scope)
@@ -456,7 +544,11 @@ class Custody(host.ResidentExecCustody):
     def _grant(self, sequence, phase, ticket, deadline):
         if sequence != 2 or ticket is not None:
             return super()._grant(sequence, phase, ticket, deadline)
-        _require(self._delivered and self._sequence == 1)
+        _require(
+            self._delivered
+            and self._sequence == 1
+            and not self._frame.startswith(prepared_wire.TERMINAL_INTENT)
+        )
         # This is the only grant on which the fixed guest may spawn native.
         # Re-prove the source, then let custody recheck arm and stop intent
         # before the write, all under the same short ordinary admission.

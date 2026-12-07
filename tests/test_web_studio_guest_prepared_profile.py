@@ -26,7 +26,7 @@ import unittest
 from unittest.mock import Mock, patch
 import zlib
 
-from oc_box import history_recovery, oc_box as box
+from oc_box import history_recovery, oc_box as box, studio_init_offer
 from oc_box import web_guest_duplex_exec as exec_bridge
 from oc_box import web_guest_worker_drain as workers
 from oc_box import web_manager_foreground as foreground
@@ -234,7 +234,11 @@ class PreparedCarrierPackingTests(unittest.TestCase):
                         prepared_carrier._FIXTURE_SCOPE,
                         prepared_carrier._FixtureStartup(None, None, None),
                     )
-                scope = SimpleNamespace(cwd="/fixture/project", native_send_review=None)
+                scope = SimpleNamespace(
+                    cwd="/fixture/project",
+                    native_send_review=None,
+                    terminal_intent=None,
+                )
                 owner = SimpleNamespace(
                     _owner=original,
                     _plan=SimpleNamespace(
@@ -649,6 +653,226 @@ class PreparedProfileTests(unittest.TestCase):
             self.assertIs(
                 fence.lookup(self.path, self.data["id"]).status, fence.Status.ABSENT
             )
+
+    def test_terminal_review_is_one_unserved_attempt_bound_to_the_original_scope(self):
+        for case in (
+            "approved",
+            "declined",
+            "extra-input",
+            "no-tty",
+            "eof",
+            "expired",
+            "stop-intent",
+            "generation-changed",
+            "scope-replaced",
+            "send-review",
+        ):
+            with self.subTest(case=case), ExitStack() as stack:
+                state, _, _, proof = self.profile_fixture(stack)
+                deadline = monotonic() + 5
+                if case == "send-review":
+                    state._plan = replace(
+                        state._plan,
+                        native_send_review=prepared.NativeSendReview(
+                            _CHAT_ROOT, "fixture", "model"
+                        ),
+                    )
+                held = stack.enter_context(state.prepare_workspace(deadline=deadline))
+                original = held.current(deadline)
+                terminal = Mock()
+                open_terminal = stack.enter_context(
+                    patch.object(
+                        studio_init_offer,
+                        "terminal",
+                        return_value=nullcontext(
+                            None if case == "no-tty" else terminal
+                        ),
+                    )
+                )
+                allocate = stack.enter_context(patch.object(ports, "DualReservations"))
+                popen = stack.enter_context(patch.object(subprocess, "Popen"))
+
+                def answer(*, deadline, cancelled):
+                    self.assertFalse(cancelled())
+                    if case == "declined":
+                        return b"\n"
+                    if case == "extra-input":
+                        return b"CREATE TERMINAL extra\n"
+                    if case == "eof":
+                        raise EOFError()
+                    if case == "expired":
+                        stack.enter_context(
+                            patch.object(prepared, "monotonic", return_value=deadline)
+                        )
+                    if case == "stop-intent":
+                        prepared_carrier.workspace_control.request_stop(self.path)
+                        self.assertTrue(cancelled())
+                    if case == "generation-changed":
+                        state._plan = replace(
+                            state._plan,
+                            target=replace(state._plan.target, generation="f" * 32),
+                        )
+                        self.assertTrue(cancelled())
+                    if case == "scope-replaced":
+                        held._scope = replace(original)
+                        self.assertTrue(cancelled())
+                    return b"CREATE TERMINAL\n"
+
+                terminal.line.side_effect = answer
+                handoff = prepared_carrier._review_terminal_intent(
+                    held, _CHAT_ROOT, deadline=deadline
+                )
+                if case == "approved":
+                    self.assertIs(type(handoff), prepared.PreparedScope)
+                    self.assertEqual(
+                        handoff.terminal_intent, prepared.TerminalIntent(_CHAT_ROOT)
+                    )
+                    self.assertIsNone(handoff.native_send_review)
+                    self.assertEqual(
+                        handoff.run,
+                        (self.data["id"], _CONTAINER, proof._run[1], proof._generation),
+                    )
+                    self.assertIs(handoff.evidence, original.evidence)
+                    self.assertIsNone(original.terminal_intent)
+                else:
+                    self.assertIsNone(handoff)
+                self.assertIsNone(
+                    prepared_carrier._review_terminal_intent(
+                        held, "ses_different_root", deadline=deadline
+                    )
+                )
+                if case == "send-review":
+                    open_terminal.assert_not_called()
+                else:
+                    open_terminal.assert_called_once_with()
+                if case in ("send-review", "no-tty"):
+                    terminal.line.assert_not_called()
+                else:
+                    terminal.line.assert_called_once()
+                    terminal.write.assert_called_once()
+                    prompt = terminal.write.call_args.args[0]
+                    self.assertIn(f"Workspace: {self.data['id']}", prompt)
+                    self.assertIn(f"Root session: {_CHAT_ROOT}", prompt)
+                with self.assertRaises(prepared_carrier.host.CustodyError):
+                    prepared_carrier.build(held, deadline=deadline)
+                allocate.assert_not_called()
+                popen.assert_not_called()
+                self.assertIsNone(state.retained_exec)
+                self.assertIs(
+                    fence.lookup(self.path, self.data["id"]).status, fence.Status.ABSENT
+                )
+
+    def test_terminal_intent_uses_a_distinct_exact_scope_frame(self):
+        with ExitStack() as stack:
+            state, _, _, _ = self.profile_fixture(stack)
+            deadline = monotonic() + 5
+            held = stack.enter_context(state.prepare_workspace(deadline=deadline))
+            scope = held.current(deadline)
+            review = prepared.NativeSendReview(_CHAT_ROOT, "fixture", "model")
+            send = replace(scope, native_send_review=review)
+            intent = prepared.TerminalIntent(_CHAT_ROOT)
+            terminal = replace(scope, terminal_intent=intent)
+            tag = prepared_wire.TERMINAL_INTENT
+
+            old_body = prepared_wire.encode(scope).rstrip(b"\0")
+            self.assertEqual(json.loads(old_body)[0], list(scope.run))
+            self.assertEqual(len(json.loads(old_body)), 5)
+            send_body = prepared_wire.encode(send).rstrip(b"\0")
+            self.assertEqual(
+                json.loads(send_body)[-1], [_CHAT_ROOT, "fixture", "model"]
+            )
+            self.assertEqual(len(json.loads(send_body)), 6)
+            frame = prepared_wire.encode(terminal)
+            self.assertEqual(len(frame), prepared_wire.SIZE)
+            self.assertTrue(frame.startswith(tag))
+            self.assertEqual(prepared_wire.decode(frame, scope.seal), terminal)
+            held._scope = terminal
+            with self.assertRaises(prepared_carrier.host.CustodyError):
+                prepared_carrier.build(held, deadline=deadline)
+            with self.assertRaises(prepared.PreparedProfileError):
+                prepared_wire.encode(replace(terminal, native_send_review=review))
+            for raw, seal in (
+                (frame, b"r" * 16),
+                (frame[:-1], scope.seal),
+                (frame + b"\0", scope.seal),
+                (frame.replace(_CHAT_ROOT.encode(), b"bad session"), scope.seal),
+                (frame[len(tag) :].ljust(prepared_wire.SIZE, b"\0"), scope.seal),
+                ((tag + old_body).ljust(prepared_wire.SIZE, b"\0"), scope.seal),
+                ((tag + send_body).ljust(prepared_wire.SIZE, b"\0"), scope.seal),
+            ):
+                with self.assertRaises(prepared.PreparedProfileError):
+                    prepared_wire.decode(raw, seal)
+            with self.assertRaises(prepared.PreparedProfileError):
+                prepared_wire.terminal_frame(intent, scope.seal, 2)
+            with self.assertRaises(prepared.PreparedProfileError):
+                prepared_wire.parse_terminal_frame(
+                    frame[: prepared_wire.TERMINAL_SIZE], scope.seal, 2
+                )
+
+    def test_terminal_scope_refuses_before_host_or_guest_native_spawn_grant(self):
+        with ExitStack() as stack:
+            state, _, _, _ = self.profile_fixture(stack)
+            deadline = monotonic() + 5
+            held = stack.enter_context(state.prepare_workspace(deadline=deadline))
+            scope = replace(
+                held.current(deadline),
+                terminal_intent=prepared.TerminalIntent(_CHAT_ROOT),
+            )
+            custody = object.__new__(prepared_carrier.Custody)
+            custody._delivered, custody._sequence = True, 1
+            custody._frame = prepared_wire.encode(scope)
+            custody._write_grant = Mock()
+            with (
+                patch.object(prepared_carrier.workspace_control, "admission") as admit,
+                self.assertRaises(prepared_carrier.host.CustodyError),
+            ):
+                custody._grant(2, wire.STARTUP, None, deadline)
+            admit.assert_not_called()
+            custody._write_grant.assert_not_called()
+
+            pipes = []
+            for _ in range(2):
+                read, write = os.pipe()
+                pipes.append(
+                    (
+                        stack.enter_context(os.fdopen(read, "rb", buffering=0)),
+                        stack.enter_context(os.fdopen(write, "wb", buffering=0)),
+                    )
+                )
+            (guest_in, host_out), (host_in, guest_out) = pipes
+            authority = wire.GuestAuthority(guest_in, guest_out)
+
+            def peer():
+                host_out.write(wire.BOOT + scope.seal)
+                self.assertTrue(select.select([host_in], [], [], 2)[0])
+                self.assertEqual(
+                    host_in.read(wire.RECORD_SIZE),
+                    wire.record(wire.QUERY, wire.STARTUP, scope.seal, 1),
+                )
+                host_out.write(wire.record(wire.GRANT, wire.STARTUP, scope.seal, 1))
+                request = prepared_wire.REQUEST + scope.seal
+                self.assertTrue(select.select([host_in], [], [], 2)[0])
+                self.assertEqual(host_in.read(len(request)), request)
+                host_out.write(custody._frame)
+
+            with (
+                ThreadPoolExecutor(max_workers=1) as pool,
+                patch.object(prepared, "pin", return_value=nullcontext(held._pins)),
+                patch.object(prepared, "_exclusive_resident") as census,
+            ):
+                exchange = pool.submit(peer)
+                self.assertTrue(authority.begin(deadline=deadline))
+                received = prepared_wire.receive(authority, deadline)
+                self.assertEqual(received, scope)
+                with self.assertRaises(prepared.PreparedProfileError):
+                    with prepared.adopt(authority, received, deadline=deadline):
+                        self.fail("Terminal intent granted guest startup")
+                exchange.result(timeout=2)
+            census.assert_called_once_with()
+            self.assertTrue(authority._lost)
+            self.assertFalse(authority._spawn_checked)
+            self.assertEqual(authority._sequence, 1)
+            self.assertFalse(select.select([host_in], [], [], 0)[0])
 
     def test_ineligible_init_refuses_before_native_start_or_arm(self):
         with ExitStack() as stack:
