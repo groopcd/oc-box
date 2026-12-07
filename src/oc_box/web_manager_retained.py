@@ -156,7 +156,9 @@ class _RetainedStudio:
 
         return self.in_foreground(serve)
 
-    def start_prepared_native(self, *, deadline, approved_init=None, generation=None):
+    def start_prepared_native(
+        self, *, deadline, approved_init=None, generation=None, terminal_root=None
+    ):
         """Start the one prepared resident under this retained workspace lock.
 
         This path does not enter the ordinary Owner, publish a Unix controller
@@ -176,6 +178,7 @@ class _RetainedStudio:
                 or not _fresh(owner)
                 or generation is not self._passive_generation
                 or (self._passive_requested and generation is None)
+                or (terminal_root is not None and generation is None)
             ):
                 raise ScopeError()
             self._resident_requested = True
@@ -208,6 +211,11 @@ class _RetainedStudio:
                         "startup": generation.reservation,
                         "boot_mounts": generation.mounts,
                         "boot_home": generation.home,
+                        **(
+                            {"terminal_root": terminal_root}
+                            if terminal_root is not None
+                            else {}
+                        ),
                         **(
                             {"native_send_review": generation.native_send_review}
                             if generation.native_send_review is not None

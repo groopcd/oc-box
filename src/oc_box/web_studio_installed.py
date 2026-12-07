@@ -1029,6 +1029,11 @@ def _run_prepared(
         deadline=monotonic() + min(fence._MAX_SECONDS, 8),
         approved_init=approved_init,
         generation=generation,
+        **(
+            {"terminal_root": selected_root}
+            if mode is browser.Mode.REVIEWED_WORKSPACE_2_4_1
+            else {}
+        ),
     )
     if native_owner is None:
         return Result(Step.NATIVE_START_UNVERIFIED)
