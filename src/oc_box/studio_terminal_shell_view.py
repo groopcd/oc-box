@@ -1,0 +1,326 @@
+"""Unserved, descriptor-only staging for the original Studio Terminal shell."""
+
+from contextlib import contextmanager, ExitStack
+import ctypes
+import fcntl
+from hashlib import sha256
+import os
+import stat
+import sys
+from threading import current_thread
+from typing import NamedTuple
+
+if __package__:
+    from . import studio_terminal_first_exec as first_exec
+    from . import web_studio_guest_prepared_profile as prepared
+else:
+    import studio_terminal_first_exec as first_exec
+    import web_studio_guest_prepared_profile as prepared
+
+
+# Linux x86-64 UAPI. The mount is detached until a separate, qualified
+# carrier places its clones. Neither stage nor clone needs a workspace name.
+_OPEN_TREE, _FSOPEN, _FSCONFIG, _FSMOUNT = 428, 430, 431, 432
+_CLOSE_RANGE, _MOUNT_SETATTR = 436, 442
+_FS_CLOEXEC = 1
+_FSCONFIG_SET_STRING, _FSCONFIG_CMD_CREATE = 1, 6
+_AT_EMPTY_PATH = 0x1000
+_OPEN_TREE_CLONE = 1
+_RDONLY, _NOSUID, _NODEV = 1, 2, 4
+_CLOSE_RANGE_FLAGS = (1 << 1) | (1 << 2)  # UNSHARE | CLOEXEC
+_UINT_MAX = ctypes.c_uint(-1)
+_PATH_DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_RO_FLAGS = os.ST_RDONLY | os.ST_NOSUID | os.ST_NODEV
+
+_LIB = "usr/lib/x86_64-linux-gnu/"
+_ELF = (
+    "usr/bin/bash",
+    _LIB + "ld-linux-x86-64.so.2",
+    _LIB + "libtinfo.so.6.4",
+    _LIB + "libc.so.6",
+)
+_DIRS = ("etc", "usr", "usr/bin", "usr/lib", _LIB.rstrip("/"), "usr/lib64")
+_LINKS = {
+    _LIB + "libtinfo.so.6": "libtinfo.so.6.4",
+    "usr/lib64/ld-linux-x86-64.so.2": "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+}
+
+
+class ShellViewError(ValueError):
+    def __init__(self):
+        super().__init__(
+            "The original Studio Terminal shell view could not be prepared."
+        )
+
+
+class ShellMounts(NamedTuple):
+    """Detached sources for /usr/bin/bash, /usr/lib, /usr/lib64 and /etc."""
+
+    bash: int
+    lib: int
+    lib64: int
+    etc: int
+
+
+def _require(ok):
+    if not ok:
+        raise ShellViewError()
+
+
+def _kernel():
+    _require(sys.platform == "linux" and os.uname().machine == "x86_64")
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    syscall.restype = ctypes.c_long
+
+    def call(number, *args):
+        result = syscall(number, *args)
+        if result < 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        return result
+
+    return call
+
+
+def _budget(deadline):
+    try:
+        first_exec._budget(deadline)
+    except first_exec.FirstExecArtifactError:
+        raise ShellViewError() from None
+
+
+def _open(resources, name, flags, directory=None):
+    fd = os.open(name, flags, dir_fd=directory)
+    resources.callback(os.close, fd)
+    return fd
+
+
+def _readonly(fd):
+    flags = os.fstatvfs(fd).f_flag
+    _require(flags & (_RO_FLAGS | os.ST_NOEXEC) == _RO_FLAGS)
+    _require(not os.get_inheritable(fd))
+
+
+def _detach_tmpfs(resources, call):
+    context = call(_FSOPEN, b"tmpfs", _FS_CLOEXEC)
+    try:
+        for name, value in (
+            (b"mode", b"0700"),
+            (b"size", b"8m"),
+            (b"nr_inodes", b"64"),
+        ):
+            call(_FSCONFIG, context, _FSCONFIG_SET_STRING, name, value, 0)
+        call(_FSCONFIG, context, _FSCONFIG_CMD_CREATE, None, None, 0)
+        view = call(_FSMOUNT, context, _FS_CLOEXEC, _NOSUID | _NODEV)
+        resources.callback(os.close, view)
+        return view
+    finally:
+        os.close(context)
+
+
+def _copy_elf(root, path, source, reviewed, deadline):
+    size, mode, expected = reviewed
+    digest = sha256()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(path, flags, 0o600, dir_fd=root)
+    try:
+        offset = 0
+        while offset < size:
+            _budget(deadline)
+            data = os.pread(source, min(256 * 1024, size - offset), offset)
+            _require(data)
+            digest.update(data)
+            pending = memoryview(data)
+            while pending:
+                _budget(deadline)
+                count = os.write(fd, pending)
+                _require(count > 0)
+                pending = pending[count:]
+            offset += len(data)
+        _require(not os.pread(source, 1, size) and digest.hexdigest() == expected)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+class _ShellView:
+    def __init__(self, resources, sources, profile, deadline):
+        _budget(deadline)
+        _require(
+            type(sources) is first_exec._PinnedBashELFs
+            and type(profile) is prepared._Pins
+            and profile._guest is True
+        )
+        self._profile = profile
+        self._call = _kernel()
+        self._owner = os.getpid(), current_thread()
+        self._namespaces = tuple(
+            _open(resources, "/proc/thread-self/ns/" + name, os.O_RDONLY | os.O_CLOEXEC)
+            for name in ("user", "mnt")
+        )
+        self._root = _open(resources, "/", _PATH_DIR)
+        self._root_mount = prepared._mount(self._root)
+        self._live = True
+        self._check_scope(deadline)
+        self._view = view = _detach_tmpfs(resources, self._call)
+        for path in _DIRS:
+            os.mkdir(path, 0o700, dir_fd=view)
+        for target, fd, reviewed in zip(
+            _ELF, sources.recheck(deadline=deadline), first_exec._REVIEWED, strict=True
+        ):
+            _copy_elf(view, target, fd, reviewed, deadline)
+        for name, target in _LINKS.items():
+            os.symlink(target, name, dir_fd=view)
+        os.close(
+            os.open(
+                "etc/inputrc",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o400,
+                dir_fd=view,
+            )
+        )
+        # There are no writes outstanding, no pathname mounts, and no source
+        # file aliases: these bytes were copied from the original sealed FDs.
+        attrs = (ctypes.c_uint64 * 4)(_RDONLY | _NOSUID | _NODEV, 0, 0, 0)
+        self._call(
+            _MOUNT_SETATTR,
+            view,
+            b"",
+            _AT_EMPTY_PATH,
+            ctypes.byref(attrs),
+            ctypes.sizeof(attrs),
+        )
+        _readonly(view)
+        self._check_scope(deadline)
+        sources.recheck(deadline=deadline)
+
+    def _check_scope(self, deadline):
+        _budget(deadline)
+        _require(self._live and self._owner == (os.getpid(), current_thread()))
+        for pin, name in zip(self._namespaces, ("user", "mnt"), strict=True):
+            _require(
+                os.path.samestat(os.fstat(pin), os.stat("/proc/thread-self/ns/" + name))
+            )
+        with ExitStack() as current:
+            root = _open(current, "/", _PATH_DIR)
+            cwd = _open(current, ".", _PATH_DIR)
+            _require(
+                os.path.samestat(os.fstat(self._root), os.fstat(root))
+                and prepared._mount(self._root)
+                == prepared._mount(root)
+                == self._root_mount
+                and os.path.samestat(os.fstat(self._profile.cwd), os.fstat(cwd))
+                and prepared._mount(cwd) == self._profile._mounts[0]
+            )
+        self._profile.check_roots(deadline)
+
+    @contextmanager
+    def clone_mounts(self, *, deadline):
+        """Borrow exact read-only mount FDs; do not attach or choose targets.
+
+        Placement must separately pin an isolated original mount namespace
+        and exact target mountpoints. The caller owns any attachment and its
+        retirement. Releasing a descriptor does not unmount an attached clone.
+        """
+        paths = ("usr/bin/bash", "usr/lib", "usr/lib64", "etc")
+        with ExitStack() as clones:
+            try:
+                self._check_scope(deadline)
+                _readonly(self._view)
+                fds = []
+                for path in paths:
+                    _budget(deadline)
+                    fd = self._call(
+                        _OPEN_TREE,
+                        self._view,
+                        os.fsencode(path),
+                        _OPEN_TREE_CLONE | os.O_CLOEXEC,
+                    )
+                    clones.callback(os.close, fd)
+                    _readonly(fd)
+                    _require(
+                        os.path.samestat(
+                            os.fstat(fd),
+                            os.stat(path, dir_fd=self._view, follow_symlinks=False),
+                        )
+                    )
+                    fds.append(fd)
+                self._check_scope(deadline)
+            except (OSError, ValueError, OverflowError):
+                self._live = False
+                raise ShellViewError() from None
+            yield ShellMounts(*fds)
+
+
+@contextmanager
+def stage_shell_view(sources, profile, *, deadline):
+    """Stage in the already qualified supervisor; change no live mount names.
+
+    The carrier must retain its adopted project, private home and store pins,
+    enter the original cwd, and protect its process and FDs from guest peers
+    before staging. Placement must prove that stock launch is forced to use
+    this closure and the exact startup environment. This does not admit exec.
+    """
+    with ExitStack() as resources:
+        try:
+            view = _ShellView(resources, sources, profile, deadline)
+        except (OSError, ValueError, OverflowError):
+            raise ShellViewError() from None
+        try:
+            yield view
+        finally:
+            view._live = False
+
+
+def _seal_extra_fds():
+    _require(all(os.get_inheritable(fd) for fd in (0, 1, 2)))
+    _kernel()(_CLOSE_RANGE, 3, _UINT_MAX, _CLOSE_RANGE_FLAGS)
+
+
+def seal_native_exec_fds(stderr):
+    """In the fixed native child, keep only its protocol pipes and stderr.
+
+    The prepared supervisor supplies the original private stderr descriptor
+    and independently retains the exact child and pipe ends. Immediately
+    exec the approved image after applying the cut.
+    """
+    try:
+        _require(type(stderr) is int and stderr >= 3)
+        # The supervisor has already validated its private stderr memfd.
+        # Here its projected fd 2 is intentionally inheritable until exec.
+        _require(os.path.samestat(os.fstat(stderr), os.fstat(2)))
+        source, sink = os.fstat(0), os.fstat(1)
+        _require(
+            stat.S_ISFIFO(source.st_mode)
+            and stat.S_ISFIFO(sink.st_mode)
+            and not os.path.samestat(source, sink)
+            and fcntl.fcntl(0, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+            and fcntl.fcntl(1, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
+        )
+        _seal_extra_fds()
+    except (OSError, ValueError, OverflowError):
+        raise ShellViewError() from None
+
+
+def seal_shell_exec_fds():
+    """At the fixed trusted shell trampoline, immediately before its exec.
+
+    The caller must own the exact approved PTY. Require a single controlling
+    PTY on stdio and retain it across exec. All other
+    FDs, including executable or mount pins still needed by execve, are
+    close-on-exec in a private FD table. Do not call untrusted code afterward.
+    This does not revoke descriptors that other processes already hold.
+    """
+    try:
+        _require(os.getsid(0) == os.getpid() and os.tcgetpgrp(0) == os.getpgrp())
+        tty = os.fstat(0)
+        _require(stat.S_ISCHR(tty.st_mode))
+        for fd in (0, 1, 2):
+            _require(
+                os.path.samestat(tty, os.fstat(fd))
+                and os.isatty(fd)
+                and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR
+            )
+        _seal_extra_fds()
+    except (OSError, ValueError, OverflowError):
+        raise ShellViewError() from None

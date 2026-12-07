@@ -19,8 +19,13 @@ from oc_box.web_guest_worker_drain import (
     _PendingTerminal,
 )
 from oc_box.web_manager_document_reads import ReadReview, ReadScope
-from oc_box.web_studio_guest_prepared_carrier import _TerminalBinding, _TerminalPin
+from oc_box.web_studio_guest_prepared_carrier import (
+    Custody,
+    _TerminalBinding,
+    _TerminalPin,
+)
 from oc_box.web_studio_guest_prepared_profile import NativeSendReview
+from oc_box.web_studio_installed import _InstalledObservation
 from test_web_studio_guest_owner import GuestOwnerFixture
 
 
@@ -411,16 +416,39 @@ class ForegroundSettingsTests(unittest.TestCase):
         scope = ReadScope(
             identity, "http://native.localhost", "http://manager.localhost"
         )
-        for answer, enabled, outcome in (
-            (b"APPROVE\n", False, foreground.Outcome.CLOSED),
-            (b"APPROVE\n", True, foreground.Outcome.CLOSED),
-            (b"\n", True, foreground.Outcome.NOT_APPROVED),
+        for answer, enabled, decision, shape, outcome, observed in (
+            (b"APPROVE\n", False, None, "pinned", foreground.Outcome.CLOSED, False),
+            (b"APPROVE\n", False, True, "pinned", foreground.Outcome.CLOSED, False),
+            (b"APPROVE\n", False, False, "absent", foreground.Outcome.CLOSED, False),
+            (
+                b"APPROVE\n",
+                False,
+                False,
+                "substitute",
+                foreground.Outcome.CLOSED,
+                False,
+            ),
+            (b"APPROVE\n", False, False, "pinned", foreground.Outcome.CLOSED, True),
+            (b"APPROVE\n", True, True, "pinned", foreground.Outcome.CLOSED, True),
+            (b"\n", True, True, "pinned", foreground.Outcome.NOT_APPROVED, False),
         ):
-            with self.subTest(outcome=outcome, enabled=enabled), ExitStack() as stack:
+            with (
+                self.subTest(
+                    outcome=outcome, enabled=enabled, decision=decision, observer=shape
+                ),
+                ExitStack() as stack,
+            ):
                 terminal, transport, allocation = Mock(), Mock(), Mock()
-                observer = Mock()
+                observer = (
+                    object.__new__(_InstalledObservation) if shape == "pinned" else None
+                )
+                if shape == "substitute":
+                    observer = Mock()
+                service = stack.enter_context(
+                    patch.object(_InstalledObservation, "_service_wait", autospec=True)
+                )
                 retained = SimpleNamespace(_installed_observation=observer)
-                object.__setattr__(resident, "custody", Mock())
+                object.__setattr__(resident, "custody", object.__new__(Custody))
                 state = transport.bind.return_value
                 state.coordinator._listening._scope = identity
                 state.take_invitation.return_value = b"i" * 32
@@ -505,7 +533,8 @@ class ForegroundSettingsTests(unittest.TestCase):
                     workspace_only=True,
                 )
 
-                def observe(run, scope, tty, approved, root):
+                def observe(candidate, run, scope, tty, approved, root):
+                    self.assertIs(candidate, observer)
                     self.assertIs(run, launch)
                     self.assertIs(scope, retained)
                     self.assertIs(tty, terminal)
@@ -516,15 +545,33 @@ class ForegroundSettingsTests(unittest.TestCase):
                         "Read approval recorded.", terminal.write.call_args.args[0]
                     )
 
-                observer._service_wait.side_effect = observe
-                resident.custody.prepare_first_terminal.return_value = _TerminalBinding(
-                    _TerminalPin(launch, "ses_fixture"), object()
-                )
+                service.side_effect = observe
                 with (
-                    patch.object(launch, "_first_terminal_decision", return_value=True),
-                    patch.object(launch, "_arm_terminal"),
+                    patch.object(
+                        Custody, "_first_terminal_decision", return_value=decision
+                    ) as decide,
+                    patch.object(
+                        Custody,
+                        "prepare_first_terminal",
+                        return_value=_TerminalBinding(
+                            _TerminalPin(launch, "ses_fixture"), object()
+                        ),
+                    ) as prepare_terminal,
+                    patch.object(launch, "_arm_terminal") as arm_terminal,
                 ):
                     self.assertIs(launch._serve(terminal, "ses_fixture"), outcome)
+                self.assertEqual(
+                    prepare_terminal.call_count, int(enabled and decision is True)
+                )
+                self.assertEqual(
+                    arm_terminal.call_count,
+                    int(enabled and outcome is foreground.Outcome.CLOSED),
+                )
+                self.assertEqual(decide.call_count, int(enabled or shape == "pinned"))
+                self.assertIs(
+                    transport.bind.call_args.kwargs.get("manager_terminal", False),
+                    enabled and decision is True,
+                )
                 notices = [call.args[0] for call in terminal.write.call_args_list]
                 self.assertIn(
                     "Original OpenCode views for session ses_fixture.", notices[1]
@@ -543,9 +590,11 @@ class ForegroundSettingsTests(unittest.TestCase):
                     state._reads.finish_workspace_review.assert_not_called()
                     state._reads.arm_session_actions.assert_not_called()
                 self.assertEqual(
-                    observer._service_wait.call_count,
-                    int(enabled and outcome is foreground.Outcome.CLOSED),
+                    service.call_count,
+                    int(observed),
                 )
+                if shape == "substitute":
+                    observer._service_wait.assert_not_called()
 
     def test_independent_arm_and_exact_save_review_service_between_exit_waits(self):
         identity = SimpleNamespace(workspace_id="a" * 32)
