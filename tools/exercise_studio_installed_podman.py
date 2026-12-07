@@ -1255,7 +1255,9 @@ class InstalledSendCase:
         self._native_origins = {}
         self._reviewed_panels = set()
         self._primary_chat_tab = None
-        self._original_capture_spent = False
+        self._routing = {}
+        self._views = {}
+        self._native_results = {}
         self.primary = self.repeat = None
 
     def _owned(self):
@@ -1288,6 +1290,7 @@ class InstalledSendCase:
         """Return primary evidence; only Brave can then start a repeat."""
         self._advance("primary", "spent")
         evidence = self._plans["primary"]._collect_result()
+        self._native_results["primary"] = json.dumps(evidence, separators=(",", ":"))
         if self._browser == "brave":
             self._phase = "collected"
         return evidence
@@ -1380,6 +1383,72 @@ class InstalledSendCase:
         binding.recheck(deadline=deadline)
         self._reviewed_panels.add(role)
 
+    def _tab_digest(self, binding, plan, pid):
+        anchors = binding._anchors
+        return _routing_digest(
+            "owner-tab",
+            plan._scope._wire(),
+            plan.held._pid,
+            binding._url,
+            self._browser,
+            pid,
+            anchors.chrome,
+            anchors.document,
+        )
+
+    def _turn_plan(self, slot):
+        wire = self._fixture.wire
+        if slot == "primary":
+            return len(wire._SEED), wire.legacy.SEND_TEXT, wire.legacy.REPLY_TEXT
+        profile = wire.profile(slot)
+        require(
+            profile.root == self._fixture.ROOT and profile.transcript[-1][0] == "user"
+        )
+        return len(profile.transcript) - 1, profile.transcript[-1][1], profile.reply
+
+    def _view_scope(self, foreground, browser, tab, slot, deadline):
+        role, plan = self._case_foreground(
+            foreground, deadline, ("primary", "delivered")
+        )
+        require(
+            type(slot) is str
+            and slot in self._control_module._ROLES[role][1]
+            and slot in self._routing
+        )
+        _, binding, pid = self._bound_tab(
+            browser, tab, self._manager_urls.get(role), role
+        )
+        routing = self._routing[slot]
+        require(
+            routing.role == slot
+            and routing.owner_tab_sha256 == self._tab_digest(binding, plan, pid)
+        )
+        plan.held._live()
+        return role, plan, binding, routing
+
+    def observe_chat_turn(self, foreground, browser, tab, *, slot, deadline):
+        """Read the visible Chat rows after the driver's separate Refresh gesture."""
+        _, _, binding, routing = self._view_scope(
+            foreground, browser, tab, slot, deadline
+        )
+        views = self._views.setdefault(slot, {})
+        require("chat" not in views)
+        index, prompt, reply = self._turn_plan(slot)
+        observed = binding.observe_rendered_turn(
+            "chat",
+            owner_tab_sha256=routing.owner_tab_sha256,
+            root=self._fixture.ROOT,
+            seed_title=self._fixture.profile.SEED_TITLE,
+            prompt_index=index,
+            prompt=prompt,
+            reply=reply,
+            deadline=deadline,
+        )
+        self._view_scope(foreground, browser, tab, slot, deadline)
+        if observed is not None:
+            views["chat"] = observed
+        return type(observed) is dict
+
     def observe_original_pair(
         self,
         foreground,
@@ -1387,55 +1456,44 @@ class InstalledSendCase:
         tab,
         *,
         desktop,
-        seed_title,
-        prompt,
-        reply,
+        slot,
         seed_point,
         copy_point,
         deadline,
     ):
-        """Observe the primary owner's Original view after its separate UI gesture."""
-        role, plan = self._case_foreground(foreground, deadline, ("primary",))
-        require(role in self._reviewed_panels and not self._original_capture_spent)
-        self._original_capture_spent = True
+        """Observe the exact completed Send's Original rows once on this owner."""
+        role, _, _, routing = self._view_scope(foreground, browser, tab, slot, deadline)
+        views = self._views.setdefault(slot, {})
+        require("original_open_code" not in views)
+        views["original_open_code"] = None  # Spend the separate capture decision.
+        _, prompt, reply = self._turn_plan(slot)
         adapter = self._loader.load(_ORIGINAL_LIVE_CAPTURE)
-        require(
-            type(browser) is adapter.stock_browser.StockBrowser
-            and type(tab) is adapter.stock_window._ExistingTab
-            and browser._binding is tab
-            and browser._browser == tab._browser == self._browser
-            and type(tab._manager) is adapter.stock_window._WindowBinding
-            and tab._url == tab._manager._url == self._manager_urls.get(role)
-        )
-        plan.held._live()
-        anchors = tab._manager._anchors
-        owner_tab = _routing_digest(
-            "owner-tab",
-            plan._scope._wire(),
-            plan.held._pid,
-            tab._url,
-            self._browser,
-            browser.check_current(),
-            anchors.chrome,
-            anchors.document,
-        )
         result = adapter.observe_original_pair(
             browser,
             tab,
             desktop=desktop,
             native_origin=self._native_origins.get(role),
             root=self._fixture.ROOT,
-            owner_tab_sha256=owner_tab,
-            seed_title=seed_title,
+            owner_tab_sha256=routing.owner_tab_sha256,
+            seed_title=self._fixture.profile.SEED_TITLE,
             prompt=prompt,
             reply=reply,
             seed_point=seed_point,
             copy_point=copy_point,
             deadline=deadline,
         )
-        self._case_foreground(foreground, deadline, ("primary",))
-        plan.held._live()
-        return result
+        self._view_scope(foreground, browser, tab, slot, deadline)
+        require(type(result) is adapter.pair.VisiblePair)
+        views["original_open_code"] = {
+            key: getattr(result, key)
+            for key in (
+                "owner_tab_sha256",
+                "root_sha256",
+                "prompt_sha256",
+                "reply_sha256",
+            )
+        }
+        return True
 
     def route_chat_send(
         self,
@@ -1538,17 +1596,7 @@ class InstalledSendCase:
 
         actor, binding, pid = self._bound_tab(browser, tab, manager_url, role)
         stock = actor.stock_window
-        anchors = binding._anchors
-        owner_tab = _routing_digest(
-            "owner-tab",
-            plan._scope._wire(),
-            held._pid,
-            manager_url,
-            self._browser,
-            pid,
-            anchors.chrome,
-            anchors.document,
-        )
+        owner_tab = self._tab_digest(binding, plan, pid)
         if original:
             require(owner_tab == self._primary_chat_tab)
             native_origin = self._native_origins.get(role)
@@ -1612,7 +1660,9 @@ class InstalledSendCase:
             attempt.wait_retired()
             if slot == "primary":
                 self._primary_chat_tab = owner_tab
-            return SendRouting(slot, owner_tab, target)
+            routing = SendRouting(slot, owner_tab, target)
+            self._routing[slot] = routing
+            return routing
         except BaseException:
             attempt.cancel()
             raise
@@ -1620,7 +1670,63 @@ class InstalledSendCase:
     def collect_repeat(self):
         """Return evidence from the exact repeat after delivering prior history."""
         self._advance("delivered", "spent")
-        return self._plans["repeat"]._collect_result()
+        evidence = self._plans["repeat"]._collect_result()
+        self._native_results["repeat"] = json.dumps(evidence, separators=(",", ":"))
+        return evidence
+
+    def send_attempts(self):
+        """Join only the independently observed and reaped attempts on this case."""
+        self._owned()
+        owners = ("primary", "repeat") if self._browser == "brave" else ("primary",)
+        require(self._phase == "spent" and self._native_results.keys() == set(owners))
+        attempts = {}
+        for role in owners:
+            results = json.loads(self._native_results[role])
+            require(tuple(results) == self._control_module._ROLES[role][1])
+            for slot, native in results.items():
+                require(slot in self._routing and slot in self._views)
+                routing = self._routing[slot]
+                require(type(routing) is SendRouting and routing.role == slot)
+                _, prompt, reply = self._turn_plan(slot)
+                expected = {
+                    key: hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    for key, text in (
+                        ("prompt_sha256", prompt),
+                        ("reply_sha256", reply),
+                    )
+                }
+                turn = dict(expected, root_sha256=self._relay._scope.root_sha256)
+                expected_view = dict(turn, owner_tab_sha256=routing.owner_tab_sha256)
+                views = self._views[slot]
+                require(
+                    views
+                    == dict.fromkeys(("chat", "original_open_code"), expected_view)
+                    and all(
+                        native["native"].get(key) == value
+                        for key, value in turn.items()
+                    )
+                )
+                attempts[slot] = {
+                    **native,
+                    "origin_view": "original_open_code"
+                    if slot == "primary_original_open_code"
+                    else "chat",
+                    "expected": expected,
+                    "gesture": {
+                        "source": "unattended-stock",
+                        "owner_tab_sha256": routing.owner_tab_sha256,
+                        "target_sha256": routing.target_sha256,
+                    },
+                    "checks": {
+                        **native["checks"],
+                        # The checked native result is exported only by a
+                        # subscription armed against a verified before-state.
+                        "pre_send_inbox_claim_and_history_unchanged": True,
+                        "explicit_origin_send": True,
+                    },
+                    "views": {name: dict(value) for name, value in views.items()},
+                }
+        return attempts
 
     def __enter__(self):
         return self

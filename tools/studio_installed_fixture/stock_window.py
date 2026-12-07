@@ -1199,6 +1199,7 @@ class _WindowBinding:
         reply,
         native_origin=None,
         native_layout=None,
+        deadline=float("inf"),
     ):
         """Check already-shown fixture rows; never switch, refresh or focus a view.
 
@@ -1230,7 +1231,7 @@ class _WindowBinding:
 
         samples = []
         for _ in range(2):
-            with self._observation() as read:
+            with self._observation(deadline=deadline) as read:
                 try:
                     samples.append(
                         _rendered_turn(

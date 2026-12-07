@@ -620,6 +620,12 @@ editors and native frame before and after the switches. Chat's expected root
 title and Original's exact session URL are checked independently. The witness
 does not type, transfer, or return draft content.
 
+The installed Send case keeps each slot's routing and two visible reads
+separate until the exact foreground returns its finalized native and provider
+result. Each role must match that result and its own seeded text, including
+Brave's repeat on its new owner. A capture from a different slot or an absent
+Original view cannot provide a completed Send record.
+
 ### Rendered conversation observation (source only)
 
 `binding.observe_rendered_turn(view, ...)` reuses that exact outer window
