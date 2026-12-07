@@ -457,13 +457,11 @@ def _run_worker(worker):
         worker._close_native()
 
 
-def run_connected(stream, port, native_pid):
+def _run_loan(stream, port, native_pid):
     """Use one exclusively loaned original native socket, never a new connect.
 
-    A future original-carrier broker must own where this socket was opened
-    and retain the native process. Run this worker in the checked network
-    namespace; it still proves the exact native peer before reporting READY.
-    Ownership of a supplied socket is consumed on every outcome.
+    The same-namespace entry supplies a native PID. The owner-verified entry
+    consumes a socket already checked by the direct-parent carrier.
     """
     if type(stream) is not socket.socket:
         raise DuplexError()
@@ -476,11 +474,30 @@ def run_connected(stream, port, native_pid):
             or type(port) is not int
             or not 1 <= port <= 65535
             or stream.getpeername() != ("127.0.0.1", port)
-            or type(native_pid) is not int
-            or not 1 < native_pid <= 2**31 - 1
         ):
             raise DuplexError()
         _run_worker(_Worker(port, native_pid, connected=stream))
+
+
+def run_connected(stream, port, native_pid):
+    """Reverify a socket loan in the original native PID and network view."""
+    if type(native_pid) is not int or not 1 < native_pid <= 2**31 - 1:
+        if type(stream) is socket.socket:
+            stream.close()
+        raise DuplexError()
+    _run_loan(stream, port, native_pid)
+
+
+def run_owner_verified(stream, port):
+    """Use a single socket verified by the retained owner before transfer.
+
+    This private entry is for the fixed, counted host worker outside the
+    native PID/network view. The host launcher must exclusively receive
+    the descriptor from the authenticated original carrier; the endpoint
+    tuple alone cannot prove that provenance. There is no CLI for this
+    entry and no reconnect on failure.
+    """
+    _run_loan(stream, port, None)
 
 
 def main(args: list[str]) -> int:

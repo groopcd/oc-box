@@ -2,8 +2,11 @@
 
 import base64
 import math
+import os
 from pathlib import Path
+import socket
 import subprocess
+import sys
 from threading import Event, current_thread
 from time import monotonic
 
@@ -32,17 +35,37 @@ class GuestExecError(ValueError):
         super().__init__("The original Studio guest relay could not be admitted.")
 
 
+_LOAN_WORKER = """\
+import os, socket, sys, types
+fd, port = (int(item) for item in sys.argv[1:])
+try:
+    if fd < 3 or not os.get_inheritable(fd):
+        raise ValueError()
+    os.set_inheritable(fd, False)
+    module = types.ModuleType("_studio_duplex_loan")
+    sys.modules[module.__name__] = module
+    exec(compile(source, "<studio-duplex-worker>", "exec"), vars(module))
+    module.run_owner_verified(socket.socket(fileno=fd), port)
+except (OSError, ValueError):
+    raise SystemExit(1)
+"""
+
+
+def _worker_source():
+    with Path(web_guest_duplex_worker.__file__).open("rb") as stream:
+        source = stream.read(65537)
+    if not 0 < len(source) <= 65536:
+        raise GuestExecError()
+    return source
+
+
 def _command(binding):
     port = web_named_native_profile.named_native_port(binding.identity.endpoint)
     owner = binding.owner
     resident = _resident_lease(binding)
     # Read only the installed, fixed worker; neither request paths nor a
     # caller-selected executable, endpoint, or environment reach the command.
-    path = Path(web_guest_duplex_worker.__file__)
-    with path.open("rb") as stream:
-        source = stream.read(65537)
-    if not 0 < len(source) <= 65536:
-        raise GuestExecError()
+    source = _worker_source()
     return owner.owner.box.ContainerCommand(
         [
             *(("podman",) if resident is None else owner._producer._engine()),
@@ -157,7 +180,7 @@ class _DuplexProcess:
         if current_thread() is not self._thread:
             raise GuestExecError()
 
-    def start(self, binding, *, deadline, current, running=None):
+    def _begin(self, deadline):
         self._thread_check()
         if (
             self._retired
@@ -167,6 +190,83 @@ class _DuplexProcess:
         ):
             raise GuestExecError()
         self._spent = True
+
+    def start_verified_socket(self, binding, stream, *, deadline, current, running):
+        """Adopt one prior authenticated carrier loan into the counted worker.
+
+        The original carrier must exclusively supply the socket before call.
+        This branch takes ownership even on refusal, never opens a listening
+        socket, and never uses ordinary guest exec as a fallback.
+        """
+        if type(stream) is not socket.socket:
+            raise GuestExecError()
+        with stream:
+            self._begin(deadline)
+            try:
+                resident = _resident_lease(binding)
+                if resident is None or not current(deadline):
+                    raise GuestExecError()
+                port = web_named_native_profile.named_native_port(
+                    binding.identity.endpoint
+                )
+                fd = stream.fileno()
+                if (
+                    fd < 3
+                    or os.get_inheritable(fd)
+                    or stream.family != socket.AF_INET
+                    or stream.type != socket.SOCK_STREAM
+                    or stream.getpeername() != ("127.0.0.1", port)
+                    or stream.getsockname()[0] != "127.0.0.1"
+                ):
+                    raise GuestExecError()
+                source = _worker_source()
+                bootstrap = "source = " + repr(source) + "\n" + _LOAN_WORKER
+                with workspace_control.admission(
+                    resident.owner.owner.path,
+                    timeout=min(2.0, max(0.0, deadline - monotonic())),
+                ):
+                    if (
+                        not current(deadline)
+                        or resident.current(deadline, inspect=True)
+                        is not binding.identity
+                        or not current(deadline)
+                    ):
+                        raise GuestExecError()
+                    self._attempted = True
+                    self._child = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-S",
+                            "-B",
+                            "-c",
+                            bootstrap,
+                            str(fd),
+                            str(port),
+                        ],
+                        env={},
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        bufsize=0,
+                        close_fds=True,
+                        pass_fds=(fd,),
+                        cwd="/",
+                        start_new_session=True,
+                    )
+                    stream.close()
+                    self._tunnel = web_guest_duplex_host.DuplexHost(self._child)
+                if not current(deadline):
+                    raise GuestExecError()
+                _observe_native(self._tunnel, resident, running, deadline)
+                if not current(deadline):
+                    raise GuestExecError()
+                return self._tunnel
+            except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+                raise GuestExecError() from None
+
+    def start(self, binding, *, deadline, current, running=None):
+        self._begin(deadline)
         try:
             resident = _resident_lease(binding)
             if not current(deadline):
@@ -269,7 +369,20 @@ class GuestDuplexExec:
             and monotonic() < deadline
         )
 
-    def start(self, *, deadline):
+    def start(self, *, deadline, _verified_socket=None):
+        if _verified_socket is not None:
+            if type(_verified_socket) is not socket.socket:
+                raise GuestExecError()
+            with _verified_socket:
+                if _resident_lease(self._binding) is None:
+                    raise GuestExecError()
+                return self._process.start_verified_socket(
+                    self._binding,
+                    _verified_socket,
+                    deadline=deadline,
+                    current=self._live,
+                    running=lambda: self._live(deadline),
+                )
         if _resident_lease(self._binding) is None:
             return self._process.start(
                 self._binding, deadline=deadline, current=self._live
