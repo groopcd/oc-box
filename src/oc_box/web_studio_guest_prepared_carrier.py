@@ -333,8 +333,8 @@ def _review_terminal_intent(held, selected_root, *, deadline):
             and producer._prepared_requested
             and not getattr(owner, "_terminal_review_attempted", False)
         )
-        # Spend even on refusal or loss of the controlling TTY. Build may
-        # never fall through to ordinary startup on this prepared owner.
+        # Spend even on refusal or loss of the controlling TTY. Only an
+        # explicit decline can take the unchanged non-Terminal route.
         owner._terminal_review_attempted = True
         _require(
             not cancelled()
@@ -370,11 +370,19 @@ def _review_terminal_intent(held, selected_root, *, deadline):
                 cancelled=cancelled,
             )
             terminal.discard_typeahead()
-            if answer not in (b"CREATE TERMINAL\n", b"CREATE TERMINAL\r\n"):
+            if answer not in (
+                b"\n",
+                b"\r\n",
+                b"CREATE TERMINAL\n",
+                b"CREATE TERMINAL\r\n",
+            ):
                 return None
             _require(held.current(deadline) is scope and not cancelled())
             terminal.check()
             profile._budget(deadline)
+            if answer in (b"\n", b"\r\n"):
+                owner._terminal_review_declined = scope
+                return None
         reviewed = replace(scope, terminal_intent=intent)
         frame = prepared_wire.encode(reviewed)
         _require(prepared_wire.decode(frame, plan.seal) == reviewed and not cancelled())
@@ -388,7 +396,11 @@ def build(held, *, deadline):
     # No installed carrier route until the original guest's creator
     # exclusion is established before native startup and held through bind.
     owner = held._owner
-    _require(not getattr(owner._owner, "_terminal_review_attempted", False))
+    if getattr(owner._owner, "_terminal_review_attempted", False):
+        _require(
+            getattr(owner._owner, "_terminal_review_declined", None) is held._scope
+        )
+        _require(workspace_control.unchanged(owner._path, owner._baseline))
     scope = held.current(deadline)
     plan = owner._plan
     _require(

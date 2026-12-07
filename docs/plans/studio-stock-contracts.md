@@ -148,6 +148,14 @@ HTTP listener, the daemon's pathname socket, and inherited descriptors.
 The host account's direct control of its engine is outside that guest
 boundary.
 
+The private pre-spawn Terminal intent records the controlling-TTY approval
+on the original prepared generation. If that owner also has a Send review,
+the separate approvals must select the same root. The intent is not a
+spawn grant: the host carrier and guest spawn-grant path still refuse it
+until the original guest's enforcement can be held through BIND. An
+explicit decline can continue without Terminal on the same prepared
+generation; losing the review or its binding does not take that route.
+
 The candidate pre-pair check brackets its empty-inventory reads with the
 same expected TCP listener. It requires the original guest's loopback-only
 network namespace, a single socket descriptor on the native process, and
