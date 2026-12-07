@@ -1488,7 +1488,9 @@ class InstalledSendCase:
             else:
                 control = binding.acquire_send_control(deadline=deadline)
                 attempt.start()
-                routed = actor.route_chat_send(browser, binding, control, **placement)
+                routed = actor.route_chat_send(
+                    browser, binding, control, action_role=slot, **placement
+                )
                 control_ref = control.button
             if not (
                 type(routed) is actor.xorg_click_trace.RoutedClick

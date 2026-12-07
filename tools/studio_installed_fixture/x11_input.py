@@ -8,6 +8,7 @@ the current seat, so the final samples and dispatch are not atomic.
 from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,14 @@ class _ViewButton(Enum):
     CHAT = ("studio-open-chat", "Chat", "toggle button")
     REFRESH = ("studio-refresh-chat", "Refresh transcript", "push button")
     PANELS = ("studio-approval-check", "Show approved panels", "push button")
+
+
+_VIEW_ROLES = {
+    _ViewButton.ORIGINAL: "open-original",
+    _ViewButton.CHAT: "return-chat",
+    _ViewButton.REFRESH: "refresh-chat",
+    _ViewButton.PANELS: "show-panels",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,7 +328,16 @@ def arm_chat_send(browser, binding, control, *, session, window, point, deadline
 
 
 def route_chat_send(
-    browser, binding, control, *, session, window, point, devices, deadline
+    browser,
+    binding,
+    control,
+    *,
+    session,
+    window,
+    point,
+    devices,
+    deadline,
+    action_role,
 ):
     """Witness one first-party Chat click at the exact Xorg XI2 output callsite.
 
@@ -328,7 +346,10 @@ def route_chat_send(
     Neither a missing trace nor an unconfirmed click allows a second attempt.
     """
     delivery._require(
-        type(control) is stock_window.SendControl and devices is not None,
+        type(control) is stock_window.SendControl
+        and devices is not None
+        and type(action_role) is str
+        and action_role in ("primary", "repeat"),
         "x11-xtest-admission-unverified",
     )
     with _arm_button(
@@ -340,6 +361,7 @@ def route_chat_send(
         point=point,
         deadline=deadline,
         xi2_devices=devices,
+        action_role=action_role,
     ) as (dispatch, target):
         routed = _route_click(dispatch, target)
     return routed
@@ -364,6 +386,7 @@ def route_original_send(browser, control, *, session, window, point, devices, de
         point=point,
         deadline=deadline,
         xi2_devices=devices,
+        action_role="primary_original_open_code",
     ) as (dispatch, target):
         return _route_click(dispatch, target)
 
@@ -498,6 +521,7 @@ def _click_view(
             deadline=deadline,
             xi2_devices=xi2_devices,
             original_url=original_url,
+            action_role=None if xi2_devices is None else _VIEW_ROLES[control],
         ) as (dispatch, target):
             if xi2_devices is not None:
                 return _route_click(dispatch, target)
@@ -534,6 +558,7 @@ def _arm_button(
     deadline,
     xi2_devices=None,
     original_url=None,
+    action_role=None,
 ):
     now = monotonic()
     delivery._require(
@@ -541,6 +566,7 @@ def _arm_button(
         and type(binding) is stock_window._WindowBinding
         and type(control) in (stock_window.SendControl, _ViewButton, _OriginalSend)
         and ((control is _ViewButton.CHAT) == (type(original_url) is str))
+        and ((xi2_devices is not None) == (type(action_role) is str))
         and browser._binding
         and browser._navigation_started
         and browser not in _ACTIVE
@@ -702,7 +728,9 @@ def _arm_button(
                             xres_opcode=xres,
                             device=device,
                             source=source,
-                            arm_probe=xorg_click_loader.arm_probe,
+                            arm_probe=partial(
+                                xorg_click_loader.arm_probe, action_role=action_role
+                            ),
                             deadline=bound,
                         )
                     with witness as observed:
