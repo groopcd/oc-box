@@ -1,4 +1,4 @@
-"""Private Linux AMD64 backend for the offline candidate Xorg loader."""
+"""Private Linux AMD64 backend for the scoped Studio Xorg loader."""
 
 from contextlib import ExitStack
 import ctypes as C
@@ -18,7 +18,6 @@ from .x11_delivery import _require
 _CATEGORY = "xorg-trace-kernel-unverified"
 _OBJECT_SHA256 = "26decab37cab910c6fe61dd180e8087e0fc56555d03bb4a368b040bcbc6d561c"
 _LIBRARY = Path("/usr/lib/x86_64-linux-gnu/libbpf.so.1")
-_PMU = Path("/sys/devices/uprobe/type")
 _PERF_ATTR = Struct("=IIQQQQQIIQQ")  # PERF_ATTR_SIZE_VER1, through config2.
 _MAP_INFO = Struct("=IIIIII16s")
 _MAPS = {
@@ -153,22 +152,8 @@ def _perf_attr(kind, pathname_address):
 
 
 def _open_perf(task):
-    _require(_PMU.resolve(strict=True) == _PMU, _CATEGORY)
-    fd = os.open(_PMU, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        info = os.fstat(fd)
-        raw = os.read(fd, 16)
-        _require(
-            stat.S_ISREG(info.st_mode)
-            and info.st_uid == 0
-            and not info.st_mode & 0o022
-            and re.fullmatch(rb"[1-9][0-9]{0,8}\n", raw),
-            _CATEGORY,
-        )
-    finally:
-        os.close(fd)
     path = C.create_string_buffer(f"/proc/self/fd/{task.exe}".encode("ascii"))
-    attr = C.create_string_buffer(_perf_attr(int(raw), C.addressof(path)))
+    attr = C.create_string_buffer(_perf_attr(task.pmu_type(), C.addressof(path)))
     syscall = C.CDLL(None, use_errno=True).syscall
     syscall.argtypes, syscall.restype = [C.c_long], C.c_long
     task.current()

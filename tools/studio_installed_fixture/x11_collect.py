@@ -51,7 +51,7 @@ def _stamp(path):
     return stock_window._file_stamp(path.lstat())
 
 
-def _login_session(session, display, deadline, *, server_pid=None):
+def _login_session(session, display, deadline, *, server_pid=None, seat_uid=None):
     """Read an existing active, local seat0 session without bus activation."""
     category = "x11-local-session-unverified"
     _require(
@@ -99,6 +99,11 @@ def _login_session(session, display, deadline, *, server_pid=None):
         )
         _require(owner == ref, category)
     uid = os.getuid()
+    if seat_uid is not None:
+        _require(
+            uid == 0 and type(seat_uid) is int and 0 < seat_uid < 0xFFFFFFFF, category
+        )
+        uid = seat_uid
     properties = {
         "User": f'(uo) {uid} "{_MANAGER}/user/_{uid}"'.encode("ascii"),
         "Remote": b"b false",
@@ -323,10 +328,10 @@ class _Server:
         self.exe = os.open(self.executable, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
         files.callback(os.close, self.exe)
         self.exe_stamp = stock_window._file_stamp(os.fstat(self.exe))
-        pidfd = os.pidfd_open(pid)
-        files.callback(os.close, pidfd)
+        self.pidfd = os.pidfd_open(pid)
+        files.callback(os.close, self.pidfd)
         self.poll = select.poll()
-        self.poll.register(pidfd, select.POLLIN)
+        self.poll.register(self.pidfd, select.POLLIN)
         self.current()
 
     def current(self):

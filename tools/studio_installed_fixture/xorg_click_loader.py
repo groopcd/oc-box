@@ -1,15 +1,8 @@
-"""Source-only private worker boundary for the signed stock Xorg route proof.
+"""Private worker boundary for the signed stock Xorg route proof.
 
-The public adapter refuses before opening anything. There is no qualified
-privileged guest coordinator yet. That coordinator must independently pin
-the fresh disposable guest boot and initial namespaces (including genuine
-procfs/sysfs), the exact direct loader image in a clean exec environment,
-the reviewed stock seat's Xorg pidfd and account, and the synthetic action
-authorization. It must own the child, its waits and cleanup even on failure,
-and withhold its private channel from everyone else. Guest root, a matching
-ELF, or the synthetic kernel qualification alone cannot provide that custody.
-
-Future deployment uses one initially unnamed SEQPACKET pair and one deadline. The
+The disposable-guest supervisor binds the original Xorg task, loader image
+and one independently approved stock-browser action. An unbound actor or
+worker cannot start a trace. Use one initially unnamed SEQPACKET pair. The
 supervisor sends one plan plus its original Xorg pidfd, then awaits READY.
 After the separate action/checks it sends STOP and half-closes. The worker
 must observe that EOF before collecting. It closes the perf event and every
@@ -18,12 +11,13 @@ without shutdown and exits. The supervisor exposes the result only after
 the exact child's verified zero exit, its socket EOF, and a real reap.
 """
 
-from contextlib import contextmanager, ExitStack, suppress
+from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
 from math import ceil
 import os
 from pathlib import Path
-import re
 import select
+import signal
 import socket
 import stat
 from struct import Struct
@@ -34,6 +28,7 @@ from . import stock_window, xorg_click_trace as trace
 from .conversion_registry_guardian import GuardianUnverified, _arm_lifetime
 from .send_coordination import HeldSendChild, SendCoordinationRefused
 from .x11_delivery import DeliveryUnverified, _require
+from .xorg_click_guest import GuestBoot, _WORKER_PACKAGE, require_disposable_vm
 
 
 _CATEGORY = "xorg-trace-loader-unverified"
@@ -45,15 +40,28 @@ _ACCOUNT = Struct("<II")
 _PLAN, _READY, _STOP, _RESULT = b"XCP1", b"XCA1", b"XCT1", b"XCR1"
 _MAX_FRAME = len(_RESULT) + trace.SNAPSHOT_SIZE
 _ZERO_NONCE = bytes(16)
+_ACTOR = ContextVar("studio-xorg-click-actor", default=None)
+_RETIRE_NS = trace._NS
 
 
-def _require_verified_supervisor():
-    raise DeliveryUnverified(_UNAVAILABLE)
+def _require_verified_supervisor(boot=None):
+    _require(type(boot) is GuestBoot, _UNAVAILABLE)
+    boot.current()
 
 
-def arm_probe(_plan):
-    """Unavailable until the disposable-guest coordinator is qualified."""
-    _require_verified_supervisor()
+def arm_probe(plan, *, action_role=None):
+    """Arm the loan only for the fixed role selected by the scoped click caller.
+
+    Pass the caller's role independently of the reviewed scope, for example
+    ``partial(arm_probe, action_role="show-panels")`` as the collector callback.
+    Omitting the role refuses; it cannot select the loan's role implicitly.
+    """
+    actor = _ACTOR.get()
+    _require(actor is not None, _UNAVAILABLE)
+    from .xorg_click_supervisor import _ActorProbe
+
+    _require(type(actor) is _ActorProbe, _UNAVAILABLE)
+    return actor.arm(plan, action_role=action_role)
 
 
 def _live_deadline(deadline):
@@ -112,7 +120,9 @@ def _receive(wire, expected, *, descriptor_into=None):
         unexpected = False
         for level, kind, value in controls:
             if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
-                for (fd,) in _FD.iter_unpack(value):
+                complete = len(value) // _FD.size * _FD.size
+                unexpected |= complete != len(value)
+                for (fd,) in _FD.iter_unpack(value[:complete]):
                     held.callback(os.close, fd)
                     descriptors.append(fd)
             elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
@@ -198,6 +208,13 @@ def _pidinfo(fd, pid):
 
 
 def _live_pidfd(fd, pid):
+    _require(
+        type(fd) is int
+        and fd >= 3
+        and not os.get_inheritable(fd)
+        and os.readlink(f"/proc/thread-self/fd/{fd}") == "anon_inode:[pidfd]",
+        _CATEGORY,
+    )
     poll = select.poll()
     poll.register(fd, select.POLLIN)
     _require(not poll.poll(0), _CATEGORY)
@@ -206,9 +223,12 @@ def _live_pidfd(fd, pid):
 
 
 class _PinnedTask:
-    def __init__(self, files, pid, uid, gid, original):
+    def __init__(self, files, pid, uid, gid, original, boot=None):
         self.pid, self.original = pid, original
         self.uid, self.gid = uid, gid
+        self.peer = (pid, uid, gid)
+        self.executable = _XORG
+        self._boot = boot
         self.proc = Path("/proc") / str(pid)
         _live_pidfd(original, pid)
         self.pidfd = os.pidfd_open(pid)
@@ -226,6 +246,8 @@ class _PinnedTask:
 
     def current(self):
         _require(not self._poll.poll(0), _CATEGORY)
+        if self._boot is not None:
+            self._boot.current(self.pid)
         _pidinfo(self.original, self.pid)
         _pidinfo(self.pidfd, self.pid)
         proc = self.proc.stat()
@@ -242,6 +264,9 @@ class _PinnedTask:
             _CATEGORY,
         )
 
+    def pmu_type(self):
+        return self._boot.pmu_type()
+
 
 def _object_bytes(fd):
     info = os.fstat(fd)
@@ -252,16 +277,23 @@ def _object_bytes(fd):
     return data
 
 
-def _worker_exchange(wire, object_fd, deadline):
-    """Candidate body for the future already-admitted dedicated worker."""
+def _worker_exchange(wire, object_fd, deadline, *, expected_boot=None):
+    """Enter only from the pinned, fresh worker image on the admitted boot."""
     try:
-        _serve(wire, object_fd, deadline)
+        _require(
+            expected_boot is not None and __package__ == _WORKER_PACKAGE, _UNAVAILABLE
+        )
+        with wire, ExitStack() as files:
+            files.callback(os.close, object_fd)
+            boot = GuestBoot(files, expected_boot, deadline)
+            require_disposable_vm(deadline)
+            _serve(files, wire, object_fd, deadline, boot)
     except (OSError, AttributeError, GuardianUnverified, stock_window.WindowUnverified):
         raise DeliveryUnverified(_CATEGORY) from None
 
 
-def _serve(wire, object_fd, deadline):
-    _require_verified_supervisor()
+def _serve(files, wire, object_fd, deadline, boot):
+    _require_verified_supervisor(boot)
     parent = os.getppid()
     _live_deadline(deadline)
     _require(
@@ -281,40 +313,37 @@ def _serve(wire, object_fd, deadline):
     )
     # This applies only to the fixture's dedicated worker process.
     _arm_lifetime(parent, deadline)
-    with wire, ExitStack() as files:
-        files.callback(os.close, object_fd)
-        raw, original = _expect(wire, expected, deadline, descriptor_into=files)
-        header = len(_PLAN) + _ACCOUNT.size
-        _require(
-            raw.startswith(_PLAN) and len(raw) == header + trace._CONFIG.size, _CATEGORY
-        )
-        uid, gid = _ACCOUNT.unpack_from(raw, len(_PLAN))
-        config = raw[header:]
-        expiry, nonce, pid = _plan_values(config, uid, gid, deadline)
-        task = _PinnedTask(files, pid, uid, gid, original)
-        data = _object_bytes(object_fd)
+    raw, original = _expect(wire, expected, deadline, descriptor_into=files)
+    header = len(_PLAN) + _ACCOUNT.size
+    _require(
+        raw.startswith(_PLAN) and len(raw) == header + trace._CONFIG.size, _CATEGORY
+    )
+    uid, gid = _ACCOUNT.unpack_from(raw, len(_PLAN))
+    config = raw[header:]
+    expiry, nonce, pid = _plan_values(config, uid, gid, deadline)
+    task = _PinnedTask(files, pid, uid, gid, original, boot)
+    data = _object_bytes(object_fd)
 
-        def finish():
-            _require(_receive(wire, expected) == (None, None), _CATEGORY)
-            _send(wire, _READY + nonce)
-            _require(
-                _expect(wire, expected, expiry, liveness_fd=task.pidfd)
-                == (_STOP + nonce, None)
-                and _expect(wire, expected, expiry, liveness_fd=task.pidfd)
-                == (b"", None),
-                _CATEGORY,
-            )
-
-        snapshot = kernel._capture(task, config, data, finish)
+    def finish():
+        _require(_receive(wire, expected) == (None, None), _CATEGORY)
+        _send(wire, _READY + nonce)
         _require(
-            len(snapshot) == trace.SNAPSHOT_SIZE
-            and trace._RESULT.unpack_from(snapshot) == (nonce, 2, 0, 0, 2),
+            _expect(wire, expected, expiry, liveness_fd=task.pidfd)
+            == (_STOP + nonce, None)
+            and _expect(wire, expected, expiry, liveness_fd=task.pidfd) == (b"", None),
             _CATEGORY,
         )
-        task.current()
-        files.close()
-        _require(monotonic_ns() < expiry, _CATEGORY)
-        _send(wire, _RESULT + snapshot)
+
+    snapshot = kernel._capture(task, config, data, finish)
+    _require(
+        len(snapshot) == trace.SNAPSHOT_SIZE
+        and trace._RESULT.unpack_from(snapshot) == (nonce, 2, 0, 0, 2),
+        _CATEGORY,
+    )
+    task.current()
+    files.close()
+    _require(monotonic_ns() < expiry, _CATEGORY)
+    _send(wire, _RESULT + snapshot)
 
 
 def _receive_reaped(wire, child, expected, nonce, deadline):
@@ -339,15 +368,39 @@ def _receive_reaped(wire, child, expected, nonce, deadline):
             _CATEGORY,
         )
     finally:
-        _require(child.reap(deadline=deadline / trace._NS) == 0, _CATEGORY)
+        reap_by = (monotonic_ns() + _RETIRE_NS) / trace._NS
+        _require(child.reap(deadline=reap_by) == 0, _CATEGORY)
     _require(monotonic_ns() < deadline, _CATEGORY)
     return raw[len(_RESULT) :]
 
 
+def _retire(child):
+    """After closing the socket, verify reap or report uncertain retirement."""
+    child._owned()
+    _require(not child.custody_lost, "xorg-trace-loader-retirement-unverified")
+    if child.exit_code is not None:
+        return
+    deadline = monotonic_ns() + _RETIRE_NS
+    poll = select.poll()
+    poll.register(child._pidfd, select.POLLIN)
+    if child._peek() is None and not poll.poll(100):
+        # Signal only the independently held direct child. It normally exits
+        # on socket EOF, including on cancellation before READY.
+        try:
+            signal.pidfd_send_signal(child._pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        _wait(child._pidfd, deadline)
+    _require(
+        child.reap(deadline=deadline / trace._NS) is not None,
+        "xorg-trace-loader-retirement-unverified",
+    )
+
+
 @contextmanager
-def _supervisor_exchange(plan, original, uid, gid, deadline, spawn):
-    """Candidate adapter; `spawn` retains exclusive direct-child custody."""
-    _require_verified_supervisor()
+def _supervisor_exchange(plan, original, uid, gid, deadline, spawn, *, boot=None):
+    """The private original loader protocol; `spawn` owns exclusive waits."""
+    _require_verified_supervisor(boot)
     snapshot = None
     child = None
 
@@ -393,13 +446,10 @@ def _supervisor_exchange(plan, original, uid, gid, deadline, spawn):
     except (OSError, SendCoordinationRefused, stock_window.WindowUnverified):
         raise DeliveryUnverified(_CATEGORY) from None
     finally:
-        if (
-            type(child) is HeldSendChild
-            and child.exit_code is None
-            and not child.custody_lost
-            and monotonic_ns() < deadline
-        ):
-            # The socket is already closed. Keep custody with the supervisor
-            # if polling expires or another failure left exit uncertain.
-            with suppress(SendCoordinationRefused):
-                child.reap(deadline=deadline / trace._NS)
+        if type(child) is HeldSendChild:
+            try:
+                _retire(child)
+            except (DeliveryUnverified, OSError, SendCoordinationRefused):
+                raise DeliveryUnverified(
+                    "xorg-trace-loader-retirement-unverified"
+                ) from None
