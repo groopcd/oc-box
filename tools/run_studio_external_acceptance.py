@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 from types import ModuleType
 import zipfile
 
@@ -799,6 +800,16 @@ def exercise_once(interpreter, argv, env, batch):
             return None, True
 
 
+def _run_workspace_only_v2_cases(_invocation, _admission, _deadline):
+    """Reserved for the exact installed, ordered case-worker supervisor.
+
+    The supervisor must return its live coordinator, the exact same-run
+    snapshots, and its hash-pinned coordination module. The earlier
+    one-exercise file handoff cannot establish v2 worker provenance.
+    """
+    raise Refused()
+
+
 def viewport_import_origin(origin, venv):
     # Tumbleweed puts venv/lib64 on sys.path before venv/lib. Admit only
     # the standard venv's exact relative alias to the checked install tree.
@@ -1426,57 +1437,69 @@ def main(argv=None):
         read_pin(copies["opencode_v2"], maximum=512 * _MIB, expected=native_sha)
         for key, digest in image_pins.items():
             read_pin(copies[key], maximum=_IMAGE_MAX, expected=digest)
-        code, cancelled = exercise_once(
-            interpreter,
-            [
-                copies["exercise"],
-                "--source",
-                source,
-                "--expect-commit",
-                identity["commit"],
-                "--runner",
-                runner,
-                "--batch",
-                batch,
-                "--admission",
-                receipt,
-                "--fixture-dir",
-                fixture_dir,
-                "--oc-box",
-                launcher,
-                "--opencode-v2",
-                copies["opencode_v2"],
-                *(
-                    item
-                    for key in image_pins
-                    for item in ("--" + key.replace("_", "-"), copies[key])
-                ),
-                "--podman",
-                podman,
-                *(item for name in _BROWSERS for item in ("--" + name, paths[name])),
-            ],
-            env,
+        exercise_argv = [
+            copies["exercise"],
+            "--source",
+            source,
+            "--expect-commit",
+            identity["commit"],
+            "--runner",
+            runner,
+            "--batch",
             batch,
-        )
-        result["exercise_exit"] = code
-        result["exercise_cancelled"] = cancelled
-        phase = "live-observations"
-        complete = False
-        if code is not None:
+            "--admission",
+            receipt,
+            "--fixture-dir",
+            fixture_dir,
+            "--oc-box",
+            launcher,
+            "--opencode-v2",
+            copies["opencode_v2"],
+            *(
+                item
+                for key in image_pins
+                for item in ("--" + key.replace("_", "-"), copies[key])
+            ),
+            "--podman",
+            podman,
+            *(item for name in _BROWSERS for item in ("--" + name, paths[name])),
+        ]
+        if workspace_v2:
+            phase = "live-case-workers-unavailable"
+            coordinator, snapshots, coordination = _run_workspace_only_v2_cases(
+                (interpreter, exercise_argv, env, batch),
+                report,
+                monotonic() + _RUN_SECONDS,
+            )
+            phase = "live-observations"
             read_pin(receipt, maximum=_ADMISSION_MAX, expected=receipt_sha)
-            evidence_path = batch / contract.LIVE_REPORT
-            info = evidence_path.lstat()
-            require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
-            _, evidence = read_pin(evidence_path, maximum=64 * 1024, read=True)
-            if profile:
-                result["observations"], complete = contract.workspace_only_observations(
-                    evidence, report, receipt_sha, oracle, profile=profile
-                )
-            else:
-                result["observations"], complete = contract.observations(
-                    evidence, report, receipt_sha, oracle
-                )
-        require(code == 0 and not cancelled and complete)
+            result["observations"] = contract.workspace_only_v2_worker_summary(
+                coordinator, snapshots, receipt_sha, oracle, coordination=coordination
+            )
+            result.update(exercise_exit=0, exercise_cancelled=False)
+        else:
+            code, cancelled = exercise_once(interpreter, exercise_argv, env, batch)
+            result["exercise_exit"] = code
+            result["exercise_cancelled"] = cancelled
+            phase = "live-observations"
+            complete = False
+            if code is not None:
+                read_pin(receipt, maximum=_ADMISSION_MAX, expected=receipt_sha)
+                evidence_path = batch / contract.LIVE_REPORT
+                info = evidence_path.lstat()
+                require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
+                _, evidence = read_pin(evidence_path, maximum=64 * 1024, read=True)
+                if profile:
+                    result["observations"], complete = (
+                        contract.workspace_only_observations(
+                            evidence, report, receipt_sha, oracle, profile=profile
+                        )
+                    )
+                else:
+                    result["observations"], complete = contract.observations(
+                        evidence, report, receipt_sha, oracle
+                    )
+            require(code == 0 and not cancelled and complete)
         phase = "final-source-and-install-recheck"
         require(
             source_snapshot(
