@@ -47,7 +47,7 @@ class DuplexError(ValueError):
         super().__init__("Native duplex worker protocol failed.")
 
 
-def _owns_tcp_socket(proc, server_port, client_port, deadline):
+def _tcp_socket_path(proc, server_port, client_port, deadline):
     """Match one exact loopback listener or one reverse established tuple."""
     inodes = set()
     state = b"0A" if client_port is None else b"01"
@@ -73,18 +73,23 @@ def _owns_tcp_socket(proc, server_port, client_port, deadline):
     if len(inodes) > 1:
         raise DuplexError()
     if not inodes or b"0" in inodes:
-        return False
-    target = "socket:[" + next(iter(inodes)).decode("ascii") + "]"
+        return None
+    inode = int(next(iter(inodes)))
+    target = f"socket:[{inode}]"
     with os.scandir(proc + "/fd") as files:
         for count, item in enumerate(files, 1):
             if count > 512 or monotonic() >= deadline:
                 raise DuplexError()
             try:
                 if os.readlink(item.path) == target:
-                    return True
+                    return item.path, inode
             except FileNotFoundError:
                 pass  # An unrelated native descriptor may close.
-    return False
+    return None
+
+
+def _owns_tcp_socket(proc, server_port, client_port, deadline):
+    return _tcp_socket_path(proc, server_port, client_port, deadline) is not None
 
 
 def _original_peer(stream, pid, deadline):
