@@ -175,6 +175,7 @@ class TerminalHandle:
     session_id: str = ""
     existing_only: bool = False
     spawn_guard: object = field(default=None, repr=False)
+    _pass_fds: tuple[int, ...] = field(default=(), init=False, repr=False)
 
 
 @dataclass

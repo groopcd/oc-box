@@ -67,7 +67,9 @@ class LocalPTY:
         self._pending = bytearray()
         self._on_close = None
 
-    def connect(self, command, env, on_close=None, *, columns=80, rows=24):
+    def connect(
+        self, command, env, on_close=None, *, columns=80, rows=24, _pass_fds=()
+    ):
         if self.fd is not None or self.process is not None:
             raise TerminalError("Disconnect the current terminal client first.")
         self._on_close = on_close
@@ -81,6 +83,13 @@ class LocalPTY:
                 or not command
                 or not all(isinstance(part, str) and part for part in command)
                 or not isinstance(env, Mapping)
+                or type(_pass_fds) is not tuple
+                or len(_pass_fds) > 2
+                or any(
+                    type(fd) is not int or fd < 3 or os.get_inheritable(fd)
+                    for fd in _pass_fds
+                )
+                or len(set(_pass_fds)) != len(_pass_fds)
             ):
                 raise ValueError("Invalid client specification")
             child_env = dict(env)  # Never inherit ambient provider/vault values.
@@ -98,6 +107,7 @@ class LocalPTY:
                 stderr=subprocess.DEVNULL,
                 env=child_env,
                 close_fds=True,
+                pass_fds=_pass_fds,
                 start_new_session=True,
             )
             os.set_blocking(master, False)

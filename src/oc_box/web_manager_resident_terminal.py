@@ -16,10 +16,12 @@ from typing import Callable
 
 if __package__:
     from . import session_terminal, tui_backend, workspace_control
+    from . import web_guest_duplex_exec as duplex
     from . import web_guest_worker_drain as workers
     from . import web_manager_access as access, web_manager_terminal_browser as wire
     from . import web_manager_terminal_frames as frames
     from . import web_manager_terminal_stream as streams
+    from . import web_studio_guest_terminal_attachment as attachment
     from .web_studio_guest_durable_fence import RunningGuest
     from .web_studio_guest_owner import GuestOwnerIdentity
     from .web_studio_guest_resident_producer import HeldResidentOwner
@@ -27,11 +29,13 @@ else:
     import session_terminal
     import tui_backend
     import workspace_control
+    import web_guest_duplex_exec as duplex
     import web_guest_worker_drain as workers
     import web_manager_access as access
     import web_manager_terminal_browser as wire
     import web_manager_terminal_frames as frames
     import web_manager_terminal_stream as streams
+    import web_studio_guest_terminal_attachment as attachment
     from web_studio_guest_durable_fence import RunningGuest
     from web_studio_guest_owner import GuestOwnerIdentity
     from web_studio_guest_resident_producer import HeldResidentOwner
@@ -344,6 +348,7 @@ class _PreparedTerminal:
         single_lifetime = admission.single_lifetime
         end = admission.approval.grant.expires_at
         attempt = issued = None
+        channel = None
         closed = False
 
         def exact(deadline):
@@ -407,12 +412,31 @@ class _PreparedTerminal:
                     or monotonic() >= deadline
                 ):
                     raise ResidentTerminalError()
-                # Set before Popen: uncertainty is not non-admission.
-                self._native_attempt = attempt
-                yield
+                if duplex._bound_socket_client(owner, scope.identity) is not channel:
+                    raise ResidentTerminalError()
+                if channel is None:
+                    # Set before Popen: uncertainty is not non-admission.
+                    self._native_attempt = attempt
+                    yield
+                    return
+                with attachment.prepare_child(
+                    channel, attempt, owner.ready.password, deadline=deadline
+                ) as (command, descriptors):
+                    if not exact(deadline) or not workspace_control.unchanged(
+                        path, owner.stop_token
+                    ):
+                        raise ResidentTerminalError()
+                    issued.command = command
+                    issued._pass_fds = descriptors
+                    self._native_attempt = attempt
+                    try:
+                        yield
+                    finally:
+                        issued.command = []
+                        issued._pass_fds = ()
 
         def attach(workspace, session, *, existing_only):
-            nonlocal issued, attempt
+            nonlocal issued, attempt, channel
             deadline = min(end, monotonic() + _START_SECONDS)
             if (
                 existing_only is not True
@@ -432,10 +456,15 @@ class _PreparedTerminal:
             attempt = NativeAttempt(
                 target, secrets.token_urlsafe(18), self._minted_project
             )
-            command = _command(scope, attempt)
+            channel = duplex._bound_socket_client(owner, scope.identity)
+            if channel is not None and (
+                not minted or owner.custody._first_terminal.created is not target
+            ):
+                raise ResidentTerminalError()
+            command = _command(scope, attempt) if channel is None else None
             issued = tui_backend.TerminalHandle(
-                command,
-                command.environment,
+                [] if command is None else command,
+                {} if command is None else command.environment,
                 close,
                 target.session_id,
                 existing_only=True,

@@ -320,8 +320,13 @@ class ManagerTerminal:
             with nullcontext() if handle.spawn_guard is None else handle.spawn_guard():
                 if not self._authorized():
                     return self._status
+                extra = {"_pass_fds": handle._pass_fds} if handle._pass_fds else {}
                 self._pty.connect(
-                    handle.command, handle.environment, columns=columns, rows=rows
+                    handle.command,
+                    handle.environment,
+                    columns=columns,
+                    rows=rows,
+                    **extra,
                 )
         except tui_terminal.TerminalError:
             return self._retire("client-launch")
