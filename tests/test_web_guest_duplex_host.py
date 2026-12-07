@@ -1,6 +1,6 @@
 """Exercise exact private pipes and child retirement without Podman or Gateway."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import gc
 import os
 from pathlib import Path
@@ -9,10 +9,12 @@ import subprocess
 import sys
 from threading import Thread
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from oc_box import web_guest_duplex_host as host
+from oc_box import web_guest_duplex_exec as executor
 from oc_box import web_guest_duplex_worker as worker
 
 
@@ -63,6 +65,94 @@ if mode == "nonzero":
 
 
 class DuplexHostTests(unittest.TestCase):
+    def test_counted_host_worker_borrows_and_retires_the_original_socket(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            connected = socket.create_connection(listener.getsockname(), timeout=3)
+            remote, _ = listener.accept()
+            with connected, remote:
+                remote.settimeout(3)
+                identity = SimpleNamespace(
+                    endpoint=f"http://127.0.0.1:{port}",
+                    version="2.4.1",
+                    native_pid=4321,
+                )
+                resident = SimpleNamespace(
+                    identity=identity,
+                    owner=SimpleNamespace(
+                        owner=SimpleNamespace(path=Path("/synthetic")),
+                        ready=SimpleNamespace(password="synthetic"),
+                    ),
+                    current=lambda *_, **__: identity,
+                )
+                binding = SimpleNamespace(identity=identity)
+                process = executor._DuplexProcess()
+
+                def native_info():
+                    try:
+                        request = bytearray()
+                        while not request.endswith(b"\r\n\r\n") and len(request) < 4096:
+                            part = remote.recv(1024)
+                            if not part:
+                                return
+                            request.extend(part)
+                        body = (
+                            b'{"version":"2.4.1","pid":4321,"hostname":"synthetic",'
+                            + f'"urls":["{identity.endpoint}"],'.encode()
+                            + b'"paths":{"tmp":"/tmp/synthetic"},"capabilities":{"persistentPty":true}}'
+                        )
+                        remote.sendall(
+                            b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Type: application/json\r\n"
+                            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                            + body
+                        )
+                    except OSError:
+                        return
+
+                service = Thread(target=native_info)
+                service.start()
+                try:
+                    with (
+                        patch.object(
+                            executor, "_resident_lease", return_value=resident
+                        ),
+                        patch.object(
+                            executor.workspace_control,
+                            "admission",
+                            return_value=nullcontext(),
+                        ),
+                        patch.object(
+                            executor, "_command", side_effect=AssertionError("redial")
+                        ),
+                    ):
+                        tunnel = process.start_verified_socket(
+                            binding,
+                            connected,
+                            deadline=monotonic() + 4,
+                            current=lambda _: True,
+                            running=lambda: True,
+                        )
+                        self.assertIs(tunnel, process._tunnel)
+                        self.assertEqual(connected.fileno(), -1)
+                        self.assertTrue(process.retire())
+                    self.assertEqual(remote.recv(1), b"")
+                    listener.setblocking(False)
+                    with self.assertRaises(BlockingIOError):
+                        listener.accept()
+                finally:
+                    if process._tunnel is not None:
+                        process._tunnel.abandon()
+                    child = process._child
+                    if child is not None:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait(timeout=2)
+                        child.stdin.close()
+                        child.stdout.close()
+                    service.join(timeout=3)
+
     @contextmanager
     def child(self, arguments):
         proc = subprocess.Popen(
