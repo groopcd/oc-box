@@ -49,14 +49,19 @@ def _require_verified_supervisor(boot=None):
     boot.current()
 
 
-def arm_probe(plan):
-    """Use the admitted actor's one-use supervisor loan, if one is bound."""
+def arm_probe(plan, *, action_role=None):
+    """Arm the loan only for the fixed role selected by the scoped click caller.
+
+    Pass the caller's role independently of the reviewed scope, for example
+    ``partial(arm_probe, action_role="show-panels")`` as the collector callback.
+    Omitting the role refuses; it cannot select the loan's role implicitly.
+    """
     actor = _ACTOR.get()
     _require(actor is not None, _UNAVAILABLE)
     from .xorg_click_supervisor import _ActorProbe
 
     _require(type(actor) is _ActorProbe, _UNAVAILABLE)
-    return actor.arm(plan)
+    return actor.arm(plan, action_role=action_role)
 
 
 def _live_deadline(deadline):
