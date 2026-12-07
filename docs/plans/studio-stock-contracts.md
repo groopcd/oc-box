@@ -158,6 +158,25 @@ generation; losing the review or its binding does not take that route.
 The browser foreground consumes this original decision and does not ask
 again after native startup.
 
+The engine-side placement check holds the original init and the candidate
+PID 1 through their pidfds. It compares their actual membership in the
+original cgroup from the engine's view. The sibling can share the engine's
+cgroup namespace even when the original init has a private one; a cgroup
+path printed from inside the child is not the membership proof. The check
+also requires separate, correctly rooted procfs views and non-propagating
+clones of the same project and private-home mounts. An extra procfs alias
+can expose the sibling's daemon path or descriptors even when PID translation
+and TCP isolation work.
+
+The private CREATE connector uses the same authenticated TCP socket for
+its native identity check and request. It sends one fixed stock Bash
+request, with `--noprofile --norc -i` and the sealed Readline configuration;
+it cannot retry after losing the reply. Before BIND, the first-shell
+readback can corroborate the exact executable, loader mappings, working
+directory and PTY, without accepting unrelated inherited descriptors. This
+does not install any of the protection or prove the effective startup inputs
+were sealed before execution.
+
 The candidate pre-pair check brackets its empty-inventory reads with the
 same expected TCP listener. It requires the original guest's loopback-only
 network namespace, a single socket descriptor on the native process, and
