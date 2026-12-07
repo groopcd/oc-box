@@ -11,7 +11,11 @@ from .send_coordination import HeldSendChild, SendCoordinationRefused
 
 _CRED = struct.Struct("=iII")
 _PREFIX = {"brave": b"OSA1B", "firefox": b"OSA1F"}
-_OPERATIONS = {"workspace-backup": b"", "workspace-restore": b"T"}
+_OPERATIONS = {
+    "workspace-backup": b"",
+    "workspace-restore": b"T",
+    "session-backup": b"S",
+}
 _MAX_SECONDS = 600
 
 
@@ -48,8 +52,10 @@ class ArchiveForegroundResult:
                 (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)
             ]
         self._wire.settimeout(_remaining(deadline))
+        tree_digest = suffix == b"C" and self._prefix.endswith(b"S")
+        size = len(self._prefix) + 1 + 32 * tree_digest
         data, controls, flags, _ = self._wire.recvmsg(
-            len(self._prefix) + 1,
+            size,
             socket.CMSG_SPACE(_CRED.size),
             socket.MSG_CMSG_CLOEXEC,
         )
@@ -59,10 +65,15 @@ class ArchiveForegroundResult:
                     os.close(fd)
         _require(
             not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-            and data == expected_data
+            and (
+                data == expected_data
+                if not tree_digest
+                else len(data) == size and data.startswith(expected_data)
+            )
             and controls == expected_controls
         )
         _remaining(deadline)
+        return data[len(expected_data) :] if tree_digest else None
 
     def wait_ready(self, *, deadline):
         """Wait for the original admitted launch before a browser proposal."""
@@ -87,11 +98,11 @@ class ArchiveForegroundResult:
         self._phase = "spent"
         try:
             with self._wire:
-                self._receive(b"C", deadline)
+                digest = self._receive(b"C", deadline)
                 self._receive(b"", deadline)
                 _require(self.held.reap(deadline=min(deadline, monotonic() + 10)) == 0)
                 _remaining(deadline)
-            return True
+            return True if digest is None else digest
         except (OSError, ValueError, SendCoordinationRefused):
             raise ArchiveForegroundUnverified() from None
 
@@ -124,6 +135,7 @@ def _completed(installed, result, launch, operation):
         is {
             "workspace-backup": installed.operations.Operation.WORKSPACE_BACKUP,
             "workspace-restore": installed.operations.Operation.WORKSPACE_RESTORE,
+            "session-backup": installed.operations.Operation.SESSION_BACKUP,
         }[operation]
         and type(handoff.result) is installed.operations.LocalResult
         and handoff.result._entry.operation is handoff.audience.operation
@@ -131,9 +143,52 @@ def _completed(installed, result, launch, operation):
     )
 
 
+def _completed_tree(launch, history, workspace):
+    from oc_box import session_backups
+    from oc_box.web_studio_guest_prepared_carrier import _SessionTreeResult
+    from oc_box.web_studio_guest_prepared_wire import TreePathKind
+
+    from . import archive_session_scope as seed
+
+    handoff = launch._workspace_handoff
+    plan, custody = handoff.session_backup, launch.owner.custody
+    proof = custody._tree_result
+    if not (
+        plan is not None
+        and plan.root == seed.ROOT
+        and type(proof) is _SessionTreeResult
+        and proof.matched is True
+        and proof.handoff is handoff
+        and proof.source is history.source is launch._history is custody._checked
+        and proof.source.identity is launch._identity
+        and proof.path_kind in (None, TreePathKind.NULL, TreePathKind.EMPTY)
+        and len(plan.members) == 2
+    ):
+        return None
+    first, child = plan.members
+    if not (
+        first[:2] == (seed.ROOT, None)
+        and child[:2] == (seed.CHILD, seed.ROOT)
+        and first[2:] == child[2:]
+        and first[2] == launch.transport._selected_project
+        and first[3:] == (launch.transport._selected.directory, None, None)
+        and launch.transport._selected.session not in (seed.ROOT, seed.CHILD)
+    ):
+        return None
+    selected = handoff.actions._checked_backup_exports(history.source, plan)
+    if type(selected) is not list or len(selected) != 2:
+        return None
+    payload = {
+        "source": {"origin": "workspace", "store": workspace, "id": seed.ROOT},
+        "sessions": selected,
+    }
+    session_backups._review(payload)
+    return seed.sha256_payload(payload)
+
+
 @contextmanager
 def observe_console(handoff, wire, browser, *, operation, workspace, root):
-    """Observe only the normal installed foreground, and send no private metadata."""
+    """Observe the installed foreground; only the private wire carries a tree digest."""
     from oc_box import oc_box as box, web_studio_installed as installed
     from oc_box.web_manager_archive_receiver import Receiver
 
@@ -163,6 +218,10 @@ def observe_console(handoff, wire, browser, *, operation, workspace, root):
             and run._workspace_only is True
             and run._terminal_binding is None
             and type(run._archive_receiver) is Receiver
+            and (
+                operation != "session-backup"
+                or run.state._reads._session_backup_proposals is not None
+            )
         )
         publish(b"R", deadline)
         launch = run
@@ -179,7 +238,13 @@ def observe_console(handoff, wire, browser, *, operation, workspace, root):
                 and status.code == 0
                 and _completed(installed, observation.result, launch, operation)
             ):
-                publish(b"C", deadline)
-                wire.shutdown(socket.SHUT_WR)
+                digest = (
+                    _completed_tree(launch, observation.result.history, workspace)
+                    if operation == "session-backup"
+                    else b""
+                )
+                if digest is not None:
+                    publish(b"C" + digest, deadline)
+                    wire.shutdown(socket.SHUT_WR)
             raise
     raise ArchiveForegroundUnverified()  # The installed console exits through SystemExit.

@@ -1,7 +1,7 @@
 """Read-only authentication of one fresh synthetic portable workspace archive."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from io import BytesIO
 from itertools import islice
@@ -16,6 +16,8 @@ from time import monotonic
 
 from oc_box import backup_archive, backup_crypto, backups, oc_box as box
 from oc_box import web_studio_guest_prepared_profile as prepared
+
+from . import archive_stopped_history
 
 
 _COMPONENTS = ("home.age", "key.age", "manifest.age", "project.age", "registry.age")
@@ -38,6 +40,7 @@ class _VerifiedPortable:
     digest: bytes
     manifest: dict
     sqlite: tuple
+    history: bytes | None = None
 
 
 def _require(ok):
@@ -113,16 +116,20 @@ class _Destination:
             )
 
 
-@contextmanager
 def destination(batch):
     """Reserve one fresh output directory, leaving any result for later cleanup."""
+    return _new_destination(batch, "workspace-backup", "portable.ocbox")
+
+
+@contextmanager
+def _new_destination(batch, parent_name, archive_name):
     try:
         _require(batch.is_absolute() and batch.resolve(strict=True) == batch)
         _require(_private_directory(batch.stat()))
-        parent = batch / "workspace-backup"
+        parent = batch / parent_name
         parent.mkdir(mode=0o700)
         with backup_crypto.reviewed_directory(parent) as fd:
-            output = _Destination(parent / "portable.ocbox", fd)
+            output = _Destination(parent / archive_name, fd)
             output.require_absent()
             yield output
     except (OSError, backup_crypto.BackupError):
@@ -154,7 +161,9 @@ def recheck(verified, *, deadline):
             )
 
 
-def _components(source, size, deadline):
+def _components(
+    source, size, deadline, *, names=_COMPONENTS, limits=None, strict_padding=False
+):
     parts = {}
     offset = 0
     with tarfile.open(
@@ -163,16 +172,33 @@ def _components(source, size, deadline):
         for member in archive:
             _require(
                 monotonic() < deadline
-                and len(parts) < len(_COMPONENTS)
-                and member.name == _COMPONENTS[len(parts)]
+                and len(parts) < len(names)
+                and member.name == names[len(parts)]
                 and member.type == tarfile.REGTYPE
                 and not member.pax_headers
                 and member.offset == offset
                 and member.offset_data == offset + tarfile.BLOCKSIZE
                 and len(_AGE_PREFIX)
                 < member.size
-                <= (_MAX_ARCHIVE if member.name == "home.age" else _MAX_SMALL)
+                <= (
+                    limits[member.name]
+                    if limits is not None
+                    else (_MAX_ARCHIVE if member.name == "home.age" else _MAX_SMALL)
+                )
             )
+            if strict_padding:
+                header = os.pread(source.fileno(), tarfile.BLOCKSIZE, offset)
+                padding = (-member.size) % tarfile.BLOCKSIZE
+                _require(
+                    member.mode == 0o600
+                    and member.uid == member.gid == 0
+                    and not member.linkname
+                    and header[257:263] == b"ustar\0"
+                    and os.pread(
+                        source.fileno(), padding, member.offset_data + member.size
+                    )
+                    == bytes(padding)
+                )
             blocks = (member.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE
             offset = member.offset_data + blocks * tarfile.BLOCKSIZE
             _require(offset <= size)
@@ -186,7 +212,7 @@ def _components(source, size, deadline):
         (minimum + tarfile.RECORDSIZE - 1) // tarfile.RECORDSIZE * tarfile.RECORDSIZE
     )
     _require(
-        tuple(parts) == _COMPONENTS
+        tuple(parts) == names
         and size == rounded
         and os.pread(source.fileno(), size - offset, offset) == bytes(size - offset)
     )
@@ -194,6 +220,7 @@ def _components(source, size, deadline):
 
 
 def _decrypt(age, identity, ciphertext, deadline):
+    identity.seek(0)
     remaining = deadline - monotonic()
     _require(remaining > 0)
     with backup_crypto.memory_file() as plain:
@@ -214,6 +241,24 @@ def _decrypt(age, identity, ciphertext, deadline):
         )
         plain.seek(0)
         return plain.read(size)
+
+
+def _unwrap(age, ciphertext, passphrase, deadline):
+    # Use the pinned implementation's separate echo-disabled native age PTY.
+    _require(deadline - monotonic() > 40)
+    with backup_crypto.memory_file(ciphertext) as wrapped:
+        private = backup_crypto._passphrase_tool(
+            [age, "--decrypt"], passphrase.decode("ascii"), source=wrapped
+        )
+    lines = [
+        line.strip()
+        for line in private.splitlines()
+        if line.strip() and not line.startswith(b"#")
+    ]
+    _require(
+        len(lines) == 1 and re.fullmatch(rb"AGE-SECRET-KEY-1[0-9A-Z]{58}", lines[0])
+    )
+    return private
 
 
 def _matched_files(plain, wanted, deadline):
@@ -249,22 +294,7 @@ def verify(output, *, age, passphrase, data, sqlite, deadline):
     try:
         with output.open_published() as (source, size):
             parts = _components(source, size, deadline)
-            # The pinned runtime's age adapter owns a separate echo-disabled PTY.
-            # It has its own fixed 30s deadline and bounded cleanup.
-            _require(deadline - monotonic() > 40)
-            with backup_crypto.memory_file(parts.pop("key.age")) as wrapped:
-                private = backup_crypto._passphrase_tool(
-                    [age, "--decrypt"], passphrase.decode("ascii"), source=wrapped
-                )
-            lines = [
-                line.strip()
-                for line in private.splitlines()
-                if line.strip() and not line.startswith(b"#")
-            ]
-            _require(
-                len(lines) == 1
-                and re.fullmatch(rb"AGE-SECRET-KEY-1[0-9A-Z]{58}", lines[0])
-            )
+            private = _unwrap(age, parts.pop("key.age"), passphrase, deadline)
             with backup_crypto.memory_file(private) as identity:
                 manifest = json.loads(
                     _decrypt(age, identity, parts.pop("manifest.age"), deadline)
@@ -331,6 +361,9 @@ def verify_stopped_archive(original, output, *, age, passphrase, deadline):
             project, home, deadline=min(deadline, monotonic() + 10)
         ) as pins:
             snapshot = prepared._snapshot_sqlite(pins, min(deadline, monotonic() + 10))
+            history = archive_stopped_history.observe(
+                pins, min(deadline, monotonic() + 8)
+            )
             result = verify(
                 output,
                 age=age,
@@ -344,6 +377,6 @@ def verify_stopped_archive(original, output, *, age, passphrase, deadline):
                 == snapshot.digests
             )
         original.require_stopped(deadline=deadline)
-        return result
+        return replace(result, history=history)
     except Exception:
         raise BackupArtifactUnverified() from None

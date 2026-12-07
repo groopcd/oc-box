@@ -9,6 +9,7 @@ import test_studio_stock_window as fx
 from tools import exercise_studio_installed_podman as exercise
 from tools.studio_installed_fixture import archive_result_witness as archive
 from tools.studio_installed_fixture import archive_workspace_button as proposal
+from tools.studio_installed_fixture import archive_session_button
 from tools.studio_installed_fixture import stock_window as ax
 
 
@@ -120,6 +121,7 @@ class ArchiveResultWitnessTests(unittest.TestCase):
         with _tab(fx._BROWSERS[0], "studio-workspace-actions") as (tree, tab):
             tree.names[_TEXT] = f"Back up workspace: {_WAITING}"
             case = object.__new__(exercise.InstalledWorkspaceBackup)
+            case._history_check = None
             case._owned = Mock()  # The process tests cover sealed launch custody.
             case._phase = "proposed"
             case._deadline = monotonic() + 10
@@ -212,6 +214,44 @@ class ArchiveResultWitnessTests(unittest.TestCase):
                     proposal.hit(
                         tab._manager, target, end, enabled=False, previous=path
                     )
+
+    def test_session_request_cannot_use_the_workspace_archive_card(self):
+        for mount in ("studio-session-backup-result", "studio-workspace-actions"):
+            with self.subTest(mount=mount), _tab(fx._BROWSERS[0], mount) as (tree, tab):
+                tree.children[_CARD].append(_TOOLBAR)
+                tree.children[_TOOLBAR] = [_BACKUP]
+                tree.roles.update({_TOOLBAR: "section", _BACKUP: "push button"})
+                tree.markup.update(
+                    {
+                        _TOOLBAR: {"tag": "div", "class": "workspace-manager-toolbar"},
+                        _BACKUP: {"tag": "button"},
+                    }
+                )
+                tree.names.update(
+                    {
+                        _BACKUP: "Request: Back up sessions",
+                        _TEXT: "No operation requested.",
+                    }
+                )
+                tree.states[_BACKUP] = sum(
+                    1 << bit
+                    for bit in (ax._ENABLED, ax._SENSITIVE, ax._SHOWING, ax._VISIBLE)
+                )
+                options = dict(enabled=True, previous=None)
+                with patch.object(ax._Read, "at_point", return_value=_BACKUP):
+                    args = (
+                        tab._manager,
+                        SimpleNamespace(root_x=30, root_y=45),
+                        monotonic() + 5,
+                    )
+                    if mount == "studio-session-backup-result":
+                        self.assertEqual(
+                            archive_session_button.hit_request(*args, **options)[-1],
+                            _BACKUP,
+                        )
+                    else:
+                        with self.assertRaises(ax.WindowUnverified):
+                            archive_session_button.hit_request(*args, **options)
 
     def test_status_copy_alone_does_not_establish_delivery(self):
         for change in (

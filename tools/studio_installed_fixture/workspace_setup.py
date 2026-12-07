@@ -201,15 +201,16 @@ class _CaseStore:
 
     def inventory(self, expected, deadline):
         for args, name in zip(stock._INVENTORIES, expected, strict=True):
-            output = self._command(args, deadline)
-            # Exactly zero or one positive result, including external containers.
-            if name is None:
-                _require(output == b"")
-            else:
-                row = f"{name}\n".encode("ascii")
-                _require(
-                    output == row or (args[0] == "image" and output == b"sha256:" + row)
-                )
+            names = () if name is None else (name,) if type(name) is str else name
+            output = self._command(args, deadline).decode("ascii")
+            rows = output.splitlines()
+            if args[0] == "image":
+                rows = [row.removeprefix("sha256:") for row in rows]
+            _require(
+                (not output or output.endswith("\n"))
+                and len(rows) == len(names)
+                and set(rows) == set(names)
+            )
 
     def load(self, stream, image, recheck_image, deadline):
         self.inventory((None, None, None), deadline)
@@ -515,6 +516,7 @@ class PreparedSendWorkspace:
     root: str
     staged: profile._StagedProfile
     _verify: Callable
+    _adopt_restore: Callable
 
     def require_initial(self, *, deadline):
         """Check the original seed and untouched passive generation before primary."""
@@ -523,6 +525,10 @@ class PreparedSendWorkspace:
     def require_stopped(self, *, deadline):
         """Recheck retained exact resources, separately from owner exit evidence."""
         self._verify(deadline, initial=False)
+
+    def adopt_archive_restore(self, restore_witness, *, deadline):
+        """Record only the independently verified, still-stopped archive addition."""
+        self._adopt_restore(self, restore_witness, deadline)
 
 
 @contextmanager
@@ -607,8 +613,9 @@ def prepare_send_workspace(handoff, browser, *, disk_mount, deadline):
                     prepared.pin(str(project), str(home), deadline=_until(deadline, 10))
                 )
                 baseline = prepared._snapshot_sqlite(pins, _until(deadline, 10)).digests
+                extra = None
 
-                def verify(deadline, *, initial, registration=None):
+                def verify(deadline, *, initial, registration=None, addition=None):
                     try:
                         expected = data if registration is None else registration
                         row, current_mounts = store._inspect(data, container, deadline)
@@ -623,9 +630,19 @@ def prepare_send_workspace(handoff, browser, *, disk_mount, deadline):
                         )
                         home_pin.recheck()
                         store._volume(data, home, deadline)
-                        store.inventory(
-                            (container, data["home_volume"], image), deadline
-                        )
+                        additional = extra if addition is None else addition
+                        if additional is None:
+                            inventory = container, data["home_volume"], image
+                        else:
+                            new_id, new_home = additional._workspace_addition(
+                                store, deadline
+                            )
+                            inventory = (
+                                (container, new_id),
+                                (data["home_volume"], new_home),
+                                image,
+                            )
+                        store.inventory(inventory, deadline)
                         with profile.pin_staged_profile(
                             project,
                             home,
@@ -656,8 +673,23 @@ def prepare_send_workspace(handoff, browser, *, disk_mount, deadline):
                 box.atomic_json(path, data, durable=True)
                 _require(box.find_workspace(project) == (path, data))
 
+            def adopt_restore(original, witness, deadline):
+                nonlocal extra
+                # Deferred import: ordinary Send setup never needs archive code.
+                from .archive_workspace_restore import _RestoreWitness
+
+                _require(
+                    extra is None
+                    and type(witness) is _RestoreWitness
+                    and witness.source._original is original
+                    and witness.source.store is proof
+                    and witness.source.container_id == container
+                )
+                verify(deadline, initial=False, addition=witness)
+                extra = witness
+
             setup = PreparedSendWorkspace(
-                proof, path, data["id"], container, root, staged, verify
+                proof, path, data["id"], container, root, staged, verify, adopt_restore
             )
         except Exception:
             raise WorkspaceSetupRefused(_REFUSAL) from None

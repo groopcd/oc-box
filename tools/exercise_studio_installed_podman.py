@@ -54,6 +54,9 @@ _ARCHIVE_BACKUP_PROMPT = _FIXTURE_PACKAGE + ".archive_backup_prompt"
 _ARCHIVE_BACKUP_ARTIFACT = _FIXTURE_PACKAGE + ".archive_backup_artifact"
 _ARCHIVE_RESTORE = _FIXTURE_PACKAGE + ".archive_workspace_restore"
 _ARCHIVE_RESTORE_PROMPT = _FIXTURE_PACKAGE + ".archive_restore_prompt"
+_ARCHIVE_SESSION_SEED = _FIXTURE_PACKAGE + ".archive_session_seed"
+_ARCHIVE_SESSION_PROMPT = _FIXTURE_PACKAGE + ".archive_session_prompt"
+_ARCHIVE_SESSION_ARTIFACT = _FIXTURE_PACKAGE + ".archive_session_artifact"
 _PROVIDER_PROFILE = _FIXTURE_PACKAGE + ".provider_profile"
 _WORKSPACE_SETUP = _FIXTURE_PACKAGE + ".workspace_setup"
 _X11_INPUT = _FIXTURE_PACKAGE + ".x11_input"
@@ -205,9 +208,10 @@ def bootstrap(loans, stack):
             require(len(data) == PIN_SIZE and not loans)
         elif data[:4] == b"OSFA":
             scope = data[PIN_SIZE:]
-            require(not loans and scope in (b"B", b"F", b"BR", b"FR"))
+            operations = {b"": "workspace-backup", b"R": "workspace-restore", b"S": "session-backup"}
+            require(not loans and scope[:1] in (b"B", b"F") and scope[1:] in operations)
             archive_browser = "brave" if scope[:1] == b"B" else "firefox"
-            archive_operation = "workspace-restore" if scope[1:] else "workspace-backup"
+            archive_operation = operations[scope[1:]]
         else:
             frame = data[PIN_SIZE:PIN_SIZE + PLAN_SIZE]
             case_plan = data[PIN_SIZE + PLAN_SIZE:]
@@ -1028,7 +1032,7 @@ class InstalledForeground:
                 archive_operation == "workspace-backup"
                 or (
                     archive_browser is not None
-                    and archive_operation == "workspace-restore"
+                    and archive_operation in ("workspace-restore", "session-backup")
                 )
             )
         )
@@ -1050,8 +1054,11 @@ class InstalledForeground:
             self._archive_module = loader.load(_ARCHIVE_FOREGROUND)
             browser_code = b"B" if archive_browser == "brave" else b"F"
             self._permit = b"OSFA" + self._permit[4:] + browser_code
-            if archive_operation == "workspace-restore":
-                self._permit += b"R"
+            self._permit += {
+                "workspace-backup": b"",
+                "workspace-restore": b"R",
+                "session-backup": b"S",
+            }[archive_operation]
         if controls is not None:
             require(handoff.profile == "studio-workspace-only-v2")
             (loader,) = sys.meta_path
@@ -1277,6 +1284,9 @@ class InstalledSendCase:
         self._native_origins = {}
         self._reviewed_panels = set()
         self._primary_chat_tab = None
+        self._archive_handoff = False
+        self._verified_send = {}
+        self._archive_sequence = None
         self.primary = self.repeat = None
 
     def _owned(self):
@@ -1309,6 +1319,9 @@ class InstalledSendCase:
         """Return primary evidence; only Brave can then start a repeat."""
         self._advance("primary", "spent")
         evidence = self._plans["primary"]._collect_result()
+        self._verified_send["primary"] = tuple(
+            row["native"].copy() for row in evidence.values()
+        )
         if self._browser == "brave":
             self._phase = "collected"
         return evidence
@@ -1582,7 +1595,35 @@ class InstalledSendCase:
     def collect_repeat(self):
         """Return evidence from the exact repeat after delivering prior history."""
         self._advance("delivered", "spent")
-        return self._plans["repeat"]._collect_result()
+        evidence = self._plans["repeat"]._collect_result()
+        self._verified_send["repeat"] = tuple(
+            row["native"].copy() for row in evidence.values()
+        )
+        return evidence
+
+    def archive_cases(self, original):
+        """Spend the verified final Send outcome to borrow this still-open setup."""
+        self._owned()
+        roles = {"primary", "repeat"} if self._browser == "brave" else {"primary"}
+        require(
+            self._phase == "spent"
+            and self._verified_send.keys() == roles
+            and not self._archive_handoff
+            and original.staged is self._staged
+            and original.workspace_id == self._workspace
+            and original.root == self._fixture.ROOT
+        )
+        for role in roles:
+            foreground, held = getattr(self, role), self._plans[role].held
+            require(
+                held._process is foreground.process
+                and held.exit_code == foreground.process.returncode == 0
+                and not held.custody_lost
+            )
+        self._archive_handoff = True
+        original.require_stopped(deadline=self._deadline)
+        self._archive_sequence = _InstalledArchiveSequence(self, original)
+        return self._archive_sequence
 
     def __enter__(self):
         return self
@@ -1590,6 +1631,9 @@ class InstalledSendCase:
     def __exit__(self, *_):
         self._owned()
         self._phase = "spent"
+        self._archive_handoff = False
+        if self._archive_sequence is not None:
+            self._archive_sequence.close()
         for foreground in (self.primary, self.repeat):
             if foreground is not None:
                 foreground.refuse()
@@ -1680,6 +1724,7 @@ class _InstalledWorkspaceArchive:
         self._owner = os.getpid()
         self.foreground = None
         self._tab = self._stock_browser = self._witness = self._manager_url = None
+        self._history_check = None
 
     def _owned(self):
         require(
@@ -1761,6 +1806,16 @@ class _InstalledWorkspaceArchive:
     def _request(self, *, session, window, point, xi2_devices):
         """Deliver one traced proposal; the browser must stay on its original card."""
         self._advance("ready")
+        self._route_control(
+            self._route,
+            session=session,
+            window=window,
+            point=point,
+            xi2_devices=xi2_devices,
+        )
+        self._phase = "proposed"
+
+    def _route_control(self, name, *, session, window, point, xi2_devices):
         actor, _, pid = _bound_manager_tab(
             self._loader,
             self._stock_browser,
@@ -1768,7 +1823,7 @@ class _InstalledWorkspaceArchive:
             self._manager_url,
             self._browser,
         )
-        route = getattr(actor, self._route, None)
+        route = getattr(actor, name, None)
         if route is None:
             raise LiveDriversUnavailable("stock-workspace-archive-click-unavailable")
         require(xi2_devices is not None)
@@ -1787,7 +1842,6 @@ class _InstalledWorkspaceArchive:
             and (routed.target.root_x, routed.target.root_y) == point
             and (routed.device, routed.source) == xi2_devices
         )
-        self._phase = "proposed"
 
     def arm_delivery(self):
         """Observe the original tab's result wait before any host archive input."""
@@ -1811,12 +1865,16 @@ class _InstalledWorkspaceArchive:
     def collect_writer(self):
         """Join exact writer/receiver custody and independent resource evidence."""
         self._advance("armed")
-        require(
-            self.foreground._archive_result.collect(deadline=self._deadline) is True
-        )
+        result = self.foreground._archive_result.collect(deadline=self._deadline)
+        if self._operation == "session-backup":
+            require(type(result) is bytes and len(result) == 32)
+        else:
+            require(result is True)
         self._verify_resources()
+        if self._history_check is not None:
+            self._history_check()
         self._phase = "writer"
-        return True
+        return result
 
     def observe_delivery(self):
         """Prove delivery separately after the writer; never accept a replacement tab."""
@@ -1837,6 +1895,150 @@ class _InstalledWorkspaceArchive:
             self.foreground.refuse()
 
 
+class _InstalledArchiveSequence:
+    """One borrower of a proved Send workspace, before its original setup closes."""
+
+    def __init__(self, send_case, original):
+        self._send, self._original = send_case, original
+        self._active = False
+        self._spent = set()
+        self._seed = None
+        self._failed = False
+        self._history = None
+        self._restore_source = None
+        self._send_evidence = tuple(
+            row for rows in send_case._verified_send.values() for row in rows
+        )
+
+    def _current(self):
+        send = self._send
+        send._owned()
+        require(
+            send._archive_handoff
+            and not self._active
+            and not self._failed
+            and sys.meta_path == [send._loader]
+        )
+        self._original.require_stopped(deadline=send._deadline)
+        if self._history is not None:
+            self._verify_history()
+
+    def close(self):
+        self._failed = True
+        if self._restore_source is not None:
+            self._restore_source.close()
+
+    def _verify_history(self):
+        seed = self._send._loader.load(_ARCHIVE_SESSION_SEED)
+        require(seed.history(self._original, self._send._deadline) == self._history)
+
+    @contextmanager
+    def _hold(self, operation):
+        self._current()
+        require(operation not in self._spent)
+        self._spent.add(operation)
+        self._active = True
+        try:
+            yield
+        except BaseException:
+            self._failed = True
+            raise
+        finally:
+            self._active = False
+
+    def _seed_tree(self):
+        if self._seed is None:
+            send = self._send
+            seed = send._loader.load(_ARCHIVE_SESSION_SEED)
+            self._seed = seed.prepare(
+                send._handoff,
+                self._original,
+                deadline=send._deadline,
+                send_evidence=self._send_evidence,
+            )
+            self._history = seed.history(self._original, send._deadline)
+        return self._seed
+
+    @contextmanager
+    def workspace_backup(self):
+        with self._hold("workspace-backup"):
+            send = self._send
+            self._seed_tree()  # The future restore and session backup use the same original history.
+            case = InstalledWorkspaceBackup(
+                send._handoff,
+                self._original,
+                browser=send._browser,
+                deadline=send._deadline,
+            )
+            case._borrowed = True
+            case._history_check = self._verify_history
+            try:
+                yield case
+                require(case._delivered)
+                self._original.require_stopped(deadline=send._deadline)
+                if case._restore_source is not None:
+                    case._restore_source.release_backup_setup(
+                        send._handoff, shared=True
+                    )
+                    self._restore_source = case._restore_source
+            except BaseException:
+                if case._restore_source is not None:
+                    case._restore_source.close()
+                raise
+            finally:
+                case.close()
+
+    @contextmanager
+    def session_backup(self):
+        with self._hold("session-backup"):
+            send = self._send
+            case = InstalledSessionBackup(
+                send._handoff,
+                self._original,
+                browser=send._browser,
+                deadline=send._deadline,
+            )
+            case._seed = self._seed_tree()
+            case._history_check = self._verify_history
+            try:
+                yield case
+                require(case._delivered)
+            finally:
+                case.close()
+
+    @contextmanager
+    def workspace_restore(self, source):
+        with self._hold("workspace-restore"):
+            send = self._send
+            module = send._loader.load(_ARCHIVE_RESTORE)
+            require(
+                type(source) is module._RestoreSource
+                and source is self._restore_source
+                and source._original is self._original
+            )
+            try:
+                with module.bind(
+                    send._handoff,
+                    source,
+                    disk_mount=disk_mount,
+                    deadline=send._deadline,
+                ) as witness:
+                    case = InstalledWorkspaceRestore(
+                        send._handoff, witness, deadline=send._deadline
+                    )
+                    case._history_check = self._verify_history
+                    try:
+                        yield case
+                        require(case._delivered)
+                        self._original.adopt_archive_restore(
+                            witness, deadline=send._deadline
+                        )
+                    finally:
+                        case.close()
+            finally:
+                source.close()
+
+
 class InstalledWorkspaceBackup(_InstalledWorkspaceArchive):
     _operation = "workspace-backup"
     _route = "route_workspace_backup"
@@ -1847,6 +2049,8 @@ class InstalledWorkspaceBackup(_InstalledWorkspaceArchive):
             type(original) is self._loader.load(_WORKSPACE_SETUP).PreparedSendWorkspace
         )
         self._restore_source = None
+        self._borrowed = False
+        self._delivered = False
 
     @property
     def _project(self):
@@ -1854,9 +2058,12 @@ class InstalledWorkspaceBackup(_InstalledWorkspaceArchive):
 
     def _before_owner(self):
         original = self._original
-        require(original.staged._unused_case)
-        original.staged._unused_case = False
-        original.require_initial(deadline=self._deadline)
+        if self._borrowed:
+            original.require_stopped(deadline=self._deadline)
+        else:
+            require(original.staged._unused_case)
+            original.staged._unused_case = False
+            original.require_initial(deadline=self._deadline)
 
     def _verify_resources(self):
         self._original.require_stopped(deadline=self._deadline)
@@ -1906,6 +2113,7 @@ class InstalledWorkspaceBackup(_InstalledWorkspaceArchive):
                 )
                 require(runner.system_elf(age, age_sha256) == age_sha256)
                 require(self.observe_delivery() is True)
+                self._delivered = True
                 if retain:
                     self._restore_source = self._loader.load(
                         _ARCHIVE_RESTORE
@@ -1975,6 +2183,7 @@ class InstalledWorkspaceRestore(_InstalledWorkspaceArchive):
         )
         require(type(witness) is self._loader.load(_ARCHIVE_RESTORE)._RestoreWitness)
         self._restore = witness
+        self._delivered = False
 
     @property
     def _project(self):
@@ -2012,7 +2221,8 @@ class InstalledWorkspaceRestore(_InstalledWorkspaceArchive):
             )
             self._phase = "armed"
             self.collect_writer()
-            return self.observe_delivery()
+            self._delivered = self.observe_delivery() is True
+            return self._delivered
         finally:
             source.close()
             self._phase = "spent"
@@ -2056,6 +2266,142 @@ def prepare_installed_workspace_restore(handoff, source, *, deadline):
         finally:
             os.environ.clear()
             os.environ.update(previous)
+
+
+class InstalledSessionBackup(_InstalledWorkspaceArchive):
+    """Distinct synthetic session tree; never the selected original Chat root."""
+
+    _operation = "session-backup"
+
+    def __init__(self, handoff, original, *, browser, deadline):
+        super().__init__(handoff, original, browser=browser, deadline=deadline)
+        require(
+            type(original) is self._loader.load(_WORKSPACE_SETUP).PreparedSendWorkspace
+        )
+        self._seed = self._stopped = None
+        self._delivered = False
+
+    @property
+    def _project(self):
+        return self._original.staged._paths[0]
+
+    def _before_owner(self):
+        original = self._original
+        if self._seed is not None:
+            original.require_stopped(deadline=self._deadline)
+            return
+        require(original.staged._unused_case)
+        original.staged._unused_case = False
+        seed = self._loader.load(_ARCHIVE_SESSION_SEED)
+        self._seed = seed.prepare(self._handoff, original, deadline=self._deadline)
+
+    def _verify_resources(self):
+        self._original.require_stopped(deadline=self._deadline)
+        seed = self._loader.load(_ARCHIVE_SESSION_SEED)
+        self._stopped = seed.snapshot(self._original, self._deadline)
+
+    def select_tree(self, *, session, window, point, xi2_devices):
+        self._advance("ready")
+        self._route_control(
+            "route_session_backup_select",
+            session=session,
+            window=window,
+            point=point,
+            xi2_devices=xi2_devices,
+        )
+        self._phase = "selected"
+
+    def request_backup(self, *, session, window, point, xi2_devices):
+        self._advance("selected")
+        self._route_control(
+            "route_session_backup_request",
+            session=session,
+            window=window,
+            point=point,
+            xi2_devices=xi2_devices,
+        )
+        self._phase = "proposed"
+
+    def run_session_backup(self, *, age_sha256):
+        self._advance("armed")
+        prompt = self._loader.load(_ARCHIVE_SESSION_PROMPT)
+        artifact = self._loader.load(_ARCHIVE_SESSION_ARTIFACT)
+        seed = self._loader.load(_ARCHIVE_SESSION_SEED)
+        original, foreground = self._original, self.foreground
+        age, runner = Path("/usr/bin/age"), self._handoff.runner
+        require(runner.system_elf(age, age_sha256) == age_sha256)
+        passphrase = bytearray(os.urandom(16).hex(), "ascii")
+        try:
+            with artifact.destination(self._handoff.args.batch) as output:
+                prompt.review_session_backup(
+                    foreground.master,
+                    foreground._archive_result.held,
+                    workspace=original.workspace_id,
+                    expected=self._seed,
+                    output=output.path,
+                    passphrase=passphrase,
+                    deadline=self._deadline,
+                )
+                self._phase = "armed"
+                checked = self.collect_writer()
+                artifact.verify(
+                    output,
+                    age=age,
+                    passphrase=passphrase,
+                    expected=self._seed,
+                    workspace=original.workspace_id,
+                    checked_digest=checked,
+                    deadline=self._deadline,
+                )
+                require(runner.system_elf(age, age_sha256) == age_sha256)
+                original.require_stopped(deadline=self._deadline)
+                require(seed.snapshot(original, self._deadline) == self._stopped)
+                self._delivered = self.observe_delivery() is True
+                return self._delivered
+        finally:
+            passphrase[:] = bytes(len(passphrase))
+            self._phase = "spent"
+
+
+@contextmanager
+def prepare_installed_session_backup(handoff, browser, *, deadline):
+    """Fresh stock fixture for the distinct session writer; do not reuse another case."""
+    require(
+        handoff is not None
+        and handoff is _admitted_handoff
+        and handoff.profile == "studio-workspace-only-v2"
+        and threading.current_thread() is threading.main_thread()
+        and threading.active_count() == 1
+        and os.getppid() == handoff.parent
+    )
+    require_live_drivers(handoff)
+    (loader,) = sys.meta_path
+    require(type(loader) is _FixtureImports and loader.handoff is handoff)
+    environment = stock_send_environment(
+        handoff.runner, handoff.args.batch, browser=browser
+    )
+    previous = os.environ.copy()
+    try:
+        os.environ.clear()
+        os.environ.update(environment)
+        setup = loader.load(_WORKSPACE_SETUP)
+        with setup.prepare_send_workspace(
+            handoff,
+            browser,
+            disk_mount=disk_mount,
+            deadline=deadline,
+        ) as original:
+            case = InstalledSessionBackup(
+                handoff, original, browser=browser, deadline=deadline
+            )
+            try:
+                yield original, case
+            finally:
+                case.close()
+        require(os.environ == environment)
+    finally:
+        os.environ.clear()
+        os.environ.update(previous)
 
 
 def _console(launcher, runner, expected, arguments, *, observation=None):
