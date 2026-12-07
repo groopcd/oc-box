@@ -469,6 +469,44 @@ def _sample(read, outer, url, seed_point, copy_point):
     return view, shape, _geometry(shaped, view, shape, seed_point, copy_point)
 
 
+def plan_visible_pair_crops(
+    tab, *, native_origin, root, seed_point, copy_point, deadline
+):
+    """Propose exact areas from two AX samples before asking for capture approval."""
+    _require(type(tab) is ax._ExistingTab)
+    binding = tab._manager
+    url = ax._original_session_url(tab._url, native_origin, root)
+    _require(
+        binding is not None
+        and binding._child is not None
+        and url is not None
+        and all(
+            type(point) is tuple
+            and len(point) == 2
+            and all(
+                type(value) is int and 0 <= value <= _SCREEN_LIMIT for value in point
+            )
+            for point in (seed_point, copy_point)
+        )
+        and type(deadline) in (int, float)
+        and monotonic() < deadline < float("inf")
+    )
+    outer = binding._anchors.document
+    with binding._observation(deadline=deadline) as read:
+        observed = _sample(read, outer, url, seed_point, copy_point)
+    with binding._observation(deadline=deadline) as read:
+        _require(_sample(read, outer, url, seed_point, copy_point) == observed)
+    _, crops, _ = observed[2]
+    _require(
+        len(crops) == 3
+        and all(
+            1 <= rect.width <= _CROP_WIDTH and 1 <= rect.height <= _CROP_HEIGHT
+            for rect in crops
+        )
+    )
+    return tuple(rect.crop() for rect in crops)
+
+
 def observe_visible_pair(
     tab,
     *,
