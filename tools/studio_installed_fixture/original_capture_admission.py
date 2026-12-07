@@ -437,21 +437,7 @@ class _Profile:
     def read(self, deadline):
         uid, gid = self.uid, self.gid
         self.check_paths()
-        login = self.login.read(
-            "call",
-            x11._LOGIN,
-            x11._MANAGER,
-            x11._LOGIN + ".Manager",
-            "GetSession",
-            "s",
-            self.session,
-            deadline=deadline,
-        )
-        match = re.fullmatch(
-            rb'o "(/org/freedesktop/login1/session/[A-Za-z0-9_]{1,98})"', login
-        )
-        _require(match is not None)
-        session_path = match[1].decode("ascii")
+        session_path = _session_path(self.login, self.session, deadline)
         login_fields = {
             "User": f'(uo) {uid} "{x11._MANAGER}/user/_{uid}"',
             "Type": 's "x11"',
@@ -570,6 +556,48 @@ class _Profile:
             (self.pipewire, self.uid),
         ):
             _require(bus._stamp(uid) == bus.stamp)
+
+
+def _session_path(bus, session, deadline):
+    reply = bus.read(
+        "call",
+        x11._LOGIN,
+        x11._MANAGER,
+        x11._LOGIN + ".Manager",
+        "GetSession",
+        "s",
+        session,
+        deadline=deadline,
+    )
+    match = re.fullmatch(
+        rb'o "(/org/freedesktop/login1/session/[A-Za-z0-9_]{1,98})"', reply
+    )
+    _require(match is not None)
+    return match[1].decode("ascii")
+
+
+def reviewed_display(*, role, uid, gid, boot, session, deadline):
+    """Read only the display of the ordered supervisor's existing GDM session."""
+    with _errors():
+        _deadline(deadline, 12)
+        _guest(boot, supervisor=True)
+        _account(role, uid, gid)
+        _require(type(session) is str and _SESSION.fullmatch(session))
+        bus = _Bus(x11._SYSTEM_BUS, 0)
+        session_path = _session_path(bus, session, deadline)
+        reply = bus.read(
+            "get-property",
+            x11._LOGIN,
+            session_path,
+            x11._LOGIN + ".Session",
+            "Display",
+            deadline=deadline,
+        )
+        match = re.fullmatch(rb's "(:[0-9]{1,3})"', reply)
+        _require(match is not None and bus._stamp(0) == bus.stamp)
+        display = match[1].decode("ascii")
+        _require(_DISPLAY.fullmatch(display))
+        return display
 
 
 def _image(path, digest, maximum, files):

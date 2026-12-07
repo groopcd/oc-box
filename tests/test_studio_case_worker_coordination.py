@@ -1,6 +1,6 @@
 """Offline installed-case framing and order checks; no guest deployment."""
 
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import fields, replace
 from hashlib import sha256
 import os
@@ -597,7 +597,7 @@ class WorkerProcessTests(unittest.TestCase):
             getattr(_inputs(), field.name) for field in fields(workers.BatchInputs)
         )
         runner_code = f"""
-def _workspace_only_v2_child(coordination, role, fd, argv):
+def _workspace_only_v2_child(coordination, role, fd, argv, *, capture_fd, capture_supervisor):
     assert role == "worker"
     inputs = coordination.BatchInputs(*{inputs!r})
     case = coordination.CaseBinding(*{(case.name, case.uid, case.gid, case.admission_sha256, case.launcher_sha256)!r})
@@ -609,8 +609,12 @@ def _workspace_only_v2_child(coordination, role, fd, argv):
     )
     with coordination._WorkerChannel(
         fd, inputs, case, boot, supervisor_uid={os.getuid()}, supervisor_gid={os.getgid()},
-        deadline=float(argv[0]), already_cloexec=True,
+        deadline=float(argv[1]), already_cloexec=True,
     ) as channel:
+        with coordination.OriginalCaptureLoan(capture_fd, "brave", capture_supervisor) as capture:
+            with __import__("socket").socket(fileno=capture._take("brave")) as wire:
+                assert wire.recv(32) == b"test capture"
+                assert wire.recv(1) == b""
         channel._forward(inputs, case, result, {_SNAPSHOT!r})
     return 0
 """.encode()
@@ -637,15 +641,36 @@ def _workspace_only_v2_child(coordination, role, fd, argv):
                             str(fd),
                             runner_path,
                             pin,
+                            "brave",
                             str(cutoff),
+                            *(["x"] * 11),
                         ]
 
-                    with workers.DirectCaseChild(
-                        argv,
-                        cwd="/",
-                        env={},
-                        credentials=credentials,
-                    ) as child:
+                    with ExitStack() as files:
+                        sender, receiver = socket.socketpair(
+                            socket.AF_UNIX, socket.SOCK_SEQPACKET
+                        )
+                        files.enter_context(receiver)
+                        with sender:
+                            receiver.setsockopt(
+                                socket.SOL_SOCKET, socket.SO_PASSCRED, 1
+                            )
+                            sender.send(b"test capture")
+                        capture = files.enter_context(
+                            workers.OriginalCaptureLoan(
+                                receiver.fileno(), "brave", os.getpid()
+                            )
+                        )
+                        receiver.detach()
+                        child = files.enter_context(
+                            workers.DirectCaseChild(
+                                argv,
+                                cwd="/",
+                                env={},
+                                credentials=credentials,
+                                original_capture=capture,
+                            )
+                        )
 
                         def exchange():
                             return workers._exchange(

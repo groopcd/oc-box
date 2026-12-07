@@ -11,6 +11,8 @@ import ast
 import configparser
 from contextlib import contextmanager, nullcontext
 from email.parser import BytesParser
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import io
@@ -39,11 +41,23 @@ _POLICY = ".github/studio-release-policy"
 _EXERCISE = "tools/exercise_studio_installed_podman.py"
 _FIXTURES = "tools/studio_installed_fixture"
 _CASE_WORKER = f"{_FIXTURES}/case_worker_coordination.py"
+_CAPTURE_MODULE = "original_capture_admission"
+_CAPTURE_IMPORTS = (
+    "x11_delivery",
+    "stock_window",
+    "stock_browser",
+    "x11_collect",
+    "original_visible_pair",
+    "original_area_capture",
+    "original_pipewire_peer",
+    _CAPTURE_MODULE,
+)
 _GUEST_DEPLOYMENT = "studio_guest_deployment.py"
 _GUEST_STAGE = "--internal-ordered-stage-fd"
 _CASE_COLLECTOR = "run_workspace_only_v2_case"
 _LOCAL_CASE_RUNNER = "--ordered-case-runner-fd"
 _LOCAL_CASE_EXERCISE = "--ordered-case-exercise-fd"
+_ORIGINAL_CAPTURE_SLOT = "original-capture-fd-v1"
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _CONVERSION_STORE = "conversion-store"
 _CONVERSION_DIRS = (
@@ -897,6 +911,40 @@ class GuestCaseBatch(NamedTuple):
     boot: bytes
 
 
+@dataclass(frozen=True, repr=False, slots=True)
+class _CaseExerciseContext:
+    runner: Path
+    runner_sha256: str
+    runner_commit: str
+    parent_pid: int
+    runner_argv: tuple
+    runner_options: dict
+    admission_sha256: str
+    launcher_sha256: str
+    boot: bytes
+    store_root: Path | None
+    store_sha256: str
+    source_commit: str
+    _capture_loan: object
+    _case_name: str
+    _descriptor_cleanup: ExitStack
+
+    def take_original_capture(self):
+        """Take the root receiver exactly once; the caller must consume it."""
+        require(
+            self._capture_loan is not None
+            and self._case_name in _BROWSERS
+            and os.getppid() == self.parent_pid
+        )
+        fd = self._capture_loan._take(self._case_name)
+        try:
+            wire = socket.socket(fileno=fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        return self._descriptor_cleanup.enter_context(wire)
+
+
 def _guest_root_path(path, *, directory=False):
     require(path.is_absolute() and path.resolve(strict=True) == path)
     for part in (path, *path.parents):
@@ -1238,7 +1286,43 @@ def _case_interpreter(expected):
     return path
 
 
-def _run_workspace_only_v2_cases(invocation, admission, deadline, *, oracle=None):
+@contextmanager
+def _capture_modules(source, commit, pins):
+    """Load only the candidate-pinned capture package in the root supervisor."""
+    git = clean_git(source, commit, trusted_guest_checkout=True)
+    package = "_studio_ordered_capture_fixture"
+    names = (package, *(package + "." + name for name in _CAPTURE_IMPORTS))
+    require(not any(name in sys.modules for name in names))
+    parent = ModuleType(package)
+    parent.__path__ = []
+    sys.modules[package] = parent
+    try:
+        for name, qualified in zip(_CAPTURE_IMPORTS, names[1:], strict=True):
+            leaf = name + ".py"
+            relative = f"{_FIXTURES}/{leaf}"
+            path = _guest_root_path(source / relative)
+            _, data = read_pin(path, maximum=_MIB, expected=pins[leaf], read=True)
+            require(data == git("show", f"HEAD:{relative}"))
+            module = ModuleType(qualified)
+            module.__file__ = str(path)
+            sys.modules[qualified] = module
+            exec(compile(data, str(path), "exec"), module.__dict__)
+            setattr(parent, name, module)
+        yield sys.modules[package + "." + _CAPTURE_MODULE]
+    finally:
+        for name in reversed(names):
+            sys.modules.pop(name, None)
+
+
+def _run_workspace_only_v2_cases(
+    invocation,
+    admission,
+    deadline,
+    *,
+    oracle=None,
+    capture_dir=None,
+    capture_sessions=None,
+):
     """Run the live ordered worker exchange in the privileged guest supervisor."""
     require(type(invocation) is GuestCaseBatch)
     _require_guest(supervisor=True)
@@ -1268,6 +1352,16 @@ def _run_workspace_only_v2_cases(invocation, admission, deadline, *, oracle=None
     )
     boot = invocation.boot
     coordination._require_current_boot(boot)
+    require(
+        type(capture_sessions) is dict
+        and capture_sessions.keys() == set(_BROWSERS)
+        and all(
+            type(session) is str and re.fullmatch(r"[A-Za-z0-9]{1,32}", session)
+            for session in capture_sessions.values()
+        )
+        and isinstance(capture_dir, Path)
+    )
+    _guest_root_path(capture_dir, directory=True)
     common = {
         key: value for key, value in admission.items() if key != "launcher_sha256"
     }
@@ -1372,12 +1466,69 @@ def _run_workspace_only_v2_cases(invocation, admission, deadline, *, oracle=None
                 *case.exercise_argv,
             ]
 
-        with coordination.DirectCaseChild(
-            argv,
-            cwd=batch,
-            env=_case_environment(case, batch),
-            credentials={"user": case.uid, "group": case.gid, "extra_groups": ()},
-        ) as child:
+        with ExitStack() as stack:
+            capture = None
+            if case.name in _BROWSERS:
+                source = _guest_root_path(
+                    Path(launch_options["--source"]), directory=True
+                )
+                pins = admission["exercise_fixtures_sha256"]
+                desktop = stack.enter_context(
+                    _capture_modules(source, inputs.source_commit, pins)
+                )
+                build = stack.enter_context(
+                    desktop.build_worker(
+                        source / _FIXTURES,
+                        capture_dir / ("original-capture-" + case.name),
+                        {leaf: pins[leaf] for leaf in desktop._FILES},
+                        role=case.name,
+                        boot=boot,
+                        admission_sha256=case.admission_sha256,
+                        deadline=min(deadline, monotonic() + 120),
+                    )
+                )
+                session = capture_sessions[case.name]
+                display = desktop.reviewed_display(
+                    role=case.name,
+                    uid=case.uid,
+                    gid=case.gid,
+                    boot=boot,
+                    session=session,
+                    deadline=min(deadline, monotonic() + 10),
+                )
+                receiver = stack.enter_context(
+                    desktop.queue_desktop(
+                        build,
+                        role=case.name,
+                        uid=case.uid,
+                        gid=case.gid,
+                        boot=boot,
+                        admission_sha256=case.admission_sha256,
+                        source_commit=inputs.source_commit,
+                        session=session,
+                        display=display,
+                        deadline=min(deadline, monotonic() + 30),
+                    )
+                )
+                capture = stack.enter_context(
+                    coordination.OriginalCaptureLoan(
+                        receiver.fileno(), case.name, os.getpid()
+                    )
+                )
+                receiver.detach()
+            child = stack.enter_context(
+                coordination.DirectCaseChild(
+                    argv,
+                    cwd=batch,
+                    env=_case_environment(case, batch),
+                    credentials={
+                        "user": case.uid,
+                        "group": case.gid,
+                        "extra_groups": (),
+                    },
+                    original_capture=capture,
+                )
+            )
             coordinator.accept_next(
                 child.spawn,
                 snapshot_required=True,
@@ -1482,7 +1633,79 @@ def _case_child_modules(context):
     return coordination, contract, runner, runner_path
 
 
-def _workspace_only_v2_child(coordination, role, fd, argv, *, collect=None):
+def _original_capture_words(words):
+    require(
+        words and words[0] in (*_BROWSERS, "conversion-decline", "conversion-approve")
+    )
+    if words[0] not in _BROWSERS:
+        require(_ORIGINAL_CAPTURE_SLOT not in words)
+        return words, None, None
+    require(
+        len(words) >= 16
+        and words[-3] == _ORIGINAL_CAPTURE_SLOT
+        and words.count(_ORIGINAL_CAPTURE_SLOT) == 1
+        and all(re.fullmatch(r"[1-9][0-9]{0,9}", word) for word in words[-2:])
+    )
+    capture_fd, supervisor = map(int, words[-2:])
+    require(3 <= capture_fd < 2**31 and 1 < supervisor < 2**31)
+    return words[:-3], capture_fd, supervisor
+
+
+@contextmanager
+def _original_capture_loan(wire, coordination, case, supervisor):
+    fd = wire.fileno() if wire is not None else None
+    require((case.name in _BROWSERS) == (fd is not None))
+    if fd is None:
+        require(supervisor is None)
+        yield None
+        return
+    loan = coordination.OriginalCaptureLoan(fd, case.name, supervisor)
+    wire.detach()
+    with loan:
+        yield loan
+
+
+def _workspace_only_v2_child(
+    coordination,
+    role,
+    fd,
+    argv,
+    *,
+    collect=None,
+    capture_fd=None,
+    capture_supervisor=None,
+):
+    with ExitStack() as capture_cleanup:
+        capture_wire = None
+        if capture_fd is not None:
+            try:
+                capture_wire = socket.socket(fileno=capture_fd)
+            except BaseException:
+                os.close(capture_fd)
+                raise
+            capture_cleanup.enter_context(capture_wire)
+        return _workspace_only_v2_child_checked(
+            coordination,
+            role,
+            fd,
+            argv,
+            collect,
+            capture_cleanup,
+            capture_wire,
+            capture_supervisor,
+        )
+
+
+def _workspace_only_v2_child_checked(
+    coordination,
+    role,
+    fd,
+    argv,
+    collect,
+    capture_cleanup,
+    capture_wire,
+    capture_supervisor,
+):
     """Own the private upstream channel and the next exact direct-child wait."""
     context = _case_child_arguments(argv)
     case, boot, deadline = context.case, context.boot, context.deadline
@@ -1529,16 +1752,22 @@ def _workspace_only_v2_child(coordination, role, fd, argv, *, collect=None):
     )
     inputs = inputs_from(admitted)
     supervisor_uid, supervisor_gid = (0, 0) if role == "worker" else own
-    with coordination._WorkerChannel(
-        fd,
-        inputs,
-        binding,
-        boot,
-        supervisor_uid=supervisor_uid,
-        supervisor_gid=supervisor_gid,
-        deadline=deadline,
-        already_cloexec=True,
-    ) as channel:
+    require(role != "worker" or capture_supervisor in (None, os.getppid()))
+    with (
+        coordination._WorkerChannel(
+            fd,
+            inputs,
+            binding,
+            boot,
+            supervisor_uid=supervisor_uid,
+            supervisor_gid=supervisor_gid,
+            deadline=deadline,
+            already_cloexec=True,
+        ) as channel,
+        _original_capture_loan(
+            capture_wire, coordination, case, capture_supervisor
+        ) as capture,
+    ):
 
         def recheck(*, initializing):
             coordination._remaining(deadline)
@@ -1578,9 +1807,13 @@ def _workspace_only_v2_child(coordination, role, fd, argv, *, collect=None):
                 *case.runner_argv,
                 _LOCAL_CASE_RUNNER,
             )
+            parent_words, _, parent_supervisor = _original_capture_words(
+                command_line[len(runner_command) + 1 :]
+            )
             require(
                 command_line[: len(runner_command)] == runner_command
-                and command_line[len(runner_command) + 1 :] == tuple(argv)
+                and parent_words == tuple(argv)
+                and parent_supervisor == capture_supervisor
                 and os.getppid() == parent
             )
             store_root = None if case.name in _BROWSERS else batch / _CONVERSION_STORE
@@ -1588,7 +1821,7 @@ def _workspace_only_v2_child(coordination, role, fd, argv, *, collect=None):
                 case.name,
                 argv=case.exercise_argv[1:],
                 deadline=deadline,
-                context=SimpleNamespace(
+                context=_CaseExerciseContext(
                     runner=runner_path,
                     runner_sha256=context.runner_sha,
                     runner_commit=admitted["runner"]["commit"],
@@ -1602,6 +1835,10 @@ def _workspace_only_v2_child(coordination, role, fd, argv, *, collect=None):
                     boot=boot,
                     store_root=store_root,
                     store_sha256=case.store_sha256,
+                    source_commit=inputs.source_commit,
+                    _capture_loan=capture,
+                    _case_name=case.name,
+                    _descriptor_cleanup=capture_cleanup,
                 ),
             )
             stock = initial[2]
@@ -1640,7 +1877,10 @@ def _workspace_only_v2_child(coordination, role, fd, argv, *, collect=None):
                 return [interpreter, "-I", "-S", "-B", *script, str(loan), *argv]
 
             with coordination.DirectCaseChild(
-                argv_for_child, cwd=batch, env=_case_environment(case, batch)
+                argv_for_child,
+                cwd=batch,
+                env=_case_environment(case, batch),
+                original_capture=capture,
             ) as child:
                 result, data = coordination._exchange(
                     inputs, binding, boot, deadline, child.spawn, snapshot_required=True
@@ -1660,12 +1900,35 @@ def _case_child_entry(role, before, after, *, collect=None):
     fd = int(after[0])
     require(fd >= 3 and os.get_inheritable(fd))
     os.set_inheritable(fd, False)
-    context = _case_child_arguments(after[1:])
-    expected = (
-        context.case.runner_argv if role == "runner" else context.case.exercise_argv[1:]
+    words, capture_fd, supervisor = _original_capture_words(after[1:])
+    if capture_fd is not None:
+        require(
+            capture_fd != fd
+            and os.get_inheritable(capture_fd)
+            and not os.path.samestat(os.fstat(capture_fd), os.fstat(fd))
+        )
+        os.set_inheritable(capture_fd, False)
+    try:
+        context = _case_child_arguments(words)
+        expected = (
+            context.case.runner_argv
+            if role == "runner"
+            else context.case.exercise_argv[1:]
+        )
+        require(tuple(before) == expected)
+    except BaseException:
+        if capture_fd is not None:
+            os.close(capture_fd)
+        raise
+    return _workspace_only_v2_child(
+        None,
+        role,
+        fd,
+        words,
+        collect=collect,
+        capture_fd=capture_fd,
+        capture_supervisor=supervisor,
     )
-    require(tuple(before) == expected)
-    return _workspace_only_v2_child(None, role, fd, after[1:], collect=collect)
 
 
 def workspace_only_v2_exercise_entry(argv, collect):
@@ -1691,7 +1954,8 @@ def workspace_only_v2_exercise_bootstrap(argv):
     require(type(argv) in (list, tuple) and argv.count(_LOCAL_CASE_EXERCISE) == 1)
     split = argv.index(_LOCAL_CASE_EXERCISE)
     options = _case_options(argv[:split])
-    context = _case_child_arguments(argv[split + 2 :])
+    words, _, _ = _original_capture_words(argv[split + 2 :])
+    context = _case_child_arguments(words)
     require(tuple(argv[:split]) == context.case.exercise_argv[1:])
     return _guest_root_path(
         Path(options["--runner"]) / "tools/run_studio_external_acceptance.py"

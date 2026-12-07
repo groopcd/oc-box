@@ -1,0 +1,322 @@
+"""Real private descriptor descent without a live desktop or a guest."""
+
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic
+import unittest
+from unittest.mock import patch
+
+from tools import run_studio_external_acceptance as runner
+from tools.studio_installed_fixture import case_worker_coordination as workers
+from tools.studio_installed_fixture import original_capture_admission as admission
+
+
+_BOOT = b"c2d1a987-1437-4dab-912e-94323a32fb17\n"
+_PATH = Path(__file__).resolve()
+_SCOPE = ("--", "--")  # Only the internal exec-slot parser is under test here.
+
+
+def _words(case, deadline):
+    return (
+        runner._case_child_words(case, deadline, _BOOT, "1" * 64, "2" * 64, "3" * 64)
+        + _SCOPE
+    )
+
+
+def _case(role, uid=65534, gid=65534):
+    return runner.GuestCase(role, uid, gid, (), (), "4" * 64, "5" * 64, "6" * 64)
+
+
+def _context(case, capture, stack):
+    return runner._CaseExerciseContext(
+        _PATH,
+        "1" * 64,
+        "2" * 40,
+        os.getppid(),
+        (),
+        {},
+        case.admission_sha256,
+        case.launcher_sha256,
+        _BOOT,
+        None,
+        case.store_sha256,
+        "3" * 40,
+        capture,
+        case.name,
+        stack,
+    )
+
+
+_CHILD = r"""
+import os, socket, subprocess, sys
+from contextlib import ExitStack
+sys.path.insert(0, sys.argv[1])
+from tools import run_studio_external_acceptance as runner
+from tools.studio_installed_fixture import case_worker_coordination as workers
+from tools.studio_installed_fixture import original_capture_admission as admission
+hop, result, *words = sys.argv[2:]
+result = int(result)
+assert os.get_inheritable(result)
+os.set_inheritable(result, False)
+verified_words, descriptor, root = runner._original_capture_words(words)
+assert descriptor is not None and descriptor != result
+assert os.get_inheritable(descriptor)
+os.set_inheritable(descriptor, False)
+case = runner._case_child_arguments(verified_words).case
+deadline = runner._case_child_arguments(verified_words).deadline
+with ExitStack() as files:
+    loan = files.enter_context(workers.OriginalCaptureLoan(descriptor, case.name, root))
+    # A normal exec with no pass_fds does not get either private channel.
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c",
+        "import os,sys\nfor v in sys.argv[1:]:\n try: os.fstat(int(v))\n except OSError: continue\n raise AssertionError('inherited private fd')",
+        str(descriptor), str(result)], check=True, timeout=3)
+    if hop != "exercise":
+        def argv(_case, fd, _deadline):
+            return [sys.executable, "-I", "-S", "-B", "-c", sys.argv_code,
+                    sys.argv[1], "runner" if hop == "worker" else "exercise", str(fd),
+                    *verified_words]
+        # Supply the same staged test code, never the real guest desktop.
+        sys.argv_code = open(os.environ["STUDIO_TEST_SCRIPT"], encoding="utf-8").read()
+        with workers.DirectCaseChild(argv, cwd="/", env=os.environ, original_capture=loan) as child:
+            next_child = child.spawn(case, result, deadline)
+            assert next_child.wait(timeout=4) == 0
+        try: os.fstat(descriptor)
+        except OSError: pass
+        else: raise AssertionError("intermediate copy survived spawn")
+    else:
+        from pathlib import Path
+        context = runner._CaseExerciseContext(
+            Path("/synthetic"), "", "", os.getppid(), (), {},
+            case.admission_sha256, case.launcher_sha256, b"", None, case.store_sha256,
+            "0"*40, loan, case.name, files)
+        with context.take_original_capture() as wire:
+            assert not wire.get_inheritable()
+            raw, loans, peer = admission._receive(wire, files, deadline)
+            assert raw == b"x" * (admission._FRAME.size + 32) and len(loans) == 5 and peer == root
+        try: context.take_original_capture()
+        except workers.CaseWorkerRefused: pass
+        else: raise AssertionError("replayed root receiver")
+        with socket.socket(fileno=result) as only_result:
+            only_result.send(b"exercise consumed capture")
+"""
+
+
+class OrderedCaptureTransportTests(unittest.TestCase):
+    def test_internal_slot_is_closed_to_conversion_and_needs_exact_browser_tail(self):
+        for role in ("brave", "firefox", "conversion-decline", "conversion-approve"):
+            with self.subTest(role=role):
+                words = _words(_case(role), monotonic() + 2)
+                tail = (runner._ORIGINAL_CAPTURE_SLOT, "12", "142")
+                if role in runner._BROWSERS:
+                    self.assertEqual(
+                        runner._original_capture_words(words + tail), (words, 12, 142)
+                    )
+                    for suffix in (
+                        (),
+                        ("12", "142"),
+                        (tail[0], "02", "142"),
+                        (*tail, *tail),
+                    ):
+                        with self.assertRaises(runner.Refused):
+                            runner._original_capture_words(words + suffix)
+                else:
+                    self.assertEqual(
+                        runner._original_capture_words(words), (words, None, None)
+                    )
+                    with self.assertRaises(runner.Refused):
+                        runner._original_capture_words(words + tail)
+                    with self.assertRaises(workers.CaseWorkerRefused):
+                        workers._adopt_capture(words + tail, 11)
+                    with ExitStack() as files, self.assertRaises(runner.Refused):
+                        _context(_case(role), None, files).take_original_capture()
+
+    def test_guest_display_is_read_only_for_the_independently_bound_logind_session(
+        self,
+    ):
+        bus = unittest.mock.Mock()
+        bus.read.side_effect = (
+            b'o "/org/freedesktop/login1/session/c12"',
+            b's ":1"',
+        )
+        with (
+            patch.object(admission, "_guest") as guest,
+            patch.object(admission, "_account") as account,
+            patch.object(admission, "_Bus", return_value=bus),
+        ):
+            bus._stamp.return_value = bus.stamp
+            self.assertEqual(
+                admission.reviewed_display(
+                    role="firefox",
+                    uid=1012,
+                    gid=1013,
+                    boot=_BOOT,
+                    session="c12",
+                    deadline=monotonic() + 2,
+                ),
+                ":1",
+            )
+            guest.assert_called_once_with(_BOOT, supervisor=True)
+            account.assert_called_once_with("firefox", 1012, 1013)
+            self.assertEqual(bus.read.call_args_list[0].args[-1], "c12")
+            self.assertEqual(
+                bus.read.call_args_list[1].args[-2:],
+                (
+                    "org.freedesktop.login1.Session",
+                    "Display",
+                ),
+            )
+
+    @unittest.skipUnless(
+        os.getuid() == os.getgid() == 0, "kernel authenticates root capture loans"
+    )
+    def test_root_to_worker_runner_exercise_over_one_private_receiver(self):
+        with (
+            TemporaryDirectory(prefix="studio-capture-descent-") as temp,
+            ExitStack() as files,
+        ):
+            temp_root = Path(temp)
+            script = temp_root / "hop.py"
+            script.write_text(_CHILD)
+            script.parent.chmod(0o755)
+            script.chmod(0o444)
+            tools = temp_root / "tools"
+            (tools / "studio_installed_fixture").mkdir(parents=True)
+            shutil.copyfile(runner.__file__, tools / Path(runner.__file__).name)
+            names = (*runner._CAPTURE_IMPORTS, "case_worker_coordination")
+            for name in names:
+                item = Path(workers.__file__).with_name(name + ".py")
+                shutil.copyfile(item, tools / "studio_installed_fixture" / item.name)
+            root, loan = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            parent, result = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            for stream in (root, loan, parent, result):
+                files.enter_context(stream)
+            loan.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            with root:
+                pidfd = os.pidfd_open(os.getpid())
+                try:
+                    root.sendmsg(
+                        [b"x" * (admission._FRAME.size + 32)],
+                        [
+                            (
+                                socket.SOL_SOCKET,
+                                socket.SCM_RIGHTS,
+                                struct.pack("=5i", *([pidfd] * 5)),
+                            )
+                        ],
+                    )
+                finally:
+                    os.close(pidfd)
+            capture_fd = loan.fileno()
+            transfer = files.enter_context(
+                workers.OriginalCaptureLoan(capture_fd, "brave", os.getpid())
+            )
+            loan.detach()
+            case = _case("brave")
+            since = monotonic() + 10
+
+            def argv(_case, fd, deadline):
+                return [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    _CHILD,
+                    str(temp_root),
+                    "worker",
+                    str(fd),
+                    *_words(case, deadline),
+                ]
+
+            child = files.enter_context(
+                workers.DirectCaseChild(
+                    argv,
+                    cwd="/",
+                    env={"STUDIO_TEST_SCRIPT": str(script)},
+                    credentials={
+                        "user": case.uid,
+                        "group": case.gid,
+                        "extra_groups": (),
+                    },
+                    original_capture=transfer,
+                )
+            )
+            process = child.spawn(case, result.fileno(), since)
+            result.close()
+            with self.assertRaises(OSError):
+                os.fstat(capture_fd)
+            parent.settimeout(8)
+            self.assertEqual(parent.recv(256), b"exercise consumed capture")
+            self.assertEqual(parent.recv(1), b"")
+            self.assertEqual(process.wait(timeout=2), 0)
+
+    @unittest.skipUnless(
+        os.getuid() == os.getgid() == 0, "kernel authenticates root capture loans"
+    )
+    def test_report_descriptor_substitution_and_wrong_role_refuse_before_spawn(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with a, b:
+            b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            with self.assertRaises(workers.CaseWorkerRefused):
+                workers.OriginalCaptureLoan(
+                    a.fileno(), "brave", os.getpid()
+                )  # No PASSCRED.
+            fd = b.detach()
+            with workers.OriginalCaptureLoan(fd, "brave", os.getpid()) as capture:
+                alias = os.dup(fd)
+                try:
+                    with workers.DirectCaseChild(
+                        lambda *_: self.fail("argv evaluated"),
+                        cwd="/",
+                        env={},
+                        original_capture=capture,
+                    ) as child:
+                        for name, result in (
+                            ("brave", fd),
+                            ("brave", alias),
+                            ("firefox", a.fileno()),
+                            ("conversion-approve", a.fileno()),
+                        ):
+                            with (
+                                self.subTest(name=name),
+                                self.assertRaises(workers.CaseWorkerRefused),
+                            ):
+                                child.spawn(_case(name), result, monotonic() + 2)
+                finally:
+                    os.close(alias)
+
+    @unittest.skipUnless(
+        os.getuid() == os.getgid() == 0, "kernel authenticates root capture loans"
+    )
+    def test_failed_spawn_spends_capture_loan_without_closing_distinct_report(self):
+        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with sender, receiver, open(os.devnull, "rb") as report:
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            fd = receiver.detach()
+            with (
+                workers.OriginalCaptureLoan(fd, "brave", os.getpid()) as capture,
+                patch.object(
+                    workers,
+                    "Popen",
+                    side_effect=OSError("fixture spawn failed"),
+                ) as spawn,
+            ):
+                with workers.DirectCaseChild(
+                    lambda *_: ["ignored"], cwd="/", env={}, original_capture=capture
+                ) as child:
+                    with self.assertRaises(OSError):
+                        child.spawn(_case("brave"), report.fileno(), monotonic() + 2)
+                    with self.assertRaises(workers.CaseWorkerRefused):
+                        child.spawn(_case("brave"), report.fileno(), monotonic() + 2)
+                self.assertEqual(
+                    spawn.call_args.kwargs["pass_fds"], (report.fileno(), fd)
+                )
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                os.fstat(report.fileno())
