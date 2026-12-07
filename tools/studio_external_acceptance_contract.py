@@ -1259,7 +1259,7 @@ def _checks_match(row, keys, expected):
     )
 
 
-def _require_pass_sends(attempts, roles):
+def _require_pass_sends(attempts, roles, *, profile=None):
     markers = (
         "origin_binding_matches",
         "native_turn_matches",
@@ -1268,6 +1268,17 @@ def _require_pass_sends(attempts, roles):
     require(type(attempts) is dict and attempts.keys() == roles.keys())
     for role, origin in roles.items():
         attempt = attempts[role]
+        gesture = attempt.get("gesture") if type(attempt) is dict else None
+        operator_original = (
+            profile == WORKSPACE_ONLY_V2_PROFILE
+            and role == "primary_original_open_code"
+            and type(gesture) is dict
+            and gesture.keys()
+            == {"source", "fallback_reason", "fixture_receipt_matches"}
+            and gesture["source"] == "operator-observed"
+            and gesture["fallback_reason"] in _SEND_FALLBACK_REASONS
+            and gesture["fixture_receipt_matches"] is True
+        )
         require(
             type(attempt) is dict
             and attempt.keys()
@@ -1280,8 +1291,9 @@ def _require_pass_sends(attempts, roles):
                 *markers,
             }
             and attempt["origin_view"] == origin
-            # The v5 external runner does not admit operator Send receipts.
-            and attempt["gesture"] == {"source": "unattended-stock"}
+            # V2 intake verifies the explicit opt-in and its separate live
+            # receipt before retaining this positive sanitized marker.
+            and (gesture == {"source": "unattended-stock"} or operator_original)
             and _checks_match(attempt["checks"], _SEND_CHECKS, True)
             and _checks_match(attempt["views"], _SEND_VIEWS, True)
             and type(attempt["provider_requests"]) is int
@@ -1333,7 +1345,7 @@ def _require_pass_observations(
         stores.add(store)
         if roles:
             require(_checks_match(case["manager"], manager_checks, "VERIFIED"))
-            _require_pass_sends(case["send_attempts"], roles)
+            _require_pass_sends(case["send_attempts"], roles, profile=profile)
             if profile:
                 history_checks = {
                     "primary_stopped_turns_match",
