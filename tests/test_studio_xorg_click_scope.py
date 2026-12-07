@@ -3,6 +3,7 @@
 from contextlib import contextmanager, ExitStack
 import socket
 from struct import pack, pack_into
+import sys
 from threading import Thread
 from time import monotonic, monotonic_ns
 from types import SimpleNamespace
@@ -223,10 +224,13 @@ class ProbeTests(unittest.TestCase):
                 (collect, "_authority", (_COOKIE, "authority")),
                 (collect, "_authority_current", None),
                 (collect, "_browser_point", _DOCUMENT),
-                (placement, "_role_hit", expected_hit),
                 (trace, "_stock_elf", None),
             ):
                 files.enter_context(patch.object(owner, name, return_value=answer))
+            if expected_hit is not None:
+                files.enter_context(
+                    patch.object(placement, "_role_hit", return_value=expected_hit)
+                )
             yield browser, tab
 
     def test_binder_derives_window_route_and_points_and_rechecks_originals(self):
@@ -289,6 +293,51 @@ class ProbeTests(unittest.TestCase):
                         deadline=monotonic() + 5,
                     ):
                         self.fail("unverified scope returned")
+
+    def test_workspace_backup_rechecks_only_the_archive_request_hit(self):
+        deadline = monotonic() + 5
+        helper = SimpleNamespace(hit=Mock(return_value=_HIT))
+        package = sys.modules[placement.__package__]
+        with (
+            self._inert(_script() * 3) as (raw, _),
+            self._source(raw, expected_hit=None) as (browser, tab),
+            patch.object(package, "archive_workspace_button", helper, create=True),
+            placement.bind_click_scope(
+                browser,
+                tab,
+                session="2",
+                action_role="workspace-backup",
+                point=_POINT,
+                deadline=deadline,
+            ) as bound,
+        ):
+            self.assertEqual(bound.scope.role, "workspace-backup")
+            self.assertIs(bound.recheck(deadline=deadline), bound.scope)
+            self.assertEqual(helper.hit.call_count, 3)
+            for seen in helper.hit.call_args_list:
+                self.assertEqual(
+                    seen.args, (tab._manager, bound.scope.target, deadline)
+                )
+                self.assertEqual(seen.kwargs, {"enabled": True, "previous": None})
+
+    def test_backup_role_does_not_admit_other_archive_actions(self):
+        browser, tab = self._stocks()
+        with patch.object(placement, "_account", side_effect=AssertionError):
+            for role in (
+                "workspace-restore",
+                "session-backup",
+                "workspace-backup-other",
+            ):
+                with self.subTest(role=role), self.assertRaises(DeliveryUnverified):
+                    with placement.bind_click_scope(
+                        browser,
+                        tab,
+                        session="2",
+                        action_role=role,
+                        point=_POINT,
+                        deadline=monotonic() + 5,
+                    ):
+                        self.fail("unreviewed archive action accepted")
 
     def test_actor_recheck_refuses_changed_viewport_before_emitting_arm(self):
         deadline = monotonic() + 5

@@ -99,6 +99,14 @@ def _role_hit(tab, target, role, deadline, native_origin, root):
     from . import x11_input as actor
 
     binding = tab._manager
+    if role == "workspace-backup":
+        try:
+            from . import archive_workspace_button
+        except ImportError:
+            raise DeliveryUnverified(_CATEGORY) from None
+        return archive_workspace_button.hit(
+            binding, target, deadline, enabled=True, previous=None
+        )
     if role in ("primary", "repeat"):
         control = binding.acquire_send_control(deadline=deadline)
         return actor._hit(binding, control, target, deadline, enabled=True)
