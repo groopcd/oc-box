@@ -137,7 +137,7 @@ python3 -I -S -B /path/to/runner/tools/run_studio_external_acceptance.py \
   --confirm-disposable-host --confirm-frozen-candidate \
   --source /path/to/frozen-candidate --expect-commit FULL_CANDIDATE_COMMIT \
   --expect-channel devel --expect-runner-commit FULL_RUNNER_COMMIT \
-  --work-dir /var/tmp/private-studio-fixtures \
+  --work-dir /srv/studio \
   --wheel /path/to/artifacts/oc_box-VERSION-py3-none-any.whl \
   --expect-wheel-sha256 WHEEL_SHA256 \
   --sdist /path/to/artifacts/oc_box-VERSION.tar.gz \
@@ -175,19 +175,27 @@ non-writable-by-others paths readable by both fixture accounts. Pin the worker
 from `tools/studio_installed_fixture/case_worker_coordination.py` in the same
 runner commit. The approved files, including the original wheel, sdist, image
 archives, test dependencies and security inputs, must remain at the exact
-absolute paths supplied to the command. Use a root-owned, empty mode-`0711`
-`--work-dir` on the reviewed writable block filesystem. The UUID identifies
-that filesystem in `/dev/disk/by-uuid`; the boot pin is the ID captured from
-the original boot of the provisioned guest. Do not reuse a retained work
-directory or resume a previous batch. Do not provide a prewritten admission.
+absolute paths supplied to the command. Use a short canonical absolute
+`--work-dir` such as `/srv/studio` or `/s`: it must be root-owned, empty,
+mode `0711`, and on the reviewed writable block filesystem. Both conversion
+controller socket paths must fit within 107 filesystem-encoded bytes, including
+the actual account UID and socket filename. The supervisor checks this before
+staging and refuses overlong paths; it does not relocate the runtime or store.
+The UUID identifies the filesystem in `/dev/disk/by-uuid`; the boot pin is the
+ID captured from the original boot of the provisioned guest. Do not reuse a
+retained work directory or resume a previous batch. Do not provide a prewritten
+admission.
 
 The fixed `studio-brave` and `studio-firefox` accounts require separate UID,
 GID, genuine local logins and current-boot stock rootless stores. Each
 unprivileged child gets a new private case batch and offline non-editable
-installation. The two conversion children use independently reserved
+installation. The `so-<8>` run directory contains case parents `b`, `f`, `d`,
+and `a`, each with a `studio-external-<8>` batch. The controller runtime is
+`d/r` inside the decline batch and `a/r` inside the approval batch. The two
+conversion children use independently reserved
 `conversion-store` trees under their case batches, isolated from both
 stock stores. The root entry opens no Podman store itself. The single
-sanitized result is kept under `studio-ordered-*/result/result.json`; the
+sanitized result is kept under `so-*/result/result.json`; the
 root-owned output directory also retains the matching admission bytes for
 review. Its input is the live ordered coordinator. The entry never reads a
 previous acceptance verdict.
