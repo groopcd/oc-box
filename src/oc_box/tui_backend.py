@@ -323,6 +323,24 @@ class DashboardBackend:
 
         tui_limit_apply.apply(self.box, draft, read_only=read_only, demo=demo)
 
+    def prepare_saved_limits(self, selection, limits, *, read_only, demo):
+        if __package__:
+            from . import tui_resource_fix
+        else:
+            import tui_resource_fix
+
+        return tui_resource_fix.prepare_saved(
+            self.box, selection, limits, read_only=read_only, demo=demo
+        )
+
+    def apply_saved_limits(self, review, *, read_only, demo):
+        if __package__:
+            from . import tui_resource_fix
+        else:
+            import tui_resource_fix
+
+        tui_resource_fix.apply_saved(self.box, review, read_only=read_only, demo=demo)
+
     def apply_fix(self, review, proposal, *, read_only, demo):
         if __package__:
             from . import resource_fix

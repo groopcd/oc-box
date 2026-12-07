@@ -188,7 +188,11 @@ navigation rail on narrow terminals. The workspace picker stays in the header.
   not another window. Apply activates edits, Reset stages defaults, and
   Revert/Escape discards drafts. Narrow rounded switches show ON/OFF beside
   their labels. The separate Host logging save action controls the private
-  directory and optional journald mirror; it is unavailable in read-only mode.
+   directory and optional journald mirror; it is unavailable in read-only mode.
+- **Save fixed workspace limits in Settings.** With the workspace stopped,
+  select it, enter the CPU, RAM, task, or swap limits you want to change, and
+  choose **Review limits**. Confirm to save them and apply them to the same
+  stopped container. Status has separate temporary CPU/RAM controls.
 - **Copy is explicit.** Visible text is drag-selectable, including logs, graphs
   and control labels; releasing the mouse immediately copies the selection
   without activating the control. Graph bars use copyable text glyphs. Logs
@@ -214,8 +218,8 @@ navigation rail on narrow terminals. The workspace picker stays in the header.
 Delayed session queries show animated, source-specific progress and explicit
 cancellation. Failed actions use fixed actionable notifications, not raw native
 errors. Lost acknowledgements leave the outcome **unverified**, not falsely
-reported as unchanged. CPU/RAM limit edits, quotas, resizes and storage moves
-remain deferred; resource settings are informational.
+reported as unchanged. Storage quotas, resizes, and store moves remain outside
+the dashboard controls.
 
 ## Know the dashboard validation limitations
 
