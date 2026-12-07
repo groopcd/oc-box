@@ -23,6 +23,7 @@ from .xorg_click_supervisor import ClickScope, _account, _HOME, _PANEL_ROLE_TAGS
 _CATEGORY = "xorg-click-placement-unverified"
 _DEVICES = "xorg-click-input-route-unverified"
 _POINTER = "xorg-click-idle-pointer-unverified"
+_ORIGINAL_ROLES = ("primary_original_open_code", "return-chat", "check-original-turn")
 _SOURCE_ERRORS = (
     OSError,
     AttributeError,
@@ -135,12 +136,17 @@ def _role_hit(tab, target, role, deadline, native_origin, root):
         )
     if role == "show-panels":
         return actor._panels_hit(binding, target, deadline, enabled=True, previous=None)
-    if role == "return-chat":
+    if role in ("return-chat", "check-original-turn"):
         original = stock_window._original_session_url(tab._url, native_origin, root)
         _require(original is not None, _CATEGORY)
+        control = (
+            actor._ViewButton.CHECK_ORIGINAL
+            if role == "check-original-turn"
+            else actor._ViewButton.CHAT
+        )
         return actor._view_hit(
             binding,
-            actor._ViewButton.CHAT,
+            control,
             target,
             deadline,
             enabled=True,
@@ -279,7 +285,8 @@ def bind_click_scope(
     Use a positively bound StockBrowser and its original manager tab under the
     admitted stock account. `point` is the independently reviewed integer
     screen point; the user places the pointer beforehand. `native_origin`
-    and `root` are required only for Original Send and Return to Chat.
+    and `root` are the pre-bound native origin and session for Original Send,
+    Return to Chat and Check Original turn. Every recheck uses the same pair.
     Deadlines here use monotonic seconds. Recheck and use the placement inside
     this context; it is not a click, approval, or stock acceptance receipt.
     """
@@ -308,7 +315,7 @@ def bind_click_scope(
         and now < deadline < float("inf"),
         _CATEGORY,
     )
-    if action_role in ("primary_original_open_code", "return-chat"):
+    if action_role in _ORIGINAL_ROLES:
         _require(
             stock_window._original_session_url(tab._url, native_origin, root)
             is not None,
