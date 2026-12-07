@@ -1,0 +1,577 @@
+"""Prepare the approval's fresh, reserved ordered store using pinned donors."""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import socket
+import stat
+import sys
+import tarfile
+from threading import current_thread, main_thread
+from time import monotonic
+from unittest.mock import patch
+
+from oc_box import (
+    entrypoint_migration as migration,
+    native_preflight,
+    studio_approval,
+    sync_config,
+)
+from oc_box import oc_box as box
+from oc_box import opencode_v2_io as native
+from oc_box import workspace_control, workspace_podman
+from oc_box import web_studio_guest_durable_fence as durable
+
+from . import conversion_owner as owner
+from . import conversion_registry_fence as registry
+from . import stock_store, workspace_setup
+
+
+class ProvisionRefused(ValueError):
+    def __init__(self):
+        super().__init__("conversion-approval-provision-unverified")
+
+
+def _require(condition):
+    if not condition:
+        raise ProvisionRefused()
+
+
+class _Isolation:
+    """The actual approval namespace and lifetime are rooted in the nursery."""
+
+    def __init__(self, files, nursery):
+        fd = os.open("/proc/self/ns/net", os.O_RDONLY | os.O_CLOEXEC)
+        files.callback(os.close, fd)
+        self.net, self.nursery, self.boot = fd, nursery, nursery.identity.boot
+        self.check()
+
+    def check(self, pid=None):
+        _require(
+            sys.platform == "linux"
+            and os.uname().machine == "x86_64"
+            and os.getuid() == os.geteuid() != 0
+            and os.getgid() == os.getegid()
+            and os.environ.get("OC_BOX_CONTAINER") != "1"
+            and "container" not in os.environ
+            and not any(
+                os.path.lexists(path) for path in ("/.dockerenv", "/run/.containerenv")
+            )
+            and {name for _, name in socket.if_nameindex()} == {"lo", registry._VETH}
+            and studio_approval.boot_identity() == self.boot
+        )
+        selected = os.fstat(self.net)
+        _require(os.path.samestat(selected, os.stat("/proc/self/ns/net")))
+        if pid is not None:
+            _require(os.path.samestat(selected, os.stat(f"/proc/{pid}/ns/net")))
+        self.nursery.wire.live()
+
+
+class _ApprovalStore(workspace_setup._CaseStore):
+    def check(self, deadline):
+        workspace_setup._until(deadline, 1)
+        _require(
+            current_thread() is main_thread() and os.getppid() == self._handoff.parent
+        )
+        self._recheck()
+        self._engine.recheck()  # The engine checks the nursery's private namespace.
+
+
+def _preflight_image(handoff, store, context, donor, deadline):
+    args, runner = handoff.args, handoff.runner
+    git = runner.clean_git(
+        args.runner, context.runner_commit, trusted_guest_checkout=True
+    )
+    # The signed runner's verifier binds the OCI singleton, all layers and
+    # exact config. Reopen nothing between that check and the native load.
+    verified = runner.companion(
+        args.runner / "tools/studio_guest_deployment.py",
+        git,
+        args.runner,
+    )[0]
+    contract = runner.companion(
+        args.runner / ("tools/" + runner._CONTRACT),
+        git,
+        args.runner,
+    )[0]
+    path = args.preflight_image_archive
+    digest = handoff.receipt["preflight_image_archive_sha256"]
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb", buffering=0) as stream:
+        stamp = runner.stamp(os.fstat(stream.fileno()))
+        _require(stamp == runner.stamp(path.lstat()))
+        image = verified._preflight_image(runner, contract, path, digest, deadline)
+        _require(
+            stamp
+            == runner.stamp(os.fstat(stream.fileno()))
+            == runner.stamp(path.lstat())
+        )
+        store._command(("load",), deadline, seconds=300, stdin=stream)
+        _require(
+            stamp
+            == runner.stamp(os.fstat(stream.fileno()))
+            == runner.stamp(path.lstat())
+        )
+    reference = native_preflight.STAGE_IMAGES["x86_64"]
+    row = donor._inspect(store, "image", reference, deadline)
+    _require(
+        owner._image(row["Id"]) == image
+        and row["Digest"] == reference.split("@")[1]
+        and row["Os"] == "linux"
+        and row["Architecture"] == "amd64"
+    )
+    return image
+
+
+def _identities(store, deadline):
+    rows = []
+    for args in stock_store._INVENTORIES:
+        raw = store._command(args, deadline)
+        _require(not raw or raw.endswith(b"\n"))
+        values = raw.decode("ascii").splitlines()
+        if args[0] == "image":
+            values = [owner._image(value) for value in values]
+        _require(len(values) == len(set(values)) and len(values) <= 4)
+        rows.append(set(values))
+    return tuple(rows)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Preparation:
+    environment: dict
+    target: owner.StoppedLegacy
+    session: str
+    native_digest: str
+    engine: object
+    isolation: _Isolation
+    recheck: object
+    inspect: object
+    request: object
+    top: object
+    final: object
+
+
+@contextmanager
+def prepare(handoff, *, disk_mount, context, nursery, warm_sdk, deadline):
+    """Seed the legacy generation with the production network settings behind deny."""
+    # The primary integration supplies the exact candidate-tracked decline
+    # donor. Missing donor material cannot select a standalone store.
+    from . import conversion_decline as donor
+
+    args, runner = handoff.args, handoff.runner
+    with ExitStack() as files:
+        isolation = _Isolation(files, nursery)
+        donor._admit(
+            handoff, context, disk_mount, deadline, approval_check=isolation.check
+        )
+        source = runner.companion(
+            args.source / donor._DONOR, handoff.source_git(), args.source
+        )[0]
+        ordered = donor._OrderedStore.pin(
+            files, handoff, context, isolation, disk_mount
+        )
+        image_archive, image, image_current = files.enter_context(
+            workspace_setup._offline_image(handoff, source, deadline)
+        )
+        digest = handoff.receipt["native_sha256"]
+        binary, binary_current = files.enter_context(
+            native._pinned_history_source_binary(args.opencode_v2, digest, deadline)
+        )
+        launcher = donor._pin(files, args.oc_box)
+        binary_path = donor._pin(files, args.opencode_v2)
+        _require(os.path.samestat(os.stat(binary), os.fstat(binary_path.fd)))
+        root, runtime = args.batch / "a", args.batch / "a/r"
+        _require(
+            len(
+                os.fsencode(
+                    runtime / f"oc-box-live-{os.getuid()}" / ("0" * 24 + ".sock")
+                )
+            )
+            < 108
+        )
+        root.mkdir(mode=0o700)
+        _require(disk_mount(root) == handoff.mount)
+        env = donor._environment(root, ordered.root)
+        native_path = root / "bin/opencode"
+        native_path.symlink_to(args.opencode_v2)
+        files.enter_context(patch.dict(os.environ, env, clear=True))
+        engine = donor._Engine(files, root, handoff, isolation, ordered, env, deadline)
+        bin_pin = donor._pin(files, native_path.parent, directory=True)
+
+        def executables():
+            for pin in (launcher, binary_path, bin_pin):
+                pin.recheck()
+            binary_current()
+            _require(
+                native_path.readlink() == args.opencode_v2
+                and tuple(native_path.parent.iterdir()) == (native_path,)
+            )
+
+        store = _ApprovalStore(handoff, engine, executables)
+        store.load(image_archive, image, image_current, deadline)
+        project = root / "project"
+        project.mkdir(mode=0o700)
+        donor._new_file(
+            project / donor._PROJECT_MARKER, b"Synthetic Studio approval project\n"
+        )
+        path, data = box.create_workspace(box.validate_project(project), "tumbleweed")
+        data.update(image=image, ready=True, opencode_version=donor._VERSION)
+        with box.workspace_lock(path):
+            # This donor expects one base image throughout the separate seed.
+            original, upper = donor._provision(
+                store, engine, data, project, binary, digest, deadline, approval=True
+            )
+            home = Path(engine.profile[2]) / data["home_volume"] / "_data"
+            store._volume(data, home, deadline)
+            created = donor._inspect(store, "volume", data["home_volume"], deadline)[
+                "CreatedAt"
+            ]
+            migration._generation(created)
+            (home / ".local/share").mkdir(parents=True, mode=0o700)
+            donor._new_file(
+                home / donor._HOME_MARKER, b"Synthetic Studio approval private home\n"
+            )
+            session = workspace_setup._seed(
+                source, binary, project, home, root / "seed", deadline
+            )
+            _offline_runtime_baseline(
+                files, upper, home, data, digest, warm_sdk, donor, deadline
+            )
+            box.atomic_json(path, data, durable=True)
+            stop = workspace_control.capture(path)
+        loaded = _preflight_image(handoff, store, context, donor, deadline)
+        _require(
+            loaded != image
+            and _identities(store, deadline)
+            == (
+                {original},
+                {data["home_volume"]},
+                {image, loaded},
+            )
+        )
+        (runtime / f"oc-box-live-{os.getuid()}").mkdir(mode=0o700)
+        address, lock = owner._native_paths(
+            Path(env["OC_BOX_STATE_HOME"]), runtime, data["id"]
+        )
+        lock_pin = donor._pin(files, lock)
+        directories = tuple(
+            donor._pin(files, item, directory=True) for item in (project, home)
+        )
+        marks = tuple(
+            donor._pin(files, item)
+            for item in (
+                project / donor._PROJECT_MARKER,
+                project / box.MARKER,
+                home / donor._HOME_MARKER,
+            )
+        )
+        original_os = donor._pin(files, upper / donor._OS_MARKER)
+        donor._same_mount(engine.root, lock_pin, *directories, *marks, original_os)
+        before = donor._history_snapshot(
+            home / donor._DB, session, engine.root, deadline
+        )
+        observed = tuple(workspace_podman._read_pin(pin, 128) for pin in marks)
+        _require(
+            observed
+            == (
+                b"Synthetic Studio approval project\n",
+                (data["id"] + "\n").encode(),
+                b"Synthetic Studio approval private home\n",
+            )
+        )
+
+        def inspect(*, deadline):
+            registration, saved = box.find_workspace(project)
+            _require(registration == path and workspace_control.observe(path) == stop)
+            for pin in directories:
+                pin.recheck()
+            _require(durable.lookup(path, data["id"]).status is durable.Status.ABSENT)
+            row = donor._inspect(store, "container", data["container"], deadline)
+            return saved, row
+
+        saved, row = inspect(deadline=deadline)
+        target = owner.StoppedLegacy.bind(box, saved, row)
+        _require(
+            target.original_id == original
+            and target.mounts
+            == (
+                str(project),
+                box.container_project(data),
+                str(home),
+                data["home"],
+            )
+        )
+
+        def recheck(*, deadline):
+            donor._admit(
+                handoff, context, disk_mount, deadline, approval_check=isolation.check
+            )
+            executables()
+            engine.check_store(deadline)
+            with donor._released(lock, lock_pin):
+                current, stopped = inspect(deadline=deadline)
+                _require(current == saved and stopped["State"] == row["State"])
+                _require(owner._controller_absent(address))
+                _require(
+                    not os.path.lexists(path.with_name("native-runtime-guard.json"))
+                )
+                _require(
+                    donor._history_snapshot(
+                        home / donor._DB, session, engine.root, deadline
+                    )
+                    == before
+                )
+                _require(
+                    workspace_podman._read_pin(original_os, 128)
+                    == b"fixture OS change\n"
+                )
+                return owner.StoppedLegacy.bind(box, current, stopped)
+
+        def request(container, endpoint, method, route, body, *, deadline):
+            current, row = inspect(deadline=deadline)
+            _require(
+                container == row["Id"]
+                and container != original
+                and migration.replacement_matches(current, row)
+            )
+            return donor._native_request(
+                store,
+                container,
+                session,
+                box.container_project(data),
+                endpoint,
+                method,
+                route,
+                body,
+                deadline=deadline,
+            )
+
+        def top(container, *, deadline, maximum):
+            current, row = inspect(deadline=deadline)
+            _require(
+                container == row["Id"] and migration.replacement_matches(current, row)
+            )
+            raw = store._command(("top", container, "pid", "hpid"), deadline)
+            _require(type(maximum) is int and len(raw) <= maximum)
+            return raw
+
+        def final(ready, *, deadline):
+            with donor._released(lock, lock_pin):
+                engine.check_store(deadline)
+                saved, stopped = inspect(deadline=deadline)
+                containers, volumes, images = _identities(store, deadline)
+                store._volume(data, home, deadline)
+                _require(
+                    donor._inspect(store, "volume", data["home_volume"], deadline)[
+                        "CreatedAt"
+                    ]
+                    == created
+                )
+                replacement = owner.stopped_replacement_readback(
+                    box,
+                    target,
+                    saved,
+                    stopped,
+                    containers=containers,
+                    volumes=volumes,
+                    original_exists_exit=_exists(
+                        engine, "container", original, deadline
+                    ),
+                )
+                _require(
+                    replacement == ready.container.container
+                    and stopped["State"]["StartedAt"] == ready.container.started_at
+                )
+                _require(
+                    images == {image, loaded, ready.container.image}
+                    and len(images) == 3
+                )
+                _require(owner._controller_absent(address))
+                _check_os(store, engine, stopped, donor)
+                _require(
+                    tuple(workspace_podman._read_pin(pin, 128) for pin in marks)
+                    == observed
+                )
+                _require(
+                    set(os.listdir(project)) == {donor._PROJECT_MARKER, box.MARKER}
+                )
+                _require(
+                    donor._history_snapshot(
+                        home / donor._DB, session, engine.root, deadline
+                    )
+                    == before
+                )
+                engine.recheck()
+                image_current()
+                isolation.check()
+                return replacement
+
+        _require(monotonic() < deadline)
+        yield Preparation(
+            env,
+            target,
+            session,
+            digest,
+            engine,
+            isolation,
+            recheck,
+            inspect,
+            request,
+            top,
+            final,
+        )
+
+
+def _exists(engine, kind, ident, deadline):
+    engine.recheck()
+    status, raw = workspace_podman._capture_pinned(
+        engine.executable,
+        ("--remote=false", kind, "exists", "--", ident),
+        engine.environment,
+        deadline,
+        256,
+        command_seconds=5,
+    )
+    _require(not raw and status in (0, 1))
+    engine.recheck()
+    return status
+
+
+def _check_os(store, engine, stopped, donor):
+    # The sentinel is a leaf in the committed image's newest overlay layer.
+    # Never restart or mount the stopped replacement to read it.
+    graph = stopped["GraphDriver"]
+    upper = Path(graph["Data"]["UpperDir"])
+    layers = graph["Data"]["LowerDir"].split(":")
+    _require(0 < len(layers) <= 32)
+    original = upper
+    overlay = Path(engine.profile[0]) / "overlay"
+    _require(
+        graph["Name"] == "overlay"
+        and all(
+            path.parent.parent == overlay
+            and owner._ID.fullmatch(path.parent.name)
+            and path.name == "diff"
+            for path in (upper, *map(Path, layers))
+        )
+        and not os.path.lexists(original / donor._OS_MARKER)
+    )
+    for layer in layers:
+        marker = Path(layer) / donor._OS_MARKER
+        if os.path.lexists(marker):
+            with ExitStack() as files:
+                pin = donor._pin(files, marker)
+                donor._same_mount(engine.root, pin)
+                _require(workspace_podman._read_pin(pin, 128) == b"fixture OS change\n")
+                return
+    raise ProvisionRefused()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class WarmSDK:
+    """An independently reviewed offline normal SDK tree, separate from preflight."""
+
+    fd: int
+    digest: str
+
+
+def _digest(fd, limit, deadline):
+    result = hashlib.sha256()
+    offset = 0
+    size = os.fstat(fd).st_size
+    _require(0 < size <= limit)
+    while offset < size:
+        _require(monotonic() < deadline)
+        part = os.pread(fd, min(size - offset, 1024**2), offset)
+        _require(part)
+        result.update(part)
+        offset += len(part)
+    _require(not os.pread(fd, 1, offset))
+    return result.hexdigest()
+
+
+def _offline_runtime_baseline(
+    files, upper, home, data, digest, warm_sdk, donor, deadline
+):
+    # The decline donor installs these exact stock bytes at bin/opencode.
+    # Put the same inode into the guarded layout before the actual review.
+    # This is the normal workspace runtime, never input to the isolated stage.
+    runtime = upper / "opt/oc-box/runtime"
+    installed = runtime / "bin/opencode"
+    pin = donor._pin(files, installed)
+    with open(f"/proc/self/fd/{pin.fd}", "rb") as binary:
+        _require(_digest(binary.fileno(), 512 * 1024**2, deadline) == digest)
+        pin.recheck()
+        leaf = "lib/node_modules/@opencode/cli/bin/opencode.exe"
+        target = runtime / leaf
+        for path in (runtime, runtime / "bin"):
+            _require(path.resolve(strict=True) == path and path.is_dir())
+        target.parent.mkdir(parents=True, mode=0o755)
+        _require(target.parent.resolve(strict=True) == target.parent)
+        installed.rename(target)
+        installed.symlink_to("../" + leaf)
+        _require(os.path.samestat(target.stat(), os.fstat(pin.fd)))
+        _require(_digest(binary.fileno(), 512 * 1024**2, deadline) == digest)
+
+    # Record the exact normal host SDK input with the production helper,
+    # then require its checked installed inventory and cache-reuse behavior.
+    # This avoids enabling any network for the later resident startup.
+    payload = box.config_archive(data)
+    config = home / ".config/opencode"
+    _require(not sync_config.sync_config(home, payload, donor._VERSION))
+    _install_sdk(config, warm_sdk, deadline)
+    _require(sync_config.mark_sdk_installed(home, donor._VERSION))
+    _require(sync_config.sync_config(home, payload, donor._VERSION))
+
+
+def _install_sdk(config, sdk, deadline):
+    """Copy only regular relative members of the signed SDK tree."""
+    _require(type(sdk) is WarmSDK and owner._ID.fullmatch(sdk.digest))
+    info = os.fstat(sdk.fd)
+    _require(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022)
+    stamp = studio_approval.file_stamp(info)
+    _require(_digest(sdk.fd, 256 * 1024**2, deadline) == sdk.digest)
+    budget, seen = 192 * 1024**2, set()
+    with os.fdopen(os.dup(sdk.fd), "rb") as stream:
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r:") as archive:
+            for member in archive:
+                parts = member.name.split("/")
+                _require(
+                    monotonic() < deadline
+                    and len(seen) < 32768
+                    and member.name not in seen
+                    and all(part not in ("", ".", "..") for part in parts)
+                    and not member.pax_headers
+                    and not member.issparse()
+                    and (
+                        parts[0] == "node_modules" or member.name == "package-lock.json"
+                    )
+                    and len(member.name) < 2048
+                )
+                seen.add(member.name)
+                path = config.joinpath(*parts)
+                if member.isdir() and parts[0] == "node_modules":
+                    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    continue
+                _require(member.isfile() and 0 <= member.size <= budget)
+                budget -= member.size
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with (
+                    archive.extractfile(member) as source,
+                    path.open("xb") as destination,
+                ):
+                    remaining = member.size
+                    while remaining:
+                        _require(monotonic() < deadline)
+                        chunk = source.read(min(1024**2, remaining))
+                        _require(chunk)
+                        destination.write(chunk)
+                        remaining -= len(chunk)
+                path.chmod(0o700 if member.mode & 0o111 else 0o600)
+    _require(
+        studio_approval.file_stamp(os.fstat(sdk.fd)) == stamp
+        and sync_config.sdk_modules_match(config, "2.4.1")
+    )

@@ -58,6 +58,7 @@ _VERSION = "2.4.1"
 _HEX = re.compile(r"[0-9a-f]{64}")
 _VERSION_SHAPE = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
 _LEGACY = "exec sleep infinity"
+_STOCK_NETWORK = "pasta:--no-map-gw,--map-host-loopback,169.254.1.2"
 _DB = ".local/share/opencode/oc-box-v2.db"
 _OS_MARKER = "oc-box-fixture-os-marker"
 _PROJECT_MARKER = "fixture.txt"
@@ -180,23 +181,7 @@ class _OrderedStore:
 
         # Inspect only the fixed reserved tree. No retained entries, links,
         # or existing boot marker can be handed to the first native call.
-        paths = tuple(map(Path, _STORE_DIRS))
-        for relative in {path for item in paths for path in (item, *item.parents)}:
-            children = {
-                item.parts[len(relative.parts)]
-                for item in paths
-                if relative in item.parents
-            }
-            with os.scandir(root / relative) as entries:
-                for entry in entries:
-                    _require(
-                        entry.name in children
-                        and entry.is_dir(follow_symlinks=False)
-                        and entry.stat(follow_symlinks=False).st_uid == os.getuid(),
-                        "decline-store-not-empty",
-                    )
-                    children.remove(entry.name)
-            _require(not children, "decline-store-not-empty")
+        _require_empty_store(root, os.getuid())
         # Match the supervisor's wire binding: role order, actual VFS
         # dev/inode/mount IDs, canonical paths, and newline-terminated boot ID.
         identity = [(pin.path, pin.stamp[:3]) for pin in pins]
@@ -213,6 +198,26 @@ class _OrderedStore:
     def recheck(self):
         for pin in self.pins:
             pin.recheck()
+
+
+def _require_empty_store(root, uid):
+    paths = tuple(map(Path, _STORE_DIRS))
+    for relative in {path for item in paths for path in (item, *item.parents)}:
+        children = {
+            item.parts[len(relative.parts)]
+            for item in paths
+            if relative in item.parents
+        }
+        with os.scandir(root / relative) as entries:
+            for entry in entries:
+                _require(
+                    entry.name in children
+                    and entry.is_dir(follow_symlinks=False)
+                    and entry.stat(follow_symlinks=False).st_uid == uid,
+                    "decline-store-not-empty",
+                )
+                children.remove(entry.name)
+        _require(not children, "decline-store-not-empty")
 
 
 def _environment(root, store_root):
@@ -233,24 +238,9 @@ def _environment(root, store_root):
     (store_root / _STATIC).mkdir(mode=0o700)
     config = root / "config/containers"
     config.mkdir(mode=0o700)
-
-    graph, runroot, volumes, temp = (
-        json.dumps(str(store_root / name))
-        for name in (_GRAPHROOT, _RUNROOT, _VOLUMES, _ENGINE_TMP)
-    )
-
-    storage = (
-        f'[storage]\ndriver = "overlay"\ngraphroot = {graph}\nrunroot = {runroot}\n'
-    )
-    engine = (
-        '[engine]\nremote = false\nhooks_dir = []\nevents_logger = "none"\n'
-        'cgroup_manager = "cgroupfs"\n'
-        f"static_dir = {json.dumps(str(store_root / _STATIC))}\ntmp_dir = {temp}\n"
-        f"volume_path = {volumes}\n"
-        '[containers]\nnetns = "private"\nenv = []\nmounts = []\ndevices = []\n'
-    )
-    _new_file(config / "storage.conf", storage.encode("ascii"))
-    _new_file(config / "containers.conf", engine.encode("ascii"))
+    storage, engine = _store_settings(store_root)
+    _new_file(config / "storage.conf", storage)
+    _new_file(config / "containers.conf", engine)
     user = pwd.getpwuid(os.getuid()).pw_name
     return {
         **{key: str(root / name) for key, name in dirs.items()},
@@ -268,6 +258,25 @@ def _environment(root, store_root):
         "OPENCODE_DISABLE_MODELS_FETCH": "1",
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
     }
+
+
+def _store_settings(store_root):
+    graph, runroot, volumes, temp = (
+        json.dumps(str(store_root / name))
+        for name in (_GRAPHROOT, _RUNROOT, _VOLUMES, _ENGINE_TMP)
+    )
+
+    storage = (
+        f'[storage]\ndriver = "overlay"\ngraphroot = {graph}\nrunroot = {runroot}\n'
+    )
+    engine = (
+        '[engine]\nremote = false\nhooks_dir = []\nevents_logger = "none"\n'
+        'cgroup_manager = "cgroupfs"\n'
+        f"static_dir = {json.dumps(str(store_root / _STATIC))}\ntmp_dir = {temp}\n"
+        f"volume_path = {volumes}\n"
+        '[containers]\nnetns = "private"\nenv = []\nmounts = []\ndevices = []\n'
+    )
+    return storage.encode("ascii"), engine.encode("ascii")
 
 
 class _Engine:
@@ -388,7 +397,7 @@ def _inspect(store, kind, ident, deadline):
     return rows[0]
 
 
-def _legacy_args(data, project):
+def _legacy_args(data, project, *, approval=False):
     # Donor test_entrypoint_migration_podman: keep the production create argv,
     # removing init and using the historical shell command on a fresh image.
     args = list(box.container_create_args(data, project))
@@ -402,8 +411,14 @@ def _legacy_args(data, project):
         index for index, arg in enumerate(args) if arg.startswith("--network=")
     )
     _require(args[network + 1] == "--add-host", "decline-create-unverified")
+    network_args = args[network : network + 3] if approval else ["--network=none"]
+    if approval:
+        _require(
+            network_args[0] == "--network=" + _STOCK_NETWORK,
+            "decline-create-unverified",
+        )
     args[network : network + 3] = [
-        "--network=none",
+        *network_args,
         "--restart=no",
         "--http-proxy=false",
         "--env-host=false",
@@ -415,7 +430,7 @@ def _legacy_args(data, project):
     return tuple(args)
 
 
-def _legacy_row(store, engine, data, ident, deadline):
+def _legacy_row(store, engine, data, ident, deadline, *, approval=False):
     row = _inspect(store, "container", ident, deadline)
     host, cfg, net = row["HostConfig"], row["Config"], row["NetworkSettings"]
     _require(
@@ -431,11 +446,11 @@ def _legacy_row(store, engine, data, ident, deadline):
         and all(item["RW"] is True for item in row["Mounts"])
         and host["Init"] is False
         and host["Privileged"] is False
-        and host["NetworkMode"] == "none"
+        and (_stock_network(row) if approval else host["NetworkMode"] == "none")
         and host["PublishAllPorts"] is False
         and not host.get("PortBindings")
         and net.get("Ports") in (None, {})
-        and net.get("Networks") in (None, {})
+        and (approval or net.get("Networks") in (None, {}))
         and not any(host.get(key) for key in ("AutoRemove", "Devices", "VolumesFrom")),
         "decline-legacy-mount-or-network-unverified",
     )
@@ -450,6 +465,12 @@ def _legacy_row(store, engine, data, ident, deadline):
         "decline-os-layer-unverified",
     )
     return row, upper
+
+
+def _stock_network(row):
+    return row["HostConfig"]["NetworkMode"] in ("pasta", _STOCK_NETWORK) and [
+        arg for arg in row["Config"]["CreateCommand"] if arg.startswith("--network=")
+    ] == ["--network=" + _STOCK_NETWORK]
 
 
 def _history_snapshot(database, root, mount, deadline):
@@ -772,7 +793,7 @@ class DeclineObservation:
         }
 
 
-def _admit(handoff, context, disk_mount, deadline):
+def _admit(handoff, context, disk_mount, deadline, *, approval_check=None):
     transport._bounded(deadline)
     _require(
         type(handoff) is SimpleNamespace
@@ -798,14 +819,19 @@ def _admit(handoff, context, disk_mount, deadline):
         and disk_mount(handoff.args.batch) == handoff.mount,
         "decline-guest-admission-unverified",
     )
-    handoff.prerequisite._host_guard()
+    if approval_check is None:
+        handoff.prerequisite._host_guard()
+    else:
+        approval_check()
     _require(
         handoff.recheck_inputs() == handoff.site, "decline-installation-unverified"
     )
     _within(deadline, 1)
 
 
-def _provision(store, engine, data, project, binary, digest, deadline):
+def _provision(
+    store, engine, data, project, binary, digest, deadline, *, approval=False
+):
     volume = data["home_volume"]
     _require(
         store._command(
@@ -815,10 +841,12 @@ def _provision(store, engine, data, project, binary, digest, deadline):
         == (volume + "\n").encode("ascii"),
         "decline-volume-create-unverified",
     )
-    raw = store._command(_legacy_args(data, project), deadline, seconds=65)
+    raw = store._command(
+        _legacy_args(data, project, approval=approval), deadline, seconds=65
+    )
     ident = raw.removesuffix(b"\n").decode("ascii")
     _require(raw.endswith(b"\n") and _HEX.fullmatch(ident), "decline-create-unverified")
-    initial, _ = _legacy_row(store, engine, data, ident, deadline)
+    initial, _ = _legacy_row(store, engine, data, ident, deadline, approval=approval)
     _require(
         migration._stopped(initial, ("created", "configured")),
         "decline-create-state-unverified",
@@ -827,7 +855,7 @@ def _provision(store, engine, data, project, binary, digest, deadline):
     # This fixture-only first start happens before the owner or review. Never
     # seed a PATH shadow that would run during the ordinary decline branch.
     store._command(("start", "--", ident), deadline, seconds=45)
-    running, _ = _legacy_row(store, engine, data, ident, deadline)
+    running, _ = _legacy_row(store, engine, data, ident, deadline, approval=approval)
     _require(
         migration.running_replacement(running)
         and running["State"]["StartedAt"] != initial["State"]["StartedAt"],
@@ -845,7 +873,9 @@ def _provision(store, engine, data, project, binary, digest, deadline):
         "fixture OS change",
     )
     store._command(("stop", "--time", "5", "--", ident), deadline, seconds=30)
-    stopped, upper = _legacy_row(store, engine, data, ident, deadline)
+    stopped, upper = _legacy_row(
+        store, engine, data, ident, deadline, approval=approval
+    )
     _require(
         migration._stopped(stopped, ("exited", "stopped"))
         and stopped["State"]["StartedAt"] == running["State"]["StartedAt"]

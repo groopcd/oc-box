@@ -391,6 +391,7 @@ class StockAttach:
                     approval=wire,
                     topology=link.topology,
                     executable=link.nft,
+                    early=link.early,
                 )
             )
             self._current(wire, deadline_ns)

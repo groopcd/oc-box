@@ -28,7 +28,8 @@ _CONT, _DETACH = 7, 17
 _GETEVENTMSG = 0x4201
 _SEIZE, _INTERRUPT = 0x4206, 0x4207
 _FORK, _VFORK, _CLONE, _EXEC, _STOP = 1, 2, 3, 4, 128
-_OPTIONS = (1 << _FORK) | (1 << _VFORK) | (1 << _CLONE) | (1 << _EXEC)
+_EXITKILL = 1 << 20
+_OPTIONS = (1 << _FORK) | (1 << _VFORK) | (1 << _CLONE) | (1 << _EXEC) | _EXITKILL
 _WALL = 0x40000000
 _MAX_TASKS = 192
 _MAX_EVENTS = 2048
@@ -76,6 +77,7 @@ class _Trace:
         self.tracer = get_native_id()
         self.tasks = {}
         self.stopped = set()
+        self.stop_status = {}
         self.births = {}
         self.pinned = {owner.pid: owner}
         self.events = 0
@@ -149,6 +151,7 @@ class _Trace:
                     protocol.require(draining or self.events <= _MAX_EVENTS)
                     if os.WIFSTOPPED(status):
                         self.stopped.add(tid)
+                        self.stop_status[tid] = status
                     else:
                         self.tasks.pop(tid, None)
                     return found, status
@@ -166,6 +169,7 @@ class _Trace:
         protocol.require(tid in self.stopped)
         _ptrace(operation, tid, sig)
         self.stopped.remove(tid)
+        del self.stop_status[tid]
         if operation == _DETACH:
             del self.tasks[tid]
 
@@ -253,7 +257,6 @@ class _Trace:
         """Leave only the held pasta exec under trace; nothing network-capable was let loose."""
         # Parent death after enrollment must stop pasta until its exact daemon
         # fork is held and both can be detached under the fence's lifetime.
-        _ptrace(0x4200, pasta.pid, _OPTIONS | (1 << 20))  # SETOPTIONS | EXITKILL
         self._drain(exclude=pasta.pid, strict=True)
 
     def daemon(self, fence, pasta):
@@ -277,6 +280,12 @@ class _Trace:
         # Cleanup has a separate short deadline, but never authorizes progress.
         # Preserve pending ordinary signals when detaching known borrowed tasks.
         deadline = monotonic_ns() + 2 * protocol.SECOND
+        protocol.require(
+            all(
+                self._event(self.stop_status[tid]) != _EXEC
+                for tid in self.stopped - {exclude}
+            )
+        )
         for tid in tuple(self.tasks):
             if tid != exclude and tid not in self.stopped:
                 try:
@@ -296,6 +305,8 @@ class _Trace:
                 return
             if os.WIFSTOPPED(status):
                 event = self._event(status)
+                if strict:
+                    protocol.require(event != _EXEC)
                 if event in (_FORK, _VFORK, _CLONE):
                     child, process = self._birth(tid, cleanup_deadline=deadline)
                     if strict:
@@ -307,7 +318,7 @@ class _Trace:
 
 @contextmanager
 def seize_owner(owner, approval, deadline, *, abort=None):
-    """Private primitive; only the still-closed adapter may employ it on the owner."""
+    """Dedicated approver trace; a refusal retains EXITKILL custody until exit."""
     with ExitStack() as files:
         trace = _Trace(files, owner, approval, deadline)
         try:
@@ -316,6 +327,9 @@ def seize_owner(owner, approval, deadline, *, abort=None):
         except BaseException:
             if abort is not None:
                 abort()
+            # Detaching an unadmitted exec would run it. The dedicated
+            # one-attempt tracer exits on refusal; Linux terminates its exact
+            # remaining tracees instead. Final scope retirement is separate.
             raise
-        finally:
+        else:
             trace._drain()
