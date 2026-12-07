@@ -25,12 +25,27 @@ _CORE_BUTTONS = (1 << 2) | (1 << 3)
 _CHAT_CHOICE = stock_window.MarkupStep(
     "div", stock_window._STRUCTURE, ("id", "studio-chat-choice"), may_flatten=True
 )
+_LAUNCH_STATUS = stock_window.MarkupStep(
+    "p", frozenset({"status bar"}), ("id", "studio-launch")
+)
+_PANELS_BUTTON = stock_window.MarkupStep(
+    "button", frozenset({"push button"}), ("id", "studio-approval-check")
+)
+_PANELS_NAV = stock_window.MarkupStep(
+    "nav", frozenset({"landmark"}), ("id", "studio-approved-panels")
+)
+_REVIEWED_DOCUMENT = (
+    "Manager document verified. Type APPROVE in the launcher terminal, "
+    "then select Show approved panels here."
+)
+_APPROVED_PANELS = "Approved workspace reads are available."
 
 
 class _ViewButton(Enum):
     ORIGINAL = ("studio-open-stock", "Original OpenCode", "toggle button")
     CHAT = ("studio-open-chat", "Chat", "toggle button")
     REFRESH = ("studio-refresh-chat", "Refresh transcript", "push button")
+    PANELS = ("studio-approval-check", "Show approved panels", "push button")
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +228,56 @@ def _view_hit(binding, control, target, deadline, *, enabled, original_url=None)
     return (*path, hit)
 
 
+def _panels_hit(binding, target, deadline, *, enabled, previous):
+    """Bracket the exact first-party control and its permitted async transition."""
+    category = "x11-studio-panels-hit-unverified"
+    anchors = binding._anchors
+    with binding._pinned_read(deadline=deadline) as read:
+        delivery._require(read.bus_id() == anchors.bus_id, category)
+        document = anchors.document
+        tree = stock_window._TurnTree(read, document)
+        path = tree.path(document, (stock_window._MAIN, _LAUNCH_STATUS))
+        main, status = path[1:]
+        gate = tree.locate(main, _PANELS_BUTTON)
+        nav = tree.locate(main, _PANELS_NAV)
+        if not enabled and (gate is None or not stock_window._shown(read, gate)):
+            # The trusted gesture may immediately hide its own button. The
+            # settled state must still be in the same original outer main.
+            delivery._require(
+                path == previous[:-1]
+                and nav is not None
+                and stock_window._shown(read, nav)
+                and read.name(nav) == "Approved workspace panels"
+                and tree.body((status,), _APPROVED_PANELS)[1] is not None,
+                category,
+            )
+            path = previous
+        else:
+            delivery._require(
+                gate is not None
+                and (nav is None or not stock_window._shown(read, nav))
+                and stock_window._shown(read, gate)
+                and read.name(gate) == _ViewButton.PANELS.value[1]
+                and tree.body((status,), _REVIEWED_DOCUMENT)[1] is not None
+                and read.at_point(document, (target.root_x, target.root_y)) == gate,
+                category,
+            )
+            state = read.state(gate)
+            delivery._require(
+                not stock_window._has(state, stock_window._EDITABLE)
+                and (
+                    not enabled
+                    or stock_window._has(
+                        state, stock_window._ENABLED, stock_window._SENSITIVE
+                    )
+                ),
+                category,
+            )
+            path = (*path, gate)
+    binding.recheck(deadline=deadline)
+    return path
+
+
 def _press_release(wire, opcode, deadline):
     # XTEST 2.2 FakeInput (36 bytes each): CurrentTime, core device, and no
     # destination window, delay, or pointer motion. Send both events and the
@@ -376,6 +441,23 @@ def click_chat_from_original(
         deadline=deadline,
         xi2_devices=xi2_devices,
         original_url=original,
+    )
+
+
+def click_show_approved_panels(
+    browser, tab, *, session, window, point, deadline, xi2_devices
+):
+    """Redeem the independently approved document with one traced stock click."""
+    delivery._require(xi2_devices is not None, "x11-studio-view-tab-unverified")
+    return _click_view(
+        browser,
+        tab,
+        _ViewButton.PANELS,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
     )
 
 
@@ -557,6 +639,14 @@ def _arm_button(
                         "x11-original-send-target-changed",
                     )
                     path = control.check(point, bound, enabled=enabled)
+                elif control is _ViewButton.PANELS:
+                    path = _panels_hit(
+                        binding,
+                        target,
+                        bound,
+                        enabled=enabled,
+                        previous=None if expected is None else expected[1],
+                    )
                 else:
                     path = _view_hit(
                         binding,
