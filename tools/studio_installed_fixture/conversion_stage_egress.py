@@ -11,12 +11,14 @@ the pasta fork/exec lineage from the observed attach. Pin the stage Python
 ELF from the exact reviewed image and read-only stage root. No argument,
 result file, or case label alone authorizes egress.
 
-For the reviewed Podman 6.2 pasta construction, `setupPasta` hands a concrete
-namespace path to `createPastaArgs` and `pasta` forks. Thus the original exact
-`podman start --attach ID` must be a child of the conversion owner, but the
-long-lived `pasta` need not be a child of that attach command. Correlate its
-exact argv and executable with the sandbox namespace and the stage PID;
-verify its *upstream* namespace separately. Other pasta profiles are refused.
+The reviewed Podman 6.2 construction and the exact signed Debian 5.4.2
+package both hand a concrete workload namespace to pasta. The default
+address-mapping argument order differs. The original `podman start --attach
+ID` must be a child of the conversion owner, but the daemonized pasta need
+not be a child of that attach command. Correlate its exact argv and executable
+with the sandbox namespace and stage PID, and verify its upstream namespace
+separately. The Debian profile positively binds exact package binaries and
+does not admit the older common library's second-exec fallback.
 
 Registry relay deployment contract (disposable guest only):
 
@@ -91,6 +93,8 @@ import os
 from pathlib import Path
 import re
 import select
+import stat
+from time import monotonic
 
 
 _REFUSAL = "conversion-stage-network-binding-unverified"
@@ -99,6 +103,16 @@ _SCRATCH = re.compile(r"oc-box-native-preflight-[a-z0-9_]{8}")
 _NETNS = re.compile(r"netns-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _NS_GET_NSTYPE = 0xB703
 _CLONE_NEWNET = 0x40000000
+_DEBIAN_PROGRAMS = (
+    (
+        Path("/usr/bin/podman"),
+        "6e4993e061eb88205003892252e2e13bbf49c12a6f67f519881b9b3c94e980e6",
+    ),
+    (
+        Path("/usr/bin/pasta"),
+        "74a104ab0bbf6296fe3f2e6b259026dbb55b9f203b7dfc9b88f3513423aa4dd4",
+    ),
+)
 
 
 class StageEgressUnverified(ValueError):
@@ -108,6 +122,61 @@ class StageEgressUnverified(ValueError):
 def _require(ok):
     if not ok:
         raise StageEgressUnverified(_REFUSAL)
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _DebianPastaProfile:
+    stamps: tuple
+
+    def check(self, podman_fd, pasta_fd):
+        _require(
+            tuple(_executable_stamp(os.fstat(fd)) for fd in (podman_fd, pasta_fd))
+            == self.stamps
+        )
+
+
+def _identify_debian_pasta(podman_fd, pasta_fd, *, deadline):
+    """Measure the exact Debian transport binaries before enabling its argv form."""
+    _require(type(deadline) in (int, float) and monotonic() < deadline)
+    stamps = []
+    try:
+        for fd, (path, expected) in zip(
+            (podman_fd, pasta_fd), _DEBIAN_PROGRAMS, strict=True
+        ):
+            file = os.fstat(fd)
+            stamp = _executable_stamp(file)
+            _require(
+                path.resolve(strict=True) == path
+                and stamp == _executable_stamp(path.stat(follow_symlinks=False))
+                and stat.S_ISREG(file.st_mode)
+                and file.st_uid == 0
+                and file.st_mode & 0o111
+                and not file.st_mode & 0o7022
+                and 4 <= file.st_size <= 64 * 1024**2
+            )
+            with open(f"/proc/self/fd/{fd}", "rb") as binary:
+                magic = binary.read(4)
+                _require(magic == b"\x7fELF")
+                digest = hashlib.sha256(magic)
+                remaining = file.st_size - 4
+                while remaining:
+                    _require(monotonic() < deadline)
+                    chunk = binary.read(min(remaining, 1024**2))
+                    _require(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                _require(
+                    not binary.read(1)
+                    and digest.hexdigest() == expected
+                    and _executable_stamp(os.fstat(binary.fileno())) == stamp
+                    and _executable_stamp(os.fstat(fd)) == stamp
+                    and _executable_stamp(path.stat(follow_symlinks=False)) == stamp
+                    and monotonic() < deadline
+                )
+            stamps.append(stamp)
+    except OSError:
+        raise StageEgressUnverified(_REFUSAL) from None
+    return _DebianPastaProfile(tuple(stamps))
 
 
 @dataclass(frozen=True, repr=False)
@@ -122,6 +191,7 @@ class Stage:
     script_sha256: str
     podman: Path
     pasta: Path
+    _debian_pasta: _DebianPastaProfile | None = None
 
     def _commands(self):
         _require(
@@ -137,6 +207,19 @@ class Stage:
             and self.podman.name == "podman"
             and self.pasta.is_absolute()
             and self.pasta.name == "pasta"
+            and (
+                self._debian_pasta is None
+                or (
+                    type(self._debian_pasta) is _DebianPastaProfile
+                    and (self.podman, self.pasta)
+                    == tuple(path for path, _ in _DEBIAN_PROGRAMS)
+                )
+            )
+        )
+        namespace = (b"--netns", os.fsencode(self.sandbox_key))
+        mapping = (b"--map-guest-addr", b"169.254.1.2")
+        tail = (
+            mapping + namespace if self._debian_pasta is None else namespace + mapping
         )
         return (
             (
@@ -162,12 +245,9 @@ class Stage:
                 b"none",
                 b"-U",
                 b"none",
-                b"--no-map-gw",  # Podman 6.2 also appends its default.
+                b"--no-map-gw",  # The engine also appends its default.
                 b"--quiet",
-                b"--map-guest-addr",
-                b"169.254.1.2",
-                b"--netns",
-                os.fsencode(self.sandbox_key),
+                *tail,
             ),
         )
 
@@ -259,6 +339,8 @@ class _Binding:
 
     def _readback(self):
         attach_argv, pasta_argv = self.expected._commands()
+        if self.expected._debian_pasta is not None:
+            self.expected._debian_pasta.check(self.podman_elf, self.pasta_elf)
         self.owner._live()
         attach = self.attach._live()
         stage = self.stage._live()

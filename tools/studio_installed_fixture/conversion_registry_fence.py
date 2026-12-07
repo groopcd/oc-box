@@ -353,6 +353,8 @@ class _Fence:
             self._readback()
             attach_proc, pasta_proc = attach._live(), pasta._live()
             attach_argv, pasta_argv = expected._commands()
+            if expected._debian_pasta is not None:
+                expected._debian_pasta.check(podman_elf, pasta_elf)
             podman_stamp = stage_egress._executable_stamp(os.fstat(podman_elf))
             pasta_stamp = stage_egress._executable_stamp(os.fstat(pasta_elf))
             status = stage_egress._read(pasta_proc / "status", 16384).splitlines()
