@@ -131,8 +131,8 @@ def require(ok):
 
 def command(proc):
     with (proc / "cmdline").open("rb") as stream:
-        raw = stream.read(16385)
-    require(len(raw) <= 16384 and raw.endswith(b"\\0"))
+        raw = stream.read(32769)
+    require(len(raw) <= 32768 and raw.endswith(b"\\0"))
     return [os.fsdecode(arg) for arg in raw[:-1].split(b"\\0")]
 
 def packet(wire, loans):
@@ -350,6 +350,25 @@ def _ordered_prefix(words, marker):
         and int(words[split + 1]) >= 3
     )
     return words[:split]
+
+
+def _check_ordered_foreground(
+    runner, runner_path, runner_pid, runner_sha, exercise_words
+):
+    """The sealed foreground must stay under the same ordered case."""
+    require(
+        runner.workspace_only_v2_exercise_bootstrap(exercise_words)
+        == (runner_path, runner_sha)
+    )
+    command = process_command(runner_pid, maximum=32 * 1024)
+    require(command[1:5] == ["-I", "-S", "-B", str(runner_path)])
+    runner_words = command[5:]
+    prefix = _ordered_prefix(runner_words, _CASE_RUNNER)
+    exercise_prefix = _ordered_prefix(exercise_words, _CASE_EXERCISE)
+    require(
+        tuple(runner_words[len(prefix) + 2 :])
+        == tuple(exercise_words[len(exercise_prefix) + 2 :])
+    )
 
 
 def _guest_runner_path(path):
@@ -2147,14 +2166,23 @@ def _installed_child(
             or (frame is None and loans is None and not case_plan)
         )
     )
-    require(os.getppid() == parent and process_command(parent) == parent_command)
+    require(
+        os.getppid() == parent
+        and process_command(parent, maximum=32 * 1024) == parent_command
+    )
     require(sys.orig_argv[1:6] == ["-I", "-S", "-B", "-c", _FOREGROUND_BOOTSTRAP])
     arguments = sys.argv[2:]
     require(
         len(arguments) == 6
         and arguments == studio_arguments(arguments[3], arguments[5])
     )
-    args = exercise_parser().parse_args(parent_command[5:])
+    words = parent_command[5:]
+    ordered_words = None
+    if _CASE_EXERCISE in words:
+        require(frame is not None or archive_browser is not None)
+        ordered_words = tuple(words)
+        words = _ordered_prefix(words, _CASE_EXERCISE)
+    args = exercise_parser().parse_args(words)
     require(
         args.batch == Path.cwd()
         and args.batch / "inputs/exercise.py" == Path(__file__)
@@ -2168,12 +2196,13 @@ def _installed_child(
         expected=(exercise_sha, runner_sha, receipt_sha),
         stock_send=frame is not None,
         archive_browser=archive_browser,
+        ordered_foreground=ordered_words,
     )
     with fixture_modules(handoff) as load:
         require(
             os.getppid() == parent
             and process_parent(parent) == handoff.runner_parent
-            and process_command(parent) == parent_command
+            and process_command(parent, maximum=32 * 1024) == parent_command
             and os.path.samefile(f"/proc/{parent}/exe", "/proc/self/exe")
             and os.path.samefile(sys.executable, "/proc/self/exe")
         )
@@ -2392,6 +2421,7 @@ def admit_exercise(
     stock_send=False,
     archive_browser=None,
     ordered_context=None,
+    ordered_foreground=None,
     phase=lambda _: None,
 ):
     """Reconstruct the original runner-bound handoff without importing a checkout."""
@@ -2401,6 +2431,14 @@ def admit_exercise(
         and (
             ordered_context is None
             or (type(ordered_context) is SimpleNamespace and exercise is None)
+        )
+        and (
+            ordered_foreground is None
+            or (
+                type(ordered_foreground) is tuple
+                and exercise is not None
+                and (stock_send or archive_browser is not None)
+            )
         )
         and (
             archive_browser is None
@@ -2413,11 +2451,11 @@ def admit_exercise(
         )
     )
     runner_path = canonical(args.runner / _RUNNER)
-    ordered = ordered_context is not None
+    ordered = ordered_context is not None or ordered_foreground is not None
     runner_parent, opts = parent_options(
         runner_path, exercise=exercise, ordered=ordered
     )
-    if ordered:
+    if ordered_context is not None:
         require(
             runner_path == ordered_context.runner
             and runner_parent == ordered_context.parent_pid
@@ -2436,11 +2474,15 @@ def admit_exercise(
     phase("runner-pin")
     commit = opts["--expect-runner-commit"]
     expected_runner = expected[1] if expected is not None else None
-    if ordered:
+    if ordered_context is not None:
         expected_runner = ordered_context.runner_sha256
     runner, runner_sha = bootstrap_runner(
         runner_path, commit, expected=expected_runner, ordered=ordered
     )
+    if ordered_foreground is not None:
+        _check_ordered_foreground(
+            runner, runner_path, runner_parent, runner_sha, ordered_foreground
+        )
     git_options = {"trusted_guest_checkout": True} if ordered else {}
     runner_git = runner.clean_git(args.runner, commit, **git_options)
     pins = {_RUNNER: runner_sha}
@@ -2485,7 +2527,7 @@ def admit_exercise(
         args, runner, contract, opts, pins, profile=profile
     )
     require(expected is None or receipt_sha == expected[2])
-    if ordered:
+    if ordered_context is not None:
         require(
             receipt_sha == ordered_context.admission_sha256
             and receipt["launcher_sha256"] == ordered_context.launcher_sha256
