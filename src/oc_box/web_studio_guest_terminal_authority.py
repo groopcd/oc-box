@@ -548,9 +548,11 @@ def _sibling_namespaces(resources, placement, child, pid):
 
 
 def _root_mounts(resources, root, mounts, paths, deadline):
-    ident, _, _ = linux._exact_mount(mounts, b"/")
+    ident, _, row = linux._exact_mount(mounts, b"/")
     _require(ident == prepared._mount(root))
     fds = [root]
+    fields = row.split(b" ")
+    access = [frozenset(fields[5].split(b","))]
     pinned = {os.fsencode(path) for path in paths}
     for path in paths:
         _budget(deadline)
@@ -558,9 +560,17 @@ def _root_mounts(resources, root, mounts, paths, deadline):
             resources,
             linux._openat2(root, os.fsencode(path.relative_to("/")), _DIR, cross=True),
         )
-        ident, _, _ = linux._exact_mount(mounts, os.fsencode(path))
+        parent = next(
+            base
+            for base in path.parents
+            if base == PurePosixPath("/") or os.fsencode(base) in pinned
+        )
+        parent_id, _, _ = linux._exact_mount(mounts, os.fsencode(parent))
+        ident, _, row = linux._exact_mount(mounts, os.fsencode(path), parent=parent_id)
         _require(prepared._mount(fd) == ident)
         fds.append(fd)
+        fields = row.split(b" ")
+        access.append(frozenset(fields[5].split(b",")))
     # Preserve the actual original project/home mounts. Stacked or additional
     # mounts within either tree would be a different backing view, even if
     # the root inode had not changed.
@@ -571,7 +581,7 @@ def _root_mounts(resources, root, mounts, paths, deadline):
             for base in pinned
         )
     )
-    return tuple(fds)
+    return tuple(fds), tuple(access)
 
 
 def _require_cgroup_members(directory, pids):
@@ -681,10 +691,13 @@ class _SiblingPlacement:
         new_proc = _private_proc(resources, root, child["pid"], candidate)
         _require(not _same(old_proc, new_proc))
         _excludes_pid(old_proc, self._pid, engine._namespaces["pid"])
-        originals = _root_mounts(
+        originals, old_access = _root_mounts(
             resources, engine._root, original, self._paths, deadline
         )
-        placed = _root_mounts(resources, root, candidate, self._paths, deadline)
+        placed, new_access = _root_mounts(
+            resources, root, candidate, self._paths, deadline
+        )
+        _require(old_access == new_access)
         _guarded_mounts(originals, placed, candidate)
         _require_cgroup_members(engine._cgroup, (engine._init._pid, self._pid))
         self._child_current()

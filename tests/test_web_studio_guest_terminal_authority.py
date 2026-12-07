@@ -316,6 +316,34 @@ class TerminalAuthorityTests(unittest.TestCase):
             with self.assertRaises(authority.TerminalAuthorityError):
                 authority._guarded_mounts(identities[0], (20, 21, 23), mounts(valid))
 
+    def test_mount_readback_preserves_project_nested_in_home_only_at_exact_parent(self):
+        paths = tuple(map(Path, ("/home/project", "/home")))
+        root = b"8 3 0:4 / / rw - overlay overlay rw\n"
+        home = b"9 8 0:5 /volume /home rw,nodev - ext4 /dev/fixture rw\n"
+        project = b"10 9 0:5 /project /home/project rw,nodev - ext4 /dev/fixture rw\n"
+        mounts = authority.linux._mounts
+        with (
+            ExitStack() as resources,
+            patch.object(authority.linux, "_keep", side_effect=lambda _, fd: fd),
+            patch.object(authority.linux, "_openat2", side_effect=(10, 9) * 2),
+            patch.object(authority.prepared, "_mount", side_effect=lambda fd: fd),
+        ):
+            fds, flags = authority._root_mounts(
+                resources, 8, mounts(root + home + project), paths, monotonic() + 4
+            )
+            self.assertEqual(fds, (8, 10, 9))
+            self.assertEqual(
+                flags, (frozenset({b"rw"}),) + (frozenset({b"rw", b"nodev"}),) * 2
+            )
+            with self.assertRaises(authority.linux.Refused):
+                authority._root_mounts(
+                    resources,
+                    8,
+                    mounts(root + home + project.replace(b"10 9", b"10 8")),
+                    paths,
+                    monotonic() + 4,
+                )
+
     def test_procfs_readback_refuses_ancestor_aliases_and_unexpected_subtrees(self):
         root = b"8 3 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
         masked = b"9 8 0:4 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw\n"
