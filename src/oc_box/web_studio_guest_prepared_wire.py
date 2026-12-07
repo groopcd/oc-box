@@ -36,6 +36,7 @@ TERMINAL_EXIT = b"\xc3OGA\x01"
 TERMINAL_ACK = b"\xc4OGA\x01"
 TERMINAL_CREATE = b"\xc5OGA\x01"
 TERMINAL_CREATE_RESULT = b"\xc6OGA\x01"
+TERMINAL_INTENT = b"\xc7OGA\x01"  # Pre-spawn scope variant, not a terminal operation.
 TERMINAL_SIZE = 384
 TERMINAL_ACK_SIZE = len(TERMINAL_ACK) + SEAL_SIZE + 32
 TERMINAL_CREATE_RESULT_SIZE = (
@@ -439,29 +440,44 @@ def _row(scope):
         ],
     ]
     review = scope.native_send_review
+    intent = scope.terminal_intent
+    if intent is not None:
+        _require(type(intent) is prepared.TerminalIntent)
+        row.append([intent.root])
     if review is not None:
-        _require(type(review) is prepared.NativeSendReview)
+        _require(
+            type(review) is prepared.NativeSendReview
+            and (intent is None or review.root == intent.root)
+        )
         row.append([review.root, review.provider_id, review.model_id])
     return row
 
 
 def encode(scope):
     _require(type(scope) is prepared.PreparedScope)
-    raw = json.dumps(_row(scope), ensure_ascii=True, separators=(",", ":")).encode(
-        "ascii"
-    )
+    tag = TERMINAL_INTENT if scope.terminal_intent is not None else b""
+    raw = tag + json.dumps(
+        _row(scope), ensure_ascii=True, separators=(",", ":")
+    ).encode("ascii")
     _require(0 < len(raw) < SIZE)
     return raw.ljust(SIZE, b"\0")
 
 
 def decode(frame, seal):
     _require(type(frame) is bytes and len(frame) == SIZE and frame.endswith(b"\0"))
+    terminal = frame.startswith(TERMINAL_INTENT)
+    body = frame[len(TERMINAL_INTENT) :] if terminal else frame
     try:
         run, token, cwd, home, evidence, *reviews = json.loads(
-            frame.rstrip(b"\0").decode("ascii")
+            body.rstrip(b"\0").decode("ascii")
         )
+        review = intent = None
+        if terminal:
+            _require(1 <= len(reviews) <= 2)
+            row, *reviews = reviews
+            _require(type(row) is list and len(row) == 1)
+            intent = prepared.TerminalIntent(*row)
         _require(len(reviews) <= 1)
-        review = None
         if reviews:
             (row,) = reviews
             _require(type(row) is list and len(row) == 3)
@@ -492,7 +508,9 @@ def decode(frame, seal):
             None if shm is None else _stamp(shm, 6),
             _hex(companions, 32),
         )
-        scope = prepared.PreparedScope(tuple(run), seal, cwd, home, observed, review)
+        scope = prepared.PreparedScope(
+            tuple(run), seal, cwd, home, observed, review, intent
+        )
         _require(encode(scope) == frame)
         return scope
     except (ValueError, TypeError, IndexError, RecursionError, UnicodeError):
