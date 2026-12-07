@@ -1560,6 +1560,16 @@ def _run_workspace_only_v2_cases(
         with _capture_modules(
             source, admission["source"]["commit"], pins, browser=True
         ) as modules:
+            modules.stock_browser.verify_reviewed_inputs(
+                {
+                    name: (
+                        Path(launch_options["--" + name]),
+                        admission["browsers"][name]["executable_sha256"],
+                    )
+                    for name in _BROWSERS
+                },
+                deadline=min(deadline, monotonic() + 20),
+            )
             plans, object_bytes = browser_supervisor.review(
                 sys.modules[__name__], modules, plan_record, object_path
             )

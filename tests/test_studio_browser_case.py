@@ -18,6 +18,53 @@ from tools.studio_installed_fixture import (
 
 
 class BrowserPrimaryTests(unittest.TestCase):
+    def test_refusal_cleanup_attempts_each_operation_and_retains_on_interrupt(self):
+        for stage in ("invitation", "operator", "broker", "reap", "original"):
+            with self.subTest(stage=stage):
+                events = Mock()
+                original, control, broker = (
+                    events.original,
+                    events.control,
+                    events.broker,
+                )
+                invitation = browser_case.foreground_invitation._Invitation(
+                    "http://manager.example/studio", "http://native.example", b"secret"
+                )
+                target = {
+                    "operator": control.close,
+                    "broker": broker.close,
+                    "reap": events.reap,
+                }.get(stage)
+                if target is not None:
+                    target.side_effect = KeyboardInterrupt
+                discard = Mock(
+                    side_effect=KeyboardInterrupt if stage == "invitation" else None
+                )
+                with (
+                    patch.object(type(invitation), "discard", discard),
+                    patch.object(browser_case, "_reap_refused", events.reap),
+                    self.assertRaises(browser_case.BrowserCustodyUnverified),
+                ):
+                    browser_case._retire_refused(
+                        original,
+                        object(),
+                        object(),
+                        object(),
+                        invitation,
+                        control,
+                        broker,
+                        monotonic() + 10,
+                        interrupted=stage == "original",
+                    )
+                discard.assert_called_once()
+                control.close.assert_called_once()
+                broker.close.assert_called_once()
+                events.reap.assert_called_once()
+                if stage == "reap":
+                    original.require_stopped.assert_not_called()
+                else:
+                    original.require_stopped.assert_called_once()
+
     def drive(self, *, original_visible=True, different_owner=False):
         events = []
         owner, browser, tab, broker = object(), object(), Mock(), object()

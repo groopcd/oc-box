@@ -247,6 +247,7 @@ class BrokerTests(unittest.TestCase):
     def test_exact_ordered_rounds_lend_one_fd_and_require_retirement_then_eof(self):
         with self._bound() as (root, actor, loan, seat):
             seen = []
+            placement_deadlines = []
 
             def request():
                 for action in root._actions:
@@ -259,12 +260,14 @@ class BrokerTests(unittest.TestCase):
                         claimed.viewport,
                         ("inert",),
                     )
+                    until = _deadline(2) / broker.trace._NS
+                    placement_deadlines.append(int(until * broker.trace._NS))
                     bound = broker.scope_probe._BoundClick(
                         measured,
                         lambda _: measured,
                         SimpleNamespace(pidfd=seat.xorg_pidfd),
                         seat.browser_pidfd,
-                        _deadline(5) / broker.trace._NS,
+                        until,
                     )
                     with actor.loan(bound, deadline=_deadline()):
                         seen.append(action.role)
@@ -277,8 +280,9 @@ class BrokerTests(unittest.TestCase):
                 yield
 
             @contextmanager
-            def remeasure(_, __, action, claimed, ___, ____):
+            def remeasure(_, __, action, claimed, ___, deadline):
                 self.assertEqual(action.role, claimed.scope.role)
+                self.assertEqual(deadline, placement_deadlines[root._index])
                 yield claimed.scope
 
             # Exercise the root and actor endpoints together on hosts where
@@ -306,9 +310,17 @@ class BrokerTests(unittest.TestCase):
             )
             self.assertEqual(seen, ["show-panels", "open-status"])
             self.assertFalse(errors)
+            self.assertEqual(broker._MAX_STEP_NS, 20 * broker.trace._NS)
 
     def test_replay_extra_bytes_wrong_point_and_wrong_pidfd_never_lend(self):
-        for refusal in ("replay", "extra", "point", "pidfd", "duplicate"):
+        for refusal in (
+            "replay",
+            "extra",
+            "point",
+            "pidfd",
+            "duplicate",
+            "late-placement",
+        ):
             with (
                 self.subTest(refusal=refusal),
                 self._bound() as (root, actor, loan, seat),
@@ -323,10 +335,14 @@ class BrokerTests(unittest.TestCase):
                         liveness=actor._supervisor_fd,
                     )
                     auth = challenge[4:]
-                    frame = wire._PLACE + auth + claimed.encode()
+                    until = wire._AUTH.unpack(auth)[-1]
+                    expiry = wire._PLACEMENT_EXPIRY.pack(until)
+                    frame = wire._PLACE + auth + claimed.encode() + expiry
                     fds = (seat.xorg_pidfd, seat.browser_pidfd)
                     if refusal == "replay":
-                        frame = wire._PLACE + bytes(len(auth)) + claimed.encode()
+                        frame = (
+                            wire._PLACE + bytes(len(auth)) + claimed.encode() + expiry
+                        )
                     elif refusal == "extra":
                         frame += b"x"
                     elif refusal == "point":
@@ -340,9 +356,14 @@ class BrokerTests(unittest.TestCase):
                             + replace(
                                 claimed, scope=changed, viewport=(101, 50, 900, 500)
                             ).encode()
+                            + expiry
                         )
                     elif refusal == "pidfd":
                         fds = fds[::-1]
+                    elif refusal == "late-placement":
+                        frame = frame[: -len(expiry)] + wire._PLACEMENT_EXPIRY.pack(
+                            until + 1
+                        )
                     if refusal == "extra":
                         actor._control.sendmsg(
                             [frame],

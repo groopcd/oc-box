@@ -87,6 +87,50 @@ class StockBrowserSelectionTests(unittest.TestCase):
                         Path(work).resolve(), _desktop(**changes)
                     )
 
+    def test_preflight_checks_both_exact_launch_paths_and_firefox_runtime_bytes(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            brave, launcher, runtime = (
+                root / name for name in ("brave", "firefox", "firefox-bin")
+            )
+            for path in (brave, launcher, runtime):
+                path.write_bytes(b"\x7fELF" + path.name.encode("ascii"))
+                path.chmod(0o755)
+
+            def review(path):
+                return path, sha256(path.read_bytes()).hexdigest()
+
+            inputs = {"brave": review(brave), "firefox": review(launcher)}
+            with (
+                patch.object(stock_browser, "_BRAVE_ELF", brave),
+                patch.object(
+                    stock_window,
+                    "_DEBIAN_FIREFOX_LAUNCH",
+                    (review(launcher), review(runtime)),
+                ),
+                patch.object(stock_window, "_safe_system_file"),
+            ):
+                stock_browser.verify_reviewed_inputs(inputs, deadline=_deadline())
+                for other in (
+                    {"brave": review(launcher), "firefox": review(launcher)},
+                    {"brave": review(brave), "firefox": review(runtime)},
+                    {"brave": review(brave), "firefox": (launcher, "a" * 64)},
+                ):
+                    with (
+                        self.subTest(other=other),
+                        self.assertRaisesRegex(
+                            stock_browser.BrowserUnverified, "selection-unverified"
+                        ),
+                    ):
+                        stock_browser.verify_reviewed_inputs(
+                            other, deadline=_deadline()
+                        )
+                runtime.write_bytes(b"\x7fELFdifferent")
+                with self.assertRaisesRegex(
+                    stock_browser.BrowserUnverified, "file-unverified"
+                ):
+                    stock_browser.verify_reviewed_inputs(inputs, deadline=_deadline())
+
 
 @unittest.skipUnless(
     sys.platform == "linux" and hasattr(os, "pidfd_open") and hasattr(os, "P_PIDFD"),
@@ -346,6 +390,27 @@ class StockBrowserCustodyTests(unittest.TestCase):
                 browser.observe_exit(deadline=_deadline(), cleanup_only=True),
                 stock_browser.BrowserExit(0, False),
             )
+
+    def test_interrupt_closing_reaped_pidfd_cannot_certify_browser_cleanup(self):
+        with self.synthetic() as (browser, _, processes, _, _):
+            browser.start(deadline=_deadline())
+            browser.arm_close(deadline=_deadline())
+            self.release(processes[0])
+            pidfd, close = browser._pidfd, os.close
+
+            def interrupted(fd):
+                if fd == pidfd:
+                    raise KeyboardInterrupt
+                close(fd)
+
+            with (
+                patch.object(os, "close", side_effect=interrupted),
+                self.assertRaises(stock_browser.BrowserUnverified),
+            ):
+                browser.observe_exit(deadline=_deadline())
+            self.assertEqual(processes[0].returncode, 0)
+            self.assertTrue(browser._exit_cleanup_failed)
+            self.assertEqual(browser._pidfd, pidfd)
 
     def test_signals_nonzero_and_unarmed_zero_are_only_reap_evidence(self):
         for code in (0, 13, -signal.SIGTERM):

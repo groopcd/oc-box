@@ -1141,6 +1141,16 @@ def supervise(runner, argv, args):
             leaf: runner.source_file(source_git, source, path)
             for leaf, path in files.items()
         }
+    with runner._capture_modules(
+        source, args.expect_commit, approved["exercise_fixtures_sha256"], browser=True
+    ) as modules:
+        modules.stock_browser.verify_reviewed_inputs(
+            {
+                name: (paths[name], getattr(args, f"expect_{name}_sha256"))
+                for name in _BROWSERS
+            },
+            deadline=monotonic() + 20,
+        )
     formats = contract.WORKSPACE_ONLY_FORMATS[profile]
     os.umask(0o077)
     with _private_disk(runner, args.work_dir, args.expect_guest_disk_uuid) as disk:
