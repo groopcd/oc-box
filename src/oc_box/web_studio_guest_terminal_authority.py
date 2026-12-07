@@ -67,10 +67,10 @@ def _kind(fd, expected):
     _require(not os.get_inheritable(fd) and fcntl.ioctl(fd, _TYPE) == expected)
 
 
-def _namespace_fd(resources, fd, operation):
+def _namespace_fd(resources, fd, operation, expected=_USER):
     result = fcntl.ioctl(fd, operation)
     resources.callback(os.close, result)
-    _kind(result, _USER)
+    _kind(result, expected)
     return result
 
 
