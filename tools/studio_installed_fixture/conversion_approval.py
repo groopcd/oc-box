@@ -102,7 +102,7 @@ def _review(
     return cutoff
 
 
-def _hold_probe(wire, fence, armed, stage_frame, cutoff, boot):
+def _hold_probe(wire, fence, armed, stage_frame, cutoff, boot, before_continue):
     """Keep verifying retained deny until the owner's exact probe is removed."""
     while True:
         _require_same_boot(boot)
@@ -127,13 +127,17 @@ def _hold_probe(wire, fence, armed, stage_frame, cutoff, boot):
     fence.verify_denied()
     wire.idle()
     armed.finish(deadline_ns=cutoff)
+    if before_continue is not None:
+        before_continue()
     wire.idle()
     wire.send(b"F" + raw[1:], cutoff)
     wire.endpoint.shutdown(socket.SHUT_WR)
     wire.receive(0, cutoff)
 
 
-def _stage(wire, *, boot, owner, cutoff, debian, store, arm_stage):
+def _stage(
+    wire, *, boot, owner, cutoff, debian, store, arm_stage, before_continue=None
+):
     raw = wire.receive(1 + protocol._STAGE.size, cutoff)
     request = protocol.StageRequest.unpack(raw[1:])
     protocol.require(
@@ -226,7 +230,7 @@ def _stage(wire, *, boot, owner, cutoff, debian, store, arm_stage):
                 fence.verify_denied()
                 wire.idle()
                 wire.send(b"q" + frame, deadline)
-            _hold_probe(wire, fence, armed, frame, cutoff, boot)
+            _hold_probe(wire, fence, armed, frame, cutoff, boot, before_continue)
         finally:
             fence.close_and_reap()
 
@@ -246,6 +250,7 @@ def serve(
     storage,
     recheck_review,
     arm_stage,
+    before_continue=None,
 ):
     """Serve one installed conversion; refuse before touching an unqualified wire."""
     registry._require_verified_supervisor(registry.FenceUnverified)
@@ -298,6 +303,7 @@ def serve(
                 debian=debian,
                 store=store,
                 arm_stage=arm_stage,
+                before_continue=before_continue,
             )
     except (OSError, ValueError, TypeError, LookupError, AttributeError):
         raise registry.FenceUnverified(registry._REFUSAL) from None

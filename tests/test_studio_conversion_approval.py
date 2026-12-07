@@ -195,6 +195,7 @@ class FixtureExchangeTests(TestCase):
             "reap",
             "probe",
             "cleanup",
+            "arm lifecycle",
         ):
             with self.subTest(refusal=refusal):
                 boot = b"b" * 16
@@ -268,6 +269,8 @@ class FixtureExchangeTests(TestCase):
                     events.probe_removed.return_value = refusal != "probe"
                     if refusal == "cleanup":
                         events.finish.side_effect = protocol.Unverified()
+                    if refusal == "arm lifecycle":
+                        events.arm_lifecycle.side_effect = protocol.Unverified()
                     fence.verify_denied = events.verify_denied
                     fence.close = events.close
                     fence.reap_guardian = events.reap
@@ -313,6 +316,7 @@ class FixtureExchangeTests(TestCase):
                         debian=scope._debian_pasta,
                         store=store,
                         arm_stage=lambda *a, **kw: nullcontext(armed),
+                        before_continue=events.arm_lifecycle,
                     )
                     if refusal is None:
                         supervisor._stage(socket_wire, **args)
@@ -324,7 +328,7 @@ class FixtureExchangeTests(TestCase):
                             [b"T", b"K", b"G", b"q", b"F"],
                         )
                         self.assertEqual(
-                            [call[0] for call in events.mock_calls][:18],
+                            [call[0] for call in events.mock_calls][:19],
                             [
                                 "verify_denied",
                                 "live",
@@ -344,6 +348,7 @@ class FixtureExchangeTests(TestCase):
                                 "probe_removed",
                                 "verify_denied",
                                 "finish",
+                                "arm_lifecycle",
                             ],
                         )
                     else:
@@ -351,9 +356,12 @@ class FixtureExchangeTests(TestCase):
                             supervisor._stage(socket_wire, **args)
                         self.assertEqual(
                             socket_wire.send.call_count,
-                            {"wrong command": 0, "probe": 4, "cleanup": 4}.get(
-                                refusal, 1
-                            ),
+                            {
+                                "wrong command": 0,
+                                "probe": 4,
+                                "cleanup": 4,
+                                "arm lifecycle": 4,
+                            }.get(refusal, 1),
                         )
                         events.close.assert_called()
                         events.reap.assert_called()
