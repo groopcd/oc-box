@@ -284,6 +284,26 @@ def _placement(root, artifacts):
 
 
 class StudioShellViewTests(unittest.TestCase):
+    def test_first_exec_mappings_reject_anonymous_or_unexpected_kernel_regions(self):
+        raw = (
+            b"01000-02000 r-xp 00000000 00:2a 41 /usr/bin/bash\n"
+            b"03000-04000 r--p 00000000 00:2a 42 /non-executable\n"
+            b"05000-06000 r-xp 00000000 00:2a 43 /usr/lib/loader\n"
+            b"07000-08000 r-xp 00000000 00:00 0 [vdso]\n"
+        )
+        self.assertEqual(
+            view._executable_mappings(raw),
+            {(os.makedev(0, 42), 41), (os.makedev(0, 42), 43)},
+        )
+        for data in (
+            raw[:-1],
+            raw.replace(b"[vdso]", b"[stack]"),
+            raw.replace(b"00:2a 43", b"00:2a 0"),
+            raw.replace(b"00:2a 43", b"?? 43"),
+        ):
+            with self.subTest(data=data), self.assertRaises(view.ShellViewError):
+                view._executable_mappings(data)
+
     def test_kernel_mounts_are_readonly_and_preserve_original_mounted_inputs(self):
         tool = shutil.which("unshare")
         if tool is None:
