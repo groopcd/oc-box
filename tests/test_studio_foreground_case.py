@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tools.studio_installed_fixture import foreground_case as case
+from tools.studio_installed_fixture import prepared_terminal_identity
 
 
 _WORKSPACE = "a" * 32
@@ -53,7 +54,7 @@ class ConsoleObservationTests(unittest.TestCase):
             patch.object(case.box, "state_root", return_value=root / "state")
         )
 
-    def stage(self, browser="brave"):
+    def stage(self, browser="brave", *, terminal_identity=False):
         self.controls.deadline = monotonic() + 5
         staged = self.enterContext(
             case.profile.stage_profile(
@@ -65,7 +66,11 @@ class ConsoleObservationTests(unittest.TestCase):
             )
         )
         plan, binding = case.claim_stage(
-            self.handoff, staged, browser=browser, artifacts=_ARTIFACTS
+            self.handoff,
+            staged,
+            browser=browser,
+            artifacts=_ARTIFACTS,
+            terminal_identity=terminal_identity,
         )
         case.verify_stage(staged, binding, deadline=self.controls.deadline)
         with self.assertRaises(case.send.ForegroundSendRefused):
@@ -141,6 +146,36 @@ class ConsoleObservationTests(unittest.TestCase):
         self.result.publish.assert_called_once_with(browser="brave", evidence=evidence)
         self.assertEqual(start.call_args.kwargs["artifacts"], _ARTIFACTS)
         self.assertIs(start.call_args.kwargs["sources"], self.sources)
+
+    def test_opted_in_primary_only_publishes_after_send_service_completes(self):
+        plan = self.stage(terminal_identity=True)
+        self.assertTrue(plan.startswith(prepared_terminal_identity.CASE_PREFIX))
+        run = object()
+        owner = Mock()
+        owner.service.side_effect = [False, True]
+
+        @contextmanager
+        def watch(*_, service, deadline):
+            self.assertIsNot(service, owner.service)
+            self.assertIs(service(run, deadline=deadline), False)
+            publish.assert_not_called()
+            self.assertIs(service(run, deadline=deadline), True)
+            publish.assert_called_once_with(self.result, owner, run, deadline=deadline)
+            yield object()
+
+        with (
+            patch.object(
+                case.send, "ForegroundSendService", return_value=nullcontext(owner)
+            ),
+            patch.object(case.send.installed, "_observe_installed_workspace", watch),
+            patch.object(prepared_terminal_identity, "publish") as publish,
+            self.assertRaises(SystemExit),
+            self.arm(plan),
+        ):
+            # The live frame is distinct from the ordinary result at exit.
+            self.result.publish.assert_not_called()
+            raise SystemExit(130)
+        self.result.publish.assert_not_called()
 
     def test_nonzero_console_exit_is_preserved_and_false_successes_are_refused(self):
         plan = self.stage()

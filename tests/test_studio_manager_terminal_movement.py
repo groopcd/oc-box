@@ -19,6 +19,7 @@ from tools.studio_installed_fixture import (
     foreground_clicks,
     foreground_invitation as invitation,
     manager_terminal_movement as movement,
+    prepared_terminal_identity as identity,
     stock_terminal_window as window,
     stock_window as ax,
     terminal_attach_button as attach,
@@ -193,12 +194,21 @@ class ManagerTerminalMovementTests(unittest.TestCase):
                     patch.object(invitation, "_read", side_effect=read),
                     patch.object(invitation, "_binding", return_value=(1, 2, 3)),
                     patch.object(invitation.os, "write", approve),
+                    patch.object(
+                        identity,
+                        "consume",
+                        return_value=_PTY,
+                        side_effect=identity.PreparedIdentityRefused()
+                        if problem == "no-prepared-pty"
+                        else None,
+                    ) as consume,
                 ):
+                    prepared = identity.PreparedIdentity()
                     options = dict(
                         xid=_WINDOW,
                         workspace=_WORKSPACE,
                         project=_PROJECT,
-                        expected_pty=None if problem == "no-prepared-pty" else _PTY,
+                        prepared=prepared,
                         deadline=deadline,
                     )
                     if problem is None:
@@ -213,7 +223,7 @@ class ManagerTerminalMovementTests(unittest.TestCase):
                             (
                                 ax.WindowUnverified,
                                 invitation.InvitationRefused,
-                                movement.TerminalMovementUnavailable,
+                                identity.PreparedIdentityRefused,
                             )
                         ):
                             movement.propose_and_review(
@@ -228,6 +238,15 @@ class ManagerTerminalMovementTests(unittest.TestCase):
                                 witness, router, held, _PLAN, **options
                             )
                         routed.assert_called_once()
+                    consume.assert_called_once_with(
+                        prepared,
+                        witness,
+                        router,
+                        held,
+                        _WORKSPACE,
+                        _PROJECT,
+                        deadline,
+                    )
 
     def test_local_blocked_popup_notice_requires_same_root_and_actual_dock(self):
         for problem in (None, "no-notice", "root-changed", "extra-frame", "new-input"):

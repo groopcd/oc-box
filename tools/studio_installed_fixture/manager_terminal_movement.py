@@ -7,12 +7,12 @@ movement schedule explicitly withholds dispatch and native evidence there.
 
 from dataclasses import dataclass
 from enum import Enum
-import re
 from time import monotonic
 
 from oc_box.web_manager_terminal_view import valid_viewport_size
 
 from . import foreground_clicks, foreground_invitation, stock_terminal_window as window
+from . import prepared_terminal_identity as identity
 from . import stock_window as ax, terminal_attach_button, xorg_click_broker
 from .send_coordination import HeldSendChild
 from .x11_delivery import Target
@@ -110,15 +110,14 @@ class TerminalMovementPlan:
 
 
 def propose_and_review(
-    witness, clicks, held, plan, *, xid, workspace, project, expected_pty, deadline
+    witness, clicks, held, plan, *, xid, workspace, project, prepared, deadline
 ):
     """Trace the proposal once, then give the exact original host review answer.
 
-    The caller must independently have the original carrier-prepared PTY ID.
-    Never derive it from the prompt being approved, the page, or its URL. The
-    ordered parent currently has no live transfer of that preparation evidence.
-    A missing ID refuses before any click. A review answer does not prove
-    attach, native control, size, or cleanup.
+    Take `prepared` only through the authenticated foreground control plan.
+    The privately transferred PTY is never derived from the prompt being
+    approved, the page, or its URL. A review answer does not prove attachment,
+    native control, size, or cleanup.
     """
     _require(
         type(witness) is window._TerminalWindow
@@ -138,13 +137,6 @@ def propose_and_review(
         and type(deadline) in (int, float)
         and monotonic() < deadline <= witness._deadline
     )
-    if (
-        type(expected_pty) is not str
-        or re.fullmatch(r"pty[A-Za-z0-9_-]{1,200}", expected_pty) is None
-    ):
-        raise TerminalMovementUnavailable(
-            "stock-terminal-prepared-identity-unavailable"
-        )
     held._live()
     master, root = clicks._foreground.master, clicks._root
     # Validate the independent fixture scope before the first irreversible step.
@@ -170,6 +162,9 @@ def propose_and_review(
         held._live()
 
     current()
+    expected_pty = identity.consume(
+        prepared, witness, clicks, held, workspace, project, deadline
+    )
     held._studio_terminal_proposal_spent = True
     try:
         delivered = clicks.terminal_attachment(

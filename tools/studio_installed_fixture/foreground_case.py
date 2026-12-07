@@ -7,7 +7,7 @@ from time import monotonic
 
 from oc_box import oc_box as box
 
-from .foreground_controls import _CASE_MAX
+from .foreground_controls import _CASE_MAX, _TERMINAL_CASE_PREFIX
 from . import foreground_send_service as send
 from . import provider_profile as profile
 from . import provider_role_wire as wire
@@ -22,6 +22,7 @@ def _encode(plan):
 
 def _decode(data, podman):
     send._require(type(data) is bytes and 0 < len(data) <= _CASE_MAX)
+    data = data.removeprefix(_TERMINAL_CASE_PREFIX)
     browser, project, home, image, binding, *rows = json.loads(data.decode("ascii"))
     send._require(
         type(browser) is str
@@ -54,12 +55,13 @@ def _podman(handoff):
     return str(handoff.args.podman), handoff.receipt["podman_executable_sha256"]
 
 
-def claim_stage(handoff, staged, *, browser, artifacts):
+def claim_stage(handoff, staged, *, browser, artifacts, terminal_identity=False):
     """Spend one freshly staged profile on a single case plan."""
     send._require(
         type(staged) is profile._StagedProfile
         and staged._unused_case
         and type(artifacts) is send.ReviewedArtifacts
+        and type(terminal_identity) is bool
     )
     staged._unused_case = False
     binding = staged.binding()
@@ -74,6 +76,8 @@ def claim_stage(handoff, staged, *, browser, artifacts):
             artifacts.crun,
         ]
     )
+    if terminal_identity:
+        plan = _TERMINAL_CASE_PREFIX + plan
     _decode(plan, _podman(handoff))
     return plan, binding
 
@@ -113,6 +117,9 @@ def _sources(handoff):
 def observe_console(handoff, controls, plan, *, workspace, root, result):
     """Run one owner-thread observation and publish its finalized fields."""
     browser, project, home, image, binding, artifacts = _decode(plan, _podman(handoff))
+    transfer_terminal = (
+        plan.startswith(_TERMINAL_CASE_PREFIX) and controls.role == "primary"
+    )
     send._require(root == ROOT and (browser == "brave" or controls.role == "primary"))
     path, data = box.find_workspace(workspace_id=workspace)
     send._require(
@@ -152,13 +159,26 @@ def observe_console(handoff, controls, plan, *, workspace, root, result):
             observe_profile=observe_profile,
         ) as service,
     ):
+
+        def service_with_prepared_terminal(run, *, deadline):
+            # Keep both Send slots and their runtime gates. The extra frame
+            # is published only once from this same installed wait callback.
+            if not service.service(run, deadline=deadline):
+                return False
+            from . import prepared_terminal_identity as prepared_terminal
+
+            prepared_terminal.publish(result, service, run, deadline=deadline)
+            return True
+
         try:
             with send.installed._observe_installed_workspace(
                 handoff.args.oc_box,
                 path,
                 root,
                 deadline=controls.deadline,
-                service=service.service,
+                service=service_with_prepared_terminal
+                if transfer_terminal
+                else service.service,
             ) as observation:
                 yield
         except SystemExit as exit_status:
