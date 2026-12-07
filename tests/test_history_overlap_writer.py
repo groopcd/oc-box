@@ -675,6 +675,35 @@ class PinnedArchiveServiceTests(_OperationFixture):
         self.child.start.assert_not_called()
         self.stream.connect.assert_not_called()
 
+    def test_deferred_retirement_interrupt_preserves_action_cleanup_uncertainty(self):
+        original = RuntimeError("synthetic external command failure")
+        timeout = subprocess.TimeoutExpired("synthetic", 1)
+        timeout.history_local_cleanup_failed = True
+        original.__cause__ = timeout
+        interrupted = KeyboardInterrupt()
+
+        def retire():
+            signal.raise_signal(signal.SIGINT)
+            return True
+
+        def interrupt(_signal, _frame):
+            raise interrupted
+
+        self.child.retire.side_effect = retire
+        previous = signal.signal(signal.SIGINT, interrupt)
+        try:
+            with self.assertRaises(KeyboardInterrupt) as failure:
+                with self.lease():
+                    raise original
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        self.assertIs(failure.exception, interrupted)
+        self.assertTrue(interrupted.history_local_cleanup_failed)
+        self.assertFalse(
+            getattr(interrupted, "history_destination_cleanup_failed", False)
+        )
+        self.child.retire.assert_called_once_with()
+
 
 class ChildRetirementTests(unittest.TestCase):
     def start(self, code):

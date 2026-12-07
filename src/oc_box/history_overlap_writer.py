@@ -22,11 +22,12 @@ import threading
 import time
 
 if __package__:
-    from . import history_reader, runtime_safeguard
+    from . import history_reader, history_recovery, runtime_safeguard
     from .history_overlap_archive import MAX_ARCHIVE_BYTES, SealedCandidate
     from .web_named_native_profile import named_native_json, named_native_port
 else:
     import history_reader
+    import history_recovery
     import runtime_safeguard
     from history_overlap_archive import MAX_ARCHIVE_BYTES, SealedCandidate
     from web_named_native_profile import named_native_json, named_native_port
@@ -727,6 +728,10 @@ def pinned_archive_service(host, env, cwd, *, gate, deadline):
         except BaseException as exc:
             failure = exc
     if failure is not None and not isinstance(failure, Exception):
+        if history_recovery.local_cleanup_unverified(action_failure):
+            # A deferred interrupt may replace the action exception, but
+            # clean service retirement does not prove local CLI cleanup.
+            failure.history_local_cleanup_failed = True
         action_failure = failure
     if action_failure is not None:
         if not clean:
