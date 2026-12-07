@@ -1,13 +1,18 @@
 """Real sd-bus messages against a private synthetic Mutter peer."""
 
+import os
 from pathlib import Path
 import resource
 import selectors
 import shlex
 import shutil
+import socket
 import subprocess
 from tempfile import TemporaryDirectory
+from time import monotonic
 import unittest
+
+from tools.studio_installed_fixture import original_live_capture as live
 
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -118,6 +123,180 @@ class MutterRecordAreaTests(unittest.TestCase):
         subprocess.run(
             [self.snapshot_helper], check=True, timeout=5, preexec_fn=_no_core
         )
+
+    def test_worker_fd_requires_strict_eof_and_exact_zero_exit(self):
+        helper = self.snapshot_helper.parent / "frame-peer"
+        subprocess.run(
+            [
+                "cc",
+                "-std=gnu11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-x",
+                "c",
+                "-",
+                "-o",
+                str(helper),
+            ],
+            input=r"""
+                #define _GNU_SOURCE
+                #include <stdint.h>
+                #include <string.h>
+                #include <sys/mman.h>
+                #include <sys/socket.h>
+                #include <unistd.h>
+
+                int main(void) {
+                    char mode;
+                    if (recv(0, &mode, 1, 0) != 1) return 3;
+                    int fd = memfd_create("synthetic-frame", MFD_CLOEXEC);
+                    if (fd < 0 || write(fd, "crop", 4) != 4) return 3;
+                    uint32_t body[] = {2, 42};
+                    struct iovec iov = {body, sizeof(body)};
+                    union {
+                        struct cmsghdr aligned;
+                        unsigned char bytes[CMSG_SPACE(sizeof(fd))];
+                    } control = {0};
+                    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
+                        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+                    struct cmsghdr *right = CMSG_FIRSTHDR(&msg);
+                    right->cmsg_level = SOL_SOCKET;
+                    right->cmsg_type = SCM_RIGHTS;
+                    right->cmsg_len = CMSG_LEN(sizeof(fd));
+                    memcpy(CMSG_DATA(right), &fd, sizeof(fd));
+                    if (sendmsg(0, &msg, 0) != sizeof(body)) return 3;
+                    if (mode == 'e' && send(0, "", 0, 0) != 0) return 3;
+                    return mode == 'x' ? 1 : 0;
+                }
+            """,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        with helper.open("rb") as binary:
+            serial, fd = live._run_worker(
+                binary.fileno(),
+                b"p",
+                (binary.fileno(),),
+                kind=2,
+                deadline=monotonic() + 2,
+            )
+            try:
+                self.assertEqual(serial, 42)
+                self.assertFalse(os.get_inheritable(fd))
+                self.assertEqual(os.pread(fd, 4, 0), b"crop")
+            finally:
+                os.close(fd)
+            for byte in (b"e", b"x"):
+                with (
+                    self.subTest(byte=byte),
+                    self.assertRaises(live.area.AreaUnverified),
+                ):
+                    live._run_worker(
+                        binary.fileno(),
+                        byte,
+                        (binary.fileno(),),
+                        kind=2,
+                        deadline=monotonic() + 2,
+                    )
+
+    def test_worker_probe_is_read_only_and_checks_exact_stage_and_bus_owner(self):
+        flags = subprocess.run(
+            ["pkg-config", "--cflags", "--libs", "libsystemd", "libpipewire-0.3"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if flags.returncode:
+            self.skipTest("needs PipeWire and SPA development headers")
+        helper = self.snapshot_helper.parent / "original-worker"
+        subprocess.run(
+            [
+                "cc",
+                "-std=gnu11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                *(
+                    str(_FIXTURE / name)
+                    for name in (
+                        "original_area_worker.c",
+                        "studio_area_snapshot.c",
+                        "mutter_record_area.c",
+                        "pipewire_area_consumer.c",
+                    )
+                ),
+                *shlex.split(flags.stdout),
+                "-o",
+                str(helper),
+            ],
+            check=True,
+            timeout=30,
+        )
+        for case, pid_offset, width, allowed in (
+            ("stage-exact", 0, 1280, True),
+            ("stage-exact", 0, 1024, False),
+            ("stage-exact", 1, 1280, False),
+            ("stage-scaled", 0, 1280, False),
+            ("stage-rebound", 0, 1280, False),
+        ):
+            with self.subTest(case=case, pid_offset=pid_offset, width=width):
+                peer = subprocess.Popen(
+                    [self.helper, "peer", self.address, case],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    bufsize=0,
+                    preexec_fn=_no_core,
+                )
+                try:
+                    self.assertTrue(_line(peer).startswith(":"))
+                    pidfd = os.pidfd_open(peer.pid)
+                    try:
+                        with (
+                            helper.open("rb") as binary,
+                            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as bus,
+                        ):
+                            bus.settimeout(2)
+                            path = self.address.split(",", 1)[0].removeprefix(
+                                "unix:path="
+                            )
+                            bus.connect(path)
+                            now = monotonic()
+                            packet = live._REQUEST.pack(
+                                int((now + 2) * 1e6),
+                                int((now + 2.5) * 1e6),
+                                width,
+                                800,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                peer.pid + pid_offset,
+                                os.getuid(),
+                                os.getgid(),
+                            )
+
+                            def probe():
+                                return live._run_worker(
+                                    binary.fileno(),
+                                    packet,
+                                    (bus.fileno(), pidfd),
+                                    kind=1,
+                                    deadline=now + 3,
+                                )
+
+                            if allowed:
+                                self.assertEqual(probe(), (42, None))
+                                self.assertEqual(_line(peer), "GetCurrentState")
+                            else:
+                                with self.assertRaises(live.area.AreaUnverified):
+                                    probe()
+                    finally:
+                        os.close(pidfd)
+                finally:
+                    _terminate(peer)
 
     def test_checked_owner_and_version_before_creation(self):
         self._case("owner", ())

@@ -908,6 +908,23 @@ class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):
         observed, passes = self.validate(self.evidence, handoff=opt_in, receipts=proved)
         self.assertTrue(passes)
         self.assertNotIn(proved["brave", role], json.dumps(observed))
+        # Final published-shape validation must make the same distinction:
+        # only verified v2 Original gestures get the narrow exception.
+        attempts = observed["cases"][0]["send_attempts"]
+        roles = contract._SEND_ROLES["brave"]
+        contract._require_pass_sends(attempts, roles, profile=_V2_PROFILE)
+        with self.assertRaises(ValueError):
+            contract._require_pass_sends(attempts, roles, profile=_PROFILE)
+        for change in ("missing-receipt", "missing-visible-original", "chat"):
+            variant = copy.deepcopy(attempts)
+            if change == "missing-receipt":
+                variant[role]["gesture"]["fixture_receipt_matches"] = None
+            elif change == "missing-visible-original":
+                variant[role]["views"]["original_open_code"] = False
+            else:
+                variant["primary"]["gesture"] = variant[role]["gesture"]
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                contract._require_pass_sends(variant, roles, profile=_V2_PROFILE)
         with self.assertRaises(ValueError):
             self.validate(
                 self.evidence,

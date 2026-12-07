@@ -17,7 +17,7 @@ from tools import run_studio_external_acceptance as runner
 
 
 _EXERCISE = """
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import hashlib
 import json
 import os
@@ -62,16 +62,18 @@ def synthetic_scope(entry, parent):
         receipt={
             "exercise_fixtures_sha256": json.loads((batch / "fixture-pins").read_text()),
             "exercise_provider_donors_sha256": dict.fromkeys(runner._PROVIDER_DONORS, "a" * 64),
-            "installation_package_sha256": {
-                "__init__.py": hashlib.sha256(b"# pinned package\\n").hexdigest(),
-                "oc_box.py": member_sha,
+         "installation_package_sha256": {
+             "__init__.py": hashlib.sha256(b"# pinned package\\n").hexdigest(),
+             "oc_box.py": member_sha,
+             **json.loads((batch / "archive-pins").read_text()),
             },
         },
         parent=parent, mount=mount, recheck_inputs=lambda: site, receipt_sha=admission,
     )
 
 def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
-                      *, frame=None, loans=None, case_plan=b"", archive_browser=None):
+                      *, frame=None, loans=None, case_plan=b"", archive_browser=None,
+                      archive_wire=None):
     entry = fixture("exercise_code.py")
     handoff = synthetic_scope(entry, parent)
     _, launcher_sha = (batch / "pins").read_text().split()
@@ -87,24 +89,31 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
         )
         def admit(*args, stock_send, archive_browser, **kwargs):
             assert stock_send is (frame is not None)
-            wanted = {
-                "archive-stock-brave": "brave", "archive-stock-firefox": "firefox",
-            }.get(mode)
+            wanted = ("firefox" if mode == "archive-stock-firefox" else "brave"
+                      if mode.startswith("archive-stock-") else None)
             assert archive_browser == wanted
             if wanted is not None:
                 assert not stock_send and not case_plan and loans is None
                 assert os.environ == stock_environment(handoff.runner, batch, browser=wanted)
+                assert not os.get_inheritable(archive_wire.fileno())
             return handoff, None
         scope["admit_exercise"] = admit
         scope["__file__"] = str(batch / "inputs/exercise.py")
         handoff.runner_parent = entry.process_parent(parent)
         handoff.receipt["launcher_sha256"] = launcher_sha
         # Substitute the unavailable disposable admission only.
-        return entry._installed_child(
-            parent, command, exercise_sha, runner_sha, receipt_sha,
-            frame=frame, loans=loans, case_plan=case_plan,
-            archive_browser=archive_browser,
-        )
+        if archive_wire is not None:
+            archive_wire = ArchiveWire(archive_wire, mode)
+        try:
+            return entry._installed_child(
+                parent, command, exercise_sha, runner_sha, receipt_sha,
+                frame=frame, loans=loans, case_plan=case_plan,
+                archive_browser=archive_browser, archive_wire=archive_wire,
+            )
+        except SystemExit as status:
+            if mode == "archive-stock-nonzero" and status.code == 0:
+                raise SystemExit(7)
+            raise
     with entry.fixture_modules(handoff) as load:
         if frame is not None:
             (batch / "checks-started").touch(exist_ok=False)
@@ -132,6 +141,32 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
             assert all(not os.path.exists(f"/proc/self/fd/{fd}") for fd in fds)
             raise SystemExit(19)  # Synthetic FD adoption only; no installed result.
         entry._console(launch, handoff.runner, launcher_sha, arguments)
+
+class ArchiveWire:
+    def __init__(self, wire, mode):
+        self.wire, self.mode = wire, mode
+
+    def __getattr__(self, name):
+        return getattr(self.wire, name)
+
+    def send(self, packet):
+        if not self.mode.startswith("archive-stock-wire-") or not packet.endswith(b"C"):
+            return self.wire.send(packet)
+        reason = self.mode.removeprefix("archive-stock-wire-")
+        if reason == "other-sender":
+            child = os.fork()
+            if child == 0:
+                self.wire.send(packet)
+                os._exit(0)
+            assert os.waitpid(child, 0) == (child, 0)
+        elif reason == "rights":
+            self.wire.sendmsg([packet], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                         struct.pack("=i", 0))])
+        else:
+            self.wire.send(packet + b"x" if reason == "oversized" else packet)
+            if reason in ("trailing", "empty"):
+                self.wire.send(packet if reason == "trailing" else b"")
+        return len(packet)
 
 def control_parent(entry, mode, original):
     handoff = synthetic_scope(entry, os.getppid())
@@ -342,63 +377,60 @@ def parent():
     if mode in ("exact", "changed-child-command", "archive-case") or mode.startswith("archive-stock-"):
         # Exercise the real Popen custody and permit with the synthetic
         # contents above. The real live-driver guard is separately tested.
-        mount = object()
-        handoff = SimpleNamespace(
-            parent=os.getppid(), mount=mount, site=site, recheck_inputs=lambda: site,
-            args=SimpleNamespace(batch=batch, oc_box=launch),
-            receipt={
-                "exercise_sha256": original,
-                "runner": {"sha256": {entry._RUNNER: "a" * 64}},
-            },
-            receipt_sha="a" * 64,
-            profile="studio-workspace-only-v2",
-            runner=fixture("runner.py"),
+        handoff = synthetic_scope(entry, os.getppid())
+        handoff.receipt.update(
+            exercise_sha256=original, runner={"sha256": {entry._RUNNER: "a" * 64}},
         )
         scope = entry.InstalledForeground.__init__.__globals__
         scope["_admitted_handoff"] = handoff
         scope["require_live_drivers"] = lambda _: None
-        scope["disk_mount"] = lambda _: mount
+        scope["disk_mount"] = lambda _: handoff.mount
         scope["stock_send_environment"] = stock_environment
-        browser = mode.removeprefix("archive-stock-") if mode.startswith("archive-stock-") else None
+        browser = ("firefox" if mode == "archive-stock-firefox" else "brave"
+                   if mode.startswith("archive-stock-") else None)
         if browser is not None:
             environment = stock_environment(
-                handoff.runner, batch, browser="brave" if browser == "wrong-registry" else browser
+                handoff.runner, batch, browser=browser
             )
-            if browser == "wrong-registry":
+            if mode == "archive-stock-wrong-registry":
                 environment["OC_BOX_STATE_HOME"] += "-changed"
-                browser = "brave"
             os.environ.clear()
             os.environ.update(environment)
-        try:
-            held = entry.InstalledForeground(handoff, workspace, root, archive_browser=browser)
-        except ValueError:
-            assert mode == "archive-stock-wrong-registry"
-            print(1)
-            return
-        try:
-            process = held.process
-            assert type(process) is subprocess.Popen
-            if mode == "changed-child-command":
-                held._command += ("extra",)
+            (batch / "archive-mode").write_text(mode)
+        with entry.fixture_modules(handoff) if browser is not None else nullcontext() as load:
+            try:
+                held = entry.InstalledForeground(handoff, workspace, root, archive_browser=browser)
+            except ValueError:
+                assert mode == "archive-stock-wrong-registry"
+                print(1)
+                return
+            try:
+                process = held.process
+                assert type(process) is subprocess.Popen
+                if mode == "changed-child-command":
+                    held._command += ("extra",)
+                    try:
+                        held.authorize()
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError("altered child admitted")
+                else:
+                    held.authorize()
                 try:
                     held.authorize()
                 except ValueError:
                     pass
                 else:
-                    raise AssertionError("altered child admitted")
-            else:
-                held.authorize()
-            try:
-                held.authorize()
-            except ValueError:
-                pass
-            else:
-                raise AssertionError("permit replay accepted")
-            assert held.process is process
-            print(process.wait(timeout=8))
-        finally:
-            held.refuse()
-            os.close(held.master)
+                    raise AssertionError("permit replay accepted")
+                assert held.process is process
+                if browser is None:
+                    print(process.wait(timeout=8))
+                else:
+                    archive_parent(held, load(entry._ARCHIVE_FOREGROUND), mode)
+            finally:
+                held.refuse()
+                os.close(held.master)
         return
     permit = b"OSF1" + original.encode() + b"a" * 128
     kind = socket.SOCK_STREAM if mode == "stream" else socket.SOCK_SEQPACKET
@@ -454,6 +486,34 @@ def parent():
             os.close(slave)
             os.close(master)
 
+def archive_parent(foreground, archive, mode):
+    deadline = monotonic() + 5
+    result = foreground._archive_result
+    try:
+        # The controlling PTY remains the independent foreground input path.
+        result.wait_ready(deadline=deadline)
+        assert os.write(foreground.master, b"APPROVE ARCHIVE HANDOFF\\n") == 24
+        if mode == "archive-stock-reaped":
+            assert foreground.process.wait(timeout=5) == 0
+        assert result.collect(deadline=deadline) is True
+    except archive.ArchiveForegroundUnverified as refusal:
+        assert str(refusal) == "installed-archive-foreground-unverified"
+        assert mode not in ("archive-stock-brave", "archive-stock-firefox")
+        if mode != "archive-stock-reaped":
+            code = foreground.reap_archive(deadline=deadline)
+            assert code == (7 if mode == "archive-stock-nonzero" else 0)
+        print("refused")
+    else:
+        assert mode in ("archive-stock-brave", "archive-stock-firefox")
+        assert foreground.process.returncode == result.held.exit_code == 0
+        print("verified")
+    try:
+        result.collect(deadline=deadline)
+    except archive.ArchiveForegroundUnverified:
+        pass
+    else:
+        raise AssertionError("archive result replayed")
+
 if __name__ == "__main__":
     parent()
 """
@@ -462,6 +522,15 @@ _PRODUCT = b"""\
 import os
 from pathlib import Path
 import sys
+
+def state_root():
+    return Path(os.environ["OC_BOX_STATE_HOME"])
+
+def find_workspace(*, workspace_id):
+    return (
+        state_root() / "workspaces" / workspace_id / "workspace.json",
+        {"id": workspace_id, "ready": True, "opencode_version": "2.4.1"},
+    )
 
 def entrypoint():
     batch = Path.cwd()
@@ -476,7 +545,81 @@ def entrypoint():
     assert all(os.path.samestat(os.fstat(0), os.fstat(fd)) for fd in (1, 2))
     assert "/site/" in __file__
     (batch / "entered").touch()
+    if (batch / "archive-mode").exists():
+        from . import web_studio_installed
+        return web_studio_installed.exercise_console()
     return 0 if (batch / "result-enabled").exists() else 17
+"""
+
+_ARCHIVE_RUNTIME = b"""\
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace as S
+from time import monotonic
+import os
+
+from .web_manager_archive_receiver import Receiver
+
+class Result(S): pass
+class Release(S): pass
+class WorkspaceHistoryReceipt: pass
+class Status(S): pass
+class Handoff(S): pass
+class Audience(S): pass
+class LocalResult(S):
+    def status(self):
+        return self.outcome
+
+retained = S(Release=Release)
+Step = S(WORKSPACE_COMPLETE=object())
+DrainReview = S(VERIFIED=object())
+ArchiveReceiverRetirement = S(VERIFIED=object(), UNCONFIRMED=object())
+browser = S(Outcome=S(CLOSED=object()))
+operations = S(
+    Status=Status, State=S(COMPLETED=object(), FAILED=object()),
+    Operation=S(WORKSPACE_BACKUP=object(), SESSION_BACKUP=object()),
+    LocalResult=LocalResult,
+)
+actions = S(_ResidentArchiveHandoff=Handoff, _ArchiveResultAudience=Audience)
+observation = None
+
+@contextmanager
+def _observe_installed_workspace(launcher, path, root, *, deadline, service):
+    assert os.getpid() == os.getsid(0) == os.getpgrp() == os.tcgetpgrp(0)
+    assert launcher == Path.cwd() / "installation/bin/oc-box"
+    assert path == Path(os.environ["OC_BOX_STATE_HOME"]) / "workspaces" / ("a" * 32) / "workspace.json"
+    assert root == "sesSynthetic" and monotonic() < deadline
+    global observation
+    observation = S(result=None, service=service)
+    yield observation
+
+def exercise_console():
+    mode = (Path.cwd() / "archive-mode").read_text()
+    op = operations.Operation
+    action = op.SESSION_BACKUP if mode == "archive-stock-other-operation" else op.WORKSPACE_BACKUP
+    workspace_action = Status(
+        state=operations.State.FAILED if mode == "archive-stock-writer" else operations.State.COMPLETED,
+    )
+    launch = S(_workspace_only=True, _archive_receiver=Receiver())
+    launch._workspace_handoff = Handoff(
+        audience=Audience(operation=action),
+        result=LocalResult(outcome=workspace_action, _entry=S(operation=action)),
+    )
+    assert observation.service(launch, deadline=monotonic() + 5) is True
+    assert os.read(0, 64) == b"APPROVE ARCHIVE HANDOFF\\n"
+    if mode != "archive-stock-exit-only":
+        observation.result = Result(
+            launch=S() if mode == "archive-stock-other-launch" else launch,
+            step=Step.WORKSPACE_COMPLETE, browser=browser.Outcome.CLOSED,
+            retained=False, interrupted=False,
+            history=WorkspaceHistoryReceipt(), release=Release(verdict=DrainReview.VERIFIED),
+            workspace_action=workspace_action,
+            archive_receiver_retirement=(
+                ArchiveReceiverRetirement.UNCONFIRMED
+                if mode == "archive-stock-receiver" else ArchiveReceiverRetirement.VERIFIED
+            ),
+        )
+    return False if mode == "archive-stock-bool-exit" else 0
 """
 
 _CASE = b"""\
@@ -658,19 +801,29 @@ class InstalledForegroundTests(unittest.TestCase):
             ).encode()
             launcher.write_bytes(code + (b"# changed\n" if mode == "launcher" else b""))
             launcher.chmod(0o700)
+            (batch / "pins").write_text(f"{sha(_PRODUCT)} {sha(code)}")
             product = batch / "site/oc_box"
             product.mkdir(parents=True)
             (product / "__init__.py").write_bytes(b"# pinned package\n")
             (product / "oc_box.py").write_bytes(
                 _PRODUCT + (b"# changed\n" if mode == "package" else b"")
             )
+            members = {
+                "web_studio_installed.py": _ARCHIVE_RUNTIME,
+                "web_manager_archive_receiver.py": b"class Receiver: pass\n",
+            }
+            for name, code in members.items():
+                (product / name).write_bytes(code)
+            (batch / "archive-pins").write_text(
+                json.dumps({name: sha(code) for name, code in members.items()})
+            )
             for path in product.iterdir():
                 path.chmod(0o600)
-            (batch / "pins").write_text(f"{sha(_PRODUCT)} {sha(code)}")
             staged_fixtures = batch / "fixtures"
             staged_fixtures.mkdir()
             pins = {}
             for name in (
+                "archive_foreground.py",
                 "foreground_case.py",
                 "foreground_controls.py",
                 "send_coordination.py",
@@ -781,16 +934,41 @@ class InstalledForegroundTests(unittest.TestCase):
                     self.run_process(f"result-{reason}"), (b"refused\n", True)
                 )
 
-    def test_archive_only_v2_console_does_not_require_a_send_loan(self):
+    def test_build_home_console_has_no_archive_observation(self):
         self.assertEqual(self.run_process("archive-case"), (b"17\n", True))
+
+    def test_stock_archive_console_requires_no_send_loan_and_yields_exact_result(self):
         for browser in ("brave", "firefox"):
             with self.subTest(browser=browser):
                 self.assertEqual(
-                    self.run_process(f"archive-stock-{browser}"), (b"17\n", True)
+                    self.run_process(f"archive-stock-{browser}"), (b"verified\n", True)
                 )
         self.assertEqual(
             self.run_process("archive-stock-wrong-registry"), (b"1\n", False)
         )
+
+    def test_archive_result_requires_exact_writer_and_receiver_then_clean_wire_and_reap(
+        self,
+    ):
+        for reason in (
+            "exit-only",
+            "bool-exit",
+            "other-launch",
+            "other-operation",
+            "writer",
+            "receiver",
+            "wire-other-sender",
+            "wire-rights",
+            "wire-oversized",
+            "wire-trailing",
+            "wire-empty",
+            "reaped",
+            "nonzero",
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    self.run_process(f"archive-stock-{reason}"), (b"refused\n", True)
+                )
 
     def test_invalid_archive_permit_never_loads_the_child(self):
         for reason in ("code", "extra", "loan", "replay"):

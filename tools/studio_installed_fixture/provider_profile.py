@@ -40,6 +40,7 @@ from .provider_receipts import ProviderEvidenceRefused, _require as require
 
 
 _ROOT = wire.legacy.GUEST_SESSION
+SEED_TITLE = "Synthetic Studio browser fixture"
 _PROVIDER = "fixture"
 _MODEL = wire.legacy.MODEL
 _MODEL_REF = {"providerID": _PROVIDER, "id": _MODEL, "variant": "default"}
@@ -110,7 +111,7 @@ def planned_seed(directory, project):
         "info": {
             "id": _ROOT,
             "projectID": project,
-            "title": "Synthetic Studio browser fixture",
+            "title": SEED_TITLE,
             "agent": "build",
             "model": dict(_MODEL_REF),
             "cost": 0,

@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -90,6 +91,7 @@ class InstalledChatSendTests(unittest.TestCase):
         case._manager_urls = {role: _URL}
         case._native_origins = {role: _NATIVE_ORIGIN}
         case._reviewed_panels = {role}
+        case._routing = {}
         case._fixture = SimpleNamespace(ROOT=_ROOT)
         case._primary_chat_tab = None
         scope = controls.release_scope("a" * 40, "b" * 64, "c" * 32, _ROOT, "d" * 64)
@@ -376,3 +378,61 @@ class InstalledChatSendTests(unittest.TestCase):
                     action()
                 read.assert_called_once()
                 self.assertEqual(click.call_count, count)
+
+    def test_each_send_needs_both_views_even_with_finalized_native_evidence(self):
+        case = object.__new__(exercise.InstalledSendCase)
+        case._owner = os.getpid(), current_thread()
+        case._browser, case._phase = "firefox", "spent"
+        case._control_module = controls
+        case._relay = SimpleNamespace(_scope=SimpleNamespace(root_sha256="c" * 64))
+        case._turn_plan = lambda slot: (
+            1,
+            f"Synthetic {slot} prompt",
+            f"Synthetic {slot} reply",
+        )
+        case._routing, case._views, results = {}, {}, {}
+        for index, slot in enumerate(("primary", "primary_original_open_code"), 1):
+            _, prompt, reply = case._turn_plan(slot)
+            view = {
+                "root_sha256": "c" * 64,
+                "prompt_sha256": sha256(prompt.encode()).hexdigest(),
+                "reply_sha256": sha256(reply.encode()).hexdigest(),
+            }
+            results[slot] = {
+                "native": {
+                    **view,
+                    "user_id_sha256": str(index) * 64,
+                    "assistant_id_sha256": str(index + 2) * 64,
+                },
+                "checks": dict.fromkeys(controls._CHECKS, True),
+                "queue_id_sha256": str(index) * 64,
+                "provider_requests": 1,
+                "provider_receipt_sha256": str(index + 4) * 64,
+            }
+            case._routing[slot] = exercise.SendRouting(
+                slot, "a" * 64, str(index + 6) * 64
+            )
+            case._views[slot] = {
+                "chat": {**view, "owner_tab_sha256": "a" * 64},
+                "original_open_code": {**view, "owner_tab_sha256": "a" * 64},
+            }
+        case._native_results = {"primary": json.dumps(results)}
+        original = case._views["primary_original_open_code"]
+        expected = original["original_open_code"]
+        for unverified in (None, {**expected, "owner_tab_sha256": "b" * 64}):
+            original["original_open_code"] = unverified
+            with self.assertRaises(ValueError):
+                case.send_attempts()
+        original["original_open_code"] = expected
+        joined = case.send_attempts()
+        self.assertEqual(joined["primary"]["origin_view"], "chat")
+        self.assertEqual(
+            joined["primary_original_open_code"]["origin_view"], "original_open_code"
+        )
+        self.assertEqual(joined["primary_original_open_code"]["views"], original)
+        self.assertTrue(
+            joined["primary"]["checks"]["pre_send_inbox_claim_and_history_unchanged"]
+        )
+        self.assertIsNot(
+            joined["primary_original_open_code"]["views"]["chat"], original["chat"]
+        )

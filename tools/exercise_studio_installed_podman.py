@@ -36,6 +36,7 @@ import sys
 import tempfile
 import termios
 import threading
+from time import monotonic
 from types import ModuleType, SimpleNamespace
 
 
@@ -47,8 +48,14 @@ _FIXTURE_PACKAGE = "_installed_studio_fixture"
 _FOREGROUND_CONTROLS = _FIXTURE_PACKAGE + ".foreground_controls"
 _FOREGROUND_CASE = _FIXTURE_PACKAGE + ".foreground_case"
 _FOREGROUND_INVITATION = _FIXTURE_PACKAGE + ".foreground_invitation"
+_ARCHIVE_FOREGROUND = _FIXTURE_PACKAGE + ".archive_foreground"
+_ARCHIVE_RESULT_WITNESS = _FIXTURE_PACKAGE + ".archive_result_witness"
+_ARCHIVE_BACKUP_PROMPT = _FIXTURE_PACKAGE + ".archive_backup_prompt"
+_ARCHIVE_BACKUP_ARTIFACT = _FIXTURE_PACKAGE + ".archive_backup_artifact"
+_PROVIDER_PROFILE = _FIXTURE_PACKAGE + ".provider_profile"
 _WORKSPACE_SETUP = _FIXTURE_PACKAGE + ".workspace_setup"
 _X11_INPUT = _FIXTURE_PACKAGE + ".x11_input"
+_ORIGINAL_LIVE_CAPTURE = _FIXTURE_PACKAGE + ".original_live_capture"
 _BROWSERS = ("brave", "firefox")
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _COMPANIONS = (
@@ -96,6 +103,7 @@ _admitted_handoff = None
 # The only code run before examining the inherited permission. It is an inline
 # stdlib-only program, so there is no mutable child-script path to execute.
 _FOREGROUND_BOOTSTRAP = """\
+from contextlib import ExitStack
 import hashlib
 import os
 from pathlib import Path
@@ -160,7 +168,7 @@ def stamp(info):
     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
             info.st_size, info.st_ctime_ns, info.st_mtime_ns)
 
-def bootstrap(loans):
+def bootstrap(loans, stack):
     require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
     require(os.getuid() == os.geteuid() and os.getgid() == os.getegid())
     fd = int(sys.argv[1])
@@ -190,7 +198,7 @@ def bootstrap(loans):
         data, controls = packet(wire, loans)
         require(controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
                 and re.fullmatch(rb"OSF[13A][a-f0-9]{192}", data[:PIN_SIZE]))
-        frame, case_plan, archive_browser = None, b"", None
+        frame, case_plan, archive_browser, archive_wire = None, b"", None, None
         if data[:4] == b"OSF1":
             require(len(data) == PIN_SIZE and not loans)
         elif data[:4] == b"OSFA":
@@ -208,6 +216,9 @@ def bootstrap(loans):
         count = len(loans)
         require(packet(wire, loans) == (b"", []) and len(loans) == count
                 and os.getppid() == parent)
+        if archive_browser is not None:
+            archive_wire = stack.enter_context(socket.socket(fileno=os.dup(fd)))
+            require(not os.get_inheritable(archive_wire.fileno()))
     exercise_sha, runner_sha, receipt_sha = (
         data[offset:offset + 64].decode("ascii") for offset in (4, 68, 132)
     )
@@ -234,14 +245,15 @@ def bootstrap(loans):
     elif archive_browser is not None:
         module._installed_child(
             parent, cmd, exercise_sha, runner_sha, receipt_sha,
-            archive_browser=archive_browser,
+            archive_browser=archive_browser, archive_wire=archive_wire,
         )
     else:
         module._installed_child(parent, cmd, exercise_sha, runner_sha, receipt_sha)
 
 loans = []
 try:
-    bootstrap(loans)
+    with ExitStack() as stack:
+        bootstrap(loans, stack)
 except (Exception, KeyboardInterrupt):
     sys.exit(1)
 finally:
@@ -958,7 +970,7 @@ class InstalledForeground:
 
     The gated caller owns the PTY and exclusive waits from spawn through real
     shutdown. The bootstrap permission is consumed before installed code
-    loads; it may carry the fixed descriptor plan for a Send owner.
+    loads. Only the archive mode keeps the write-half-closed socket for evidence.
     """
 
     def __init__(
@@ -998,6 +1010,9 @@ class InstalledForeground:
         arguments = studio_arguments(workspace, root)
         self._controls = controls
         self._case_plan = case_plan
+        self._archive_browser = archive_browser
+        self._archive_module = self._archive_result = None
+        self._authorization_spent = False
         require(type(case_plan) is bytes and (not case_plan or controls is not None))
         environment = dict(os.environ)
         if archive_browser is not None:
@@ -1012,6 +1027,9 @@ class InstalledForeground:
                     handoff.runner, args.batch, browser=archive_browser
                 )
             )
+            (loader,) = sys.meta_path
+            require(type(loader) is _FixtureImports and loader.handoff is handoff)
+            self._archive_module = loader.load(_ARCHIVE_FOREGROUND)
             browser_code = b"B" if archive_browser == "brave" else b"F"
             self._permit = b"OSFA" + self._permit[4:] + browser_code
         if controls is not None:
@@ -1082,9 +1100,13 @@ class InstalledForeground:
         require(
             os.getpid() == self._parent
             and threading.current_thread() is threading.main_thread()
+            and not self._authorization_spent
             and self._permission.fileno() >= 3
         )
-        with self._permission as wire:
+        self._authorization_spent = True
+        wire = self._permission
+        keep = False
+        try:
             process = self.process
             require(
                 os.getppid() == self._runner
@@ -1119,6 +1141,10 @@ class InstalledForeground:
                 and os.getsid(process.pid) == process.pid
             )
             wire.settimeout(1)
+            if self._archive_module is not None:
+                self._archive_result = self._archive_module.ArchiveForegroundResult(
+                    process, wire, self._archive_browser
+                )
             if self._controls is None:
                 require(wire.send(self._permit) == len(self._permit))
             else:
@@ -1126,10 +1152,19 @@ class InstalledForeground:
                     wire, process, self._permit[4:], case_plan=self._case_plan
                 )
             wire.shutdown(socket.SHUT_WR)
+            keep = self._archive_result is not None
+        finally:
+            if not keep:
+                wire.close()
 
     def refuse(self):
         """Withhold permission. The caller still owns direct-child cleanup."""
         self._permission.close()
+
+    def reap_archive(self, *, deadline):
+        """Reap the original archive child after a refused result; send no signal."""
+        require(self._archive_result is not None)
+        return self._archive_result.held.reap(deadline=deadline)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1144,6 +1179,29 @@ class SendRouting:
 def _routing_digest(*identity):
     serialized = json.dumps(identity, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(serialized.encode("ascii")).hexdigest()
+
+
+def _bound_manager_tab(loader, browser, tab, manager_url, expected_browser):
+    actor = loader.load(_X11_INPUT)
+    stock = actor.stock_window
+    require(
+        type(browser) is actor.stock_browser.StockBrowser
+        and type(tab) is stock._ExistingTab
+        and browser._binding is tab
+        and browser._navigation_started
+        and browser._browser == tab._browser == expected_browser
+        and tab._armed
+        and tab._spent
+        and type(tab._child) is stock._Owned
+        and type(tab._manager) is stock._WindowBinding
+        and tab._manager._child is tab._child
+        and type(manager_url) is str
+        and manager_url == tab._url == tab._manager._url
+        and stock._MANAGER_URL.fullmatch(manager_url)
+    )
+    pid = browser.check_current()
+    require(tab._child.pid == pid)
+    return actor, tab._manager, pid
 
 
 class InstalledSendCase:
@@ -1199,6 +1257,9 @@ class InstalledSendCase:
         self._native_origins = {}
         self._reviewed_panels = set()
         self._primary_chat_tab = None
+        self._routing = {}
+        self._views = {}
+        self._native_results = {}
         self.primary = self.repeat = None
 
     def _owned(self):
@@ -1231,6 +1292,7 @@ class InstalledSendCase:
         """Return primary evidence; only Brave can then start a repeat."""
         self._advance("primary", "spent")
         evidence = self._plans["primary"]._collect_result()
+        self._native_results["primary"] = json.dumps(evidence, separators=(",", ":"))
         if self._browser == "brave":
             self._phase = "collected"
         return evidence
@@ -1298,27 +1360,10 @@ class InstalledSendCase:
         return invitation
 
     def _bound_tab(self, browser, tab, manager_url, role):
-        actor = self._loader.load(_X11_INPUT)
-        stock = actor.stock_window
-        require(
-            type(browser) is actor.stock_browser.StockBrowser
-            and type(tab) is stock._ExistingTab
-            and browser._binding is tab
-            and browser._navigation_started
-            and browser._browser == tab._browser == self._browser
-            and tab._armed
-            and tab._spent
-            and type(tab._child) is stock._Owned
-            and type(tab._manager) is stock._WindowBinding
-            and tab._manager._child is tab._child
-            and type(manager_url) is str
-            and manager_url == self._manager_urls.get(role)
-            and manager_url == tab._url == tab._manager._url
-            and stock._MANAGER_URL.fullmatch(manager_url)
+        require(manager_url == self._manager_urls.get(role))
+        return _bound_manager_tab(
+            self._loader, browser, tab, manager_url, self._browser
         )
-        pid = browser.check_current()
-        require(tab._child.pid == pid)
-        return actor, tab._manager, pid
 
     def review_panels(self, foreground, browser, tab, *, enable_workspace, deadline):
         """Review the live original document; the browser still needs its own click."""
@@ -1339,6 +1384,118 @@ class InstalledSendCase:
         )
         binding.recheck(deadline=deadline)
         self._reviewed_panels.add(role)
+
+    def _tab_digest(self, binding, plan, pid):
+        anchors = binding._anchors
+        return _routing_digest(
+            "owner-tab",
+            plan._scope._wire(),
+            plan.held._pid,
+            binding._url,
+            self._browser,
+            pid,
+            anchors.chrome,
+            anchors.document,
+        )
+
+    def _turn_plan(self, slot):
+        wire = self._fixture.wire
+        if slot == "primary":
+            return len(wire._SEED), wire.legacy.SEND_TEXT, wire.legacy.REPLY_TEXT
+        profile = wire.profile(slot)
+        require(
+            profile.root == self._fixture.ROOT and profile.transcript[-1][0] == "user"
+        )
+        return len(profile.transcript) - 1, profile.transcript[-1][1], profile.reply
+
+    def _view_scope(self, foreground, browser, tab, slot, deadline):
+        role, plan = self._case_foreground(
+            foreground, deadline, ("primary", "delivered")
+        )
+        require(
+            type(slot) is str
+            and slot in self._control_module._ROLES[role][1]
+            and slot in self._routing
+        )
+        _, binding, pid = self._bound_tab(
+            browser, tab, self._manager_urls.get(role), role
+        )
+        routing = self._routing[slot]
+        require(
+            routing.role == slot
+            and routing.owner_tab_sha256 == self._tab_digest(binding, plan, pid)
+        )
+        plan.held._live()
+        return role, plan, binding, routing
+
+    def observe_chat_turn(self, foreground, browser, tab, *, slot, deadline):
+        """Read the visible Chat rows after the driver's separate Refresh gesture."""
+        _, _, binding, routing = self._view_scope(
+            foreground, browser, tab, slot, deadline
+        )
+        views = self._views.setdefault(slot, {})
+        require("chat" not in views)
+        index, prompt, reply = self._turn_plan(slot)
+        observed = binding.observe_rendered_turn(
+            "chat",
+            owner_tab_sha256=routing.owner_tab_sha256,
+            root=self._fixture.ROOT,
+            seed_title=self._fixture.profile.SEED_TITLE,
+            prompt_index=index,
+            prompt=prompt,
+            reply=reply,
+            deadline=deadline,
+        )
+        self._view_scope(foreground, browser, tab, slot, deadline)
+        if observed is not None:
+            views["chat"] = observed
+        return type(observed) is dict
+
+    def observe_original_pair(
+        self,
+        foreground,
+        browser,
+        tab,
+        *,
+        desktop,
+        slot,
+        seed_point,
+        copy_point,
+        deadline,
+    ):
+        """Observe the exact completed Send's Original rows once on this owner."""
+        role, _, _, routing = self._view_scope(foreground, browser, tab, slot, deadline)
+        views = self._views.setdefault(slot, {})
+        require("original_open_code" not in views)
+        views["original_open_code"] = None  # Spend the separate capture decision.
+        _, prompt, reply = self._turn_plan(slot)
+        adapter = self._loader.load(_ORIGINAL_LIVE_CAPTURE)
+        result = adapter.observe_original_pair(
+            browser,
+            tab,
+            desktop=desktop,
+            native_origin=self._native_origins.get(role),
+            root=self._fixture.ROOT,
+            owner_tab_sha256=routing.owner_tab_sha256,
+            seed_title=self._fixture.profile.SEED_TITLE,
+            prompt=prompt,
+            reply=reply,
+            seed_point=seed_point,
+            copy_point=copy_point,
+            deadline=deadline,
+        )
+        self._view_scope(foreground, browser, tab, slot, deadline)
+        require(type(result) is adapter.pair.VisiblePair)
+        views["original_open_code"] = {
+            key: getattr(result, key)
+            for key in (
+                "owner_tab_sha256",
+                "root_sha256",
+                "prompt_sha256",
+                "reply_sha256",
+            )
+        }
+        return True
 
     def route_chat_send(
         self,
@@ -1441,17 +1598,7 @@ class InstalledSendCase:
 
         actor, binding, pid = self._bound_tab(browser, tab, manager_url, role)
         stock = actor.stock_window
-        anchors = binding._anchors
-        owner_tab = _routing_digest(
-            "owner-tab",
-            plan._scope._wire(),
-            held._pid,
-            manager_url,
-            self._browser,
-            pid,
-            anchors.chrome,
-            anchors.document,
-        )
+        owner_tab = self._tab_digest(binding, plan, pid)
         if original:
             require(owner_tab == self._primary_chat_tab)
             native_origin = self._native_origins.get(role)
@@ -1515,7 +1662,9 @@ class InstalledSendCase:
             attempt.wait_retired()
             if slot == "primary":
                 self._primary_chat_tab = owner_tab
-            return SendRouting(slot, owner_tab, target)
+            routing = SendRouting(slot, owner_tab, target)
+            self._routing[slot] = routing
+            return routing
         except BaseException:
             attempt.cancel()
             raise
@@ -1523,7 +1672,63 @@ class InstalledSendCase:
     def collect_repeat(self):
         """Return evidence from the exact repeat after delivering prior history."""
         self._advance("delivered", "spent")
-        return self._plans["repeat"]._collect_result()
+        evidence = self._plans["repeat"]._collect_result()
+        self._native_results["repeat"] = json.dumps(evidence, separators=(",", ":"))
+        return evidence
+
+    def send_attempts(self):
+        """Join only the independently observed and reaped attempts on this case."""
+        self._owned()
+        owners = ("primary", "repeat") if self._browser == "brave" else ("primary",)
+        require(self._phase == "spent" and self._native_results.keys() == set(owners))
+        attempts = {}
+        for role in owners:
+            results = json.loads(self._native_results[role])
+            require(tuple(results) == self._control_module._ROLES[role][1])
+            for slot, native in results.items():
+                require(slot in self._routing and slot in self._views)
+                routing = self._routing[slot]
+                require(type(routing) is SendRouting and routing.role == slot)
+                _, prompt, reply = self._turn_plan(slot)
+                expected = {
+                    key: hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    for key, text in (
+                        ("prompt_sha256", prompt),
+                        ("reply_sha256", reply),
+                    )
+                }
+                turn = dict(expected, root_sha256=self._relay._scope.root_sha256)
+                expected_view = dict(turn, owner_tab_sha256=routing.owner_tab_sha256)
+                views = self._views[slot]
+                require(
+                    views
+                    == dict.fromkeys(("chat", "original_open_code"), expected_view)
+                    and all(
+                        native["native"].get(key) == value
+                        for key, value in turn.items()
+                    )
+                )
+                attempts[slot] = {
+                    **native,
+                    "origin_view": "original_open_code"
+                    if slot == "primary_original_open_code"
+                    else "chat",
+                    "expected": expected,
+                    "gesture": {
+                        "source": "unattended-stock",
+                        "owner_tab_sha256": routing.owner_tab_sha256,
+                        "target_sha256": routing.target_sha256,
+                    },
+                    "checks": {
+                        **native["checks"],
+                        # The checked native result is exported only by a
+                        # subscription armed against a verified before-state.
+                        "pre_send_inbox_claim_and_history_unchanged": True,
+                        "explicit_origin_send": True,
+                    },
+                    "views": {name: dict(value) for name, value in views.items()},
+                }
+        return attempts
 
     def __enter__(self):
         return self
@@ -1593,6 +1798,268 @@ def prepare_installed_send_case(handoff, browser, *, artifacts, deadline):
         os.environ.update(previous)
 
 
+class InstalledWorkspaceBackup:
+    """One stock archive owner, separate host approval and original-tab readback.
+
+    Keep the exact PTY and original tab through shutdown and result delivery.
+    The portable writer takes its path, approval and masked passphrase on the
+    production host prompts. On refusal keep custody and finish the real reap.
+    """
+
+    def __init__(self, handoff, original, *, browser, deadline):
+        require(handoff is not None and handoff is _admitted_handoff)
+        require_live_drivers(handoff)
+        (loader,) = sys.meta_path
+        require(
+            type(loader) is _FixtureImports
+            and loader.handoff is handoff
+            and handoff.profile == "studio-workspace-only-v2"
+            and browser in _BROWSERS
+            and type(original) is loader.load(_WORKSPACE_SETUP).PreparedSendWorkspace
+            and original.store.browser == browser
+            and type(deadline) in (float, int)
+            and 0 < deadline - monotonic() <= 600
+            and threading.current_thread() is threading.main_thread()
+            and os.getppid() == handoff.parent
+        )
+        self._handoff, self._loader, self._original = handoff, loader, original
+        self._browser, self._deadline, self._phase = browser, deadline, "new"
+        self._owner = os.getpid()
+        self.foreground = None
+        self._tab = self._stock_browser = self._witness = self._manager_url = None
+
+    def _owned(self):
+        require(
+            os.getpid() == self._owner
+            and threading.current_thread() is threading.main_thread()
+            and os.getppid() == self._handoff.parent
+            and self._handoff is _admitted_handoff
+            and sys.meta_path == [self._loader]
+        )
+
+    def _advance(self, phase):
+        self._owned()
+        require(self._phase == phase and monotonic() < self._deadline)
+        self._phase = "spent"
+
+    def spawn(self):
+        self._advance("new")
+        original = self._original
+        require(original.staged._unused_case)
+        original.staged._unused_case = False
+        original.require_initial(deadline=self._deadline)
+        self.foreground = InstalledForeground(
+            self._handoff,
+            original.workspace_id,
+            original.root,
+            archive_browser=self._browser,
+        )
+        self._phase = "spawned"
+        return self.foreground
+
+    def take_invitation(self):
+        self._advance("spawned")
+        foreground, original = self.foreground, self._original
+        reader = self._loader.load(_FOREGROUND_INVITATION)
+        profile = self._loader.load(_PROVIDER_PROFILE)
+        held = foreground._archive_result.held
+        reader.review_owner(
+            foreground.master,
+            held,
+            workspace=original.workspace_id,
+            project=original.staged._paths[0],
+            root=original.root,
+            provider=profile._PROVIDER,
+            model=profile._MODEL,
+            create_terminal=False,
+            deadline=self._deadline,
+        )
+        invitation = reader.take(foreground.master, held, deadline=self._deadline)
+        self._manager_url = invitation.manager_url
+        self._phase = "invited"
+        return invitation
+
+    def review_panels(self, browser, tab):
+        self._advance("invited")
+        _, binding, _ = _bound_manager_tab(
+            self._loader, browser, tab, self._manager_url, self._browser
+        )
+        binding.recheck(deadline=self._deadline)
+        original, foreground = self._original, self.foreground
+        reader = self._loader.load(_FOREGROUND_INVITATION)
+        reader.review_panels(
+            foreground.master,
+            foreground._archive_result.held,
+            workspace=original.workspace_id,
+            project=original.staged._paths[0],
+            root=original.root,
+            enable_workspace=True,
+            deadline=self._deadline,
+        )
+        binding.recheck(deadline=self._deadline)
+        self._stock_browser, self._tab = browser, tab
+        self._phase = "reviewed"
+
+    def wait_ready(self):
+        """After Show approved panels, before the stock backup proposal click."""
+        self._advance("reviewed")
+        self.foreground._archive_result.wait_ready(deadline=self._deadline)
+        self._phase = "ready"
+
+    def request_backup(self, *, session, window, point, xi2_devices):
+        """Deliver one traced proposal; the browser must stay on its original card."""
+        self._advance("ready")
+        actor, _, pid = _bound_manager_tab(
+            self._loader,
+            self._stock_browser,
+            self._tab,
+            self._manager_url,
+            self._browser,
+        )
+        route = getattr(actor, "route_workspace_backup", None)
+        if route is None:
+            raise LiveDriversUnavailable("stock-workspace-backup-click-unavailable")
+        require(xi2_devices is not None)
+        routed = route(
+            self._stock_browser,
+            self._tab,
+            session=session,
+            window=window,
+            point=point,
+            deadline=self._deadline,
+            xi2_devices=xi2_devices,
+        )
+        require(
+            type(routed) is actor.xorg_click_trace.RoutedClick
+            and (routed.target.pid, routed.target.window) == (pid, window)
+            and (routed.target.root_x, routed.target.root_y) == point
+            and (routed.device, routed.source) == xi2_devices
+        )
+        self._phase = "proposed"
+
+    def arm_delivery(self):
+        """Observe the original tab's result wait before any host archive input."""
+        self._advance("proposed")
+        _bound_manager_tab(
+            self._loader,
+            self._stock_browser,
+            self._tab,
+            self._manager_url,
+            self._browser,
+        )
+        witness = self._loader.load(_ARCHIVE_RESULT_WITNESS)
+        self._witness = witness.ArchiveResultWitness(
+            self._tab,
+            "workspace-backup",
+            deadline=self._deadline,
+            settle_until=min(self._deadline, monotonic() + 8),
+        )
+        self._phase = "armed"
+
+    def run_portable_backup(self, *, age_sha256):
+        """Run the production writer and verify its archive and original-tab delivery."""
+        self._advance("armed")
+        prompt = self._loader.load(_ARCHIVE_BACKUP_PROMPT)
+        artifact = self._loader.load(_ARCHIVE_BACKUP_ARTIFACT)
+        original, foreground = self._original, self.foreground
+        age = Path("/usr/bin/age")
+        runner = self._handoff.runner
+        require(runner.system_elf(age, age_sha256) == age_sha256)
+        passphrase = bytearray(os.urandom(16).hex(), "ascii")
+        try:
+            with artifact.destination(self._handoff.args.batch) as output:
+                prompt.review_portable_backup(
+                    foreground.master,
+                    foreground._archive_result.held,
+                    workspace=original.workspace_id,
+                    project=original.staged._paths[0],
+                    root=original.root,
+                    output=output.path,
+                    passphrase=passphrase,
+                    deadline=self._deadline,
+                )
+                self._phase = "armed"
+                self.collect_writer()
+                artifact.verify_stopped_archive(
+                    original,
+                    output,
+                    age=age,
+                    passphrase=passphrase,
+                    deadline=self._deadline,
+                )
+                require(runner.system_elf(age, age_sha256) == age_sha256)
+                return self.observe_delivery()
+        finally:
+            passphrase[:] = bytes(len(passphrase))
+            self._phase = "spent"
+
+    def collect_writer(self):
+        """Collect verified writer/receiver/exit evidence and recheck stopped state."""
+        self._advance("armed")
+        require(
+            self.foreground._archive_result.collect(deadline=self._deadline) is True
+        )
+        self._original.require_stopped(deadline=self._deadline)
+        self._phase = "writer"
+        return True
+
+    def observe_delivery(self):
+        """Prove delivery separately after the writer; never accept a replacement tab."""
+        self._advance("writer")
+        _bound_manager_tab(
+            self._loader,
+            self._stock_browser,
+            self._tab,
+            self._manager_url,
+            self._browser,
+        )
+        return self._witness.observe_completed()
+
+    def close(self):
+        self._owned()
+        self._phase = "spent"
+        if self.foreground is not None:
+            self.foreground.refuse()
+
+
+@contextmanager
+def prepare_installed_workspace_backup(handoff, browser, *, deadline):
+    """Prepare one original stock workspace without a Send plan or role loans."""
+    require(
+        handoff is not None
+        and handoff is _admitted_handoff
+        and handoff.profile == "studio-workspace-only-v2"
+        and threading.current_thread() is threading.main_thread()
+        and threading.active_count() == 1
+        and os.getppid() == handoff.parent
+    )
+    require_live_drivers(handoff)
+    (loader,) = sys.meta_path
+    require(type(loader) is _FixtureImports and loader.handoff is handoff)
+    environment = stock_send_environment(
+        handoff.runner, handoff.args.batch, browser=browser
+    )
+    previous = os.environ.copy()
+    try:
+        os.environ.clear()
+        os.environ.update(environment)
+        setup = loader.load(_WORKSPACE_SETUP)
+        with setup.prepare_send_workspace(
+            handoff, browser, disk_mount=disk_mount, deadline=deadline
+        ) as original:
+            case = InstalledWorkspaceBackup(
+                handoff, original, browser=browser, deadline=deadline
+            )
+            try:
+                yield original, case
+            finally:
+                case.close()
+        require(os.environ == environment)
+    finally:
+        os.environ.clear()
+        os.environ.update(previous)
+
+
 def _console(launcher, runner, expected, arguments, *, observation=None):
     """Interpret the original console bytes, with their ordinary Python argv."""
     private(launcher)
@@ -1627,11 +2094,16 @@ def _installed_child(
     loans=None,
     case_plan=b"",
     archive_browser=None,
+    archive_wire=None,
 ):
     """Rebuild the same sealed import scope after consuming parent permission."""
     host_identity()
     require(
-        archive_browser is None or (frame is None and loans is None and not case_plan)
+        (archive_browser is None) == (archive_wire is None)
+        and (
+            archive_browser is None
+            or (frame is None and loans is None and not case_plan)
+        )
     )
     require(os.getppid() == parent and process_command(parent) == parent_command)
     require(sys.orig_argv[1:6] == ["-I", "-S", "-B", "-c", _FOREGROUND_BOOTSTRAP])
@@ -1693,8 +2165,23 @@ def _installed_child(
                     observation=observation,
                 )
             return
-        # A reviewed archive owner uses the original console without a Send
-        # witness. Only launches with Send role loans require a case plan.
+        if archive_browser is not None:
+            require(handoff.profile == "studio-workspace-only-v2")
+            archive = load(_ARCHIVE_FOREGROUND)
+            _console(
+                args.oc_box,
+                handoff.runner,
+                handoff.receipt["launcher_sha256"],
+                arguments,
+                observation=archive.observe_console(
+                    handoff,
+                    archive_wire,
+                    archive_browser,
+                    workspace=arguments[3],
+                    root=arguments[5],
+                ),
+            )
+            return
         _console(
             args.oc_box, handoff.runner, handoff.receipt["launcher_sha256"], arguments
         )

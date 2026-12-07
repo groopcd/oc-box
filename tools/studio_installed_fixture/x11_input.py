@@ -16,6 +16,7 @@ from struct import pack, unpack_from
 from time import monotonic
 from weakref import WeakSet
 
+from . import archive_workspace_button
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
 from . import xorg_click_loader, xorg_click_trace
 
@@ -47,6 +48,7 @@ class _ViewButton(Enum):
     CHAT = ("studio-open-chat", "Chat", "toggle button")
     REFRESH = ("studio-refresh-chat", "Refresh transcript", "push button")
     PANELS = ("studio-approval-check", "Show approved panels", "push button")
+    WORKSPACE_BACKUP = ("workspace-backup", "Request: Back up workspace", "push button")
 
 
 _VIEW_ROLES = {
@@ -54,6 +56,7 @@ _VIEW_ROLES = {
     _ViewButton.CHAT: "return-chat",
     _ViewButton.REFRESH: "refresh-chat",
     _ViewButton.PANELS: "show-panels",
+    _ViewButton.WORKSPACE_BACKUP: "workspace-backup",
 }
 
 
@@ -484,6 +487,23 @@ def click_show_approved_panels(
     )
 
 
+def route_workspace_backup(
+    browser, tab, *, session, window, point, deadline, xi2_devices
+):
+    """Witness one original-document proposal; the host still owns the writer."""
+    delivery._require(xi2_devices is not None, "x11-studio-view-tab-unverified")
+    return _click_view(
+        browser,
+        tab,
+        _ViewButton.WORKSPACE_BACKUP,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
 def _click_view(
     browser,
     tab,
@@ -591,6 +611,10 @@ def _arm_button(
         ),
         "x11-xtest-admission-unverified",
     )
+    if xi2_devices is None:
+        delivery._require(
+            xorg_click_loader._ACTOR.get() is None, "x11-traced-action-required"
+        )
     deadline = min(deadline, now + x11._MAX_SECONDS)
     spent = attempted = False
     _ACTIVE.add(browser)
@@ -673,6 +697,14 @@ def _arm_button(
                         enabled=enabled,
                         previous=None if expected is None else expected[1],
                     )
+                elif control is _ViewButton.WORKSPACE_BACKUP:
+                    path = archive_workspace_button.hit(
+                        binding,
+                        target,
+                        bound,
+                        enabled=enabled,
+                        previous=None if expected is None else expected[1],
+                    )
                 else:
                     path = _view_hit(
                         binding,
@@ -705,6 +737,11 @@ def _arm_button(
                 nonlocal spent, attempted
                 delivery._require(not spent, "x11-xtest-action-unavailable")
                 spent = True
+                if xi2_devices is None:
+                    delivery._require(
+                        xorg_click_loader._ACTOR.get() is None,
+                        "x11-traced-action-required",
+                    )
                 bound = min(deadline, monotonic() + x11._WIRE_SECONDS)
                 try:
                     sample(bound, expected=initial, enabled=True)

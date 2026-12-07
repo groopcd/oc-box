@@ -332,8 +332,9 @@ class SupervisorTests(unittest.TestCase):
                 )
                 files.enter_context(actor_end)
                 files.enter_context(root_end)
+                placement = SimpleNamespace(scope=scope)
                 actor = supervisor._ActorProbe(
-                    actor_end, os.getpid(), -1, scope, expiry
+                    actor_end, os.getpid(), -1, placement, expiry
                 )
                 files.callback(loader._ACTOR.reset, loader._ACTOR.set(actor))
                 with self.assertRaisesRegex(
@@ -348,7 +349,11 @@ class SupervisorTests(unittest.TestCase):
                         self.fail("refused loan armed again")
 
     def test_fixed_first_party_roles_use_distinct_versioned_requests(self):
-        for action_role, tag in (("show-panels", b"P"), ("return-chat", b"B")):
+        for action_role, tag in (
+            ("show-panels", b"P"),
+            ("return-chat", b"B"),
+            ("workspace-backup", b"W"),
+        ):
             with (
                 self.subTest(action_role=action_role),
                 ExitStack() as files,
@@ -368,8 +373,11 @@ class SupervisorTests(unittest.TestCase):
                 )
                 files.enter_context(actor_end)
                 files.enter_context(root_end)
+                placement = SimpleNamespace(
+                    scope=scope, xorg_pidfd=-1, recheck=lambda **_: scope
+                )
                 actor = supervisor._ActorProbe(
-                    actor_end, os.getpid(), -1, scope, expiry
+                    actor_end, os.getpid(), -1, placement, expiry
                 )
                 files.callback(loader._ACTOR.reset, loader._ACTOR.set(actor))
                 with self.assertRaisesRegex(DeliveryUnverified, "inert-stop"):
