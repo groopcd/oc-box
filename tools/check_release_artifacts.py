@@ -453,14 +453,19 @@ def download_digest(tag, name, size, *, destination=None):
     return digest.hexdigest()
 
 
-def published_assets(release, names, *, require_pair=False):
+def published_asset_inventory(release):
     assets = release.get("assets")
     if not isinstance(assets, list) or len(assets) > MAX_MEMBERS:
         refuse("A complete bounded GitHub release asset inventory is required")
-    packages = {}
     for asset in assets:
         if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
             refuse("Invalid GitHub release asset metadata")
+    return assets
+
+
+def published_assets(release, names, *, require_pair=False):
+    packages = {}
+    for asset in published_asset_inventory(release):
         name = asset["name"]
         if not name.endswith((".whl", ".tar.gz")):
             continue
