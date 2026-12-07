@@ -1,10 +1,12 @@
 import unittest
 from contextlib import contextmanager
 from time import monotonic
-from unittest.mock import Mock, call
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 import test_studio_stock_window as fx
 
+from tools import exercise_studio_installed_podman as exercise
 from tools.studio_installed_fixture import archive_result_witness as archive
 from tools.studio_installed_fixture import stock_window as ax
 
@@ -84,8 +86,59 @@ class ArchiveResultWitnessTests(unittest.TestCase):
                     with self.assertRaises(ax.WindowUnverified):
                         witness.observe_completed()
 
+    def test_installed_backup_keeps_writer_and_original_tab_delivery_separate(self):
+        with _tab(fx._BROWSERS[0], "studio-workspace-actions") as (tree, tab):
+            tree.names[_TEXT] = f"Back up workspace: {_WAITING}"
+            case = object.__new__(exercise.InstalledWorkspaceBackup)
+            case._owned = Mock()  # The process tests cover sealed launch custody.
+            case._phase = "ready"
+            case._deadline = monotonic() + 10
+            case._loader = Mock()
+            case._loader.load.return_value = archive
+            case._stock_browser = object()
+            case._tab = tab
+            case._manager_url = fx._MANAGER_URL
+            case._browser = fx._BROWSERS[0][0]
+            case._original = Mock()
+            result = Mock()
+            result.collect.return_value = True
+            case.foreground = SimpleNamespace(_archive_result=result)
+
+            with patch.object(exercise, "_bound_manager_tab") as bound:
+                case.arm_delivery()
+                tree.names[_TEXT] = f"Back up workspace: {_COMPLETED}"
+                with self.assertRaises(ValueError):
+                    case.observe_delivery()
+                result.collect.assert_not_called()
+                self.assertTrue(case.collect_writer())
+                case._original.require_stopped.assert_called_once_with(
+                    deadline=case._deadline
+                )
+                self.assertTrue(case.observe_delivery())
+                with self.assertRaises(ValueError):
+                    case.observe_delivery()
+            self.assertEqual(
+                bound.call_args_list,
+                [
+                    call(
+                        case._loader,
+                        case._stock_browser,
+                        tab,
+                        fx._MANAGER_URL,
+                        case._browser,
+                    )
+                ]
+                * 2,
+            )
+
     def test_status_copy_alone_does_not_establish_delivery(self):
-        for change in ("already-complete", "other-operation", "hidden", "replaced"):
+        for change in (
+            "already-complete",
+            "other-operation",
+            "hidden",
+            "replaced",
+            "rebound-tab",
+        ):
             with (
                 self.subTest(change=change),
                 _tab(fx._BROWSERS[0], "studio-workspace-actions") as (tree, tab),
@@ -109,5 +162,7 @@ class ArchiveResultWitnessTests(unittest.TestCase):
                 elif change == "replaced":
                     tree.children[_CARD] = [_OTHER_STATUS]
                     tree.children[_OTHER_STATUS] = [_TEXT]
+                elif change == "rebound-tab":
+                    tab._manager = Mock()
                 with self.assertRaises(ax.WindowUnverified):
                     witness.observe_completed()

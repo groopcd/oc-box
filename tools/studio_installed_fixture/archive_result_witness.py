@@ -42,7 +42,7 @@ class ArchiveResultWitness:
             and type(deadline) in (float, int)
             and monotonic() < deadline < float("inf")
         )
-        self._binding = tab._manager
+        self._tab, self._binding = tab, tab._manager
         self._label = _LABELS[operation]
         self._deadline = deadline
         self._spent = False
@@ -65,11 +65,12 @@ class ArchiveResultWitness:
         expected = f"{self._label}: {copy}"
 
         def sample():
+            _require(self._tab._manager is binding)
             with binding._observation(deadline=self._deadline) as read:
                 tree = ax._TurnTree(read, document)
                 path = tree.path(document, self._steps)
                 body, digest = tree.body(path, expected)
-                _require(digest is not None)
+                _require(digest is not None and self._tab._manager is binding)
                 return body
 
         first = sample()
