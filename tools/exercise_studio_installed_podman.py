@@ -189,12 +189,16 @@ def bootstrap(loans):
         require(wire.send(b"OSFR") == 4)
         data, controls = packet(wire, loans)
         require(controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
-                and re.fullmatch(rb"OSF[13][a-f0-9]{192}", data[:PIN_SIZE]))
-        frame = data[PIN_SIZE:PIN_SIZE + PLAN_SIZE]
-        case_plan = data[PIN_SIZE + PLAN_SIZE:]
+                and re.fullmatch(rb"OSF[13A][a-f0-9]{192}", data[:PIN_SIZE]))
+        frame, case_plan, archive_browser = None, b"", None
         if data[:4] == b"OSF1":
-            require(not (frame or case_plan or loans))
+            require(len(data) == PIN_SIZE and not loans)
+        elif data[:4] == b"OSFA":
+            require(not loans and data[PIN_SIZE:] in (b"B", b"F"))
+            archive_browser = "brave" if data[PIN_SIZE:] == b"B" else "firefox"
         else:
+            frame = data[PIN_SIZE:PIN_SIZE + PLAN_SIZE]
+            case_plan = data[PIN_SIZE + PLAN_SIZE:]
             require(len(frame) == PLAN_SIZE)
             role, expires, _ = struct.unpack("!BQ32s", frame)
             now = monotonic_ns()
@@ -226,6 +230,11 @@ def bootstrap(loans):
         module._installed_child(
             parent, cmd, exercise_sha, runner_sha, receipt_sha, frame=frame, loans=loans,
             case_plan=case_plan,
+        )
+    elif archive_browser is not None:
+        module._installed_child(
+            parent, cmd, exercise_sha, runner_sha, receipt_sha,
+            archive_browser=archive_browser,
         )
     else:
         module._installed_child(parent, cmd, exercise_sha, runner_sha, receipt_sha)
@@ -453,7 +462,9 @@ def stock_send_environment(runner, batch, *, browser=None):
     }
 
 
-def admit_placement(args, runner, prerequisite, history, opts, *, stock_send=False):
+def admit_placement(
+    args, runner, prerequisite, history, opts, *, stock_send=False, archive_browser=None
+):
     prerequisite._host_guard()
     for flag, exit_code in (("--container", 1), ("--vm", 0)):
         probe = subprocess.run(
@@ -501,7 +512,11 @@ def admit_placement(args, runner, prerequisite, history, opts, *, stock_send=Fal
         directory = home / key.lower()
         private(directory, directory=True)
         env[f"XDG_{key}_HOME"] = str(directory)
-    expected_env = stock_send_environment(runner, batch) if stock_send else env
+    expected_env = (
+        stock_send_environment(runner, batch, browser=archive_browser)
+        if stock_send or archive_browser is not None
+        else env
+    )
     require(os.environ == expected_env)
     for directory in (
         home,
@@ -946,7 +961,16 @@ class InstalledForeground:
     loads; it may carry the fixed descriptor plan for a Send owner.
     """
 
-    def __init__(self, handoff, workspace, root, *, controls=None, case_plan=b""):
+    def __init__(
+        self,
+        handoff,
+        workspace,
+        root,
+        *,
+        controls=None,
+        case_plan=b"",
+        archive_browser=None,
+    ):
         require(
             handoff is not None
             and handoff is _admitted_handoff
@@ -975,6 +999,21 @@ class InstalledForeground:
         self._controls = controls
         self._case_plan = case_plan
         require(type(case_plan) is bytes and (not case_plan or controls is not None))
+        environment = dict(os.environ)
+        if archive_browser is not None:
+            require(
+                type(archive_browser) is str
+                and archive_browser in _BROWSERS
+                and handoff.profile == "studio-workspace-only-v2"
+                and controls is None
+                and not case_plan
+                and environment
+                == stock_send_environment(
+                    handoff.runner, args.batch, browser=archive_browser
+                )
+            )
+            browser_code = b"B" if archive_browser == "brave" else b"F"
+            self._permit = b"OSFA" + self._permit[4:] + browser_code
         if controls is not None:
             require(handoff.profile == "studio-workspace-only-v2")
             (loader,) = sys.meta_path
@@ -1016,7 +1055,7 @@ class InstalledForeground:
                         # argv[0] still selects the admitted venv identity.
                         executable="/proc/self/exe",
                         cwd=args.batch,
-                        env=dict(os.environ),
+                        env=environment,
                         stdin=slave,
                         stdout=slave,
                         stderr=slave,
@@ -1554,9 +1593,13 @@ def _installed_child(
     frame=None,
     loans=None,
     case_plan=b"",
+    archive_browser=None,
 ):
     """Rebuild the same sealed import scope after consuming parent permission."""
     host_identity()
+    require(
+        archive_browser is None or (frame is None and loans is None and not case_plan)
+    )
     require(os.getppid() == parent and process_command(parent) == parent_command)
     require(sys.orig_argv[1:6] == ["-I", "-S", "-B", "-c", _FOREGROUND_BOOTSTRAP])
     arguments = sys.argv[2:]
@@ -1577,6 +1620,7 @@ def _installed_child(
         exercise=parent,
         expected=(exercise_sha, runner_sha, receipt_sha),
         stock_send=frame is not None,
+        archive_browser=archive_browser,
     )
     with fixture_modules(handoff) as load:
         require(
@@ -1779,12 +1823,27 @@ def exercise_parser():
 
 
 def admit_exercise(
-    args, *, exercise=None, expected=None, stock_send=False, phase=lambda _: None
+    args,
+    *,
+    exercise=None,
+    expected=None,
+    stock_send=False,
+    archive_browser=None,
+    phase=lambda _: None,
 ):
     """Reconstruct the original runner-bound handoff without importing a checkout."""
     require(
         (exercise is None) == (expected is None)
         and (not stock_send or exercise is not None)
+        and (
+            archive_browser is None
+            or (
+                type(archive_browser) is str
+                and archive_browser in _BROWSERS
+                and exercise is not None
+                and not stock_send
+            )
+        )
     )
     runner_path = canonical(args.runner / _RUNNER)
     runner_parent, opts = parent_options(runner_path, exercise=exercise)
@@ -1819,12 +1878,21 @@ def admit_exercise(
     prerequisite, history, contract = helpers
     phase("private-placement")
     mount = admit_placement(
-        args, runner, prerequisite, history, opts, stock_send=stock_send
+        args,
+        runner,
+        prerequisite,
+        history,
+        opts,
+        stock_send=stock_send,
+        archive_browser=archive_browser,
     )
     phase("tracked-acceptance-profile")
     source_git = runner.clean_git(canonical(args.source), args.expect_commit)
     profile = runner.source_profile(source_git, contract)
-    require(not stock_send or profile == contract.WORKSPACE_ONLY_V2_PROFILE)
+    require(
+        not (stock_send or archive_browser is not None)
+        or profile == contract.WORKSPACE_ONLY_V2_PROFILE
+    )
     phase("admission-pin")
     receipt_sha, receipt = admission(
         args, runner, contract, opts, pins, profile=profile

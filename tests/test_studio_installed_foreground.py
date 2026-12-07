@@ -41,6 +41,11 @@ workspace, root = "a" * 32, "sesSynthetic"
 def fixture(name):
     return SimpleNamespace(**runpy.run_path(str(batch / name)))
 
+def stock_environment(runner, directory, *, browser=None):
+    assert directory == batch and browser in ("brave", "firefox")
+    return {**runner._ENV, "HOME": str(batch / browser),
+            "OC_BOX_STATE_HOME": str(batch / "send-workspace/registry")}
+
 def synthetic_scope(entry, parent):
     runner = fixture("runner.py")
     mount = object()
@@ -66,21 +71,29 @@ def synthetic_scope(entry, parent):
     )
 
 def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
-                      *, frame=None, loans=None, case_plan=b""):
+                      *, frame=None, loans=None, case_plan=b"", archive_browser=None):
     entry = fixture("exercise_code.py")
     handoff = synthetic_scope(entry, parent)
     _, launcher_sha = (batch / "pins").read_text().split()
     assert not os.path.exists(f"/proc/self/fd/{sys.argv[1]}")
     arguments = entry.studio_arguments(workspace, root)
-    if command[5] in ("controls-case", "controls-case-empty", "archive-case") or command[5].startswith("result-"):
+    mode = command[5]
+    if mode in ("controls-case", "controls-case-empty") or mode.startswith(("archive-", "result-")):
         (batch / "checks-started").touch()
         scope = entry._installed_child.__globals__
         scope["host_identity"] = lambda: None
         scope["exercise_parser"] = lambda: SimpleNamespace(
             parse_args=lambda _: handoff.args,
         )
-        def admit(*args, stock_send, **kwargs):
+        def admit(*args, stock_send, archive_browser, **kwargs):
             assert stock_send is (frame is not None)
+            wanted = {
+                "archive-stock-brave": "brave", "archive-stock-firefox": "firefox",
+            }.get(mode)
+            assert archive_browser == wanted
+            if wanted is not None:
+                assert not stock_send and not case_plan and loans is None
+                assert os.environ == stock_environment(handoff.runner, batch, browser=wanted)
             return handoff, None
         scope["admit_exercise"] = admit
         scope["__file__"] = str(batch / "inputs/exercise.py")
@@ -90,6 +103,7 @@ def _installed_child(parent, command, exercise_sha, runner_sha, receipt_sha,
         return entry._installed_child(
             parent, command, exercise_sha, runner_sha, receipt_sha,
             frame=frame, loans=loans, case_plan=case_plan,
+            archive_browser=archive_browser,
         )
     with entry.fixture_modules(handoff) as load:
         if frame is not None:
@@ -316,7 +330,7 @@ def parent():
     if mode in ("controls-primary", "controls-repeat", "controls-case", "controls-case-empty") or mode.startswith("result-"):
         control_parent(entry, mode, original)
         return
-    if mode in ("exact", "changed-child-command", "archive-case"):
+    if mode in ("exact", "changed-child-command", "archive-case") or mode.startswith("archive-stock-"):
         # Exercise the real Popen custody and permit with the synthetic
         # contents above. The real live-driver guard is separately tested.
         mount = object()
@@ -328,12 +342,30 @@ def parent():
                 "runner": {"sha256": {entry._RUNNER: "a" * 64}},
             },
             receipt_sha="a" * 64,
+            profile="studio-workspace-only-v2",
+            runner=fixture("runner.py"),
         )
         scope = entry.InstalledForeground.__init__.__globals__
         scope["_admitted_handoff"] = handoff
         scope["require_live_drivers"] = lambda _: None
         scope["disk_mount"] = lambda _: mount
-        held = entry.InstalledForeground(handoff, "a" * 32, "sesSynthetic")
+        scope["stock_send_environment"] = stock_environment
+        browser = mode.removeprefix("archive-stock-") if mode.startswith("archive-stock-") else None
+        if browser is not None:
+            environment = stock_environment(
+                handoff.runner, batch, browser="brave" if browser == "wrong-registry" else browser
+            )
+            if browser == "wrong-registry":
+                environment["OC_BOX_STATE_HOME"] += "-changed"
+                browser = "brave"
+            os.environ.clear()
+            os.environ.update(environment)
+        try:
+            held = entry.InstalledForeground(handoff, workspace, root, archive_browser=browser)
+        except ValueError:
+            assert mode == "archive-stock-wrong-registry"
+            print(1)
+            return
         try:
             process = held.process
             assert type(process) is subprocess.Popen
@@ -391,6 +423,18 @@ def parent():
                                             struct.pack("=i", slave))])
                 elif mode.startswith("controls-"):
                     invalid_control(out, permit, mode, slave)
+                elif mode.startswith("archive-invalid-"):
+                    suffix = {
+                        "code": b"X", "extra": b"BB", "loan": b"B", "replay": b"B",
+                    }[mode.rsplit("-", 1)[1]]
+                    packet = b"OSFA" + permit[4:] + suffix
+                    if mode == "archive-invalid-loan":
+                        out.sendmsg([packet], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                                struct.pack("=i", slave))])
+                    else:
+                        out.send(packet)
+                        if mode == "archive-invalid-replay":
+                            out.send(packet)
                 else:
                     out.send(permit + (b"x" if mode == "oversized" else b""))
                     if mode == "replay":
@@ -654,7 +698,7 @@ class InstalledForegroundTests(unittest.TestCase):
                     (batch / "case-bound").exists(),
                     (batch / "entered").exists(),
                 )
-            if mode.startswith("controls-"):
+            if mode.startswith(("controls-", "archive-invalid-")):
                 self.assertFalse((batch / "entered").exists())
                 return output.stdout, (batch / "checks-started").exists()
             return output.stdout, (batch / "entered").exists()
@@ -730,6 +774,21 @@ class InstalledForegroundTests(unittest.TestCase):
 
     def test_archive_only_v2_console_does_not_require_a_send_loan(self):
         self.assertEqual(self.run_process("archive-case"), (b"17\n", True))
+        for browser in ("brave", "firefox"):
+            with self.subTest(browser=browser):
+                self.assertEqual(
+                    self.run_process(f"archive-stock-{browser}"), (b"17\n", True)
+                )
+        self.assertEqual(
+            self.run_process("archive-stock-wrong-registry"), (b"1\n", False)
+        )
+
+    def test_invalid_archive_permit_never_loads_the_child(self):
+        for reason in ("code", "extra", "loan", "replay"):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    self.run_process(f"archive-invalid-{reason}"), (b"1\n", False)
+                )
 
     def test_bad_role_descriptors_refuse_before_loading_child_code(self):
         for reason in (
@@ -786,7 +845,7 @@ class InstalledForegroundTests(unittest.TestCase):
                     self.fail("prepared an installed case without a live driver")
 
     def test_stock_foreground_does_not_inherit_build_home_or_redirect_engine(self):
-        batch = Path("/synthetic-batch")
+        batch = Path("/synthetic-batches/studio-external-12345678")
         runtime = Path("/run/user/1500")
         home = exercise._STOCK_HOMES / "studio-brave"
         account = SimpleNamespace(
@@ -816,7 +875,7 @@ class InstalledForegroundTests(unittest.TestCase):
                 "LOGNAME": home.name,
                 "XDG_RUNTIME_DIR": str(runtime),
                 "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
-                "OC_BOX_STATE_HOME": "/synthetic-batch/send-workspace/registry",
+                "OC_BOX_STATE_HOME": str(batch / "send-workspace/registry"),
             }
             self.assertEqual(
                 exercise.stock_send_environment(runner, batch, browser="brave"),
@@ -826,6 +885,54 @@ class InstalledForegroundTests(unittest.TestCase):
             private.assert_any_call(runtime, directory=True)
             with self.assertRaises(ValueError):
                 exercise.stock_send_environment(runner, batch, browser="firefox")
+
+            inputs = batch / "inputs"
+            args = SimpleNamespace(
+                batch=batch,
+                source=Path("/synthetic-source"),
+                runner=Path("/synthetic-runner"),
+                admission=batch / "admission.json",
+                fixture_dir=inputs / "live-fixtures",
+                oc_box=batch / "installation/bin/oc-box",
+                opencode_v2=inputs / "opencode",
+                image_archive=inputs / "image.archive",
+            )
+            prerequisite = SimpleNamespace(
+                _host_guard=lambda: None, _private_parent=lambda *_: batch.parent
+            )
+            with (
+                patch.object(Path, "cwd", return_value=batch),
+                patch.object(exercise, "__file__", str(inputs / "exercise.py")),
+                patch.object(exercise, "disk_mount", return_value=b"42"),
+                patch.object(
+                    exercise.subprocess,
+                    "run",
+                    side_effect=lambda argv, **_: SimpleNamespace(
+                        returncode=int(argv[1] == "--container")
+                    ),
+                ),
+                patch.dict(os.environ, expected, clear=True),
+            ):
+                placement = (
+                    args,
+                    runner,
+                    prerequisite,
+                    None,
+                    {"--work-dir": batch.parent},
+                )
+                self.assertEqual(
+                    exercise.admit_placement(*placement, archive_browser="brave"), b"42"
+                )
+                for browser in (None, "firefox"):
+                    with (
+                        self.subTest(archive_browser=browser),
+                        self.assertRaises(ValueError),
+                    ):
+                        exercise.admit_placement(*placement, archive_browser=browser)
+                os.environ["OC_BOX_STATE_HOME"] += "-changed"
+                with self.assertRaises(ValueError):
+                    exercise.admit_placement(*placement, archive_browser="brave")
+
             nodes[runtime / "bus"].st_mode = stat.S_IFLNK
             with self.assertRaises(ValueError):
                 exercise.stock_send_environment(runner, batch)
