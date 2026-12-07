@@ -1296,7 +1296,10 @@ class _Supervisor(resident._Supervisor):
             return 3
         if self._scope is None:
             self._scope = prepared_wire.receive(authority, deadline)
-        _require(not self._fixture or self._scope.native_send_review is None)
+        _require(
+            self._scope.terminal_intent is None
+            and (not self._fixture or self._scope.native_send_review is None)
+        )
         os.umask(0o077)
         resident._no_system_config()
         self.native = resident._sealed_native(deadline)

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import select
+import signal
 import socket
 import sys
 from threading import Thread
@@ -42,6 +43,33 @@ class _FixturePending:
 
 
 class TerminalWireTests(unittest.TestCase):
+    def test_terminal_intent_refuses_before_guest_exec_setup(self):
+        authority = object.__new__(GuestAuthority)
+        authority.begin = Mock(return_value=True)
+        scope = SimpleNamespace(
+            native_send_review=supervisor.prepared.NativeSendReview(
+                _ROOT, "fixture", "model"
+            ),
+            terminal_intent=supervisor.prepared.TerminalIntent(_ROOT),
+        )
+        state = supervisor._Supervisor(authority, None)
+        with (
+            patch.object(supervisor.resource, "setrlimit"),
+            patch.object(supervisor.signal, "signal"),
+            patch.object(
+                supervisor.signal,
+                "getsignal",
+                side_effect=lambda sig: (
+                    signal.SIG_DFL if sig == signal.SIGCHLD else signal.SIG_IGN
+                ),
+            ),
+            patch.object(wire, "receive", return_value=scope),
+            patch.object(supervisor.resident, "_sealed_native") as seal,
+            self.assertRaises(supervisor.prepared.PreparedProfileError),
+        ):
+            state._run(monotonic() + 5)
+        seal.assert_not_called()
+
     def test_foreground_uses_only_the_live_admitted_pre_spawn_decision(self):
         review = supervisor.prepared.NativeSendReview(_ROOT, "provider", "model")
         identity = object()
