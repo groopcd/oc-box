@@ -615,6 +615,30 @@ class Custody(host.ResidentExecCustody):
         self._ready_until = deadline
         return super().ready(deadline=deadline)
 
+    def _first_terminal_decision(self, root):
+        scope = self._held._scope
+        owner = self._held._owner
+        if not (
+            self._on_owner_thread()
+            and self._ready is not None
+            and self._result is None
+            and self._run._identity is self._ready.identity
+            and type(root) is str
+            and type(self._native_send_granted) is profile.NativeSendReview
+            and scope.native_send_review is self._native_send_granted
+            and root == self._native_send_granted.root
+            and workspace_control.unchanged(owner._path, owner._baseline)
+        ):
+            return None
+        intent = scope.terminal_intent
+        if getattr(owner._owner, "_terminal_review_declined", None) is scope:
+            return False if intent is None else None
+        return (
+            True
+            if type(intent) is profile.TerminalIntent and intent.root == root
+            else None
+        )
+
     def _terminal_prepair(self, foreground, root):
         _require(
             type(root) is str

@@ -42,6 +42,36 @@ class _FixturePending:
 
 
 class TerminalWireTests(unittest.TestCase):
+    def test_foreground_uses_only_the_live_admitted_pre_spawn_decision(self):
+        review = supervisor.prepared.NativeSendReview(_ROOT, "provider", "model")
+        identity = object()
+        owner = SimpleNamespace()
+        scope = SimpleNamespace(native_send_review=review, terminal_intent=None)
+        custody = object.__new__(carrier.Custody)
+        custody._held = SimpleNamespace(
+            _scope=scope,
+            _owner=SimpleNamespace(
+                _owner=owner, _path=Path("/synthetic"), _baseline="token"
+            ),
+        )
+        custody._ready = SimpleNamespace(identity=identity)
+        custody._run = SimpleNamespace(_identity=identity)
+        custody._result = None
+        custody._native_send_granted = review
+        custody._on_owner_thread = Mock(return_value=True)
+        with patch.object(
+            carrier.workspace_control, "unchanged", return_value=True
+        ) as current:
+            self.assertIsNone(custody._first_terminal_decision(_ROOT))
+            owner._terminal_review_declined = scope
+            self.assertIs(custody._first_terminal_decision(_ROOT), False)
+            owner._terminal_review_declined = None
+            scope.terminal_intent = supervisor.prepared.TerminalIntent(_ROOT)
+            self.assertIs(custody._first_terminal_decision(_ROOT), True)
+            self.assertIsNone(custody._first_terminal_decision("ses_other"))
+            current.return_value = False
+            self.assertIsNone(custody._first_terminal_decision(_ROOT))
+
     def test_terminal_tcp_census_requires_only_the_exact_loopback_listener(self):
         prefix = b"  sl  local_address rem_address   st\n"
         loopback = int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder)

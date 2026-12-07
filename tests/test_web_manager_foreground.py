@@ -161,7 +161,7 @@ class ForegroundSettingsTests(unittest.TestCase):
                 self.subTest(enabled=enabled, workspace=workspace, sessions=sessions),
                 patch.object(foreground, "_WORKSPACE_TERMINAL_ENABLED", enabled),
                 patch.object(
-                    launch, "_review_first_terminal", return_value=False
+                    launch, "_first_terminal_decision", return_value=False
                 ) as review,
             ):
                 options = self.binding_options(launch)
@@ -172,15 +172,14 @@ class ForegroundSettingsTests(unittest.TestCase):
                 self.assertIsNone(launch.terminal_prepared)
                 self.assertIsNone(launch.pending_terminal_for_stop())
 
-    def test_workspace_terminal_review_and_creation_precede_any_pairing(self):
-        for answer, stopped, verified, creates, pairs in (
-            (b"CREATE TERMINAL\n", False, True, True, True),
-            (b"CREATE TERMINAL\r\n", False, False, True, False),
-            (b"\n", False, False, False, True),
-            (b"CREATE TERMINAL\nextra\n", False, False, False, True),
-            (b"CREATE TERMINAL\n", True, False, False, False),
+    def test_pre_spawn_terminal_decision_and_creation_precede_any_pairing(self):
+        for decision, verified, creates, pairs in (
+            (True, True, True, True),
+            (True, False, True, False),
+            (False, False, False, True),
+            (None, False, False, False),
         ):
-            with self.subTest(answer=answer, stopped=stopped, verified=verified):
+            with self.subTest(decision=decision, verified=verified):
                 resident = object.__new__(foreground.HeldResidentOwner)
                 launch = foreground._ForegroundLaunch(
                     resident,
@@ -199,24 +198,12 @@ class ForegroundSettingsTests(unittest.TestCase):
                 )
                 custody = Mock()
                 object.__setattr__(resident, "custody", custody)
-                object.__setattr__(
-                    resident,
-                    "_producer",
-                    SimpleNamespace(
-                        _path=object(),
-                        _baseline=object(),
-                        _proof=SimpleNamespace(data={"project": "/example/project"}),
-                    ),
-                )
-                current = True
                 events = []
 
-                def review(*, deadline, cancelled):
-                    nonlocal current
-                    self.assertFalse(cancelled())
-                    events.append("review")
-                    current = not stopped
-                    return answer
+                def reviewed(root):
+                    self.assertEqual(root, "ses_fixture")
+                    events.append("decision")
+                    return decision
 
                 def prepare(*args, deadline):
                     self.assertEqual(args, (launch, "ses_fixture"))
@@ -226,7 +213,7 @@ class ForegroundSettingsTests(unittest.TestCase):
                     events.append("prepare")
                     return binding if verified else None
 
-                terminal.line.side_effect = review
+                custody._first_terminal_decision.side_effect = reviewed
                 custody.prepare_first_terminal.side_effect = prepare
 
                 def reserve(*, _retain):
@@ -246,14 +233,6 @@ class ForegroundSettingsTests(unittest.TestCase):
                 with (
                     patch.object(foreground, "_WORKSPACE_TERMINAL_ENABLED", True),
                     patch.object(
-                        resident.__class__, "_control_withheld", return_value=True
-                    ),
-                    patch.object(
-                        foreground.workspace_control,
-                        "unchanged",
-                        side_effect=lambda *_: current,
-                    ),
-                    patch.object(
                         foreground.ports, "DualReservations", side_effect=reserve
                     ),
                     patch.object(
@@ -265,10 +244,10 @@ class ForegroundSettingsTests(unittest.TestCase):
                     self.assertIs(
                         launch._serve(terminal, "ses_fixture"),
                         foreground.Outcome.OWNER_LOST
-                        if stopped
+                        if decision is None
                         else foreground.Outcome.REFUSED,
                     )
-                expected = ["review"]
+                expected = ["decision"]
                 if creates:
                     expected.append("prepare")
                 if pairs:
@@ -283,8 +262,12 @@ class ForegroundSettingsTests(unittest.TestCase):
                 else:
                     transport.bind.assert_not_called()
                     state.take_invitation.assert_not_called()
-                self.assertIn(
-                    "Type CREATE TERMINAL", terminal.write.call_args_list[0].args[0]
+                terminal.line.assert_not_called()
+                self.assertFalse(
+                    any(
+                        "CREATE TERMINAL" in call.args[0]
+                        for call in terminal.write.call_args_list
+                    )
                 )
 
     def test_prepared_terminal_cannot_use_browser_only_shutdown(self):
@@ -538,7 +521,7 @@ class ForegroundSettingsTests(unittest.TestCase):
                     _TerminalPin(launch, "ses_fixture"), object()
                 )
                 with (
-                    patch.object(launch, "_review_first_terminal", return_value=True),
+                    patch.object(launch, "_first_terminal_decision", return_value=True),
                     patch.object(launch, "_arm_terminal"),
                 ):
                     self.assertIs(launch._serve(terminal, "ses_fixture"), outcome)

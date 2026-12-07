@@ -155,6 +155,8 @@ spawn grant: the host carrier and guest spawn-grant path still refuse it
 until the original guest's enforcement can be held through BIND. An
 explicit decline can continue without Terminal on the same prepared
 generation; losing the review or its binding does not take that route.
+The browser foreground consumes this original decision and does not ask
+again after native startup.
 
 The candidate pre-pair check brackets its empty-inventory reads with the
 same expected TCP listener. It requires the original guest's loopback-only
