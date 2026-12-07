@@ -1263,7 +1263,16 @@ def _stock_243_executable(binary, deadline):
                 raise Refusal("runtime-executable-unverified")
         except (OSError, RuntimeError):
             raise Refusal("runtime-executable-unverified") from None
-        yield f"/proc/{os.getpid()}/fd/{fd}"
+
+        def command():
+            try:
+                if stamp(os.fstat(fd)) == stamp(before):
+                    return f"/proc/{os.getpid()}/fd/{fd}"
+            except OSError:
+                pass
+            raise Refusal("runtime-executable-unverified")
+
+        yield command
 
 
 def _remote(argv):
@@ -1322,8 +1331,10 @@ def _remote(argv):
                 if arguments[:1] == ["/opt/oc-box/runtime/bin/opencode"]:
                     with _stock_243_executable(
                         arguments[0], time.monotonic() + 10
-                    ) as pinned:
-                        return subprocess.call([pinned, *arguments[1:]], env=os.environ)
+                    ) as command:
+                        return subprocess.call(
+                            [command(), *arguments[1:]], env=os.environ
+                        )
                 if arguments[:1] == ["python3"]:
                     arguments[0] = "/usr/bin/python3"
             return subprocess.call(arguments, env=os.environ)
@@ -1332,10 +1343,10 @@ def _remote(argv):
         with (
             _stock_243_executable(arguments[0], time.monotonic() + 10)
             if audited_startup
-            else contextlib.nullcontext(arguments[0])
-        ) as executable:
+            else contextlib.nullcontext(lambda: arguments[0])
+        ) as command:
             version = subprocess.run(
-                [executable, "--version"],
+                [command(), "--version"],
                 env=(
                     {**env, "XDG_DATA_HOME": str(root / "home")}
                     if audited_startup
@@ -1355,10 +1366,14 @@ def _remote(argv):
             exit_info = {}
             try:
                 with namespace["server"](
-                    executable,
+                    command(),
                     exit_info=exit_info,
                     **({"exact_history_source": True} if audited_startup else {}),
                 ) as request:
+                    if audited_startup and not os.path.samestat(
+                        os.stat(command()), os.stat(f"/proc/{request.child_pid}/exe")
+                    ):
+                        raise Refusal("runtime-executable-unverified")
                     print(json.dumps(request.endpoint), flush=True)
                     while request.alive():
                         if select.select([sys.stdin], [], [], 0.1)[0] and not os.read(

@@ -1461,24 +1461,26 @@ initialized databases, and verified native startup state.  Pending
 migrations, push records, an unsafe or missing epoch, an unknown
 canonical project directory, or a detected host service can prevent
 recovery.  These checks are snapshots of native state, not exclusive
-locks against other native host processes.  On the supported subagent
-profiles, job metadata is checked before source or destination native
-history processing: image/unknown jobs, unknown recovery forms, legacy
-background state and incompatible schemas refuse rather than starting
-managed job recovery.  Retained jobs, execution claims and queued input
-are not acknowledged, cleared or replayed.  The transition budget is 35
-seconds.  The snapshot budget is 180 seconds, except for automatic
-recovery on ordinary 2.4.x workspaces, which can take up to 600 seconds
-for large histories.  Each Reader export request, including its response
-transfer, has a separate 180-second cap.  Cleanup has its own budget.
-The container is stopped again before exit.  An unresolved host archive
-write blocks recovery before it stops or restarts the container for a
-snapshot.  This is **one automatic attempt only**, not a fast reader
-followed by a second, unrestricted manual sync.  If the reader refuses
-or cannot finish, oc-box does not perform ordinary manual preparation,
-restart native work or replay requests to try again.  Manual ‘oc-box
-sync’ guidance remains for incomplete or unsafe automatic recovery,
-after resolving its refusal.
+locks against other native host processes.  Archive operations use a
+fresh, verified private host server for each native command, including
+independent readback, against the normal host archive database.  On the
+supported subagent profiles, job metadata is checked before source or
+destination native history processing: image/unknown jobs, unknown
+recovery forms, legacy background state and incompatible schemas refuse
+rather than starting managed job recovery.  Retained jobs, execution
+claims and queued input are not acknowledged, cleared or replayed.  The
+transition budget is 35 seconds.  The snapshot budget is 180 seconds,
+except for automatic recovery on ordinary 2.4.x workspaces, which can
+take up to 600 seconds for large histories.  Each Reader export request,
+including its response transfer, has a separate 180-second cap.  Cleanup
+has its own budget.  The container is stopped again before exit.  An
+unresolved host archive write blocks recovery before it stops or
+restarts the container for a snapshot.  This is **one automatic attempt
+only**, not a fast reader followed by a second, unrestricted manual
+sync.  If the reader refuses or cannot finish, oc-box does not perform
+ordinary manual preparation, restart native work or replay requests to
+try again.  Manual ‘oc-box sync’ guidance remains for incomplete or
+unsafe automatic recovery, after resolving its refusal.
 
 The guarded post-stop copy reuses one private, pass-local Python export
 helper against the Reader's existing endpoint instead of starting a
@@ -6075,20 +6077,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5765
 Node: Commands11745
-Node: Options185691
-Node: Lifecycle and persistence257401
-Node: Distribution images259820
-Node: Sessions and recovery264897
-Node: Devices and host permissions271583
-Node: Resource reports273940
-Node: Configuration and environment276051
-Node: Files287432
-Node: Exit status298342
-Node: Examples299750
-Node: Troubleshooting301918
-Node: Installation and manuals314585
-Node: Authors and license324775
-Node: See also325382
+Node: Options185853
+Node: Lifecycle and persistence257563
+Node: Distribution images259982
+Node: Sessions and recovery265059
+Node: Devices and host permissions271745
+Node: Resource reports274102
+Node: Configuration and environment276213
+Node: Files287594
+Node: Exit status298504
+Node: Examples299912
+Node: Troubleshooting302080
+Node: Installation and manuals314747
+Node: Authors and license324937
+Node: See also325544
 
 End Tag Table
 

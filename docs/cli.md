@@ -1288,7 +1288,10 @@ matching verified executable on both sides, fully initialized databases, and
 verified native startup state. Pending migrations, push records, an unsafe or
 missing epoch, an unknown canonical project directory, or a detected host
 service can prevent recovery. These checks are snapshots of native state, not
-exclusive locks against other native host processes. On the supported subagent profiles, job metadata is checked before source
+exclusive locks against other native host processes. Archive operations use a
+fresh, verified private host server for each native command, including
+independent readback, against the normal host archive database.
+On the supported subagent profiles, job metadata is checked before source
 or destination native history processing: image/unknown jobs, unknown recovery
 forms, legacy background state and incompatible schemas refuse rather than
 starting managed job recovery. Retained jobs, execution claims and queued input

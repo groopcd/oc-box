@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 from oc_box import (
+    history_overlap_writer,
     lifecycle_output,
     oc_box as box,
     opencode_v2_io as v2,
@@ -55,6 +56,101 @@ class SessionSyncTests(unittest.TestCase):
 
     def result(self, value):
         return subprocess.CompletedProcess([], 0, json.dumps(value), "")
+
+    def test_audited_history_each_host_action_uses_a_fresh_pinned_service(self):
+        pinned = SimpleNamespace(command=lambda _box: "/proc/123/fd/9")
+        reader = SimpleNamespace(audited_host=pinned, remaining=lambda: 100)
+        env = {"XDG_DATA_HOME": "/example/data"}
+        active = []
+        retired = []
+
+        @contextlib.contextmanager
+        def lease(host, environment, cwd, *, gate, deadline):
+            self.assertIs(host, pinned)
+            self.assertEqual(environment, env)
+            self.assertEqual(cwd, self.path.parent / "controller")
+            self.assertIs(gate, box.history_recovery.admit)
+            self.assertLessEqual(deadline - box.time.monotonic(), 60)
+            self.assertEqual(active, [])
+            endpoint = {
+                "url": f"http://127.0.0.1:{12345 + len(retired)}",
+                "password": f"synthetic-token-{len(retired)}",
+            }
+            active.append(endpoint)
+            try:
+                yield endpoint
+            finally:
+                retired.append(active.pop())
+
+        def run(command, **options):
+            self.assertEqual(len(active), 1)
+            self.assertEqual(command[0], "/proc/123/fd/9")
+            self.assertEqual(command[-2:], ["--server", active[0]["url"]])
+            self.assertNotIn("--standalone", command)
+            self.assertNotIn(active[0]["password"], command)
+            self.assertEqual(
+                options["env"], {**env, "OPENCODE_PASSWORD": active[0]["password"]}
+            )
+            self.assertTrue(options["private"])
+            self.assertIs(options["stdin"], subprocess.DEVNULL)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        data = {**self.data, "opencode_version": "2.4.3"}
+        token = box.history_reader.CURRENT.set(reader)
+        try:
+            with (
+                patch.object(history_overlap_writer, "pinned_archive_service", lease),
+                patch.object(box, "private_host_env", return_value=env) as preflight,
+                patch.object(box, "run", side_effect=run),
+            ):
+                for arguments in (
+                    ("api", "get", "/api/session?parentID=ses_example&limit=1"),
+                    ("session", "delete", "ses_example"),
+                    ("import", str(self.root / "archive.json")),
+                    ("export", "ses_example"),
+                ):
+                    box._run_host_archive(self.path, data, *arguments)
+                self.assertEqual(preflight.call_count, 4)
+                self.assertEqual(len(retired), 4)
+                self.assertEqual(active, [])
+                with self.assertRaisesRegex(box.BoxError, "requires a bound"):
+                    box.host_command(data, "export", "ses_example")
+        finally:
+            box.history_reader.CURRENT.reset(token)
+
+    def test_audited_destination_refusal_precedes_private_archive_replacement(self):
+        reader = SimpleNamespace(audited_host=object())
+        token = box.history_reader.CURRENT.set(reader)
+        try:
+            with (
+                patch.object(
+                    box.history_reader,
+                    "export_pass",
+                    return_value=contextlib.nullcontext(),
+                ),
+                patch.object(
+                    box, "refresh_sessions", return_value={"sessions": ["ses_example"]}
+                ),
+                patch.object(
+                    box,
+                    "export_container_session",
+                    return_value={
+                        "info": self.session("ses_example"),
+                        "messages": [],
+                    },
+                ),
+                patch.object(
+                    box,
+                    "private_host_env",
+                    side_effect=box.BoxError("destination refused"),
+                ),
+                self.assertRaisesRegex(box.BoxError, "destination refused"),
+            ):
+                box.sync_sessions(self.path, self.data, announce=False)
+            self.assertEqual(list((self.path.parent / "history").iterdir()), [])
+            self.assertFalse(box.session_file(self.path).exists())
+        finally:
+            box.history_reader.CURRENT.reset(token)
 
     def test_archive_checksum_preserves_json_bytes_and_rejects_an_unsafe_copy(self):
         private = self.root / "archive.json"

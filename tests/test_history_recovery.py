@@ -859,7 +859,7 @@ for line in sys.stdin:
                     ):
                         raise box.BoxError("private-recovery-cleanup")
 
-                def stop(data):
+                def mark_final_stop(data):
                     self.assertEqual(
                         data["container"],
                         self.data["container"] if late else self.ident,
@@ -869,9 +869,21 @@ for line in sys.stdin:
                     if not verbose:
                         self.assertEqual(stderr.getvalue(), "")
                     self.record("final stop")
+
+                def stop(data):
+                    self.assertFalse(audited)
+                    mark_final_stop(data)
                     if case == "final-cleanup":
                         raise box.BoxError("private-final-cleanup")
                     self.running = False
+
+                def finish_bound_stop(stop, runtime, path, data):
+                    self.assertTrue(audited)
+                    self.assertTrue(stop.stopped)
+                    self.assertEqual(stop.source.engine_env, box.maintenance_host_env())
+                    original_finish(stop, runtime, path, data)
+                    self.assertEqual(self.calls[-1], "inspect-stopped")
+                    mark_final_stop(data)
 
                 def record(event, **details):
                     if event == "history.result":
@@ -881,6 +893,7 @@ for line in sys.stdin:
                 self.inject = inject
                 stdout, stderr = io.StringIO(), io.StringIO()
                 original_export = box.export_container_session
+                original_finish = recovery.FinalStop.finish
                 audited = source_disconnected and release == "2.4.3"
                 host_binary = SimpleNamespace(
                     digest=recovery.history_reader._DISCONNECT_READER_243_DIGEST
@@ -947,6 +960,7 @@ for line in sys.stdin:
                     patch.object(box, "exec_command", return_value=["fixture-export"]),
                     patch.object(box, "run", side_effect=run),
                     patch.object(box, "stop_container", side_effect=stop),
+                    patch.object(recovery.FinalStop, "finish", new=finish_bound_stop),
                 )
                 with contextlib.ExitStack() as stack:
                     for boundary in boundaries:
@@ -1247,6 +1261,37 @@ for line in sys.stdin:
         self.assertIn("cleanup could not be verified", self.output.getvalue())
         self.assertNotIn("oc-box sync", self.output.getvalue())
         self.assertNotIn("private-sentinel", self.output.getvalue())
+
+    def test_bound_final_stop_never_adopts_ambient_engine_or_accepts_absence(self):
+        engine = {"PATH": "/usr/bin", "XDG_RUNTIME_DIR": "/example/runtime"}
+        final = recovery.FinalStop(
+            source=recovery.replace(self.source, engine_env=engine), stopped=True
+        )
+        args = ["podman", "--remote=false", "container", "inspect", self.ident]
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                self.running = False
+
+                def run(command, **options):
+                    self.assertEqual(command, args)
+                    self.assertIs(options["env"], engine)
+                    rows = [] if missing else self.resource_response(command[2:])
+                    return subprocess.CompletedProcess(command, 0, json.dumps(rows), "")
+
+                outcome = (
+                    self.assertRaisesRegex(recovery.RecoveryError, "invalid-container")
+                    if missing
+                    else contextlib.nullcontext()
+                )
+                with (
+                    recovery.budget(recovery.CLEANUP_BUDGET),
+                    patch.object(box, "run", side_effect=run) as native,
+                    patch.object(box, "stop_container") as ambient_stop,
+                    outcome,
+                ):
+                    final.finish(box, self.path, self.data)
+                ambient_stop.assert_not_called()
+                native.assert_called_once()
 
     def test_missing_transition_fence_prevents_start(self):
         with patch.object(

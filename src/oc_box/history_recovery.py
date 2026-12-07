@@ -424,6 +424,24 @@ class Source:
     engine_env: dict | None = None
 
 
+@dataclass
+class FinalStop:
+    """Carry the exact recovery engine through the launcher's final check."""
+
+    source: Source | None = None
+    stopped: bool = False
+
+    def finish(self, box, path, data):
+        if self.source is None:
+            box.stop_container(data)
+            return
+        info = _inspect(
+            box, path, data, self.source, running=False if self.stopped else None
+        )
+        if info["State"]["Running"]:
+            _stop(box, path, data, self.source)
+
+
 def _signature(box, data, info, *, attach_only=False, migration_source=False):
     """Validate the passive entrypoint and bind/volume signature without I/O."""
     if not isinstance(info, dict):
@@ -742,6 +760,8 @@ def _inspect(box, path, data, source, *, running):
         or passive_workspace_mounts(box, data, info) != source.mount_signature
     ):
         raise RecoveryError("container-changed")
+    if running is None:
+        running = not verified_container_state(info, running=False)
     if not verified_container_state(info, running=running):
         raise RecoveryError("unexpected-container-state")
     if source.strict_resources and (
@@ -837,7 +857,14 @@ def stopped_source(box, path, data, version, *, guarded=None):
 
 
 def recover(
-    box, path, data, source, *, already_stopped=False, audited_disconnect=False
+    box,
+    path,
+    data,
+    source,
+    *,
+    already_stopped=False,
+    audited_disconnect=False,
+    final_stop=None,
 ):
     """Return whether checked persisted history and recovery cleanup completed.
 
@@ -847,11 +874,20 @@ def recover(
     """
     with contextlib.ExitStack() as runtime:
         return _recover(
-            box, path, data, source, runtime, already_stopped, audited_disconnect
+            box,
+            path,
+            data,
+            source,
+            runtime,
+            already_stopped,
+            audited_disconnect,
+            final_stop,
         )
 
 
-def _recover(box, path, data, source, runtime, already_stopped, audited_disconnect):
+def _recover(
+    box, path, data, source, runtime, already_stopped, audited_disconnect, final_stop
+):
     category, saved, transitioned = "unavailable", False, False
     compatibility_reason = None
     transition_verified = False
@@ -916,6 +952,8 @@ def _recover(box, path, data, source, runtime, already_stopped, audited_disconne
                 except (box.BoxError, OSError, ValueError, KeyError, TypeError):
                     raise RecoveryError("engine-unverified") from None
             source = replace(source, strict_resources=True, engine_env=engine_env)
+            if final_stop is not None:
+                final_stop.source = source
             with budget(TRANSITION_BUDGET), commands(path, source):
                 history_reader.assert_host_safe(
                     box,
@@ -957,6 +995,8 @@ def _recover(box, path, data, source, runtime, already_stopped, audited_disconne
                 )
             if not already_stopped:
                 _stop(box, path, data, source)
+                if final_stop is not None:
+                    final_stop.stopped = True
                 if report is not None:
                     report.interrupted = True
             # A failed/timed-out start has an indeterminate engine outcome. Fence
@@ -965,6 +1005,8 @@ def _recover(box, path, data, source, runtime, already_stopped, audited_disconne
             if not workspace_control.mark_uncertain_if_current(path, source.stop_token):
                 raise RecoveryError("stop-requested")
             transitioned = True
+            if final_stop is not None:
+                final_stop.stopped = False
             _source_command(box, source, ["start", source.container_id])
             _inspect(box, path, data, source, running=True)
             workspace_control.finish_transition(path)
@@ -1048,6 +1090,8 @@ def _recover(box, path, data, source, runtime, already_stopped, audited_disconne
             try:
                 with budget(CLEANUP_BUDGET):
                     _stop(box, path, data, source)
+                if final_stop is not None:
+                    final_stop.stopped = True
             except (box.BoxError, OSError, ValueError, subprocess.SubprocessError):
                 saved, category = False, "cleanup-unverified"
                 if report is not None:

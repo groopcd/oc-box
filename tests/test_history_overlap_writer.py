@@ -15,10 +15,12 @@ from unittest.mock import Mock, patch
 
 from oc_box import history_overlap_archive as archive
 from oc_box import history_overlap_writer as writer
+from oc_box import history_reader
 from oc_box.runtime_safeguard import HostBinary
 
 
 VERSION = "2.4.1"
+ARCHIVE_VERSION = "2.4.3"
 TARGET = "ses_writer_synthetic"
 SECRET = "synthetic-transcript-not-for-diagnostics"
 
@@ -135,7 +137,7 @@ class EnvironmentTests(unittest.TestCase):
                     )
 
 
-class OperationTests(unittest.TestCase):
+class _OperationFixture(unittest.TestCase):
     def enter(self, manager):
         return self.stack.enter_context(manager)
 
@@ -175,6 +177,8 @@ class OperationTests(unittest.TestCase):
             "messages": [{"id": "msg_once", "type": "user", "text": SECRET}],
         }
 
+
+class OperationTests(_OperationFixture):
     def create(self, *, target=TARGET, gate=contextlib.nullcontext, raw=None):
         with archive.sealed_candidate(
             [json.dumps(self.archive).encode() if raw is None else raw]
@@ -519,6 +523,157 @@ class OperationTests(unittest.TestCase):
             self.readback()
         self.assertTrue(interrupted.exception.history_destination_cleanup_failed)
         self.assertFalse(interrupted.exception.history_create_attempted)
+
+
+class PinnedArchiveServiceTests(_OperationFixture):
+    def setUp(self):
+        verify_ready = writer._ready
+        super().setUp()
+        self.ready.side_effect = verify_ready
+        self.env = history_reader.fence_environment(self.env, version=ARCHIVE_VERSION)
+        self.host = HostBinary(10, (), history_reader._DISCONNECT_READER_243_DIGEST)
+        self.child.process = Mock(pid=4321)
+        self.child.own_socket.return_value = b"12345"
+        self.exchange.port = self.child.port.return_value
+        self.identity = {
+            "version": ARCHIVE_VERSION,
+            "pid": self.child.process.pid,
+            "hostname": socket.gethostname(),
+            "urls": ["http://127.0.0.1:1234"],
+            "paths": {"tmp": self.env["TMPDIR"] + "/opencode"},
+            "capabilities": {"persistentPty": True},
+        }
+        self.exchange.get.side_effect = self.reply
+        self.enter(patch.object(history_reader, "_check_system_config"))
+        popen = self.enter(
+            patch.object(subprocess, "Popen", side_effect=AssertionError("real launch"))
+        )
+        self.addCleanup(popen.assert_not_called)
+        self.addCleanup(self.exchange.send.assert_not_called)
+
+    def reply(self, path, *, authenticated=True):
+        if path == "/api/info":
+            if authenticated:
+                return 200, {}, self.identity
+            return self.exchange.get.return_value
+        self.assertTrue(authenticated)
+        self.assertEqual(path, "/api/experimental/migration/v1")
+        return 200, {}, {"status": "completed"}
+
+    def lease(self, *, host=None, env=None, gate=contextlib.nullcontext):
+        return writer.pinned_archive_service(
+            self.host if host is None else host,
+            self.env if env is None else env,
+            self.cwd,
+            gate=gate,
+            deadline=deadline(),
+        )
+
+    def test_yields_only_the_verified_endpoint_and_rechecks_before_retiring(self):
+        gate = Mock(side_effect=contextlib.nullcontext)
+        with self.lease(gate=gate) as connection:
+            self.assertEqual(set(connection), {"url", "password"})
+            self.assertEqual(connection["url"], "http://127.0.0.1:1234")
+            host, child_env, cwd, *_ = self.child.start.call_args.args
+            self.assertIs(host, self.host)
+            self.assertEqual(cwd, str(self.cwd))
+            self.assertEqual(
+                child_env, {**self.env, "OPENCODE_PASSWORD": connection["password"]}
+            )
+            self.ready.assert_called_once()
+            self.child.retire.assert_not_called()
+        gate.assert_called_once_with()
+        self.child.start.assert_called_once()
+        self.assertEqual(self.ready.call_count, 2)
+        self.child.retire.assert_called_once_with()
+
+    def test_refuses_unowned_or_changed_listener_before_connecting(self):
+        for startup in (True, False):
+            with self.subTest(startup=startup):
+                self.child.reset_mock()
+                self.stream.reset_mock()
+                self.child.own_socket.return_value = b"12345"
+                self.child.own_socket.side_effect = (
+                    writer.WriterRefusal("identity") if startup else None
+                )
+                with self.assertRaises(writer.WriterRefusal) as failure:
+                    with self.lease():
+                        if startup:
+                            self.fail("yielded without owning the listener")
+                        self.child.own_socket.return_value = b"54321"
+                self.assertEqual(failure.exception.category, "identity")
+                self.assertEqual(self.stream.connect.call_count, 0 if startup else 1)
+                self.child.start.assert_called_once()
+                self.child.retire.assert_called_once_with()
+
+    def test_refuses_wrong_native_pid_before_or_after_the_action(self):
+        for startup in (True, False):
+            with self.subTest(startup=startup):
+                self.child.reset_mock()
+                self.identity["pid"] = 9999 if startup else self.child.process.pid
+                with self.assertRaises(writer.WriterRefusal) as failure:
+                    with self.lease():
+                        if startup:
+                            self.fail("yielded with the wrong native PID")
+                        self.identity["pid"] = 9999
+                self.assertEqual(failure.exception.category, "identity")
+                self.assertFalse(failure.exception.history_destination_cleanup_failed)
+                self.child.start.assert_called_once()
+                self.child.retire.assert_called_once_with()
+
+    def test_refuses_replaced_controller_before_reconnecting(self):
+        with self.assertRaises(writer.WriterRefusal) as failure:
+            with self.lease():
+                self.cwd.rename(self.root / "previous-controller")
+                self.cwd.mkdir(mode=0o700)
+        self.assertEqual(failure.exception.category, "identity")
+        self.stream.connect.assert_called_once_with(("127.0.0.1", 1234))
+        self.child.retire.assert_called_once_with()
+
+    def test_retirement_refusal_cannot_be_waived_by_a_completed_action(self):
+        self.child.retire.return_value = False
+        for cleanup_error in (None, OSError(SECRET)):
+            with self.subTest(cleanup_error=type(cleanup_error)):
+                self.child.retire.reset_mock()
+                self.child.retire.side_effect = cleanup_error
+                with self.assertRaises(writer.WriterRefusal) as failure:
+                    with self.lease():
+                        pass
+                self.assertEqual(failure.exception.category, "cleanup")
+                self.assertTrue(failure.exception.history_destination_cleanup_failed)
+                self.assertNotIn(SECRET, str(failure.exception))
+                self.child.retire.assert_called_once_with()
+
+    def test_preserves_original_action_error_when_retirement_raises(self):
+        for cleanup_error in (None, OSError(SECRET)):
+            with self.subTest(cleanup_error=type(cleanup_error)):
+                self.child.retire.reset_mock()
+                self.child.retire.side_effect = cleanup_error
+                original = RuntimeError("synthetic external command failure")
+                with self.assertRaises(RuntimeError) as failure:
+                    with self.lease():
+                        raise original
+                self.assertIs(failure.exception, original)
+                self.assertIs(
+                    getattr(original, "history_destination_cleanup_failed", False),
+                    cleanup_error is not None,
+                )
+                self.child.retire.assert_called_once_with()
+
+    def test_refusal_does_not_start_an_alternate_child(self):
+        for options, category in (
+            ({"host": HostBinary(10, (), writer._STOCK[VERSION])}, "unsupported"),
+            ({"env": {**self.env, "OPENCODE_PASSWORD": SECRET}}, "binding"),
+            ({"gate": Mock(side_effect=ValueError(SECRET))}, "admission"),
+        ):
+            with self.subTest(category=category):
+                with self.assertRaises(writer.WriterRefusal) as failure:
+                    with self.lease(**options):
+                        self.fail("yielded after a refusal")
+                self.assertEqual(failure.exception.category, category)
+                self.assertNotIn(SECRET, str(failure.exception))
+        self.child.start.assert_not_called()
+        self.stream.connect.assert_not_called()
 
 
 class ChildRetirementTests(unittest.TestCase):

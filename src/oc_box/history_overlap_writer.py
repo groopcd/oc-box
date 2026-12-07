@@ -1,4 +1,4 @@
-"""One create or readback request per admitted, direct host native child.
+"""One host archive operation per admitted, direct native child.
 
 The caller owns the destination lock, durable attempt, native database/path
 preflight and independent readback. This is not a shared service client or a
@@ -86,7 +86,7 @@ class WriterRefusal(ValueError):
         cleanup=False,
     ):
         assert category in _CATEGORIES
-        assert operation in ("create", "readback")
+        assert operation in ("create", "readback", "archive service")
         super().__init__(f"Host history {operation} refused ({category}).")
         self.category = category
         self.history_create_attempted = attempted
@@ -400,7 +400,7 @@ class _Child:
         return port
 
     def own_socket(self, port, peer_port, deadline):
-        """Bind the listener/accepted peer to this child, not just its TCP port."""
+        """Return the inode of the exact listener or accepted peer owned by the child."""
         proc = f"/proc/{self.process.pid}"
         local = f"0100007F:{port:04X}".encode()
         peer = f"0100007F:{peer_port:04X}".encode() if peer_port else b"00000000:0000"
@@ -428,7 +428,7 @@ class _Child:
                     break
                 try:
                     if os.readlink(entry.path) == target and self._alive():
-                        return
+                        return matches[0]
                 except FileNotFoundError:
                     continue
         raise WriterRefusal("identity")
@@ -580,6 +580,32 @@ def _ready(exchange, child, version, tmpdir):
         raise WriterRefusal("readiness")
 
 
+def _authenticated_peer(stream, child, port, password, deadline):
+    stream.settimeout(_remaining(deadline))
+    stream.connect(("127.0.0.1", port))
+    exchange = _Exchange(stream, port, password, deadline)
+    code, headers, denied = exchange.get(_SERVER_INFO, authenticated=False)
+    if (
+        code != 401
+        or headers.get(b"www-authenticate") != b'Basic realm="Secure Area"'
+        or denied != {"_tag": "UnauthorizedError", "message": "Authentication required"}
+    ):
+        raise WriterRefusal("identity")
+    peer = stream.getsockname()[1]
+    child.own_socket(port, peer, deadline)
+    return exchange, peer
+
+
+def _can_pin_child():
+    return (
+        signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+        and hasattr(os, "P_PIDFD")
+        and hasattr(os, "pidfd_open")
+        and hasattr(signal, "pidfd_send_signal")
+        and threading.current_thread() is threading.main_thread()
+    )
+
+
 def supports(host, version):
     """Eligibility only; this does not prove a destination or admit an operation."""
     return (
@@ -587,12 +613,138 @@ def supports(host, version):
         and type(version) is str
         and version in _STOCK
         and host.digest == _STOCK[version]
-        and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
-        and hasattr(os, "P_PIDFD")
-        and hasattr(os, "pidfd_open")
-        and hasattr(signal, "pidfd_send_signal")
-        and threading.current_thread() is threading.main_thread()
+        and _can_pin_child()
     )
+
+
+@contextlib.contextmanager
+def pinned_archive_service(host, env, cwd, *, gate, deadline):
+    """Lease the audited 2.4.3 archive service for one external native CLI action.
+
+    The caller owns the verified ordinary archive store, the controller
+    directory, and a separately admitted, bounded CLI invocation with explicit
+    ``--server``. Cleanup has its own budget.
+    """
+    version = "2.4.3"
+    operation = "archive service"
+    if (
+        type(host) is not runtime_safeguard.HostBinary
+        or host.digest != history_reader._DISCONNECT_READER_243_DIGEST
+        or not _can_pin_child()
+    ):
+        raise WriterRefusal("unsupported", operation=operation)
+    if (
+        type(env) is not dict
+        or type(deadline) not in (int, float)
+        or not math.isfinite(deadline)
+        or not callable(gate)
+    ):
+        raise WriterRefusal("binding", operation=operation)
+    deadline = min(deadline, time.monotonic() + 60)
+    child = _Child()
+    category = "binding"
+    failure = action_failure = None
+    clean = False
+    try:
+        _remaining(deadline)
+        env = env.copy()
+        if env != history_reader.fence_environment(env, version=version):
+            raise WriterRefusal("binding")
+        tmpdir = _absolute(env.get("TMPDIR") or "/tmp")
+        cwd = _absolute(cwd)
+        if os.path.basename(cwd) != "controller":
+            raise WriterRefusal("binding")
+        password = secrets.token_urlsafe(32)
+        with history_reader._native_directory(cwd, deadline, "database-unsafe") as fd:
+            if fd is None:
+                raise WriterRefusal("binding")
+            directory_info = os.fstat(fd)
+            if directory_info.st_mode & 0o077:
+                raise WriterRefusal("binding")
+            directory = _same_dir(directory_info)
+
+            def verify(listener=None):
+                with history_reader._native_directory(
+                    cwd, deadline, "database-unsafe"
+                ) as current:
+                    if current is None or _same_dir(os.fstat(current)) != directory:
+                        raise WriterRefusal("identity")
+                child.check(host, cwd, fd)
+                inode = child.own_socket(port, None, deadline)
+                if listener is not None and inode != listener:
+                    raise WriterRefusal("identity")
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as stream:
+                    exchange, peer = _authenticated_peer(
+                        stream, child, port, password, deadline
+                    )
+                    _ready(exchange, child, version, tmpdir)
+                    child.own_socket(port, peer, deadline)
+                child.check(host, cwd, fd)
+                if (
+                    _same_dir(os.fstat(fd)) != directory
+                    or child.own_socket(port, None, deadline) != inode
+                ):
+                    raise WriterRefusal("identity")
+                _remaining(deadline)
+                return inode
+
+            category = "admission"
+            started = False
+            with _defer_sigint() as pending:
+                try:
+                    with gate():
+                        history_reader._check_system_config()
+                        child.start(
+                            host,
+                            {**env, "OPENCODE_PASSWORD": password},
+                            cwd,
+                            fd,
+                            deadline,
+                        )
+                        started = True
+                finally:
+                    pending()
+            if not started:
+                raise WriterRefusal("admission")
+            category = "readiness"
+            port = child.port(deadline)
+            listener = verify()
+            try:
+                yield {"url": f"http://127.0.0.1:{port}", "password": password}
+            except Exception as exc:
+                action_failure = exc
+            category = "identity"
+            verify(listener)
+    except BaseException as exc:
+        failure = exc
+    finally:
+        try:
+            with _defer_sigint() as pending:
+                clean = child.retire()
+            pending()
+        except Exception:
+            clean = False
+        except BaseException as exc:
+            failure = exc
+    if failure is not None and not isinstance(failure, Exception):
+        action_failure = failure
+    if action_failure is not None:
+        if not clean:
+            action_failure.history_destination_cleanup_failed = True
+        raise action_failure
+    if failure is not None or not clean:
+        if isinstance(failure, WriterRefusal):
+            category = failure.category
+        elif (
+            isinstance(failure, history_reader.Refusal)
+            and failure.category == "deadline"
+        ):
+            category = "deadline"
+        raise WriterRefusal(
+            category if failure is not None else "cleanup",
+            operation=operation,
+            cleanup=not clean,
+        ) from None
 
 
 def _readback_projection(code, envelope, target):
@@ -699,22 +851,9 @@ def _native_once(
             child.check(host, cwd, fd)
             child.own_socket(port, None, deadline)
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as stream:
-                stream.settimeout(_remaining(deadline))
-                stream.connect(("127.0.0.1", port))
-                exchange = _Exchange(stream, port, password, deadline)
-                code, headers, denied = exchange.get(_SERVER_INFO, authenticated=False)
-                if (
-                    code != 401
-                    or headers.get(b"www-authenticate") != b'Basic realm="Secure Area"'
-                    or denied
-                    != {
-                        "_tag": "UnauthorizedError",
-                        "message": "Authentication required",
-                    }
-                ):
-                    raise WriterRefusal("identity")
-                peer = stream.getsockname()[1]
-                child.own_socket(port, peer, deadline)
+                exchange, peer = _authenticated_peer(
+                    stream, child, port, password, deadline
+                )
                 _ready(exchange, child, version, env["TMPDIR"])
                 category = "admission"
                 dispatched = False

@@ -2233,11 +2233,11 @@ def host_command(data, *arguments):
     guarded = runtime_safeguard.current()
     if guarded is not None and release != guarded.record.version:
         raise BoxError("Host OpenCode release does not match the guarded workspace.")
-    audited_host = getattr(history_reader.current(), "audited_host", None)
-    host = guarded.host if guarded is not None else audited_host
+    if getattr(history_reader.current(), "audited_host", None) is not None:
+        raise BoxError("Audited host history requires a bound native service.")
     return opencode_compat.command(
         release,
-        host.command(sys.modules[__name__]) if host is not None else "opencode",
+        guarded.host.command(sys.modules[__name__]) if guarded else "opencode",
         arguments,
     )
 
@@ -4073,15 +4073,75 @@ def archive_session(export, data, *, copy_payload=True):
     return result
 
 
+def _run_host_archive(path, data, *arguments, **options):
+    reader = history_reader.current()
+    host = getattr(reader, "audited_host", None)
+    env = private_host_env(path, data)
+    cwd = path.parent / "controller"
+    if host is None:
+        return run(
+            host_command(data, *arguments),
+            env=env,
+            cwd=cwd,
+            capture=True,
+            timeout=60,
+            **options,
+        )
+
+    if __package__:
+        from . import history_overlap_writer
+    else:
+        import history_overlap_writer
+
+    # Start a fresh direct server for every action, including readback. Native
+    # --standalone reopens process.execPath and would lose the pinned ELF.
+    deadline = time.monotonic() + min(60, reader.remaining())
+    try:
+        with history_overlap_writer.pinned_archive_service(
+            host,
+            env,
+            cwd,
+            gate=history_recovery.admit,
+            deadline=deadline,
+        ) as endpoint:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise history_recovery.RecoveryError("deadline")
+            result = run(
+                opencode_compat.command(
+                    data["opencode_version"],
+                    host.command(sys.modules[__name__]),
+                    arguments,
+                    server=endpoint["url"],
+                ),
+                env={**env, "OPENCODE_PASSWORD": endpoint["password"]},
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                capture=True,
+                timeout=timeout,
+                **{**options, "private": True},
+            )
+            if result.returncode != 0:
+                raise BoxError("The pinned native host history operation failed.")
+            return result
+    except history_overlap_writer.WriterRefusal as error:
+        if (
+            error.category == "deadline"
+            and not error.history_destination_cleanup_failed
+        ):
+            raise history_recovery.RecoveryError("deadline") from None
+        raise
+
+
 def guard_host_archive_children(path, data, ident):
     """Native delete is recursive, even across children not owned by oc-box."""
-    result = run(
-        host_command(data, "api", "get", "/api/session?parentID=" + ident + "&limit=1"),
-        env=private_host_env(path, data),
-        cwd=path.parent / "controller",
-        capture=True,
+    result = _run_host_archive(
+        path,
+        data,
+        "api",
+        "get",
+        "/api/session?parentID=" + ident + "&limit=1",
         private=True,
-        timeout=60,
     )
     response = json.loads(result.stdout)
     if (
@@ -4101,13 +4161,13 @@ def guard_host_archive_children(path, data, ident):
 def verify_host_archive(path, data, archived):
     """A successful native CLI import may be a conflict/no-op, not an update."""
     ident = archived["info"]["id"]
-    result = run(
-        host_command(data, "--pure", "export", ident),
-        env=private_host_env(path, data),
-        cwd=path.parent / "controller",
-        capture=True,
+    result = _run_host_archive(
+        path,
+        data,
+        "--pure",
+        "export",
+        ident,
         private=True,
-        timeout=60,
     )
     if _GUARDED_PURGE_HISTORY.get() is None:
         _verify_host_projection(path, archived, json.loads(result.stdout))
@@ -4361,9 +4421,11 @@ def _archive_matches_checkpoint(path, checkpoint, size):
 _HISTORY_ARCHIVE_BUFFER = 4 * 1024 * 1024
 
 
-def _write_history_archive(path, archived, checkpoint, *, before_replace=None):
+def _write_history_archive(
+    path, archived, checkpoint, *, before_replace=None, publish_gate=None
+):
     """Return the digest without replacing a verified unchanged private copy."""
-    if not isinstance(checkpoint, str):
+    if not isinstance(checkpoint, str) and publish_gate is None:
         return atomic_json(path, archived, checksum=True)
     digest, size, buffered = hashlib.sha256(), 0, []
     for chunk in _json_byte_chunks(archived):
@@ -4379,12 +4441,12 @@ def _write_history_archive(path, archived, checkpoint, *, before_replace=None):
         return verified
     if before_replace is not None:
         before_replace()
-    if buffered is None:
+    if buffered is None and publish_gate is None:
         # Bound extra memory even for very large transcripts. Only a changed
         # or damaged oversized archive needs the second encoder pass.
         return atomic_json(path, archived, checksum=True)
-    with _atomic_json_file(path, binary=True) as stream:
-        stream.writelines(buffered)
+    with _atomic_json_file(path, binary=True, publish_gate=publish_gate) as stream:
+        stream.writelines(_json_byte_chunks(archived) if buffered is None else buffered)
     return verified
 
 
@@ -4603,6 +4665,14 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         ):
             raise history_overlap_order.OverlapRefusal("unverified-private-destination")
     pending = []
+    audited = getattr(history_reader.current(), "audited_host", None) is not None
+
+    @contextlib.contextmanager
+    def publish_archive():
+        private_host_env(path, data)
+        with history_recovery.admit():
+            yield
+
     pending_reasons = (
         {}
         if detailed
@@ -4724,6 +4794,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
                     )
                 }
                 if guarded_purge is not None and checkpoint is not None
+                else {"publish_gate": publish_archive}
+                if audited
                 else {}
             ),
         )
@@ -4748,23 +4820,22 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
                 guard_host_archive_children(path, data, archived["info"]["id"])
             # Mainline import appends new messages but does not update existing
             # parts or metadata. Replace only this namespaced archive copy.
-            run(
-                host_command(
-                    data, "--pure", "session", "delete", archived["info"]["id"]
-                ),
-                env=private_host_env(path, data),
-                cwd=path.parent / "controller",
-                capture=True,
+            _run_host_archive(
+                path,
+                data,
+                "--pure",
+                "session",
+                "delete",
+                archived["info"]["id"],
                 check=False,
-                timeout=60,
                 **({"private": True} if guarded_purge is not None else {}),
             )
-        run(
-            host_command(data, "--pure", "import", str(target)),
-            env=private_host_env(path, data),
-            cwd=path.parent / "controller",
-            capture=True,
-            timeout=60,
+        _run_host_archive(
+            path,
+            data,
+            "--pure",
+            "import",
+            str(target),
             **({"private": True} if guarded_purge is not None else {}),
         )
         if opencode_compat.native(archived):
@@ -4775,7 +4846,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             report.phase = "verified checkpoint write"
         state["synced"][ident] = digest
         state.setdefault("host_sessions", {})[ident] = archived["info"]["id"]
-        atomic_json(session_file(path), state)
+        with history_recovery.admit() if audited else contextlib.nullcontext():
+            atomic_json(session_file(path), state)
         if guarded_purge is not None:
             guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
         counts["updated"] += 1
@@ -5499,6 +5571,7 @@ def launch_environment(
     manual_closing_source = client_returned = owner_closed = False
     error, owner, pressure_monitor = None, None, None
     stop_token, source, cleanup_data = None, None, data
+    recovery_stop = None
     control_refusal = "control-unavailable"
     if guarded:
         stop_token = guarded.stop_token
@@ -5725,6 +5798,8 @@ def launch_environment(
         ):
             cleanup_data = {**data, "container": source.container_id}
             report.recovery_attempted = True
+            if getattr(failure, "history_audited_disconnect", False):
+                recovery_stop = history_recovery.FinalStop()
             recovered = (
                 history_recovery.recover(
                     sys.modules[__name__],
@@ -5732,8 +5807,8 @@ def launch_environment(
                     data,
                     source,
                     **(
-                        {"audited_disconnect": True}
-                        if getattr(failure, "history_audited_disconnect", False)
+                        {"audited_disconnect": True, "final_stop": recovery_stop}
+                        if recovery_stop is not None
                         else {}
                     ),
                 )
@@ -5872,7 +5947,12 @@ def launch_environment(
                         loading_stage("Stopping container", stage="shutdown"),
                         history_recovery.budget(history_recovery.CLEANUP_BUDGET),
                     ):
-                        stop_container(cleanup_data)
+                        if recovery_stop is None:
+                            stop_container(cleanup_data)
+                        else:
+                            recovery_stop.finish(
+                                sys.modules[__name__], path, cleanup_data
+                            )
                 except BaseException as exc:
                     # A saved snapshot is not a clean launch outcome unless the
                     # final stop also completes. Do not mask an existing exception.
