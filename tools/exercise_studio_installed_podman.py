@@ -1931,7 +1931,9 @@ class InstalledSendCase:
 
 
 @contextmanager
-def prepare_installed_send_case(handoff, browser, *, artifacts, deadline):
+def prepare_installed_send_case(
+    handoff, browser, *, artifacts, deadline, expected_store_sha256=None
+):
     """Prepare and hold the original stock store and its installed Send case."""
     require(
         handoff is not None
@@ -1942,6 +1944,11 @@ def prepare_installed_send_case(handoff, browser, *, artifacts, deadline):
         and os.getppid() == handoff.parent
     )
     _require_installed_send_driver(handoff, browser)
+    if _admitted_browser_primary is not None:
+        require(
+            type(expected_store_sha256) is str
+            and handoff.runner._SHA.fullmatch(expected_store_sha256)
+        )
     (loader,) = sys.meta_path
     require(type(loader) is _FixtureImports and loader.handoff is handoff)
     fixture = loader.load(_FOREGROUND_CASE)
@@ -1965,7 +1972,11 @@ def prepare_installed_send_case(handoff, browser, *, artifacts, deadline):
         os.environ.clear()
         os.environ.update(environment)
         with setup.prepare_send_workspace(
-            handoff, browser, disk_mount=disk_mount, deadline=deadline
+            handoff,
+            browser,
+            disk_mount=disk_mount,
+            deadline=deadline,
+            expected_store_sha256=expected_store_sha256,
         ) as original:
             require(original.root == fixture.ROOT)
             original.require_initial(deadline=deadline)
@@ -3341,7 +3352,11 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
         _admitted_browser_primary = (handoff, name)
         try:
             with prepare_installed_send_case(
-                handoff, name, artifacts=artifacts, deadline=deadline
+                handoff,
+                name,
+                artifacts=artifacts,
+                deadline=deadline,
+                expected_store_sha256=context.store_sha256,
             ) as (original, case):
                 require(original.store.store_sha256 == context.store_sha256)
                 try:

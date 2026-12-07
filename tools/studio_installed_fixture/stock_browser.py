@@ -366,7 +366,7 @@ class StockBrowser:
         _require(monotonic() < deadline, category)
         self._close_deadline = deadline
 
-    def observe_exit(self, *, deadline):
+    def observe_exit(self, *, deadline, cleanup_only=False):
         """Observe and reap by pidfd, with no signals or numeric-PID fallback.
 
         Timeout or lost status is incomplete. A later cleanup wait may still
@@ -376,7 +376,8 @@ class StockBrowser:
         _require(
             not self._binding
             and self._pidfd is not None
-            and self._process.returncode is None,
+            and self._process.returncode is None
+            and type(cleanup_only) is bool,
             category,
         )
         close_deadline = self._close_deadline
@@ -420,7 +421,8 @@ class StockBrowser:
             self._check_files()
             return BrowserExit(
                 code,
-                code == 0
+                not cleanup_only
+                and code == 0
                 and close_deadline is not None
                 and monotonic() < min(close_deadline, deadline),
             )

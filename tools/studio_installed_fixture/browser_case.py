@@ -132,15 +132,19 @@ def _reap_refused(case, owner, browser, deadline):
                 held = case._control_module.send.HeldSendChild(owner.process)
             if held.exit_code is None:
                 held.reap(deadline=_until(deadline, 4))
-        except Exception:
+        except (Exception, KeyboardInterrupt):
             pass
         if held is None or held.exit_code is None:
             pending.append((owner, held))
-    if browser._process is not None and browser._process.returncode is None:
+    if (
+        browser is not None
+        and browser._process is not None
+        and browser._process.returncode is None
+    ):
         try:
             if not browser._exit_started:
-                browser.observe_exit(deadline=_until(deadline, 4))
-        except Exception:
+                browser.observe_exit(deadline=_until(deadline, 4), cleanup_only=True)
+        except (Exception, KeyboardInterrupt):
             pass
         if browser._process.returncode is None:
             pending.append(browser)
@@ -149,6 +153,15 @@ def _reap_refused(case, owner, browser, deadline):
         error = BrowserCustodyUnverified("installed-stock-browser-custody-retained")
         error.pending = pending
         raise error from None
+
+
+def _verify_stopped(original, deadline):
+    try:
+        original.require_stopped(deadline=_until(deadline))
+    except (Exception, KeyboardInterrupt):
+        raise BrowserCustodyUnverified(
+            "installed-stock-browser-stop-unverified"
+        ) from None
 
 
 def run_primary(
@@ -165,17 +178,17 @@ def run_primary(
         == case._browser
         and monotonic() < deadline < cleanup_deadline
     )
-    name = desktop.role
-    home, environment = desktop.browser_environment(deadline=_until(deadline))
-    browser = stock_browser.StockBrowser(
-        name,
-        getattr(handoff.args, name),
-        executable_sha256=handoff.receipt["browsers"][name]["executable_sha256"],
-        home=home,
-        desktop=environment,
-    )
-    owner = None
+    owner = browser = None
     try:
+        name = desktop.role
+        home, environment = desktop.browser_environment(deadline=_until(deadline))
+        browser = stock_browser.StockBrowser(
+            name,
+            getattr(handoff.args, name),
+            executable_sha256=handoff.receipt["browsers"][name]["executable_sha256"],
+            home=home,
+            desktop=environment,
+        )
         browser.start(deadline=_until(deadline))
         operator.prepare("blank", deadline=_until(deadline))
         owner = case.spawn_primary()
@@ -217,13 +230,16 @@ def run_primary(
         _require(
             held.exit_code == owner.process.returncode == 0 and not held.custody_lost
         )
-        original.require_stopped(deadline=_until(deadline))
+        _verify_stopped(original, deadline)
         sends = case.primary_send_attempts()
         return PrimaryObservation(original.store, held.exit_code, sends)
+    except BrowserCustodyUnverified:
+        raise  # A completed but unverified stopped readback does not authorize another.
     except BaseException:
         operator.close()
         broker.close()
         _reap_refused(case, owner, browser, cleanup_deadline)
+        _verify_stopped(original, cleanup_deadline)
         raise
     finally:
         if owner is not None and owner.process.returncode is not None:

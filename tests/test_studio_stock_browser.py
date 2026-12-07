@@ -337,6 +337,16 @@ class StockBrowserCustodyTests(unittest.TestCase):
                 stock_browser.BrowserExit(0, False),
             )
 
+    def test_cleanup_only_reap_does_not_count_an_armed_normal_exit(self):
+        with self.synthetic() as (browser, _, processes, _, _):
+            browser.start(deadline=_deadline())
+            browser.arm_close(deadline=_deadline())
+            self.release(processes[0])
+            self.assertEqual(
+                browser.observe_exit(deadline=_deadline(), cleanup_only=True),
+                stock_browser.BrowserExit(0, False),
+            )
+
     def test_signals_nonzero_and_unarmed_zero_are_only_reap_evidence(self):
         for code in (0, 13, -signal.SIGTERM):
             with (
