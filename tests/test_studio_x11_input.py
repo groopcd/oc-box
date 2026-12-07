@@ -395,6 +395,37 @@ class ScopedActorTests(unittest.TestCase):
                 self.fail("Unmatched accessibility control was armed")
             self.assertFalse(server.writes)
 
+    def test_core_route_cannot_dispatch_while_a_scoped_trace_loan_is_active(self):
+        with self.fixture() as (server, _, _, arm):
+            actor_slot = actor.xorg_click_loader._ACTOR
+            with arm() as dispatch:
+                token = actor_slot.set(object())
+                try:
+                    with self.assertRaisesRegex(
+                        delivery.DeliveryUnverified, "traced-action-required"
+                    ):
+                        dispatch()
+                finally:
+                    actor_slot.reset(token)
+                with self.assertRaisesRegex(
+                    delivery.DeliveryUnverified, "action-unavailable"
+                ):
+                    dispatch()
+            self.assertFalse(server.writes)
+        with self.fixture() as (server, _, _, arm):
+            token = actor_slot.set(object())
+            try:
+                with (
+                    self.assertRaisesRegex(
+                        delivery.DeliveryUnverified, "traced-action-required"
+                    ),
+                    arm(),
+                ):
+                    self.fail("armed an untraced click during a reviewed trace window")
+            finally:
+                actor_slot.reset(token)
+            self.assertFalse(server.writes)
+
     def test_recheck_refuses_changed_target_and_spends_dispatch(self):
         with self.fixture() as (server, raw, _, arm):
             with arm() as dispatch:

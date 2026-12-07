@@ -591,6 +591,10 @@ def _arm_button(
         ),
         "x11-xtest-admission-unverified",
     )
+    if xi2_devices is None:
+        delivery._require(
+            xorg_click_loader._ACTOR.get() is None, "x11-traced-action-required"
+        )
     deadline = min(deadline, now + x11._MAX_SECONDS)
     spent = attempted = False
     _ACTIVE.add(browser)
@@ -705,6 +709,11 @@ def _arm_button(
                 nonlocal spent, attempted
                 delivery._require(not spent, "x11-xtest-action-unavailable")
                 spent = True
+                if xi2_devices is None:
+                    delivery._require(
+                        xorg_click_loader._ACTOR.get() is None,
+                        "x11-traced-action-required",
+                    )
                 bound = min(deadline, monotonic() + x11._WIRE_SECONDS)
                 try:
                     sample(bound, expected=initial, enabled=True)
