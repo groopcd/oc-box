@@ -1297,6 +1297,30 @@ class _ExistingTab:
             self._close()
             raise
 
+    def manager_ready(self):
+        """Read only the original tab's two admitted URL states after manual open."""
+        _require(
+            self._child is not None
+            and self._armed
+            and not self._spent
+            and monotonic() < self._deadline,
+            "stock-tab-navigation-unavailable",
+        )
+        # The current page may still be blank or loading. Accept only the
+        # one verified manager document with the original chrome; final
+        # bind_manager repeats this after spending the one navigation slot.
+        with self._blank._pinned_read(deadline=self._deadline) as read:
+            try:
+                seen = _window(read, self._child, self._blank._labels, self._url)
+            except WindowUnverified:
+                return False
+        _require(
+            seen.chrome == self._blank._anchors.chrome
+            and seen.document != self._blank._anchors.document,
+            "stock-tab-navigation-changed",
+        )
+        return True
+
     def bind_manager(self):
         """Observe the settled manager in that tab once, after owner acknowledgement."""
         try:

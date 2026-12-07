@@ -913,6 +913,27 @@ class InstalledDraftContinuityTests(unittest.TestCase):
                     witness.complete()
 
 
+class InstalledManualEnrollmentTests(unittest.TestCase):
+    def test_blank_tab_can_settle_once_without_redeeming_the_invitation_in_code(self):
+        for spec in _BROWSERS:
+            with (
+                self.subTest(browser=spec[0]),
+                _send_qualification(spec, bind=False) as (
+                    ax,
+                    tab,
+                    _,
+                ),
+            ):
+                tab.arm_navigation()
+                self.assertFalse(tab.manager_ready())
+                self.assertFalse(tab._spent)
+                ax.children[_FRAME] = [_LIST, _MANAGER]
+                self.assertTrue(tab.manager_ready())
+                self.assertIs(tab.bind_manager(), tab._manager)
+                with self.assertRaises(stock_window.WindowUnverified):
+                    tab.manager_ready()
+
+
 class StockOriginalSendQualificationTests(unittest.TestCase):
     def qualify(self, tab, **overrides):
         return tab.qualify_original_send(
