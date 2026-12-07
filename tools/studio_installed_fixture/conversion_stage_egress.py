@@ -75,7 +75,8 @@ owner/stage/pasta pidfds and stage sandbox to the exact pre-socket leaf and
 private-link generation, then proves that generation governed the queued and
 active flows in the kernel. It also needs a supervisor-owned lifetime signal
 and verified revocation acknowledgement before the stage-to-probe boundary.
-Neither stock Podman nor the installed preflight exposes this exchange here.
+The private native preflight gate applies at that boundary after exact stage
+removal and readback. It has no installed caller or authenticated receiver.
 The registry fence and guardian modules exercise candidate policy and wire
 behavior offline; their entry points refuse without the missing supervisor.
 Until a disposable supervisor demonstrates it, retain default deny. This

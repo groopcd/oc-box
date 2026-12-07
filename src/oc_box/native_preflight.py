@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ REFUSAL_CATEGORIES = frozenset(
         "stage",
         "sdk",
         "artifact",
+        "studio-stage-revocation",
         "probe",
         "build-plugin",
         "cleanup",
@@ -53,6 +55,7 @@ _PHASE = _LABEL + ".phase"
 _STAGE_SECONDS = 210
 _PROBE_SECONDS = 100
 _CONTROL_SECONDS = 12
+_SECOND_NS = 1_000_000_000
 # Preparing the pinned image for keep-id on a fresh rootless store can be
 # materially slower than inspecting an existing engine object.
 _CREATE_SECONDS = 90
@@ -98,6 +101,7 @@ LOG_REASONS = {
     "stage": "transport",
     "sdk": "verification",
     "artifact": "verification",
+    "studio-stage-revocation": "cleanup-unverified",
     "probe": "startup-failed",
     "cleanup": "cleanup-unverified",
 }
@@ -119,6 +123,52 @@ class Refusal(ValueError):
         )
         self._timed_out = _timed_out
         super().__init__(category)
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _RemovedStudioStage:
+    token: str
+    container_id: str
+    deadline_ns: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _StudioStageRevocation:
+    kernel_denial: _RemovedStudioStage
+    guardian_cleanup: _RemovedStudioStage
+
+
+def _read_studio_stage_revocation(
+    stage: _RemovedStudioStage,
+) -> _StudioStageRevocation | None:
+    """Unserved until a qualified approval supervisor can attest both facts.
+
+    Use the original deadline for a single exchange with the authenticated
+    approval supervisor. Match this token and ID to its pinned owner, store,
+    stage and grant. Observe the exact attach, stage and pasta exits. Kernel
+    denial needs policy readback and effective cutoff of existing as well as
+    new traffic. Guardian cleanup separately needs exact exit and closed relay
+    sockets. Keep the deny policy through the offline probe; absence of the
+    stage or closure of the wire proves neither revocation fact.
+    """
+    return None
+
+
+def _require_studio_stage_revocation(token, removed_id, deadline_ns):
+    if removed_id is None or time.monotonic_ns() >= deadline_ns:
+        raise Refusal("studio-stage-revocation")
+    stage = _RemovedStudioStage(token, removed_id, deadline_ns)
+    try:
+        receipt = _read_studio_stage_revocation(stage)
+    except (EOFError, OSError, ValueError):
+        raise Refusal("studio-stage-revocation") from None
+    if (
+        type(receipt) is not _StudioStageRevocation
+        or receipt.kernel_denial is not stage
+        or receipt.guardian_cleanup is not stage
+        or time.monotonic_ns() >= deadline_ns
+    ):
+        raise Refusal("studio-stage-revocation")
 
 
 def version_metrics(version):
@@ -1244,12 +1294,16 @@ class _Scratch:
         code, _ = self.call("rm", cid, category="cleanup")
         if code or self.exists(cid) or self.exists(name):
             raise Refusal("cleanup")
+        return cid
 
     def attached(self, phase, name, ident, seconds, details, detailed_stage, expected):
         offline = phase == "probe"
         observed = False
         try:
             with details.step(phase, phase + "-helper"):
+                # Bound any Studio handoff by this original attach budget.
+                # The engine command retains its regular timeout.
+                deadline_ns = time.monotonic_ns() + seconds * _SECOND_NS
                 code, output = self.call(
                     "start",
                     "--attach",
@@ -1294,7 +1348,7 @@ class _Scratch:
                     else:
                         details.stage_result()
                 observed = True
-                return proof
+                return proof, deadline_ns
         finally:
             if not observed:
                 details.unavailable()
@@ -1365,7 +1419,7 @@ class _Scratch:
                 ident, name, phase, ident
             )
             self.validate_layout(offline, state, mounts, ports, network_mode)
-            return self.attached(
+            proof, deadline_ns = self.attached(
                 phase, name, ident, seconds, details, detailed_stage, expected
             )
         except _Unreaped:
@@ -1374,11 +1428,12 @@ class _Scratch:
         finally:
             try:
                 with details.step("cleanup", phase + "-container-cleanup"):
-                    self.clean(name, phase, ident)
+                    removed_id = self.clean(name, phase, ident)
             except (Refusal, KeyboardInterrupt, _Unreaped):
                 # Do not remove a scratch directory a container may still use.
                 self.retain = True
                 raise Refusal("cleanup") from None
+        return proof, removed_id, deadline_ns
 
     def validate_layout(self, offline, state, mounts, ports, network):
         if (
@@ -1493,7 +1548,24 @@ def check_release(box, version):
     return _check(box, version, _PRIMARY_STAGE)
 
 
-def _check(box, version, stage_source):
+def _check_studio_approval(box, version, *, deadline_ns):
+    """Private entry for an explicitly qualified external Studio approval.
+
+    The installed launcher has no such caller yet. Future fixture selection
+    belongs in runtime_safeguard's candidate check, after accept_graceful and
+    before unlocking or replacement. Require the authenticated fixture's exact
+    accepted review and the earlier original review and fixture deadlines. The
+    supervisor must already confine the stage and own revocation on all exits.
+    Preserve the host-artifact comparison and refuse without ordinary fallback.
+    """
+    if version != "2.4.1":
+        raise Refusal("unsupported-version")
+    if type(deadline_ns) is not int or time.monotonic_ns() >= deadline_ns:
+        raise Refusal("studio-stage-revocation")
+    return _check(box, version, _STAGE, studio_deadline_ns=deadline_ns)
+
+
+def _check(box, version, stage_source, *, studio_deadline_ns=None):
     """Return one SHA-256 after exact-artifact startup, activation and cleanup."""
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise Refusal("unsupported-version")
@@ -1522,9 +1594,17 @@ def _check(box, version, stage_source):
             with _logged_phase("stage", version):
                 scratch = _backend(root, reference)
                 stage, probe, settings = _scripts(box, version, stage_source)
-                proof = scratch.run("stage", stage, (version,), _STAGE_SECONDS, details)
+                proof, removed_id, attach_deadline_ns = scratch.run(
+                    "stage", stage, (version,), _STAGE_SECONDS, details
+                )
             try:
                 with _logged_phase("probe", version):
+                    if studio_deadline_ns is not None:
+                        _require_studio_stage_revocation(
+                            scratch.token,
+                            removed_id,
+                            min(studio_deadline_ns, attach_deadline_ns),
+                        )
                     scratch.run(
                         "probe",
                         probe,
