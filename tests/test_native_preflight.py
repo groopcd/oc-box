@@ -946,8 +946,20 @@ class EmbeddedCodeTests(unittest.TestCase):
             self.assertTrue(scope["canonical_lock"](lock, VERSION))
             for name, releases in (
                 ("glob", (("10.5.0", False), ("14.0.5", False), ("14.0.6", True))),
-                ("minimatch", (("11.0.1", False), ("11.0.7", False), ("11.0.8", True))),
-                ("cross-spawn", (("7.0.6", False), ("7.1.0", True))),
+                (
+                    "minimatch",
+                    (("11.0.1", False), ("11.0.9", False), ("11.0.10", True)),
+                ),
+                (
+                    "cross-spawn",
+                    (
+                        ("6.0.7", False),
+                        ("6.0.8", True),
+                        ("7.0.6", False),
+                        ("7.1.0", False),
+                        ("7.1.1", True),
+                    ),
+                ),
                 ("tar", (("7.5.24", False), ("8.0.1", False), ("8.0.2", True))),
             ):
                 for version, safe in releases:
