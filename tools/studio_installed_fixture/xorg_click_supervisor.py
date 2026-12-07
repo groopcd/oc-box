@@ -42,6 +42,7 @@ _ROLES = {
     "refresh-chat": b"F",
     "show-panels": b"P",
     "return-chat": b"B",
+    "workspace-backup": b"W",
 }
 _MEMBERS = (
     "xorg_click_loader",

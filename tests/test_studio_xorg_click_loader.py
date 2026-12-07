@@ -349,7 +349,11 @@ class SupervisorTests(unittest.TestCase):
                         self.fail("refused loan armed again")
 
     def test_fixed_first_party_roles_use_distinct_versioned_requests(self):
-        for action_role, tag in (("show-panels", b"P"), ("return-chat", b"B")):
+        for action_role, tag in (
+            ("show-panels", b"P"),
+            ("return-chat", b"B"),
+            ("workspace-backup", b"W"),
+        ):
             with (
                 self.subTest(action_role=action_role),
                 ExitStack() as files,
