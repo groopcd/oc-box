@@ -1017,6 +1017,29 @@ def workspace_only_v2_worker_observations(
     return tuple(zip(receipts, sanitized, strict=True))
 
 
+def workspace_only_v2_worker_summary(
+    coordinator, case_snapshots, admission_sha256, oracle, *, coordination
+):
+    """Build the public-shape summary from the live, verified coordinator.
+
+    The enclosing runner binds its own admission digest and independently
+    rechecks source, install and other release inputs before writing a final
+    result. The private worker receipts and raw snapshots stay in the runner.
+    """
+    require(_sha(admission_sha256))
+    pairs = workspace_only_v2_worker_observations(
+        coordinator, case_snapshots, oracle, coordination=coordination
+    )
+    return {
+        "format": WORKSPACE_ONLY_V2_LIVE_FORMAT,
+        "profile": WORKSPACE_ONLY_V2_PROFILE,
+        "admission_sha256": admission_sha256,
+        "browser_control": _BROWSER_CONTROL,
+        "podman_version": pairs[0][0].podman_version,
+        "cases": [case for _, case in pairs],
+    }
+
+
 def _worker_snapshot(data, expected, limit):
     require(
         type(data) is bytes
