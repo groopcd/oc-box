@@ -1,4 +1,4 @@
-"""Unserved ELF byte-custody prerequisite for the original owner's Terminal.
+"""ELF byte custody for the original owner's Terminal.
 
 The inventory is the reviewed Bash ELF graph from one x86-64 Bookworm OCI
 manifest. Checking the exact bytes also binds its reviewed PT_INTERP and
@@ -8,12 +8,10 @@ workspace root. This module accepts no scripts, Python runtime, other Bash
 builds, or inventories derived from the files under review.
 
 The caller still needs an independent pre-exec proof that the original
-workspace will consume these very inodes. That proof must cover the actual
-exec and its interpreter alias, loader search (including preload, cache,
-hwcaps and environment), and Bash's startup inputs. Neither a read-only mount
-nor a path/metadata recheck excludes writes through another alias. This
-module only holds sealed bytes, and never opens workspace paths, provisions a
-loader view, or admits a process.
+workspace consumes an immutable view of these exact bytes. That proof must
+cover the actual executable and its interpreter alias, loader search
+(including preload, cache, hwcaps and environment), and Bash startup inputs.
+This module holds sealed bytes; it never opens workspace paths or admits exec.
 """
 
 from contextlib import contextmanager, ExitStack
