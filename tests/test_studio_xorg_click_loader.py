@@ -3,9 +3,11 @@
 from contextlib import ExitStack
 import ctypes
 from hashlib import sha256
+from io import BytesIO
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 from struct import pack
 from subprocess import Popen
@@ -15,14 +17,16 @@ from time import monotonic_ns
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from tools.studio_installed_fixture import (
     _xorg_click_kernel as kernel,
     xorg_click_loader as loader,
+    xorg_click_supervisor as supervisor,
     xorg_click_trace as trace,
 )
 from tools.studio_installed_fixture.send_coordination import HeldSendChild
-from tools.studio_installed_fixture.x11_delivery import DeliveryUnverified
+from tools.studio_installed_fixture.x11_delivery import DeliveryUnverified, Target
 
 
 _NONCE = bytes(range(16))
@@ -63,6 +67,8 @@ class ScopeTests(unittest.TestCase):
                 loader.arm_probe(None)
             with self.assertRaisesRegex(DeliveryUnverified, "supervisor-unavailable"):
                 loader._worker_exchange(None, None, None)
+            with self.assertRaisesRegex(DeliveryUnverified, "supervisor-unavailable"):
+                loader._worker_exchange(None, None, None, expected_boot=bytes(37))
             with self.assertRaisesRegex(DeliveryUnverified, "supervisor-unavailable"):
                 with loader._supervisor_exchange(None, None, None, None, None, None):
                     self.fail("unavailable adapter yielded")
@@ -150,7 +156,7 @@ class ScopeTests(unittest.TestCase):
 
 
 _INERT_WORKER = """
-import os, socket, sys
+import os, signal, socket, sys
 from contextlib import ExitStack
 from tools.studio_installed_fixture import xorg_click_loader as m
 from tools.studio_installed_fixture import xorg_click_trace as t
@@ -165,11 +171,21 @@ with socket.socket(fileno=fd) as wire, ExitStack() as fds:
     _, nonce, pid, *rest = t._CONFIG.unpack(raw[12:])
     m._pidinfo(original, pid)
     m._send(wire, m._READY + nonce)
+    if mode == "hang":
+        signal.pause()
     if m._expect(wire, creds, deadline) != (m._STOP + nonce, None):
         sys.exit(9)
     assert m._expect(wire, creds, deadline) == (b"", None)
     fds.close()
-    m._send(wire, m._RESULT + t._RESULT.pack(nonce, 2, 0, 0, 2) + bytes(96))
+    result = m._RESULT + t._RESULT.pack(nonce, 2, 0, 0, 2) + bytes(96)
+    if mode == "foreign":
+        foreign = os.fork()
+        if foreign == 0:
+            m._send(wire, result)
+            os._exit(0)
+        os.waitpid(foreign, 0)
+    else:
+        m._send(wire, result)
     if mode == "extra":
         m._send(wire, b"surplus")
     if mode == "exit":
@@ -179,7 +195,7 @@ with socket.socket(fileno=fd) as wire, ExitStack() as fds:
 
 class CustodyTests(unittest.TestCase):
     def test_result_waits_for_exact_child_reap_and_eof(self):
-        for mode in ("ok", "cancel", "extra", "exit", "leak"):
+        for mode in ("ok", "cancel", "extra", "exit", "leak", "foreign", "hang"):
             processes = []
 
             def spawn(fd, deadline):
@@ -222,7 +238,7 @@ class CustodyTests(unittest.TestCase):
                     self.assertEqual(take(), _RESULT)
                     with self.assertRaises(DeliveryUnverified):
                         take()
-                elif mode == "cancel":
+                elif mode in ("cancel", "hang"):
                     with self.assertRaises(KeyboardInterrupt):
                         with manager as take:
                             raise KeyboardInterrupt
@@ -235,6 +251,127 @@ class CustodyTests(unittest.TestCase):
                     with self.assertRaises(DeliveryUnverified):
                         take()
                 self.assertIsNotNone(processes[0].returncode)
+                if mode == "hang":
+                    self.assertEqual(processes[0].returncode, -signal.SIGKILL)
+
+
+class SupervisorTests(unittest.TestCase):
+    def _scope(self, **changes):
+        fields = dict(
+            browser="brave",
+            role="primary",
+            session="3",
+            display=":0",
+            server_pid=os.getpid(),
+            target=Target(os.getpid() + 1, 0x400000, 0x400020, 0x1001, 120, 54),
+            resource_mask=0x1FFFFF,
+            event_point=(20, 24),
+            xi_opcode=131,
+            devices=(2, 4),
+        )
+        fields.update(changes)
+        return supervisor.ClickScope(**fields)
+
+    def test_review_binds_stock_role_and_exact_geometry_devices_and_lifetime(self):
+        expiry = _due()
+        scope = self._scope()
+        self.assertEqual(
+            scope.check(_plan(expiry), 1000, 1000, expiry)[:2], (expiry, _NONCE)
+        )
+        for change in (
+            {"pid": os.getpid() + 1},
+            {"xid": 0x400022},
+            {"root": 0x1002},
+            {"x": 121 << 16},
+            {"wy": 25 << 16},
+            {"opcode": 132},
+            {"source": 5},
+            {"expiry": 1},
+        ):
+            with self.subTest(change=change), self.assertRaises(DeliveryUnverified):
+                values = {"expiry": expiry} | change
+                scope.check(_plan(**values), 1000, 1000, expiry)
+        for change in (
+            {"browser": "chromium"},
+            {"browser": "firefox", "role": "repeat"},
+            {"role": "arbitrary"},
+            {"display": "example:0"},
+            {"session": "../3"},
+        ):
+            with self.subTest(change=change), self.assertRaises(DeliveryUnverified):
+                self._scope(**change)
+
+    def test_in_process_probe_cannot_replace_supervisor(self):
+        probe = SimpleNamespace(arm=lambda _: self.fail("untrusted substitute entered"))
+        token = loader._ACTOR.set(probe)
+        try:
+            with self.assertRaisesRegex(DeliveryUnverified, "supervisor-unavailable"):
+                loader.arm_probe(None)
+        finally:
+            loader._ACTOR.reset(token)
+
+    def test_worker_sources_require_every_exact_pin(self):
+        folder = Path(loader.__file__).resolve().parent
+        pins = {
+            name + ".py": sha256((folder / (name + ".py")).read_bytes()).hexdigest()
+            for name in supervisor._MEMBERS
+        }
+        data = supervisor._worker_sources(folder, pins)
+        with ZipFile(BytesIO(data)) as archive:
+            self.assertEqual(
+                set(archive.namelist()),
+                {
+                    f"{supervisor._WORKER_PACKAGE}/{name}"
+                    for name in (*pins, "__init__.py")
+                },
+            )
+        pins["xorg_click_loader.py"] = "0" * 64
+        with self.assertRaisesRegex(DeliveryUnverified, "deployment-unverified"):
+            supervisor._worker_sources(folder, pins)
+
+    def test_actual_clean_exec_bootstrap_and_sealed_input_handoff(self):
+        # Exercise fd exec and isolated zip import without ever arming a probe.
+        bundle = BytesIO()
+        package = supervisor._WORKER_PACKAGE
+        with ZipFile(bundle, "w") as archive:
+            archive.writestr(f"{package}/__init__.py", b"")
+            archive.writestr(
+                f"{package}/xorg_click_loader.py",
+                "import os\n"
+                "def _worker_exchange(wire, fd, deadline, *, expected_boot):\n"
+                "    assert os.environ == {'LC_ALL': 'C.UTF-8'}\n"
+                "    assert os.pread(fd, 6, 0) == b'inert'\n"
+                "    assert not os.get_inheritable(fd)\n"
+                "    assert expected_boot == b'inert-test\\n'\n"
+                "    wire.send(b'isolated')\n",
+            )
+        data = bundle.getvalue()
+        guest = object.__new__(supervisor.GuestClickSupervisor)
+        executable = Path("/proc/self/exe").readlink()
+        with ExitStack() as files:
+            pin = os.open(executable, os.O_RDONLY | os.O_CLOEXEC)
+            files.callback(os.close, pin)
+            guest._python = (
+                executable,
+                pin,
+                supervisor.stock_window._file_stamp(os.fstat(pin)),
+            )
+            guest._bundle = supervisor._sealed(files, "inert-test-worker", data)
+            guest._object = supervisor._sealed(files, "inert-test-object", b"inert")
+            guest._bundle_digest = sha256(data).hexdigest()
+            guest._boot_id = "inert-test"
+            parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with parent, worker:
+                expiry = _due()
+                child = guest._spawn(worker.fileno(), expiry)
+                worker.close()
+                parent.settimeout(1)
+                try:
+                    self.assertEqual(parent.recv(32), b"isolated")
+                    self.assertEqual(parent.recv(32), b"")
+                    self.assertEqual(child.reap(deadline=expiry / trace._NS), 0)
+                finally:
+                    loader._retire(child)
 
 
 class _FakeBPF:
