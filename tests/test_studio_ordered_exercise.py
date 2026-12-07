@@ -70,10 +70,24 @@ class OrderedExerciseTests(unittest.TestCase):
         runner_path = Path("/synthetic/runner/tools/run_studio_external_acceptance.py")
         digest = "a" * 64
         runner = SimpleNamespace(
-            workspace_only_v2_exercise_bootstrap=lambda _: (runner_path, digest)
+            workspace_only_v2_exercise_bootstrap=lambda _: (runner_path, digest),
+            _original_capture_words=lambda tail: (
+                tail[:-3],
+                int(tail[-2]),
+                int(tail[-1]),
+            ),
         )
         tail = ["brave", "1000", "1000", "case-pin"]
-        words = ("--source", "/synthetic/source", exercise._CASE_EXERCISE, "8", *tail)
+        words = (
+            "--source",
+            "/synthetic/source",
+            exercise._CASE_EXERCISE,
+            "8",
+            *tail,
+            "--ordered-original-capture",
+            "5",
+            "1234",
+        )
         command = [
             "/usr/bin/python3",
             "-I",
@@ -85,15 +99,21 @@ class OrderedExerciseTests(unittest.TestCase):
             exercise._CASE_RUNNER,
             "9",
             *tail,
+            "--ordered-original-capture",
+            "6",
+            "1234",
         ]
         with patch.object(exercise, "process_command", return_value=command) as process:
             exercise._check_ordered_foreground(runner, runner_path, 123, digest, words)
             process.assert_called_with(123, maximum=32 * 1024)
-            command[-1] = "other-case-pin"
-            with self.assertRaises(ValueError):
-                exercise._check_ordered_foreground(
-                    runner, runner_path, 123, digest, words
-                )
+            for index, replacement in ((-1, "2234"), (-4, "other-case-pin")):
+                original = command[index]
+                command[index] = replacement
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    exercise._check_ordered_foreground(
+                        runner, runner_path, 123, digest, words
+                    )
+                command[index] = original
 
     def test_no_fixture_dispatch_without_all_live_drivers_and_matching_store(self):
         profile = contract.WORKSPACE_ONLY_V2_PROFILE
