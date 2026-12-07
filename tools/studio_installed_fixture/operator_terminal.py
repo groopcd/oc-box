@@ -1,0 +1,198 @@
+"""Guest-supervisor-only display of a one-use link and exact crop review."""
+
+from contextlib import contextmanager
+import base64
+import fcntl
+import os
+import re
+import secrets
+import select
+import stat
+import termios
+from threading import current_thread, main_thread
+from time import monotonic
+
+
+_CATEGORY = "studio-operator-terminal-unverified"
+_LINK = re.compile(
+    r"http://manager\.[a-f0-9]{32}\.localhost:([1-9][0-9]{0,4})/studio"
+    r"#([A-Za-z0-9_-]{43})"
+)
+
+
+class OperatorTerminalRefused(ValueError):
+    def __init__(self):
+        super().__init__(_CATEGORY)
+
+
+def _require(ok):
+    if not ok:
+        raise OperatorTerminalRefused()
+
+
+def _remaining(deadline):
+    _require(type(deadline) in (int, float))
+    left = deadline - monotonic()
+    _require(0 < left <= 600)
+    return left
+
+
+def _crop_review(stage, rects):
+    _require(
+        type(stage) is tuple
+        and len(stage) == 2
+        and all(type(value) is int and 1 <= value <= 32767 for value in stage)
+        and type(rects) is tuple
+        and len(rects) == 3
+    )
+    for rect in rects:
+        _require(
+            type(rect) is tuple
+            and len(rect) == 4
+            and all(type(value) is int for value in rect)
+        )
+        x, y, width, height = rect
+        _require(
+            1 <= width <= 512
+            and 1 <= height <= 56
+            and 0 <= x <= stage[0] - width
+            and 0 <= y <= stage[1] - height
+        )
+    _require(len(set(rects)) == 3)
+
+
+class _Terminal:
+    def __init__(self, fd):
+        self._fd = fd
+        self._owner = os.getpid(), current_thread()
+        self._stamp = self._identity()
+        self._invited = set()
+        self._reviewed = set()
+        self._busy = False
+
+    def _identity(self):
+        info = os.fstat(self._fd)
+        _require(stat.S_ISCHR(info.st_mode) and os.isatty(self._fd))
+        return info.st_dev, info.st_ino, info.st_rdev
+
+    def _check(self):
+        _require(
+            self._owner == (os.getpid(), current_thread())
+            and self._identity() == self._stamp
+            and os.tcgetpgrp(self._fd) == os.getpgrp()
+            and termios.tcgetattr(self._fd)[3] & termios.ICANON
+            and fcntl.fcntl(self._fd, fcntl.F_GETFL) & os.O_NONBLOCK
+        )
+
+    @contextmanager
+    def _use(self):
+        _require(not self._busy)
+        self._busy = True
+        try:
+            self._check()
+            yield
+            self._check()
+        except (OSError, ValueError, termios.error):
+            raise OperatorTerminalRefused() from None
+        finally:
+            self._busy = False
+
+    def _write(self, message, deadline):
+        self._check()
+        _require(
+            select.select([], [self._fd], [], _remaining(deadline))[1] == [self._fd]
+        )
+        self._check()
+        _remaining(deadline)
+        _require(os.write(self._fd, message) == len(message))
+
+    def invitation(self, browser, owner_role, link, *, deadline):
+        """Display once on the external operator TTY; never launch a browser."""
+        _require(
+            (
+                browser == "brave"
+                and owner_role
+                in ("primary", "repeat", "backup", "restore", "session-backup")
+            )
+            or (
+                browser == "firefox"
+                and owner_role in ("primary", "backup", "restore", "session-backup")
+            )
+        )
+        key = browser, owner_role
+        _require(key not in self._invited and type(link) is str)
+        self._invited.add(key)
+        match = _LINK.fullmatch(link)
+        _require(match is not None and int(match[1]) <= 65535)
+        token = base64.urlsafe_b64decode(match[2] + "=")
+        _require(base64.urlsafe_b64encode(token).decode("ascii")[:-1] == match[2])
+        with self._use():
+            self._write(
+                b"\nOpen this one-use Studio link manually in the existing stock tab.\n"
+                + link.encode("ascii")
+                + b"\n",
+                deadline,
+            )
+
+    def crop(self, browser, slot, stage, rects, *, deadline):
+        """Review only this slot's three rectangles, two samples, no pixels."""
+        _require(
+            (
+                browser == "brave"
+                and slot in ("primary", "primary_original_open_code", "repeat")
+            )
+            or (
+                browser == "firefox"
+                and slot in ("primary", "primary_original_open_code")
+            )
+        )
+        owner_role = "repeat" if slot == "repeat" else "primary"
+        key = browser, slot
+        _require((browser, owner_role) in self._invited and key not in self._reviewed)
+        self._reviewed.add(key)
+        _crop_review(stage, rects)
+        phrase = f"CAPTURE {secrets.token_hex(8)}"
+        prompt = [
+            f"\nStudio Original OpenCode: exact GNOME stage crops ({stage[0]}x{stage[1]})\n"
+        ]
+        for label, (x, y, width, height) in zip(
+            ("Sent bubble", "Assistant text", "Copy response glyph"), rects, strict=True
+        ):
+            prompt.append(f"  {label}: x={x}, y={y}, width={width}, height={height}\n")
+        prompt.append(
+            "These three rectangles only, twice; cursor hidden. Keep Original in place.\n"
+            f"Type {phrase} and press Enter to approve: "
+        )
+        with self._use():
+            _require(not select.select([self._fd], [], [], 0)[0])
+            self._write("".join(prompt).encode("ascii"), deadline)
+            _require(
+                select.select([self._fd], [], [], _remaining(deadline))[0] == [self._fd]
+            )
+            self._check()
+            _remaining(deadline)
+            answer = os.read(self._fd, 128)
+            _require(not select.select([self._fd], [], [], 0)[0])
+            if answer == (phrase + "\n").encode("ascii"):
+                return True
+            _require(answer == b"\n")
+            return False
+
+
+@contextmanager
+def open_operator_terminal():
+    """Open only the root guest supervisor's genuine foreground controlling TTY."""
+    _require(
+        current_thread() is main_thread()
+        and os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 0
+    )
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            terminal = _Terminal(fd)
+            terminal._check()
+            yield terminal
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, termios.error):
+        raise OperatorTerminalRefused() from None
