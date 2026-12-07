@@ -360,11 +360,26 @@ class TerminalWireTests(unittest.TestCase):
             ):
                 stack.enter_context(patch.object(source, name, value))
             if prepair and case != "prepair-unqualified":
-                observation = (
-                    Mock(side_effect=(identity, None))
-                    if case == "prepair-proof-lost"
-                    else Mock(return_value=identity)
-                )
+                exclusion = object()
+                replaced = object()
+                lost_after_spawn = {
+                    "prepair-proof-lost": 2,
+                    "prepair-proof-replaced-before-bind": 5,
+                    "prepair-proof-lost-at-bind-ack": 6,
+                }.get(case)
+                calls = 0
+
+                def observation(_owner, native, root, directory, deadline):
+                    nonlocal calls
+                    self.assertIs(native, identity)
+                    self.assertEqual((root, directory), (_ROOT, _DIR))
+                    calls += 1
+                    if calls == lost_after_spawn:
+                        return (
+                            replaced if case.endswith("replaced-before-bind") else None
+                        )
+                    return exclusion
+
                 stack.enter_context(
                     patch.object(
                         supervisor, "_qualify_terminal_creator_exclusion", observation
@@ -445,6 +460,8 @@ class TerminalWireTests(unittest.TestCase):
                             "prepair-bind-drift",
                             "prepair-bind-competing",
                             "prepair-socket-drift",
+                            "prepair-proof-replaced-before-bind",
+                            "prepair-proof-lost-at-bind-ack",
                         )
                         self.assertEqual(custody._terminal_uncertain, uncertain)
                         self.assertEqual(
@@ -455,7 +472,14 @@ class TerminalWireTests(unittest.TestCase):
                             ),
                         )
                         self.assertEqual(
-                            proof.capture.call_count, int(case == "prepair-extra-task")
+                            proof.capture.call_count,
+                            int(
+                                case
+                                in (
+                                    "prepair-extra-task",
+                                    "prepair-proof-lost-at-bind-ack",
+                                )
+                            ),
                         )
                         if case in (
                             "prepair-lost-reply",
@@ -465,6 +489,8 @@ class TerminalWireTests(unittest.TestCase):
                             "prepair-bind-drift",
                             "prepair-bind-competing",
                             "prepair-socket-drift",
+                            "prepair-proof-replaced-before-bind",
+                            "prepair-proof-lost-at-bind-ack",
                         ):
                             self.assertIsInstance(
                                 outcomes.get(timeout=3), (ValueError, OSError)
@@ -564,6 +590,8 @@ class TerminalWireTests(unittest.TestCase):
             "prepair-complete",
             "prepair-replay",
             "prepair-proof-lost",
+            "prepair-proof-replaced-before-bind",
+            "prepair-proof-lost-at-bind-ack",
             "prepair-no-review",
             "prepair-allocated",
             "prepair-root",

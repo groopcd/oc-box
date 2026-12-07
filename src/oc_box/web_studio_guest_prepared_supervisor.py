@@ -432,12 +432,13 @@ def _write_history_body(authority, payload, deadline, *, current=None):
 
 
 def _qualify_terminal_creator_exclusion(_owner, _identity, _root, _cwd, _deadline):
-    """Return the exact native identity only with continuous creator exclusion.
+    """Read the exact, still-held pre-spawn creator exclusion on this owner.
 
     The pinned stock create is unconditional. Loopback authentication, a
     process census and an empty native inventory are earlier observations,
-    not exclusion of other native creators at that write. No prepared
-    runtime currently establishes the required exclusion through dispatch.
+    not exclusion of other native creators at that write. A qualifying
+    original carrier must establish the hold before native spawn and return
+    the same object through the BIND acknowledgment. No carrier does so yet.
     """
     return None
 
@@ -846,13 +847,17 @@ class _Supervisor(resident._Supervisor):
         endpoint = {"url": identity.url, "password": password}
         session = f"/api/session/{root}"
         route = f"/api/experimental/session/{root}/terminal"
+        exclusion = _qualify_terminal_creator_exclusion(
+            self, identity, root, directory, deadline
+        )
 
         def qualified():
             return (
-                _qualify_terminal_creator_exclusion(
+                exclusion is not None
+                and _qualify_terminal_creator_exclusion(
                     self, identity, root, directory, deadline
                 )
-                is identity
+                is exclusion
             )
 
         def current():
@@ -889,7 +894,7 @@ class _Supervisor(resident._Supervisor):
         current()
         project = quiet = None
         with ExitStack() as observed:
-            if qualified():
+            if exclusion is not None:
                 try:
                     port = history.native.named_native_port(identity.url)
                     listener = _terminal_socket_census(identity.pid, port, deadline)
@@ -936,7 +941,7 @@ class _Supervisor(resident._Supervisor):
                 or project is None
                 or not qualified()
             ):
-                return None
+                return None, None
             quiet(deadline)
             _require(fenced(identity, deadline) is identity)
             request = history.native.endpoint_request(endpoint)
@@ -995,12 +1000,23 @@ class _Supervisor(resident._Supervisor):
                 and root_project(read) == project
             )
             current()
-            return created
+            _require(qualified())
+            return created, exclusion
 
     def _history_request(self, password):
         authority = self.authority
         seal, identity = authority._seal, authority._identity
-        terminal = created = bound = None
+        terminal = created = bound = exclusion = None
+
+        def exclusion_current(root, deadline):
+            _require(
+                exclusion is not None
+                and _qualify_terminal_creator_exclusion(
+                    self, identity, root, self._scope.cwd, deadline
+                )
+                is exclusion
+            )
+
         create_attempted = exited = False
         while True:
             authority.wait_for_retirement()
@@ -1038,7 +1054,9 @@ class _Supervisor(resident._Supervisor):
                     and record.root == review.root
                 )
                 create_attempted = True
-                created = self._first_terminal_create(password, review.root, deadline)
+                created, exclusion = self._first_terminal_create(
+                    password, review.root, deadline
+                )
                 result = prepared_wire.terminal_create_result(
                     frame, seal, authority._sequence, created
                 )
@@ -1047,6 +1065,7 @@ class _Supervisor(resident._Supervisor):
                 continue
             elif kind is prepared_wire.TerminalBind:
                 _require(terminal is not None and bound is None and record == created)
+                exclusion_current(review.root, deadline)
             else:
                 _require(
                     bound is not None
@@ -1096,6 +1115,8 @@ class _Supervisor(resident._Supervisor):
                 exited = True
             _child_alive(self.child, identity.pid, deadline)
             _require(not authority._events(deadline))
+            if kind is prepared_wire.TerminalBind:
+                exclusion_current(review.root, deadline)
             ack = prepared_wire.terminal_ack(seal, frame)
             _require(os.write(authority._tx[0], ack) == len(ack))
 
