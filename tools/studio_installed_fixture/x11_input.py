@@ -51,6 +51,7 @@ class _ViewButton(Enum):
         "Request: Restore workspace",
         "push button",
     )
+    CHECK_ORIGINAL = ("studio-check-turn", "Check turn", "push button")
 
 
 _VIEW_ROLES = {
@@ -60,6 +61,7 @@ _VIEW_ROLES = {
     _ViewButton.PANELS: "show-panels",
     _ViewButton.WORKSPACE_BACKUP: "workspace-backup",
     _ViewButton.WORKSPACE_RESTORE: "workspace-restore",
+    _ViewButton.CHECK_ORIGINAL: "check-original-turn",
 }
 
 
@@ -194,9 +196,13 @@ def _view_hit(binding, control, target, deadline, *, enabled, original_url=None)
         delivery._require(read.bus_id() == anchors.bus_id, category)
         document = anchors.document
         tree = stock_window._TurnTree(read, document)
-        if control is _ViewButton.CHAT:
+        if control in (_ViewButton.CHAT, _ViewButton.CHECK_ORIGINAL):
             path = stock_window._studio_view_path(
-                tree, document, original_url if enabled else None
+                tree,
+                document,
+                original_url
+                if enabled or control is _ViewButton.CHECK_ORIGINAL
+                else None,
             )
         elif enabled or control is _ViewButton.REFRESH:
             path = stock_window._studio_view_path(tree, document, None)
@@ -227,14 +233,19 @@ def _view_hit(binding, control, target, deadline, *, enabled, original_url=None)
             )
             return node
 
-        if control in (_ViewButton.ORIGINAL, _ViewButton.CHAT):
+        if control in (
+            _ViewButton.ORIGINAL,
+            _ViewButton.CHAT,
+            _ViewButton.CHECK_ORIGINAL,
+        ):
             path = (document, *tree.path(path[1], (_CHAT_CHOICE,)))
-            other = (
-                _ViewButton.CHAT
-                if control is _ViewButton.ORIGINAL
-                else _ViewButton.ORIGINAL
-            )
-            button(path[-1], *other.value, enabled=False)
+            if control is not _ViewButton.CHECK_ORIGINAL:
+                other = (
+                    _ViewButton.CHAT
+                    if control is _ViewButton.ORIGINAL
+                    else _ViewButton.ORIGINAL
+                )
+                button(path[-1], *other.value, enabled=False)
         hit = button(path[-1], *control.value, enabled=enabled)
         delivery._require(
             read.at_point(document, (target.root_x, target.root_y)) == hit, category
@@ -473,6 +484,32 @@ def click_chat_from_original(
     )
 
 
+def click_check_original_turn(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Check one Original turn on its first-party button without another Send."""
+    original = (
+        stock_window._original_session_url(tab._url, native_origin, root)
+        if type(tab) is stock_window._ExistingTab
+        else None
+    )
+    delivery._require(
+        original is not None and xi2_devices is not None,
+        "x11-studio-view-tab-unverified",
+    )
+    return _click_view(
+        browser,
+        tab,
+        _ViewButton.CHECK_ORIGINAL,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+        original_url=original,
+    )
+
+
 def click_show_approved_panels(
     browser, tab, *, session, window, point, deadline, xi2_devices
 ):
@@ -636,7 +673,10 @@ def _arm_button(
             _OriginalSend,
             manager_panel_navigation.Panel,
         )
-        and ((control is _ViewButton.CHAT) == (type(original_url) is str))
+        and (
+            (control in (_ViewButton.CHAT, _ViewButton.CHECK_ORIGINAL))
+            == (type(original_url) is str)
+        )
         and ((xi2_devices is not None) == (type(action_role) is str))
         and browser._binding
         and browser._navigation_started

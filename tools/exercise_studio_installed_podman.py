@@ -64,6 +64,7 @@ _CASE_RUNNER = "--ordered-case-runner-fd"
 _CASE_EXERCISE = "--ordered-case-exercise-fd"
 _ORIGINAL_LIVE_CAPTURE = _FIXTURE_PACKAGE + ".original_live_capture"
 _BROWSERS = ("brave", "firefox")
+_ORIGINAL_CAPTURE_ADMISSION = _FIXTURE_PACKAGE + ".original_capture_admission"
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _COMPANIONS = (
     "preflight_web_studio_guest_podman.py",
@@ -372,10 +373,13 @@ def _check_ordered_foreground(
     runner_words = command[5:]
     prefix = _ordered_prefix(runner_words, _CASE_RUNNER)
     exercise_prefix = _ordered_prefix(exercise_words, _CASE_EXERCISE)
-    require(
-        tuple(runner_words[len(prefix) + 2 :])
-        == tuple(exercise_words[len(exercise_prefix) + 2 :])
-    )
+    parent_tail = tuple(runner_words[len(prefix) + 2 :])
+    child_tail = tuple(exercise_words[len(exercise_prefix) + 2 :])
+    # Capture descriptor numbers can differ per launch. The case and its
+    # exact root supervisor still come from the original authenticated tail.
+    parent_case, _, parent_supervisor = runner._original_capture_words(parent_tail)
+    child_case, _, child_supervisor = runner._original_capture_words(child_tail)
+    require(parent_case == child_case and parent_supervisor == child_supervisor)
 
 
 def _guest_runner_path(path):
@@ -2803,6 +2807,19 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context):
     _admitted_handoff = handoff
     try:
         require_live_drivers(handoff)
+        if name in _BROWSERS:
+            with fixture_modules(handoff) as load:
+                capture = load(_ORIGINAL_CAPTURE_ADMISSION)
+                with capture.receive_desktop(
+                    context.take_original_capture(),
+                    role=name,
+                    boot=context.boot,
+                    admission_sha256=context.admission_sha256,
+                    source_commit=context.source_commit,
+                    source=handoff.args.source / "tools/studio_installed_fixture",
+                    deadline=deadline,
+                ) as desktop:
+                    return _run_browser_case(handoff, context, desktop, deadline)
         if name != "conversion-decline":
             raise LiveDriversUnavailable()
         with fixture_modules(handoff) as load:
@@ -2844,6 +2861,12 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context):
             return data, result.store_sha256, result.podman_version, None, None
     finally:
         _admitted_handoff = None
+
+
+def _run_browser_case(_handoff, _context, _desktop, _deadline):
+    # The desktop loan establishes only the stock seat. Manual invitation,
+    # actions and owner custody must be integrated before entering a case.
+    raise LiveDriversUnavailable()
 
 
 def _ordered_exercise(argv):
