@@ -200,9 +200,9 @@ def _actor_wire(wire, supervisor):
 
 
 class _ActorProbe:
-    def __init__(self, wire, supervisor, original, scope, deadline):
+    def __init__(self, wire, supervisor, original, placement, deadline):
         self._wire, self._supervisor, self._original = wire, supervisor, original
-        self._scope, self._deadline = scope, deadline
+        self._placement, self._deadline = placement, deadline
         self._owner = os.getpid(), current_thread()
         self._used = False
 
@@ -227,9 +227,10 @@ class _ActorProbe:
             snapshot, result = result, None
             return snapshot
 
-        scope, wire = self._scope, self._wire
+        wire = self._wire
         expected = (self._supervisor, 0, 0)
         try:
+            scope = self._placement.scope
             # Spend even a bad role; the caller cannot try another action on
             # a refused approval. Do this before any plan checks or I/O.
             _require(
@@ -242,7 +243,12 @@ class _ActorProbe:
             expiry, nonce, pid = scope.check(
                 plan.config, os.getuid(), os.getgid(), self._deadline
             )
+            _require(
+                self._placement.recheck(deadline=expiry / trace._NS) is scope,
+                _CATEGORY,
+            )
             loader._live_pidfd(self._original, self._supervisor)
+            loader._live_pidfd(self._placement.xorg_pidfd, pid)
             loader._live_pidfd(plan.original_pidfd, pid)
             trace._stock_elf(plan.executable_fd)
             loader._send(wire, _ACTOR_PLAN + _ROLES[action_role] + plan.config)
@@ -276,7 +282,7 @@ class _ActorProbe:
 
 
 @contextmanager
-def approved_actor(wire, *, supervisor_pid, supervisor_pidfd, scope, deadline):
+def approved_actor(wire, *, supervisor_pid, supervisor_pidfd, placement, deadline):
     """Consume the privately loaned endpoint around exactly one actor gesture.
 
     Use only in the pinned installed exercise under the stock login account.
@@ -284,12 +290,18 @@ def approved_actor(wire, *, supervisor_pid, supervisor_pidfd, scope, deadline):
     hit immediately around XTEST. Its collector callback must supply the fixed
     action_role selected by that path to loader.arm_probe. The supervisor
     independently limits the plan to the reviewed role and geometry.
+    `placement` must still be held by bind_click_scope(); it is rechecked
+    before sending the first arm packet.
     """
+    from .xorg_click_scope import _BoundClick
+
     try:
         with wire:
             _require(
-                type(scope) is ClickScope and loader._ACTOR.get() is None, _CATEGORY
+                type(placement) is _BoundClick and loader._ACTOR.get() is None,
+                _CATEGORY,
             )
+            scope = placement._claim_actor()
             uid, gid = _account(scope.browser)
             _require(
                 os.getuid() == os.geteuid() == uid
@@ -300,7 +312,9 @@ def approved_actor(wire, *, supervisor_pid, supervisor_pidfd, scope, deadline):
             _require(wire.getpeername() == "", _CATEGORY)
             loader._live_deadline(deadline)
             loader._live_pidfd(supervisor_pidfd, supervisor_pid)
-            actor = _ActorProbe(wire, supervisor_pid, supervisor_pidfd, scope, deadline)
+            actor = _ActorProbe(
+                wire, supervisor_pid, supervisor_pidfd, placement, deadline
+            )
             token = loader._ACTOR.set(actor)
             try:
                 yield

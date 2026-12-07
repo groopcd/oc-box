@@ -35,6 +35,7 @@ _MANAGER = "/org/freedesktop/login1"
 _AUTH = b"MIT-MAGIC-COOKIE-1"
 _FOCUS = b"\x2b\x00\x01\x00"  # GetInputFocus. Also an ordered round trip.
 _MAX_SETUP = 64 * 1024
+_MAX_DEVICE_REPLY = 8192
 _MAX_AUTH = 4096
 _MAX_SECONDS = 20
 _WIRE_SECONDS = 5
@@ -431,20 +432,20 @@ class _Wire:
         self.sequence = (self.sequence + 1) & 0xFFFF
         return self.sequence
 
-    def reply(self, sequence, deadline):
+    def reply(self, sequence, deadline, *, maximum=delivery._MAX_REPLY):
         head = self._read(delivery._HEADER, deadline)
         kind, _, observed, words = unpack_from("<BBHI", head)
         _require(
             kind == 1
             and observed == sequence
-            and delivery._HEADER + words * 4 <= delivery._MAX_REPLY,
+            and delivery._HEADER + words * 4 <= maximum <= _MAX_DEVICE_REPLY,
             "x11-wire-reply-unverified",
         )
         return head + self._read(words * 4, deadline)
 
-    def exchange(self, data, deadline):
+    def exchange(self, data, deadline, *, maximum=delivery._MAX_REPLY):
         seq = self.request(data, deadline)
-        return delivery.Exchange(data, seq, self.reply(seq, deadline))
+        return delivery.Exchange(data, seq, self.reply(seq, deadline, maximum=maximum))
 
     def quiet(self, deadline):
         _remaining(deadline)
@@ -484,7 +485,7 @@ def _versions(control, deadline):
     return xres, record
 
 
-def _recipient(control, xres, window, pid, deadline):
+def _recipient(control, xres, window, pid, deadline, *, expected_mask=None):
     """Prove the resource base before selecting any RECORD range."""
     category = "x11-recipient-unverified"
     clients = control.exchange(pack("<BBH", xres, 1, 1), deadline).reply
@@ -499,7 +500,13 @@ def _recipient(control, xres, window, pid, deadline):
     _require(len(owners) == 1, category)
     base, mask = owners[0]
     # 1, 2 and 3 are RECORD's Current/Future/AllClients selectors.
-    _require(base > 3 and mask > 0 and not base & mask, category)
+    _require(
+        base > 3
+        and mask > 0
+        and not base & mask
+        and (expected_mask is None or mask == expected_mask),
+        category,
+    )
     check = control.exchange(pack("<BBHIII", xres, 4, 4, 1, base, 2), deadline).reply
     _require(
         len(check) == 48
@@ -516,31 +523,37 @@ def _focus(control, deadline):
     return unpack_from("<I", reply, 8)[0]
 
 
-def _pointer(control, target, deadline):
-    """Require the exact pointer leaf and focus, with no modifiers or drag."""
+def _pointer_leaf(control, root, point, deadline):
+    """Follow only the reviewed pointer point down the one X11 root."""
     category = "x11-pointer-target-unverified"
-    _require(_focus(control, deadline) == target.window, category)
-    window = target.root
+    window = root
     seen = set()
     for _ in range(16):
         _require(window not in seen, category)
         seen.add(window)
         reply = control.exchange(pack("<BBHI", 38, 0, 2, window), deadline).reply
         _require(len(reply) == 32 and reply[1] == 1, category)
-        root, child, x, y, _, _, mask = unpack_from("<IIhhhhH", reply, 8)
+        actual_root, child, x, y, _, _, mask = unpack_from("<IIhhhhH", reply, 8)
         _require(
-            (root, x, y, mask) == (target.root, target.root_x, target.root_y, 0),
+            (actual_root, (x, y), mask) == (root, point, 0),
             category,
         )
         if not child:
-            _require(window == target.window, category)
-            return
+            return window
         window = child
     raise delivery.DeliveryUnverified(category)
 
 
+def _pointer(control, target, deadline):
+    """Require the exact pointer leaf and focus, with no modifiers or drag."""
+    category = "x11-pointer-target-unverified"
+    _require(_focus(control, deadline) == target.window, category)
+    leaf = _pointer_leaf(control, target.root, (target.root_x, target.root_y), deadline)
+    _require(leaf == target.window, category)
+
+
 def _covers_document(control, target, rect, deadline):
-    """Tie the checked document extent to the exact X11 recipient viewport."""
+    """Return the root-relative recipient viewport covering the checked document."""
     category = "x11-document-window-unverified"
     geometry = control.exchange(pack("<BBHI", 14, 0, 2, target.window), deadline).reply
     _require(len(geometry) == 32 and geometry[1] > 0, category)
@@ -558,6 +571,7 @@ def _covers_document(control, target, rect, deadline):
         and top + doc_height <= y + height,
         category,
     )
+    return x, y, width, height
 
 
 def _browser_point(browser, binding, target, deadline):
