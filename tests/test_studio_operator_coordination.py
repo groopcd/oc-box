@@ -38,6 +38,7 @@ digest = sha256(Path(__file__).read_bytes()).hexdigest()
 scope = operator["CaseScope"](
     "firefox" if mode == "wrong-case" else "brave", "primary", uid, gid,
     boot, "1" * 64, digest, "2" * 64, "3" * 64,
+    slot="primary-pair" if mode.startswith("pair-") else "primary_original_open_code",
 )
 try:
     if mode in ("fork", "rights", "surplus"):
@@ -61,12 +62,26 @@ try:
                 time.sleep(10)
             if mode == "exit":
                 sys.exit(0)
+            if mode.startswith("pair-"):
+                assert client.primary_plan.actions()[1] == ("primary", (21, 31))
+                client.prepare("blank", deadline=deadline)
             client.invitation(operator["Invitation"](link))
             if mode == "second-invitation":
                 client.invitation(operator["Invitation"](link))
             if mode == "wrong-origin":
                 manager = manager.replace("54321", "12345")
             review = operator["CropReview"]((1920, 1080), ((1, 10, 120, 25), (8, 60, 432, 45), (455, 72, 24, 24)))
+            if mode.startswith("pair-"):
+                for step in operator["_PAIR_STEPS"]:
+                    if step in operator["_PAIR_CROPS"]:
+                        if step == "crop-original" and mode == "pair-wrong-crop":
+                            step = "crop-primary"
+                        client.crop(review, manager_url=manager, deadline=deadline, step=step)
+                    else:
+                        client.prepare(step, deadline=deadline)
+                client.finish_primary(deadline=deadline)
+                assert client._wire.sock.fileno() == -1
+                sys.exit(0)
             if mode == "extra-after-last":
                 send = client._wire.send
                 def extra(body):
@@ -111,6 +126,27 @@ class ClosedRecords(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(operator.OperatorRefused):
                 operator.Invitation(bad)
+
+    def test_primary_plan_has_only_fixed_actions_and_no_paths(self):
+        points = tuple((20 + i, 30 + i) for i in range(12))
+        plan = operator.PrimaryPlan("a" * 64, "b" * 64, points)
+        self.assertEqual(plan, operator.PrimaryPlan._unpack(plan._pack()))
+        self.assertEqual(
+            [role for role, _ in plan.actions()],
+            [
+                "show-panels",
+                "primary",
+                "refresh-chat",
+                "open-original",
+                "primary_original_open_code",
+                "check-original-turn",
+                "return-chat",
+                "refresh-chat",
+            ],
+        )
+        for bad in (points[:-1], ((True, 31), *points[1:]), ((32768, 31), *points[1:])):
+            with self.subTest(bad=bad), self.assertRaises(operator.OperatorRefused):
+                operator.PrimaryPlan("a" * 64, "b" * 64, bad)
 
     def test_only_the_current_browser_role_and_exact_rectangles_are_admitted(self):
         review = operator.CropReview(_STAGE, _RECTS)
@@ -186,6 +222,7 @@ class KernelChannel(unittest.TestCase):
         self.terminal = Mock()
         self.terminal.invitation.return_value = None
         self.terminal.crop.return_value = True
+        self.terminal.prepare.return_value = True
 
     @staticmethod
     def domain(path):
@@ -260,6 +297,48 @@ class KernelChannel(unittest.TestCase):
         self.terminal.crop.return_value = False
         self.assertIs(channel.serve(peer, self.terminal), False)
         self.assertEqual(self.process.wait(timeout=3), 19)
+
+    def test_primary_pair_shows_one_link_and_reviews_both_roles_before_retirement(self):
+        plan = operator.PrimaryPlan(
+            "a" * 64, "b" * 64, tuple((20 + i, 30 + i) for i in range(12))
+        )
+        scope = replace(self.scope, slot="primary-pair")
+        for mode in ("pair-success", "pair-wrong-crop", "pair-decline-second"):
+            with self.subTest(mode=mode):
+                self.terminal.reset_mock()
+                self.terminal.crop.side_effect = [True, mode != "pair-decline-second"]
+                channel, peer = self.launch(mode, scope=scope)
+                if mode == "pair-wrong-crop":
+                    with self.assertRaises(operator.OperatorRefused):
+                        channel.serve(peer, self.terminal, primary_plan=plan)
+                else:
+                    self.assertIs(
+                        channel.serve(peer, self.terminal, primary_plan=plan),
+                        mode == "pair-success",
+                    )
+                self.assertEqual(
+                    self.process.wait(timeout=3), 0 if mode == "pair-success" else 19
+                )
+                self.terminal.invitation.assert_called_once()
+                self.assertEqual(
+                    self.terminal.mock_calls[0].args, ("brave", "blank", None)
+                )
+                self.assertEqual(
+                    [call.args[1] for call in self.terminal.crop.call_args_list],
+                    ["primary"]
+                    if mode == "pair-wrong-crop"
+                    else [
+                        "primary",
+                        "primary_original_open_code",
+                    ],
+                )
+                if mode != "pair-success":
+                    self.assertFalse(
+                        any(
+                            call.args[1] == "close-browser"
+                            for call in self.terminal.prepare.call_args_list
+                        )
+                    )
 
     def test_wrong_pidfd_does_not_reach_the_terminal(self):
         channel, peer = self.launch("success")

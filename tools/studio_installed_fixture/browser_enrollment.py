@@ -3,7 +3,12 @@
 from contextlib import contextmanager
 from time import monotonic, sleep
 
-from . import foreground_invitation as foreground, stock_browser, stock_window
+from . import (
+    foreground_invitation as foreground,
+    operator_coordination,
+    stock_browser,
+    stock_window,
+)
 
 
 _CATEGORY = "installed-stock-tab-enrollment-unverified"
@@ -29,8 +34,11 @@ def enroll(browser, invitation, operator, *, owner_role, deadline):
         type(browser) is stock_browser.StockBrowser
         and type(invitation) is foreground._Invitation
         and invitation.native_origin is not None
+        and type(operator) is operator_coordination.ExerciseOperator
         and type(owner_role) is str
         and owner_role in _OWNERS.get(browser._browser, ())
+        and operator._scope.browser == browser._browser
+        and operator._scope.owner_role == owner_role
         and type(deadline) in (int, float)
         and 0 < deadline - monotonic() <= 600
     )
@@ -41,7 +49,7 @@ def enroll(browser, invitation, operator, *, owner_role, deadline):
     ) as tab:
         tab.arm_navigation()
         operator.invitation(
-            browser._browser, owner_role, invitation.take(), deadline=deadline
+            operator_coordination.Invitation(invitation.take()), deadline=deadline
         )
         while monotonic() < deadline:
             browser.check_current()

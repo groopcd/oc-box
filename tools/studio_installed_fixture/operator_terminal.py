@@ -12,12 +12,30 @@ import termios
 from threading import current_thread, main_thread
 from time import monotonic
 
+from .operator_coordination import _PRIMARY_ACTIONS
+
 
 _CATEGORY = "studio-operator-terminal-unverified"
 _LINK = re.compile(
     r"http://manager\.[a-f0-9]{32}\.localhost:([1-9][0-9]{0,4})/studio"
     r"#([A-Za-z0-9_-]{43})"
 )
+_PRIMARY_INSTRUCTIONS = {
+    "blank": "In the newly launched stock browser, make its single existing tab show about:blank.",
+    "show-panels": "Position the pointer on Show approved panels.",
+    "chat-send": "Type the reviewed primary fixture line into Chat. Position the pointer on Send.",
+    "chat-refresh-primary": "Position the pointer on Refresh transcript.",
+    "chat-visible-primary": "Leave the primary fixture turn visible in Chat.",
+    "open-original": "Position the pointer on Original OpenCode.",
+    "original-visible-primary": "Leave the primary fixture turn and its Copy response control visible in Original OpenCode.",
+    "original-send": "Type the reviewed second fixture line into Original OpenCode. Position the pointer on its Send.",
+    "check-original-turn": "Position the pointer on Check turn in the first-party controls above Original OpenCode.",
+    "original-visible-original": "Leave the second fixture turn and its Copy response control visible in Original OpenCode.",
+    "return-chat": "Position the pointer on Chat.",
+    "chat-refresh-original": "Position the pointer on Refresh transcript.",
+    "chat-visible-original": "Leave the second fixture turn visible in Chat.",
+    "close-browser": "Close the exact fixture window from the stock browser UI.",
+}
 
 
 class OperatorTerminalRefused(ValueError):
@@ -163,9 +181,36 @@ class _Terminal:
             "These three rectangles only, twice; cursor hidden. Keep Original in place.\n"
             f"Type {phrase} and press Enter to approve: "
         )
+        return self._decision("".join(prompt).encode("ascii"), phrase, deadline)
+
+    def prepare(self, browser, step, point, *, deadline):
+        """Schedule only the exact primary fixture's fixed manual preparation."""
+        _require(
+            browser in ("brave", "firefox")
+            and step in _PRIMARY_INSTRUCTIONS
+            and (point is not None) == (step in _PRIMARY_ACTIONS)
+        )
+        if point is not None:
+            _require(
+                type(point) is tuple
+                and len(point) == 2
+                and all(type(part) is int and 0 <= part <= 32767 for part in point)
+            )
+        phrase = f"READY {secrets.token_hex(8)}"
+        geometry = f" Reviewed point: ({point[0]}, {point[1]})." if point else ""
+        instruction = _PRIMARY_INSTRUCTIONS[step]
+        message = (
+            f"\nStudio {browser}: {instruction}{geometry}\n"
+            "Do not activate Send or click a scheduled fixture button. "
+            "Keep the browser focused; respond on this separate terminal.\n"
+            f"Type {phrase} and press Enter when ready: "
+        )
+        return self._decision(message.encode("ascii"), phrase, deadline)
+
+    def _decision(self, prompt, phrase, deadline):
         with self._use():
             _require(not select.select([self._fd], [], [], 0)[0])
-            self._write("".join(prompt).encode("ascii"), deadline)
+            self._write(prompt, deadline)
             _require(
                 select.select([self._fd], [], [], _remaining(deadline))[0] == [self._fd]
             )

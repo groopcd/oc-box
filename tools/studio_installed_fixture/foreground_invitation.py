@@ -351,6 +351,7 @@ def review_panels(
         ),
         deadline,
     )
+    child._studio_panels_ready = True
 
 
 def review_terminal_connection(
@@ -375,6 +376,22 @@ def review_terminal_connection(
     _review_sequence(
         master, child, ((_CONNECT_REVIEW, prompt, b"CONNECT TERMINAL\n"),), deadline
     )
+
+
+def disconnect_reviewed_owner(master, child, *, deadline):
+    """Send one normal disconnect only at this foreground's matched wait prompt."""
+    _require(
+        type(child) is HeldSendChild
+        and getattr(child, "_studio_panels_ready", False)
+        and not getattr(child, "_studio_disconnect_spent", False)
+        and monotonic() < deadline
+    )
+    child._studio_disconnect_spent = True
+    slave = _binding(master, child)
+    _require(not select.select([master], [], [], 0)[0] and monotonic() < deadline)
+    _require(_binding(master, child) == slave and os.write(master, b"\n") == 1)
+    # This requests disconnect only. A fast exit is allowed; the caller must
+    # collect the original result, strict EOF, exact reap and stopped readback.
 
 
 def take(master, child, *, deadline):
