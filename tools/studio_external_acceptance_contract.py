@@ -940,6 +940,7 @@ def workspace_only_v2_worker_observations(
     oracle,
     *,
     coordination,
+    batch_admission=None,
 ):
     """Adjudicate four private worker snapshots using the pinned coordinator.
 
@@ -960,7 +961,15 @@ def workspace_only_v2_worker_observations(
     inputs, receipts = coordinator.completed_batch()
     profile = WORKSPACE_ONLY_V2_PROFILE
     require(type(case_snapshots) is tuple and len(case_snapshots) == len(receipts))
-    common_admission = None
+    common_admission = (
+        None
+        if batch_admission is None
+        else {
+            key: value
+            for key, value in batch_admission.items()
+            if key != "launcher_sha256"
+        }
+    )
     cases = []
     operator_receipts = {}
     for receipt, snapshots in zip(receipts, case_snapshots, strict=True):
@@ -1018,7 +1027,7 @@ def workspace_only_v2_worker_observations(
 
 
 def workspace_only_v2_worker_summary(
-    coordinator, case_snapshots, admission_sha256, oracle, *, coordination
+    coordinator, case_snapshots, admission, admission_sha256, oracle, *, coordination
 ):
     """Build the public-shape summary from the live, verified coordinator.
 
@@ -1027,8 +1036,13 @@ def workspace_only_v2_worker_summary(
     result. The private worker receipts and raw snapshots stay in the runner.
     """
     require(_sha(admission_sha256))
+    require_workspace_only_handoff(admission, profile=WORKSPACE_ONLY_V2_PROFILE)
     pairs = workspace_only_v2_worker_observations(
-        coordinator, case_snapshots, oracle, coordination=coordination
+        coordinator,
+        case_snapshots,
+        oracle,
+        coordination=coordination,
+        batch_admission=admission,
     )
     return {
         "format": WORKSPACE_ONLY_V2_LIVE_FORMAT,
