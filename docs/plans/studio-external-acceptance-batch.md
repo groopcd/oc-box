@@ -699,7 +699,10 @@ verified 1× geometry. Stock `Stream.Parameters` cannot attest the origin.
 validates the packed plane before reading it, and reports source and consumer
 retirement separately. The live fixture still needs to bind the same-seat
 connection, the pinned compositor and the operator's approved geometry, and
-join both native teardown receipts before returning crop evidence.
+recheck that binding before publishing crop evidence. `studio_area_snapshot.c`
+joins the exact request and both retirement results; it returns the sealed
+frame only after the native session, PipeWire source and consumer have all
+retired.
 
 ### Native Send witness handoff (source only)
 

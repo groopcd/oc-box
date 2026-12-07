@@ -56,6 +56,7 @@ class MutterRecordAreaTests(unittest.TestCase):
 
         temp = cls.enterClassContext(TemporaryDirectory(prefix="studio-record-area-"))
         cls.helper = str(Path(temp) / "peer")
+        cls.snapshot_helper = Path(temp) / "snapshot"
         subprocess.run(
             [
                 cc,
@@ -69,6 +70,23 @@ class MutterRecordAreaTests(unittest.TestCase):
                 *shlex.split(flags.stdout),
                 "-o",
                 cls.helper,
+            ],
+            check=True,
+            timeout=30,
+        )
+        subprocess.run(
+            [
+                cc,
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{_FIXTURE}",
+                str(_ROOT / "tests" / "studio_area_snapshot_peer.c"),
+                str(_FIXTURE / "studio_area_snapshot.c"),
+                *shlex.split(flags.stdout),
+                "-o",
+                str(cls.snapshot_helper),
             ],
             check=True,
             timeout=30,
@@ -95,6 +113,11 @@ class MutterRecordAreaTests(unittest.TestCase):
 
     def test_exact_calls_same_sender_and_readback(self):
         self._case("exact", ("Get", *_FULL, *_FULL, "disconnected"))
+
+    def test_frame_loan_requires_mutter_and_pipewire_retirement(self):
+        subprocess.run(
+            [self.snapshot_helper], check=True, timeout=5, preexec_fn=_no_core
+        )
 
     def test_checked_owner_and_version_before_creation(self):
         self._case("owner", ())
