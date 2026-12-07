@@ -1,11 +1,8 @@
-"""Source-only handoff for the Original visible pair's three RGB24 crops.
+"""Reviewed two-sample handoff for the Original visible pair's exact RGB24 crops.
 
-The candidate source is Mutter RecordArea's compositor scene, not scanout.
-This module doesn't discover or open a compositor, PipeWire, or a consent
-dialog. A future pinned fixture must independently verify a same-seat,
-unscaled stage and browser/window coordinate binding, prove the exact native
-area source before reading any pixels, and arrange a separate operator review.
-Stock screen/monitor portal consent is not that review.
+The source is Mutter RecordArea's compositor scene. The installed fixture's
+``original_live_capture`` binds it to the seated Xorg stage, independently
+checks the browser window, and obtains the exact crop-only operator review.
 """
 
 from dataclasses import dataclass
@@ -194,11 +191,9 @@ class AreaCapture:
     partial creation). Require positive session closure from the pinned Mutter
     owner and retirement of the exact PipeWire stream and consumer before
     returning a matched ``RetiredArea``. This handoff cannot infer backend proof
-    from pixels or authenticate its callbacks. The fixture's
-    ``mutter_record_area.h`` component can supply the node for the exact
-    request and verify its Mutter session closure. Future live wiring must
-    independently pin the seat, compositor and PipeWire connection, verify
-    the exact node and consumer retirement, and supply operator review.
+    from pixels or authenticate its callbacks. The installed adapter delivers
+    its loan only after the exact Mutter and PipeWire objects have retired
+    and the one-shot worker has been reaped.
     """
 
     def __init__(
