@@ -51,6 +51,7 @@ if __package__:
         vault,
         workspace_control,
         workspace_identity,
+        workspace_reset,
         workspace_service,
     )
 else:
@@ -73,6 +74,7 @@ else:
     import vault
     import workspace_control
     import workspace_identity
+    import workspace_reset
     import workspace_service
 
 PACKAGE = Path(__file__).resolve().parent
@@ -153,6 +155,11 @@ class HistoryWaitTimeout(BoxError):
 _TTY_PROGRESS = ContextVar("oc_box_tty_progress", default=())
 _QUIET_SYNC_BINDING = ContextVar("oc_box_quiet_sync_binding", default=None)
 _GUARDED_PURGE_HISTORY = ContextVar("oc_box_guarded_purge_history", default=None)
+_RESET_CONTAINER = ContextVar("oc_box_reset_container", default=(None, None))
+_RESET_CONTAINER_MISSING = (
+    "The existing workspace container is missing. To rebuild it explicitly, "
+    "use 'oc-box reset --recreate'."
+)
 
 
 class _QuietSyncBinding:
@@ -556,7 +563,7 @@ def _startup_logo_choice(args):
     return default
 
 
-def configure_host_drop(path, data, args, version, *, saved=None):
+def configure_host_drop(path, data, args, version, *, saved=None, persist=True):
     """Resolve the separate host preference before unlock or lifecycle changes."""
     if getattr(args, "_host_drop_resolved", False):
         return
@@ -591,7 +598,7 @@ def configure_host_drop(path, data, args, version, *, saved=None):
                     raise
                 if sys.stdin.isatty() and sys.stdout.isatty():
                     report_host_import_refusal("Host file importing", error)
-        if requested is not None:
+        if requested is not None and persist:
             workspace_preferences.set_host_drop(path, data["id"], requested)
             startup_output.line(
                 "oc-box: Saved workspace host importing: "
@@ -694,7 +701,7 @@ def effective_host_clipboard_symlinks(args):
     return True if value is None else value
 
 
-def configure_host_clipboard_preferences(path, data, args, version):
+def configure_host_clipboard_preferences(path, data, args, version, *, persist=True):
     """Resolve saved future-client policy without ever reading clipboard contents."""
     if getattr(args, "_host_clipboard_resolved", False):
         return
@@ -744,7 +751,7 @@ def configure_host_clipboard_preferences(path, data, args, version):
             if requested is True or symlinks is not None:
                 raise
             report_host_import_refusal("Host clipboard importing", error)
-        if requested is not None or symlinks is not None:
+        if persist and (requested is not None or symlinks is not None):
             workspace_preferences.set_preferences(
                 path,
                 data["id"],
@@ -1702,7 +1709,7 @@ def inspect_owned(data, *, env=None, local_only=False, private=False, timeout=No
     return info
 
 
-def validate_podman_arg(value):
+def validate_podman_arg(value, *, legacy_swap=False, legacy_cpu=False):
     """One literal long-option token, never a shell command or image/command."""
     if not re.fullmatch(r"--[a-z][a-z0-9-]*(?:=[^\x00\r\n]*)?", value):
         raise BoxError(
@@ -1728,6 +1735,10 @@ def validate_podman_arg(value):
         "--memory": "--memory",
         "--pids-limit": "--pids-limit",
     }
+    if not legacy_swap:
+        dedicated["--memory-swap"] = "--swap"
+    if not legacy_cpu:
+        dedicated.update({"--cpu-period": "--cpus", "--cpu-quota": "--cpus"})
     if name in protected:
         raise BoxError(
             f"{name} is managed by oc-box and cannot be passed through --podman-arg."
@@ -1761,8 +1772,7 @@ def validate_device(value):
         )
 
 
-def configure_podman_options(data, args):
-    """Append explicit settings, or clear them, without erasing saved defaults."""
+def podman_settings(data, args):
     devices = [] if args.clear_devices else list(data.get("devices", []))
     options = [] if args.clear_podman_args else list(data.get("podman_args", []))
     for value in args.device or []:
@@ -1771,12 +1781,18 @@ def configure_podman_options(data, args):
     for value in args.podman_arg or []:
         if value not in options:
             options.append(value)
+    return devices, options
+
+
+def configure_podman_options(data, args):
+    """Append explicit settings, or clear them, without erasing saved defaults."""
+    devices, options = podman_settings(data, args)
     changed = devices != data.get("devices", []) or options != data.get(
         "podman_args", []
     )
     if changed and args.command != "reset" and inspect_owned(data) is not None:
         raise BoxError(
-            "Changing saved devices or Podman arguments requires 'oc-box reset' with the requested options. Project files and the private home/session volume are retained; OS packages are rebuilt."
+            "Changing saved devices or Podman arguments requires 'oc-box reset --recreate' with the requested options. Project files and the private home/session volume are retained; OS packages are rebuilt."
         )
     data["devices"] = devices
     data["podman_args"] = options
@@ -1870,8 +1886,13 @@ def create_container(path, data, *, environment=None):
         )
     for device in data.get("devices", []):
         validate_device(device)
+    legacy_cpu = workspace_reset.cpu_create_args(data["cpus"])[0] == "--cpus"
     for option in data.get("podman_args", []):
-        validate_podman_arg(option)
+        validate_podman_arg(
+            option,
+            legacy_swap="swap" not in data,
+            legacy_cpu=legacy_cpu,
+        )
     warn_device_access(data)
     if not lifecycle_output.concise():
         startup_output.line(
@@ -1931,10 +1952,17 @@ def container_create_args(data, project, *, conversion=None):
         "--network=pasta:--no-map-gw,--map-host-loopback,169.254.1.2",
         "--add-host",
         "host.containers.internal:169.254.1.2",
-        "--cpus",
-        data["cpus"],
+        *workspace_reset.cpu_create_args(data["cpus"]),
         "--memory",
         data["memory"],
+        *(
+            (
+                "--memory-swap",
+                str(workspace_reset.swap_total(sys.modules[__name__], data)),
+            )
+            if "swap" in data
+            else ()
+        ),
         "--pids-limit",
         str(data["pids"]),
         "--workdir",
@@ -1991,7 +2019,10 @@ def start_container(path, data):
             raise BoxError("The original stopped history source changed before start.")
     else:
         info = inspect_owned(data)
+    _, reset_container = _RESET_CONTAINER.get()
     if info is None:
+        if reset_container is not None:
+            raise BoxError(_RESET_CONTAINER_MISSING)
         if data.get("ready"):
             startup_output.line(
                 "Previous container is missing; recreating its OS environment.",
@@ -1999,6 +2030,10 @@ def start_container(path, data):
             )
         create_container(path, data)
         info = inspect_owned(data)
+    if reset_container is not None and info.get("Id") != reset_container:
+        raise BoxError(
+            "The existing workspace container changed before startup; use 'oc-box reset --plan' to review."
+        )
     mounts = info.get("Mounts", [])
     if not any(
         m.get("Destination") == container_project(data)
@@ -2023,7 +2058,7 @@ def start_container(path, data):
         _verify_quiet_sync_source(data, binding)
         binding.start_verified = True
     elif not info["State"]["Running"]:
-        podman("start", data["container"], capture=True)
+        podman("start", reset_container or data["container"], capture=True)
     if not data.get("ready"):
         try:
             install_baseline(data)
@@ -2152,6 +2187,10 @@ def stop_container(data, *, env=None, local_only=False, timeout=None):
         return
     if guarded is not None:
         data = {**data, "container": guarded.record.container}
+    else:
+        reset_name, reset_container = _RESET_CONTAINER.get()
+        if data["container"] == reset_name:
+            data = {**data, "container": reset_container}
     options = {"env": env} if env is not None else {}
     if timeout is not None:
         options["timeout"] = timeout
@@ -3320,7 +3359,7 @@ def prepare_runtime(
                 if checked.returncode:
                     raise BoxError(
                         "Plugin dependencies contain a known unsafe glob, minimatch, "
-                        "or cross-spawn version or their resolution could not be "
+                        "cross-spawn, or tar version or their resolution could not be "
                         "verified. "
                         "Review your OpenCode plugin dependency overrides."
                     )
@@ -5459,7 +5498,7 @@ def launch_environment(
         {**data, "container": quiet_binding.container} if quiet_binding else None
     )
     manual_closing_source = client_returned = owner_closed = False
-    error, owner = None, None
+    error, owner, pressure_monitor = None, None, None
     stop_token, source, cleanup_data = None, None, data
     control_refusal = "control-unavailable"
     if guarded:
@@ -5492,6 +5531,30 @@ def launch_environment(
                 if guarded
                 else start_container(path, manual_source or data)
             )
+        if args.command in ("start", "reset", "web"):
+            if __package__:
+                from . import resource_monitor
+            else:
+                import resource_monitor
+            pressure_monitor = resource_monitor.start(
+                sys.modules[__name__], path, data, initial_info, stop_token=stop_token
+            )
+            try:
+                auto_limits = resource_monitor.read_policy(path)
+            except (OSError, ValueError):
+                startup_output.line(
+                    "oc-box: Resource policy could not be verified; automatic increases are off.",
+                    file=sys.stderr,
+                )
+            else:
+                if auto_limits and (
+                    pressure_monitor is None or not pressure_monitor.allow_updates
+                ):
+                    startup_output.line(
+                        "oc-box: Automatic resource increases are unavailable for this run; "
+                        "check the workspace's local cgroup v2 and runtime settings.",
+                        file=sys.stderr,
+                    )
         migration = runtime_safeguard.entrypoint_migration
         if guarded and migration.needs_bootstrap(data):
             install_baseline(data, guarded=guarded)
@@ -5620,7 +5683,14 @@ def launch_environment(
                 if history_reader.snapshot_profile(version) is None:
                     history_recovery.report_compatibility_refusal("unsupported-version")
             history_started = True
-            code = launch_client(path, data, args, version, exported, owner)
+            if pressure_monitor is not None:
+                pressure_monitor.owner = owner
+                pressure_monitor.active.set()
+            try:
+                code = launch_client(path, data, args, version, exported, owner)
+            finally:
+                if pressure_monitor is not None:
+                    pressure_monitor.active.clear()
             client_returned = True
         owner_closed = True
         if owner and report.attempted:
@@ -5709,6 +5779,8 @@ def launch_environment(
         raise
     finally:
         history_recovery.REPORT.reset(report_token)
+        if pressure_monitor is not None:
+            pressure_monitor.active.clear()
         try:
             if cleanup_data is data and (
                 quiet_binding is None or quiet_binding.start_requested
@@ -5811,17 +5883,24 @@ def launch_environment(
                         raise
         finally:
             _QUIET_SYNC_BINDING.reset(binding_token)
-            if report.attempted:
-                _report_history_result(report, recovered=recovered, error=error)
-                if (
-                    not concise
-                    and not recovered
-                    and report.reason is None
-                    and (
-                        manual_populated if args.command == "sync" else report.populated
-                    )
-                ):
-                    _announce_history_synced()
+            try:
+                if report.attempted:
+                    _report_history_result(report, recovered=recovered, error=error)
+                    if (
+                        not concise
+                        and not recovered
+                        and report.reason is None
+                        and (
+                            manual_populated
+                            if args.command == "sync"
+                            else report.populated
+                        )
+                    ):
+                        _announce_history_synced()
+            finally:
+                if pressure_monitor is not None:
+                    with contextlib.suppress(OSError, ValueError, RuntimeError):
+                        pressure_monitor.close()
     if recovered and not concise:
         history_recovery.announce_saved()
         _announce_history_synced(recovered=True)
@@ -6423,7 +6502,7 @@ def parser():
     )
     result.add_argument(
         "--distro",
-        help="distribution for a new environment; use 'reset --distro NAME' to switch",
+        help="distribution for a new environment; see 'oc-box reset --help' to switch",
     )
     group = result.add_mutually_exclusive_group()
     group.add_argument(
@@ -6574,6 +6653,34 @@ def parser():
         metavar="N",
         help="process limit, at least 32 (new workspace default: 2048)",
     )
+    result.add_argument(
+        "--plan",
+        dest="reset_plan",
+        action="store_true",
+        help="with reset, preview the selected action without engine probes or writes",
+    )
+    result.add_argument(
+        "--recreate",
+        dest="reset_recreate",
+        action="store_true",
+        help="with reset, explicitly rebuild the OS and launch OpenCode",
+    )
+    result.add_argument(
+        "--swap",
+        metavar="SIZE",
+        help="with reset, set a swap-only ceiling in addition to the RAM limit",
+    )
+    for option, metavar, resource in (
+        ("pids", "N|off", "task count"),
+        ("cpus", "N|off", "CPU cores"),
+        ("memory", "SIZE|off", "RAM"),
+        ("swap", "SIZE|off", "swap"),
+    ):
+        result.add_argument(
+            f"--auto-{option}-max",
+            metavar=metavar,
+            help=f"with reset, save a host-only ceiling for automatic {resource} increases; off disables it",
+        )
     result.add_argument(
         "--device",
         action="append",
@@ -6811,7 +6918,7 @@ def _logging_options_requested(args):
 def _informational_request(args):
     return any(
         getattr(args, name, False)
-        for name in ("status", "version", "about", "json", "table")
+        for name in ("status", "version", "about", "json", "table", "reset_plan")
     )
 
 
@@ -6859,6 +6966,26 @@ def _validate_logging_options(args):
         args.command not in _LOGGING_COMMANDS or _informational_request(args)
     ):
         raise BoxError(_LOGGING_SCOPE_ERROR)
+
+
+def _validate_reset_options(args):
+    if args.command != "reset" and (
+        getattr(args, "reset_plan", False)
+        or getattr(args, "reset_recreate", False)
+        or any(
+            getattr(args, option, None) is not None
+            for option in (
+                "swap",
+                "auto_pids_max",
+                "auto_cpus_max",
+                "auto_memory_max",
+                "auto_swap_max",
+            )
+        )
+    ):
+        raise BoxError(
+            "--plan, --recreate, --swap and automatic resource ceilings apply only to reset."
+        )
 
 
 def _validate_interrupted_repair_options(args):
@@ -7200,7 +7327,7 @@ def _stop_selected(path, data, *, admitted=False, guard_binding=None):
 
 @contextlib.contextmanager
 def _ordinary_registry_route(
-    path, workspace_id, command, *, registration=None, selected=None
+    path, workspace_id, command, *, registration=None, selected=None, read_only=False
 ):
     if __package__:
         from . import web_studio_guest_durable_fence as guest_fence
@@ -7223,6 +7350,7 @@ def _ordinary_registry_route(
             allow_equal_registration_replacement=(
                 command == "stop" and registration is not None
             ),
+            read_only=read_only,
         ) as check_route:
             if selected is not None and selected() is not True:
                 raise guest_fence.GuestFenceError()
@@ -7239,8 +7367,10 @@ def _ordinary_registry_route(
         raise refusal() from None
 
 
-def _ordinary_workspace_route(path, data, command):
-    return _ordinary_registry_route(path, data.get("id"), command, registration=data)
+def _ordinary_workspace_route(path, data, command, *, read_only=False):
+    return _ordinary_registry_route(
+        path, data.get("id"), command, registration=data, read_only=read_only
+    )
 
 
 @contextlib.contextmanager
@@ -7314,7 +7444,82 @@ def _stop_v2(path, data, *, before_effects=None):
         raise BoxError(str(exc)) from None
 
 
+def _reset_request(path, data, args):
+    box = sys.modules[__name__]
+    if data.get("version") != 2:
+        raise BoxError("Reset requires a supported workspace registration.")
+    if data.get("restore_incomplete"):
+        raise BoxError(
+            "This workspace restore did not finish. Preserve its recovery staging before retrying into a new destination."
+        )
+    migration = runtime_safeguard.entrypoint_migration
+    if migration.FIELD in data:
+        raise BoxError(migration.PENDING)
+    if migration.RETIRE in data:
+        raise BoxError(migration.RETIRE_PENDING)
+    if migration.RECEIPT in data or runtime_safeguard.load(box, path) is not None:
+        raise BoxError(
+            "Reset is unavailable on a runtime-guarded workspace. Use guarded start or sync with the admitted version, or back up the workspace."
+        )
+    current_path, _ = find_workspace(data["project"])
+    if current_path != path:
+        raise BoxError(
+            "Project marker does not match the selected workspace; refusing to reset it. Use 'oc-box --status' to select the current workspace."
+        )
+    request = workspace_reset.request(box, args, data)
+    intent = workspace_reset.pending(box, path, data)
+    if (
+        intent is not None
+        and not args.reset_plan
+        and (request.mode != "fixed" or request.limits != intent["limits"])
+    ):
+        raise BoxError(workspace_reset.PENDING_MESSAGE)
+    if request.preferences:
+        saved = workspace_ui_preferences(path, data)
+        if (
+            request.mode in ("client", "recreate", "recreate-required")
+            and "host_clipboard_symlinks" in request.preferences
+            and not request.preferences.get(
+                "host_clipboard", saved.get("host_clipboard", False)
+            )
+        ):
+            raise BoxError(
+                "Clipboard symlink options require --host-clipboard or a saved enabled preference on a native launch."
+            )
+    if args.host_file_open is True and request.settings.get(
+        "podman_args", data.get("podman_args")
+    ):
+        raise BoxError("--host-file-open cannot be used with custom Podman arguments.")
+    return request, intent
+
+
+def _reset_without_launch(path, data, args, request):
+    box = sys.modules[__name__]
+    if os.environ.get("OC_BOX_CONTAINER") == "1":
+        raise BoxError("Run 'oc-box reset' from the host.")
+    lifecycle_output.bind_workspace(data["id"])
+    if request.mode == "preferences":
+        workspace_reset.save_preferences(box, path, data, request)
+        return 0
+    if request.mode == "policy":
+        workspace_reset.save_policy(box, path, request)
+        return 0
+    with workspace_lock(path):
+        selected, data = find_workspace(None, data["id"])
+        if selected != path or not data:
+            raise BoxError(
+                "The workspace registration changed; retry with the intended workspace."
+            )
+        rechecked, intent = _reset_request(path, data, args)
+        if request != rechecked:
+            raise BoxError(
+                "The reset plan changed during selection; retry after reviewing 'oc-box reset --plan'."
+            )
+        return workspace_reset.apply_fixed(box, path, data, request, intent)
+
+
 def _main_command(args, argv):
+    _validate_reset_options(args)
     if getattr(args, "repair_interrupted", False):
         _validate_interrupted_repair_options(args)
         if __package__:
@@ -7465,7 +7670,8 @@ def _main_command(args, argv):
         raise BoxError(
             "--host-file-open/--no-host-file-open apply only to native start/reset TUI clients."
         )
-    validate_host_file_open(args)
+    if args.command != "reset":
+        validate_host_file_open(args)
     if args.host_drop is not None and (
         args.command not in ("start", "reset")
         or args.status
@@ -7476,7 +7682,7 @@ def _main_command(args, argv):
         raise BoxError(
             "--host-drop/--no-host-drop apply only to native start/reset TUI clients."
         )
-    if args.host_drop is True:
+    if args.command != "reset" and args.host_drop is True:
         validate_host_drop()
     if (
         args.host_clipboard is not None or args.host_clipboard_symlinks is not None
@@ -7490,7 +7696,8 @@ def _main_command(args, argv):
         raise BoxError(
             "Host clipboard options apply only to native start/reset TUI clients."
         )
-    configure_host_clipboard(args)
+    if args.command != "reset":
+        configure_host_clipboard(args)
     if args.no_vault and (
         args.command not in ("start", "reset", "web")
         or args.status
@@ -7814,7 +8021,10 @@ def _main_command(args, argv):
 
 
 def _workspace_command(args, argv, routing, *, owning_start_option):
+    supervised = runtime_safeguard.studio_supervised()
     selection = None
+    reset_selection = None
+    backend_checked = False
     recheck_route = None
     recheck_bulk = None
     invalid_registration = None
@@ -7846,6 +8056,8 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 # The single-record diagnostic exception cannot certify
                 # the whole registry for recursive project removal.
                 raise _bulk_purge_refusal() from None
+            if args.command == "reset" and args.reset_plan:
+                raise
             # Keep the existing backend diagnostic order for an identified
             # malformed legacy row only after proving this exact registry has
             # no managed fence. It is not a candidate for update or launch.
@@ -7864,17 +8076,79 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
             if data is not None:
                 if bulk:
                     recheck_bulk = routing.enter_context(_bulk_purge_route(path))
-                recheck_route = routing.enter_context(
-                    _ordinary_workspace_route(path, data, args.command)
-                )
+                if args.command != "reset":
+                    recheck_route = routing.enter_context(
+                        _ordinary_workspace_route(path, data, args.command)
+                    )
             elif bulk:
                 raise BoxError(
                     "No oc-box workspace registered here. Use 'oc-box list' or '--workspace ID'."
                 )
+    if supervised and (
+        args.command != "start"
+        or selection is None
+        or not selection[1]
+        or selection[1].get("ready") is not True
+        or selection[1].get("opencode_version") != "2.4.1"
+    ):
+        raise BoxError(
+            "Studio conversion supervision requires an eligible owning start."
+        )
     if args.command in ("start", "reset"):
         startup_output.configure(lambda: _startup_logo_choice(args))
+    if args.command == "reset":
+        # Keep legacy launch diagnostics after the exact registry has been
+        # checked for a managed Studio fence.
+        if not args.reset_plan and workspace_reset.legacy(args):
+            if selection is not None and selection[1] is not None:
+                recheck_route = routing.enter_context(
+                    _ordinary_workspace_route(*selection, args.command)
+                )
+            if recheck_route is not None:
+                recheck_route()
+            with loading_stage("Checking rootless Podman", stage="backend"):
+                check_backend(feature="launch")
+            backend_checked = True
+        if invalid_registration is not None:
+            recheck_route()
+            raise invalid_registration
+        reset_selection = selection
+        path, data = reset_selection
+        if not data:
+            raise BoxError(
+                "No oc-box workspace registered here. Use 'oc-box list' or '--workspace ID'."
+            )
+        with _ordinary_workspace_route(
+            path, data, args.command, read_only=True
+        ) as check_preview:
+            request, intent = _reset_request(path, data, args)
+            check_preview()
+        if args.reset_plan:
+            return workspace_reset.preview(request, intent)
+        if request.mode == "recreate-required":
+            raise BoxError(
+                "Changing the distribution, devices or Podman arguments requires 'oc-box reset --recreate'."
+            )
+        if request.mode == "unchanged":
+            print(
+                "Requested creation settings already match the registration; no rebuild."
+            )
+            return 0
+        if recheck_route is None:
+            recheck_route = routing.enter_context(
+                _ordinary_workspace_route(path, data, args.command)
+            )
+        if request.mode in ("preferences", "policy", "fixed"):
+            recheck_route()
+            return _reset_without_launch(path, data, args, request)
+        args._reset_request = request
+        validate_host_file_open(args, data=data)
+        if args.host_drop is True:
+            validate_host_drop()
+        configure_host_clipboard(args)
     if (
         args.command == "start"
+        and not supervised
         and invalid_registration is None
         and os.environ.get("OC_BOX_CONTAINER") != "1"
     ):
@@ -7933,7 +8207,7 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         recheck_route()
     if recheck_bulk is not None:
         recheck_bulk()
-    if not args.repair_private_home and not stop_v2:
+    if not args.repair_private_home and not stop_v2 and not backend_checked:
         with loading_stage("Checking rootless Podman", stage="backend"):
             check_backend(
                 **(
@@ -8005,6 +8279,13 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
             "This workspace uses the retired experimental tool-routing design. Purge it with the older launcher before creating a new environment."
         )
     lifecycle_output.bind_workspace(data.get("id"))
+    if args.command in (
+        "start",
+        "sync",
+        "web",
+        "terminal",
+    ) and workspace_reset.pending(sys.modules[__name__], path, data):
+        raise BoxError(workspace_reset.PENDING_MESSAGE)
     # Explicit stop is usable from a second terminal. Tool calls
     # never auto-restart a stopped container; the running TUI can then be exited.
     if args.command == "stop":
@@ -8016,7 +8297,10 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         print("Container stopped; files, packages, and conversations retained.")
         return 0
     if (
-        args.command in ("start", "terminal", "web")
+        (
+            args.command in ("start", "terminal", "web")
+            or (reset_selection is not None and args._reset_request.mode == "client")
+        )
         and opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
         and not runtime_safeguard.entrypoint_migration.in_progress(data)
     ):
@@ -8057,23 +8341,27 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 else:
                     from terminal_ui import run_tui as relay
                 return relay(command, env=command.environment, show_loading=False)
-        if args.command == "start" and workspace_service.controller_running(
+        if args.command in ("start", "reset") and workspace_service.controller_running(
             sys.modules[__name__], data
         ):
+            if supervised:
+                raise BoxError(
+                    "Studio conversion supervision requires an eligible owning start."
+                )
             recheck_route()
             if any(
                 (
                     args.new,
                     args.import_session,
                     args.model,
-                    args.distro,
+                    args.distro if reset_selection is None else None,
                     args.cpus,
                     args.memory,
                     args.pids_limit is not None,
-                    args.device,
-                    args.podman_arg,
-                    args.clear_devices,
-                    args.clear_podman_args,
+                    args.device if reset_selection is None else None,
+                    args.podman_arg if reset_selection is None else None,
+                    args.clear_devices if reset_selection is None else False,
+                    args.clear_podman_args if reset_selection is None else False,
                     args.no_vault,
                     args.image_preview is not None,
                     getattr(args, "runtime_guard", False),
@@ -8086,16 +8374,21 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
                 )
             validate_host_file_open(args, data.get("opencode_version"), data)
             saved = workspace_ui_preferences(path, data)
+            defer = {"persist": False} if reset_selection is not None else {}
             configure_host_drop(
-                path, data, args, data.get("opencode_version"), saved=saved
+                path, data, args, data.get("opencode_version"), saved=saved, **defer
             )
             configure_host_clipboard_preferences(
-                path, data, args, data.get("opencode_version")
+                path, data, args, data.get("opencode_version"), **defer
             )
             configure_host_clipboard(args, data.get("opencode_version"))
             with workspace_service.attach(
                 sys.modules[__name__], path, data
             ) as connection:
+                if reset_selection is not None:
+                    workspace_reset.save_preferences(
+                        sys.modules[__name__], path, data, args._reset_request
+                    )
                 if saved.get("addons", {}).get("activity-timeline", False):
                     startup_output.line(
                         "oc-box: Activity timeline is available only on the owning TUI launch.",
@@ -8220,9 +8513,24 @@ def _locked_workspace_command(
             raise BoxError(migration.RETIRE_PENDING)
     record = (
         runtime_safeguard.load(sys.modules[__name__], path)
-        if args.command in ("start", "reset", "sync", "web", "terminal", "purge")
+        if args.command in ("start", "sync", "web", "terminal", "purge")
         else None
     )
+    reset = None
+    if args.command == "reset":
+        reset, _ = _reset_request(path, data, args)
+        if reset != getattr(args, "_reset_request", reset):
+            raise BoxError(
+                "The reset plan changed during selection; retry after reviewing 'oc-box reset --plan'."
+            )
+    elif args.command in (
+        "start",
+        "sync",
+        "web",
+        "terminal",
+        "purge",
+    ) and workspace_reset.pending(sys.modules[__name__], path, data):
+        raise BoxError(workspace_reset.PENDING_MESSAGE)
     if args.command == "sync" and getattr(args, "persisted", False):
         if migration.RECEIPT in data and record is None:
             raise BoxError(
@@ -8276,6 +8584,8 @@ def _locked_workspace_command(
                 "engine_env": studio_engine,
             }
             guard = True
+    if runtime_safeguard.studio_supervised() and not studio_options:
+        raise BoxError("Studio conversion supervision requires an accepted review.")
     credentials_open = False
 
     def open_credentials():
@@ -8343,12 +8653,36 @@ def _locked_workspace_command(
                     "is required. The saved preference is unchanged.",
                     flush=True,
                 )
+        defer = {"persist": False} if reset is not None else {}
         configure_host_drop(
-            path, data, args, getattr(args, "_opencode_release", None), saved=saved
+            path,
+            data,
+            args,
+            getattr(args, "_opencode_release", None),
+            saved=saved,
+            **defer,
         )
         configure_host_clipboard_preferences(
-            path, data, args, getattr(args, "_opencode_release", None)
+            path, data, args, getattr(args, "_opencode_release", None), **defer
         )
+    if reset is not None and reset.mode == "client":
+        if args.no_vault:
+            version = (
+                getattr(args, "_opencode_release", None) or detect_opencode_release()
+            )
+            args._opencode_release = version
+            if opencode_compat.major(version) != 2:
+                raise BoxError("--no-vault requires native OpenCode 2.x.")
+        info = inspect_owned(data)
+        if info is None:
+            raise BoxError(_RESET_CONTAINER_MISSING)
+        ident = info.get("Id")
+        if type(ident) is not str or not re.fullmatch(r"[0-9a-f]{64}", ident):
+            raise BoxError(
+                "Could not verify the existing workspace container for reset."
+            )
+        token = _RESET_CONTAINER.set((data["container"], ident))
+        launch_context.callback(_RESET_CONTAINER.reset, token)
     if args.command in ("start", "reset", "web") and not credentials_open:
         # Validate/unlock before setup or reset changes the environment.
         # Wrong/missing credentials must never destroy the old OS.
@@ -8371,15 +8705,11 @@ def _locked_workspace_command(
             and distro_name(args.distro) != data["distro"]
         ):
             raise BoxError(
-                f"Existing workspace uses {data['distro']}. Use 'oc-box reset --distro {args.distro}' to switch."
+                f"Existing workspace uses {data['distro']}. Use 'oc-box reset --recreate --distro {args.distro}' to switch."
             )
-        configure_podman_options(data, args)
-        if args.command == "reset":
-            current_path, _ = find_workspace(data["project"])
-            if current_path != path:
-                raise BoxError(
-                    "Project marker does not match the selected workspace; refusing to reset it. Use 'oc-box --status' to select the current workspace."
-                )
+        if reset is None:
+            configure_podman_options(data, args)
+        elif reset.mode == "recreate":
             # Identity and credential validation take precedence; validate
             # CLI compatibility before deleting a working container.
             if (
@@ -8396,28 +8726,31 @@ def _locked_workspace_command(
                 or credentials.has_unlocked_values()
             ):
                 check_private_output()
-            check_resource_controllers(data)
+            desired = workspace_reset.settings_for_recreation(data, reset, DISTROS)
+            check_resource_controllers(desired)
+            workspace_reset.save_preferences(sys.modules[__name__], path, data, reset)
             remove_resources(data, keep_home=True)
-            data["ready"] = False
-            data.pop(migration.RECEIPT, None)
-            # Reset rebuilds the distro, not the captured custom OS image.
-            # Keep any restored internal paths for the preserved home DB.
-            data["image"] = DISTROS[data["distro"]][0]
-            if args.distro:
-                data["distro"] = distro_name(args.distro)
-                data["image"] = DISTROS[data["distro"]][0]
-        for name in ("cpus", "memory"):
-            if getattr(args, name):
-                if args.command != "reset" and inspect_owned(data):
+            data = desired
+            atomic_json(path, data)
+        elif reset.mode == "client":
+            workspace_reset.save_preferences(sys.modules[__name__], path, data, reset)
+        else:
+            raise BoxError(
+                "Reset action changed before launch; retry 'oc-box reset --plan'."
+            )
+        if reset is None:
+            for name in ("cpus", "memory"):
+                if getattr(args, name):
+                    if inspect_owned(data):
+                        raise BoxError("Change resource limits using 'oc-box reset'.")
+                    data[name] = getattr(args, name)
+            if args.pids_limit is not None:
+                if args.pids_limit < 32:
+                    raise BoxError("--pids-limit must be at least 32.")
+                if inspect_owned(data):
                     raise BoxError("Change resource limits using 'oc-box reset'.")
-                data[name] = getattr(args, name)
-        if args.pids_limit is not None:
-            if args.pids_limit < 32:
-                raise BoxError("--pids-limit must be at least 32.")
-            if args.command != "reset" and inspect_owned(data):
-                raise BoxError("Change resource limits using 'oc-box reset'.")
-            data["pids"] = args.pids_limit
-        atomic_json(path, data)
+                data["pids"] = args.pids_limit
+            atomic_json(path, data)
         return launch(
             path,
             data,
@@ -8518,6 +8851,7 @@ def entrypoint():
             # activity journal. The dashboard parser uses only the stdlib.
             informational = dashboard_parser().parse_args(arguments[1:]).demo
         if launch_options is not None:
+            _validate_reset_options(launch_options)
             _validate_logging_options(launch_options)
             _validate_table_options(launch_options)
             if getattr(launch_options, "repair_interrupted", False):

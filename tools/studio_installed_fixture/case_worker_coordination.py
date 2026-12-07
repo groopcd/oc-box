@@ -1,6 +1,6 @@
 """Fixture-only result boundary for the installed Studio workspace-only v2 batch.
 
-The eventual guest supervisor must independently pin the boot, exact worker
+The guest supervisor must independently pin the boot, exact worker
 deployment, and per-case admission and installed launcher before dispatch. It
 loans one anonymous socket to one exact direct worker in the selected account.
 The worker adopts it before launching anything else. The runner, exercise and
@@ -9,10 +9,9 @@ parent and UID checks. Neither the runner nor its descendants get this socket.
 
 Only a fully checked live worker may export a closed observation digest. Its
 final local artifact readback must match the initial case binding, with cleanup
-and independent local runner/exercise waits already verified. There is no such
-worker entry point here. The channel proves provenance and order of private
-receipts, not the underlying browser/owner observations. It cannot produce a
-release result, read one from disk, or admit live execution.
+and independent local runner/exercise waits already verified. The channel
+proves provenance and order of private receipts and their exact observation
+bytes. It cannot produce a release result or admit live execution.
 """
 
 from contextlib import contextmanager, suppress
@@ -24,11 +23,15 @@ from pathlib import Path
 import re
 import secrets
 import select
+import signal
 import socket
+import stat
 import struct
-from subprocess import Popen
+from subprocess import DEVNULL, Popen, TimeoutExpired
+import sys
 from threading import current_thread, main_thread
 from time import monotonic
+from types import ModuleType
 
 
 _ORDER = ("brave", "firefox", "conversion-decline", "conversion-approve")
@@ -47,8 +50,10 @@ _BODY = struct.Struct("!BBB11s32s32sB32s")
 _DIRECTORIES = 6  # home, login runtime, graphroot, runroot, volumes, libpod/tmp
 _STORE = struct.Struct("!37s" + "QQ" * _DIRECTORIES)
 _LIMIT = _BIND_SIZE + _BODY.size + _STORE.size
+_SNAPSHOT_LIMIT = 64 * 1024
 _WAIT = os.WEXITED | os.WNOHANG
 _MAX_SECONDS = 4 * 60 * 60
+_CANCEL_SECONDS = 240
 _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 
@@ -95,7 +100,16 @@ def _boot_id(value):
 
 
 def _read_boot_id():
-    with _BOOT_ID.open("rb") as source:
+    fd = os.open(_BOOT_ID, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        _require(
+            stat.S_ISREG(info.st_mode)
+            and not info.st_mode & 0o022
+            and os.path.samestat(info, os.stat(_BOOT_ID, follow_symlinks=False))
+            and info.st_dev == os.stat("/proc/self").st_dev,
+            "case-worker-boot-unverified",
+        )
         value = source.read(64)
     _require(_boot_id(value), "case-worker-boot-unverified")
     return value
@@ -246,11 +260,15 @@ class _Observation:
         return body if self.stock is None else body + self.stock._bytes()
 
 
-def _observation(packet, challenge, name, boot):
+def _observation(packet, challenge, name, boot, *, snapshot_required=False):
     start = _RESULT + challenge[len(_CHALLENGE) :]
     size = _BODY.size + (_STORE.size if name in _BROWSERS else 0)
-    _require(packet.startswith(start) and len(packet) == len(start) + size)
-    body = packet[len(start) :]
+    end = len(start) + size
+    _require(packet.startswith(start) and len(packet) >= end)
+    body, snapshot = packet[len(start) : end], packet[end:]
+    _require(
+        0 < len(snapshot) <= _SNAPSHOT_LIMIT if snapshot_required else not snapshot
+    )
     runner, exercise, cancelled, version, observation, store, present, operator = (
         _BODY.unpack_from(body)
     )
@@ -269,13 +287,16 @@ def _observation(packet, challenge, name, boot):
         stock,
         operator.hex() if present else None,
     )
-    _require(result._bytes(name, boot) == body)
-    return result
+    _require(
+        result._bytes(name, boot) == body
+        and (not snapshot_required or sha256(snapshot).digest() == observation)
+    )
+    return (result, snapshot) if snapshot_required else result
 
 
-def _receive(sock, credentials):
+def _receive(sock, credentials, maximum=_LIMIT):
     raw, controls, flags, _ = sock.recvmsg(
-        _LIMIT, socket.CMSG_SPACE(_CRED.size), socket.MSG_CMSG_CLOEXEC
+        maximum, socket.CMSG_SPACE(_CRED.size), socket.MSG_CMSG_CLOEXEC
     )
     for level, kind, value in controls:
         if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
@@ -300,7 +321,7 @@ def _wait(fd, deadline):
     _remaining(deadline)
 
 
-def _read_result(process, sock, case, deadline):
+def _read_result(process, sock, case, deadline, *, maximum=_LIMIT):
     _require(type(process) is Popen and process.returncode is None)
     pidfd = os.pidfd_open(process.pid)
     try:
@@ -317,7 +338,7 @@ def _read_result(process, sock, case, deadline):
             )
             credentials = _CRED.pack(process.pid, case.uid, case.gid)
             _require(sock.getsockname() == sock.getpeername() == "")
-            packet = _receive(sock, credentials)
+            packet = _receive(sock, credentials, maximum)
             # The worker must close its endpoint without shutdown; a surviving
             # copy cannot supply EOF. Keep the PID unreaped through both reads.
             _require(packet and _receive(sock, credentials) == b"")
@@ -337,7 +358,73 @@ def _read_result(process, sock, case, deadline):
         os.close(pidfd)
 
 
-def _exchange(inputs, case, boot, deadline, spawn):
+class DirectCaseChild:
+    """Exclusive custody of one Popen child, including an interrupted launch."""
+
+    def __init__(self, argv, *, cwd, env, credentials=None):
+        self._argv, self._cwd, self._env = argv, cwd, env
+        self._credentials = {} if credentials is None else credentials
+        self._child = None
+        self._interrupted = False
+
+    def spawn(self, case, fd, deadline):
+        _require(
+            current_thread() is main_thread()
+            and self._child is None
+            and _remaining(deadline)
+            and not os.get_inheritable(fd)
+        )
+
+        def interrupt(*_):
+            self._interrupted = True
+
+        # Record an interrupt across Popen until the Popen handle is recorded.
+        # Do not set a signal mask that an exec'd worker could inherit.
+        previous = signal.signal(signal.SIGINT, interrupt)
+        try:
+            self._child = Popen(
+                self._argv(case, fd, deadline),
+                cwd=self._cwd,
+                env=self._env,
+                stdin=DEVNULL,
+                stdout=DEVNULL,
+                stderr=DEVNULL,
+                start_new_session=True,
+                pass_fds=(fd,),
+                **self._credentials,
+            )
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        if self._interrupted:
+            raise KeyboardInterrupt
+        return self._child
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        child = self._child
+        if child is None or child.returncode is not None:
+            return
+        # The result reader reaps only after verification. On failure, send
+        # one request to the original child and await actual reap; in
+        # particular do not signal a local runner/exercise/owner indirectly
+        # through a process-group kill.
+        with _fixed_errors():
+            pidfd = os.pidfd_open(child.pid)
+            try:
+                if os.waitid(os.P_PIDFD, pidfd, _WAIT | os.WNOWAIT) is None:
+                    with suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(pidfd, signal.SIGINT)
+                try:
+                    child.wait(timeout=_CANCEL_SECONDS)
+                except (TimeoutExpired, KeyboardInterrupt):
+                    raise CaseWorkerRefused("case-worker-cleanup-unconfirmed") from None
+            finally:
+                os.close(pidfd)
+
+
+def _exchange(inputs, case, boot, deadline, spawn, *, snapshot_required=False):
     _remaining(deadline)
     _require(os.getuid() == os.geteuid() and os.getgid() == os.getegid())
     parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -357,20 +444,36 @@ def _exchange(inputs, case, boot, deadline, spawn):
         parent.shutdown(socket.SHUT_WR)
         process = spawn(case, worker.fileno(), deadline)
         worker.close()
-        packet = _read_result(process, parent, case, deadline)
-    return _observation(packet, challenge, case.name, boot)
+        maximum = _LIMIT + (_SNAPSHOT_LIMIT if snapshot_required else 0)
+        packet = _read_result(process, parent, case, deadline, maximum=maximum)
+    return _observation(
+        packet, challenge, case.name, boot, snapshot_required=snapshot_required
+    )
 
 
 class _WorkerChannel:
-    """Result writer for a future pinned case worker, with no executable route."""
+    """One-shot result writer owned by the pinned direct case worker."""
 
     def __init__(
-        self, fd, inputs, case, boot, *, supervisor_uid, supervisor_gid, deadline
+        self,
+        fd,
+        inputs,
+        case,
+        boot,
+        *,
+        supervisor_uid,
+        supervisor_gid,
+        deadline,
+        already_cloexec=False,
     ):
         self._pid, self._parent = os.getpid(), os.getppid()
         self._owned()
         with _fixed_errors():
-            _require(type(fd) is int and fd >= 3 and os.get_inheritable(fd))
+            _require(
+                type(fd) is int
+                and fd >= 3
+                and os.get_inheritable(fd) is not already_cloexec
+            )
             sock = None
             try:
                 os.set_inheritable(fd, False)
@@ -441,6 +544,7 @@ class _WorkerChannel:
         cancelled,
         stock_proof=None,
         operator_original_receipt_sha256=None,
+        snapshot=None,
     ):
         """Publish the complete local result and any separate live Original gesture receipt."""
         self._owned()
@@ -472,23 +576,50 @@ class _WorkerChannel:
                 )
             else:
                 _require(stock_proof is None)
-            result = _Observation(
-                observation_sha256,
-                store_sha256,
-                podman_version,
-                runner_exit,
-                exercise_exit,
-                cancelled,
-                stock,
-                operator_original_receipt_sha256,
+            self._send(
+                _Observation(
+                    observation_sha256,
+                    store_sha256,
+                    podman_version,
+                    runner_exit,
+                    exercise_exit,
+                    cancelled,
+                    stock,
+                    operator_original_receipt_sha256,
+                ),
+                snapshot,
             )
-            packet = (
-                _RESULT
-                + self._challenge[len(_CHALLENGE) :]
-                + result._bytes(self._case.name, self._boot)
+
+    def _send(self, result, snapshot):
+        if snapshot is not None:
+            _require(
+                type(snapshot) is bytes
+                and 0 < len(snapshot) <= _SNAPSHOT_LIMIT
+                and sha256(snapshot).hexdigest() == result.observation_sha256
             )
-            _require(self._sock.send(packet) == len(packet))
+        packet = (
+            _RESULT
+            + self._challenge[len(_CHALLENGE) :]
+            + result._bytes(self._case.name, self._boot)
+            + (b"" if snapshot is None else snapshot)
+        )
+        _require(self._sock.send(packet) == len(packet))
+        self._current()
+
+    def _forward(self, checked_inputs, checked_case, result, snapshot):
+        """Forward only after the private runner child and exercise have reaped."""
+        self._owned()
+        _require(not self._spent)
+        self._spent = True
+        with self._sock, _fixed_errors():
             self._current()
+            _require(
+                _binding(checked_inputs, checked_case, self._boot)
+                == self._challenge[-_TOKEN_BYTES:],
+                "case-worker-result-binding-unverified",
+            )
+            _require(type(snapshot) is bytes and type(result) is _Observation)
+            self._send(result, snapshot)
 
     def close(self):
         self._owned()
@@ -548,12 +679,15 @@ class OrderedCaseWorkers:
     def _owned(self):
         _require(current_thread() is main_thread() and self._pid == os.getpid())
 
-    def accept_next(self, spawn):
+    def accept_next(self, spawn, *, snapshot_required=False, expected_stock=None):
         """`spawn` loans fd only to the independently pinned exact direct worker.
 
         The supervisor must own all waits exclusively. Its launch path retains
         custody for cleanup if a worker outlives the deadline. This boundary
         emits no signals and never authorizes another case after a refusal.
+        Live dispatch requires an in-packet snapshot and an independently
+        pinned stock identity for each browser. The digest-only form is
+        retained for the framing boundary's isolated checks.
         """
         self._owned()
         _require(not self._stopped and len(self._receipts) < len(self._cases))
@@ -561,8 +695,28 @@ class OrderedCaseWorkers:
         case = self._cases[len(self._receipts)]
         with _fixed_errors():
             _require_current_boot(self._boot)
-            result = _exchange(self._inputs, case, self._boot, self._deadline, spawn)
+            _require(
+                type(snapshot_required) is bool
+                and (
+                    not snapshot_required
+                    or case.name not in _BROWSERS
+                    or type(expected_stock) is _StockIdentity
+                )
+            )
+            exchange = _exchange(
+                self._inputs,
+                case,
+                self._boot,
+                self._deadline,
+                spawn,
+                snapshot_required=snapshot_required,
+            )
+            result, snapshot = exchange if snapshot_required else (exchange, None)
             _require_current_boot(self._boot)
+            _require(
+                expected_stock is None or expected_stock == result.stock,
+                "case-worker-stock-store-unverified",
+            )
             _require(
                 all(
                     result.store_sha256 != prior.store_sha256
@@ -600,6 +754,7 @@ class OrderedCaseWorkers:
             _remaining(self._deadline)
             self._receipts.append(receipt)
         self._stopped = False
+        return (receipt, snapshot) if snapshot_required else None
 
     def complete_receipts(self):
         self._owned()
@@ -611,3 +766,39 @@ class OrderedCaseWorkers:
         receipts = self.complete_receipts()
         _require_current_boot(self._boot)
         return self._inputs, receipts
+
+
+def _worker_main(argv):
+    """Start as the supervisor's exact, unprivileged direct worker."""
+    _require(
+        len(argv) >= 3
+        and sys.flags.isolated
+        and sys.flags.no_site
+        and sys.dont_write_bytecode
+        and os.getuid() == os.geteuid() != 0
+        and os.getgid() == os.getegid()
+    )
+    # Take the transport off the inheritance list before reading or running
+    # any Python from the runner. Re-adoption below checks the live peer.
+    fd = int(argv[0])
+    _require(fd >= 3 and os.get_inheritable(fd))
+    os.set_inheritable(fd, False)
+    runner, expected = Path(argv[1]), argv[2]
+    _require(runner.is_absolute() and runner.resolve(strict=True) == runner)
+    _require(_hex(expected))
+    with runner.open("rb") as source:
+        code = source.read(1024**2 + 1)
+    _require(0 < len(code) <= 1024**2 and sha256(code).hexdigest() == expected)
+    module = ModuleType("_studio_ordered_case_runner")
+    module.__file__ = str(runner)
+    exec(compile(code, str(runner), "exec"), module.__dict__)
+    return module._workspace_only_v2_child(
+        sys.modules[__name__], "worker", fd, argv[3:]
+    )
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(_worker_main(sys.argv[1:]))
+    except (Exception, KeyboardInterrupt):
+        sys.exit(1)

@@ -111,7 +111,9 @@ class PodmanOptionsTests(unittest.TestCase):
         with patch.object(
             box, "inspect_owned", return_value={"State": {"Running": False}}
         ):
-            with self.assertRaisesRegex(box.BoxError, "requires 'oc-box reset'"):
+            with self.assertRaisesRegex(
+                box.BoxError, "requires 'oc-box reset --recreate'"
+            ):
                 box.configure_podman_options(self.data, args)
         self.assertNotIn("devices", self.data)
         with patch.object(box, "inspect_owned", return_value=None):
@@ -367,6 +369,7 @@ class PodmanOptionsTests(unittest.TestCase):
                 box.main(
                     [
                         "reset",
+                        "--recreate",
                         "--project",
                         str(self.project),
                         "--device",

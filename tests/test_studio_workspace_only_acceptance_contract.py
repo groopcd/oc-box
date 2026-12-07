@@ -692,6 +692,43 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
         with self.assertRaises(workers.CaseWorkerRefused):
             self.intake(*self.coordinator(count=3))
 
+    def test_dispatch_requires_current_case_custody_before_advancing(self):
+        coordinator, snapshots = self.coordinator()
+        receipt = coordinator.complete_receipts()[0]
+        data = snapshots[0][1]
+        runner._check_observed_case(contract, receipt, data)
+
+        for change in ("cleanup", "verdict", "other-case"):
+            with self.subTest(change=change):
+                report = json.loads(data)
+                if change == "cleanup":
+                    report["cases"][0]["checks"]["private_store_custody_confirmed"] = (
+                        False
+                    )
+                elif change == "verdict":
+                    report["verdict"] = "PASS"
+                else:
+                    report["cases"][0]["name"] = "firefox"
+                changed = json.dumps(report).encode()
+                with self.assertRaises(ValueError):
+                    runner._check_observed_case(
+                        contract,
+                        replace(
+                            receipt, observation_sha256=sha256(changed).hexdigest()
+                        ),
+                        changed,
+                    )
+
+    def test_ordinary_invocation_cannot_enter_privileged_guest_dispatch(self):
+        with (
+            patch.object(runner, "_require_guest") as guest,
+            self.assertRaises(runner.Refused),
+        ):
+            runner._run_workspace_only_v2_cases(
+                (None, None, None, None), self.admission, monotonic() + 1
+            )
+        guest.assert_not_called()
+
     def test_digest_match_does_not_replace_case_or_admission_bindings(self):
         case = self.reports[1]["cases"][0]
         for row, key, wrong in (

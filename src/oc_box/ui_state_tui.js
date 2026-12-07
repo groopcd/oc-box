@@ -7,6 +7,9 @@ export default Plugin.define({
   id: "oc-box.ui-state.tui",
   setup(context) {
     const stopReporter = setupReporter(context)
+    const stopPressure = process.env.OC_BOX_CONTAINER === "1" && typeof context.ui?.toast?.show === "function"
+      ? setupAddon(context, () => import("./resource_pressure_tui.js"))
+      : undefined
     const stopActivity = process.env.OC_BOX_ACTIVITY_TIMELINE === "1"
       ? setupAddon(context, () => import("./activity_timeline_tui.tsx"), "Activity timeline could not load; continuing without it.")
       : undefined
@@ -14,9 +17,10 @@ export default Plugin.define({
       ? setupAddon(context, () => import("./inline_timestamps_tui.mjs"), "Inline timestamps unavailable; continuing without them.")
       : undefined
     if (!process.env.OC_BOX_FILE_PREVIEW_ROOTS) {
-      return stopActivity || stopInline ? async () => {
+      return stopActivity || stopInline || stopPressure ? async () => {
         stopActivity?.()
         stopInline?.()
+        stopPressure?.()
         await stopReporter?.()
       } : stopReporter
     }
@@ -46,6 +50,7 @@ export default Plugin.define({
       stopPreview?.()
       stopActivity?.()
       stopInline?.()
+      stopPressure?.()
       await stopReporter?.()
     }
   },
@@ -55,7 +60,7 @@ function setupAddon(context, load, warning) {
   let stopped = false
   let dispose
   const unavailable = () => {
-    if (stopped) return
+    if (stopped || !warning) return
     try {
       context.ui.toast.show({
         message: warning,
@@ -66,7 +71,7 @@ function setupAddon(context, load, warning) {
     }
   }
   void load().then(({ install }) => {
-    if (!stopped) dispose = install(context, unavailable)
+    if (!stopped) dispose = warning ? install(context, unavailable) : install(context)
   }).catch(unavailable)
   return () => {
     stopped = true

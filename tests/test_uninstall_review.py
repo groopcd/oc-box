@@ -65,7 +65,7 @@ class UninstallReviewTests(unittest.TestCase):
         request = uninstall_review.parse(["--uninstall"])
         items = tuple(
             uninstall_review.ReviewItem("launcher", f"/example/{'a' * 255}/{index}")
-            for index in range(200)
+            for index in range(256)
         )
         with self.assertRaises(uninstall_review.UninstallReviewError):
             uninstall_review.render(request, items)

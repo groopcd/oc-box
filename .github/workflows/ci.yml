@@ -192,6 +192,9 @@ jobs:
             --no-audit --no-fund "@opencode/cli-linux-x64@$NATIVE_VERSION"
           binary="$RUNNER_TEMP/opencode-v24/node_modules/@opencode/cli-linux-x64/bin/opencode"
           printf '%s  %s\n' "$NATIVE_SHA256" "$binary" | sha256sum -c -
+      - name: Validate bounded resource pressure notifications
+        if: matrix.opencode == '2.4.0'
+        run: node --test tests/opencode_resource_pressure.test.mjs
       # The 2.4.2 row qualifies only the ordinary serial source lease.
       - name: Native activity timeline dates without session or model input changes
         if: matrix.opencode == '2.4.0' || matrix.opencode == '2.4.1'

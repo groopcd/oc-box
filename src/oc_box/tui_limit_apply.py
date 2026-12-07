@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from fractions import Fraction
 import os
 from pathlib import Path
 import re
@@ -11,31 +12,38 @@ import time
 if __package__:
     from . import (
         entrypoint_migration,
-        history_overlap_domains,
         opencode_compat,
+        resource_monitor,
+        resource_sampler,
         runtime_safeguard,
         status_report,
         tui_limits,
         tui_storage,
         workspace_control,
         workspace_podman,
+        workspace_preferences,
     )
 else:
     import entrypoint_migration
-    import history_overlap_domains
     import opencode_compat
+    import resource_monitor
+    import resource_sampler
     import runtime_safeguard
     import status_report
     import tui_limits
     import tui_storage
     import workspace_control
     import workspace_podman
+    import workspace_preferences
 
 
 _SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 _XDG_SEARCH_DIRS = ("XDG_CONFIG_DIRS", "XDG_DATA_DIRS")
 _SCOPE_KEYS = ("graphRoot", "runRoot", "volumePath")
 _CGROUP_ROOT = "/sys/fs/cgroup"
+_RESOURCE_OVERRIDES = frozenset(
+    ("pids.max", "cpu.max", "memory.max", "memory.swap.max")
+)
 _META_BYTES = 1024 * 1024
 _SECONDS = 24
 
@@ -180,8 +188,8 @@ def _engine(box, deadline):
         yield engine, scope
 
 
-def _registration(box, target):
-    record = tui_storage.read_workspace_action(box, target.workspace)
+def _workspace_record(box, workspace):
+    record = tui_storage.read_workspace_action(box, workspace)
     _require(
         record.project_condition == "present"
         and record.data.get("ready") is True
@@ -189,6 +197,11 @@ def _registration(box, target):
         and not entrypoint_migration.in_progress(record.data),
         "stale",
     )
+    return record
+
+
+def _registration(box, target):
+    record = _workspace_record(box, target.workspace)
     guard = runtime_safeguard.load(box, record.row.record_path)
     if guard is not None:
         _require(
@@ -213,11 +226,14 @@ def _serialize(record):
 
 
 @contextmanager
-def _admission(record):
-    if opencode_compat.major(record.data.get("opencode_version", "1.0.0")) != 2:
+def _admission(record, *, include_v1_control=False):
+    path = record.row.record_path
+    version = record.data.get("opencode_version", "1.0.0")
+    if opencode_compat.major(version) != 2 and not (
+        include_v1_control and os.path.lexists(path.with_name("control"))
+    ):
         yield lambda: None
         return
-    path = record.row.record_path
     try:
         token, uncertain = workspace_control.disposal_observation(path)
         _require(not uncertain, "busy")
@@ -232,19 +248,11 @@ def _admission(record):
         raise tui_limits.LimitError("busy") from None
 
 
-def _read(fd, filename, *, optional=False, limit=4096):
-    try:
-        source = os.open(
-            filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
-        )
-    except FileNotFoundError:
-        if optional:
-            return None
-        raise
-    with os.fdopen(source, "rb") as stream:
-        raw = stream.read(limit + 1)
-    _require(0 < len(raw) <= limit and raw.endswith(b"\n"))
-    return raw[:-1].decode("ascii")
+def _read(fd, filename, *, optional=False):
+    name = filename.encode("ascii")
+    if optional and not resource_sampler._exists(fd, name):
+        return None
+    return resource_sampler._read(fd, name).decode("ascii")
 
 
 def _positive_number(raw, *, maximum=2**63 - 1):
@@ -267,6 +275,9 @@ class _Live:
     cpu: tuple | None
     memory: int | None
     swap: int | None
+    tasks: int | None = None
+    scope_cpu: tuple | None = None
+    subgroup_cpu: bool = False
 
     def cpu_units(self):
         if self.cpu is None:
@@ -274,58 +285,84 @@ class _Live:
         quota, period = self.cpu
         return tui_limits._cpu_units(quota / period)
 
-
-def _cgroup(pid, path, ident):
-    _require(
-        type(path) is str
-        and path.startswith("/")
-        and any(
-            part in (f"libpod-{ident}", f"libpod-{ident}.scope", ident)
-            for part in path.split("/")
-        ),
-        "cgroup-path",
-    )
-    start = _check(
-        "process-identity", history_overlap_domains.observe_process_start, pid
-    )
-    with workspace_podman._path_fd(
-        f"{_CGROUP_ROOT}{path}", os.geteuid(), directory=True
-    ) as (directory, info):
-
-        def recheck():
-            proc = os.open(
-                f"/proc/{pid}",
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            )
-            try:
-                _require(_read(proc, "cgroup", limit=8192) == f"0::{path}", "stale")
-            finally:
-                os.close(proc)
-            _require(
-                _check(
-                    "process-identity",
-                    history_overlap_domains.observe_process_start,
-                    pid,
-                )
-                == start,
-                "stale",
-            )
-
-        recheck()
-        cpu = _read(directory, "cpu.max", optional=True)
-        if cpu is not None:
-            quota, period = cpu.split(" ")
-            period = _positive_number(period)
-            _require(period > 0)
-            cpu = (-1 if quota == "max" else _positive_number(quota), period)
-        result = _Live(
-            (pid, start, path, _dir_stamp(info)),
-            cpu,
-            _ceiling(directory, "memory.max"),
-            _ceiling(directory, "memory.swap.max"),
+    def permits_cpu(self, millicores):
+        return self.scope_cpu is None or (
+            millicores >= 10 and (self.subgroup_cpu or millicores % 10 == 0)
         )
-        recheck()
+
+
+def _cpu_ceiling(directory):
+    cpu = _read(directory, "cpu.max", optional=True)
+    if cpu is None:
+        return None
+    quota, period = cpu.split(" ")
+    period = _positive_number(period)
+    _require(period > 0)
+    return (-1 if quota == "max" else _positive_number(quota), period)
+
+
+def _cgroup(pid, path, ident, *, tasks=False):
+    encoded, parts = _check(
+        "cgroup-path", resource_sampler._scope_parts, ident, pid, path
+    )
+    with ExitStack() as stack:
+        binding = resource_sampler._pin(stack, ident, pid, encoded, parts)
+        directory = binding.directories[0]
+        member = directory if binding.subgroup is None else binding.subgroup
+        member_path = path if binding.subgroup is None else path + "/container"
+        # Preserve the write-side ownership and permissions checks in addition
+        # to the shared kernel mount, scope and process membership proof.
+        with workspace_podman._path_fd(
+            f"{_CGROUP_ROOT}{member_path}", os.geteuid(), directory=True
+        ) as (_, info):
+            _require(_dir_stamp(info) == _dir_stamp(os.fstat(member)), "stale")
+        cpu = scope_cpu = _cpu_ceiling(directory)
+        memory = _ceiling(directory, "memory.max")
+        swap = _ceiling(directory, "memory.swap.max")
+        pids = (
+            _ceiling(directory, "pids.max")
+            if tasks or binding.subgroup is not None
+            else None
+        )
+        subgroup_cpu = resource_sampler._subgroup_controller(binding, b"cpu.max")
+        if subgroup_cpu:
+            cpu = _cpu_ceiling(binding.subgroup)
+            _require(
+                resource_sampler._cpu_scope_matches(scope_cpu, cpu), "subgroup-limit"
+            )
+        if binding.subgroup is not None:
+            for name, value in (
+                ("memory.max", memory),
+                ("memory.swap.max", swap),
+                ("pids.max", pids),
+            ):
+                if resource_sampler._subgroup_controller(binding, name.encode("ascii")):
+                    _require(
+                        value is not None and _ceiling(binding.subgroup, name) == value,
+                        "subgroup-limit",
+                    )
+        result = _Live(
+            (pid, binding.identity[1], path, tuple(binding.identity[2:])),
+            cpu,
+            memory,
+            swap,
+            pids,
+            scope_cpu if binding.subgroup is not None else None,
+            subgroup_cpu,
+        )
+        _require(
+            resource_sampler._pin(stack, ident, pid, encoded, parts).identity
+            == binding.identity,
+            "stale",
+        )
         return result
+
+
+def _supported_unified(host):
+    unified = host.get("CgroupConf")
+    return unified is None or (
+        type(unified) is dict and not _RESOURCE_OVERRIDES.intersection(unified)
+    )
 
 
 def _configured_limits(live, limits):
@@ -334,7 +371,8 @@ def _configured_limits(live, limits):
         limits.get(key) for key in ("CpuQuota", "CpuPeriod", "Memory", "MemorySwap")
     )
     _require(
-        all(type(value) is int for value in (quota, period, memory, combined)),
+        all(type(value) is int for value in (quota, period, memory, combined))
+        and _supported_unified(limits),
         "podman-limits",
     )
     _require(
@@ -362,22 +400,26 @@ def _configured_limits(live, limits):
         _require(live.swap == -1, "stale")
     else:
         _require(combined >= memory and live.swap == combined - memory, "stale")
+    if live.scope_cpu is not None:
+        pids = limits.get("PidsLimit")
+        _require(type(pids) is int and live.tasks == (pids or -1), "stale")
     return cpu, tui_limits._memory_bytes(memory), combined
 
 
-def _snapshot(engine, box, record, target):
-    data = record.data
+def _owned_container(engine, record):
     info = _check(
         "container-inspect", engine.inspect, "container", record.row.container
     )
     _require(
-        info["Id"] == target.container
-        and info["Name"] == record.row.container
-        and info["Config"]["Labels"][status_report.LABEL] == target.workspace
-        and entrypoint_migration.running_replacement(info)
-        and info["State"]["StartedAt"] == target.started_at,
+        info["Name"] == record.row.container
+        and info["Config"]["Labels"][status_report.LABEL] == record.row.workspace_id,
         "stale",
     )
+    return info
+
+
+def _owned_volume(engine, box, record, info):
+    data = record.data
     mounts = info["Mounts"]
     project, home = box.container_project(data), data["home"]
     project_mounts, home_mounts = (
@@ -397,12 +439,24 @@ def _snapshot(engine, box, record, target):
     _require(
         volume["Name"] == record.row.home_volume
         and volume["Driver"] == "local"
-        and volume["Labels"][status_report.LABEL] == target.workspace
+        and volume["Labels"][status_report.LABEL] == record.row.workspace_id
         and type(volume["Mountpoint"]) is str
         and volume["Mountpoint"].startswith("/")
         and volume["Mountpoint"] == home_mounts[0].get("Source"),
         "stale",
     )
+    return volume
+
+
+def _snapshot(engine, box, record, target):
+    info = _owned_container(engine, record)
+    _require(
+        info["Id"] == target.container
+        and entrypoint_migration.running_replacement(info)
+        and info["State"]["StartedAt"] == target.started_at,
+        "stale",
+    )
+    _owned_volume(engine, box, record, info)
     state = info["State"]
     live = _check(
         "cgroup-access",
@@ -424,12 +478,32 @@ def apply(box, draft, *, read_only, demo):
     try:
         original = _check("workspace-record", _registration, box, target)
         record, _ = original
-        with _engine(box, deadline) as (engine, scope):
-            with _admission(record) as allowed, _serialize(record) as lock_current:
+        path = record.row.record_path
+        name = resource_monitor.manual_intent_name(target.container, target.started_at)
+        with resource_monitor._budget(path) as admitted:
+            _require(admitted, "busy")
+            with (
+                _engine(box, deadline) as (engine, scope),
+                _admission(record) as allowed,
+                _serialize(record) as lock_current,
+                workspace_preferences._OwnedIntent(
+                    box, path, target.workspace, name
+                ) as intent,
+            ):
+                _require(
+                    not resource_monitor.manual_update_pending(
+                        path, target.container, target.started_at
+                    ),
+                    "pending",
+                )
                 before, cpu, memory, combined = _check(
                     "container-witness", _snapshot, engine, box, record, target
                 )
                 _require((cpu, memory) == (target.cpu, target.memory), "stale")
+                if draft.cpu is not None:
+                    _require(
+                        before.permits_cpu(Fraction(draft.cpu, 100)), "subgroup-cpu"
+                    )
                 flags = []
                 if draft.cpu is not None:
                     flags.extend(
@@ -464,6 +538,31 @@ def apply(box, draft, *, read_only, demo):
                 _require(_check("engine-info", engine.scope) == scope, "engine-scope")
                 allowed()
                 lock_current()
+                try:
+                    intent.publish(
+                        {
+                            "version": 1,
+                            "workspace": target.workspace,
+                            "container": target.container,
+                            "started_at": target.started_at,
+                        }
+                    )
+                    _require(
+                        _check(
+                            "container-witness", _snapshot, engine, box, record, target
+                        )
+                        == (before, cpu, memory, combined),
+                        "stale",
+                    )
+                    allowed()
+                    lock_current()
+                except (Exception, KeyboardInterrupt):
+                    if intent.directory is not None:
+                        try:
+                            intent.remove(record.data, never_dispatched=True)
+                        except (OSError, ValueError):
+                            raise tui_limits.LimitError("pending") from None
+                    raise
                 # External Podman users or normal exit can still race a CLI
                 # update. Never report success after losing the live generation.
                 attempted = True
@@ -472,10 +571,16 @@ def apply(box, draft, *, read_only, demo):
                     engine, box, record, target
                 )
                 _require(
-                    after.identity == before.identity and after.swap == before.swap
+                    after.identity == before.identity
+                    and after.swap == before.swap
+                    and after.tasks == before.tasks
                 )
                 if draft.cpu is None:
-                    _require(new_cpu == cpu and after.cpu == before.cpu)
+                    _require(
+                        new_cpu == cpu
+                        and after.cpu == before.cpu
+                        and after.scope_cpu == before.scope_cpu
+                    )
                 else:
                     _require(new_cpu == draft.cpu and after.cpu_units() == draft.cpu)
                 if draft.memory is None:
@@ -495,7 +600,10 @@ def apply(box, draft, *, read_only, demo):
                 )
                 allowed()
                 lock_current()
-    except Exception as error:
+                intent.remove(record.data)
+    except (Exception, KeyboardInterrupt) as error:
+        if isinstance(error, KeyboardInterrupt) and not attempted:
+            raise
         reason = (
             error.reason if isinstance(error, tui_limits.LimitError) else "unsupported"
         )

@@ -12,8 +12,8 @@ IPv4 nameserver. Stock Podman and pasta run there; the browsers and decline
 never enter it. This component must run in that approval network namespace.
 
 The supervisor traces the known stock attach's children from birth. It must
-call capture() at the *first* stock pasta PTRACE_EVENT_EXEC, before releasing
-the stop, and retain the original pidfds through daemonization. Use an audited
+    call capture() at the *first* stock pasta PTRACE_EVENT_EXEC, before releasing
+    the stop, and record_daemon_fork() at its held PTRACE_EVENT_FORK. Use an audited
 stock non-AVX2 CPU profile so pasta does not switch executables. The cgroup is
 a fresh, non-delegated, root-owned top-level leaf in the initial cgroup
 namespace. Neither the leaf nor the private netns is reused after any outcome.
@@ -56,6 +56,7 @@ _TABLE = "ocbox_studio"
 _REFUSAL = "conversion-registry-fence-unverified"
 _PROOF_UNAVAILABLE = "conversion-registry-egress-proof-unavailable"
 _EXEC_STOP = (4 << 16) | (5 << 8) | 0x7F  # PTRACE_EVENT_EXEC, SIGTRAP, stopped.
+_FORK_STOP = (1 << 16) | (5 << 8) | 0x7F  # PTRACE_EVENT_FORK, SIGTRAP, stopped.
 _NS = 1_000_000_000
 _COMMAND_TIME = 1
 _DNS_SECONDS = 30  # Local queue only. The guardian separately bounds lookup hold.
@@ -287,6 +288,21 @@ def _stock_exec_stop(pid, wait_status):
     )
 
 
+def _forked_pid(pid, wait_status):
+    _require(wait_status == _FORK_STOP)
+    ptrace = ctypes.CDLL(None, use_errno=True).ptrace
+    info = ctypes.create_string_buffer(128)
+    child = ctypes.c_ulong()
+    _require(
+        ptrace(0x4202, pid, None, ctypes.byref(info)) == 0  # PTRACE_GETSIGINFO
+        and struct.unpack_from("=iii", info) == (signal.SIGTRAP, 0, (1 << 8) | 5)
+        and ptrace(0x4201, pid, None, ctypes.byref(child)) == 0  # PTRACE_GETEVENTMSG
+        and 1 < child.value < 2**31
+        and child.value != pid
+    )
+    return child.value
+
+
 class _Fence:
     def __init__(
         self, files, leaf, fd, upstream, browser, interface, deadline_ns, wire, guardian
@@ -303,6 +319,32 @@ class _Fence:
         self._dns_seconds = 0
         self._capture_attempted = self._activation_attempted = False
         self._closed = self._revoked = False
+        self._active_binding = None
+        self._guardian_status = None
+        self._first_pasta = self._daemon = None
+
+    def active_binding(self, binding):
+        _require(self._active_binding is binding and not self._closed)
+
+    def verify_denied(self):
+        self._readback()
+
+    def reap_guardian(self):
+        """Reap this exact direct child; pidfd readability alone is exit."""
+        if self._guardian_status is None:
+            _require(self._closed and self._guardian._exited())
+            status = os.waitid(
+                os.P_PIDFD, self._guardian.pidfd, os.WEXITED | os.WNOHANG
+            )
+            _require(status is not None and status.si_pid == self._guardian.pid)
+            self._guardian_status = status
+        return self._guardian_status
+
+    def close_and_reap(self):
+        try:
+            self.close()
+        finally:
+            self.reap_guardian()
 
     def _scope(self):
         _require(
@@ -390,10 +432,48 @@ class _Fence:
             self._attach = stage_egress.HeldProcess(
                 attach.pid, stage_egress._retain(self._files, attach.pidfd)
             )
+            self._first_pasta = stage_egress.HeldProcess(
+                pasta.pid, stage_egress._retain(self._files, pasta.pidfd)
+            )
             self._podman_stamp, self._pasta_stamp = podman_stamp, pasta_stamp
             self._dns_seconds = self._seconds(_DNS_SECONDS)
             self._set(dns=self._dns_seconds)
             self._expected = expected
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.close()
+            raise FenceUnverified(_REFUSAL) from None
+
+    def record_daemon_fork(self, *, wait_status):
+        """Retain the daemon PID from the original pasta's held kernel fork."""
+        try:
+            _require(
+                self._expected is not None
+                and self._first_pasta is not None
+                and self._daemon is None
+                and not self._closed
+                and monotonic_ns() < self._deadline_ns
+            )
+            parent = self._first_pasta
+            proc = parent._live()
+            pid = _forked_pid(parent.pid, wait_status)
+            fd = os.pidfd_open(pid)
+            self._files.callback(os.close, fd)
+            daemon = stage_egress.HeldProcess(pid, fd)
+            child = daemon._live()
+            status = stage_egress._read(child / "status", 16384).splitlines()
+            stage_egress._field(status, b"PPid:", parent.pid)
+            stage_egress._field(status, b"TracerPid:", os.getpid())
+            group = b"0::/" + self._leaf.encode("ascii") + b"\n"
+            _require(
+                stage_egress._read(proc / "cgroup", 4096) == group
+                and stage_egress._read(child / "cgroup", 4096) == group
+                and set(_leaf_read(self._fd, "cgroup.procs").split())
+                == {str(member).encode("ascii") for member in (parent.pid, pid)}
+                and monotonic_ns() < self._deadline_ns
+            )
+            parent._live()
+            self._daemon = daemon
+            return daemon
         except (OSError, ValueError, subprocess.SubprocessError):
             self.close()
             raise FenceUnverified(_REFUSAL) from None
@@ -427,8 +507,8 @@ class _Fence:
     def activate(self, binding, daemon):
         """After the initial local lookup is held, admit private TCP to the peer.
 
-        ``daemon`` is the original pidfd from the traced daemonizing fork;
-        discovering a PID by polling procfs is not a substitute. Call this
+        ``daemon`` is the pidfd returned by record_daemon_fork(); discovering
+        a PID by polling procfs is not a substitute. Call this
         only once the guardian's H packet is readable on the admitted wire.
         """
         admitted = False
@@ -436,6 +516,9 @@ class _Fence:
             _require(
                 not (self._activation_attempted or self._closed)
                 and self._expected is not None
+                and daemon is self._daemon
+                and self._first_pasta is not None
+                and self._first_pasta._exited()
             )
             self._activation_attempted = True
             self._guardian._live()
@@ -453,8 +536,14 @@ class _Fence:
                 and replace(binding.expected, init_pid=self._expected.init_pid)
                 == self._expected
                 and binding.attach.pid == self._attach.pid
+                and os.path.samestat(
+                    os.fstat(binding.attach.pidfd), os.fstat(self._attach.pidfd)
+                )
                 and binding.attach._live() == self._attach._live()
                 and binding.pasta.pid == daemon.pid
+                and os.path.samestat(
+                    os.fstat(binding.pasta.pidfd), os.fstat(daemon.pidfd)
+                )
                 and binding.pasta._live() == daemon._live()
                 and stage_egress._executable_stamp(os.fstat(binding.podman_elf))
                 == self._podman_stamp
@@ -488,6 +577,7 @@ class _Fence:
                 self._wire.send(b"C" + token, socket.MSG_DONTWAIT) == 1 + _TOKEN_BYTES
             )
             self._guardian._live()
+            self._active_binding = binding
             admitted = True
         except (OSError, ValueError, struct.error, subprocess.SubprocessError):
             raise FenceUnverified(_REFUSAL) from None
@@ -574,7 +664,7 @@ def kernel_fence(*, leaf, upstream, browser, interface, deadline_ns, control, gu
             fence._scope()
             _require(not _leaf_read(fd, "cgroup.procs"))
             _require(not _nft("-n", "list", "ruleset"))
-            stack.callback(fence.close)
+            stack.callback(fence.close_and_reap)
             _require(not _nft("-f", "-", script=fence._rules.install()))
             fence._readback()
             packet, _ = _control_packet(wire, _TIMED.size, guard.pid)

@@ -416,21 +416,21 @@ def enabled(workspace_path, workspace_id):
     return read(workspace_path, workspace_id)["host_drop"]
 
 
-def _check_lock(directory, fd):
+def _check_lock(directory, fd, name=LOCK_NAME):
     info = os.fstat(fd)
     _file_info(info, private=True, maximum=0)
-    entry = os.stat(LOCK_NAME, dir_fd=directory.fd, follow_symlinks=False)
+    entry = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
     if _stamp(entry) != _stamp(info):
         raise PreferenceError(UNSAFE_STORAGE)
 
 
 @contextmanager
-def _locked(directory):
+def _locked(directory, name=LOCK_NAME):
     fd = None
     try:
         directory.check()
         try:
-            existing = os.stat(LOCK_NAME, dir_fd=directory.fd, follow_symlinks=False)
+            existing = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
         except FileNotFoundError:
             existing = None
         if existing is not None:
@@ -438,7 +438,7 @@ def _locked(directory):
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
         if existing is not None:
             fd = os.open(
-                LOCK_NAME,
+                name,
                 flags,
                 dir_fd=directory.fd,
             )
@@ -447,7 +447,7 @@ def _locked(directory):
         else:
             try:
                 fd = os.open(
-                    LOCK_NAME,
+                    name,
                     flags | os.O_CREAT | os.O_EXCL,
                     0o600,
                     dir_fd=directory.fd,
@@ -457,8 +457,8 @@ def _locked(directory):
                 if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
                     os.fchmod(fd, 0o600)
             except FileExistsError:
-                fd = os.open(LOCK_NAME, flags, dir_fd=directory.fd)
-        _check_lock(directory, fd)
+                fd = os.open(name, flags, dir_fd=directory.fd)
+        _check_lock(directory, fd, name)
         deadline = time.monotonic() + LOCK_TIMEOUT
         while True:
             try:
@@ -469,7 +469,7 @@ def _locked(directory):
                     raise PreferenceError(BUSY) from None
                 time.sleep(LOCK_POLL)
         directory.check()
-        _check_lock(directory, fd)
+        _check_lock(directory, fd, name)
         yield fd
     finally:
         _close(fd)
@@ -490,9 +490,9 @@ def _encode(value):
         raise PreferenceError(INVALID_DATA) from None
 
 
-def _unchanged(directory, expected):
+def _unchanged(directory, expected, name=FILE_NAME):
     try:
-        current = os.stat(FILE_NAME, dir_fd=directory.fd, follow_symlinks=False)
+        current = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
     except FileNotFoundError:
         current = None
     if (expected is None) != (current is None):
@@ -503,9 +503,89 @@ def _unchanged(directory, expected):
             raise PreferenceError(UNSAFE_STORAGE)
 
 
-def _write(directory, lock_fd, value, previous, *, before_replace=None):
+class _OwnedIntent:
+    """Durably publish one no-replace intent and pin its inode for exact removal."""
+
+    def __init__(self, box, path, workspace, name):
+        self.box, self.path, self.workspace, self.name = box, path, workspace, name
+        self.fd = None
+        self.directory = None
+        self.raw = None
+        self.published = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        _close(self.fd)
+
+    def _read_owned(self, directory):
+        if self.directory != directory.identity:
+            raise PreferenceError(UNSAFE_STORAGE)
+        raw, info = _read_file(directory, self.name, private=True, maximum=2048)
+        if raw is not None and (
+            self.fd is None
+            or raw != self.raw
+            or _stamp(info) != _stamp(os.fstat(self.fd))
+            or self.published is not None
+            and _stamp(info) != self.published
+        ):
+            raise PreferenceError(UNSAFE_STORAGE)
+        return info
+
+    def publish(self, value):
+        self.raw = _encode(value)
+        with _directory(self.path, self.workspace) as directory:
+            self.directory = directory.identity
+            with self.box._atomic_json_file(
+                self.path.with_name(self.name), binary=True, durable=True, replace=False
+            ) as stream:
+                # Even if publication or its directory fsync fails, retain
+                # ownership of this inode until the caller classifies dispatch.
+                self.fd = os.dup(stream.fileno())
+                stream.write(self.raw)
+            directory.check()
+            info = self._read_owned(directory)
+            if info is None:
+                raise PreferenceError(SAVE_UNVERIFIED)
+            self.published = _stamp(info)
+
+    def remove(self, registry, *, never_dispatched=False):
+        with _directory(self.path, self.workspace) as directory:
+            current, info = _read_file(
+                directory, "workspace.json", private=False, maximum=MAX_REGISTRY_BYTES
+            )
+            if current is None or _decode(current) != registry:
+                raise PreferenceError(UNSAFE_STORAGE)
+            intent = self._read_owned(directory)
+            if intent is None:
+                # A failed publication before link left no canonical intent.
+                if never_dispatched and self.published is None:
+                    return
+                raise PreferenceError(SAVE_UNVERIFIED)
+            directory.check()
+            if _stamp(
+                os.stat("workspace.json", dir_fd=directory.fd, follow_symlinks=False)
+            ) != _stamp(info):
+                raise PreferenceError(UNSAFE_STORAGE)
+            _unchanged(directory, intent, self.name)
+            os.unlink(self.name, dir_fd=directory.fd)
+            os.fsync(directory.fd)
+
+
+def _write(
+    directory,
+    lock_fd,
+    value,
+    previous,
+    *,
+    name=FILE_NAME,
+    lock_name=LOCK_NAME,
+    durable=True,
+    before_replace=None,
+):
     raw = _encode(value)
-    temporary = ".ui-preferences-" + secrets.token_hex(16) + ".tmp"
+    temporary = "." + name.removesuffix(".json") + "-" + secrets.token_hex(16) + ".tmp"
     fd = None
     identity = None
     replacing = False
@@ -524,7 +604,8 @@ def _write(directory, lock_fd, value, previous, *, before_replace=None):
             if written <= 0:
                 raise OSError
             remaining = remaining[written:]
-        os.fsync(fd)
+        if durable:
+            os.fsync(fd)
         info = os.fstat(fd)
         _file_info(info, private=True, maximum=MAX_BYTES)
         if info.st_size != len(raw):
@@ -536,18 +617,17 @@ def _write(directory, lock_fd, value, previous, *, before_replace=None):
             # The reviewed path checks the same pinned directory and exact
             # registration, after its final host authority probe.
             before_replace()
-        _check_lock(directory, lock_fd)
-        _unchanged(directory, previous)
+        _check_lock(directory, lock_fd, lock_name)
+        _unchanged(directory, previous, name)
         entry = os.stat(temporary, dir_fd=directory.fd, follow_symlinks=False)
         if _stamp(entry) != _stamp(info):
             raise PreferenceError(UNSAFE_STORAGE)
         replacing = True
-        os.replace(
-            temporary, FILE_NAME, src_dir_fd=directory.fd, dst_dir_fd=directory.fd
-        )
-        os.fsync(directory.fd)
+        os.replace(temporary, name, src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
+        if durable:
+            os.fsync(directory.fd)
         directory.check()
-        saved = os.stat(FILE_NAME, dir_fd=directory.fd, follow_symlinks=False)
+        saved = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
         _file_info(saved, private=True, maximum=MAX_BYTES)
         if _stamp(saved) != _stamp(os.fstat(fd)):
             raise PreferenceError(SAVE_UNVERIFIED)

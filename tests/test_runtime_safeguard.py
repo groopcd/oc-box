@@ -265,6 +265,62 @@ class RuntimeSafeguardTests(unittest.TestCase):
         self.assertEqual(calls[-1], ("stop", "--time"))
         self.assertIsNone(guard.reviewed_engine())
 
+    def test_supervised_approval_failure_never_uses_the_ordinary_check_or_unlocks(self):
+        migration = guard.entrypoint_migration
+        data = {**self.data, "opencode_version": "2.4.1"}
+        token = workspace_control.capture(self.path)
+        engine = guard.ReviewedEngine((), lambda: (), ())
+        deadline = time.monotonic() + 10
+        graceful = migration.GracefulInit(
+            "/pinned/init", None, lambda current, **_: current, None, engine
+        )
+        attempt = migration.Conversion(
+            box, self.path, data, token, graceful=graceful, deadline=deadline
+        )
+        review = migration.GracefulReview(
+            data["id"], data["project"], CONTAINER, attempt, "", (), token
+        )
+
+        def accept(review):
+            self.assertIs(review._attempt, attempt)
+            attempt._accepted_stop = token
+            return token
+
+        with (
+            self.synthetic_admission(version="2.4.1"),
+            patch.object(guard, "studio_supervised", return_value=True),
+            patch.object(migration, "accept_graceful", side_effect=accept),
+            patch.object(
+                native_preflight,
+                "_check_studio_approval",
+                side_effect=native_preflight.Refusal("studio-stage-admission"),
+            ) as supervised,
+            patch.object(guard, "_candidate_digest") as ordinary,
+            patch.object(migration, "convert") as convert,
+            patch.object(box, "launch_credentials") as credentials,
+            self.assertRaisesRegex(box.BoxError, "studio-stage-admission"),
+            guard.admit(
+                box,
+                self.path,
+                data,
+                self.args(),
+                None,
+                prepare_replacement=credentials,
+                studio_review=review,
+                engine_env={},
+            ),
+        ):
+            self.fail("admitted a refused supervised preflight")
+        self.assertIs(supervised.call_args.kwargs["review"], review)
+        self.assertIs(supervised.call_args.kwargs["engine"], engine)
+        self.assertEqual(
+            supervised.call_args.kwargs["deadline_ns"],
+            int(deadline * native_preflight.studio_approval.SECOND),
+        )
+        ordinary.assert_not_called()
+        credentials.assert_not_called()
+        convert.assert_not_called()
+
     def test_resource_refusals_identify_the_specific_fix_before_engine_access(self):
         cases = (
             (

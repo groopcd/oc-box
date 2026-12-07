@@ -2,7 +2,6 @@
 
 import base64
 import contextlib
-from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,7 @@ import secrets
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,9 +19,10 @@ import time
 import zlib
 
 if __package__:
-    from . import lifecycle_output
+    from . import lifecycle_output, studio_approval
 else:
     import lifecycle_output
+    import studio_approval
 
 
 VERSION = re.compile(r"2\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})")
@@ -36,6 +37,7 @@ REFUSAL_CATEGORIES = frozenset(
         "stage",
         "sdk",
         "artifact",
+        "studio-stage-admission",
         "studio-stage-revocation",
         "probe",
         "build-plugin",
@@ -55,7 +57,6 @@ _PHASE = _LABEL + ".phase"
 _STAGE_SECONDS = 210
 _PROBE_SECONDS = 100
 _CONTROL_SECONDS = 12
-_SECOND_NS = 1_000_000_000
 # Preparing the pinned image for keep-id on a fresh rootless store can be
 # materially slower than inspecting an existing engine object.
 _CREATE_SECONDS = 90
@@ -101,6 +102,7 @@ LOG_REASONS = {
     "stage": "transport",
     "sdk": "verification",
     "artifact": "verification",
+    "studio-stage-admission": "scope-unavailable",
     "studio-stage-revocation": "cleanup-unverified",
     "probe": "startup-failed",
     "cleanup": "cleanup-unverified",
@@ -123,52 +125,6 @@ class Refusal(ValueError):
         )
         self._timed_out = _timed_out
         super().__init__(category)
-
-
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
-class _RemovedStudioStage:
-    token: str
-    container_id: str
-    deadline_ns: int
-
-
-@dataclass(frozen=True, slots=True, repr=False)
-class _StudioStageRevocation:
-    kernel_denial: _RemovedStudioStage
-    guardian_cleanup: _RemovedStudioStage
-
-
-def _read_studio_stage_revocation(
-    stage: _RemovedStudioStage,
-) -> _StudioStageRevocation | None:
-    """Unserved until a qualified approval supervisor can attest both facts.
-
-    Use the original deadline for a single exchange with the authenticated
-    approval supervisor. Match this token and ID to its pinned owner, store,
-    stage and grant. Observe the exact attach, stage and pasta exits. Kernel
-    denial needs policy readback and effective cutoff of existing as well as
-    new traffic. Guardian cleanup separately needs exact exit and closed relay
-    sockets. Keep the deny policy through the offline probe; absence of the
-    stage or closure of the wire proves neither revocation fact.
-    """
-    return None
-
-
-def _require_studio_stage_revocation(token, removed_id, deadline_ns):
-    if removed_id is None or time.monotonic_ns() >= deadline_ns:
-        raise Refusal("studio-stage-revocation")
-    stage = _RemovedStudioStage(token, removed_id, deadline_ns)
-    try:
-        receipt = _read_studio_stage_revocation(stage)
-    except (EOFError, OSError, ValueError):
-        raise Refusal("studio-stage-revocation") from None
-    if (
-        type(receipt) is not _StudioStageRevocation
-        or receipt.kernel_denial is not stage
-        or receipt.guardian_cleanup is not stage
-        or time.monotonic_ns() >= deadline_ns
-    ):
-        raise Refusal("studio-stage-revocation")
 
 
 def version_metrics(version):
@@ -1097,17 +1053,21 @@ class _Unreaped(Exception):
     pass
 
 
+def _engine_command(podman, env, args):
+    prefix = (podman, "--remote=false") if isinstance(podman, str) else podman
+    return (
+        *prefix,
+        "--default-mounts-file",
+        str(Path(env["XDG_CONFIG_HOME"]) / "containers/mounts.conf"),
+        *args,
+    )
+
+
 def _invoke(podman, env, args, *, limit=_CONTROL_OUTPUT, timeout=_CONTROL_SECONDS):
     """Bound the *only* output pipe, and reap our specific local engine client."""
     deadline = time.monotonic() + timeout
     child = subprocess.Popen(
-        [
-            podman,
-            "--remote=false",
-            "--default-mounts-file",
-            str(Path(env["XDG_CONFIG_HOME"]) / "containers/mounts.conf"),
-            *args,
-        ],
+        _engine_command(podman, env, args),
         env=env,
         cwd="/",
         stdin=subprocess.DEVNULL,
@@ -1153,10 +1113,13 @@ def _checked(podman, env, args, *, category, **kwargs):
         raise Refusal(category) from None
 
 
-def _private_env(root):
-    home = Path.home()
-    data = os.environ.get("XDG_DATA_HOME") or str(home / ".local/share")
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+def _private_env(root, reviewed=None):
+    if reviewed is None:
+        data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    else:
+        data = reviewed.get("XDG_DATA_HOME") or reviewed["HOME"] + "/.local/share"
+        runtime = reviewed.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     if not all(Path(path).is_absolute() for path in (data, runtime)):
         raise Refusal("backend")
     config = root / "home/.config"
@@ -1215,15 +1178,40 @@ def _one_line(output, pattern, category):
 
 
 class _Scratch:
-    def __init__(self, root, podman, env, image):
+    def __init__(
+        self,
+        root,
+        podman,
+        env,
+        image,
+        *,
+        studio=None,
+        reference=None,
+        still_accepted=None,
+    ):
         self.podman, self.env, self.image = podman, env, image
+        self.studio, self.reference = studio, reference
+        self.still_accepted = still_accepted
         self.artifacts = root / "artifacts"
         self.artifacts.mkdir(mode=0o700)
         self.token = secrets.token_hex(16)
         self.retain = False
 
     def call(self, *args, category, **kwargs):
-        return _checked(self.podman, self.env, args, category=category, **kwargs)
+        podman = self.podman
+        if self.studio is not None:
+            podman = self.podman()
+            if category != "cleanup":
+                try:
+                    left = (
+                        self.studio.before_attach()
+                        if category == "stage"
+                        else studio_approval.Wire.remaining(self.studio.cutoff)
+                    )
+                except studio_approval.Unverified:
+                    raise Refusal("studio-stage-admission") from None
+                kwargs["timeout"] = min(kwargs.get("timeout", _CONTROL_SECONDS), left)
+        return _checked(podman, self.env, args, category=category, **kwargs)
 
     def exists(self, selector):
         code, output = self.call("container", "exists", selector, category="cleanup")
@@ -1296,21 +1284,18 @@ class _Scratch:
             raise Refusal("cleanup")
         return cid
 
-    def attached(self, phase, name, ident, seconds, details, detailed_stage, expected):
+    def attached(self, phase, name, ident, timeout, details, detailed_stage, expected):
         offline = phase == "probe"
         observed = False
         try:
             with details.step(phase, phase + "-helper"):
-                # Bound any Studio handoff by this original attach budget.
-                # The engine command retains its regular timeout.
-                deadline_ns = time.monotonic_ns() + seconds * _SECOND_NS
                 code, output = self.call(
                     "start",
                     "--attach",
                     ident,
                     category=phase,
                     limit=65,
-                    timeout=seconds,
+                    timeout=timeout,
                 )
                 _, state, *_ = self.inspect(ident, name, phase, ident)
                 if (
@@ -1348,10 +1333,60 @@ class _Scratch:
                     else:
                         details.stage_result()
                 observed = True
-                return proof, deadline_ns
+                return proof
         finally:
             if not observed:
                 details.unavailable()
+
+    @staticmethod
+    def _create_args(name, phase, script, args, seconds, *, token, artifacts, image):
+        offline = phase == "probe"
+        network = "none" if offline else "pasta:--no-map-gw"
+        access = "ro" if offline else "rw"
+        temporary = 512 if offline else 896
+        return (
+            "create",
+            "--name",
+            name,
+            "--label",
+            f"{_LABEL}={token}",
+            "--label",
+            f"{_PHASE}={phase}",
+            "--pull=never",
+            "--network=" + network,
+            "--no-hosts",
+            # Podman rejects DNS flags with network=none. That namespace
+            # already prevents DNS egress without a resolver override.
+            *(() if offline else ("--dns-search=.",)),
+            "--env-host=false",
+            "--http-proxy=false",
+            "--image-volume=ignore",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--userns=keep-id",
+            "--read-only",
+            "--read-only-tmpfs=false",
+            "--pids-limit=96",
+            "--memory=1536m",
+            "--log-driver=none",
+            "--stop-timeout=3",
+            f"--timeout={seconds + 5}",
+            "--tmpfs",
+            f"/tmp:rw,nodev,nosuid,mode=1777,size={temporary}m",
+            "--volume",
+            f"{artifacts}:/scratch:{access},Z,nodev,nosuid",
+            "--workdir=/tmp",
+            "--entrypoint=/usr/bin/env",
+            image,
+            "-i",
+            f"PATH={_PATH}",
+            "LANG=C.UTF-8",
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            script,
+            *args,
+        )
 
     def run(self, phase, script, args, seconds, details, *, expected=None):
         name = f"oc-box-native-preflight-{self.token}-{phase}"
@@ -1359,56 +1394,23 @@ class _Scratch:
             raise Refusal("cleanup")
         ident = None
         offline = phase == "probe"
-        network = "none" if offline else "pasta:--no-map-gw"
-        access = "ro" if offline else "rw"
-        temporary = 512 if offline else 896
         detailed_stage = not offline and details.enabled
         if detailed_stage:
             exits = {value: key for key, value in _STAGE_DETAIL_EXITS.items()}
             script = f"_STAGE_DETAIL_EXITS = {exits!r}\n" + script
+        create = self._create_args(
+            name,
+            phase,
+            script,
+            args,
+            seconds,
+            token=self.token,
+            artifacts=self.artifacts,
+            image=self.image,
+        )
         try:
             code, output = self.call(
-                "create",
-                "--name",
-                name,
-                "--label",
-                f"{_LABEL}={self.token}",
-                "--label",
-                f"{_PHASE}={phase}",
-                "--pull=never",
-                "--network=" + network,
-                "--no-hosts",
-                # Podman rejects DNS flags with network=none. That namespace
-                # already prevents DNS egress without a resolver override.
-                *(() if offline else ("--dns-search=.",)),
-                "--env-host=false",
-                "--http-proxy=false",
-                "--image-volume=ignore",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--userns=keep-id",
-                "--read-only",
-                "--read-only-tmpfs=false",
-                "--pids-limit=96",
-                "--memory=1536m",
-                "--log-driver=none",
-                "--stop-timeout=3",
-                f"--timeout={seconds + 5}",
-                "--tmpfs",
-                f"/tmp:rw,nodev,nosuid,mode=1777,size={temporary}m",
-                "--volume",
-                f"{self.artifacts}:/scratch:{access},Z,nodev,nosuid",
-                "--workdir=/tmp",
-                "--entrypoint=/usr/bin/env",
-                self.image,
-                "-i",
-                f"PATH={_PATH}",
-                "LANG=C.UTF-8",
-                "/usr/bin/python3",
-                "-I",
-                "-c",
-                script,
-                *args,
+                *create,
                 category="scratch-create",
                 timeout=_CREATE_SECONDS,
             )
@@ -1419,12 +1421,32 @@ class _Scratch:
                 ident, name, phase, ident
             )
             self.validate_layout(offline, state, mounts, ports, network_mode)
-            proof, deadline_ns = self.attached(
+            if self.studio is not None and not offline:
+                try:
+                    self.still_accepted()
+                    prefix = self.podman()
+                    digest = studio_approval.stage_digest(
+                        self.reference,
+                        self.image,
+                        _engine_command(prefix, self.env, create),
+                        _engine_command(prefix, self.env, ("start", "--attach", ident)),
+                    )
+                    self.studio.admit_stage(self.token, ident, digest, seconds)
+                    self.still_accepted()
+                except (OSError, ValueError):
+                    raise Refusal("studio-stage-admission") from None
+            proof = self.attached(
                 phase, name, ident, seconds, details, detailed_stage, expected
             )
         except _Unreaped:
             self.retain = True
+            if self.studio is not None:
+                self.studio.cancel()
             raise Refusal("cleanup") from None
+        except BaseException:
+            if self.studio is not None:
+                self.studio.cancel()
+            raise
         finally:
             try:
                 with details.step("cleanup", phase + "-container-cleanup"):
@@ -1433,7 +1455,7 @@ class _Scratch:
                 # Do not remove a scratch directory a container may still use.
                 self.retain = True
                 raise Refusal("cleanup") from None
-        return proof, removed_id, deadline_ns
+        return proof, removed_id
 
     def validate_layout(self, offline, state, mounts, ports, network):
         if (
@@ -1509,22 +1531,40 @@ def _scripts(box, version, stage=_STAGE):
     return common + stage, common + bridge + _PROBE, settings
 
 
-def _backend(root, reference):
-    env = _private_env(root)
-    podman = shutil.which("podman", path=env["PATH"])
-    if podman is None:
-        raise Refusal("backend")
+def _backend(root, reference, *, studio=None, engine=None, still_accepted=None):
+    if studio is None:
+        env = _private_env(root)
+        podman = shutil.which("podman", path=env["PATH"])
+        if podman is None:
+            raise Refusal("backend")
+        template = "{{.Host.Security.Rootless}}"
+        wanted = b"true\n"
+        prefix = podman
+    else:
+        podman, reviewed, store = engine
+        env = _private_env(root, reviewed)
+        if "CONTAINERS_STORAGE_CONF" in reviewed:
+            env["CONTAINERS_STORAGE_CONF"] = reviewed["CONTAINERS_STORAGE_CONF"]
+        prefix = podman()
+        template = (
+            "{{.Host.Security.Rootless}}\n{{.Host.ServiceIsRemote}}\n"
+            "{{.Store.GraphDriverName}}\n{{.Store.GraphRoot}}\n"
+            "{{.Store.RunRoot}}\n{{.Store.VolumePath}}"
+        )
+        wanted = b"true\nfalse\noverlay\n" + b"".join(
+            os.fsencode(row[0]) + b"\n" for row in store
+        )
     code, output = _checked(
-        podman,
+        prefix,
         env,
-        ("info", "--format", "{{.Host.Security.Rootless}}"),
+        ("info", "--format", template),
         category="backend",
     )
-    if code or output != b"true\n":
+    if code or output != wanted:
         raise Refusal("backend")
     template = "{{.ID}}\n{{.Digest}}\n{{.Os}}\n{{.Architecture}}"
     code, output = _checked(
-        podman,
+        podman() if studio is not None else podman,
         env,
         ("image", "inspect", "--format", template, reference),
         category="stage-image",
@@ -1535,7 +1575,15 @@ def _backend(root, reference):
     if code or len(lines) != 4 or lines[1:] != [digest, b"linux", arch]:
         raise Refusal("stage-image")
     image = _one_line(lines[0].removeprefix(b"sha256:") + b"\n", SHA256, "stage-image")
-    return _Scratch(root, podman, env, image)
+    return _Scratch(
+        root,
+        podman,
+        env,
+        image,
+        studio=studio,
+        reference=reference,
+        still_accepted=still_accepted,
+    )
 
 
 def check(box, version):
@@ -1548,24 +1596,113 @@ def check_release(box, version):
     return _check(box, version, _PRIMARY_STAGE)
 
 
-def _check_studio_approval(box, version, *, deadline_ns):
-    """Private entry for an explicitly qualified external Studio approval.
+def _studio_engine(files, box, engine):
+    reviewed = dict(engine.environment)
+    if "HOME" not in reviewed or reviewed.keys() & {
+        "CONTAINER_HOST",
+        "CONTAINER_CONNECTION",
+        "CONTAINERS_CONF_OVERRIDE",
+        "CONTAINERS_CONF_MODULES",
+        "CONTAINERS_STORAGE_CONF_OVERRIDE",
+        "STORAGE_DRIVER",
+        "STORAGE_OPTS",
+    }:
+        raise studio_approval.Unverified()
+    prefix = engine.prefix(box)
+    elf = studio_approval.file_stamp(os.stat(prefix[0]))
+    storage = None
+    if "CONTAINERS_STORAGE_CONF" in reviewed:
+        path = Path(reviewed["CONTAINERS_STORAGE_CONF"])
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        files.callback(os.close, fd)
+        row = os.fstat(fd)
+        studio_approval.require(
+            path.is_absolute()
+            and path.resolve(strict=True) == path
+            and stat.S_ISREG(row.st_mode)
+            and row.st_uid == os.getuid()
+            and not row.st_mode & 0o7022
+            and row.st_nlink == 1
+            and 0 < row.st_size <= 65536
+        )
+        storage = (str(path), studio_approval.file_stamp(row))
 
-    The installed launcher has no such caller yet. Future fixture selection
-    belongs in runtime_safeguard's candidate check, after accept_graceful and
-    before unlocking or replacement. Require the authenticated fixture's exact
-    accepted review and the earlier original review and fixture deadlines. The
-    supervisor must already confine the stage and own revocation on all exits.
-    Preserve the host-artifact comparison and refuse without ordinary fallback.
-    """
+    def recheck():
+        try:
+            studio_approval.require(
+                engine.prefix(box) == prefix
+                and studio_approval.file_stamp(os.stat(prefix[0])) == elf
+            )
+            if storage is not None:
+                studio_approval.require(
+                    path.resolve(strict=True) == path
+                    and studio_approval.file_stamp(os.fstat(fd)) == storage[1]
+                    and studio_approval.file_stamp(path.lstat()) == storage[1]
+                )
+            return prefix
+        except (OSError, ValueError, box.BoxError):
+            raise Refusal("studio-stage-admission") from None
+
+    recheck()
+    return recheck, reviewed, engine.store, elf, storage
+
+
+def _check_studio_approval(
+    box, version, *, deadline_ns, review=None, engine=None, still_accepted=None
+):
+    """Use the one accepted review and authenticated fixture channel, or refuse."""
     if version != "2.4.1":
         raise Refusal("unsupported-version")
-    if type(deadline_ns) is not int or time.monotonic_ns() >= deadline_ns:
-        raise Refusal("studio-stage-revocation")
-    return _check(box, version, _STAGE, studio_deadline_ns=deadline_ns)
+    with contextlib.ExitStack() as files:
+        try:
+            studio_approval.require(
+                type(deadline_ns) is int
+                and review is not None
+                and engine is not None
+                and callable(still_accepted)
+                and review._attempt._accepted_stop is not None
+                and not review._attempt._review_consumed
+                and review._attempt.graceful.owning_engine is engine
+                and deadline_ns
+                == int(review._attempt.deadline * studio_approval.SECOND)
+            )
+            studio_approval.Wire.remaining(deadline_ns)
+            descriptor = os.environ.get(studio_approval.FD_ENV)
+            studio_approval.require(descriptor is not None)
+            recheck, reviewed, store, elf, storage = _studio_engine(files, box, engine)
+            digest = studio_approval.review_digest(
+                review.workspace_id,
+                review.project,
+                review.container_id,
+                review._source[1],
+                *review._source[-2:],
+                elf,
+                store,
+                storage,
+            )
+            studio = studio_approval.Approval(files, descriptor, digest, deadline_ns)
+        except (
+            OSError,
+            ValueError,
+            box.BoxError,
+            AttributeError,
+            TypeError,
+            LookupError,
+        ):
+            raise Refusal("studio-stage-admission") from None
+        return _check(
+            box,
+            version,
+            _STAGE,
+            studio=studio,
+            engine=(recheck, reviewed, store),
+            still_accepted=still_accepted,
+        )
 
 
-def _check(box, version, stage_source, *, studio_deadline_ns=None):
+def _check(
+    box, version, stage_source, *, studio=None, engine=None, still_accepted=None
+):
     """Return one SHA-256 after exact-artifact startup, activation and cleanup."""
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise Refusal("unsupported-version")
@@ -1592,19 +1729,24 @@ def _check(box, version, stage_source, *, studio_deadline_ns=None):
             raise Refusal("backend") from None
         try:
             with _logged_phase("stage", version):
-                scratch = _backend(root, reference)
+                scratch = _backend(
+                    root,
+                    reference,
+                    studio=studio,
+                    engine=engine,
+                    still_accepted=still_accepted,
+                )
                 stage, probe, settings = _scripts(box, version, stage_source)
-                proof, removed_id, attach_deadline_ns = scratch.run(
+                proof, removed_id = scratch.run(
                     "stage", stage, (version,), _STAGE_SECONDS, details
                 )
             try:
                 with _logged_phase("probe", version):
-                    if studio_deadline_ns is not None:
-                        _require_studio_stage_revocation(
-                            scratch.token,
-                            removed_id,
-                            min(studio_deadline_ns, attach_deadline_ns),
-                        )
+                    if studio is not None:
+                        try:
+                            studio.revoke(removed_id)
+                        except (OSError, ValueError):
+                            raise Refusal("studio-stage-revocation") from None
                     scratch.run(
                         "probe",
                         probe,

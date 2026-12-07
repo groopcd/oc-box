@@ -66,11 +66,14 @@ oc-box reset --project ~/devel/demo --cpus 8 --memory 16g
 oc-box purge --project ~/devel/demo  # Remove environment; retain source files
 ```
 
-Reset removes system packages and files outside the project/private home.
-Home-installed dependencies, Git history, and session IDs remain. CPU/RAM/process
-limits and device mappings are create-time settings; changing them for an
-existing container requires reset, not purge. CPU and RAM limits are ceilings,
-not reservations. Defaults are 4 CPU cores, 8 GiB RAM, and 2048 processes.
+`reset --plan` shows whether a request only saves settings, applies fixed limits
+in place on a verified stopped container, opens a client, or rebuilds the
+container. Plain reset and `reset --recreate` remove system packages and files
+outside the project/private home. Home-installed dependencies, Git history,
+and session IDs remain. Distro, device, and additional Podman create settings
+require explicit recreation when changed. CPU and RAM limits are ceilings,
+not reservations. Defaults are 4 CPU cores, 8 GiB RAM, and 2,048 tasks, including
+threads.
 
 Purge asks for an ID-prefix confirmation. **`--delete-sessions` additionally
 deletes recorded host archive copies; `--all` includes that action and deletes
@@ -168,9 +171,9 @@ reconstructed automatically; the imported live session is unaffected.
 
 ```sh
 oc-box --project ~/devel/demo --distro ubuntu
-oc-box reset --project ~/devel/demo --distro fedora
-oc-box reset --project ~/devel/demo --device /dev/accel/accel0
-oc-box reset --project ~/devel/demo --podman-arg=--shm-size=1g
+oc-box reset --project ~/devel/demo --recreate --distro fedora
+oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
+oc-box reset --project ~/devel/demo --recreate --podman-arg=--shm-size=1g
 ```
 
 Choices: Tumbleweed, Leap, Ubuntu, Debian, Fedora, Arch, and Alpine. Distro and

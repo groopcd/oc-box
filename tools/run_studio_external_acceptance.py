@@ -7,9 +7,11 @@ no preflight-only fallback, browser substitute, publication, or outer VM control
 """
 
 import argparse
+import ast
 import configparser
 from contextlib import contextmanager, nullcontext
 from email.parser import BytesParser
+import fcntl
 import hashlib
 import io
 import json
@@ -20,12 +22,15 @@ import re
 import resource
 import shutil
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 from time import monotonic
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from typing import NamedTuple
 import zipfile
 
 
@@ -33,6 +38,16 @@ _FORMAT = "oc-box-installed-studio-external-handoff-v3"
 _POLICY = ".github/studio-release-policy"
 _EXERCISE = "tools/exercise_studio_installed_podman.py"
 _FIXTURES = "tools/studio_installed_fixture"
+_CASE_WORKER = f"{_FIXTURES}/case_worker_coordination.py"
+_CASE_COLLECTOR = "run_workspace_only_v2_case"
+_LOCAL_CASE_RUNNER = "--ordered-case-runner-fd"
+_LOCAL_CASE_EXERCISE = "--ordered-case-exercise-fd"
+_STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
+_CASE_SWITCHES = (
+    "--confirm-disposable-host",
+    "--confirm-frozen-candidate",
+    "--allow-operator-original-send",
+)
 _PROVIDER_DONORS = (
     "studio_fixture_provider.py",
     "studio_guest_provider_driver.py",
@@ -179,7 +194,14 @@ def command(argv, env, cwd, *, seconds=20, maximum=64 * 1024, quiet=False):
     return result.stdout
 
 
-def clean_git(source, expected):
+def clean_git(source, expected, *, trusted_guest_checkout=False):
+    extra = []
+    if trusted_guest_checkout:
+        _guest_root_path(source, directory=True)
+        _guest_root_path(source / ".git", directory=True)
+        _guest_root_path(source / ".git/config")
+        extra = ["-c", f"safe.directory={source}"]
+
     def git(*args):
         return command(
             [
@@ -189,6 +211,7 @@ def clean_git(source, expected):
                 "core.fsmonitor=false",
                 "-c",
                 "core.hooksPath=/dev/null",
+                *extra,
                 "-C",
                 source,
                 *args,
@@ -800,14 +823,682 @@ def exercise_once(interpreter, argv, env, batch):
             return None, True
 
 
-def _run_workspace_only_v2_cases(_invocation, _admission, _deadline):
-    """Reserved for the exact installed, ordered case-worker supervisor.
+class GuestCase(NamedTuple):
+    name: str
+    uid: int
+    gid: int
+    runner_argv: tuple[str, ...]
+    exercise_argv: tuple[str, ...]
+    admission_sha256: str
+    launcher_sha256: str
 
-    The supervisor must return its live coordinator, the exact same-run
-    snapshots, and its hash-pinned coordination module. The earlier
-    one-exercise file handoff cannot establish v2 worker provenance.
+
+class GuestCaseBatch(NamedTuple):
+    """Prepared deployments held by the live privileged guest supervisor.
+
+    The supervisor supplies the original command options and the independently
+    verified installations. A case has the same options and artifact paths,
+    except for the private work parent in its own account. A legacy
+    non-root runner invocation is not a deployment.
     """
-    raise Refused()
+
+    runner: Path
+    worker_sha256: str
+    interpreter_sha256: str
+    runner_argv: tuple[str, ...]
+    cases: tuple[GuestCase, ...]
+
+
+def _guest_root_path(path, *, directory=False):
+    require(path.is_absolute() and path.resolve(strict=True) == path)
+    for part in (path, *path.parents):
+        info = part.lstat()
+        require(
+            info.st_uid == 0
+            and not info.st_mode & 0o7022
+            and (
+                stat.S_ISDIR(info.st_mode)
+                if part != path or directory
+                else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            )
+        )
+    return path
+
+
+def _require_guest(*, supervisor):
+    require(
+        sys.platform == "linux"
+        and os.uname().machine == "x86_64"
+        and sys.flags.isolated
+        and sys.flags.no_site
+        and sys.dont_write_bytecode
+        and os.getuid() == os.geteuid()
+        and os.getgid() == os.getegid()
+        and (os.getuid() == 0) is supervisor
+        and not (supervisor and os.getgid() != 0)
+        and os.environ.get("OC_BOX_CONTAINER") != "1"
+        and "container" not in os.environ
+        and not any(os.path.lexists(p) for p in ("/.dockerenv", "/run/.containerenv"))
+        and [name for _, name in socket.if_nameindex()] == ["lo"]
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        flags = fcntl.ioctl(probe, 0x8913, struct.pack("16s24x", b"lo"))
+        require(struct.unpack_from("H", flags, 16)[0] & 1)
+    for mode, expected in (("--container", 1), ("--vm", 0)):
+        status = subprocess.run(
+            ["/usr/bin/systemd-detect-virt", mode, "--quiet"],
+            cwd="/",
+            env=_ENV,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        require(status.returncode == expected)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def _case_options(argv, *, switches=()):
+    require(len(argv) <= 96 and all(type(arg) is str for arg in argv))
+    options = {}
+    args = iter(argv)
+    for key in args:
+        require(re.fullmatch(r"--[a-z][a-z0-9-]*", key) and key not in options)
+        options[key] = True if key in switches else next(args)
+    return options
+
+
+def _stock_case_identity(coordination, case, boot):
+    """Independently bind the stock account, current boot and six directories."""
+    if case.name not in _BROWSERS:
+        return None
+    account = pwd.getpwnam("studio-" + case.name)
+    home = _STOCK_HOMES / account.pw_name
+    runtime = Path("/run/user") / str(case.uid)
+    graph = home / ".local/share/containers/storage"
+    require(
+        (account.pw_uid, account.pw_gid, account.pw_dir)
+        == (case.uid, case.gid, str(home))
+    )
+    _guest_root_path(_STOCK_HOMES, directory=True)
+    directories = []
+    for path in (
+        home,
+        runtime,
+        graph,
+        runtime / "containers",
+        graph / "volumes",
+        runtime / "libpod/tmp",
+    ):
+        info = path.lstat()
+        require(
+            path.resolve(strict=True) == path
+            and stat.S_ISDIR(info.st_mode)
+            and info.st_uid == case.uid
+            and not info.st_mode & 0o7022
+        )
+        directories.append((info.st_dev, info.st_ino))
+    marker = runtime / "libpod/tmp/alive"
+    require(marker.lstat().st_uid == case.uid)
+    _, value = read_pin(marker, maximum=64, read=True)
+    require(value == boot)
+    coordination._require_current_boot(boot)
+    return coordination._StockIdentity(boot, tuple(sorted(directories)))
+
+
+def _check_guest_case(case, runner, expected_runner_sha256, worker_sha256, contract):
+    """Reopen only the original reviewed options and canonical private copies."""
+    options = _case_options(case.runner_argv, switches=_CASE_SWITCHES)
+    args = _case_options(case.exercise_argv[1:])
+    require(
+        all(options.get(switch) is True for switch in _CASE_SWITCHES[:2])
+        and args.keys()
+        == {
+            "--source",
+            "--expect-commit",
+            "--runner",
+            "--batch",
+            "--admission",
+            "--fixture-dir",
+            "--oc-box",
+            "--opencode-v2",
+            "--image-archive",
+            "--preflight-image-archive",
+            "--podman",
+            "--brave",
+            "--firefox",
+        }
+    )
+    source, batch, launcher, receipt = (
+        Path(args[key]) for key in ("--source", "--batch", "--oc-box", "--admission")
+    )
+    inputs, dist = batch / "inputs", batch / "dist"
+    require(
+        Path(args["--runner"]) == runner
+        and Path(options["--source"]) == source
+        and options["--expect-commit"] == args["--expect-commit"]
+        and batch.parent == Path(options["--work-dir"])
+        and re.fullmatch(r"studio-external-[a-z0-9_]{8}", batch.name)
+        and not any(c in str(batch) for c in " \t,:\\\n\r")
+        and not any(
+            checkout.is_relative_to(batch.parent)
+            or batch.parent.is_relative_to(checkout)
+            for checkout in (runner, source)
+        )
+        and runner != source
+        and not runner.is_relative_to(source)
+        and not source.is_relative_to(runner)
+        and receipt == batch / "admission.json"
+        and launcher == batch / "installation/bin/oc-box"
+        and Path(case.exercise_argv[0]) == inputs / "exercise.py"
+        and Path(args["--fixture-dir"]) == inputs / "live-fixtures"
+        and Path(args["--opencode-v2"]) == inputs / "opencode"
+        and Path(args["--image-archive"]) == inputs / "image.archive"
+        and Path(args["--preflight-image-archive"])
+        == inputs / "preflight-image.archive"
+        and all(args["--" + name] == options["--" + name] for name in _BROWSERS)
+    )
+    for path in (
+        batch.parent,
+        batch,
+        inputs,
+        dist,
+        launcher.parent,
+        batch / "home",
+        inputs / "live-fixtures",
+        inputs / "provider-fixtures",
+    ):
+        info = path.lstat()
+        require(
+            path.resolve(strict=True) == path
+            and stat.S_ISDIR(info.st_mode)
+            and info.st_uid == case.uid
+            and not info.st_mode & 0o7077
+        )
+    _, handoff = read_pin(
+        receipt, maximum=_ADMISSION_MAX, expected=case.admission_sha256, read=True
+    )
+    require(receipt.lstat().st_uid == case.uid)
+    admission = contract.load_json(handoff)
+    profile = contract.WORKSPACE_ONLY_V2_PROFILE
+    contract.require_workspace_only_handoff(admission, profile=profile)
+    require(
+        admission["source"]["commit"] == args["--expect-commit"]
+        and admission["source"]["release_channel"] == options["--expect-channel"]
+        and admission["runner"]["commit"] == options["--expect-runner-commit"]
+        and admission["runner"]["sha256"]["tools/run_studio_external_acceptance.py"]
+        == expected_runner_sha256
+        and admission["launcher_sha256"] == case.launcher_sha256
+        and admission.get(contract.OPERATOR_ORIGINAL_POLICY, False)
+        is options.get("--allow-operator-original-send", False)
+    )
+    runner_git = clean_git(
+        runner, options["--expect-runner-commit"], trusted_guest_checkout=True
+    )
+    source_file(
+        runner_git,
+        runner,
+        "tools/run_studio_external_acceptance.py",
+        expected=expected_runner_sha256,
+    )
+    source_file(runner_git, runner, _CASE_WORKER, expected=worker_sha256)
+    source_git = clean_git(source, args["--expect-commit"], trusted_guest_checkout=True)
+    require(source_profile(source_git, contract) == profile)
+    for pin, option in (
+        ("exercise_sha256", "exercise"),
+        ("manager_oracle_sha256", "manager-oracle"),
+        ("image_archive_sha256", "image"),
+        ("preflight_image_archive_sha256", "preflight-image"),
+        ("wheel_sha256", "wheel"),
+        ("sdist_sha256", "sdist"),
+        ("test_deps_sha256", "test-deps"),
+        ("security_sha256", "security"),
+    ):
+        require(admission[pin] == options["--expect-" + option + "-sha256"])
+    public = admission["source"]["version"].split("+", 1)[0]
+    wheel = dist / f"oc_box-{public}-py3-none-any.whl"
+    sdist = dist / f"oc_box-{public}.tar.gz"
+    for path, digest, maximum in (
+        (launcher, case.launcher_sha256, 8192),
+        (receipt, case.admission_sha256, _ADMISSION_MAX),
+        (wheel, admission["wheel_sha256"], 48 * _MIB),
+        (sdist, admission["sdist_sha256"], 64 * _MIB),
+        (Path(args["--opencode-v2"]), admission["native_sha256"], 512 * _MIB),
+        (Path(args["--image-archive"]), admission["image_archive_sha256"], _IMAGE_MAX),
+        (
+            Path(args["--preflight-image-archive"]),
+            admission["preflight_image_archive_sha256"],
+            _IMAGE_MAX,
+        ),
+    ):
+        require(path.lstat().st_uid == case.uid and not path.lstat().st_mode & 0o077)
+        read_pin(path, maximum=maximum, expected=digest)
+    # Original external paths remain part of the launch; never switch to
+    # an environment-selected or newly supplied archive/artifact.
+    for option, pin, maximum in (
+        ("wheel", "wheel_sha256", 48 * _MIB),
+        ("sdist", "sdist_sha256", 64 * _MIB),
+        ("opencode-v2", "native_sha256", 512 * _MIB),
+        ("image-archive", "image_archive_sha256", _IMAGE_MAX),
+        ("preflight-image-archive", "preflight_image_archive_sha256", _IMAGE_MAX),
+    ):
+        path = Path(options["--" + option])
+        require(path.is_absolute() and path.resolve(strict=True) == path)
+        read_pin(path, maximum=maximum, expected=admission[pin])
+    for name in _BROWSERS:
+        pin = admission["browsers"][name]["executable_sha256"]
+        require(pin == options[f"--expect-{name}-sha256"])
+        system_elf(Path(args["--" + name]), pin)
+    require(Path(args["--podman"]) == Path("/usr/bin/podman"))
+    system_elf(Path(args["--podman"]), admission["podman_executable_sha256"])
+    _, code = read_pin(
+        Path(case.exercise_argv[0]),
+        maximum=_MIB,
+        expected=admission["exercise_sha256"],
+        read=True,
+    )
+    source_file(source_git, source, _EXERCISE, expected=admission["exercise_sha256"])
+    require(
+        any(
+            type(node) is ast.FunctionDef and node.name == _CASE_COLLECTOR
+            for node in ast.parse(code).body
+        )
+    )
+    return handoff, admission, batch
+
+
+def _case_environment(case, batch):
+    account = pwd.getpwuid(case.uid)
+    require(account.pw_gid == case.gid)
+    home = batch / "home"
+    return {
+        **_ENV,
+        "HOME": str(home),
+        "TMPDIR": str(batch),
+        "PIP_CONFIG_FILE": "/dev/null",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "USER": account.pw_name,
+        "LOGNAME": account.pw_name,
+        **{
+            f"XDG_{key}_HOME": str(home / key.lower())
+            for key in ("CONFIG", "DATA", "CACHE", "STATE")
+        },
+    }
+
+
+def _check_observed_case(contract, receipt, data):
+    profile = contract.WORKSPACE_ONLY_V2_PROFILE
+    report = contract._worker_snapshot(
+        data, receipt.observation_sha256, contract._WORKER_OBSERVATION_MAX
+    )
+    contract._require_observation_envelope(report, receipt.admission_sha256, profile)
+    require(report["podman_version"] == receipt.podman_version)
+    (case,) = report["cases"]
+    checks, exits, requests = contract._CASES_BY_PROFILE[profile][receipt.name]
+    require(
+        type(case) is dict
+        and case.keys() == contract._case_fields(receipt.name, profile)
+        and case["name"] == receipt.name
+        and case["store_sha256"] == receipt.store_sha256
+        and contract._checks_match(case["checks"], checks, True)
+        and type(case["owner_exits"]) is dict
+        and all(
+            type(exit) is int and 0 <= exit <= 255
+            for exit in case["owner_exits"].values()
+        )
+        and contract._exits_match(case["owner_exits"], exits)
+        and type(case["provider_requests"]) is int
+        and case["provider_requests"] == requests
+    )
+
+
+def _case_interpreter(expected):
+    path = _guest_root_path(Path(sys.executable).resolve(strict=True))
+    require(Path("/proc/self/exe").resolve(strict=True) == path)
+    system_elf(path, expected)
+    return path
+
+
+def _run_workspace_only_v2_cases(invocation, admission, deadline):
+    """Run the live ordered worker exchange in the privileged guest supervisor."""
+    require(type(invocation) is GuestCaseBatch)
+    _require_guest(supervisor=True)
+    interpreter = _case_interpreter(invocation.interpreter_sha256)
+    runner = invocation.runner
+    runner_path = _guest_root_path(runner / "tools/run_studio_external_acceptance.py")
+    require(runner_path == Path(__file__).resolve(strict=True))
+    worker = _guest_root_path(runner / _CASE_WORKER)
+    runner_git = clean_git(
+        runner, admission["runner"]["commit"], trusted_guest_checkout=True
+    )
+    coordination, worker_sha = companion(
+        worker, runner_git, runner, expected=invocation.worker_sha256
+    )
+    contract, _ = companion(
+        _guest_root_path(runner / "tools" / _CONTRACT),
+        runner_git,
+        runner,
+        expected=admission["runner"]["sha256"]["tools/" + _CONTRACT],
+    )
+    runner_sha = source_file(
+        runner_git, runner, runner_path.relative_to(runner).as_posix()
+    )
+    require(
+        admission["runner"]["sha256"][runner_path.relative_to(runner).as_posix()]
+        == runner_sha
+    )
+    boot = coordination._read_boot_id()
+    common = {
+        key: value for key, value in admission.items() if key != "launcher_sha256"
+    }
+    require(
+        type(invocation.cases) is tuple
+        and all(type(case) is GuestCase for case in invocation.cases)
+    )
+    launch_options = _case_options(invocation.runner_argv, switches=_CASE_SWITCHES)
+    require(launch_options.pop("--work-dir"))
+    for case in invocation.cases:
+        options = _case_options(case.runner_argv, switches=_CASE_SWITCHES)
+        require(options.pop("--work-dir") and options == launch_options)
+    bindings = tuple(
+        coordination.CaseBinding(
+            case.name, case.uid, case.gid, case.admission_sha256, case.launcher_sha256
+        )
+        for case in invocation.cases
+    )
+    inputs = coordination.BatchInputs(
+        admission["source"]["commit"],
+        admission["runner"]["commit"],
+        worker_sha,
+        **{key: admission[key] for key in contract._WORKER_COMMON_PINS},
+    )
+    coordinator = coordination.OrderedCaseWorkers(
+        inputs, bindings, boot=boot, deadline=deadline
+    )
+
+    def recheck(case):
+        coordination._remaining(deadline)
+        handoff, value, batch = _check_guest_case(
+            case, runner, runner_sha, worker_sha, contract
+        )
+        require(
+            {key: item for key, item in value.items() if key != "launcher_sha256"}
+            == common
+        )
+        stock = _stock_case_identity(coordination, case, boot)
+        coordination._remaining(deadline)
+        return handoff, batch, stock
+
+    # Pin all four installations and both independent stock stores before
+    # dispatching Brave. An unavailable later case cannot authorize live work.
+    initial = tuple(recheck(case) for case in invocation.cases)
+    batches = [batch for _, batch, _ in initial]
+    require(
+        not any(
+            path.is_relative_to(prior) or prior.is_relative_to(path)
+            for index, path in enumerate(batches)
+            for prior in batches[:index]
+        )
+    )
+    first, second = initial[0][2], initial[1][2]
+    require(set(first.directories).isdisjoint(second.directories))
+    snapshots = []
+    for case, checked in zip(invocation.cases, initial, strict=True):
+        require(recheck(case) == checked)
+        handoff, batch, stock = checked
+
+        def argv(_binding, fd, cutoff):
+            return [
+                interpreter,
+                "-I",
+                "-S",
+                "-B",
+                worker,
+                str(fd),
+                runner_path,
+                runner_sha,
+                *_case_child_words(
+                    case,
+                    cutoff,
+                    boot,
+                    worker_sha,
+                    runner_sha,
+                    invocation.interpreter_sha256,
+                ),
+                "--",
+                *case.runner_argv,
+                "--",
+                *case.exercise_argv,
+            ]
+
+        with coordination.DirectCaseChild(
+            argv,
+            cwd=batch,
+            env=_case_environment(case, batch),
+            credentials={"user": case.uid, "group": case.gid, "extra_groups": ()},
+        ) as child:
+            receipt, data = coordinator.accept_next(
+                child.spawn, snapshot_required=True, expected_stock=stock
+            )
+        require(recheck(case) == checked)
+        _check_observed_case(contract, receipt, data)
+        snapshots.append((handoff, data))
+    return coordinator, tuple(snapshots), coordination
+
+
+def _case_child_words(case, deadline, boot, worker_sha, runner_sha, interpreter_sha):
+    return (
+        case.name,
+        str(case.uid),
+        str(case.gid),
+        repr(deadline),
+        boot[:-1].decode("ascii"),
+        worker_sha,
+        runner_sha,
+        interpreter_sha,
+        case.admission_sha256,
+        case.launcher_sha256,
+    )
+
+
+def _case_child_arguments(argv):
+    split = argv.index("--")
+    require(split == 10 and argv.count("--") == 2)
+    second = argv.index("--", split + 1)
+    runner_argv = tuple(argv[split + 1 : second])
+    exercise_argv = tuple(argv[second + 1 :])
+    name, uid, gid, deadline, boot, worker, runner, python, admission, launcher = argv[
+        :split
+    ]
+    require(
+        all(
+            _SHA.fullmatch(pin) for pin in (worker, runner, python, admission, launcher)
+        )
+    )
+    return SimpleNamespace(
+        case=GuestCase(
+            name, int(uid), int(gid), runner_argv, exercise_argv, admission, launcher
+        ),
+        deadline=float(deadline),
+        boot=boot.encode("ascii") + b"\n",
+        worker_sha=worker,
+        runner_sha=runner,
+        interpreter_sha=python,
+    )
+
+
+def _case_child_modules(context):
+    runner_path = _guest_root_path(Path(__file__))
+    runner = runner_path.parents[1]
+    read_pin(runner_path, maximum=_MIB, expected=context.runner_sha)
+    case = context.case
+    options = _case_options(case.runner_argv, switches=_CASE_SWITCHES)
+    git = clean_git(
+        runner, options["--expect-runner-commit"], trusted_guest_checkout=True
+    )
+    source_file(
+        git,
+        runner,
+        runner_path.relative_to(runner).as_posix(),
+        expected=context.runner_sha,
+    )
+    coordination, _ = companion(
+        _guest_root_path(runner / _CASE_WORKER),
+        git,
+        runner,
+        expected=context.worker_sha,
+    )
+    contract, _ = companion(
+        _guest_root_path(runner_path.with_name(_CONTRACT)), git, runner
+    )
+    return coordination, contract, runner, runner_path
+
+
+def _workspace_only_v2_child(coordination, role, fd, argv, *, collect=None):
+    """Own the private upstream channel and the next exact direct-child wait."""
+    context = _case_child_arguments(argv)
+    case, boot, deadline = context.case, context.boot, context.deadline
+    _require_guest(supervisor=False)
+    os.umask(0o077)
+    own = os.getuid(), os.getgid()
+    null = os.stat("/dev/null")
+    require(
+        own == (case.uid, case.gid)
+        and not os.getgroups()
+        and os.getsid(0) == os.getpid()
+        and all(
+            stat.S_ISCHR(info.st_mode) and info.st_rdev == null.st_rdev
+            for info in (os.fstat(stream) for stream in (0, 1, 2))
+        )
+    )
+    interpreter = _case_interpreter(context.interpreter_sha)
+    loaded, contract, runner, runner_path = _case_child_modules(context)
+    if coordination is None:
+        coordination = loaded
+    binding = coordination.CaseBinding(
+        case.name, case.uid, case.gid, case.admission_sha256, case.launcher_sha256
+    )
+
+    def inputs_from(value):
+        return coordination.BatchInputs(
+            value["source"]["commit"],
+            value["runner"]["commit"],
+            context.worker_sha,
+            **{key: value[key] for key in contract._WORKER_COMMON_PINS},
+        )
+
+    batch = Path.cwd()
+    _, admitted = checked_json(
+        contract,
+        batch / "admission.json",
+        maximum=_ADMISSION_MAX,
+        expected=case.admission_sha256,
+    )
+    inputs = inputs_from(admitted)
+    supervisor_uid, supervisor_gid = (0, 0) if role == "worker" else own
+    with coordination._WorkerChannel(
+        fd,
+        inputs,
+        binding,
+        boot,
+        supervisor_uid=supervisor_uid,
+        supervisor_gid=supervisor_gid,
+        deadline=deadline,
+        already_cloexec=True,
+    ) as channel:
+
+        def recheck():
+            coordination._remaining(deadline)
+            raw, value, checked_batch = _check_guest_case(
+                case, runner, context.runner_sha, context.worker_sha, contract
+            )
+            require(
+                batch == checked_batch and os.environ == _case_environment(case, batch)
+            )
+            return raw, value, _stock_case_identity(coordination, case, boot)
+
+        initial = recheck()
+        if role == "exercise":
+            require(callable(collect))
+            data, store, version, proof, operator = collect(
+                case.name, argv=case.exercise_argv[1:], deadline=deadline
+            )
+            stock = initial[2]
+            if stock is not None:
+                require(
+                    proof is not None
+                    and proof._uid == case.uid
+                    and proof._boot == boot
+                    and proof.browser == case.name
+                    and proof.store_sha256 == store
+                    and proof.podman_version == version
+                    and tuple(sorted(proof._directories)) == stock.directories
+                )
+            else:
+                require(proof is None)
+            require(type(data) is bytes)
+            result = coordination._Observation(
+                hashlib.sha256(data).hexdigest(),
+                store,
+                version,
+                0,
+                0,
+                False,
+                stock,
+                operator,
+            )
+        else:
+            require(role in ("worker", "runner") and collect is None)
+
+            def argv_for_child(_binding, loan, _deadline):
+                if role == "worker":
+                    script = (runner_path, *case.runner_argv, _LOCAL_CASE_RUNNER)
+                else:
+                    script = (*case.exercise_argv, _LOCAL_CASE_EXERCISE)
+                return [interpreter, "-I", "-S", "-B", *script, str(loan), *argv]
+
+            with coordination.DirectCaseChild(
+                argv_for_child, cwd=batch, env=_case_environment(case, batch)
+            ) as child:
+                result, data = coordination._exchange(
+                    inputs, binding, boot, deadline, child.spawn, snapshot_required=True
+                )
+            require(result.stock == initial[2])
+        checked = recheck()
+        require(checked == initial)
+        # The runner's successful exercise wait and the worker's successful
+        # runner wait are separate kernel observations. A result packet sent
+        # before either exit, without EOF, or by a descendant is insufficient.
+        channel._forward(inputs_from(checked[1]), binding, result, data)
+    return 0
+
+
+def _case_child_entry(role, before, after, *, collect=None):
+    require(after)
+    fd = int(after[0])
+    require(fd >= 3 and os.get_inheritable(fd))
+    os.set_inheritable(fd, False)
+    context = _case_child_arguments(after[1:])
+    expected = (
+        context.case.runner_argv if role == "runner" else context.case.exercise_argv[1:]
+    )
+    require(tuple(before) == expected)
+    return _workspace_only_v2_child(None, role, fd, after[1:], collect=collect)
+
+
+def workspace_only_v2_exercise_entry(argv, collect):
+    """Exercise-only adapter; `collect` returns closed bytes and actual store proof.
+
+    The callback is the candidate-tracked `run_workspace_only_v2_case`.
+    Returning without verified local cleanup must refuse. The transport
+    measures the exercise exit separately and loans no result fd to drivers.
+    """
+    require(type(argv) in (tuple, list) and argv.count(_LOCAL_CASE_EXERCISE) == 1)
+    split = argv.index(_LOCAL_CASE_EXERCISE)
+    return _case_child_entry(
+        "exercise", argv[:split], argv[split + 1 :], collect=collect
+    )
 
 
 def viewport_import_origin(origin, venv):
@@ -921,6 +1612,14 @@ class Parser(argparse.ArgumentParser):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if _LOCAL_CASE_RUNNER in argv:
+        try:
+            require(argv.count(_LOCAL_CASE_RUNNER) == 1)
+            split = argv.index(_LOCAL_CASE_RUNNER)
+            return _case_child_entry("runner", argv[:split], argv[split + 1 :])
+        except (Exception, KeyboardInterrupt):
+            return 1
     parser = Parser(description=__doc__, allow_abbrev=False)
     for name in (
         "source",
@@ -1466,6 +2165,9 @@ def main(argv=None):
         ]
         if workspace_v2:
             phase = "live-case-workers-unavailable"
+            # This non-root CLI has only the shared bootstrap installation.
+            # The guest entry must supply four independently staged deployments
+            # under its own direct-child custody before this path can dispatch.
             coordinator, snapshots, coordination = _run_workspace_only_v2_cases(
                 (interpreter, exercise_argv, env, batch),
                 report,

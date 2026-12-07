@@ -29,7 +29,12 @@ from threading import active_count
 from time import monotonic
 import unicodedata
 
-from oc_box import entrypoint_migration as migration, history_recovery, ui_state
+from oc_box import (
+    entrypoint_migration as migration,
+    history_recovery,
+    studio_approval,
+    ui_state,
+)
 from oc_box import history_overlap_remote as process
 from oc_box import history_overlap_writer
 from oc_box import web_named_native_profile as native, workspace_service
@@ -869,7 +874,7 @@ def _bounded(deadline):
 
 
 class _OwnerPTY:
-    def __init__(self, argv, env, target, *, approve):
+    def __init__(self, argv, env, target, *, approve, approval_fd=None):
         _require(active_count() == 1, "conversion-pty-not-single-threaded")
         self._review = target._review()
         self._answer = b"y\n" if approve else b"n\n"
@@ -902,6 +907,7 @@ class _OwnerPTY:
                 stdout=slave,
                 stderr=slave,
                 preexec_fn=_controlling_terminal,
+                pass_fds=() if approval_fd is None else (approval_fd,),
             )
         except (OSError, subprocess.SubprocessError):
             os.close(master)
@@ -1461,7 +1467,18 @@ class InstalledStart:
     approve: bool
     _used: bool = field(default=False, init=False)
 
-    def launch(self, *, recheck, deadline):
+    def launch(self, *, recheck, deadline, approval_wire=None):
+        """Transfer only the supervised approval endpoint to the exact owner.
+
+        The root supervisor must have closed its other copy of the owner's
+        endpoint. A decline or ordinary start never receives an endpoint.
+        """
+        with ExitStack() as files:
+            if type(approval_wire) is socket.socket:
+                files.enter_context(approval_wire)
+            return self._launch(recheck, deadline, approval_wire)
+
+    def _launch(self, recheck, deadline, approval_wire):
         _require(not self._used, "conversion-launch-already-attempted")
         self._used = True
         _bounded(deadline)
@@ -1499,6 +1516,15 @@ class InstalledStart:
             _require(
                 recheck(deadline=deadline) == self.target and monotonic() < deadline
             )
+            if self.approve:
+                _require(type(approval_wire) is socket.socket)
+                studio_approval.root_peer(approval_wire)
+                approval_fd = approval_wire.fileno()
+                _require(approval_fd > 2)
+                env[studio_approval.FD_ENV] = str(approval_fd)
+            else:
+                _require(approval_wire is None)
+                approval_fd = None
         except (
             AttributeError,
             LookupError,
@@ -1513,6 +1539,7 @@ class InstalledStart:
             env,
             self.target,
             approve=self.approve,
+            **({"approval_fd": approval_fd} if approval_fd is not None else {}),
         )
 
 

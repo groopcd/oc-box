@@ -16,6 +16,7 @@ from oc_box import (
     history_recovery as recovery,
     lifecycle_output,
     oc_box as box,
+    resource_monitor,
     workspace_control,
 )
 
@@ -832,6 +833,9 @@ for line in sys.stdin:
                         box, "loading_stage", return_value=contextlib.nullcontext()
                     ),
                     patch.object(box, "start_container", return_value=self.info),
+                    # The optional monitor inspects by name; this harness verifies
+                    # recovery's exact-ID operations.
+                    patch.object(resource_monitor, "start", return_value=None),
                     patch.object(box, "prepare_runtime"),
                     patch.object(box, "check_private_output"),
                     patch.object(
@@ -1013,6 +1017,7 @@ for line in sys.stdin:
                 contextlib.redirect_stdout(stdout),
                 patch.object(box, "check_private_output"),
                 patch.object(box, "start_container", return_value=self.info),
+                patch.object(resource_monitor, "start", return_value=None),
                 patch.object(box, "prepare_runtime"),
                 patch.object(box, "launch_client", side_effect=client),
                 patch.object(

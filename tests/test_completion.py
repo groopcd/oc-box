@@ -84,7 +84,22 @@ fi
         main_options = {
             word for action in box.parser()._actions for word in action.option_strings
         }
-        self.assertEqual(set(self.complete("-")), main_options)
+        reset_only = {
+            "--plan",
+            "--recreate",
+            "--swap",
+            "--auto-pids-max",
+            "--auto-cpus-max",
+            "--auto-memory-max",
+            "--auto-swap-max",
+        }
+        self.assertEqual(set(self.complete("-")), main_options - reset_only)
+        self.assertTrue(reset_only <= set(self.complete("reset", "--")))
+        for command in ("start", "sync", "stop", "status"):
+            self.assertTrue(reset_only.isdisjoint(self.complete(command, "--")))
+        self.assertEqual(self.complete("reset", "--auto-pids-max", "o"), ["off"])
+        self.assertEqual(self.complete("reset", "--auto-cpus-max=o"), ["off"])
+        self.assertEqual(self.complete("reset", "--swap", ""), [])
         for name, parser in (
             ("backup", backups.parser_for("backup")),
             ("backup-info", backups.parser_for("backup-info")),

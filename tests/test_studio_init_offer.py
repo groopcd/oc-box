@@ -250,3 +250,23 @@ class StudioInitOfferTests(unittest.TestCase):
                 else:
                     self.assertIs(admit.call_args.kwargs["studio_review"], self.review)
                     self.assertIs(admit.call_args.kwargs["engine_env"], env)
+
+    def test_supervised_start_with_no_accepted_review_cannot_route_to_ordinary_start(
+        self,
+    ):
+        data = {"opencode_version": "2.4.1", "ready": True}
+        args = box.parser().parse_args(["start"])
+        with (
+            ExitStack() as context,
+            patch.object(box.runtime_safeguard, "studio_supervised", return_value=True),
+            patch.object(box.runtime_safeguard, "load", return_value=None),
+            patch.object(offer, "owning_review", return_value=nullcontext(None)),
+            patch.object(box.runtime_safeguard, "admit") as admit,
+            patch.object(box, "workspace_ui_preferences") as ordinary,
+            self.assertRaisesRegex(box.BoxError, "requires an accepted review"),
+        ):
+            box._locked_workspace_command(
+                Path("/synthetic/workspace.json"), data, args, context, None
+            )
+        admit.assert_not_called()
+        ordinary.assert_not_called()

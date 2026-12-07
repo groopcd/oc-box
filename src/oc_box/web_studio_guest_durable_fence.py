@@ -335,6 +335,7 @@ def ordinary_route(
     registration=None,
     allow_identity_refresh=False,
     allow_equal_registration_replacement=False,
+    read_only=False,
 ):
     """Keep the original ordinary route absent until the caller finishes.
 
@@ -350,26 +351,42 @@ def ordinary_route(
 
     Explicit stop may instead accept an atomic registry replacement whose
     typed JSON is still the exact original selection.
+
+    A read-only preview can check the same pinned registry without creating
+    a route lock. It does not exclude fence publication; any effect requires
+    a fresh locked route.
     """
     with ExitStack() as stack:
         with _errors():
             path = _path(path, workspace_id)
             directory = stack.enter_context(control._workspace_directory(path))
             _require(
-                not allow_equal_registration_replacement
-                or (
-                    type(registration) is dict
-                    and registration.get("id") == workspace_id
-                    and not allow_identity_refresh
+                type(read_only) is bool
+                and (
+                    not read_only
+                    or (
+                        not allow_identity_refresh
+                        and not allow_equal_registration_replacement
+                    )
+                )
+                and (
+                    not allow_equal_registration_replacement
+                    or (
+                        type(registration) is dict
+                        and registration.get("id") == workspace_id
+                        and not allow_identity_refresh
+                    )
                 )
             )
             pinned_dir = _stamp(directory)
             encoded = None if registration is None else _encoded(registration)
-            check_gate = stack.enter_context(
-                _workspace_route_gate(
-                    directory, monotonic() + _ROUTE_SECONDS, exclusive=False
+            check_gate = None
+            if not read_only:
+                check_gate = stack.enter_context(
+                    _workspace_route_gate(
+                        directory, monotonic() + _ROUTE_SECONDS, exclusive=False
+                    )
                 )
-            )
             pinned_record = _registration_pin(directory, encoded)
             original = (
                 _registration_parts(registration) if allow_identity_refresh else None
@@ -387,7 +404,8 @@ def ordinary_route(
                     and os.getpid() == pid
                     and _stamp(directory) == _stamp(current) == pinned_dir
                 )
-                check_gate(current)
+                if check_gate is not None:
+                    check_gate(current)
                 _require_absent(current)
                 if refreshed_identity is None:
                     observed = _registration_pin(current)

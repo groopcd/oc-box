@@ -76,16 +76,36 @@ their checkout ownership distinct from unrelated source and flat installations.
   pending-history line. Keep historical reports intact; offline output checks
   are not new host acceptance.
 - `status_report.py`: read-only host resource and storage reporting.
+- `resource_monitor.py` / `resource_observer.py` / `resource_sampler.py` /
+  `resource_limit_apply.py`: host-owned task, CPU, RAM and swap pressure and
+  optional bounded live increases; storage remains an explicit existing scan.
+  Bind samples and pending outcomes to the exact local engine, container run,
+  cgroup and registered workspace. The guest monitor and native TUI add-on
+  transport only advisory counters and fixed outcomes. They have no mutation
+  authority. Only the ordinary owning host launch can apply explicit finite
+  per-resource policies; exact readback, lifecycle gates and shared parent
+  reserves remain required. Do not retry an uncertain update or lower a live
+  limit automatically. The per-user observer only reads and reports pressure.
+  `workspace_reset.py` plans and distinguishes saved policy,
+  client launch, verified stopped changes and explicit OS recreation. An
+  unsupported or uncertain same-container change never falls through to
+  recreation. Test actual delegated cgroup and stopped-update behavior on a
+  disposable host before release; synthetic and native PTY checks are separate.
 - `tui.py` / `tui_app.py` / `tui_backend.py`: optional, host-side Textual manager.
   Keep ordinary CLI imports stdlib-only, demo strictly synthetic, browsing free
   of workspace starts/unlocks/sync, and resource values informational except for
-  explicit CPU and memory controls in Status. These may update live limits
-  through local Podman for the selected running workspace only. Recheck the
-  exact workspace and container identity before updating, serialize updates,
-  and distinguish verified results from uncertain outcomes. Never enable the
-  controls in demo or `--read-only` mode, change saved limits, automatically
-  reapply an update, or start, stop, or recreate a workspace for it. Storage
-  limit edits remain deferred; do not introduce resource-control RPCs.
+  explicit Status controls. The CPU and RAM controls apply only to the selected
+  running workspace and never save limits. A separate **Fix** review
+  (`resource_fix.py` / `tui_resource_fix.py`) may apply one explicitly selected
+  pressure proposal. Live changes require an exact local running container and
+  verified headroom; permanent changes require the verified stopped resource
+  and reuse the CLI reset fixed-limit path. Retained stopped telemetry can
+  suggest a change but does not prove eligibility. Edited targets still require
+  the reviewed bounds; displayed commands are text only. Recheck the complete target,
+  serialize updates, and distinguish verified results from uncertainty. Demo
+  and read-only views may preview proposals but never apply them. Do not retry
+  automatically or start, stop, or recreate workspaces for a fix. Storage limit
+  edits remain deferred; do not introduce resource-control RPCs.
   Host session Connect may use normal native host discovery; workspace sources
   must use an existing private owner, with explicit visible client leases.
   To manage the oc-box checkout itself, run an isolated non-editable package,

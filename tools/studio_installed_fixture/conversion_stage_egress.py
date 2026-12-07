@@ -77,10 +77,9 @@ owner/stage/pasta pidfds and stage sandbox to the exact pre-socket leaf and
 private-link generation, then proves that generation governed the queued and
 active flows in the kernel. It also needs a supervisor-owned lifetime signal
 and verified revocation acknowledgement before the stage-to-probe boundary.
-The private native preflight gate applies at that boundary after exact stage
-removal and readback. It has no installed caller or authenticated receiver.
-The registry fence and guardian modules exercise candidate policy and wire
-behavior offline; their entry points refuse without the missing supervisor.
+The native preflight exchanges admission and removal with a private
+credential-checked receiver. The registry fence and guardian entry points
+still refuse without the missing live supervisor.
 Until a disposable supervisor demonstrates it, retain default deny. This
 module provides only readback and cannot admit a public relay.
 """
@@ -192,6 +191,7 @@ class Stage:
     podman: Path
     pasta: Path
     _debian_pasta: _DebianPastaProfile | None = None
+    engine_prefix: tuple[str, ...] | None = None
 
     def _commands(self):
         _require(
@@ -216,6 +216,22 @@ class Stage:
                 )
             )
         )
+        prefix = (os.fsencode(self.podman), b"--remote=false")
+        if self.engine_prefix is not None:
+            binary, local, *selectors = self.engine_prefix
+            _require(
+                self._debian_pasta is not None
+                and re.fullmatch(r"/proc/[1-9][0-9]*/fd/[1-9][0-9]*", binary)
+                and local == "--remote=false"
+                and len(selectors) == 3
+                and all(
+                    entry.startswith(key + "/")
+                    for key, entry in zip(
+                        ("--root=", "--runroot=", "--volumepath="), selectors
+                    )
+                )
+            )
+            prefix = tuple(map(os.fsencode, self.engine_prefix))
         namespace = (b"--netns", os.fsencode(self.sandbox_key))
         mapping = (b"--map-guest-addr", b"169.254.1.2")
         tail = (
@@ -223,8 +239,7 @@ class Stage:
         )
         return (
             (
-                os.fsencode(self.podman),
-                b"--remote=false",
+                *prefix,
                 b"--default-mounts-file",
                 os.fsencode(self.scratch / "home/.config/containers/mounts.conf"),
                 b"start",

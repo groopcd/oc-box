@@ -522,6 +522,14 @@ class GuestStopConsumerTests(unittest.TestCase):
         self.assert_no_effect()
         self.assertFalse((self.path.parent / "control").exists())
 
+    def test_reset_preview_refuses_managed_guest_without_creating_a_route_lock(self):
+        self.slot.mkdir(mode=0o700)
+        before = tuple(self.path.parent.iterdir())
+        with self.assertRaisesRegex(box.BoxError, "Ordinary reset refused"):
+            self.invoke("reset", flags=("--plan",))
+        self.assert_no_effect()
+        self.assertEqual(tuple(self.path.parent.iterdir()), before)
+
     def test_absent_reset_and_maintenance_preserve_original_owner_lock_and_effects(
         self,
     ):
