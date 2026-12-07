@@ -64,18 +64,23 @@ hop, result, *words = sys.argv[2:]
 result = int(result)
 assert os.get_inheritable(result)
 os.set_inheritable(result, False)
+words, actor_fd, monitor = runner._xorg_actor_words(words)
 verified_words, descriptor, root = runner._original_capture_words(words)
 assert descriptor is not None and descriptor != result
 assert os.get_inheritable(descriptor)
 os.set_inheritable(descriptor, False)
+workers._adopt_xorg_actor(actor_fd, result, descriptor)
 case = runner._case_child_arguments(verified_words).case
 deadline = runner._case_child_arguments(verified_words).deadline
 with ExitStack() as files:
     loan = files.enter_context(workers.OriginalCaptureLoan(descriptor, case.name, root))
+    actor = None if actor_fd is None else files.enter_context(
+        workers.XorgActorLoan(actor_fd, case.name, monitor))
     # A normal exec with no pass_fds does not get either private channel.
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c",
         "import os,sys\nfor v in sys.argv[1:]:\n try: os.fstat(int(v))\n except OSError: continue\n raise AssertionError('inherited private fd')",
-        str(descriptor), str(result)], check=True, timeout=3)
+        str(descriptor), str(result), *(() if actor_fd is None else (str(actor_fd),))],
+        check=True, timeout=3)
     if hop != "exercise":
         def argv(_case, fd, _deadline):
             return [sys.executable, "-I", "-S", "-B", "-c", sys.argv_code,
@@ -83,18 +88,27 @@ with ExitStack() as files:
                     *verified_words]
         # Supply the same staged test code, never the real guest desktop.
         sys.argv_code = open(os.environ["STUDIO_TEST_SCRIPT"], encoding="utf-8").read()
-        with workers.DirectCaseChild(argv, cwd="/", env=os.environ, original_capture=loan) as child:
+        with workers.DirectCaseChild(argv, cwd="/", env=os.environ, original_capture=loan,
+                                     xorg_actor=actor) as child:
             next_child = child.spawn(case, result, deadline)
             assert next_child.wait(timeout=4) == 0
-        try: os.fstat(descriptor)
-        except OSError: pass
-        else: raise AssertionError("intermediate copy survived spawn")
+        for closed in (descriptor, actor_fd):
+            if closed is None: continue
+            try: os.fstat(closed)
+            except OSError: pass
+            else: raise AssertionError("intermediate copy survived spawn")
     else:
         from pathlib import Path
+        inputs = workers.BatchInputs(*(
+            f"{i:x}" * (40 if name.endswith("_commit") else 64)
+            for i, name in enumerate(workers.BatchInputs.__dataclass_fields__)))
+        binding = workers.CaseBinding(case.name, case.uid, case.gid,
+            case.admission_sha256, case.launcher_sha256, case.store_sha256)
         context = runner._CaseExerciseContext(
             Path("/synthetic"), "", "", os.getppid(), (), {},
-            case.admission_sha256, case.launcher_sha256, b"", None, case.store_sha256,
-            "0"*40, loan, case.name, files)
+            case.admission_sha256, case.launcher_sha256, workers._read_boot_id(), None, case.store_sha256,
+            "0"*40, loan, case.name, files,
+            _actor_loan=actor, _source_inputs=inputs, _case_binding=binding, _deadline=deadline)
         with context.take_original_capture() as wire:
             assert not wire.get_inheritable()
             raw, loans, peer = admission._receive(wire, files, deadline)
@@ -102,6 +116,20 @@ with ExitStack() as files:
         try: context.take_original_capture()
         except workers.CaseWorkerRefused: pass
         else: raise AssertionError("replayed root receiver")
+        if actor is not None:
+            from importlib import import_module
+            fixture = import_module("_installed_studio_fixture.xorg_click_broker")
+            fixture._same_case_account = lambda case: (case.uid, case.gid)
+            peer = context.take_xorg_actor()
+            assert type(peer) is fixture.ActorActionBroker
+            assert peer._supervisor == monitor and not os.get_inheritable(peer._supervisor_fd)
+            peer._control.settimeout(3)
+            assert peer._control.recv(40) == b"root actor challenge"
+            peer._control.send(b"actor response")
+            try: context.take_xorg_actor()
+            except runner.Refused: pass
+            else: raise AssertionError("replayed actor endpoint")
+            peer.close()
         with socket.socket(fileno=result) as only_result:
             only_result.send(b"exercise consumed capture")
 """
@@ -135,6 +163,87 @@ class OrderedCaptureTransportTests(unittest.TestCase):
                         workers._adopt_capture(words + tail, 11)
                     with ExitStack() as files, self.assertRaises(runner.Refused):
                         _context(_case(role), None, files).take_original_capture()
+
+    def test_actor_slot_requires_capture_and_is_browser_only(self):
+        actor = (runner._XORG_ACTOR_SLOT, "14", "214")
+        capture = (runner._ORIGINAL_CAPTURE_SLOT, "12", "142")
+        for role in ("brave", "firefox", "conversion-decline", "conversion-approve"):
+            words = _words(_case(role), monotonic() + 2)
+            for malformed in (
+                words + actor,
+                words + actor + capture,
+                words + capture + actor + actor,
+            ):
+                with self.subTest(role=role), self.assertRaises(runner.Refused):
+                    runner._xorg_actor_words(malformed)
+            if role in runner._BROWSERS:
+                self.assertEqual(
+                    runner._xorg_actor_words(words + capture + actor),
+                    (words + capture, 14, 214),
+                )
+            else:
+                with self.assertRaises(runner.Refused):
+                    runner._xorg_actor_words(words + capture + actor)
+            with ExitStack() as files, self.assertRaises(runner.Refused):
+                _context(_case(role), None, files).take_xorg_actor()
+
+    def test_supervisor_actor_map_requires_distinct_browser_endpoints(self):
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with left, right, socket.socket(fileno=os.dup(right.fileno())) as alias:
+            endpoint = runner.XorgActorControl(right, os.getpid())
+            self.assertIsNone(runner._check_xorg_actor_endpoints(None))
+            for mapping in (
+                {"brave": endpoint},
+                {
+                    "brave": endpoint,
+                    "firefox": endpoint,
+                    "conversion-decline": endpoint,
+                },
+                {
+                    "brave": endpoint,
+                    "firefox": runner.XorgActorControl(alias, os.getpid()),
+                },
+                {"brave": endpoint, "firefox": right.fileno()},
+            ):
+                with self.assertRaises(runner.Refused):
+                    runner._check_xorg_actor_endpoints(mapping)
+
+    @unittest.skipUnless(
+        os.getuid() == os.getgid() == 0, "kernel authenticates root actor loans"
+    )
+    def test_actor_rejects_wrong_root_peer_capture_socket_and_aliases(self):
+        with ExitStack() as files:
+            capture_peer, capture = socket.socketpair(
+                socket.AF_UNIX, socket.SOCK_SEQPACKET
+            )
+            actor_peer, actor = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            for stream in (capture_peer, capture, actor_peer, actor):
+                files.enter_context(stream)
+            capture.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            for stream, pid in ((actor, os.getpid() + 1), (capture, os.getpid())):
+                with self.assertRaises(workers.CaseWorkerRefused):
+                    workers.XorgActorLoan(stream.fileno(), "brave", pid)
+            capture_loan = files.enter_context(
+                workers.OriginalCaptureLoan(capture.fileno(), "brave", os.getpid())
+            )
+            capture.detach()
+            actor_loan = files.enter_context(
+                workers.XorgActorLoan(actor.fileno(), "brave", os.getpid())
+            )
+            actor.detach()
+            alias = os.dup(actor_loan._fd)
+            files.callback(os.close, alias)
+            with (
+                workers.DirectCaseChild(
+                    lambda *_: self.fail("alias reached argv"),
+                    cwd="/",
+                    env={},
+                    original_capture=capture_loan,
+                    xorg_actor=actor_loan,
+                ) as child,
+                self.assertRaises(workers.CaseWorkerRefused),
+            ):
+                child.spawn(_case("brave"), alias, monotonic() + 2)
 
     def test_guest_display_is_read_only_for_the_independently_bound_logind_session(
         self,
@@ -176,6 +285,15 @@ class OrderedCaptureTransportTests(unittest.TestCase):
         os.getuid() == os.getgid() == 0, "kernel authenticates root capture loans"
     )
     def test_root_to_worker_runner_exercise_over_one_private_receiver(self):
+        self._round_trip(actor_enabled=False)
+
+    @unittest.skipUnless(
+        os.getuid() == os.getgid() == 0, "kernel authenticates root actor loans"
+    )
+    def test_distinct_live_root_monitor_actor_descends_and_consumes_once(self):
+        self._round_trip(actor_enabled=True)
+
+    def _round_trip(self, *, actor_enabled):
         with (
             TemporaryDirectory(prefix="studio-capture-descent-") as temp,
             ExitStack() as files,
@@ -192,6 +310,10 @@ class OrderedCaptureTransportTests(unittest.TestCase):
             for name in names:
                 item = Path(workers.__file__).with_name(name + ".py")
                 shutil.copyfile(item, tools / "studio_installed_fixture" / item.name)
+            sealed = temp_root / "_installed_studio_fixture"
+            sealed.mkdir()
+            for item in Path(workers.__file__).parent.glob("*.py"):
+                shutil.copyfile(item, sealed / item.name)
             root, loan = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             parent, result = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             for stream in (root, loan, parent, result):
@@ -218,6 +340,18 @@ class OrderedCaptureTransportTests(unittest.TestCase):
             )
             loan.detach()
             case = _case("brave")
+            actor = None
+            if actor_enabled:
+                monitor, endpoint = socket.socketpair(
+                    socket.AF_UNIX, socket.SOCK_SEQPACKET
+                )
+                for stream in (monitor, endpoint):
+                    files.enter_context(stream)
+                actor_fd = endpoint.fileno()
+                actor = files.enter_context(
+                    workers.XorgActorLoan(actor_fd, case.name, os.getpid())
+                )
+                endpoint.detach()
             since = monotonic() + 10
 
             def argv(_case, fd, deadline):
@@ -245,12 +379,20 @@ class OrderedCaptureTransportTests(unittest.TestCase):
                         "extra_groups": (),
                     },
                     original_capture=transfer,
+                    xorg_actor=actor,
                 )
             )
             process = child.spawn(case, result.fileno(), since)
             result.close()
             with self.assertRaises(OSError):
                 os.fstat(capture_fd)
+            if actor_enabled:
+                with self.assertRaises(OSError):
+                    os.fstat(actor_fd)
+                monitor.settimeout(8)
+                monitor.send(b"root actor challenge")
+                self.assertEqual(monitor.recv(128), b"actor response")
+                self.assertEqual(monitor.recv(1), b"")
             parent.settimeout(8)
             self.assertEqual(parent.recv(256), b"exercise consumed capture")
             self.assertEqual(parent.recv(1), b"")

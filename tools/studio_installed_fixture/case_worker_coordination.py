@@ -56,6 +56,7 @@ _MAX_SECONDS = 4 * 60 * 60
 _CANCEL_SECONDS = 240
 _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 _ORIGINAL_CAPTURE_SLOT = "original-capture-fd-v1"
+_XORG_ACTOR_SLOT = "xorg-actor-fd-v1"
 
 
 class CaseWorkerRefused(ValueError):
@@ -362,8 +363,11 @@ def _read_result(process, sock, case, deadline, *, maximum=_LIMIT):
         os.close(pidfd)
 
 
-class OriginalCaptureLoan:
-    """One private descent of the root-created Original capture receiver."""
+class _BrowserEndpoint:
+    """One private descent of a checked root-created browser endpoint."""
+
+    _category = ""
+    _passcred = False
 
     def __init__(self, fd, case, supervisor_pid):
         _require(
@@ -371,9 +375,10 @@ class OriginalCaptureLoan:
             and type(fd) is int
             and fd >= 3
             and not os.get_inheritable(fd)
+            and type(supervisor_pid) is int
             and 1 < supervisor_pid < 2**31
             and current_thread() is main_thread(),
-            "case-capture-loan-unverified",
+            self._category,
         )
         self._owner = os.getpid()
         self._case, self._supervisor = case, supervisor_pid
@@ -383,10 +388,13 @@ class OriginalCaptureLoan:
                 wire.family == socket.AF_UNIX
                 and wire.type == socket.SOCK_SEQPACKET
                 and wire.getsockname() == wire.getpeername() == ""
-                and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+                and (
+                    wire.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)
+                    == int(self._passcred)
+                )
                 and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CRED.size)
                 == _CRED.pack(supervisor_pid, 0, 0),
-                "case-capture-loan-unverified",
+                self._category,
             )
         finally:
             # Validate the inherited object without consuming its root packet
@@ -403,7 +411,7 @@ class OriginalCaptureLoan:
             and self._fd is not None
             and not os.get_inheritable(self._fd)
             and os.path.samestat(os.fstat(self._fd), self._stamp),
-            "case-capture-loan-unverified",
+            self._category,
         )
         return self._fd
 
@@ -422,6 +430,52 @@ class OriginalCaptureLoan:
 
     def __exit__(self, *_):
         self._close()
+
+
+class OriginalCaptureLoan(_BrowserEndpoint):
+    """One private descent of the root-created Original crop receiver."""
+
+    _category = "case-capture-loan-unverified"
+    _passcred = True
+
+
+class XorgActorLoan(_BrowserEndpoint):
+    """One private descent of the dedicated root monitor's Xorg actor socket."""
+
+    _category = "case-xorg-actor-loan-unverified"
+
+
+def _xorg_actor_words(words):
+    if _XORG_ACTOR_SLOT not in words:
+        return words, None, None
+    _require(
+        len(words) >= 19
+        and words[-6] == _ORIGINAL_CAPTURE_SLOT
+        and words[0] in _BROWSERS
+        and words[-3] == _XORG_ACTOR_SLOT
+        and words.count(_XORG_ACTOR_SLOT) == 1
+        and all(re.fullmatch(r"[1-9][0-9]{0,9}", word) for word in words[-2:]),
+        XorgActorLoan._category,
+    )
+    fd, supervisor = map(int, words[-2:])
+    _require(3 <= fd < 2**31 and 1 < supervisor < 2**31, XorgActorLoan._category)
+    return words[:-3], fd, supervisor
+
+
+def _adopt_xorg_actor(fd, result_fd, capture_fd):
+    if fd is None:
+        return
+    others = (result_fd, capture_fd)
+    _require(
+        capture_fd is not None
+        and fd not in others
+        and os.get_inheritable(fd)
+        and all(
+            not os.path.samestat(os.fstat(fd), os.fstat(other)) for other in others
+        ),
+        XorgActorLoan._category,
+    )
+    os.set_inheritable(fd, False)
 
 
 def _adopt_capture(words, result_fd, *, root_parent=False):
@@ -454,7 +508,16 @@ def _adopt_capture(words, result_fd, *, root_parent=False):
 class DirectCaseChild:
     """Exclusive custody of one Popen child, including an interrupted launch."""
 
-    def __init__(self, argv, *, cwd, env, credentials=None, original_capture=None):
+    def __init__(
+        self,
+        argv,
+        *,
+        cwd,
+        env,
+        credentials=None,
+        original_capture=None,
+        xorg_actor=None,
+    ):
         self._argv, self._cwd, self._env = argv, cwd, env
         self._credentials = {} if credentials is None else credentials
         self._child = None
@@ -462,7 +525,13 @@ class DirectCaseChild:
         _require(
             original_capture is None or type(original_capture) is OriginalCaptureLoan
         )
+        _require(
+            xorg_actor is None
+            or (type(xorg_actor) is XorgActorLoan and original_capture is not None),
+            XorgActorLoan._category,
+        )
         self._capture = original_capture
+        self._xorg_actor = xorg_actor
 
     def spawn(self, case, fd, deadline):
         _require(
@@ -478,6 +547,18 @@ class DirectCaseChild:
                 capture != fd and not os.path.samestat(os.fstat(capture), os.fstat(fd))
             ),
             "case-capture-loan-unverified",
+        )
+        actor = None if self._xorg_actor is None else self._xorg_actor._check(case.name)
+        _require(
+            actor is None
+            or (
+                actor not in (fd, capture)
+                and all(
+                    not os.path.samestat(os.fstat(actor), os.fstat(other))
+                    for other in (fd, capture)
+                )
+            ),
+            XorgActorLoan._category,
         )
 
         def interrupt(*_):
@@ -500,6 +581,15 @@ class DirectCaseChild:
                     str(capture),
                     str(self._capture._supervisor),
                 ]
+            if actor is not None:
+                actor = self._xorg_actor._take(case.name)
+                descriptors += (actor,)
+                argv = [
+                    *argv,
+                    _XORG_ACTOR_SLOT,
+                    str(actor),
+                    str(self._xorg_actor._supervisor),
+                ]
             self._child = Popen(
                 argv,
                 cwd=self._cwd,
@@ -513,8 +603,12 @@ class DirectCaseChild:
             )
         finally:
             try:
-                if capture is not None and self._capture._fd is None:
-                    os.close(capture)
+                try:
+                    if actor is not None and self._xorg_actor._fd is None:
+                        os.close(actor)
+                finally:
+                    if capture is not None and self._capture._fd is None:
+                        os.close(capture)
             finally:
                 signal.signal(signal.SIGINT, previous)
         if self._interrupted:
@@ -948,11 +1042,14 @@ def _worker_main(argv):
     fd = int(argv[0])
     _require(fd >= 3 and os.get_inheritable(fd))
     os.set_inheritable(fd, False)
-    words = argv[3:]
+    words, actor_fd, actor_supervisor = _xorg_actor_words(argv[3:])
     # The worker is the first Python code run after exec. Set CLOEXEC before
     # executing or importing the separately pinned runner.
     root_capture = _adopt_capture(words, fd, root_parent=True)
+    actor_adopted = False
     try:
+        _adopt_xorg_actor(actor_fd, fd, root_capture[1])
+        actor_adopted = actor_fd is not None
         runner, expected = Path(argv[1]), argv[2]
         _require(runner.is_absolute() and runner.resolve(strict=True) == runner)
         _require(_hex(expected))
@@ -963,9 +1060,19 @@ def _worker_main(argv):
         module.__file__ = str(runner)
         exec(compile(code, str(runner), "exec"), module.__dict__)
     except BaseException:
+        if actor_adopted:
+            os.close(actor_fd)
         if root_capture[1] is not None:
             os.close(root_capture[1])
         raise
+    actor = (
+        {}
+        if actor_fd is None
+        else {
+            "actor_fd": actor_fd,
+            "actor_supervisor": actor_supervisor,
+        }
+    )
     return module._workspace_only_v2_child(
         sys.modules[__name__],
         "worker",
@@ -973,6 +1080,7 @@ def _worker_main(argv):
         root_capture[0],
         capture_fd=root_capture[1],
         capture_supervisor=root_capture[2],
+        **actor,
     )
 
 
