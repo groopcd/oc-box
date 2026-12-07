@@ -46,6 +46,7 @@ _EXERCISE = "tools/exercise_studio_installed_podman.py"
 _FIXTURE_PACKAGE = "_installed_studio_fixture"
 _FOREGROUND_CONTROLS = _FIXTURE_PACKAGE + ".foreground_controls"
 _FOREGROUND_CASE = _FIXTURE_PACKAGE + ".foreground_case"
+_FOREGROUND_INVITATION = _FIXTURE_PACKAGE + ".foreground_invitation"
 _WORKSPACE_SETUP = _FIXTURE_PACKAGE + ".workspace_setup"
 _X11_INPUT = _FIXTURE_PACKAGE + ".x11_input"
 _BROWSERS = ("brave", "firefox")
@@ -1155,6 +1156,7 @@ class InstalledSendCase:
         )
         self._phase = "new"
         self._plans = {}
+        self._manager_urls = {}
         self.primary = self.repeat = None
 
     def _owned(self):
@@ -1200,6 +1202,32 @@ class InstalledSendCase:
         self._advance("repeat", "spent")
         self._relay.deliver(self._plans["repeat"].held)
         self._phase = "delivered"
+
+    def take_invitation(self, foreground, *, deadline):
+        """Read the original owner's link once for the operator's manual open."""
+        self._owned()
+        require(
+            self._handoff is _admitted_handoff
+            and sys.meta_path == [self._loader]
+            and self._phase in ("primary", "delivered")
+            and type(deadline) in (float, int)
+            and deadline <= self._deadline
+        )
+        role = "primary" if self._phase == "primary" else "repeat"
+        current = self.primary if role == "primary" else self.repeat
+        plan = self._plans[role]
+        require(
+            type(foreground) is InstalledForeground
+            and foreground is current
+            and foreground._controls is plan
+            and plan._spent
+            and type(plan.held) is self._control_module.send.HeldSendChild
+            and plan.held._process is foreground.process
+        )
+        reader = self._loader.load(_FOREGROUND_INVITATION)
+        invitation = reader.take(foreground.master, plan.held, deadline=deadline)
+        self._manager_urls[role] = invitation.manager_url
+        return invitation
 
     def route_chat_send(
         self,
@@ -1271,6 +1299,7 @@ class InstalledSendCase:
             and type(tab._manager) is stock._WindowBinding
             and tab._manager._child is tab._child
             and type(manager_url) is str
+            and manager_url == self._manager_urls.get(role)
             and manager_url == tab._url == tab._manager._url
             and stock._MANAGER_URL.fullmatch(manager_url)
         )
