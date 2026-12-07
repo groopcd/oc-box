@@ -1031,6 +1031,9 @@ class _Supervisor(resident._Supervisor):
                 and not exited
                 and type(review := self._scope.native_send_review)
                 is prepared.NativeSendReview
+                and type(intent := self._scope.terminal_intent)
+                is prepared.TerminalIntent
+                and intent.root == review.root
                 and prefix
                 in (
                     prepared_wire.TERMINAL_PIN[:1],

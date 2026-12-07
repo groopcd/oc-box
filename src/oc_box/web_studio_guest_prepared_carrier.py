@@ -37,9 +37,9 @@ else:
     from web_guest_worker_drain import _PendingTerminal
 
 
-_PAYLOAD_SHA256 = "d00b791f5d20ef03d24b6bf75a09cc3ac006f49ff1ecd1cb38bc3af27401e71b"
+_PAYLOAD_SHA256 = "7e61cbb44f108de06422d3f5d8da977134db4232ffd4052fdeb3cdc5355600b0"
 _FIXTURE_PAYLOAD_SHA256 = (
-    "25265e35544b1727ed5e0624cb017520e20fc5a9c153010722c53ca90137585b"
+    "285f1d2b4398b56101f34fc05d22800b7040bf0e989c6205bf6ae8dea519a966"
 )
 _PACKED_LOADER = """\
 def _prepared_code():
@@ -641,8 +641,7 @@ class Custody(host.ResidentExecCustody):
 
     def _terminal_prepair(self, foreground, root):
         _require(
-            type(root) is str
-            and root == self._native_send_granted.root
+            self._first_terminal_decision(root) is True
             and foreground._first_terminal_review == root
             and foreground.allocation is None
             and foreground.pair is None
