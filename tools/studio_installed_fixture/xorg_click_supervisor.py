@@ -50,6 +50,7 @@ _ROLES = {
     "refresh-chat": b"F",
     "show-panels": b"P",
     "return-chat": b"B",
+    "check-original-turn": b"K",
     "workspace-backup": b"W",
     "workspace-restore": b"T",
     **_PANEL_ROLE_TAGS,

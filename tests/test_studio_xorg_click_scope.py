@@ -434,6 +434,86 @@ class ProbeTests(unittest.TestCase):
                     ):
                         self.fail("unreviewed panel action accepted")
 
+    def test_check_original_turn_rechecks_the_same_exact_session_and_button(self):
+        generation = "a" * 32
+        native_origin = f"http://native.{generation}.localhost:3002"
+        root = "sesReviewed"
+        deadline = monotonic() + 5
+        from tools.studio_installed_fixture import x11_input as actor
+
+        check_button = object()
+        with (
+            self._inert(_script() * 2 + _script()[:14]) as (raw, _),
+            self._source(raw, expected_hit=None) as (browser, tab),
+            patch.object(
+                actor, "_ViewButton", SimpleNamespace(CHECK_ORIGINAL=check_button)
+            ),
+            patch.object(
+                actor,
+                "_view_hit",
+                side_effect=[
+                    _HIT,
+                    _HIT,
+                    stock_window.WindowUnverified("different session"),
+                ],
+            ) as hit,
+        ):
+            tab._url = f"http://manager.{generation}.localhost:3001/studio"
+            original = stock_window._original_session_url(tab._url, native_origin, root)
+            with placement.bind_click_scope(
+                browser,
+                tab,
+                session="2",
+                action_role="check-original-turn",
+                point=_POINT,
+                native_origin=native_origin,
+                root=root,
+                deadline=deadline,
+            ) as bound:
+                scope = bound.scope
+                self.assertEqual(scope.role, "check-original-turn")
+                with self.assertRaises(DeliveryUnverified):
+                    bound.recheck(deadline=deadline)
+                with self.assertRaises(DeliveryUnverified):
+                    bound.recheck(deadline=deadline)
+            self.assertEqual(hit.call_count, 3)
+            for seen in hit.call_args_list:
+                self.assertEqual(
+                    seen.args, (tab._manager, check_button, scope.target, deadline)
+                )
+                self.assertEqual(
+                    seen.kwargs, {"enabled": True, "original_url": original}
+                )
+
+    def test_check_original_turn_requires_a_complete_same_manager_native_route(self):
+        browser, tab = self._stocks()
+        generation = "a" * 32
+        tab._url = f"http://manager.{generation}.localhost:3001/studio"
+        admitted_origin = f"http://native.{generation}.localhost:3002"
+        foreign_origin = f"http://native.{'b' * 32}.localhost:3002"
+        with patch.object(placement, "_account", side_effect=AssertionError):
+            for origin, root in (
+                (None, "sesReviewed"),
+                (admitted_origin, None),
+                (foreign_origin, "sesReviewed"),
+                (admitted_origin, "wrong"),
+            ):
+                with (
+                    self.subTest(origin=origin, root=root),
+                    self.assertRaises(DeliveryUnverified),
+                ):
+                    with placement.bind_click_scope(
+                        browser,
+                        tab,
+                        session="2",
+                        action_role="check-original-turn",
+                        point=_POINT,
+                        deadline=monotonic() + 5,
+                        native_origin=origin,
+                        root=root,
+                    ):
+                        self.fail("unbound Original route accepted")
+
     def test_actor_recheck_refuses_changed_viewport_before_emitting_arm(self):
         deadline = monotonic() + 5
         with self._inert(_script() * 2 + _script(width=880)) as (raw, _):
