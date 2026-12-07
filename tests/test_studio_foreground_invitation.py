@@ -30,6 +30,21 @@ def test_line(expected):
     assert select.select([0], [], [], 1.5)[0]
     assert os.read(0, 400) == expected
 
+if mode.startswith("connect-"):
+    terminal_id = "ptyOriginal" if mode == "connect-approve" else "ptyOther"
+    write(
+        f"\\nStudio terminal review for workspace {workspace}\\n"
+        f"Project: {project!a}\\nRoot session: {root}\\nExisting terminal: {terminal_id}\\n"
+        "Allow this original Studio document to control this terminal once.\\n"
+        "Type CONNECT TERMINAL and press Enter to approve: "
+    )
+    if mode == "connect-scope":
+        assert not select.select([0], [], [], 0.5)[0]
+        sys.exit(0)
+    test_line(b"CONNECT TERMINAL\\n")
+    test_line(b"\\n")
+    sys.exit(0)
+
 if mode.startswith("panels-"):
     write(
         f"\\nStudio read review for workspace {workspace}\\n"
@@ -111,6 +126,11 @@ class ForegroundInvitationTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self._review_on_private_pty(mode)
 
+    def test_terminal_connection_approval_matches_the_independently_pinned_pty(self):
+        for mode in ("connect-approve", "connect-scope"):
+            with self.subTest(mode=mode):
+                self._review_on_private_pty(mode)
+
     def _review_on_private_pty(self, mode):
         master, slave = pty.openpty()
         os.set_blocking(master, False)
@@ -151,6 +171,12 @@ class ForegroundInvitationTests(unittest.TestCase):
                     # The one-use invitation read is checked in a separate
                     # real-socket fixture; this peer starts after enrollment.
                     held._studio_invitation_taken = True
+                elif mode.startswith("connect-"):
+                    reader = invitation.review_terminal_connection
+                    review["pty_id"] = "ptyOriginal"
+                    with self.assertRaises(invitation.InvitationRefused):
+                        reader(master, held, **review)
+                    held._studio_panels_spent = True
                 else:
                     reader = invitation.review_owner
                     review.update(

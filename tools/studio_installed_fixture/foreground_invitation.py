@@ -25,6 +25,7 @@ _LIMIT = 8192
 _TIOCGPTPEER = 0x5441
 _SEND_REVIEW = b"Review Send access on this Studio launch only.\r\n"
 _TERMINAL_REVIEW = b"Studio Terminal review for this launch only.\r\n"
+_CONNECT_REVIEW = b"Studio terminal review for workspace "
 _READ_REVIEW = b"Studio read review for workspace "
 _WORKSPACE_REVIEW = b"Studio Backup/Restore and Storage proposal review for "
 _SETTINGS_REVIEW = b"Separate Studio Settings review for workspace "
@@ -349,6 +350,30 @@ def review_panels(
             (b"Settings was not enabled.\r\n", _PANELS_READY, None),
         ),
         deadline,
+    )
+
+
+def review_terminal_connection(
+    master, child, *, workspace, project, root, pty_id, deadline
+):
+    """Approve the original document's separate attachment to the known PTY."""
+    scope = _review_scope(master, child, workspace, project, root, deadline)
+    _require(
+        type(pty_id) is str
+        and re.fullmatch(r"pty[A-Za-z0-9_-]{1,200}", pty_id)
+        and getattr(child, "_studio_panels_spent", False)
+        and not getattr(child, "_studio_terminal_connect_spent", False)
+    )
+    child._studio_terminal_connect_spent = True
+    prompt = (
+        _CONNECT_REVIEW
+        + scope
+        + f"Root session: {root}\r\nExisting terminal: {pty_id}\r\n".encode("ascii")
+        + b"Allow this original Studio document to control this terminal once.\r\n"
+        + b"Type CONNECT TERMINAL and press Enter to approve: "
+    )
+    _review_sequence(
+        master, child, ((_CONNECT_REVIEW, prompt, b"CONNECT TERMINAL\n"),), deadline
     )
 
 
