@@ -43,8 +43,8 @@ class ConfigCacheTests(unittest.TestCase):
     def test_hidden_npm_lock_cannot_hide_a_stale_managed_package(self):
         for package, fixed, stale in (
             ("glob", "14.0.6", "14.0.2"),
-            ("cross-spawn", "7.1.0", "7.0.6"),
-            ("minimatch", "11.0.8", "11.0.7"),
+            ("cross-spawn", "7.1.1", "7.1.0"),
+            ("minimatch", "11.0.10", "11.0.9"),
             ("tar", "8.0.2", "7.5.24"),
         ):
             with self.subTest(package=package), tempfile.TemporaryDirectory() as name:
@@ -95,7 +95,7 @@ class ConfigCacheTests(unittest.TestCase):
                     ("public", config / "package-lock.json"),
                     ("installed", config / "node_modules/.package-lock.json"),
                 ):
-                    package = {"version": "7.1.0"}
+                    package = {"version": "7.1.1"}
                     if kind == named_lock:
                         package["name"] = "cross-spawn"
                     lock.write_text(
@@ -108,11 +108,11 @@ class ConfigCacheTests(unittest.TestCase):
                     )
                 manifest = dependency / "package.json"
                 manifest.write_text(
-                    json.dumps({"name": "cross-spawn", "version": "7.0.6"})
+                    json.dumps({"name": "cross-spawn", "version": "7.1.0"})
                 )
                 self.assertFalse(sync.sdk_modules_match(config, "2.4.2"))
                 manifest.write_text(
-                    json.dumps({"name": "cross-spawn", "version": "7.1.0"})
+                    json.dumps({"name": "cross-spawn", "version": "7.1.1"})
                 )
                 self.assertTrue(sync.sdk_modules_match(config, "2.4.2"))
 
@@ -126,9 +126,9 @@ class ConfigCacheTests(unittest.TestCase):
                     {
                         f"@opencode/plugin@{release}": {
                             "glob@>=9.0.0 <=14.0.6": "14.0.6",
-                            "minimatch@>=7.0.0 <=11.0.8": "11.0.8",
-                            "cross-spawn@>=0.0.0 <=6.0.7": "6.0.7",
-                            "cross-spawn@>=7.0.0 <=7.1.0": "7.1.0",
+                            "minimatch@>=7.0.0 <=11.0.10": "11.0.10",
+                            "cross-spawn@>=0.0.0 <=6.0.8": "6.0.8",
+                            "cross-spawn@>=7.0.0 <=7.1.1": "7.1.1",
                             "tar@>=0.0.0 <=8.0.2": "8.0.2",
                         }
                     },
@@ -149,9 +149,10 @@ class ConfigCacheTests(unittest.TestCase):
             prior_overrides = {
                 "@opencode/plugin@2.4.0": {
                     "glob@>=9.0.0 <=14.0.6": "14.0.6",
-                    "minimatch@>=7.0.0 <=11.0.1": "11.0.1",
+                    "minimatch@>=7.0.0 <=11.0.8": "11.0.8",
                     "cross-spawn@>=0.0.0 <=6.0.7": "6.0.7",
                     "cross-spawn@>=7.0.0 <=7.1.0": "7.1.0",
+                    "tar@>=0.0.0 <=8.0.2": "8.0.2",
                 }
             }
             with mock.patch.object(
@@ -208,7 +209,8 @@ class ConfigCacheTests(unittest.TestCase):
                 ("node_modules/renamed", "minimatch", "10.5.0", False),
                 ("node_modules/renamed", "minimatch", "11.0.1", False),
                 ("node_modules/renamed", "minimatch", "11.0.7", False),
-                ("node_modules/renamed", "minimatch", "11.0.8", True),
+                ("node_modules/renamed", "minimatch", "11.0.8", False),
+                ("node_modules/renamed", "minimatch", "11.0.9", False),
                 ("node_modules/minimatch", None, "11.0.10", True),
                 ("node_modules/pacote/node_modules/tar", None, "7.5.24", False),
                 ("node_modules/renamed", "tar", "8.0.1", False),
@@ -216,11 +218,13 @@ class ConfigCacheTests(unittest.TestCase):
                 ("node_modules/tar", None, "8.0.2", True),
                 ("node_modules/tar", None, "8.0.5", True),
                 ("node_modules/cross-spawn", None, "6.0.6", False),
-                ("node_modules/cross-spawn", None, "6.0.7", True),
+                ("node_modules/cross-spawn", None, "6.0.7", False),
+                ("node_modules/cross-spawn", None, "6.0.8", True),
                 ("node_modules/tool/node_modules/cross-spawn", None, "7.0.6", False),
                 ("node_modules/renamed", "cross-spawn", "7.0.6", False),
-                ("node_modules/renamed", "cross-spawn", "7.1.0-rc.1", False),
-                ("node_modules/renamed", "cross-spawn", "7.1.0", True),
+                ("node_modules/renamed", "cross-spawn", "7.1.1-rc.1", False),
+                ("node_modules/renamed", "cross-spawn", "7.1.0", False),
+                ("node_modules/renamed", "cross-spawn", "7.1.1", True),
                 ("node_modules/cross-spawn", None, "7.2.0", True),
             ):
                 with self.subTest(entry=entry, alias=alias, version=version):

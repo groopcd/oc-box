@@ -227,9 +227,11 @@ reusable source gate. The launcher scopes dependency overrides for affected
 [glob](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4)
 ([additional advisory](https://github.com/advisories/GHSA-qxr8-q827-836c)),
 [minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249)
-([additional advisories](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)
-and [literal escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4)),
-[cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), and
+([additional advisories](https://github.com/advisories/GHSA-cf2h-pxjq-68xw),
+[literal escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4), and
+[the 11.x advisory](https://github.com/advisories/GHSA-3924-r96c-gp9w)),
+[cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)
+([additional advisory](https://github.com/advisories/GHSA-w3gc-668g-rf8f)), and
 [tar](https://github.com/advisories/GHSA-7c32-79xj-j3jp) versions to
 the selected V2 SDK. Old SDK caches prepared without those fixes are not reused. Deprecation
 warnings are not the advisory check. Updating the managed overrides invalidates

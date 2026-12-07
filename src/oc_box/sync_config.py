@@ -20,15 +20,15 @@ V2_PLUGIN_PACKAGE = "@opencode/plugin"
 
 # Each interval starts at an affected release and ends at its fixed release.
 # Keep the existing glob floor (GHSA-3g3m-2fjr-6pw4, GHSA-qxr8-q827-836c)
-# and both cross-spawn branches (GHSA-ghv9-86vm-4v8m). The minimatch
-# advisories GHSA-cf2h-pxjq-68xw and GHSA-c859-jr93-m5j4 extend the
-# earlier affected range (GHSA-g3hv-75wg-m249). GHSA-7c32-79xj-j3jp has
-# no fix on tar 7.x.
+# and both cross-spawn branches (GHSA-ghv9-86vm-4v8m, GHSA-w3gc-668g-rf8f).
+# The minimatch advisories GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4 and
+# GHSA-3924-r96c-gp9w extend the earlier affected range
+# (GHSA-g3hv-75wg-m249). GHSA-7c32-79xj-j3jp has no fix on tar 7.x.
 SDK_PATCH_RANGES = (
     ("glob", (9, 0, 0), (14, 0, 6)),
-    ("minimatch", (7, 0, 0), (11, 0, 8)),
-    ("cross-spawn", (0, 0, 0), (6, 0, 7)),
-    ("cross-spawn", (7, 0, 0), (7, 1, 0)),
+    ("minimatch", (7, 0, 0), (11, 0, 10)),
+    ("cross-spawn", (0, 0, 0), (6, 0, 8)),
+    ("cross-spawn", (7, 0, 0), (7, 1, 1)),
     ("tar", (0, 0, 0), (8, 0, 2)),
 )
 SDK_PATCH_PACKAGES = {name for name, _, _ in SDK_PATCH_RANGES}
