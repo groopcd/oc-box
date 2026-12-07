@@ -209,7 +209,7 @@ class GuardianAdmissionTests(TestCase):
 
     def test_armed_listener_precedes_receipt_and_commit_precedes_any_answers(self):
         for variant in (
-            "no credentials",
+            "premature credentials",
             "no grant",
             "wrong bind",
             "no commit",
@@ -222,10 +222,11 @@ class GuardianAdmissionTests(TestCase):
                 control = MagicMock(family=socket.AF_UNIX, type=socket.SOCK_SEQPACKET)
                 control.getsockname.return_value = control.getpeername.return_value = ""
                 control.getsockopt.side_effect = [
-                    0 if variant == "no credentials" else 1,
+                    1 if variant == "premature credentials" else 0,
                     struct.pack("=3i", 100, 0, os.getgid()),
                 ]
                 control.send.side_effect = lambda frame, _: len(frame)
+                control.sendmsg.side_effect = lambda frames, *_: len(frames[0])
                 dns, listener = MagicMock(), MagicMock()
                 dns.__enter__.return_value = dns
                 listener.__enter__.return_value = listener
@@ -291,12 +292,12 @@ class GuardianAdmissionTests(TestCase):
                             resolver="10.0.2.3",
                             deadline_ns=deadline,
                         )
-                if variant in ("no credentials", "no grant", "wrong bind"):
+                if variant in ("premature credentials", "no grant", "wrong bind"):
                     ready.assert_not_called()
-                if variant in ("no credentials", "no grant"):
+                if variant in ("premature credentials", "no grant"):
                     resolve.assert_not_called()
                     listener.bind.assert_not_called()
-                if variant != "no credentials":
+                if variant != "premature credentials":
                     dns.bind.assert_called_once_with((guardian._PEER, 53))
                 if variant == "valid":
                     dns.sendto.assert_called_once_with(guardian._reply(_query(7)), addr)

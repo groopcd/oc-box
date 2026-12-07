@@ -892,6 +892,32 @@ if __name__ == "__main__":
 # Keep the owning stage's embedded source unchanged.
 _STAGE = _STAGE_PACKAGES + _STAGE_MATERIALIZE + _STAGE_SDK
 
+# The supervised fixture still fetches, verifies and publishes the genuine
+# staged bytes. Its PID 1 then waits for the supervisor to withdraw the grant
+# while the attach, workload namespace and pasta are still alive. No network
+# destination or credentials are added here.
+_STUDIO_STAGE = _STAGE.replace(
+    "print(fetch(sys.argv[1]), flush=True)",
+    """proof = fetch(sys.argv[1])
+        ready = Path("/scratch/.studio-stage-ready")
+        release = Path("/scratch/.studio-stage-release")
+        with ready.open("xb") as marker:
+            marker.write(b"ready\\n")
+        deadline = time.monotonic() + """
+    + str(_STAGE_SECONDS)
+    + """
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                raise ValueError()
+            time.sleep(0.02)
+        fd = os.open(release, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as marker:
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or marker.read(11) != b"withdrawn\\n":
+                raise ValueError()
+        print(proof, flush=True)""",
+    1,
+)
+
 # Only the standalone check uses this stage. Both stages source the exact
 # wrapper and platform package through the same scriptless official npm path.
 # The offline probe launches one command, so only bind the primary metadata.
@@ -1063,7 +1089,9 @@ def _engine_command(podman, env, args):
     )
 
 
-def _invoke(podman, env, args, *, limit=_CONTROL_OUTPUT, timeout=_CONTROL_SECONDS):
+def _invoke(
+    podman, env, args, *, limit=_CONTROL_OUTPUT, timeout=_CONTROL_SECONDS, approval=None
+):
     """Bound the *only* output pipe, and reap our specific local engine client."""
     deadline = time.monotonic() + timeout
     child = subprocess.Popen(
@@ -1076,16 +1104,23 @@ def _invoke(podman, env, args, *, limit=_CONTROL_OUTPUT, timeout=_CONTROL_SECOND
         start_new_session=True,
     )
     data = bytearray()
+    watched = [child.stdout]
+    if approval is not None:
+        watched.extend((approval.endpoint, approval.pidfd))
     try:
         while True:
             remaining = deadline - time.monotonic()
-            if (
-                remaining <= 0
-                or not select.select([child.stdout], [], [], remaining)[0]
-            ):
+            if remaining <= 0:
                 raise _CommandTimeout()
+            ready = select.select(watched, [], [], remaining)[0]
+            if not ready:
+                raise _CommandTimeout()
+            if ready != [child.stdout]:
+                raise Refusal("studio-stage-revocation")
             chunk = os.read(child.stdout.fileno(), min(4096, limit + 1 - len(data)))
             if not chunk:
+                if approval is not None:
+                    approval.idle()
                 code = child.wait(timeout=max(0, deadline - time.monotonic()))
                 return code, bytes(data)
             data.extend(chunk)
@@ -1107,6 +1142,8 @@ def _invoke(podman, env, args, *, limit=_CONTROL_OUTPUT, timeout=_CONTROL_SECOND
 def _checked(podman, env, args, *, category, **kwargs):
     try:
         return _invoke(podman, env, args, **kwargs)
+    except Refusal:
+        raise
     except (_CommandTimeout, subprocess.TimeoutExpired):
         raise Refusal(category, _timed_out=True) from None
     except (OSError, ValueError, subprocess.SubprocessError, _CommandError):
@@ -1211,6 +1248,8 @@ class _Scratch:
                 except studio_approval.Unverified:
                     raise Refusal("studio-stage-admission") from None
                 kwargs["timeout"] = min(kwargs.get("timeout", _CONTROL_SECONDS), left)
+                if args[:2] == ("start", "--attach"):
+                    kwargs["approval"] = self.studio.wire
         return _checked(podman, self.env, args, category=category, **kwargs)
 
     def exists(self, selector):
@@ -1455,7 +1494,7 @@ class _Scratch:
                 # Do not remove a scratch directory a container may still use.
                 self.retain = True
                 raise Refusal("cleanup") from None
-        return proof, removed_id
+        return proof, ident, removed_id
 
     def validate_layout(self, offline, state, mounts, ports, network):
         if (
@@ -1693,7 +1732,7 @@ def _check_studio_approval(
         return _check(
             box,
             version,
-            _STAGE,
+            _STUDIO_STAGE,
             studio=studio,
             engine=(recheck, reviewed, store),
             still_accepted=still_accepted,
@@ -1720,6 +1759,7 @@ def _check(
     details = _Details()
     scratch = None
     retain = False
+    probe_result = None
     with _termination():
         try:
             root = Path(
@@ -1737,7 +1777,7 @@ def _check(
                     still_accepted=still_accepted,
                 )
                 stage, probe, settings = _scripts(box, version, stage_source)
-                proof, removed_id = scratch.run(
+                proof, _, removed_id = scratch.run(
                     "stage", stage, (version,), _STAGE_SECONDS, details
                 )
             try:
@@ -1745,9 +1785,10 @@ def _check(
                     if studio is not None:
                         try:
                             studio.revoke(removed_id)
+                            studio.wire.idle()
                         except (OSError, ValueError):
                             raise Refusal("studio-stage-revocation") from None
-                    scratch.run(
+                    _, probe_id, probe_removed = scratch.run(
                         "probe",
                         probe,
                         (version, proof, settings),
@@ -1755,13 +1796,14 @@ def _check(
                         details,
                         expected=proof,
                     )
+                    if studio is not None:
+                        probe_result = (probe_id, probe_removed)
             except Refusal as error:
                 if error.category in CONFIRMED_REFUSALS:
                     raise Refusal(
                         error.category, proof=proof, exit_code=error.exit_code
                     ) from None
                 raise
-            return proof
         except _Unreaped:
             retain = True
             raise Refusal("cleanup") from None
@@ -1780,3 +1822,9 @@ def _check(
                             raise OSError()
                     except (OSError, KeyboardInterrupt):
                         raise Refusal("cleanup") from None
+        if studio is not None:
+            try:
+                studio.complete(probe_result[0], removed=probe_result[1])
+            except (OSError, ValueError):
+                raise Refusal("studio-stage-revocation") from None
+        return proof

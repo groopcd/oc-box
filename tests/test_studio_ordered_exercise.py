@@ -1,0 +1,138 @@
+"""Offline checks for the authenticated ordered exercise callback boundary."""
+
+from contextlib import contextmanager
+import json
+from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from tools import exercise_studio_installed_podman as exercise
+from tools import studio_external_acceptance_contract as contract
+
+
+class OrderedExerciseTests(unittest.TestCase):
+    def test_private_suffix_must_be_explicit_and_present_once(self):
+        marker = exercise._CASE_EXERCISE
+        prefix = ["--source", "/synthetic/source"]
+        self.assertEqual(
+            exercise._ordered_prefix([*prefix, marker, "8", "brave"], marker),
+            prefix,
+        )
+        for words in (
+            prefix,
+            [*prefix, marker, "2", "brave"],
+            [*prefix, marker, "03", "brave"],
+            [*prefix, marker, "8"],
+            [*prefix, marker, "8", marker, "9", "brave"],
+        ):
+            with self.subTest(words=words), self.assertRaises(ValueError):
+                exercise._ordered_prefix(words, marker)
+
+    def test_runner_must_admit_the_same_root_owned_file_before_adapter_call(self):
+        args = SimpleNamespace(runner=Path("/synthetic/runner"))
+        runner_path = args.runner / exercise._RUNNER
+        sha = "a" * 64
+        options = {"--expect-runner-commit": "b" * 40}
+        argv = ["--runner", str(args.runner), exercise._CASE_EXERCISE, "9", "brave"]
+        with (
+            patch.object(exercise, "host_process"),
+            patch.object(exercise, "exercise_parser") as parser,
+            patch.object(exercise, "_guest_runner_path", return_value=runner_path),
+            patch.object(exercise, "parent_options", return_value=(123, options)),
+            patch.object(exercise, "bootstrap_runner") as bootstrap,
+        ):
+            parser.return_value.parse_args.return_value = args
+            runner = bootstrap.return_value = (SimpleNamespace(), sha)
+            runner[0].workspace_only_v2_exercise_bootstrap = lambda _: (
+                runner_path,
+                "c" * 64,
+            )
+            entered = []
+            runner[0].workspace_only_v2_exercise_entry = lambda *_: entered.append(True)
+            with self.assertRaises(ValueError):
+                exercise._ordered_exercise(argv)
+            self.assertFalse(entered)
+
+            runner[0].workspace_only_v2_exercise_bootstrap = lambda _: (
+                runner_path,
+                sha,
+            )
+            self.assertIsNone(exercise._ordered_exercise(argv))
+            self.assertEqual(entered, [True])
+            parser.return_value.parse_args.assert_called_with(argv[:2])
+            bootstrap.assert_called_with(
+                runner_path, options["--expect-runner-commit"], ordered=True
+            )
+
+    def test_no_fixture_dispatch_without_all_live_drivers_and_matching_store(self):
+        profile = contract.WORKSPACE_ONLY_V2_PROFILE
+        handoff = SimpleNamespace(profile=profile, receipt_sha="a" * 64)
+        context = SimpleNamespace(store_sha256="b" * 64)
+        argv = ["--source", "/synthetic/source"]
+        args = SimpleNamespace()
+
+        class DeclineObservation:
+            store_sha256 = "b" * 64
+            podman_version = "5.4.2"
+
+            def case(self):
+                return {"name": "conversion-decline"}
+
+        calls = []
+
+        def run(selected, *, disk_mount, deadline, context):
+            self.assertIs(selected, handoff)
+            self.assertIs(disk_mount, exercise.disk_mount)
+            self.assertGreater(deadline, monotonic())
+            self.assertIs(exercise._admitted_handoff, handoff)
+            calls.append(context)
+            return DeclineObservation()
+
+        @contextmanager
+        def fixtures(selected):
+            self.assertIs(selected, handoff)
+            modules = {
+                exercise._CONVERSION_DECLINE: SimpleNamespace(
+                    DeclineObservation=DeclineObservation, run=run
+                )
+            }
+            yield modules.__getitem__
+
+        def callback():
+            return exercise.run_workspace_only_v2_case(
+                "conversion-decline",
+                argv=argv,
+                deadline=monotonic() + 5,
+                context=context,
+            )
+
+        with (
+            patch.object(exercise, "_admitted_handoff", None),
+            patch.object(exercise, "host_process"),
+            patch.object(exercise, "exercise_parser") as parser,
+            patch.object(
+                exercise, "admit_exercise", return_value=(handoff, contract)
+            ) as admit,
+            patch.object(exercise, "fixture_modules", fixtures),
+        ):
+            parser.return_value.parse_args.return_value = args
+            with self.assertRaises(exercise.LiveDriversUnavailable):
+                callback()
+            self.assertEqual(calls, [])
+            self.assertIsNone(exercise._admitted_handoff)
+            with patch.object(exercise, "require_live_drivers"):
+                data, store, version, stock, operator = callback()
+                self.assertEqual(
+                    (store, version, stock, operator), ("b" * 64, "5.4.2", None, None)
+                )
+                self.assertEqual(
+                    json.loads(data)["cases"], [{"name": "conversion-decline"}]
+                )
+                admit.assert_called_with(args, ordered_context=context)
+                context.store_sha256 = "c" * 64
+                with self.assertRaises(ValueError):
+                    callback()
+                self.assertTrue(all(item is context for item in calls))
+            self.assertIsNone(exercise._admitted_handoff)

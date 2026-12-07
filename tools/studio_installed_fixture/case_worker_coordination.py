@@ -47,7 +47,7 @@ _RESULT = b"OSR2"
 _TOKEN_BYTES = 32
 _BIND_SIZE = len(_CHALLENGE) + 2 * _TOKEN_BYTES
 _BODY = struct.Struct("!BBB11s32s32sB32s")
-_DIRECTORIES = 6  # home, login runtime, graphroot, runroot, volumes, libpod/tmp
+_DIRECTORIES = 6  # case root, runtime, graphroot, runroot, volumes, engine tmp
 _STORE = struct.Struct("!37s" + "QQ" * _DIRECTORIES)
 _LIMIT = _BIND_SIZE + _BODY.size + _STORE.size
 _SNAPSHOT_LIMIT = 64 * 1024
@@ -162,6 +162,7 @@ class CaseBinding:
     gid: int
     admission_sha256: str
     launcher_sha256: str
+    store_sha256: str | None = None
 
     def __post_init__(self):
         _require(
@@ -172,7 +173,8 @@ class CaseBinding:
             and _uint(self.gid, 32)
             and self.gid != 2**32 - 1
             and _hex(self.admission_sha256)
-            and _hex(self.launcher_sha256),
+            and _hex(self.launcher_sha256)
+            and (self.store_sha256 is None or _hex(self.store_sha256)),
             "case-worker-inputs-unverified",
         )
 
@@ -188,6 +190,7 @@ def _binding(inputs, case, boot):
         + struct.pack("!BII", _ORDER.index(case.name), case.uid, case.gid)
         + bytes.fromhex(case.admission_sha256)
         + bytes.fromhex(case.launcher_sha256)
+        + (bytes(32) if case.store_sha256 is None else bytes.fromhex(case.store_sha256))
     ).digest()
 
 
@@ -240,7 +243,7 @@ class _Observation:
             and (operator is None or (name in _BROWSERS and _hex(operator))),
             "case-worker-observations-incomplete",
         )
-        if name in _BROWSERS:
+        if name in _BROWSERS or self.stock is not None:
             _require(
                 type(self.stock) is _StockIdentity and self.stock.boot == boot,
                 "case-worker-stock-store-unverified",
@@ -262,7 +265,7 @@ class _Observation:
 
 def _observation(packet, challenge, name, boot, *, snapshot_required=False):
     start = _RESULT + challenge[len(_CHALLENGE) :]
-    size = _BODY.size + (_STORE.size if name in _BROWSERS else 0)
+    size = _BODY.size + (_STORE.size if name in _BROWSERS or snapshot_required else 0)
     end = len(start) + size
     _require(packet.startswith(start) and len(packet) >= end)
     body, snapshot = packet[len(start) : end], packet[end:]
@@ -273,7 +276,7 @@ def _observation(packet, challenge, name, boot, *, snapshot_required=False):
         _BODY.unpack_from(body)
     )
     stock = None
-    if name in _BROWSERS:
+    if name in _BROWSERS or snapshot_required:
         stock_boot, *stamps = _STORE.unpack_from(body, _BODY.size)
         stock = _StockIdentity(stock_boot, tuple(zip(stamps[::2], stamps[1::2])))
     _require(cancelled in (0, 1) and present in (0, 1))
@@ -673,21 +676,31 @@ class OrderedCaseWorkers:
         self._inputs, self._cases, self._boot = inputs, cases, boot
         self._pid, self._deadline = os.getpid(), deadline
         self._receipts = []
+        self._observations = []
+        self._stores = []
         self._brave = None
         self._stopped = False
 
     def _owned(self):
         _require(current_thread() is main_thread() and self._pid == os.getpid())
 
-    def accept_next(self, spawn, *, snapshot_required=False, expected_stock=None):
+    def accept_next(
+        self,
+        spawn,
+        *,
+        snapshot_required=False,
+        expected_stock=None,
+        expected_store_sha256=None,
+        admission_bytes=None,
+    ):
         """`spawn` loans fd only to the independently pinned exact direct worker.
 
         The supervisor must own all waits exclusively. Its launch path retains
         custody for cleanup if a worker outlives the deadline. This boundary
         emits no signals and never authorizes another case after a refusal.
         Live dispatch requires an in-packet snapshot and an independently
-        pinned stock identity for each browser. The digest-only form is
-        retained for the framing boundary's isolated checks.
+        pinned store identity for every case. The digest-only form is
+        retained for isolated framing checks and cannot complete a batch.
         """
         self._owned()
         _require(not self._stopped and len(self._receipts) < len(self._cases))
@@ -697,10 +710,19 @@ class OrderedCaseWorkers:
             _require_current_boot(self._boot)
             _require(
                 type(snapshot_required) is bool
+                and snapshot_required is (case.store_sha256 is not None)
                 and (
                     not snapshot_required
-                    or case.name not in _BROWSERS
-                    or type(expected_stock) is _StockIdentity
+                    or (
+                        type(expected_stock) is _StockIdentity
+                        and expected_stock.boot == self._boot
+                        and _hex(expected_store_sha256)
+                        and expected_store_sha256 == case.store_sha256
+                        and type(admission_bytes) is bytes
+                        and 0 < len(admission_bytes) <= 128 * 1024
+                        and sha256(admission_bytes).hexdigest() == case.admission_sha256
+                        and len(self._observations) == len(self._receipts)
+                    )
                 )
             )
             exchange = _exchange(
@@ -717,6 +739,18 @@ class OrderedCaseWorkers:
                 expected_stock is None or expected_stock == result.stock,
                 "case-worker-stock-store-unverified",
             )
+            if snapshot_required:
+                _require(
+                    type(snapshot) is bytes
+                    and 0 < len(snapshot) <= _SNAPSHOT_LIMIT
+                    and sha256(snapshot).hexdigest() == result.observation_sha256
+                    and expected_store_sha256 == result.store_sha256
+                    and all(
+                        set(result.stock.directories).isdisjoint(previous.directories)
+                        for previous in self._stores
+                    ),
+                    "case-worker-distinct-store-binding-unverified",
+                )
             _require(
                 all(
                     result.store_sha256 != prior.store_sha256
@@ -753,6 +787,9 @@ class OrderedCaseWorkers:
             )
             _remaining(self._deadline)
             self._receipts.append(receipt)
+            if snapshot_required:
+                self._stores.append(result.stock)
+                self._observations.append((receipt, admission_bytes, snapshot))
         self._stopped = False
         return (receipt, snapshot) if snapshot_required else None
 
@@ -762,10 +799,19 @@ class OrderedCaseWorkers:
         return tuple(self._receipts)
 
     def completed_batch(self):
-        """Return the common admitted pins with the verified ordered receipts."""
-        receipts = self.complete_receipts()
+        """Return only snapshot-backed complete observations for adjudication."""
+        self.complete_receipts()
+        return self.observed_prefix()
+
+    def observed_prefix(self):
+        self._owned()
+        _remaining(self._deadline)
         _require_current_boot(self._boot)
-        return self._inputs, receipts
+        _require(
+            not self._stopped
+            and 0 < len(self._observations) == len(self._receipts) == len(self._stores)
+        )
+        return self._inputs, tuple(self._observations)
 
 
 def _worker_main(argv):

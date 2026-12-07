@@ -155,6 +155,58 @@ python3 -I -S -B /path/to/runner/tools/run_studio_external_acceptance.py \
   --firefox /usr/lib64/firefox/firefox --expect-firefox-sha256 FIREFOX_SHA256
 ```
 
+### Ordered v2 guest entry
+
+For `studio-workspace-only-v2`, run the command above **as root inside the
+original disposable VM** with a canonical system Python executable. Add these
+options to that same invocation:
+
+```sh
+--ordered-disposable-guest \
+--expect-worker-sha256 CASE_WORKER_COORDINATION_SHA256 \
+--expect-guest-python-sha256 SYSTEM_PYTHON_ELF_SHA256 \
+--expect-guest-podman-sha256 SYSTEM_PODMAN_ELF_SHA256 \
+--expect-guest-boot-id ORIGINAL_GUEST_BOOT_ID \
+--expect-guest-disk-uuid DISPOSABLE_FIXTURE_FILESYSTEM_UUID
+```
+
+Use separate clean full-history candidate and runner clones, with root-owned
+non-writable-by-others paths readable by both fixture accounts. Pin the worker
+from `tools/studio_installed_fixture/case_worker_coordination.py` in the same
+runner commit. The approved files, including the original wheel, sdist, image
+archives, test dependencies and security inputs, must remain at the exact
+absolute paths supplied to the command. Use a root-owned, empty mode-`0711`
+`--work-dir` on the reviewed writable block filesystem. The UUID identifies
+that filesystem in `/dev/disk/by-uuid`; the boot pin is the ID captured from
+the original boot of the provisioned guest. Do not reuse a retained work
+directory or resume a previous batch. Do not provide a prewritten admission.
+
+The fixed `studio-brave` and `studio-firefox` accounts require separate UID,
+GID, genuine local logins and current-boot stock rootless stores. Each
+unprivileged child gets a new private case batch and offline non-editable
+installation. The two conversion children use independently reserved
+`conversion-store` trees under their case batches, isolated from both
+stock stores. The root entry opens no Podman store itself. The single
+sanitized result is kept under `studio-ordered-*/result/result.json`; the
+root-owned output directory also retains the matching admission bytes for
+review. Its input is the live ordered coordinator. The entry never reads a
+previous acceptance verdict.
+
+The installed exercise connects its staged `--ordered-case-exercise-fd`
+entry to the hash-checked runner's
+`workspace_only_v2_exercise_entry(argv, run_workspace_only_v2_case)`.
+The runner verifies the local runner's full command and private trailer
+before calling `run_workspace_only_v2_case(name, *, argv, deadline, context)`.
+Use `context.runner_options` and `context.parent_pid` for this ordered
+handoff; the legacy parent-option parser is for the earlier profiles.
+The callback returns `(observation_bytes, store_sha256, podman_version,
+stock_proof, operator_original_receipt_sha256)` only after its observed
+operations and cleanup are complete. The conversion callback must use
+`context.store_root`, verify its own empty-store/selected-engine startup and
+current-boot marker, and preserve those admitted directories for readback;
+it returns `None` for the browser stock proof. A callback does not supply
+runner or exercise exits.
+
 ### Gate order and verdict
 
 1. Prove host eligibility, exact runner and candidate, inputs, and a reviewed
@@ -193,10 +245,11 @@ copy and its candidate Git blob. The exercise accepts `--source`, `--expect-comm
 V2 also requires the private staged `--preflight-image-archive`; earlier
 profiles do not accept it.
 Only the earlier profiles can adjudicate the single exercise's private
-observation file. For v2 the runner requires the live ordered worker
-coordinator, its current-boot receipts and the exact same-invocation case
-snapshots before assembling the public-shape summary. The ordered supervisor
-is still unavailable, so the v2 route fails closed before dispatch.
+observation file. For v2 the ordered supervisor requires the live worker
+coordinator, its current-boot receipts and the exact same-invocation snapshots
+retained by that coordinator. It adjudicates the full observed prefix before
+launching the next case. The production case integration remains a live gate;
+the current callback-free exercise refuses before dispatch.
 Do not import checkout runtime code to exercise the installed owner. Use the
 absolute admitted launcher and the approved retained wrapper from **that
 installation** (`web_studio_installed.run_workspace` via its reviewed
@@ -271,6 +324,14 @@ requests one interrupt of the exact exercise child and waits for its real
 cleanup/exit; it does not kill a foreground owner or process group. If cleanup
 cannot be confirmed, stop and retain custody. The outer guest supervisor
 reports disposal separately, never counts it as successful owner completion.
+
+The v2 exercise identifies its exact root-owned runner before loading the
+runner's private callback dispatcher. That dispatcher authenticates the
+complete parent command, case and store binding; the positional worker
+trailer is never an ordinary exercise option. The decline callback returns
+only a closed one-case envelope after positive original-owner and store
+readbacks. An unreaped owner remains held for the outer guest supervisor.
+The shared live-driver gate still refuses before case effects.
 
 For each independent case verify the fresh private store and boot, including
 the empty-store helper immediately before local image load. Retain the same

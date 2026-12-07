@@ -14,8 +14,9 @@ result file, or case label alone authorizes egress.
 The reviewed Podman 6.2 construction and the exact signed Debian 5.4.2
 package both hand a concrete workload namespace to pasta. The default
 address-mapping argument order differs. The original `podman start --attach
-ID` must be a child of the conversion owner, but the daemonized pasta need
-not be a child of that attach command. Correlate its exact argv and executable
+ID` must be a child of the conversion owner. The audited Debian re-exec is
+one exact same-binary/argv child of that attach. The daemonized pasta need
+not remain its child. Correlate its exact argv and executable
 with the sandbox namespace and stage PID, and verify its upstream namespace
 separately. The Debian profile positively binds exact package binaries and
 does not admit the older common library's second-exec fallback.
@@ -274,8 +275,18 @@ def _read(path, limit):
     return raw
 
 
-def _argv(proc):
-    raw = _read(proc / "cmdline", 256 * 1024)
+def _sandbox_path(runtime, raw):
+    path = Path(os.fsdecode(raw))
+    _require(
+        path.parent == runtime / "netns"
+        and _NETNS.fullmatch(path.name)
+        and os.fsencode(path) == raw
+    )
+    return path
+
+
+def _argv(proc, limit=256 * 1024):
+    raw = _read(proc / "cmdline", limit)
     _require(raw.endswith(b"\0"))
     return tuple(raw[:-1].split(b"\0"))
 
@@ -349,6 +360,7 @@ class _Binding:
     pasta_elf: int
     upstream: int
     browser: int
+    launcher_attach: HeldProcess | None = None
     _workload: tuple[int, int] | None = None
     _lost: bool = False
 
@@ -360,9 +372,18 @@ class _Binding:
         attach = self.attach._live()
         stage = self.stage._live()
         pasta = self.pasta._live()
-        _field(
-            _read(attach / "status", 16 * 1024).splitlines(), b"PPid:", self.owner.pid
-        )
+        launcher, parent = None, self.owner.pid
+        if self.launcher_attach is not None:
+            _require(self.expected._debian_pasta is not None)
+            launcher = self.launcher_attach._live()
+            _field(_read(launcher / "status", 16 * 1024).splitlines(), b"PPid:", parent)
+            _require(
+                _executable_stamp((launcher / "exe").stat())
+                == _executable_stamp(os.fstat(self.podman_elf))
+                and _argv(launcher) == attach_argv
+            )
+            parent = self.launcher_attach.pid
+        _field(_read(attach / "status", 16 * 1024).splitlines(), b"PPid:", parent)
         _require(
             _executable_stamp((attach / "exe").stat())
             == _executable_stamp(os.fstat(self.podman_elf))
@@ -388,10 +409,13 @@ class _Binding:
             len({upstream, browser, workload}) == 3
             and _network(attach / "ns/net") == upstream
             and _network(pasta / "ns/net") == upstream
+            and (launcher is None or _network(launcher / "ns/net") == upstream)
             and _network(sandbox, nofollow=True) == workload
         )
         for process in (self.owner, self.attach, self.stage, self.pasta):
             process._live()
+        if self.launcher_attach is not None:
+            self.launcher_attach._live()
         return workload
 
     def recheck(self):
@@ -415,6 +439,7 @@ class _Binding:
                     process._exited()
                     for process in (self.attach, self.stage, self.pasta)
                 )
+                and (self.launcher_attach is None or self.launcher_attach._exited())
             )
         except OSError:
             raise StageEgressUnverified(_REFUSAL) from None
@@ -433,6 +458,7 @@ def bind_stage(
     pasta_elf,
     upstream,
     browser,
+    launcher_attach=None,
 ):
     """Pin one production process group, without installing network policy.
 
@@ -442,6 +468,8 @@ def bind_stage(
     with ExitStack() as files:
         try:
             processes = (owner, attach, stage, pasta)
+            if launcher_attach is not None:
+                processes += (launcher_attach,)
             _require(
                 type(expected) is Stage
                 and all(
@@ -456,10 +484,17 @@ def bind_stage(
             )
             binding = _Binding(
                 expected,
-                *(HeldProcess(p.pid, _retain(files, p.pidfd)) for p in processes),
+                *(HeldProcess(p.pid, _retain(files, p.pidfd)) for p in processes[:4]),
                 *(
                     _retain(files, fd)
                     for fd in (podman_elf, python_elf, pasta_elf, upstream, browser)
+                ),
+                launcher_attach=(
+                    HeldProcess(
+                        launcher_attach.pid, _retain(files, launcher_attach.pidfd)
+                    )
+                    if launcher_attach is not None
+                    else None
                 ),
             )
             binding._workload = binding._readback()

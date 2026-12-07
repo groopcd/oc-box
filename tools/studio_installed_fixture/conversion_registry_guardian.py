@@ -9,7 +9,7 @@ supplies the route-selected resolver and uplink from the independently
 pinned guest topology. The guardian owns all listeners and tunnel descriptors.
 
 Use an anonymous AF_UNIX SOCK_SEQPACKET pair created by the root supervisor,
-with SO_PASSCRED on both endpoints before either can send. Each packet must
+with SO_PASSCRED initially on the fence endpoint only. Each packet must
 come from the expected process. The guardian sends R with the absolute lease
 deadline after binding the private resolver, then H with the hold deadline on
 the first held registry query. Once the live stage and DNS-only kernel policy
@@ -214,6 +214,27 @@ def _hold(dns, control, parent, deadline, files):
             _require(control.send(held, socket.MSG_DONTWAIT) == len(held))
 
 
+def _announce(control, deadline):
+    ready = _TIMED.pack(b"R", deadline)
+    # Preserve the anonymous pair until the fence can verify it. No grant
+    # can arrive until after H, with credential receipt enabled.
+    _require(
+        control.sendmsg(
+            [ready],
+            [
+                (
+                    socket.SOL_SOCKET,
+                    socket.SCM_CREDENTIALS,
+                    _CREDENTIALS.pack(os.getpid(), os.getuid(), os.getgid()),
+                )
+            ],
+            socket.MSG_DONTWAIT,
+        )
+        == len(ready)
+    )
+    control.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+
+
 def _resolve(uplink, resolver, closed, deadline):
     question = (
         os.urandom(2)
@@ -372,7 +393,7 @@ def serve(
             and control.family == socket.AF_UNIX
             and control.type == socket.SOCK_SEQPACKET
             and control.getsockname() == control.getpeername() == ""
-            and control.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+            and control.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 0
             and control.getsockopt(
                 socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size
             )
@@ -398,8 +419,7 @@ def serve(
                 _device_socket(socket.SOCK_DGRAM, _PRIVATE_INTERFACE)
             )
             dns.bind((_PEER, 53))
-            ready = _TIMED.pack(b"R", deadline_ns)
-            _require(control.send(ready, socket.MSG_DONTWAIT) == len(ready))
+            _announce(control, deadline_ns)
             first, token, lifetime, until = _hold(
                 dns, control, parent, deadline_ns, files
             )

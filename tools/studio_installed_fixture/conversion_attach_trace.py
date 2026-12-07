@@ -1,0 +1,321 @@
+"""Bounded Linux ptrace custody for one reviewed Studio attach.
+
+The owner is waiting on the authenticated admission wire. Seize every thread
+behind that barrier, before acknowledging it. A non-thread child stays stopped
+until its kernel exec operands have been classified. The stock rootless re-exec
+is a single same-binary, same-argv child; neither process is rediscovered by
+polling for its name. Detach the owner and Podman threads after the first pasta
+exec: Podman can then operate normally while pasta's original fork is traced.
+"""
+
+from contextlib import ExitStack, contextmanager
+import ctypes
+import errno
+import os
+from pathlib import Path
+import select
+import signal
+from threading import get_native_id
+from time import monotonic_ns
+
+from oc_box import studio_approval as protocol
+
+from . import conversion_registry_fence as registry
+from . import conversion_stage_egress as egress
+
+
+_CONT, _DETACH = 7, 17
+_GETEVENTMSG = 0x4201
+_SEIZE, _INTERRUPT = 0x4206, 0x4207
+_FORK, _VFORK, _CLONE, _EXEC, _STOP = 1, 2, 3, 4, 128
+_OPTIONS = (1 << _FORK) | (1 << _VFORK) | (1 << _CLONE) | (1 << _EXEC)
+_WALL = 0x40000000
+_MAX_TASKS = 192
+_MAX_EVENTS = 2048
+_QUIET_SIGNALS = frozenset(
+    (signal.SIGURG, signal.SIGCHLD, signal.SIGWINCH, signal.SIGPIPE)
+)
+_PTRACE = ctypes.CDLL(None, use_errno=True).ptrace
+_PTRACE.argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_PTRACE.restype = ctypes.c_long
+
+
+def _ptrace(operation, tid, value=0):
+    if _PTRACE(operation, tid, None, value if value else None) != 0:
+        raise OSError(ctypes.get_errno(), "Studio trace operation failed")
+
+
+def _event_id(tid):
+    value = ctypes.c_ulong()
+    _ptrace(_GETEVENTMSG, tid, ctypes.byref(value))
+    protocol.require(1 < value.value < 2**31)
+    return value.value
+
+
+def _task_group(tid):
+    status = egress._read(Path(f"/proc/{tid}/status"), 16384)
+    fields = [line[6:] for line in status.splitlines() if line.startswith(b"Tgid:\t")]
+    protocol.require(len(fields) == 1 and fields[0].isdigit())
+    return int(fields[0])
+
+
+def _same_task(left, right):
+    return left.pid == right.pid and os.path.samestat(
+        os.fstat(left.pidfd), os.fstat(right.pidfd)
+    )
+
+
+class _Trace:
+    def __init__(self, files, owner, approval, deadline):
+        self.files, self.owner, self.approval, self.deadline = (
+            files,
+            owner,
+            approval,
+            deadline,
+        )
+        self.tracer = get_native_id()
+        self.tasks = {}
+        self.stopped = set()
+        self.births = {}
+        self.pinned = {owner.pid: owner}
+        self.events = 0
+
+    def check(self, *, draining=False):
+        protocol.require(get_native_id() == self.tracer)
+        if not draining:
+            protocol.Wire.remaining(self.deadline)
+            self.approval.idle()
+            self.owner._live()
+
+    def pin(self, pid):
+        if pid not in self.pinned:
+            protocol.require(len(self.pinned) < _MAX_TASKS)
+            fd = os.pidfd_open(pid)
+            self.files.callback(os.close, fd)
+            self.pinned[pid] = egress.HeldProcess(pid, fd)
+        process = self.pinned[pid]
+        process._live()
+        return process
+
+    def _threads(self):
+        with os.scandir(self.owner._live() / "task") as directory:
+            threads = set()
+            for index, item in enumerate(directory):
+                protocol.require(index < _MAX_TASKS and item.name.isdecimal())
+                threads.add(int(item.name))
+            protocol.require(self.owner.pid in threads)
+            return threads
+
+    def seize(self):
+        # Stabilize the complete owner thread set. No owner thread is resumed
+        # until the authenticated T response has been sent.
+        while True:
+            self.check()
+            new = self._threads() - self.tasks.keys()
+            if not new:
+                if self._threads() == self.tasks.keys():
+                    return
+                continue
+            for tid in sorted(new):
+                protocol.require(
+                    len(self.tasks) < _MAX_TASKS and _task_group(tid) == self.owner.pid
+                )
+                _ptrace(_SEIZE, tid, _OPTIONS)
+                self.tasks[tid] = self.owner.pid
+                _ptrace(_INTERRUPT, tid)
+                current, status = self._next(self.deadline, selected=(tid,))
+                protocol.require(current == tid and self._event(status) == _STOP)
+
+    @staticmethod
+    def _event(status):
+        return status >> 16 if os.WIFSTOPPED(status) else 0
+
+    def _next(self, deadline, *, selected=None, draining=False):
+        # Exact TIDs only: there is also a direct guardian child in this process.
+        while monotonic_ns() < deadline:
+            self.check(draining=draining)
+            for tid in tuple(self.tasks) if selected is None else selected:
+                if tid in self.stopped:
+                    continue
+                try:
+                    found, status = os.waitpid(tid, _WALL | os.WNOHANG)
+                except ChildProcessError:
+                    if not draining:
+                        raise protocol.Unverified() from None
+                    self.tasks.pop(tid, None)
+                    continue
+                if found:
+                    self.events += 1
+                    protocol.require(draining or self.events <= _MAX_EVENTS)
+                    if os.WIFSTOPPED(status):
+                        self.stopped.add(tid)
+                    else:
+                        self.tasks.pop(tid, None)
+                    return found, status
+            if draining and not self.tasks:
+                break
+            select.select(
+                [],
+                [],
+                [],
+                min(0.005, max(0, deadline - monotonic_ns()) / protocol.SECOND),
+            )
+        return None, None
+
+    def _resume(self, tid, operation, sig=0):
+        protocol.require(tid in self.stopped)
+        _ptrace(operation, tid, sig)
+        self.stopped.remove(tid)
+        if operation == _DETACH:
+            del self.tasks[tid]
+
+    def _birth(self, tid, *, cleanup_deadline=None):
+        child = _event_id(tid)
+        parent = self.tasks[tid]
+        protocol.require(child not in self.tasks and len(self.tasks) < _MAX_TASKS)
+        self.tasks[child] = None
+        until = self.deadline if cleanup_deadline is None else cleanup_deadline
+        found, stopped = self._next(
+            until, selected=(child,), draining=cleanup_deadline is not None
+        )
+        protocol.require(found == child and self._event(stopped) == _STOP)
+        group = _task_group(child)
+        protocol.require(group in (parent, child))
+        self.tasks[child] = group
+        if group == child:
+            self.births[child] = parent
+            self.pin(child)
+        return child, group == child
+
+    @staticmethod
+    def _ordinary_signal(status):
+        sig = os.WSTOPSIG(status)
+        protocol.require(sig in _QUIET_SIGNALS)
+        return sig
+
+    def release_owner(self):
+        self.check()
+        for tid in tuple(self.tasks):
+            self._resume(tid, _CONT)
+
+    def first_pasta(self, *, attach_argv, podman_stamp, pasta_stamp):
+        launch = worker = None
+        while True:
+            tid, status = self._next(self.deadline)
+            protocol.require(tid is not None)
+            if not os.WIFSTOPPED(status):
+                protocol.require(tid not in self.pinned)
+                continue
+            group = self.tasks[tid]
+            event = self._event(status)
+            if event in (_FORK, _VFORK, _CLONE):
+                child, process = self._birth(tid)
+                if process:
+                    protocol.require(
+                        self.births[child] in {self.owner.pid, launch, worker}
+                    )
+                self._resume(child, _CONT)
+                self._resume(tid, _CONT)
+            elif event == _EXEC:
+                protocol.require(tid == group and _event_id(tid) == tid)
+                proc = self.pin(tid)._live()
+                stamp = egress._executable_stamp((proc / "exe").stat())
+                parent = self.births.get(tid)
+                if stamp == podman_stamp:
+                    protocol.require(egress._argv(proc) == attach_argv)
+                    if launch is None and parent == self.owner.pid:
+                        launch = tid
+                    else:
+                        protocol.require(worker is None and parent == launch)
+                        worker = tid
+                    self._resume(tid, _CONT)
+                else:
+                    active = worker if worker is not None else launch
+                    protocol.require(
+                        stamp == pasta_stamp
+                        and active is not None
+                        and parent == active
+                        and set(self.births)
+                        == ({launch, tid} if worker is None else {launch, worker, tid})
+                        and registry._stock_exec_stop(tid, status)
+                    )
+                    return (
+                        self.pin(launch),
+                        self.pin(active),
+                        self.pin(tid),
+                        status,
+                    )
+            else:
+                protocol.require(event == 0)
+                self._resume(tid, _CONT, self._ordinary_signal(status))
+
+    def detach_others(self, pasta):
+        """Leave only the held pasta exec under trace; nothing network-capable was let loose."""
+        # Parent death after enrollment must stop pasta until its exact daemon
+        # fork is held and both can be detached under the fence's lifetime.
+        _ptrace(0x4200, pasta.pid, _OPTIONS | (1 << 20))  # SETOPTIONS | EXITKILL
+        self._drain(exclude=pasta.pid, strict=True)
+
+    def daemon(self, fence, pasta):
+        self._resume(pasta.pid, _CONT)
+        while True:
+            tid, status = self._next(self.deadline)
+            protocol.require(tid == pasta.pid and os.WIFSTOPPED(status))
+            event = self._event(status)
+            if event == _FORK:
+                child, process = self._birth(tid)
+                protocol.require(process)
+                daemon = fence.record_daemon_fork(wait_status=status)
+                protocol.require(_same_task(self.pin(child), daemon))
+                self._resume(child, _DETACH)
+                self._resume(tid, _DETACH)
+                return daemon
+            protocol.require(event == 0)
+            self._resume(tid, _CONT, self._ordinary_signal(status))
+
+    def _drain(self, *, exclude=None, strict=False):
+        # Cleanup has a separate short deadline, but never authorizes progress.
+        # Preserve pending ordinary signals when detaching known borrowed tasks.
+        deadline = monotonic_ns() + 2 * protocol.SECOND
+        for tid in tuple(self.tasks):
+            if tid != exclude and tid not in self.stopped:
+                try:
+                    _ptrace(_INTERRUPT, tid)
+                except OSError as error:
+                    if error.errno != errno.ESRCH:
+                        raise
+        for tid in tuple(self.stopped):
+            if tid != exclude:
+                self._resume(tid, _DETACH)
+        while self.tasks.keys() - {exclude}:
+            tid, status = self._next(
+                deadline, selected=tuple(self.tasks.keys() - {exclude}), draining=True
+            )
+            if tid is None:
+                protocol.require(not (self.tasks.keys() - {exclude}))
+                return
+            if os.WIFSTOPPED(status):
+                event = self._event(status)
+                if event in (_FORK, _VFORK, _CLONE):
+                    child, process = self._birth(tid, cleanup_deadline=deadline)
+                    if strict:
+                        protocol.require(not process)
+                    self._resume(child, _DETACH)
+                sig = os.WSTOPSIG(status) if event == 0 else 0
+                self._resume(tid, _DETACH, sig)
+
+
+@contextmanager
+def seize_owner(owner, approval, deadline, *, abort=None):
+    """Private primitive; only the still-closed adapter may employ it on the owner."""
+    with ExitStack() as files:
+        trace = _Trace(files, owner, approval, deadline)
+        try:
+            trace.seize()
+            yield trace
+        except BaseException:
+            if abort is not None:
+                abort()
+            raise
+        finally:
+            trace._drain()

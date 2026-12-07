@@ -22,6 +22,7 @@ _FILE = Path(__file__).resolve()
 _BOOT = workers._read_boot_id()
 _OTHER_BOOT = b"44443322-2211-4400-6600-ddccbbaa9988\n"
 _SNAPSHOT = b'{"closed":"observation bytes"}\n'
+_ADMISSION_BYTES = b'{"scope":"admission-only"}\n'
 _CASES = ("brave", "firefox", "conversion-decline", "conversion-approve")
 _ACCOUNTS = ((61001, 61001), (61002, 61002))
 _REFUSED = workers.CaseWorkerRefused
@@ -86,6 +87,35 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
     case = _case(name, (uid, gid))
     inputs = _inputs()
     result = _worker_result(name, alias=mode == "aliased-store")
+    if mode in (
+        "snapshot",
+        "altered-snapshot",
+        "snapshot-absent",
+        "conversion-snapshot",
+    ):
+        case = replace(
+            case,
+            admission_sha256=sha256(_ADMISSION_BYTES).hexdigest(),
+            store_sha256=result.store_sha256,
+        )
+    if mode == "conversion-snapshot":
+        snapshot = _SNAPSHOT + name.encode()
+        result = replace(
+            result,
+            stock=_worker_result("brave").stock,
+            observation_sha256=sha256(snapshot).hexdigest(),
+        )
+        with workers._WorkerChannel(
+            fd,
+            inputs,
+            case,
+            _BOOT,
+            supervisor_uid=parent_uid,
+            supervisor_gid=parent_gid,
+            deadline=deadline,
+        ) as channel:
+            channel._forward(inputs, case, result, snapshot)
+        return 0
     if mode == "wait":
         signal.pause()
         return 2
@@ -145,7 +175,11 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
     if mode == "wrong-parent":
         parent_gid += 1
     if mode == "snapshot":
-        result = replace(result, observation_sha256=sha256(_SNAPSHOT).hexdigest())
+        snapshot = _SNAPSHOT if name == "brave" else _SNAPSHOT + name.encode()
+        result = replace(result, observation_sha256=sha256(snapshot).hexdigest())
+    if mode == "relay-snapshot":
+        snapshot = _SNAPSHOT
+        result = replace(result, observation_sha256=sha256(snapshot).hexdigest())
     checked_inputs, checked_case = inputs, case
     if mode == "final-native-drift":
         checked_inputs = replace(inputs, native_sha256=_digest("alternate native"))
@@ -174,7 +208,7 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
         operator_original_receipt_sha256=(
             _digest("separate Original gesture") if mode == "operator" else None
         ),
-        snapshot=_SNAPSHOT if mode == "snapshot" else None,
+        snapshot=snapshot if mode in ("snapshot", "relay-snapshot") else None,
     )
     try:
         with workers._WorkerChannel(
@@ -190,7 +224,7 @@ def _worker(fd, name, uid, gid, parent_uid, parent_gid, deadline, mode):
             if mode in ("relay-worker", "relay-runner", "relay-missing"):
                 child_mode = {
                     "relay-worker": "relay-runner",
-                    "relay-runner": "snapshot",
+                    "relay-runner": "relay-snapshot",
                     "relay-missing": "missing",
                 }[mode]
 
@@ -441,8 +475,13 @@ class WorkerProcessTests(unittest.TestCase):
         self.assertEqual(self.processes[-1].returncode, 0)
 
     def test_live_exchange_requires_the_same_in_packet_snapshot(self):
-        case = _case("brave", self.account)
-        for mode in ("snapshot", "good", "altered-snapshot"):
+        result = _worker_result("brave")
+        case = replace(
+            _case("brave", self.account),
+            admission_sha256=sha256(_ADMISSION_BYTES).hexdigest(),
+            store_sha256=result.store_sha256,
+        )
+        for mode in ("snapshot", "snapshot-absent", "altered-snapshot"):
 
             def spawn(binding, fd, deadline):
                 return self.spawn(binding, fd, deadline, mode=mode)
@@ -459,20 +498,25 @@ class WorkerProcessTests(unittest.TestCase):
                     boot=_BOOT,
                     deadline=monotonic() + 5,
                 )
-                stock = _worker_result("brave").stock
+                pins = {
+                    "snapshot_required": True,
+                    "expected_stock": result.stock,
+                    "expected_store_sha256": result.store_sha256,
+                    "admission_bytes": _ADMISSION_BYTES,
+                }
                 if mode == "snapshot":
-                    receipt, snapshot = batch.accept_next(
-                        spawn, snapshot_required=True, expected_stock=stock
-                    )
+                    receipt, snapshot = batch.accept_next(spawn, **pins)
                     self.assertEqual(
                         receipt.observation_sha256, sha256(_SNAPSHOT).hexdigest()
                     )
                     self.assertEqual(snapshot, _SNAPSHOT)
+                    self.assertEqual(
+                        batch.observed_prefix()[1],
+                        ((receipt, _ADMISSION_BYTES, _SNAPSHOT),),
+                    )
                 else:
                     with self.assertRaises(_REFUSED):
-                        batch.accept_next(
-                            spawn, snapshot_required=True, expected_stock=stock
-                        )
+                        batch.accept_next(spawn, **pins)
                 self.assertEqual(self.processes[-1].returncode, 0)
 
     def test_nested_runner_and_exercise_must_each_close_and_reap(self):
@@ -504,6 +548,46 @@ class WorkerProcessTests(unittest.TestCase):
                     with self.assertRaises(_REFUSED):
                         exchange()
                 self.assertEqual(self.processes[-1].returncode, 0)
+
+    @unittest.skipUnless(
+        os.getuid() == 0, "offline distinct kernel UID/GID subprocesses"
+    )
+    def test_alias_conversion_store_cannot_pass_with_a_distinct_bound_digest(self):
+        stock = _worker_result("brave").stock
+        plan = tuple(
+            replace(
+                case,
+                admission_sha256=sha256(_ADMISSION_BYTES).hexdigest(),
+                store_sha256=_worker_result(case.name).store_sha256,
+            )
+            for case in _plan()
+        )
+        batch = workers.OrderedCaseWorkers(
+            _inputs(), plan, boot=_BOOT, deadline=monotonic() + 10
+        )
+        for case in plan[:2]:
+            batch.accept_next(
+                lambda case, fd, deadline: self.spawn(
+                    case, fd, deadline, mode="snapshot"
+                ),
+                snapshot_required=True,
+                expected_stock=_worker_result(case.name).stock,
+                expected_store_sha256=case.store_sha256,
+                admission_bytes=_ADMISSION_BYTES,
+            )
+        with self.assertRaisesRegex(
+            _REFUSED, "case-worker-distinct-store-binding-unverified"
+        ):
+            batch.accept_next(
+                lambda case, fd, deadline: self.spawn(
+                    case, fd, deadline, mode="conversion-snapshot"
+                ),
+                snapshot_required=True,
+                expected_stock=stock,
+                expected_store_sha256=plan[2].store_sha256,
+                admission_bytes=_ADMISSION_BYTES,
+            )
+        self.assertEqual([child.returncode for child in self.processes], [0, 0, 0])
 
     @unittest.skipUnless(os.getuid() == 0, "offline privileged supervisor process")
     def test_exact_worker_executable_refuses_a_changed_runner_pin(self):
