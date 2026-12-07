@@ -83,10 +83,13 @@ with listener, listener.accept()[0] as stream:
     stream.sendall(b"\r\n".join(head) + b"\r\n\r\n" + body)
     if mode.startswith("create"):
         method, payload = request(stream)
-        assert method == b"POST /api/session/sesFixture/terminal HTTP/1.1"
+        assert method == b"POST /api/experimental/session/sesFixture/terminal HTTP/1.1"
         assert payload["cwd"] == "/fixture/project"
+        assert payload["command"] == "/usr/bin/bash"
+        assert payload["args"] == ["--noprofile", "--norc", "-i"]
+        assert payload["env"] == {}
         print("posted", flush=True)
-        if mode == "create":
+        if mode in ("create", "create-surplus"):
             payload = json.dumps({"data": {
                 "id": "ptyOriginal", "sessionID": "sesFixture",
                 "cwd": "/fixture/project", "status": "running", "pid": 123,
@@ -95,8 +98,11 @@ with listener, listener.accept()[0] as stream:
                 b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
                 b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
             )
-        else:
-            stream.shutdown(socket.SHUT_WR)
+            if mode == "create-surplus":
+                import time
+                time.sleep(0.05)
+                stream.sendall(b"X")
+        stream.shutdown(socket.SHUT_WR)
     elif stream.recv(1) == b"X":
         stream.sendall(b"Y")
     assert stream.recv(1) == b""
@@ -238,31 +244,20 @@ class TerminalPeerTests(unittest.TestCase):
                 self.assertEqual(child.wait(timeout=3), 0)
 
     def test_create_uses_authenticated_socket_and_never_replays_after_lost_reply(self):
-        route = "/api/session/sesFixture/terminal"
-        data = {
-            "cwd": "/fixture/project",
-            "args": [],
-            "title": "Terminal",
-            "env": {},
-            "size": {"cols": 80, "rows": 24},
-        }
-        for mode in ("create", "create-lost"):
+        route = "/api/experimental/session/sesFixture/terminal"
+        cwd = "/fixture/project"
+        for mode in ("create", "create-lost", "create-surplus"):
             with (
                 self.subTest(mode=mode),
                 self._child(_SERVICE, (mode, _AUTH.hex())) as child,
                 self._peer(child, int(self._line(child))) as peer,
             ):
-                request = peer.first_terminal_requests("sesFixture", data["cwd"])
+                request = peer.first_terminal_requests("sesFixture", cwd)
                 for when in (
                     lambda: request(
                         "GET", "/api/session/sesOther", deadline=monotonic() + 3
                     ),
-                    lambda: request(
-                        "POST",
-                        route,
-                        {**data, "cwd": "/other"},
-                        deadline=monotonic() + 3,
-                    ),
+                    lambda: request("POST", route + "/read", deadline=monotonic() + 3),
                     lambda: request(
                         "GET",
                         "/api/experimental/persistent-pty/ptyOther",
@@ -273,14 +268,14 @@ class TerminalPeerTests(unittest.TestCase):
                         when()
                 self.assertFalse(select.select([child.stdout], [], [], 0)[0])
                 if mode == "create":
-                    result = request("POST", route, data, deadline=monotonic() + 3)
+                    result = request("POST", route, deadline=monotonic() + 3)
                     self.assertEqual(result["data"]["id"], "ptyOriginal")
                 else:
                     with self.assertRaises(terminal.TerminalPeerError):
-                        request("POST", route, data, deadline=monotonic() + 3)
+                        request("POST", route, deadline=monotonic() + 3)
                 for when in (
-                    lambda: request("POST", route, data, deadline=monotonic() + 3),
-                    lambda: peer.first_terminal_requests("sesFixture", data["cwd"]),
+                    lambda: request("POST", route, deadline=monotonic() + 3),
+                    lambda: peer.first_terminal_requests("sesFixture", cwd),
                 ):
                     with self.assertRaises(terminal.TerminalPeerError):
                         when()

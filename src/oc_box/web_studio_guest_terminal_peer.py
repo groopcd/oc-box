@@ -26,10 +26,9 @@ _PEEK = os.WEXITED | os.WNOHANG | os.WNOWAIT
 _PATH = os.O_PATH | os.O_CLOEXEC
 _MAX_HEAD = 8192
 _MAX_BODY = 8192
-_SESSION_ROUTE = re.compile(
-    r"/api/session/(ses[A-Za-z0-9_-]{1,125})(/inbox|/terminal(?:/read)?)?"
-)
 _PTY_ROUTE = re.compile(r"/api/experimental/persistent-pty/pty[A-Za-z0-9_-]{1,200}")
+_BASH = "/usr/bin/bash"
+_BASH_ARGS = ("--noprofile", "--norc", "-i")
 
 
 class TerminalPeerError(ValueError):
@@ -94,6 +93,10 @@ def _http_json(stream, deadline, limit, *, keep_alive=False):
     _require(len(body) <= length)
     while len(body) < length:
         body.extend(receive(length - len(body)))
+    if not keep_alive:
+        stream.settimeout(_budget(deadline))
+        _require(stream.recv(1) == b"")
+        _budget(deadline)
     return wire._json_reply((status, headers, bytes(body)))
 
 
@@ -120,6 +123,7 @@ class _OriginalTerminalPeer:
         self._proc = f"/proc/{identity.pid}"
         self._live = True
         self._borrowing = False
+        self._creation_lane_taken = self._create_attempted = False
         # Retain the original executable and network namespace without ever
         # entering a namespace or selecting a destination from a request.
         self._executable = os.dup(executable)
@@ -245,47 +249,61 @@ class _OriginalTerminalPeer:
             and all(part not in ("", ".", "..") for part in cwd[1:].split("/"))
             and not any(ord(char) < 32 or ord(char) == 127 for char in cwd)
         )
-        _require(self._live and not getattr(self, "_creation_lane_taken", False))
+        _require(
+            self._live
+            and self._caller == (os.getpid(), current_thread())
+            and not self._creation_lane_taken
+        )
         self._creation_lane_taken = True
-        create = f"/api/session/{root}/terminal"
-        attempted = False
+        session = f"/api/session/{root}"
+        create = f"/api/experimental/session/{root}/terminal"
+        reads = frozenset(
+            {
+                "/api/info",
+                "/api/session/active",
+                "/api/experimental/job",
+                session,
+                session + "/inbox",
+                create,
+                create + "/read",
+            }
+        )
         created = None
 
-        def request(method, path, data=None, *, deadline, max_body=_MAX_BODY):
-            nonlocal attempted, created
+        def request(method, path, *, deadline, max_body=_MAX_BODY):
+            nonlocal created
             _require(
-                type(method) is str
+                self._live
+                and self._caller == (os.getpid(), current_thread())
+                and type(method) is str
                 and type(path) is str
                 and type(max_body) is int
                 and 0 < max_body <= _MAX_BODY
             )
             if method == "POST":
-                _require(
-                    path == create
-                    and not attempted
-                    and type(data) is dict
-                    and set(data) == {"args", "cwd", "title", "env", "size"}
-                    and data["cwd"] == cwd
-                    and data["title"] == "Terminal"
-                    and data["size"] == {"cols": 80, "rows": 24}
-                )
-                attempted = True
+                _require(path == create and not self._create_attempted)
+                self._create_attempted = True
+                # Use the placed shell view and bypass native shell lookup.
+                data = {
+                    "command": _BASH,
+                    "args": _BASH_ARGS,
+                    "cwd": cwd,
+                    "title": "Terminal",
+                    "env": {},
+                    "size": {"cols": 80, "rows": 24},
+                }
             else:
-                session = _SESSION_ROUTE.fullmatch(path)
                 _require(
                     method == "GET"
-                    and data is None
-                    and (
-                        path == "/api/info"
-                        or (session is not None and session[1] == root)
-                        or (created is not None and path == created)
-                    )
+                    and (path in reads or (created is not None and path == created))
                 )
+                data = None
             result = self._request(method, path, data, deadline, max_body)
             if method == "POST":
                 row = result.get("data")
                 _require(
-                    type(row) is dict
+                    result.keys() == {"data"}
+                    and type(row) is dict
                     and row.get("sessionID") == root
                     and row.get("cwd") == cwd
                     and row.get("status") == "running"
