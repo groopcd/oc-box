@@ -534,9 +534,12 @@ def observe_original_pair(
     seed_point,
     copy_point,
     deadline,
+    operator=None,
+    operator_step=None,
 ):
     """One exact operator review followed by two independently sampled roles."""
     from .original_capture_admission import DesktopAdmission
+    from .operator_coordination import CropReview, ExerciseOperator, _PAIR_CROPS
 
     area._require(
         type(desktop) is DesktopAdmission
@@ -565,10 +568,31 @@ def observe_original_pair(
         and type(desktop.worker_sha256) is str
         and stock_window._SHA.fullmatch(desktop.worker_sha256) is not None
         and type(deadline) in (int, float)
-        and monotonic() < deadline < float("inf"),
+        and monotonic() < deadline < float("inf")
+        and (
+            (operator is None and operator_step is None)
+            or (
+                type(operator) is ExerciseOperator
+                and operator._scope.browser == browser._browser
+                and operator._scope.slot == "primary-pair"
+                and operator_step in _PAIR_CROPS
+            )
+        ),
         _SEAT,
     )
     deadline = min(deadline, monotonic() + area._REVIEW_SECONDS)
+
+    def approve(review, *, deadline):
+        if operator is None:
+            return _tty_review(review, deadline=deadline)
+        operator.crop(
+            CropReview(review.binding.stage_size, review.rects),
+            manager_url=tab._url,
+            deadline=deadline,
+            step=operator_step,
+        )
+        return review
+
     try:
         stock_browser._driver_process()
         area._require(resource.getrlimit(resource.RLIMIT_CORE) == (0, 0), _SEAT)
@@ -595,7 +619,7 @@ def observe_original_pair(
                 rects,
                 deadline=deadline,
                 current=source.current,
-                approve=_tty_review,
+                approve=approve,
                 record_area=source.record,
                 retire_area=source.retire,
             )

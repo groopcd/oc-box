@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Installed Studio exercise: frozen handoff and private empty-store boundary.
+"""Installed Studio exercise: frozen handoff and ordered fixture boundary.
 
-Run only as the external batch runner's child. The live case drivers are not
-yet enabled. An admitted handoff by itself is always INCOMPLETE.
+Run only as the external batch runner's child. An admitted handoff by itself
+is always INCOMPLETE.
 """
 
 import argparse
@@ -69,6 +69,8 @@ _ORIGINAL_LIVE_CAPTURE = _FIXTURE_PACKAGE + ".original_live_capture"
 _BROWSERS = ("brave", "firefox")
 _ORIGINAL_CAPTURE_ADMISSION = _FIXTURE_PACKAGE + ".original_capture_admission"
 _XORG_CLICK_BROKER = _FIXTURE_PACKAGE + ".xorg_click_broker"
+_BROWSER_CASE = _FIXTURE_PACKAGE + ".browser_case"
+_OPERATOR_COORDINATION = _FIXTURE_PACKAGE + ".operator_coordination"
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _COMPANIONS = (
     "preflight_web_studio_guest_podman.py",
@@ -111,6 +113,7 @@ _WORKSPACE_ONLY_V2_BLOCKERS = (
     *_WORKSPACE_ONLY_ARCHIVE_BLOCKERS,
 )
 _admitted_handoff = None
+_admitted_browser_primary = None
 
 # The only code run before examining the inherited permission. It is an inline
 # stdlib-only program, so there is no mutable child-script path to execute.
@@ -380,6 +383,13 @@ def _check_ordered_foreground(
     exercise_prefix = _ordered_prefix(exercise_words, _CASE_EXERCISE)
     parent_tail = tuple(runner_words[len(prefix) + 2 :])
     child_tail = tuple(exercise_words[len(exercise_prefix) + 2 :])
+    if hasattr(runner, "_operator_words"):
+        parent_tail, parent_fd, parent_operator = runner._operator_words(parent_tail)
+        child_tail, child_fd, child_operator = runner._operator_words(child_tail)
+        require(
+            (parent_fd is None) == (child_fd is None)
+            and parent_operator == child_operator
+        )
     # Descriptor numbers can differ per launch. Both private supervisors and
     # the fixed case come from the original authenticated tail.
     parent_tail, _, parent_actor = runner._xorg_actor_words(parent_tail)
@@ -823,7 +833,7 @@ def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
         source_git, args.source, _EXERCISE, expected=receipt["exercise_sha256"]
     )
     fixtures = receipt["exercise_fixtures_sha256"]
-    require(type(fixtures) is dict and len(fixtures) <= 64)
+    require(type(fixtures) is dict and len(fixtures) <= 96)
     tracked = source_git(
         "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", runner._FIXTURES
     ).split(b"\0")
@@ -1072,7 +1082,16 @@ class InstalledForeground:
             and handoff is _admitted_handoff
             and threading.current_thread() is threading.main_thread()
         )
-        require_live_drivers(handoff)
+        primary = _admitted_browser_primary
+        if primary is not None and primary[0] is handoff:
+            require(
+                controls is not None
+                and controls._browser == primary[1]
+                and controls._role == "primary"
+                and archive_browser is None
+            )
+        else:
+            require_live_drivers(handoff)
         require(
             os.getppid() == handoff.parent
             and disk_mount(handoff.args.batch) == handoff.mount
@@ -1323,7 +1342,7 @@ class InstalledSendCase:
             and handoff is _admitted_handoff
             and threading.current_thread() is threading.main_thread()
         )
-        require_live_drivers(handoff)
+        _require_installed_send_driver(handoff, browser)
         (loader,) = sys.meta_path
         require(
             handoff.profile == "studio-workspace-only-v2"
@@ -1582,9 +1601,16 @@ class InstalledSendCase:
         seed_point,
         copy_point,
         deadline,
+        operator=None,
+        operator_step=None,
     ):
         """Observe the exact completed Send's Original rows once on this owner."""
         role, _, _, routing = self._view_scope(foreground, browser, tab, slot, deadline)
+        if _admitted_browser_primary is not None:
+            require(operator is not None)
+        if operator is not None:
+            module = self._loader.load(_OPERATOR_COORDINATION)
+            require(module._PAIR_CROPS.get(operator_step) == slot)
         views = self._views.setdefault(slot, {})
         require("original_open_code" not in views)
         views["original_open_code"] = None  # Spend the separate capture decision.
@@ -1603,6 +1629,8 @@ class InstalledSendCase:
             seed_point=seed_point,
             copy_point=copy_point,
             deadline=deadline,
+            operator=operator,
+            operator_step=operator_step,
         )
         self._view_scope(foreground, browser, tab, slot, deadline)
         require(type(result) is adapter.pair.VisiblePair)
@@ -1798,9 +1826,20 @@ class InstalledSendCase:
 
     def send_attempts(self):
         """Join only the independently observed and reaped attempts on this case."""
-        self._owned()
         owners = ("primary", "repeat") if self._browser == "brave" else ("primary",)
         require(self._phase == "spent" and self._native_results.keys() == set(owners))
+        return self._send_attempts(owners)
+
+    def primary_send_attempts(self):
+        """Join the reaped primary pair before the separate Brave repeat."""
+        require(
+            self._phase == ("collected" if self._browser == "brave" else "spent")
+            and self._native_results.keys() == {"primary"}
+        )
+        return self._send_attempts(("primary",))
+
+    def _send_attempts(self, owners):
+        self._owned()
         attempts = {}
         for role in owners:
             results = json.loads(self._native_results[role])
@@ -1902,7 +1941,7 @@ def prepare_installed_send_case(handoff, browser, *, artifacts, deadline):
         and threading.active_count() == 1
         and os.getppid() == handoff.parent
     )
-    require_live_drivers(handoff)
+    _require_installed_send_driver(handoff, browser)
     (loader,) = sys.meta_path
     require(type(loader) is _FixtureImports and loader.handoff is handoff)
     fixture = loader.load(_FOREGROUND_CASE)
@@ -2877,6 +2916,12 @@ def require_live_drivers(_handoff):
     raise LiveDriversUnavailable()
 
 
+def _require_installed_send_driver(handoff, browser):
+    primary = _admitted_browser_primary
+    if primary is None or primary[0] is not handoff or primary[1] != browser:
+        require_live_drivers(handoff)
+
+
 def prepare_empty_store(handoff):
     """Reserved for a reviewed live case, after its graphical/owner admission.
 
@@ -2983,10 +3028,7 @@ def admit_exercise(
     require(
         (exercise is None) == (expected is None)
         and (not stock_send or exercise is not None)
-        and (
-            ordered_context is None
-            or (type(ordered_context) is SimpleNamespace and exercise is None)
-        )
+        and (ordered_context is None or exercise is None)
         and (
             ordered_foreground is None
             or (
@@ -3157,7 +3199,7 @@ def admit_exercise(
     ), contract
 
 
-def run_workspace_only_v2_case(name, *, argv, deadline, context):
+def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=None):
     """Authenticated ordered-worker callback; launch no earlier fallback."""
     global _admitted_handoff
     host_process()
@@ -3171,25 +3213,38 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context):
     )
     _admitted_handoff = handoff
     try:
-        require_live_drivers(handoff)
         if name in _BROWSERS:
+            require(
+                ordered_runner is not None
+                and type(context) is ordered_runner._CaseExerciseContext
+                and context._case_name == name
+            )
             with fixture_modules(handoff) as load:
                 capture = load(_ORIGINAL_CAPTURE_ADMISSION)
                 actions = load(_XORG_CLICK_BROKER)
                 click_broker = context.take_xorg_actor()
                 require(type(click_broker) is actions.ActorActionBroker)
-                with capture.receive_desktop(
-                    context.take_original_capture(),
-                    role=name,
-                    boot=context.boot,
-                    admission_sha256=context.admission_sha256,
-                    source_commit=context.source_commit,
-                    source=handoff.args.source / "tools/studio_installed_fixture",
-                    deadline=deadline,
-                ) as desktop:
+                with (
+                    click_broker,
+                    capture.receive_desktop(
+                        context.take_original_capture(),
+                        role=name,
+                        boot=context.boot,
+                        admission_sha256=context.admission_sha256,
+                        source_commit=context.source_commit,
+                        source=handoff.args.source / "tools/studio_installed_fixture",
+                        deadline=deadline,
+                    ) as desktop,
+                ):
                     return _run_browser_case(
-                        handoff, context, desktop, click_broker, deadline
+                        handoff,
+                        context,
+                        desktop,
+                        click_broker,
+                        deadline,
+                        contract=contract,
                     )
+        require_live_drivers(handoff)
         if name != "conversion-decline":
             raise LiveDriversUnavailable()
         with fixture_modules(handoff) as load:
@@ -3233,10 +3288,137 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context):
         _admitted_handoff = None
 
 
-def _run_browser_case(_handoff, _context, _desktop, _click_broker, _deadline):
-    # The desktop loan establishes only the stock seat. Manual invitation,
-    # actions and owner custody must be integrated before entering a case.
-    raise LiveDriversUnavailable()
+def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, contract):
+    """Exercise the primary pair; missing later roles still fail adjudication."""
+    global _admitted_browser_primary
+    (loader,) = sys.meta_path
+    name = desktop.role
+    require(
+        _admitted_browser_primary is None
+        and _admitted_handoff is handoff
+        and type(loader) is _FixtureImports
+        and loader.handoff is handoff
+        and name == context._case_name
+        and name in _BROWSERS
+    )
+    operator_module = loader.load(_OPERATOR_COORDINATION)
+    browser_case = loader.load(_BROWSER_CASE)
+    take_operator = getattr(context, "take_studio_operator", None)
+    if take_operator is None:
+        raise LiveDriversUnavailable(
+            "installed-stock-browser-operator-loan-unavailable"
+        )
+    # This accessor, like the Xorg accessor, consumes an exact private runner
+    # loan and constructs the sealed fixture module's own ExerciseOperator.
+    operator = take_operator()
+    scope = operator_module.CaseScope(
+        name,
+        "primary",
+        os.getuid(),
+        os.getgid(),
+        context.boot,
+        context.admission_sha256,
+        handoff.receipt["exercise_sha256"],
+        context.launcher_sha256,
+        context.store_sha256,
+        slot="primary-pair",
+    )
+    require(type(operator) is operator_module.ExerciseOperator)
+    with operator:
+        require(operator._scope == scope)
+        plan = operator.primary_plan
+        fixture = loader.load(_FOREGROUND_CASE)
+        artifacts = fixture.send.ReviewedArtifacts(
+            fixture._podman(handoff),
+            ("/usr/bin/conmon", plan.conmon_sha256),
+            ("/usr/bin/crun", plan.crun_sha256),
+        )
+        # The existing owner/bootstrap protocols accept at most ten minutes.
+        # Reserve time for custody handling before the outer worker expires.
+        cleanup_deadline = deadline
+        deadline = min(cleanup_deadline - 12, monotonic() + 600)
+        require(monotonic() < deadline)
+        _admitted_browser_primary = (handoff, name)
+        try:
+            with prepare_installed_send_case(
+                handoff, name, artifacts=artifacts, deadline=deadline
+            ) as (original, case):
+                require(original.store.store_sha256 == context.store_sha256)
+                try:
+                    result = browser_case.run_primary(
+                        handoff,
+                        original,
+                        case,
+                        desktop,
+                        click_broker,
+                        operator,
+                        deadline=deadline,
+                        cleanup_deadline=cleanup_deadline,
+                    )
+                except browser_case.BrowserCustodyUnverified:
+                    print(
+                        "Installed Studio exercise INCOMPLETE: browser-primary-custody-retained",
+                        file=sys.stderr,
+                    )
+                    # Keep the original browser, owner, PTY and store pins until
+                    # the outer disposable-guest supervisor takes disposition.
+                    while True:
+                        try:
+                            signal.pause()
+                        except KeyboardInterrupt:
+                            continue
+                require(
+                    type(result) is browser_case.PrimaryObservation
+                    and result.store is original.store
+                )
+        finally:
+            _admitted_browser_primary = None
+        return _primary_browser_observation(handoff, contract, name, result)
+
+
+def _primary_browser_observation(handoff, contract, name, result):
+    checks, _, _ = contract.WORKSPACE_ONLY_V2_CASES[name]
+    attempts = dict.fromkeys(contract._SEND_ROLES[name])
+    require(tuple(result.sends) == ("primary", "primary_original_open_code"))
+    attempts.update(result.sends)
+    case = {
+        "name": name,
+        "store_sha256": result.store.store_sha256,
+        "checks": {
+            **dict.fromkeys(checks),
+            "private_empty_local_rootless_overlay_and_boot": True,
+            "offline_image_binding": True,
+        },
+        "owner_exits": {"primary": result.owner_exit},
+        "provider_requests": sum(
+            row["provider_requests"] for row in result.sends.values()
+        ),
+        "manager": None,
+        "send_attempts": attempts,
+        "history": None,
+        "deferred_session_merge": None,
+    }
+    if name == "brave":
+        case["repeat_owner"] = None
+    data = json.dumps(
+        {
+            "format": contract.WORKSPACE_ONLY_V2_LIVE_FORMAT,
+            "profile": handoff.profile,
+            "admission_sha256": handoff.receipt_sha,
+            "browser_control": contract._BROWSER_CONTROL,
+            "podman_version": result.store.podman_version,
+            "cases": [case],
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+    return (
+        data,
+        result.store.store_sha256,
+        result.store.podman_version,
+        result.store,
+        None,
+    )
 
 
 def _ordered_exercise(argv):
@@ -3249,7 +3431,14 @@ def _ordered_exercise(argv):
         runner_path, options["--expect-runner-commit"], ordered=True
     )
     require(runner.workspace_only_v2_exercise_bootstrap(argv) == (runner_path, digest))
-    return runner.workspace_only_v2_exercise_entry(argv, run_workspace_only_v2_case)
+
+    def collect(name, *, argv, deadline, context):
+        require(type(context) is runner._CaseExerciseContext)
+        return run_workspace_only_v2_case(
+            name, argv=argv, deadline=deadline, context=context, ordered_runner=runner
+        )
+
+    return runner.workspace_only_v2_exercise_entry(argv, collect)
 
 
 def main(argv=None):

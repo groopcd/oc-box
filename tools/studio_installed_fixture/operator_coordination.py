@@ -1,4 +1,4 @@
-"""One ordered browser exercise's private invitation and crop review.
+"""One ordered browser exercise's private invitation and crop reviews.
 
 The supervisor owns the separate controlling TTY; it never lends it. Create
 ``OperatorCase`` under the admitted root supervisor, loan its close-on-exec
@@ -7,10 +7,9 @@ the independently pinned exercise, its original pidfd and exact launch argv.
 Every intermediary must close its copy before the exercise sends. The exercise
 adopts the endpoint before starting other children.
 
-The positional protocol is hello, one invitation, one three-rectangle review
-and write EOF. It cannot attest a click, native result, capture, browser
-pairing, or case completion. The admitted exercise and its live owner/window
-checks own the origin and geometry evidence; the handler only reviews it.
+The primary pair uses one invitation and separate three-rectangle reviews on
+the same tab. Manual preparation and close acknowledgements are scheduling
+only. The admitted exercise and its live owner/window checks own the evidence.
 """
 
 import base64
@@ -35,7 +34,36 @@ _SLOTS = {
     "primary": "primary",
     "primary_original_open_code": "primary",
     "repeat": "repeat",
+    "primary-pair": "primary",
 }
+_PRIMARY_ACTIONS = {
+    "show-panels": "show-panels",
+    "chat-send": "primary",
+    "chat-refresh-primary": "refresh-chat",
+    "open-original": "open-original",
+    "original-send": "primary_original_open_code",
+    "check-original-turn": "check-original-turn",
+    "return-chat": "return-chat",
+    "chat-refresh-original": "refresh-chat",
+}
+_PAIR_CROPS = {"crop-primary": "primary", "crop-original": "primary_original_open_code"}
+_PAIR_STEPS = (
+    "show-panels",
+    "chat-send",
+    "chat-refresh-primary",
+    "chat-visible-primary",
+    "open-original",
+    "original-visible-primary",
+    "crop-primary",
+    "original-send",
+    "check-original-turn",
+    "original-visible-original",
+    "crop-original",
+    "return-chat",
+    "chat-refresh-original",
+    "chat-visible-original",
+    "close-browser",
+)
 _BOOT = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n")
 _SHA = re.compile(r"[a-f0-9]{64}")
 _MANAGER = re.compile(
@@ -44,11 +72,13 @@ _MANAGER = re.compile(
 _GEO = struct.Struct("!14H")
 _CRED = struct.Struct("=iII")
 _FD = struct.Struct("=i")
+_SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux amd64 UAPI.
 _DOMAIN = b"oc-box/studio-ordered-operator/v1\0"
 _MAGIC = b"OSO1"
 _READY, _HELLO, _BOUND = b"R", b"H", b"B"
 _INVITE, _SHOWN, _CROP = b"I", b"S", b"C"
 _APPROVED, _LAST, _RETIRED = b"A", b"X", b"T"
+_PLAN, _PREPARE, _PREPARED = b"P", b"D", b"Y"
 _MAX_FRAME = 256
 _CASE_SECONDS = 35 * 60
 _INVITATION_SECONDS = 60
@@ -171,6 +201,64 @@ class CropReview:
     def _unpack(cls, data):
         values = _GEO.unpack(data)
         return cls(values[:2], tuple(values[start : start + 4] for start in (2, 6, 10)))
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PrimaryPlan:
+    """Root-reviewed action/crop points and pinned stock provider helpers."""
+
+    conmon_sha256: str
+    crun_sha256: str
+    points: tuple[tuple[int, int], ...]
+
+    _POINTS = (
+        *_PRIMARY_ACTIONS,
+        "primary-seed",
+        "primary-copy",
+        "original-seed",
+        "original-copy",
+    )
+    _WIRE = struct.Struct(f"!32s32s{len(_POINTS) * 2}H")
+
+    def __post_init__(self):
+        _require(
+            _hex(self.conmon_sha256)
+            and _hex(self.crun_sha256)
+            and type(self.points) is tuple
+            and len(self.points) == len(self._POINTS)
+            and all(
+                type(point) is tuple
+                and len(point) == 2
+                and all(type(value) is int and 0 <= value <= 32767 for value in point)
+                for point in self.points
+            ),
+            "studio-operator-primary-plan-unverified",
+        )
+
+    def point(self, step):
+        return self.points[self._POINTS.index(step)]
+
+    def actions(self):
+        """The exact ordered (broker role, screen point) schedule."""
+        return tuple(
+            (role, self.point(step)) for step, role in _PRIMARY_ACTIONS.items()
+        )
+
+    def _pack(self):
+        return self._WIRE.pack(
+            bytes.fromhex(self.conmon_sha256),
+            bytes.fromhex(self.crun_sha256),
+            *(value for point in self.points for value in point),
+        )
+
+    @classmethod
+    def _unpack(cls, data):
+        first, second, *points = cls._WIRE.unpack(data)
+        return cls(
+            first.hex(),
+            second.hex(),
+            tuple(zip(points[::2], points[1::2], strict=True)),
+        )
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -485,7 +573,16 @@ class _Wire:
         # Linux autobinds an unnamed sender if its own SO_PASSCRED is on.
         # Credential reception is enabled only while this end is reading.
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 0)
-        _require(0 < len(body) <= _MAX_FRAME and self.sock.send(body) == len(body))
+        _require(0 < len(body) <= _MAX_FRAME)
+        # Preserve actual sender credentials even if the peer is between
+        # sending a reply and enabling credential reception for its next read.
+        credentials = _CRED.pack(os.getpid(), os.getuid(), os.getgid())
+        _require(
+            self.sock.sendmsg(
+                [body], [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
+            )
+            == len(body)
+        )
 
 
 def _credentials(sock):
@@ -552,7 +649,7 @@ class OperatorCase:
         finally:
             self._loan.close()
 
-    def serve(self, peer, terminal, *, manager_url=None):
+    def serve(self, peer, terminal, *, manager_url=None, primary_plan=None):
         """Serve only the root terminal's ``invitation`` and ``crop`` methods.
 
         The caller supplies the independently pinned exact exercise, retains
@@ -571,6 +668,10 @@ class OperatorCase:
         with self._host, _private_errors():
             scope, deadline = self._scope, self._deadline
             _require(type(peer) is ExercisePeer)
+            paired = scope.slot == "primary-pair"
+            _require(
+                type(primary_plan) is PrimaryPlan if paired else primary_plan is None
+            )
             if manager_url is not None:
                 _manager(manager_url)
             exercise = _Exercise(scope, peer, self._domain, deadline)
@@ -589,6 +690,19 @@ class OperatorCase:
             binding += secrets.token_bytes(32)
             wire.send(_frame(_HELLO, binding))
             _require(receive() == _frame(_BOUND, binding))
+            if paired:
+                wire.send(_frame(_PLAN, binding, primary_plan._pack()))
+                self._prepare(
+                    wire,
+                    receive,
+                    current,
+                    terminal,
+                    binding,
+                    b"",
+                    0,
+                    "blank",
+                    primary_plan,
+                )
             prefix = _frame(_INVITE, binding)
             packet = receive()
             _require(packet.startswith(prefix))
@@ -613,6 +727,37 @@ class OperatorCase:
             current(display_deadline)
             wire.quiet()
             wire.send(_frame(_SHOWN, binding, origin))
+
+            if paired:
+                for index, step in enumerate(_PAIR_STEPS, 1):
+                    if step in _PAIR_CROPS:
+                        if not self._pair_crop(
+                            wire,
+                            receive,
+                            current,
+                            terminal,
+                            binding,
+                            origin,
+                            index,
+                            step,
+                        ):
+                            return False
+                    else:
+                        self._prepare(
+                            wire,
+                            receive,
+                            current,
+                            terminal,
+                            binding,
+                            origin,
+                            index,
+                            step,
+                            primary_plan,
+                        )
+                end = _frame(_LAST, binding, origin)
+                _require(receive() == end and receive() == b"")
+                wire.send(_frame(_RETIRED, binding, origin))
+                return True
 
             prefix = _frame(_CROP, binding, origin)
             wire.send(prefix)
@@ -649,6 +794,49 @@ class OperatorCase:
             _require(receive(review_deadline) == b"")
             wire.send(_frame(_RETIRED, reviewed))
             return True
+
+    def _prepare(
+        self, wire, receive, current, terminal, binding, origin, index, step, plan
+    ):
+        key = origin + bytes([index])
+        _require(receive() == _frame(_PREPARE, binding, key))
+        wire.quiet()
+        until = min(
+            self._deadline, monotonic() + (20 if step == "close-browser" else 60)
+        )
+        point = plan.point(step) if step in _PRIMARY_ACTIONS else None
+        _require(
+            terminal.prepare(self._scope.browser, step, point, deadline=until) is True,
+            "studio-operator-preparation-unverified",
+        )
+        current(until)
+        wire.quiet()
+        wire.send(_frame(_PREPARED, binding, key))
+
+    def _pair_crop(
+        self, wire, receive, current, terminal, binding, origin, index, step
+    ):
+        key = origin + bytes([index])
+        prefix = _frame(_CROP, binding, key)
+        packet = receive()
+        _require(packet.startswith(prefix) and len(packet) == len(prefix) + _GEO.size)
+        proposal = packet[len(prefix) :]
+        review = CropReview._unpack(proposal)
+        wire.quiet()
+        deadline = min(self._deadline, monotonic() + _REVIEW_SECONDS)
+        answer = terminal.crop(
+            self._scope.browser,
+            _PAIR_CROPS[step],
+            review.stage,
+            review.rects,
+            deadline=deadline,
+        )
+        current(deadline)
+        _require(type(answer) is bool)
+        if answer:
+            wire.quiet()
+            wire.send(_frame(_APPROVED, _review_binding(binding, key, proposal)))
+        return answer
 
     def close(self):
         self._owned()
@@ -690,8 +878,11 @@ class ExerciseOperator:
                 _require(supervisor > 1 and supervisor != pid and uid == gid == 0)
                 self._supervisor, self._origin = supervisor, None
                 self._wire = _Wire(sock, peer_pid=supervisor, uid=0, gid=0)
-                self._pidfd = os.pidfd_open(supervisor)
+                (self._pidfd,) = _FD.unpack(
+                    sock.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD, _FD.size)
+                )
                 try:
+                    _require(not os.get_inheritable(self._pidfd))
                     binding = scope._binding()
                     self._current(deadline)
                     self._wire.send(_frame(_READY, binding))
@@ -702,6 +893,16 @@ class ExerciseOperator:
                     )
                     self._binding = hello[len(_MAGIC) + 1 :]
                     self._wire.send(_frame(_BOUND, self._binding))
+                    self._primary_plan = None
+                    self._primary_index = 0
+                    if scope.slot == "primary-pair":
+                        prefix = _frame(_PLAN, self._binding)
+                        packet = self._receive(deadline)
+                        _require(
+                            packet.startswith(prefix)
+                            and len(packet) == len(prefix) + PrimaryPlan._WIRE.size
+                        )
+                        self._primary_plan = PrimaryPlan._unpack(packet[len(prefix) :])
                 except BaseException:
                     os.close(self._pidfd)
                     raise
@@ -727,29 +928,65 @@ class ExerciseOperator:
     def _receive(self, deadline):
         return self._wire.receive(self._pidfd, deadline, self._current)
 
-    def invitation(self, invitation):
+    @property
+    def primary_plan(self):
+        self._current(self._deadline)
+        _require(type(self._primary_plan) is PrimaryPlan)
+        return self._primary_plan
+
+    def _pair_step(self, step, deadline):
+        self._current(deadline)
+        _require(
+            self._primary_plan is not None
+            and deadline <= self._deadline
+            and ("blank", *_PAIR_STEPS)[self._primary_index : self._primary_index + 1]
+            == (step,)
+            and (self._origin is None) == (step == "blank")
+        )
+        return (self._origin or b"") + bytes([self._primary_index])
+
+    def prepare(self, step, *, deadline):
+        """Wait for one exact manual preparation, without sending graphical input."""
+        self._owned()
+        try:
+            with _private_errors():
+                key = self._pair_step(step, deadline)
+                _require(step not in _PAIR_CROPS)
+                self._wire.send(_frame(_PREPARE, self._binding, key))
+                _require(
+                    self._receive(deadline) == _frame(_PREPARED, self._binding, key)
+                )
+                self._primary_index += 1
+        except BaseException:
+            self.close()
+            raise
+
+    def invitation(self, invitation, *, deadline=None):
         """Display exactly one consumed, separately verified foreground link."""
         self._owned()
         try:
             with _private_errors():
                 _require(self._origin is None and type(invitation) is Invitation)
+                _require(self._primary_plan is None or self._primary_index == 1)
+                deadline = self._deadline if deadline is None else deadline
+                _require(monotonic() < deadline <= self._deadline)
                 origin = sha256(invitation.manager_url.encode("ascii")).digest()
-                self._current(self._deadline)
+                self._current(deadline)
                 self._wire.send(
                     _frame(_INVITE, self._binding, invitation.link.encode("ascii"))
                 )
                 _require(
-                    self._receive(self._deadline)
-                    == _frame(_SHOWN, self._binding, origin)
+                    self._receive(deadline) == _frame(_SHOWN, self._binding, origin)
                 )
                 self._origin = origin
         except BaseException:
             self.close()
             raise
 
-    def crop(self, review, *, manager_url, deadline):
+    def crop(self, review, *, manager_url, deadline, step=None):
         """Approve the exact current Original review once, or raise."""
         self._owned()
+        needs_close = True
         try:
             with _private_errors():
                 manager_url = _manager(manager_url)
@@ -761,6 +998,21 @@ class ExerciseOperator:
                     "studio-operator-crop-unverified",
                 )
                 proposal = review._pack()
+                if self._primary_plan is not None:
+                    key = self._pair_step(step, deadline)
+                    _require(step in _PAIR_CROPS)
+                    self._wire.send(_frame(_CROP, self._binding, key) + proposal)
+                    _require(
+                        self._receive(deadline)
+                        == _frame(
+                            _APPROVED, _review_binding(self._binding, key, proposal)
+                        ),
+                        "studio-operator-crop-unverified",
+                    )
+                    self._primary_index += 1
+                    needs_close = False
+                    return
+                _require(step is None)
                 prefix = _frame(_CROP, self._binding, self._origin)
                 _require(self._receive(deadline) == prefix)
                 self._current(deadline)
@@ -779,6 +1031,29 @@ class ExerciseOperator:
                     "studio-operator-crop-unverified",
                 )
                 _require(self._receive(deadline) == b"")
+        finally:
+            if needs_close:
+                self.close()
+
+    def finish_primary(self, *, deadline):
+        """Retire the one-use channel; browser and owner reap are separate."""
+        self._owned()
+        try:
+            with _private_errors():
+                self._current(deadline)
+                _require(
+                    self._primary_plan is not None
+                    and self._origin is not None
+                    and deadline <= self._deadline
+                    and self._primary_index == len(_PAIR_STEPS) + 1
+                )
+                self._wire.send(_frame(_LAST, self._binding, self._origin))
+                self._wire.sock.shutdown(socket.SHUT_WR)
+                _require(
+                    self._receive(deadline)
+                    == _frame(_RETIRED, self._binding, self._origin)
+                    and self._receive(deadline) == b""
+                )
         finally:
             self.close()
 
