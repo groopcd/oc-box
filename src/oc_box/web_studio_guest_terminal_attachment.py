@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import contextmanager
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ import select
 import socket
 import sys
 from time import monotonic
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 if __package__:
     from . import session_terminal
@@ -26,7 +27,76 @@ from importlib import import_module
 sys.exit(import_module(sys.argv[2])._child(sys.argv[3:]))
 """
 _SECRET = re.compile(rb"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
+_GONE = select.POLLERR | select.POLLHUP | select.POLLNVAL
+_MAX_START = 5
 _require = peer._require
+
+
+class _RevocableSocket:
+    """Keep socket IO interruptible by loss of the original local PTY."""
+
+    def __init__(self, stream, deadline):
+        _require(os.isatty(0) and 0 < deadline - monotonic() <= _MAX_START)
+        self._stream, self._deadline = stream, deadline
+        self._poller = select.poll()
+        self._poller.register(0, 0)  # Detect hangup without reading queued input.
+        stream.setblocking(False)
+
+    def _events(self, interest, timeout):
+        self._poller.register(self._stream, interest)
+        events = dict(self._poller.poll(timeout))
+        if events.get(0, 0) & _GONE:
+            raise BrokenPipeError()
+        return events.get(self._stream.fileno(), 0)
+
+    def quiet(self):
+        _require(monotonic() < self._deadline and not self._events(select.POLLIN, 0))
+
+    def activate(self):
+        _require(monotonic() < self._deadline)
+        self._events(0, 0)
+        self._deadline = None
+
+    def _ready(self, interest, deadline):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        events = self._events(interest, ceil(remaining * 1000))
+        if not events or monotonic() >= deadline:
+            raise TimeoutError()
+
+    def fileno(self):
+        return self._stream.fileno()
+
+    def settimeout(self, _):
+        # The HTTP and upgrade readers share one startup deadline. Leave
+        # the socket nonblocking so the PTY can interrupt their waits.
+        pass
+
+    def recv(self, size):
+        deadline = self._deadline or monotonic() + 4
+        while True:
+            self._ready(select.POLLIN, deadline)
+            try:
+                return self._stream.recv(size)
+            except BlockingIOError:
+                continue
+
+    def sendall(self, data):
+        deadline = self._deadline or monotonic() + 4
+        pending = memoryview(data)
+        while pending:
+            self._ready(select.POLLOUT, deadline)
+            try:
+                count = self._stream.send(pending)
+            except BlockingIOError:
+                continue
+            if count <= 0:
+                raise BrokenPipeError()
+            pending = pending[count:]
+
+    def close(self):
+        self._stream.close()
 
 
 @contextmanager
@@ -37,6 +107,7 @@ def prepare_child(channel, attempt, password, *, deadline):
         type(password) is str
         and len(password) == 43
         and _SECRET.fullmatch(secret := password.encode("ascii"))
+        and 0 < deadline - monotonic() <= _MAX_START
     )
     module = Path(__file__).resolve()
     root = module.parent.parent if __package__ else module.parent
@@ -58,6 +129,7 @@ def prepare_child(channel, attempt, password, *, deadline):
                 __name__,
                 str(stream.fileno()),
                 str(reader),
+                str(int(deadline * 1_000_000_000)),
                 terminal.identity.endpoint,
                 terminal.session_id,
                 terminal.directory,
@@ -85,6 +157,7 @@ def _run_on_socket(
     shell_pid,
     project,
     version,
+    deadline,
 ):
     port = peer.startup.named_native_port(address)
     _require(
@@ -113,36 +186,44 @@ def _run_on_socket(
         "\r\nAccept: application/json\r\nAccept-Encoding: identity"
         "\r\nConnection: keep-alive\r\n\r\n"
     ).encode("ascii")
-    poller = select.poll()
-    poller.register(stream, select.POLLIN)
+    stream = _RevocableSocket(stream, deadline)
     upgraded = False
 
     def request(method, path):
-        _require(
-            not upgraded and method == "GET" and path in reads and not poller.poll(0)
-        )
-        deadline = monotonic() + 4
-        stream.settimeout(peer._budget(deadline))
+        _require(not upgraded and method == "GET" and path in reads)
+        stream.quiet()
         stream.sendall(b"GET " + path.encode("ascii") + headers)
         return peer._http_json(stream, deadline, peer._MAX_BODY, keep_alive=True)
 
     def upgrade(path):
         nonlocal upgraded
+        route, mark, query = path.partition("?")
         _require(
-            not upgraded
-            and path.startswith(detail + "/connect?")
-            and not poller.poll(0)
+            not upgraded and route == detail + "/connect" and mark and len(query) <= 256
         )
+        fields = parse_qs(query, strict_parsing=True, max_num_fields=5)
+        _require(
+            fields.keys()
+            == {"cursor", "role", "attachment_id", "takeover", "input_protocol"}
+            and fields["role"] == ["controller"]
+            and fields["attachment_id"] == [attachment]
+            and fields["takeover"] == ["false"]
+            and fields["input_protocol"] == ["1"]
+            and len(fields["cursor"]) == 1
+            and re.fullmatch(r"(?:0|[1-9][0-9]{0,15})", fields["cursor"][0])
+            and session_terminal._native_offset(int(fields["cursor"][0]))
+        )
+        stream.quiet()
         upgraded = True
-        # session_terminal builds this exact PTY's controller URL from the
-        # checked snapshot and mandates takeover=false for a resident client.
-        return session_terminal.WebSocket(
+        websocket = session_terminal.WebSocket(
             urlparse(address),
             path,
             authorization,
             _connected=stream,
-            _deadline=monotonic() + 4,
+            _deadline=deadline,
         )
+        stream.activate()
+        return websocket
 
     return session_terminal.run(
         address,
@@ -161,6 +242,7 @@ def _child(arguments):
         (
             sock,
             key,
+            until,
             address,
             session,
             cwd,
@@ -172,7 +254,12 @@ def _child(arguments):
             version,
         ) = arguments
         sock, key = int(sock), int(key)
-        _require(sock >= 3 and key >= 3 and sock != key)
+        _require(
+            sock >= 3
+            and key >= 3
+            and sock != key
+            and re.fullmatch(r"[1-9][0-9]{0,19}", until)
+        )
         for fd in (sock, key):
             _require(os.get_inheritable(fd))
             os.set_inheritable(fd, False)
@@ -191,6 +278,7 @@ def _child(arguments):
                 int(shell),
                 project,
                 version,
+                int(until) / 1_000_000_000,
             )
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return 1

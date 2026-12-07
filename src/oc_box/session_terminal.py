@@ -1,9 +1,9 @@
-"""Native V2 persistent-session shell client, run only inside the workspace.
+"""Native V2 persistent-session shell client.
 
-Standard-library HTTP/WebSocket transport. Service credentials arrive in the
-client environment only and are cleared before shell creation (which uses the
-server's environment). Ctrl-] detaches without removing the persistent terminal.
-The host launcher may opt into selecting only the session's current running PTY.
+The ordinary in-workspace client receives its service credential in the
+environment and clears it before requesting a shell. Ctrl-] detaches without
+removing the persistent terminal. A protected Studio client can supply a
+private connected transport for one already-created, verified PTY.
 """
 
 import base64
@@ -315,6 +315,25 @@ def _native_offset(value):
     return type(value) is int and 0 <= value <= 2**53 - 1
 
 
+def _terminal_events(stream, accepting_input, *, private):
+    if not private:
+        readers = [stream] + ([sys.stdin] if accepting_input else [])
+        readable, _, _ = select.select(readers, [], [], 0.2)
+        return stream in readable, sys.stdin in readable
+
+    # The inherited descriptor can be above select(2)'s fd limit. Always
+    # observe the client PTY's hangup, even before replay permits input.
+    poller = select.poll()
+    poller.register(stream, select.POLLIN)
+    local_fd = sys.stdin.fileno()
+    poller.register(local_fd, select.POLLIN if accepting_input else 0)
+    events = dict(poller.poll(200))
+    local = events.get(local_fd, 0)
+    if local & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+        raise BrokenPipeError()
+    return bool(events.get(stream.fileno())), bool(local & select.POLLIN)
+
+
 def run(
     address,
     session,
@@ -468,9 +487,20 @@ def run(
         _resident_pty(snapshot.get("info"), expected_pty, session, cwd) != pty_pid
     ):
         raise ValueError("Reviewed persistent terminal changed.")
+    tail = snapshot["info"]["output"]["tail"]
+    checked_checkpoint = None
+    if minted_project is not None:
+        checkpoint = snapshot["checkpoint"]
+        if (
+            not _native_offset(tail)
+            or type(checkpoint) is not str
+            or len(checkpoint) > MAX_FRAME
+        ):
+            raise ValueError("Reviewed terminal snapshot unavailable.")
+        checked_checkpoint = base64.b64decode(checkpoint, validate=True)
     query = urlencode(
         {
-            "cursor": snapshot["info"]["output"]["tail"],
+            "cursor": tail,
             "role": "controller",
             "attachment_id": attachment,
             # A Studio review authorizes one new attachment, not evicting an
@@ -581,7 +611,11 @@ def run(
                                 raise ValueError(
                                     "Reviewed terminal replay unavailable."
                                 )
-                        output(base64.b64decode(snapshot["checkpoint"], validate=True))
+                        output(
+                            checked_checkpoint
+                            if minted_project is not None
+                            else base64.b64decode(snapshot["checkpoint"], validate=True)
+                        )
                     attached = True
                 elif event.get("type") == "controller_changed":
                     controlling = event.get("attachmentID") == attachment
@@ -633,15 +667,18 @@ def run(
             if accepting_input and controlling and resized:
                 websocket.send(struct.pack("!BHH", 0, cols, rows))
                 resized = False
-            readers = [websocket.socket] + ([sys.stdin] if accepting_input else [])
-            readable, _, _ = select.select(readers, [], [], 0.2)
-            if websocket.socket in readable:
+            native_ready, input_ready = _terminal_events(
+                websocket.socket,
+                accepting_input,
+                private=_transport is not None,
+            )
+            if native_ready:
                 chunk = websocket.socket.recv(65536)
                 if not chunk:
                     # EOF does not finish a stock exit event sequence.
                     return 1 if exit_deadline is not None else code
                 websocket.buffer.extend(chunk)
-            if sys.stdin in readable:
+            if input_ready:
                 content = os.read(sys.stdin.fileno(), 4096)
                 if not content or b"\x1d" in content:
                     # Detach, preserving the shell and its state in OpenCode.
