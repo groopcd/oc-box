@@ -29,6 +29,7 @@ _CHAT_CHOICE = stock_window.MarkupStep(
 
 class _ViewButton(Enum):
     ORIGINAL = ("studio-open-stock", "Original OpenCode", "toggle button")
+    CHAT = ("studio-open-chat", "Chat", "toggle button")
     REFRESH = ("studio-refresh-chat", "Refresh transcript", "push button")
 
 
@@ -156,14 +157,18 @@ def _hit(binding, control, target, deadline, *, path=None, enabled):
     return path
 
 
-def _view_hit(binding, control, target, deadline, *, enabled):
+def _view_hit(binding, control, target, deadline, *, enabled, original_url=None):
     category = "x11-studio-view-hit-unverified"
     anchors = binding._anchors
     with binding._pinned_read(deadline=deadline) as read:
         delivery._require(read.bus_id() == anchors.bus_id, category)
         document = anchors.document
         tree = stock_window._TurnTree(read, document)
-        if enabled or control is _ViewButton.REFRESH:
+        if control is _ViewButton.CHAT:
+            path = stock_window._studio_view_path(
+                tree, document, original_url if enabled else None
+            )
+        elif enabled or control is _ViewButton.REFRESH:
             path = stock_window._studio_view_path(tree, document, None)
         else:
             # Opening Original may immediately hide Chat and disable Original.
@@ -192,9 +197,14 @@ def _view_hit(binding, control, target, deadline, *, enabled):
             )
             return node
 
-        if control is _ViewButton.ORIGINAL:
+        if control in (_ViewButton.ORIGINAL, _ViewButton.CHAT):
             path = (document, *tree.path(path[1], (_CHAT_CHOICE,)))
-            button(path[-1], "studio-open-chat", "Chat", "toggle button", enabled=False)
+            other = (
+                _ViewButton.CHAT
+                if control is _ViewButton.ORIGINAL
+                else _ViewButton.ORIGINAL
+            )
+            button(path[-1], *other.value, enabled=False)
         hit = button(path[-1], *control.value, enabled=enabled)
         delivery._require(
             read.at_point(document, (target.root_x, target.root_y)) == hit, category
@@ -343,12 +353,49 @@ def click_chat_refresh_transcript(
     )
 
 
+def click_chat_from_original(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Return to Chat only from the same original root, with stock XI2 routing."""
+    original = (
+        stock_window._original_session_url(tab._url, native_origin, root)
+        if type(tab) is stock_window._ExistingTab
+        else None
+    )
+    delivery._require(
+        original is not None and xi2_devices is not None,
+        "x11-studio-view-tab-unverified",
+    )
+    return _click_view(
+        browser,
+        tab,
+        _ViewButton.CHAT,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+        original_url=original,
+    )
+
+
 def _click_view(
-    browser, tab, control, *, session, window, point, deadline, xi2_devices
+    browser,
+    tab,
+    control,
+    *,
+    session,
+    window,
+    point,
+    deadline,
+    xi2_devices,
+    original_url=None,
 ):
     delivery._require(
         type(control) is _ViewButton
         and type(tab) is stock_window._ExistingTab
+        and type(browser) is stock_browser.StockBrowser
+        and browser._binding is tab
         and tab._armed
         and tab._spent
         and tab._child is not None
@@ -368,6 +415,7 @@ def _click_view(
             point=point,
             deadline=deadline,
             xi2_devices=xi2_devices,
+            original_url=original_url,
         ) as (dispatch, target):
             if xi2_devices is not None:
                 return _route_click(dispatch, target)
@@ -394,13 +442,23 @@ def _click_view(
 
 @contextmanager
 def _arm_button(
-    browser, binding, control, *, session, window, point, deadline, xi2_devices=None
+    browser,
+    binding,
+    control,
+    *,
+    session,
+    window,
+    point,
+    deadline,
+    xi2_devices=None,
+    original_url=None,
 ):
     now = monotonic()
     delivery._require(
         type(browser) is stock_browser.StockBrowser
         and type(binding) is stock_window._WindowBinding
         and type(control) in (stock_window.SendControl, _ViewButton, _OriginalSend)
+        and ((control is _ViewButton.CHAT) == (type(original_url) is str))
         and browser._binding
         and browser._navigation_started
         and browser not in _ACTIVE
@@ -500,7 +558,14 @@ def _arm_button(
                     )
                     path = control.check(point, bound, enabled=enabled)
                 else:
-                    path = _view_hit(binding, control, target, bound, enabled=enabled)
+                    path = _view_hit(
+                        binding,
+                        control,
+                        target,
+                        bound,
+                        enabled=enabled,
+                        original_url=original_url,
+                    )
                 delivery._require(
                     expected is None or (rect, path) == expected,
                     "x11-xtest-target-changed",

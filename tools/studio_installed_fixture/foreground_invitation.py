@@ -1,8 +1,8 @@
-"""Read one original foreground invitation from the private launcher PTY."""
+"""Review one synthetic foreground and read its private invitation."""
 
 import base64
 from dataclasses import dataclass
-import errno
+import fcntl
 import os
 import re
 import select
@@ -22,6 +22,9 @@ _URL = re.compile(
     rb"#([A-Za-z0-9_-]{43})\r\n"
 )
 _LIMIT = 8192
+_TIOCGPTPEER = 0x5441
+_SEND_REVIEW = b"Review Send access on this Studio launch only.\r\n"
+_TERMINAL_REVIEW = b"Studio Terminal review for this launch only.\r\n"
 
 
 class InvitationRefused(ValueError):
@@ -124,6 +127,149 @@ def _bind_native_origin(invitation, child, deadline):
     invitation.native_origin = f"http://native.{manager[1]}.localhost:{native_port}"
 
 
+def _read(master, child, *, deadline, match):
+    terminal = _identity(master)
+    _require(not os.get_blocking(master))
+    poller = select.poll()
+    poller.register(master, select.POLLIN)
+    poller.register(child._pidfd, select.POLLIN)
+    body = bytearray()
+    try:
+        while monotonic() < deadline:
+            child._live()
+            _require(_identity(master) == terminal)
+            events = poller.poll(max(1, int((deadline - monotonic()) * 1000)))
+            if not events:
+                continue
+            _require(events == [(master, select.POLLIN)] and monotonic() < deadline)
+            try:
+                data = os.read(master, min(4096, _LIMIT + 1 - len(body)))
+            except BlockingIOError:
+                continue
+            _require(data)
+            body.extend(data)
+            _require(len(body) <= _LIMIT)
+            if (value := match(body)) is not None:
+                child._live()
+                _require(_identity(master) == terminal and monotonic() < deadline)
+                _require(not poller.poll(0))
+                return value
+    finally:
+        body.clear()
+    raise InvitationRefused()
+
+
+def _binding(master, child):
+    """Require the original child's controlling PTY before writing approval."""
+    child._live()
+    pid = child._pid
+    _require(os.getsid(pid) == os.getpgid(pid) == os.tcgetpgrp(master) == pid)
+    fd = fcntl.ioctl(master, _TIOCGPTPEER, os.O_RDONLY | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        slave = _identity(fd)
+        for stdio in (0, 1, 2):
+            info = os.stat(f"/proc/{pid}/fd/{stdio}")
+            _require((info.st_dev, info.st_ino, info.st_rdev) == slave)
+        child._live()
+        return slave
+    finally:
+        os.close(fd)
+
+
+def _unique_prompt(body, marker, prompt):
+    start = body.find(marker)
+    if start < 0:
+        return None
+    _require(start == 0 or body[start - 2 : start] == b"\r\n")
+    candidate = body[start:]
+    if candidate == prompt:
+        return True
+    _require(prompt.startswith(candidate))  # No different scope or surplus output.
+    return None
+
+
+def review_owner(
+    master,
+    child,
+    *,
+    workspace,
+    project,
+    root,
+    provider,
+    model,
+    create_terminal,
+    deadline,
+):
+    """Answer only the two exact synthetic host reviews, on the original PTY."""
+    _require(
+        type(master) is int
+        and master >= 3
+        and type(child) is HeldSendChild
+        and type(workspace) is str
+        and re.fullmatch(r"[a-f0-9]{32}", workspace)
+        and type(project) is str
+        and project.startswith("/")
+        and len(project) <= 4096
+        and "\0" not in project
+        and type(root) is str
+        and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", root)
+        and type(provider) is str
+        and provider == "fixture"
+        and type(model) is str
+        and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", model)
+        and type(create_terminal) is bool
+        and type(deadline) in (float, int)
+        and 0 < deadline - monotonic() <= 600
+    )
+    child._owned()
+    _require(not getattr(child, "_studio_review_spent", False))
+    child._studio_review_spent = True
+    scope = f"Workspace: {workspace}\r\nProject: {project!a}\r\n".encode("ascii")
+    send_prompt = (
+        _SEND_REVIEW
+        + scope
+        + f"Native root: {root}\r\n".encode("ascii")
+        + b"Use the provider and default-variant model already selected in this workspace.\r\n"
+        + b"Enter only IDs, never a key or configuration. Enter alone declines.\r\n"
+        + b"Type SEND <root> <provider-id> <model-id>: "
+    )
+    terminal_prompt = (
+        _TERMINAL_REVIEW
+        + scope
+        + f"Root session: {root}\r\n".encode("ascii")
+        + b"Enter alone declines this attempt.\r\n"
+        + b"Type CREATE TERMINAL to record approval for this one attempt: "
+    )
+    try:
+        slave = None
+        for marker, prompt, answer in (
+            (
+                _SEND_REVIEW,
+                send_prompt,
+                f"SEND {root} {provider} {model}\n".encode("ascii"),
+            ),
+            (
+                _TERMINAL_REVIEW,
+                terminal_prompt,
+                b"CREATE TERMINAL\n" if create_terminal else b"\n",
+            ),
+        ):
+            _read(
+                master,
+                child,
+                deadline=deadline,
+                match=lambda body: _unique_prompt(body, marker, prompt),
+            )
+            current = _binding(master, child)
+            if slave is None:
+                slave = current
+            _require(current == slave and monotonic() < deadline)
+            _require(os.write(master, answer) == len(answer))
+            _require(_binding(master, child) == slave and monotonic() < deadline)
+    except Exception:
+        raise InvitationRefused() from None
+
+
 def take(master, child, *, deadline):
     """Read the live exact child's invitation. The caller owns the PTY and wait."""
     _require(
@@ -136,37 +282,15 @@ def take(master, child, *, deadline):
     child._owned()
     _require(not getattr(child, "_studio_invitation_spent", False))
     child._studio_invitation_spent = True
-    body = bytearray()
     try:
         child._live()
         terminal = _identity(master)
-        _require(not os.get_blocking(master))
+        invitation = _read(master, child, deadline=deadline, match=_parse)
+        _bind_native_origin(invitation, child, deadline)
+        _require(_identity(master) == terminal and monotonic() < deadline)
         poller = select.poll()
         poller.register(master, select.POLLIN)
-        poller.register(child._pidfd, select.POLLIN)
-        while monotonic() < deadline:
-            child._live()
-            _require(_identity(master) == terminal)
-            events = poller.poll(max(1, int((deadline - monotonic()) * 1000)))
-            if not events:
-                continue
-            _require(events == [(master, select.POLLIN)] and monotonic() < deadline)
-            try:
-                data = os.read(master, min(4096, _LIMIT + 1 - len(body)))
-            except OSError as error:
-                if error.errno == errno.EAGAIN:
-                    continue
-                raise
-            _require(data)
-            body.extend(data)
-            if (invitation := _parse(body)) is not None:
-                _bind_native_origin(invitation, child, deadline)
-                child._live()
-                _require(_identity(master) == terminal and monotonic() < deadline)
-                _require(not poller.poll(0))
-                return invitation
+        _require(not poller.poll(0))
+        return invitation
     except Exception:
         raise InvitationRefused() from None
-    finally:
-        body.clear()
-    raise InvitationRefused()
