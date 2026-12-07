@@ -7,6 +7,7 @@ import fcntl
 from hashlib import sha256
 import os
 from pathlib import Path
+import resource
 import select
 import shutil
 import socket
@@ -27,27 +28,41 @@ from oc_box import web_studio_guest_prepared_profile as prepared
 
 _THIS = str(Path(__file__).resolve())
 _ENV = {"PATH": os.defpath, "PYTHONPATH": str(Path(view.__file__).parents[1])}
-_TARGETS = ("usr/bin/bash", "usr/lib", "usr/lib64", "etc")
+_TARGETS = (
+    "usr/bin/bash",
+    "usr/lib/x86_64-linux-gnu",
+    "usr/lib64",
+    "etc/ld.so.cache",
+    "etc/inputrc",
+)
 _STORE = ".local/share/opencode"
 _DB = _STORE + "/oc-box-v2.db"
 
 
 @contextmanager
-def _stage(contents, profile, *, stock):
+def _stage(contents, profile, *, stock, shared=False):
     with ExitStack() as stack:
+        inventory = first_exec._REVIEWED
+        sources_type, pin = first_exec.BashELFFds, first_exec.pin_bash_elfs
+        if shared:
+            inventory += first_exec._SHARED_LIBRARIES + first_exec._SHARED_PROGRAMS
+            sources_type, pin = first_exec.SharedELFFds, first_exec.pin_shared_elfs
         if not stock:
+            assert not shared
             inventory = tuple(
                 (len(raw), mode, sha256(raw).hexdigest())
-                for raw, (_, mode, _) in zip(
-                    contents, first_exec._REVIEWED, strict=True
-                )
+                for raw, (_, mode, _) in zip(contents, inventory, strict=True)
             )
             stack.enter_context(patch.object(first_exec, "_REVIEWED", inventory))
         descriptors = []
-        for raw, (_, mode, _) in zip(contents, first_exec._REVIEWED, strict=True):
+        for raw, (_, mode, _) in zip(contents, inventory, strict=True):
             writer = private_memory.create("studio-test-elf", allow_sealing=True)
             try:
-                assert os.write(writer, raw) == len(raw)
+                pending = memoryview(raw)
+                while pending:
+                    sent = os.write(writer, pending)
+                    assert sent > 0
+                    pending = pending[sent:]
                 os.fchmod(writer, mode)
                 private_memory.seal(writer)
                 fd = os.open(f"/proc/self/fd/{writer}", os.O_RDONLY | os.O_CLOEXEC)
@@ -56,9 +71,7 @@ def _stage(contents, profile, *, stock):
             finally:
                 os.close(writer)
         pinned = stack.enter_context(
-            first_exec.pin_bash_elfs(
-                first_exec.BashELFFds(*descriptors), deadline=monotonic() + 10
-            )
+            pin(sources_type(*descriptors), deadline=monotonic() + 10)
         )
         staged = stack.enter_context(
             view.stage_shell_view(pinned, profile, deadline=monotonic() + 10)
@@ -199,14 +212,126 @@ def _shell(root, staged):
             os.close(master)
 
 
-def _root_view(call, guest, contents, *, stock):
+def _shared_loads(root, staged):
+    # The stock-artifact mode runs only in a disposable PID/net namespace.
+    # Stock code gets the synthetic chroot, a clean env, stdio and no caps.
+    assert os.getpid() == 1 and socket.if_nameindex() == [(1, "lo")]
+    assert all(not (root / name).exists() for name in ("proc", "sys", "dev"))
+    (root / "programs").mkdir()
+    library = "/lib/x86_64-linux-gnu/"
+    native = (
+        "libc.so.6",
+        "ld-linux-x86-64.so.2",
+        "libpthread.so.0",
+        "libdl.so.2",
+        "libm.so.6",
+    )
+    daemon = native[:-1] + ("librt.so.1", "libutil.so.1")
+
+    sources = staged._sources.recheck(deadline=monotonic() + 10)
+    with ExitStack() as pins:
+        target = view._open(pins, root, view._PATH_DIR)
+        view._copy_elf(
+            target,
+            "programs/native",
+            sources.native,
+            first_exec._SHARED_PROGRAMS[0],
+            monotonic() + 10,
+        )
+    daemon_path = "/" + view._DAEMON
+    daemon_file = root / view._DAEMON
+    assert daemon_file.read_bytes() == os.pread(
+        sources.daemon, daemon_file.stat().st_size, 0
+    )
+    assert os.statvfs(daemon_file).f_flag & os.ST_RDONLY
+
+    def confine():
+        os.chroot(root)
+        os.chdir("/project")
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        libc = ctypes.CDLL(None, use_errno=True)
+        assert libc.prctl(38, 1, 0, 0, 0) == 0
+        for bit in range(64):
+            bound = libc.prctl(23, bit, 0, 0, 0)
+            if bound == 1:
+                assert libc.prctl(24, bit, 0, 0, 0) == 0
+            else:
+                assert bound == 0 or ctypes.get_errno() == errno.EINVAL
+        header = (ctypes.c_uint32 * 2)(0x20080522, 0)
+        caps = (ctypes.c_uint32 * 6)()
+        assert libc.capset(ctypes.byref(header), ctypes.byref(caps)) == 0
+
+    def run(*argv):
+        result = subprocess.run(
+            argv,
+            preexec_fn=confine,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            env={},
+            timeout=7,
+        )
+        assert result.returncode == 0 and not result.stderr, (
+            argv,
+            result.returncode,
+            result.stderr[:500],
+        )
+        assert len(result.stdout) <= 4096
+        return result.stdout
+
+    for binary, expected in (
+        ("/usr/bin/bash", ("libc.so.6", "ld-linux-x86-64.so.2", "libtinfo.so.6")),
+        ("/programs/native", native),
+        (daemon_path, daemon),
+    ):
+        output = run("/lib64/ld-linux-x86-64.so.2", "--list", binary).decode("ascii")
+        paths = {}
+        for line in output.splitlines():
+            name, sep, path = line.strip().partition(" => ")
+            if sep:
+                paths[name] = path.split()[0]
+            elif name.startswith("/lib64/ld-linux-x86-64.so.2 "):
+                paths["ld-linux-x86-64.so.2"] = name.split()[0]
+            else:
+                assert name.startswith("linux-vdso.so.1 "), name
+        assert set(paths) == set(expected), paths
+        for name, path in paths.items():
+            allowed = (library + name, "/usr" + library + name)
+            if name == "ld-linux-x86-64.so.2":
+                allowed += ("/lib64/ld-linux-x86-64.so.2",)
+            assert path in allowed, path
+    # The loader's --list is the native check here. Bun's actual startup
+    # aborted in this minimal root, which has no usable private procfs.
+    assert run("/usr/bin/bash", "--version").startswith(b"GNU bash, version 5.2.15")
+    assert run(daemon_path, "--version").startswith(b"opencode-pty ")
+
+
+def _root_view(call, guest, contents, *, stock, shared=False):
     project, home = guest / "project", guest / "home"
     os.chdir(project)
-    with prepared.pin(
-        str(project), str(home), guest=True, deadline=monotonic() + 10
-    ) as profile:
-        with _stage(contents, profile, stock=stock) as staged, ExitStack() as placed:
-            with staged.clone_mounts(deadline=monotonic() + 10) as sources:
+    open_view = view._open
+
+    def selected_root(resources, name, flags, directory=None):
+        # The disposable coordinator keeps procfs available outside the
+        # chroot. Stage only from the synthetic root which will be used
+        # inside it; other descriptor reads use the real implementation.
+        if name == "/" and directory is None:
+            name = guest
+        return open_view(resources, name, flags, directory)
+
+    with (
+        patch.object(view, "_open", selected_root),
+        prepared.pin(
+            str(project), str(home), guest=True, deadline=monotonic() + 10
+        ) as profile,
+    ):
+        etc = (guest / "etc").stat()
+        with (
+            _stage(contents, profile, stock=stock, shared=shared) as staged,
+        ):
+            with (
+                ExitStack() as placed,
+                staged.clone_mounts(deadline=monotonic() + 10) as sources,
+            ):
                 for relative, source in zip(_TARGETS, sources, strict=True):
                     target = guest / relative
                     _mount_clone(call, source, target)
@@ -214,11 +339,32 @@ def _root_view(call, guest, contents, *, stock):
                     assert os.statvfs(target).f_flag & os.ST_RDONLY
                     assert not os.get_inheritable(source)
                 profile.check(monotonic() + 5)
-                for relative, expected in zip(view._ELF, contents, strict=True):
+                paths = view._SHARED_ELF if shared else view._ELF
+                for relative, expected in zip(
+                    paths, contents[: len(paths)], strict=True
+                ):
                     assert (guest / relative).read_bytes() == expected
                 assert not (guest / "etc/ld.so.preload").exists()
-                assert not (guest / "etc/ld.so.cache").exists()
-                assert not (guest / "usr/lib/libtinfo.so.6").exists()
+                assert (guest / "etc/ld.so.cache").read_bytes() == b""
+                assert os.statvfs(guest / "etc/ld.so.cache").f_flag & os.ST_NOEXEC
+                assert os.path.samestat(etc, (guest / "etc").stat())
+                assert (guest / "etc/original").read_bytes() == b"unchanged"
+                assert (guest / "usr/lib/original").read_bytes() == b"unchanged"
+                assert (guest / "etc/inputrc").read_bytes() == b""
+                assert os.statvfs(guest / "etc/inputrc").f_flag & os.ST_NOEXEC
+                for name in ("ld.so.preload", "opencode"):
+                    canary = guest / "etc" / name
+                    canary.symlink_to("missing")
+                    with ExitStack() as pins:
+                        target = view._open(pins, guest / "etc", view._PATH_DIR)
+                        try:
+                            staged._check_config(target)
+                        except (OSError, view.ShellViewError):
+                            pass
+                        else:
+                            raise AssertionError("original policy was masked")
+                        finally:
+                            canary.unlink()
                 try:
                     writer = os.open(guest / view._ELF[0], os.O_WRONLY)
                 except OSError as error:
@@ -232,8 +378,21 @@ def _root_view(call, guest, contents, *, stock):
                     assert live.execute("SELECT root FROM retained").fetchall() == [
                         ("ses_fixture",)
                     ]
-                if stock:
+                if shared:
+                    _shared_loads(guest, staged)
+                elif stock:
                     _shell(guest, staged)
+            with ExitStack() as changed:
+                beneath_library = guest / view._LIB / "foreign"
+                beneath_library.mkdir()
+                _mount_original(call, beneath_library, beneath_library)
+                changed.callback(_unmount, beneath_library)
+                try:
+                    staged._original_mounts(monotonic() + 5)
+                except view.ShellViewError:
+                    pass
+                else:
+                    raise AssertionError("would have hidden an original library mount")
             # An alias of the same directory on another mount is not the
             # adopted home, even though it has identical data and inode.
             with ExitStack() as changed:
@@ -250,6 +409,7 @@ def _root_view(call, guest, contents, *, stock):
 
 
 def _placement(root, artifacts):
+    shared = len(artifacts) == len(first_exec.SharedELFFds._fields)
     contents = (
         tuple(Path(path).read_bytes() for path in artifacts)
         if artifacts
@@ -260,7 +420,7 @@ def _placement(root, artifacts):
     backing = root / "backing"
     for path in (
         guest / "usr/bin",
-        guest / "usr/lib",
+        guest / "usr/lib/x86_64-linux-gnu",
         guest / "usr/lib64",
         guest / "etc",
         guest / "project",
@@ -272,9 +432,14 @@ def _placement(root, artifacts):
     (guest / "lib").symlink_to("usr/lib")
     (guest / "lib64").symlink_to("usr/lib64")
     (guest / "usr/bin/bash").write_bytes(b"original-bash")
-    (guest / "etc/ld.so.preload").write_bytes(b"/unapproved.so\n")
+    (guest / "usr/bin/bash").chmod(0o755)
     (guest / "etc/ld.so.cache").write_bytes(b"unapproved-cache")
-    (guest / "usr/lib/libtinfo.so.6").write_bytes(b"unapproved-library")
+    (guest / "etc/inputrc").write_bytes(b"original-inputrc")
+    (guest / "etc/original").write_bytes(b"unchanged")
+    (guest / "usr/lib/original").write_bytes(b"unchanged")
+    (guest / "usr/lib/x86_64-linux-gnu/libtinfo.so.6").write_bytes(
+        b"unapproved-library"
+    )
     for name in (".config/opencode", _STORE, ".local/state", ".cache"):
         (backing / "home" / name).mkdir(parents=True)
     (backing / "home/.config/opencode/oc-box-profile.json").write_text("{}")
@@ -293,16 +458,19 @@ def _placement(root, artifacts):
         root_stamp = guest.stat()
         previous = os.open(".", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
-            _root_view(call, guest, contents, stock=bool(artifacts))
+            _root_view(call, guest, contents, stock=bool(artifacts), shared=shared)
         finally:
             os.fchdir(previous)
             os.close(previous)
         assert os.path.samestat(guest.stat(), root_stamp)
         assert stored.read_bytes() == before
         assert (guest / "usr/bin/bash").read_bytes() == b"original-bash"
-        assert (guest / "etc/ld.so.preload").read_bytes() == b"/unapproved.so\n"
+        assert not (guest / "etc/ld.so.preload").exists()
         assert (guest / "etc/ld.so.cache").read_bytes() == b"unapproved-cache"
-        assert (guest / "usr/lib/libtinfo.so.6").read_bytes() == b"unapproved-library"
+        assert (guest / "etc/inputrc").read_bytes() == b"original-inputrc"
+        assert (
+            guest / "usr/lib/x86_64-linux-gnu/libtinfo.so.6"
+        ).read_bytes() == b"unapproved-library"
 
 
 class StudioShellViewTests(unittest.TestCase):

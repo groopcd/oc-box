@@ -1,4 +1,4 @@
-"""Unserved, descriptor-only staging for the original Studio Terminal shell."""
+"""Unserved descriptor-only staging of the original Terminal loader view."""
 
 from contextlib import contextmanager, ExitStack
 import ctypes
@@ -30,6 +30,7 @@ _FSCONFIG_SET_STRING, _FSCONFIG_CMD_CREATE = 1, 6
 _AT_EMPTY_PATH = 0x1000
 _OPEN_TREE_CLONE = 1
 _RDONLY, _NOSUID, _NODEV = 1, 2, 4
+_NOEXEC = 8
 _CLOSE_RANGE_FLAGS = (1 << 1) | (1 << 2)  # UNSHARE | CLOEXEC
 _UINT_MAX = ctypes.c_uint(-1)
 _PATH_DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -44,8 +45,22 @@ _ELF = (
     _LIB + "libtinfo.so.6.4",
     _LIB + "libc.so.6",
 )
+_SHARED_ELF = _ELF + tuple(
+    _LIB + name
+    for name in (
+        "libpthread.so.0",
+        "libdl.so.2",
+        "libm.so.6",
+        "librt.so.1",
+        "libutil.so.1",
+    )
+)
+_DAEMON = _LIB + "oc-box-opencode-pty"
 _DIRS = ("etc", "usr", "usr/bin", "usr/lib", _LIB.rstrip("/"), "usr/lib64")
-_MOUNT_PATHS = ("usr/bin/bash", "usr/lib", "usr/lib64", "etc")
+_CACHE = "etc/ld.so.cache"
+_INPUTRC = "etc/inputrc"
+_CONFIG_FILES = (_CACHE, _INPUTRC)
+_MOUNT_PATHS = ("usr/bin/bash", _LIB.rstrip("/"), "usr/lib64", *_CONFIG_FILES)
 _LINKS = {
     _LIB + "libtinfo.so.6": "libtinfo.so.6.4",
     "usr/lib64/ld-linux-x86-64.so.2": "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
@@ -60,12 +75,13 @@ class ShellViewError(ValueError):
 
 
 class ShellMounts(NamedTuple):
-    """Detached sources for /usr/bin/bash, /usr/lib, /usr/lib64 and /etc."""
+    """Detached sources for Bash, loader trees, cache and empty Readline file."""
 
     bash: int
     lib: int
     lib64: int
-    etc: int
+    cache: int
+    inputrc: int
 
 
 def _require(ok):
@@ -101,9 +117,10 @@ def _open(resources, name, flags, directory=None):
     return fd
 
 
-def _readonly(fd):
+def _readonly(fd, *, executable=True):
     flags = os.fstatvfs(fd).f_flag
-    _require(flags & (_RO_FLAGS | os.ST_NOEXEC) == _RO_FLAGS)
+    expected = _RO_FLAGS if executable else _RO_FLAGS | os.ST_NOEXEC
+    _require(flags & (_RO_FLAGS | os.ST_NOEXEC) == expected)
     _require(not os.get_inheritable(fd))
 
 
@@ -149,15 +166,21 @@ def _copy_elf(root, path, source, reviewed, deadline):
         os.close(fd)
 
 
+class _PlacedSharedELFs(NamedTuple):
+    native: int
+    daemon_path: str
+
+
 class _ShellView:
     def __init__(self, resources, sources, profile, deadline):
         _budget(deadline)
         _require(
-            type(sources) is first_exec._PinnedBashELFs
+            type(sources) in (first_exec._PinnedBashELFs, first_exec._PinnedSharedELFs)
             and type(profile) is prepared._Pins
             and profile._guest is True
         )
         self._profile = profile
+        self._sources = sources
         self._call = _kernel()
         self._owner = os.getpid(), current_thread()
         self._namespaces = tuple(
@@ -166,25 +189,41 @@ class _ShellView:
         )
         self._root = _open(resources, "/", _PATH_DIR)
         self._root_mount = prepared._mount(self._root)
+        config_flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        self._etc = _open(resources, "etc", config_flags, self._root)
+        self._system_config = self._check_config(self._etc)
         self._live = True
         self._check_scope(deadline)
+        self._original_targets = self._read_targets(deadline)
+        self._original_mounts(deadline)
         self._view = view = _detach_tmpfs(resources, self._call)
         for path in _DIRS:
             os.mkdir(path, 0o700, dir_fd=view)
+        paths = _SHARED_ELF if type(sources) is first_exec._PinnedSharedELFs else _ELF
+        members = len(paths)
+        fds = sources.recheck(deadline=deadline)
         for target, fd, reviewed in zip(
-            _ELF, sources.recheck(deadline=deadline), first_exec._REVIEWED, strict=True
+            paths, fds[:members], sources._inventory[:members], strict=True
         ):
             _copy_elf(view, target, fd, reviewed, deadline)
+        if type(sources) is first_exec._PinnedSharedELFs:
+            # Keep the server in its large sealed descriptor, and put the
+            # daemon in the same small readonly mount as its dependencies.
+            _copy_elf(view, _DAEMON, fds.daemon, sources._inventory[-1], deadline)
         for name, target in _LINKS.items():
             os.symlink(target, name, dir_fd=view)
-        os.close(
-            os.open(
-                "etc/inputrc",
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o400,
-                dir_fd=view,
+        # An empty cache is ignored by this audited loader; the sealed
+        # architecture directory supplies every initial DT_NEEDED name.
+        # Only the selected cache and Readline files are replaced.
+        for path in _CONFIG_FILES:
+            os.close(
+                os.open(
+                    path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o400,
+                    dir_fd=view,
+                )
             )
-        )
         # There are no writes outstanding, no pathname mounts, and no source
         # file aliases: these bytes were copied from the original sealed FDs.
         attrs = (ctypes.c_uint64 * 4)(_RDONLY | _NOSUID | _NODEV, 0, 0, 0)
@@ -200,6 +239,84 @@ class _ShellView:
         self._check_scope(deadline)
         sources.recheck(deadline=deadline)
 
+    def _read_targets(self, deadline):
+        stamps = []
+        with ExitStack() as pins:
+            for path in _MOUNT_PATHS:
+                _budget(deadline)
+                # A stock target must exist in the original root filesystem.
+                # Do not create a mountpoint or hide a separately mounted
+                # path, and never make an original noexec path executable.
+                target = authority.linux._keep(
+                    pins,
+                    authority.linux._openat2(
+                        self._root, os.fsencode(path), os.O_PATH | os.O_NOFOLLOW
+                    ),
+                )
+                info = os.fstat(target)
+                flags = os.fstatvfs(target).f_flag
+                file = path in (*_CONFIG_FILES, "usr/bin/bash")
+                _require(
+                    (stat.S_ISREG(info.st_mode) if file else stat.S_ISDIR(info.st_mode))
+                    and info.st_uid == 0
+                    and not info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
+                    and (path in _CONFIG_FILES or not flags & os.ST_NOEXEC)
+                    and prepared._mount(target) == self._root_mount
+                    and (path != "usr/bin/bash" or info.st_mode & stat.S_IXUSR)
+                )
+                stamps.append(
+                    (info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns, flags)
+                )
+        return tuple(stamps)
+
+    def _original_mounts(self, deadline):
+        _budget(deadline)
+        with ExitStack() as pins:
+            task = _open(
+                pins, "/proc/thread-self", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
+            )
+            _require(authority.linux._procfs(task))
+            mounts = authority._mount_table(task)
+            prefix = os.fsencode(os.readlink(f"/proc/self/fd/{self._root}"))
+            _require(prefix.startswith(b"/") and not prefix.endswith(b" (deleted)"))
+            for path in _MOUNT_PATHS:
+                target = prefix.rstrip(b"/") + b"/" + os.fsencode(path)
+                _require(
+                    not any(
+                        name == target or name.startswith(target + b"/")
+                        for name in mounts
+                    )
+                )
+
+    def _check_config(self, etc):
+        info = os.fstat(etc)
+        _require(
+            info.st_uid in (0, os.geteuid())
+            and not info.st_mode & 0o022
+            and prepared._mount(etc) == self._root_mount
+        )
+        try:
+            os.stat("ld.so.preload", dir_fd=etc, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ShellViewError()  # Never hide an original preload decision.
+        with ExitStack() as pins:
+            flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            try:
+                config = _open(pins, "opencode", flags, etc)
+            except FileNotFoundError:
+                return None
+            info = os.fstat(config)
+            _require(
+                info.st_uid == 0
+                and not info.st_mode & 0o022
+                and prepared._mount(config) == self._root_mount
+            )
+            with os.scandir(config) as rows:
+                _require(next(rows, None) is None)
+            return info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns
+
     def _check_scope(self, deadline):
         _budget(deadline)
         _require(self._live and self._owner == (os.getpid(), current_thread()))
@@ -210,6 +327,9 @@ class _ShellView:
         with ExitStack() as current:
             root = _open(current, "/", _PATH_DIR)
             cwd = _open(current, ".", _PATH_DIR)
+            etc = _open(
+                current, "etc", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, root
+            )
             _require(
                 os.path.samestat(os.fstat(self._root), os.fstat(root))
                 and prepared._mount(self._root)
@@ -217,6 +337,8 @@ class _ShellView:
                 == self._root_mount
                 and os.path.samestat(os.fstat(self._profile.cwd), os.fstat(cwd))
                 and prepared._mount(cwd) == self._profile._mounts[0]
+                and os.path.samestat(os.fstat(self._etc), os.fstat(etc))
+                and self._check_config(etc) == self._system_config
             )
         self._profile.check_roots(deadline)
 
@@ -231,6 +353,8 @@ class _ShellView:
         with ExitStack() as clones:
             try:
                 self._check_scope(deadline)
+                _require(self._read_targets(deadline) == self._original_targets)
+                self._original_mounts(deadline)
                 _readonly(self._view)
                 fds = []
                 for path in _MOUNT_PATHS:
@@ -242,7 +366,18 @@ class _ShellView:
                         _OPEN_TREE_CLONE | os.O_CLOEXEC,
                     )
                     clones.callback(os.close, fd)
-                    _readonly(fd)
+                    executable = path not in _CONFIG_FILES
+                    if not executable:
+                        attrs = (ctypes.c_uint64 * 4)(_NOEXEC, 0, 0, 0)
+                        self._call(
+                            _MOUNT_SETATTR,
+                            fd,
+                            b"",
+                            _AT_EMPTY_PATH,
+                            ctypes.byref(attrs),
+                            ctypes.sizeof(attrs),
+                        )
+                    _readonly(fd, executable=executable)
                     _require(
                         os.path.samestat(
                             os.fstat(fd),
@@ -269,8 +404,8 @@ class _ShellView:
                     _budget(deadline)
                     target = b"/" + os.fsencode(path)
                     mount, parent, _ = authority.linux._exact_mount(mounts, target)
-                    # The reviewed views replace only these four immediate
-                    # targets on the original root. An overmount within the
+                    # The reviewed views replace only these targets
+                    # on the original root. An overmount within the
                     # ELF/loader/Readline tree defeats that closure.
                     _require(
                         parent == self._root_mount
@@ -292,12 +427,24 @@ class _ShellView:
                             os.stat(path, dir_fd=self._view, follow_symlinks=False),
                         )
                     )
-                    _readonly(selected)
+                    _readonly(selected, executable=path not in _CONFIG_FILES)
             self._check_scope(deadline)
         except (OSError, ValueError, OverflowError):
             self._live = False
             raise ShellViewError() from None
         return self
+
+    def shared_executables(self, *, deadline):
+        """Return the sealed server and immutable daemon selection.
+
+        The scalar path alone gives no launch authority. A future issuer
+        must also enforce the same-root lookup, checked environment and
+        stock OPENCODE_PTY_BIN selection; no environment is set here.
+        """
+        _require(type(self._sources) is first_exec._PinnedSharedELFs)
+        self.check_placed(deadline=deadline)
+        sources = self._sources.recheck(deadline=deadline)
+        return _PlacedSharedELFs(sources.native, "/" + _DAEMON)
 
 
 @contextmanager

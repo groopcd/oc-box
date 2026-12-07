@@ -1,8 +1,9 @@
 """ELF byte custody for the original owner's Terminal.
 
-The inventory is the reviewed Bash ELF graph from one x86-64 Bookworm OCI
-manifest. Checking the exact bytes also binds its reviewed PT_INTERP and
-DT_NEEDED declarations; this is neither an ELF parser nor a loader resolver.
+The inventories are the reviewed x86-64 Bookworm Bash graph and its union
+with stock OpenCode 2.4.1 and the embedded PTY daemon. Checking exact bytes
+also binds their reviewed PT_INTERP and DT_NEEDED declarations; this is
+neither an ELF parser nor a loader resolver.
 The inventory is base-image evidence, not evidence about the effective
 workspace root. This module accepts no scripts, Python runtime, other Bash
 builds, or inventories derived from the files under review.
@@ -36,6 +37,20 @@ class BashELFFds(NamedTuple):
     libc: int
 
 
+class SharedELFFds(NamedTuple):
+    bash: int
+    loader: int
+    libtinfo: int
+    libc: int
+    libpthread: int
+    libdl: int
+    libm: int
+    librt: int
+    libutil: int
+    native: int
+    daemon: int
+
+
 # OCI manifest sha256:1284ed9f6807edb3fb05db99bce501971395b964ea445bc6d19d4eb5712ffeb6
 # Offline program-header and dynamic-table review (never ldd):
 #   bash: PT_INTERP /lib64/ld-linux-x86-64.so.2; NEEDED libtinfo.so.6, libc.so.6
@@ -45,6 +60,8 @@ class BashELFFds(NamedTuple):
 # None has RPATH, RUNPATH, filter, auxiliary or audit tags. libc's PT_INTERP
 # is not a second kernel exec when loaded as a library.
 #
+# The members also match the packages authenticated by Debian's Bookworm
+# Release: bash 5.2.15-2+b13, libc6 2.36-9+deb12u14, libtinfo6 6.4-4.
 # Sizes also bound total reads to under 4 MiB. Modes describe private sealed
 # pins, not the modes of the original archive members.
 _REVIEWED = (
@@ -59,6 +76,35 @@ _REVIEWED = (
         1926232,
         0o400,
         "6b4a45352fd0c540a9c7c718f35ce8c8e46a4e482f9d3885a910c32d1a0e1421",
+    ),
+)
+
+# The libc objects below are also byte-identical to members of Debian's
+# signed Bookworm libc6 2.36-9+deb12u14 (amd64). Native's DT_NEEDED adds
+# libpthread, libdl and libm; its embedded daemon adds libpthread, libdl,
+# librt and libutil. These objects need libc, and libm needs the same ld.so.
+# All three programs use /lib64/ld-linux-x86-64.so.2. None uses dynamic
+# search overrides or audit/filter tags. This is the initial ELF load
+# graph; it neither approves native startup inputs nor measures later dlopen.
+_SHARED_LIBRARIES = (
+    (14480, 0o400, "b93a680da8a05b939b235c1533572e7a2f6d3d8808bf70209997edc64ea5fedc"),
+    (14480, 0o400, "95d521b2c39fd0333271b6fdcdddff878ae82001a304313a837b8e728ebe3cb1"),
+    (911904, 0o400, "7f2ca87f652f56b094462474b076749e90e689d0ecb9cb63c7679820b271b4e7"),
+    (14640, 0o400, "41c72def458b8cfb6aab96a7dbada7454dd216d89aac65fb085eb52bead51def"),
+    (14480, 0o400, "bc5d8f67c3b3c6eea14e9d9f389cd4bc6034e4db9314849d7d5a5d756df0a9ca"),
+)
+_SHARED_PROGRAMS = (
+    # Exact npm-registry-signed @opencode/cli-linux-x64 2.4.1 package member.
+    (
+        275163312,
+        0o500,
+        "ec93043f18f8a6b4d8e71ec9260e292ba6f91b66b142782135d40f0b58b0c152",
+    ),
+    # The unchanged ELF member of that exact vendor executable.
+    (
+        3649208,
+        0o500,
+        "3a781ac5ff8bc189d229149f73a9555c82d4bc8a27c7642240859411cc5f0049",
     ),
 )
 
@@ -108,10 +154,11 @@ def _check_digest(fd, size, expected, deadline):
 
 
 class _PinnedBashELFs:
-    def __init__(self, fds, stamps):
+    def __init__(self, fds, stamps, inventory):
         self._owner = os.getpid()
         self._fds = fds
         self._stamps = stamps
+        self._inventory = inventory
 
     def recheck(self, *, deadline):
         """Return the same borrowed pins while this context is current."""
@@ -119,7 +166,7 @@ class _PinnedBashELFs:
             _budget(deadline)
             _require(os.getpid() == self._owner and self._fds is not None)
             for fd, (size, mode, _), stamp in zip(
-                self._fds, _REVIEWED, self._stamps, strict=True
+                self._fds, self._inventory, self._stamps, strict=True
             ):
                 # The seals hold the measured bytes. The stamp is only for
                 # descriptor identity and metadata, including chmod changes.
@@ -131,25 +178,20 @@ class _PinnedBashELFs:
         return self._fds
 
 
-@contextmanager
-def pin_bash_elfs(sources: BashELFFds, *, deadline):
-    """Borrow read-only, already sealed descriptors; retain private duplicates.
+class _PinnedSharedELFs(_PinnedBashELFs):
+    pass
 
-    The caller owns the source FDs and keeps them stable until they have been
-    duplicated. The returned holder owns its CLOEXEC pins until context exit.
-    No independent review is conferred on the source paths or transport.
-    """
+
+@contextmanager
+def _pin_elfs(sources, inventory, holder, deadline):
     _budget(deadline)
     _require(sys.platform == "linux" and os.uname().machine == "x86_64")
-    _require(
-        type(sources) is BashELFFds
-        and all(type(fd) is int and fd >= 3 for fd in sources)
-    )
+    _require(all(type(fd) is int and fd >= 3 for fd in sources))
     with ExitStack() as held:
         fds = []
         stamps = []
         try:
-            for source, (size, mode, expected) in zip(sources, _REVIEWED, strict=True):
+            for source, (size, mode, expected) in zip(sources, inventory, strict=True):
                 _budget(deadline)
                 fd = os.dup(source)
                 held.callback(os.close, fd)
@@ -158,9 +200,31 @@ def pin_bash_elfs(sources: BashELFFds, *, deadline):
                 _check_digest(fd, size, expected, deadline)
         except OSError:
             raise FirstExecArtifactError() from None
-        closure = _PinnedBashELFs(BashELFFds(*fds), tuple(stamps))
+        closure = holder(type(sources)(*fds), tuple(stamps), inventory)
         closure.recheck(deadline=deadline)
         try:
             yield closure
         finally:
             closure._fds = None
+
+
+@contextmanager
+def pin_bash_elfs(sources: BashELFFds, *, deadline):
+    """Retain private duplicates of the exact sealed Bash inventory."""
+    _require(type(sources) is BashELFFds)
+    with _pin_elfs(sources, _REVIEWED, _PinnedBashELFs, deadline) as closure:
+        yield closure
+
+
+@contextmanager
+def pin_shared_elfs(sources: SharedELFFds, *, deadline):
+    """Retain sealed Bash, native and daemon descriptors in the caller's scope.
+
+    The caller supplies stable read-only CLOEXEC descriptors. It must
+    independently bind the eventually executed native and daemon to these
+    bytes. This API never copies them to a workspace or invokes them.
+    """
+    _require(type(sources) is SharedELFFds)
+    inventory = _REVIEWED + _SHARED_LIBRARIES + _SHARED_PROGRAMS
+    with _pin_elfs(sources, inventory, _PinnedSharedELFs, deadline) as closure:
+        yield closure
