@@ -434,7 +434,9 @@ environment setting, standalone oracle, manual output file, or runtime driver
 refusal cannot enable it.
 
 The workspace-only-v2 observation contract uses
-`allow_operator_original_send` instead. It restricts the separate runner
+`allow_operator_original_send` instead. The runner records it only with
+`--allow-operator-original-send` on a v2 candidate, and the installed child
+checks it against the original runner invocation. It restricts the separate runner
 receipt to the single Original Send slot in each browser; both Chat slots
 and Brave's later Chat repeat still require the unattended stock route.
 An independent Original transcript read remains mandatory even when the

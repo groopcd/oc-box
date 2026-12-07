@@ -938,6 +938,11 @@ def main(argv=None):
         parser.add_argument("--expect-" + name, required=True)
     parser.add_argument("--preflight-image-archive", type=Path)
     parser.add_argument("--expect-preflight-image-sha256")
+    parser.add_argument(
+        "--allow-operator-original-send",
+        action="store_true",
+        help="permit the workspace-only v2 Original Send gesture witness",
+    )
     parser.add_argument("--expect-channel", required=True, choices=("stable", "devel"))
     for name in ("disposable-host", "frozen-candidate"):
         parser.add_argument("--confirm-" + name, action="store_true", required=True)
@@ -992,6 +997,7 @@ def main(argv=None):
         phase = "tracked-acceptance-profile"
         profile = source_profile(source_git, contract)
         workspace_v2 = profile == contract.WORKSPACE_ONLY_V2_PROFILE
+        require(not args.allow_operator_original_send or workspace_v2)
         image_pins = {"image_archive": args.expect_image_sha256}
         require(
             (args.preflight_image_archive is not None) == workspace_v2
@@ -1405,6 +1411,8 @@ def main(argv=None):
         if workspace_v2:
             report[contract.VIEWPORT_DEPENDENCY_PINS] = dependency_pins
             report[contract.PREFLIGHT_IMAGE_PIN] = args.expect_preflight_image_sha256
+            if args.allow_operator_original_send:
+                report[contract.OPERATOR_ORIGINAL_POLICY] = True
         if profile:
             contract.require_workspace_only_handoff(report, profile=profile)
         new_json(receipt, report)

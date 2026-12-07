@@ -270,6 +270,44 @@ class WorkspaceOnlyEvidenceTests(unittest.TestCase):
                                 (_ADMISSION_SHA, receipt),
                             )
                             if selected == _V2_PROFILE:
+                                option = "--allow-operator-original-send"
+                                with patch.object(
+                                    runner,
+                                    "checked_json",
+                                    return_value=(
+                                        _ADMISSION_SHA,
+                                        {
+                                            **receipt,
+                                            contract.OPERATOR_ORIGINAL_POLICY: True,
+                                        },
+                                    ),
+                                ):
+                                    with self.assertRaises(ValueError):
+                                        exercise.admission(
+                                            args,
+                                            runner,
+                                            contract,
+                                            options,
+                                            pins,
+                                            profile=selected,
+                                        )
+                                    exercise.admission(
+                                        args,
+                                        runner,
+                                        contract,
+                                        {**options, option: True},
+                                        pins,
+                                        profile=selected,
+                                    )
+                                with self.assertRaises(ValueError):
+                                    exercise.admission(
+                                        args,
+                                        runner,
+                                        contract,
+                                        {**options, option: True},
+                                        pins,
+                                        profile=selected,
+                                    )
                                 bad_options = {
                                     **options,
                                     "--expect-preflight-image-sha256": sha(

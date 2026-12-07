@@ -83,7 +83,7 @@ _SEND_ROLES = {"brave": {**_PRIMARY_SENDS, "repeat": "chat"}, "firefox": _PRIMAR
 _ORIGINAL_SEND_SLOTS = frozenset(
     (browser, "primary_original_open_code") for browser in _SEND_ROLES
 )
-_OPERATOR_ORIGINAL_POLICY = "allow_operator_original_send"
+OPERATOR_ORIGINAL_POLICY = "allow_operator_original_send"
 _SEND_VIEWS = ("chat", "original_open_code")
 _SEND_FALLBACK_REASONS = (
     "delivery-protocol-unsupported",
@@ -368,9 +368,9 @@ def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
     fields = WORKSPACE_ONLY_HANDOFF_FIELDS
     if profile == WORKSPACE_ONLY_V2_PROFILE:
         fields = fields | {VIEWPORT_DEPENDENCY_PINS, PREFLIGHT_IMAGE_PIN}
-        if type(receipt) is dict and _OPERATOR_ORIGINAL_POLICY in receipt:
-            require(type(receipt[_OPERATOR_ORIGINAL_POLICY]) is bool)
-            fields = fields | {_OPERATOR_ORIGINAL_POLICY}
+        if type(receipt) is dict and OPERATOR_ORIGINAL_POLICY in receipt:
+            require(type(receipt[OPERATOR_ORIGINAL_POLICY]) is bool)
+            fields = fields | {OPERATOR_ORIGINAL_POLICY}
     require(
         type(receipt) is dict
         and receipt.keys() == fields
@@ -916,7 +916,7 @@ def workspace_only_observations(
     allowed = (
         _ORIGINAL_SEND_SLOTS
         if profile == WORKSPACE_ONLY_V2_PROFILE
-        and admission.get(_OPERATOR_ORIGINAL_POLICY) is True
+        and admission.get(OPERATOR_ORIGINAL_POLICY) is True
         else ()
     )
     receipts = _operator_receipts(operator_send_receipts, allowed)
@@ -985,7 +985,7 @@ def workspace_only_v2_worker_observations(
         )
         allowed = (
             _ORIGINAL_SEND_SLOTS
-            if admission.get(_OPERATOR_ORIGINAL_POLICY) is True
+            if admission.get(OPERATOR_ORIGINAL_POLICY) is True
             else ()
         )
         if (operator := receipt.operator_original_receipt_sha256) is not None:
