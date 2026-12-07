@@ -3,22 +3,28 @@
 from contextlib import contextmanager, ExitStack
 import ctypes
 from dataclasses import dataclass
+import errno
 import fcntl
 import os
 from pathlib import PurePosixPath
 import re
+import select
+import signal
 from threading import current_thread
 from time import monotonic
 
 if __package__:
+    from . import file_preview_io as linux
     from . import web_studio_guest_passive_stop as passive
     from . import web_studio_guest_prepared_profile as prepared
 else:
+    import file_preview_io as linux
     import web_studio_guest_passive_stop as passive
     import web_studio_guest_prepared_profile as prepared
 
 
 _OWNER, _PARENT, _TYPE = 0xB701, 0xB702, 0xB703  # Linux nsfs ioctls.
+_PID_IN_NS = 0x8004B708  # NS_GET_PID_IN_PIDNS, Linux x86-64.
 _USER, _MNT, _PID, _NET, _CGROUP = (1 << bit for bit in (28, 17, 29, 30, 25))
 _NAMESPACES = {"user": _USER, "mnt": _MNT, "pid": _PID, "net": _NET, "cgroup": _CGROUP}
 _CHROOT, _PTRACE, _ADMIN = (1 << bit for bit in (18, 19, 21))
@@ -26,6 +32,9 @@ _ROOT = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
 _DIR = _ROOT | os.O_NOFOLLOW
 _MAX_USER_DEPTH = 32  # Linux user namespace nesting limit.
 _CGROUP2_MAGIC = 0x63677270
+_PROC_SUBMOUNTS = frozenset(
+    {b"/asound", b"/bus", b"/fs", b"/irq", b"/sys", b"/sysrq-trigger"}
+)
 
 
 class TerminalAuthorityError(ValueError):
@@ -180,6 +189,15 @@ class _EnginePlacement:
         self._user = _open(
             resources, "/proc/thread-self/ns/user", os.O_RDONLY | os.O_CLOEXEC
         )
+        self._pid = _open(
+            resources, "/proc/thread-self/ns/pid", os.O_RDONLY | os.O_CLOEXEC
+        )
+        self._net = _open(
+            resources, "/proc/thread-self/ns/net", os.O_RDONLY | os.O_CLOEXEC
+        )
+        self._mnt = _open(
+            resources, "/proc/thread-self/ns/mnt", os.O_RDONLY | os.O_CLOEXEC
+        )
         self._live = True
         self._namespaces = {
             name: _open(
@@ -211,11 +229,17 @@ class _EnginePlacement:
             init = self._init
             init.current()
             with ExitStack() as resources:
-                _require(
-                    os.path.samestat(
-                        os.fstat(self._user), os.stat("/proc/thread-self/ns/user")
+                for name, fd in (
+                    ("user", self._user),
+                    ("pid", self._pid),
+                    ("net", self._net),
+                    ("mnt", self._mnt),
+                ):
+                    _require(
+                        os.path.samestat(
+                            os.fstat(fd), os.stat("/proc/thread-self/ns/" + name)
+                        )
                     )
-                )
                 for name, fd in self._namespaces.items():
                     _require(
                         os.path.samestat(
@@ -256,6 +280,275 @@ def pin_engine_placement(init, cgroup_root, *, deadline):
     with ExitStack() as resources:
         try:
             evidence = _EnginePlacement(resources, init, cgroup_root, deadline)
+        except (OSError, ValueError, OverflowError):
+            raise TerminalAuthorityError() from None
+        try:
+            yield evidence
+        finally:
+            evidence._live = False
+
+
+def _mount_table(directory):
+    fd = os.open(
+        "mountinfo", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory
+    )
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(linux.MAX_MOUNTINFO + 1)
+    _require(0 < len(raw) <= linux.MAX_MOUNTINFO)
+    return linux._mounts(raw)
+
+
+def _proc_mounts(mounts):
+    """Require one whole procfs and no visible procfs aliases."""
+    mount, _, line = linux._exact_mount(mounts, b"/proc")
+    fields = line.split(b" ")
+    mode = fields[5].split(b",")
+    _require(
+        fields[3] == b"/"
+        and fields[fields.index(b"-", 6) + 1] == b"proc"
+        and {b"nosuid", b"nodev", b"noexec"} <= set(mode)
+    )
+    for path, rows in mounts.items():
+        for ident, parent, row in rows:
+            parts = row.split(b" ")
+            if parts[parts.index(b"-", 6) + 1] != b"proc" or ident == mount:
+                continue
+            # Stock read-only masks under /proc can use procfs subtrees.
+            # Neither a second proc root nor a bind of a process subtree is
+            # a mask. An inherited procfs alias anywhere else defeats PID
+            # namespace isolation even with the native netns kept private.
+            subtree = linux._mount_path(parts[3])
+            _require(
+                parent == mount
+                and parts[2] == fields[2]
+                and subtree in _PROC_SUBMOUNTS
+                and path == b"/proc" + subtree
+                and len(rows) == 1
+                and b"ro" in parts[5].split(b",")
+            )
+    return mount
+
+
+def _private_proc(resources, root, ns, mounts):
+    proc = _open(resources, "proc", _DIR, root)
+    _require(linux._procfs(proc) and prepared._mount(proc) == _proc_mounts(mounts))
+    first = _open(resources, "1", _DIR, proc)
+    visible = _open(resources, "ns/pid", os.O_RDONLY | os.O_CLOEXEC, first)
+    _kind(visible, _PID)
+    _require(prepared._mount(first) == prepared._mount(proc) and _same(visible, ns))
+    return proc
+
+
+def _excludes_pid(proc, pid, namespace):
+    try:
+        fd = os.open(str(pid), _DIR, dir_fd=proc)
+    except FileNotFoundError:
+        return
+    # An unrelated inner task may happen to have that number. Require its
+    # existing namespace to match the verified procfs, never infer identity
+    # from the numeric name alone.
+    try:
+        with ExitStack() as resources:
+            visible = _open(resources, "ns/pid", os.O_RDONLY | os.O_CLOEXEC, fd)
+            _kind(visible, _PID)
+            _require(_same(visible, namespace))
+    finally:
+        os.close(fd)
+
+
+def _pid_visible(namespace, pid):
+    try:
+        return fcntl.ioctl(namespace, _PID_IN_NS, pid)
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return None
+        raise
+
+
+def _sibling_namespaces(resources, placement, child, pid):
+    original = placement._namespaces
+    _require(_same(child["user"], placement._user))
+    for name, host in (
+        ("pid", placement._pid),
+        ("net", placement._net),
+        ("mnt", placement._mnt),
+    ):
+        _require(
+            not _same(child[name], host)
+            and not _same(child[name], original[name])
+            and _same(_namespace_fd(resources, child[name], _OWNER), placement._user)
+        )
+    for ns in (original["pid"], child["pid"]):
+        parent = _namespace_fd(resources, ns, _PARENT, _PID)
+        _require(_same(parent, placement._pid))
+    init = placement._init._pid
+    _require(
+        _pid_visible(child["pid"], pid) == _pid_visible(original["pid"], init) == 1
+        and _pid_visible(child["pid"], init) is None
+        and _pid_visible(original["pid"], pid) is None
+    )
+
+
+def _root_mounts(resources, root, mounts, paths, deadline):
+    ident, _, _ = linux._exact_mount(mounts, b"/")
+    _require(ident == prepared._mount(root))
+    fds = [root]
+    pinned = {os.fsencode(path) for path in paths}
+    for path in paths:
+        _budget(deadline)
+        fd = linux._keep(
+            resources,
+            linux._openat2(root, os.fsencode(path.relative_to("/")), _DIR, cross=True),
+        )
+        ident, _, _ = linux._exact_mount(mounts, os.fsencode(path))
+        _require(prepared._mount(fd) == ident)
+        fds.append(fd)
+    # Preserve the actual original project/home mounts. Stacked or additional
+    # mounts within either tree would be a different backing view, even if
+    # the root inode had not changed.
+    _require(
+        not any(
+            target.startswith(base + b"/") and target not in pinned
+            for target in mounts
+            for base in pinned
+        )
+    )
+    return tuple(fds)
+
+
+def _guarded_mounts(originals, placed, mounts):
+    _require(
+        all(
+            _same(old, new) and prepared._mount(old) != prepared._mount(new)
+            for old, new in zip(originals, placed, strict=True)
+        )
+    )
+    # No mount in the parked sibling may propagate changes to or from the
+    # original. The clone is made recursive-private before native startup.
+    for rows in mounts.values():
+        for _, _, row in rows:
+            fields = row.split(b" ")
+            _require(
+                not any(
+                    part.startswith((b"shared:", b"master:", b"propagate_from:"))
+                    for part in fields[6 : fields.index(b"-", 6)]
+                )
+            )
+
+
+class _SiblingPlacement:
+    """Recheck one parked engine child before its native exec is granted."""
+
+    def __init__(self, resources, engine, pid, pidfd, cwd, home, deadline):
+        _require(
+            type(engine) is _EnginePlacement
+            and type(pid) is int
+            and pid > 1
+            and pid != engine._init._pid
+            and type(pidfd) is int
+            and pidfd >= 3
+            and not os.get_inheritable(pidfd)
+        )
+        self._engine, self._pid = engine, pid
+        self._owner = os.getpid(), current_thread()
+        self._paths = prepared._locations(cwd, home, guest=True)
+        self._pidfd = os.dup(pidfd)
+        resources.callback(os.close, self._pidfd)
+        self._watch = select.poll()
+        self._watch.register(self._pidfd, select.POLLIN)
+        self._task = _open(resources, f"/proc/{pid}", _DIR)
+        self._live = True
+        self._baseline = self._readback(resources, deadline)
+        self.check(deadline=deadline)
+
+    def _child_current(self):
+        _require(
+            self._live
+            and self._owner == (os.getpid(), current_thread())
+            and not self._watch.poll(0)
+        )
+        with open(f"/proc/thread-self/fdinfo/{self._pidfd}", "rb") as stream:
+            raw = stream.read(4097)
+        _require(
+            len(raw) <= 4096
+            and re.findall(rb"^Pid:\t([0-9]+)$", raw, re.M)
+            == [str(self._pid).encode("ascii")]
+            and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+            and os.waitid(os.P_PIDFD, self._pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            is None
+        )
+
+    def _readback(self, resources, deadline):
+        engine = self._engine
+        engine.check(deadline=deadline)
+        self._child_current()
+        child = {
+            name: _open(resources, "ns/" + name, os.O_RDONLY | os.O_CLOEXEC, self._task)
+            for name in _NAMESPACES
+        }
+        for name, fd in child.items():
+            _kind(fd, _NAMESPACES[name])
+        _sibling_namespaces(resources, engine, child, self._pid)
+        path = _group(self._task)
+        _require(
+            path == engine._group_path
+            and _same_mount(
+                _group_directory(resources, engine._cgroup_root, path), engine._cgroup
+            )
+        )
+        original = _mount_table(engine._init._directory)
+        candidate = _mount_table(self._task)
+        root = _open(resources, "root", _ROOT, self._task)
+        old_proc = _private_proc(
+            resources, engine._root, engine._namespaces["pid"], original
+        )
+        new_proc = _private_proc(resources, root, child["pid"], candidate)
+        _require(not _same(old_proc, new_proc))
+        _excludes_pid(old_proc, self._pid, engine._namespaces["pid"])
+        originals = _root_mounts(
+            resources, engine._root, original, self._paths, deadline
+        )
+        placed = _root_mounts(resources, root, candidate, self._paths, deadline)
+        _guarded_mounts(originals, placed, candidate)
+        self._child_current()
+        engine.check(deadline=deadline)
+        return child, placed, new_proc, original, candidate
+
+    def check(self, *, deadline):
+        try:
+            namespaces, mounts, proc, original_table, candidate_table = self._baseline
+            with ExitStack() as resources:
+                current, roots, current_proc, original, candidate = self._readback(
+                    resources, deadline
+                )
+                _require(
+                    all(_same(fd, current[name]) for name, fd in namespaces.items())
+                    and all(
+                        _same_mount(a, b) for a, b in zip(mounts, roots, strict=True)
+                    )
+                    and _same_mount(proc, current_proc)
+                    and original == original_table
+                    and candidate == candidate_table
+                )
+        except (OSError, ValueError, OverflowError):
+            self._live = False
+            raise TerminalAuthorityError() from None
+        return self
+
+
+@contextmanager
+def pin_sibling_placement(engine, pid, pidfd, cwd, home, *, deadline):
+    """Check the same parked sibling and original backing before native spawn.
+
+    This does not spawn or signal anything. The caller must independently
+    hold the child and its exec grant, verify startup input sealing, effective
+    restrictions, namespace lifetime and the excluded creator endpoints.
+    """
+    with ExitStack() as resources:
+        try:
+            evidence = _SiblingPlacement(
+                resources, engine, pid, pidfd, cwd, home, deadline
+            )
         except (OSError, ValueError, OverflowError):
             raise TerminalAuthorityError() from None
         try:

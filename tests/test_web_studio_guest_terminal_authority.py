@@ -229,6 +229,79 @@ def _kernel_fixture():
 
 
 class TerminalAuthorityTests(unittest.TestCase):
+    def test_mount_clone_keeps_backing_and_refuses_propagation(self):
+        identities = ((10, 11, 12), (20, 21, 22))
+        mounts = authority.linux._mounts
+        valid = b"8 3 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+        with (
+            patch.object(authority, "_same", side_effect=lambda a, b: b - a == 10),
+            patch.object(authority.prepared, "_mount", side_effect=lambda fd: fd),
+        ):
+            authority._guarded_mounts(*identities, mounts(valid))
+            for flag in (b"shared:9", b"master:9", b"propagate_from:9"):
+                changed = valid.replace(b" - ", b" " + flag + b" - ")
+                with (
+                    self.subTest(flag=flag),
+                    self.assertRaises(authority.TerminalAuthorityError),
+                ):
+                    authority._guarded_mounts(*identities, mounts(changed))
+            with self.assertRaises(authority.TerminalAuthorityError):
+                authority._guarded_mounts(identities[0], (20, 21, 23), mounts(valid))
+
+    def test_procfs_readback_refuses_ancestor_aliases_and_unexpected_subtrees(self):
+        root = b"8 3 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+        masked = b"9 8 0:4 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw\n"
+        mounts = authority.linux._mounts
+        self.assertEqual(authority._proc_mounts(mounts(root + masked)), 8)
+        for raw in (
+            root.replace(b"/ /proc", b"/1 /proc"),
+            root.replace(b",noexec", b""),
+            root + masked.replace(b"/proc/sys", b"/mnt/proc-alias"),
+            root + masked.replace(b"/sys ", b"/1/environ "),
+            root + masked.replace(b"0:4", b"0:7"),
+            root + masked.replace(b" ro,", b" rw,"),
+            root + b"9 8 0:7 / /proc rw,nosuid,nodev,noexec - proc proc rw\n",
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                authority._proc_mounts(mounts(raw))
+
+    def test_process_namespace_not_a_pathname_or_numeric_pid(self):
+        with ExitStack() as resources:
+            root = authority._open(resources, "/", authority._DIR)
+            process = authority._open(resources, "/proc/self", os.O_DIRECTORY)
+            own = _ns(resources, "self", "pid")
+            table = authority._mount_table(process)
+            proc = authority._private_proc(resources, root, own, table)
+            authority._excludes_pid(proc, os.getpid(), own)
+            net = _ns(resources, "self", "net")
+            with self.assertRaises(authority.TerminalAuthorityError):
+                authority._private_proc(resources, root, net, table)
+            with self.assertRaises(authority.TerminalAuthorityError):
+                authority._excludes_pid(proc, os.getpid(), net)
+
+    def test_pidfd_readback_rejects_a_different_live_direct_child(self):
+        with (
+            subprocess.Popen(("/bin/cat",), stdin=subprocess.PIPE) as first,
+            subprocess.Popen(("/bin/cat",), stdin=subprocess.PIPE) as second,
+            ExitStack() as resources,
+        ):
+            child = object.__new__(authority._SiblingPlacement)
+            child._live = True
+            child._watch = select.poll()
+            child._owner = os.getpid(), authority.current_thread()
+            child._pid = first.pid
+            child._pidfd = os.pidfd_open(second.pid)
+            resources.callback(os.close, child._pidfd)
+            child._watch.register(child._pidfd, select.POLLIN)
+            try:
+                with self.assertRaises(authority.TerminalAuthorityError):
+                    child._child_current()
+                child._pid = second.pid
+                child._child_current()
+            finally:
+                first.stdin.close()
+                second.stdin.close()
+
     def test_kernel_engine_entry_and_procfs_cred_exposure(self):
         tool = shutil.which("unshare")
         if tool is None:
