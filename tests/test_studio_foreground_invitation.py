@@ -12,7 +12,7 @@ from tools.studio_installed_fixture.send_coordination import HeldSendChild
 
 
 _MANAGER = b"http://manager." + b"a" * 32 + b".localhost:12345/studio"
-_LINK = _MANAGER + b"#" + b"b" * 43
+_LINK = _MANAGER + b"#" + b"b" * 42 + b"Y"
 _FRAME = invitation._PROMPT + _LINK + b"\r\n"
 
 
@@ -30,6 +30,7 @@ class ForegroundInvitationTests(unittest.TestCase):
         for raw in (
             _FRAME.replace(b".localhost", b".example.invalid"),
             _FRAME.replace(b":12345", b":65536"),
+            _FRAME.replace(b"Y\r\n", b"Z\r\n"),
             _FRAME + _FRAME,
             _FRAME + b"unexpected\n",
             b"x" + _FRAME,
