@@ -45,6 +45,14 @@ from . import stock_store, workspace_setup
 
 
 _CASE = "conversion-decline"
+_STORE_NAME = "conversion-store"
+_GRAPHROOT = "data/containers/storage"
+_RUNROOT = "podman-run"
+_VOLUMES = _GRAPHROOT + "/volumes"
+_STATIC = _GRAPHROOT + "/libpod"
+_ENGINE_TMP = "podman-tmp"
+_STORE_DIRS = ("runtime", _GRAPHROOT, _RUNROOT, _VOLUMES, _ENGINE_TMP)
+_BOOT_ID = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n")
 _DONOR = "tools/run_studio_read_only_podman.py"
 _VERSION = "2.4.1"
 _HEX = re.compile(r"[0-9a-f]{64}")
@@ -139,7 +147,75 @@ def _new_file(path, value, mode=0o400):
     path.chmod(mode)
 
 
-def _environment(root):
+@dataclass(frozen=True, slots=True, repr=False)
+class _OrderedStore:
+    pins: tuple[workspace_podman._Pin, ...]
+    boot: bytes
+    digest: str
+
+    @property
+    def root(self) -> Path:
+        return Path(self.pins[0].path)
+
+    @classmethod
+    def pin(cls, stack, handoff, context, isolation, disk_mount):
+        root = context.store_root
+        boot = str(UUID(bytes=isolation.boot)).encode("ascii") + b"\n"
+        _require(
+            root == handoff.args.batch / _STORE_NAME
+            and disk_mount(root) == handoff.mount
+            and context.boot == boot,
+            "decline-ordered-store-unverified",
+        )
+        pins = tuple(
+            _pin(stack, path, directory=True)
+            for path in (root, *(root / name for name in _STORE_DIRS))
+        )
+        _same_mount(pins[0], *pins[1:])
+        _require(
+            len({pin.stamp[:2] for pin in pins}) == len(pins)
+            and all(not pin.stamp[-1] & 0o7077 for pin in pins),
+            "decline-ordered-store-unverified",
+        )
+
+        # Inspect only the fixed reserved tree. No retained entries, links,
+        # or existing boot marker can be handed to the first native call.
+        paths = tuple(map(Path, _STORE_DIRS))
+        for relative in {path for item in paths for path in (item, *item.parents)}:
+            children = {
+                item.parts[len(relative.parts)]
+                for item in paths
+                if relative in item.parents
+            }
+            with os.scandir(root / relative) as entries:
+                for entry in entries:
+                    _require(
+                        entry.name in children
+                        and entry.is_dir(follow_symlinks=False)
+                        and entry.stat(follow_symlinks=False).st_uid == os.getuid(),
+                        "decline-store-not-empty",
+                    )
+                    children.remove(entry.name)
+            _require(not children, "decline-store-not-empty")
+        # Match the supervisor's wire binding: role order, actual VFS
+        # dev/inode/mount IDs, canonical paths, and newline-terminated boot ID.
+        identity = [(pin.path, pin.stamp[:3]) for pin in pins]
+        digest = sha256(
+            b"studio-conversion-store-v2\0"
+            + boot
+            + json.dumps(identity, separators=(",", ":")).encode("ascii")
+        ).hexdigest()
+        _require(digest == context.store_sha256, "decline-store-digest-mismatch")
+        result = cls(pins, boot, digest)
+        result.recheck()
+        return result
+
+    def recheck(self):
+        for pin in self.pins:
+            pin.recheck()
+
+
+def _environment(root, store_root):
     # Keep both explicit selectors and their normal XDG defaults identical.
     # The real launcher's maintenance helpers omit the explicit selectors.
     dirs = {
@@ -152,31 +228,25 @@ def _environment(root):
         "OC_BOX_STATE_HOME": "registry",
         "TMPDIR": "tmp",
     }
-    for name in (
-        *dirs.values(),
-        "bin",
-        "graph",
-        "runroot",
-        "volumes",
-        "libpod",
-        "engine-tmp",
-    ):
+    for name in (*dirs.values(), "bin"):
         (root / name).mkdir(mode=0o700)
+    (store_root / _STATIC).mkdir(mode=0o700)
     config = root / "config/containers"
     config.mkdir(mode=0o700)
 
-    def quoted(name):
-        return json.dumps(str(root / name))
+    graph, runroot, volumes, temp = (
+        json.dumps(str(store_root / name))
+        for name in (_GRAPHROOT, _RUNROOT, _VOLUMES, _ENGINE_TMP)
+    )
 
     storage = (
-        '[storage]\ndriver = "overlay"\n'
-        f"graphroot = {quoted('graph')}\nrunroot = {quoted('runroot')}\n"
+        f'[storage]\ndriver = "overlay"\ngraphroot = {graph}\nrunroot = {runroot}\n'
     )
     engine = (
         '[engine]\nremote = false\nhooks_dir = []\nevents_logger = "none"\n'
         'cgroup_manager = "cgroupfs"\n'
-        f"static_dir = {quoted('libpod')}\ntmp_dir = {quoted('engine-tmp')}\n"
-        f"volume_path = {quoted('volumes')}\n"
+        f"static_dir = {json.dumps(str(store_root / _STATIC))}\ntmp_dir = {temp}\n"
+        f"volume_path = {volumes}\n"
         '[containers]\nnetns = "private"\nenv = []\nmounts = []\ndevices = []\n'
     )
     _new_file(config / "storage.conf", storage.encode("ascii"))
@@ -203,59 +273,55 @@ def _environment(root):
 class _Engine:
     """Pinned execution for the same new store selected by the real launcher."""
 
-    def __init__(self, stack, root, handoff, isolation, environment, deadline):
+    def __init__(self, stack, root, handoff, isolation, ordered, environment, deadline):
         self._isolation = isolation
-        self._marker = root / "engine-tmp/alive"
-        self._boot = str(UUID(bytes=isolation.boot)).encode("ascii") + b"\n"
+        self._ordered = ordered
+        self._marker = ordered.root / _ENGINE_TMP / "alive"
         self._alive = None
         self.environment = environment
         self.root = _pin(stack, root, directory=True)
         self.profile = tuple(
-            str(root / part) for part in ("graph", "runroot", "volumes")
+            str(ordered.root / path) for path in (_GRAPHROOT, _RUNROOT, _VOLUMES)
         )
-        self.roots = tuple(_pin(stack, path, directory=True) for path in self.profile)
         self._pins = (
-            *self.roots,
             *(
                 _pin(stack, environment[key], directory=True)
                 for key in transport._PRIVATE_DIRS
             ),
-            _pin(stack, root / "engine-tmp", directory=True),
-            _pin(stack, root / "libpod", directory=True),
+            _pin(stack, ordered.root / _STATIC, directory=True),
             *(_pin(stack, environment[key]) for key in transport._STORE_SELECTORS),
         )
-        _same_mount(self.root, *self._pins)
+        _same_mount(self.root, *ordered.pins, *self._pins)
         self.executable = _pin(stack, handoff.args.podman, system=True)
         stock_store._check_binary(
             self.executable, handoff.receipt["podman_executable_sha256"]
         )
         _require(not os.path.lexists(self._marker), "decline-store-already-initialized")
-        self.version = self._info(deadline, environment, fresh=True)
+        self.version = self._info(deadline, environment, fresh=True, initializing=True)
+        _require(os.path.lexists(self._marker), "decline-store-boot-unverified")
         self._alive = _pin(stack, self._marker)
-        _same_mount(self.root, self._alive)
+        _same_mount(ordered.pins[-1], self._alive)
         self.check_store(deadline, fresh=True)
-        self.digest = sha256(
-            b"studio-decline-store-v1\0"
-            + isolation.boot
-            + json.dumps(
-                [self.version, [(pin.path, pin.stamp[:3]) for pin in self.roots]],
-                separators=(",", ":"),
-            ).encode("ascii")
-        ).hexdigest()
+        self.digest = ordered.digest
 
     def recheck(self):
         self._isolation.check()
+        self._ordered.recheck()
         for pin in (self.root, self.executable, *self._pins):
             pin.recheck()
         if self._alive is not None:
             self._alive.recheck()
             _require(
-                workspace_podman._read_pin(self._alive, 64) == self._boot,
+                workspace_podman._read_pin(self._alive, 64) == self._ordered.boot,
                 "decline-store-boot-unverified",
             )
 
-    def _info(self, deadline, env, *, fresh):
+    def _info(self, deadline, env, *, fresh, initializing=False):
         self.recheck()
+        if initializing:
+            _require(
+                not os.path.lexists(self._marker), "decline-store-already-initialized"
+            )
         status, raw = workspace_podman._capture_pinned(
             self.executable,
             ("--remote=false", "info", "--format", "json"),
@@ -706,7 +772,7 @@ class DeclineObservation:
         }
 
 
-def _admit(handoff, disk_mount, deadline):
+def _admit(handoff, context, disk_mount, deadline):
     transport._bounded(deadline)
     _require(
         type(handoff) is SimpleNamespace
@@ -717,6 +783,14 @@ def _admit(handoff, disk_mount, deadline):
         and type(disk_mount) is FunctionType
         and type(__spec__.loader).load.__globals__["disk_mount"] is disk_mount
         and handoff.profile == "studio-workspace-only-v2"
+        and type(context) is SimpleNamespace
+        and context.parent_pid == handoff.parent
+        and context.admission_sha256 == handoff.receipt_sha
+        and context.launcher_sha256 == handoff.receipt["launcher_sha256"]
+        and context.store_root == handoff.args.batch / _STORE_NAME
+        and type(context.boot) is bytes
+        and _BOOT_ID.fullmatch(context.boot)
+        and transport._identifier(_HEX, context.store_sha256)
         and os.getppid() == handoff.parent
         and current_thread() is main_thread()
         and active_count() == 1
@@ -782,14 +856,15 @@ def _provision(store, engine, data, project, binary, digest, deadline):
     return ident, upper
 
 
-def _observe(handoff, disk_mount, deadline):
+def _observe(handoff, context, disk_mount, deadline):
     cutoff = deadline - _CLEANUP_SECONDS
-    _admit(handoff, disk_mount, cutoff)
+    _admit(handoff, context, disk_mount, cutoff)
     args, runner = handoff.args, handoff.runner
-    git = runner.clean_git(args.source, args.expect_commit)
+    git = handoff.source_git()
     donor, _ = runner.companion(args.source / _DONOR, git, args.source)
     with ExitStack() as stack:
         isolation = _Isolation.pin(stack)
+        ordered = _OrderedStore.pin(stack, handoff, context, isolation, disk_mount)
         archive, image, image_current = stack.enter_context(
             workspace_setup._offline_image(handoff, donor, cutoff)
         )
@@ -818,11 +893,11 @@ def _observe(handoff, disk_mount, deadline):
         )
         root.mkdir(mode=0o700)
         _require(disk_mount(root) == handoff.mount, "decline-fixture-mount-unverified")
-        env = _environment(root)
+        env = _environment(root, ordered.root)
         path_native = root / "bin/opencode"
         path_native.symlink_to(args.opencode_v2)
         stack.enter_context(patch.dict(os.environ, env, clear=True))
-        engine = _Engine(stack, root, handoff, isolation, env, cutoff)
+        engine = _Engine(stack, root, handoff, isolation, ordered, env, cutoff)
         bin_dir = _pin(stack, path_native.parent, directory=True)
 
         def executables_current():
@@ -955,11 +1030,11 @@ def _observe(handoff, disk_mount, deadline):
         _inventory(store, expected, cutoff)
         before = content(cutoff)
         start = transport.InstalledStart(
-            root, args.oc_box, args.podman, env, target, False
+            args.batch, args.oc_box, args.podman, env, target, False
         )
 
         def recheck(*, deadline):
-            _admit(handoff, disk_mount, deadline)
+            _admit(handoff, context, disk_mount, deadline)
             _require(
                 transport._controller_absent(address), "decline-controller-present"
             )
@@ -1023,15 +1098,18 @@ def _observe(handoff, disk_mount, deadline):
         return DeclineObservation(engine.digest, engine.version, readback, transition)
 
 
-def run(handoff, *, disk_mount, deadline):
-    """Run once under fixture_modules; deliver no case evidence on refusal."""
+def run(handoff, *, disk_mount, deadline, context):
+    """Use the authenticated ordered context; return a closed DeclineObservation."""
     try:
         _require(
             type(deadline) in (int, float) and math.isfinite(deadline),
             "decline-deadline-unavailable",
         )
         return _observe(
-            handoff, disk_mount, min(deadline, monotonic() + transport._MAX_WAIT)
+            handoff,
+            context,
+            disk_mount,
+            min(deadline, monotonic() + transport._MAX_WAIT),
         )
     except DeclineRefused:
         raise
