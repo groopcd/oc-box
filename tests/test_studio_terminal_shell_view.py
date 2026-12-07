@@ -16,6 +16,7 @@ import sys
 import tempfile
 import termios
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -109,7 +110,7 @@ def _seal_on_pty(control):
     assert not os.get_inheritable(control)
 
 
-def _shell(root):
+def _shell(root, staged):
     master, slave = os.openpty()
     inherited, unused = socket.socketpair()
     with inherited, unused:
@@ -166,6 +167,27 @@ def _shell(root):
                         not os.path.samestat(item.stat(), inode)
                         for item in (proc / "fd").iterdir()
                     )
+                    # The test supervises a chrooted synthetic PTY from
+                    # outside that chroot. Run the exact process readback;
+                    # production also requires the supervisor's root view.
+                    from oc_box.web_studio_guest_terminal_exit import _Process
+
+                    previous = staged._root, staged._root_mount, staged._profile
+                    with ExitStack() as held:
+                        shell = _Process(held, child.pid)
+                        root_fd = view._open(held, root, view._PATH_DIR)
+                        staged._root = root_fd
+                        staged._root_mount = prepared._mount(root_fd)
+                        original = staged._profile
+                        staged._profile = SimpleNamespace(
+                            cwd=original.cwd,
+                            _mounts=original._mounts,
+                            _paths=("/project", "/home"),
+                        )
+                        try:
+                            view._check_shell_process(shell, staged, monotonic() + 4)
+                        finally:
+                            staged._root, staged._root_mount, staged._profile = previous
                     os.write(master, b"line\n")
                     assert child.wait(timeout=5) == 0
                 finally:
@@ -211,7 +233,7 @@ def _root_view(call, guest, contents, *, stock):
                         ("ses_fixture",)
                     ]
                 if stock:
-                    _shell(guest)
+                    _shell(guest, staged)
             # An alias of the same directory on another mount is not the
             # adopted home, even though it has identical data and inode.
             with ExitStack() as changed:

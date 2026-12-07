@@ -378,6 +378,15 @@ def check_first_shell(shell, view, *, deadline):
         _require(type(shell) is _Process and type(view) is _ShellView)
         _budget(deadline)
         view._check_scope(deadline)
+        _check_shell_process(shell, view, deadline)
+        view._check_scope(deadline)
+    except (OSError, ValueError, OverflowError):
+        raise ShellViewError() from None
+
+
+def _check_shell_process(shell, view, deadline):
+    """Check one exact child while the caller retains the original mount view."""
+    try:
         shell.current()
         with ExitStack() as held:
             path = _open(
@@ -420,13 +429,9 @@ def check_first_shell(shell, view, *, deadline):
             )
             _require(os.path.samestat(elf[0], shell._exe))
             expected = {(info.st_dev, info.st_ino) for info in elf}
-            _require(
-                len(expected) == len(_ELF)
-                and _executable_mappings(
-                    _shell_file(held, path, "maps", _MAX_EXEC_METADATA)
-                )
-                == expected
-            )
+            _require(len(expected) == len(_ELF))
+            maps = _shell_file(held, path, "maps", _MAX_EXEC_METADATA)
+            _require(_executable_mappings(maps) == expected)
             cwd = _open(held, "cwd", _PATH_DIR & ~os.O_NOFOLLOW, path)
             root = _open(held, "root", _PATH_DIR & ~os.O_NOFOLLOW, path)
             _require(
@@ -462,7 +467,8 @@ def check_first_shell(shell, view, *, deadline):
                 )
             )
             _require(inventory() == names)
+            _require(_shell_file(held, path, "cmdline", 2048) == argv)
         shell.current()
-        view._check_scope(deadline)
+        _budget(deadline)
     except (OSError, ValueError, OverflowError):
         raise ShellViewError() from None
