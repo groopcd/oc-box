@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import exercise_studio_installed_podman as exercise
+from tools import run_studio_external_acceptance as contract_runner
 from tools import studio_external_acceptance_contract as contract
 
 
@@ -71,22 +72,22 @@ class OrderedExerciseTests(unittest.TestCase):
         digest = "a" * 64
         runner = SimpleNamespace(
             workspace_only_v2_exercise_bootstrap=lambda _: (runner_path, digest),
-            _original_capture_words=lambda tail: (
-                tail[:-3],
-                int(tail[-2]),
-                int(tail[-1]),
-            ),
+            _original_capture_words=contract_runner._original_capture_words,
+            _xorg_actor_words=contract_runner._xorg_actor_words,
         )
-        tail = ["brave", "1000", "1000", "case-pin"]
+        tail = ["brave", "1000", "1000", "case-pin", *("d" * 64 for _ in range(12))]
         words = (
             "--source",
             "/synthetic/source",
             exercise._CASE_EXERCISE,
             "8",
             *tail,
-            "--ordered-original-capture",
+            contract_runner._ORIGINAL_CAPTURE_SLOT,
             "5",
             "1234",
+            "xorg-actor-fd-v1",
+            "11",
+            "4321",
         )
         command = [
             "/usr/bin/python3",
@@ -99,14 +100,21 @@ class OrderedExerciseTests(unittest.TestCase):
             exercise._CASE_RUNNER,
             "9",
             *tail,
-            "--ordered-original-capture",
+            contract_runner._ORIGINAL_CAPTURE_SLOT,
             "6",
             "1234",
+            "xorg-actor-fd-v1",
+            "12",
+            "4321",
         ]
         with patch.object(exercise, "process_command", return_value=command) as process:
             exercise._check_ordered_foreground(runner, runner_path, 123, digest, words)
             process.assert_called_with(123, maximum=32 * 1024)
-            for index, replacement in ((-1, "2234"), (-4, "other-case-pin")):
+            for index, replacement in (
+                (-1, "4432"),
+                (-4, "2234"),
+                (-7, "other-case-pin"),
+            ):
                 original = command[index]
                 command[index] = replacement
                 with self.subTest(index=index), self.assertRaises(ValueError):
