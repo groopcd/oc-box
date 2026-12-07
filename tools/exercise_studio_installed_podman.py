@@ -2008,7 +2008,7 @@ class _InstalledWorkspaceArchive:
         self.foreground._archive_result.wait_ready(deadline=self._deadline)
         self._phase = "ready"
 
-    def _request(self, *, session, window, point, xi2_devices):
+    def _request(self, *, session, window, point, xi2_devices, deadline=None):
         """Deliver one traced proposal; the browser must stay on its original card."""
         self._advance("ready")
         actor, _, pid = _bound_manager_tab(
@@ -2022,13 +2022,18 @@ class _InstalledWorkspaceArchive:
         if route is None:
             raise LiveDriversUnavailable("stock-workspace-archive-click-unavailable")
         require(xi2_devices is not None)
+        if deadline is None:
+            deadline = self._deadline
+        require(
+            type(deadline) in (int, float) and monotonic() < deadline <= self._deadline
+        )
         routed = route(
             self._stock_browser,
             self._tab,
             session=session,
             window=window,
             point=point,
-            deadline=self._deadline,
+            deadline=deadline,
             xi2_devices=xi2_devices,
         )
         require(
@@ -2111,9 +2116,13 @@ class InstalledWorkspaceBackup(_InstalledWorkspaceArchive):
     def _verify_resources(self):
         self._original.require_stopped(deadline=self._deadline)
 
-    def request_backup(self, *, session, window, point, xi2_devices):
+    def request_backup(self, *, session, window, point, xi2_devices, deadline=None):
         self._request(
-            session=session, window=window, point=point, xi2_devices=xi2_devices
+            session=session,
+            window=window,
+            point=point,
+            xi2_devices=xi2_devices,
+            deadline=deadline,
         )
 
     def run_portable_backup(self, *, age_sha256):
@@ -2236,9 +2245,13 @@ class InstalledWorkspaceRestore(_InstalledWorkspaceArchive):
     def _verify_resources(self):
         self._restore.verify()
 
-    def request_restore(self, *, session, window, point, xi2_devices):
+    def request_restore(self, *, session, window, point, xi2_devices, deadline=None):
         self._request(
-            session=session, window=window, point=point, xi2_devices=xi2_devices
+            session=session,
+            window=window,
+            point=point,
+            xi2_devices=xi2_devices,
+            deadline=deadline,
         )
 
     def run_portable_restore(self):
