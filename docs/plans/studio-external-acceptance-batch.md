@@ -325,6 +325,14 @@ cleanup/exit; it does not kill a foreground owner or process group. If cleanup
 cannot be confirmed, stop and retain custody. The outer guest supervisor
 reports disposal separately, never counts it as successful owner completion.
 
+The v2 exercise identifies its exact root-owned runner before loading the
+runner's private callback dispatcher. That dispatcher authenticates the
+complete parent command, case and store binding; the positional worker
+trailer is never an ordinary exercise option. The decline callback returns
+only a closed one-case envelope after positive original-owner and store
+readbacks. An unreaped owner remains held for the outer guest supervisor.
+The shared live-driver gate still refuses before case effects.
+
 For each independent case verify the fresh private store and boot, including
 the empty-store helper immediately before local image load. Retain the same
 engine and canonical immutable resource IDs; except for the scoped v2

@@ -28,6 +28,7 @@ import pty
 import pwd
 import re
 import resource
+import signal
 import socket
 import stat
 import struct
@@ -55,6 +56,9 @@ _ARCHIVE_BACKUP_ARTIFACT = _FIXTURE_PACKAGE + ".archive_backup_artifact"
 _PROVIDER_PROFILE = _FIXTURE_PACKAGE + ".provider_profile"
 _WORKSPACE_SETUP = _FIXTURE_PACKAGE + ".workspace_setup"
 _X11_INPUT = _FIXTURE_PACKAGE + ".x11_input"
+_CONVERSION_DECLINE = _FIXTURE_PACKAGE + ".conversion_decline"
+_CASE_RUNNER = "--ordered-case-runner-fd"
+_CASE_EXERCISE = "--ordered-case-exercise-fd"
 _ORIGINAL_LIVE_CAPTURE = _FIXTURE_PACKAGE + ".original_live_capture"
 _BROWSERS = ("brave", "firefox")
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
@@ -321,10 +325,10 @@ def host_process():
     os.umask(0o077)
 
 
-def process_command(pid):
+def process_command(pid, *, maximum=16 * 1024):
     with (Path("/proc") / str(pid) / "cmdline").open("rb") as stream:
-        raw = stream.read(16 * 1024 + 1)
-    require(len(raw) <= 16 * 1024 and raw.endswith(b"\0"))
+        raw = stream.read(maximum + 1)
+    require(len(raw) <= maximum and raw.endswith(b"\0"))
     return [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
 
 
@@ -336,7 +340,37 @@ def process_parent(pid):
     return int(match[1])
 
 
-def parent_options(runner_path, *, exercise=None):
+def _ordered_prefix(words, marker):
+    require(words.count(marker) == 1)
+    split = words.index(marker)
+    require(
+        split > 0
+        and split + 2 < len(words)
+        and re.fullmatch(r"[1-9][0-9]{0,8}", words[split + 1])
+        and int(words[split + 1]) >= 3
+    )
+    return words[:split]
+
+
+def _guest_runner_path(path):
+    """Trust only the pinned root-owned guest deployment before loading code."""
+    canonical(path)
+    require(path.name == Path(_RUNNER).name and path.parent.name == "tools")
+    for member in (path, *path.parents):
+        info = member.lstat()
+        require(
+            info.st_uid == 0
+            and not info.st_mode & 0o7022
+            and (
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                if member == path
+                else stat.S_ISDIR(info.st_mode)
+            )
+        )
+    return path
+
+
+def parent_options(runner_path, *, exercise=None, ordered=False):
     """Bind the receipt to the documented live runner, not a standalone CLI."""
 
     def current():
@@ -349,12 +383,17 @@ def parent_options(runner_path, *, exercise=None):
         and (peer / "exe").resolve(strict=True)
         == Path(sys.executable).resolve(strict=True)
     )
-    command = process_command(pid)
+    command = process_command(pid, maximum=(32 if ordered else 16) * 1024)
     require(command[1:5] == ["-I", "-S", "-B", str(runner_path)] and current() == pid)
     confirms = {"--confirm-disposable-host", "--confirm-frozen-candidate"}
     switches = confirms | {"--allow-operator-original-send"}
     opts = {}
-    args = iter(command[5:])
+    words = command[5:]
+    # This identifies only the option prefix for runner bootstrap. The
+    # hash-pinned runner authenticates the private tail and child channel.
+    if ordered:
+        words = _ordered_prefix(words, _CASE_RUNNER)
+    args = iter(words)
     for name in args:
         require(re.fullmatch(r"--[a-z][a-z0-9-]*", name) and name not in opts)
         opts[name] = True if name in switches else next(args)
@@ -362,9 +401,11 @@ def parent_options(runner_path, *, exercise=None):
     return pid, opts
 
 
-def bootstrap_runner(path, commit, *, expected=None):
+def bootstrap_runner(path, commit, *, expected=None, ordered=False):
     """Load verified Git bytes, with no checkout on sys.path."""
     require(_COMMIT.fullmatch(commit))
+    if ordered:
+        _guest_runner_path(path)
     data = subprocess.run(
         [
             "/usr/bin/git",
@@ -373,6 +414,7 @@ def bootstrap_runner(path, commit, *, expected=None):
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
+            *(("-c", f"safe.directory={path.parents[1]}") if ordered else ()),
             "-C",
             path.parents[1],
             "show",
@@ -395,7 +437,7 @@ def bootstrap_runner(path, commit, *, expected=None):
     require(0 < len(data) <= _MIB)
     digest = hashlib.sha256(data).hexdigest()
     require(expected is None or digest == expected)
-    if expected is not None:
+    if expected is not None or ordered:
         # The foreground child starts no runner code before checking its pin.
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
         with os.fdopen(fd, "rb") as stream:
@@ -2349,12 +2391,17 @@ def admit_exercise(
     expected=None,
     stock_send=False,
     archive_browser=None,
+    ordered_context=None,
     phase=lambda _: None,
 ):
     """Reconstruct the original runner-bound handoff without importing a checkout."""
     require(
         (exercise is None) == (expected is None)
         and (not stock_send or exercise is not None)
+        and (
+            ordered_context is None
+            or (type(ordered_context) is SimpleNamespace and exercise is None)
+        )
         and (
             archive_browser is None
             or (
@@ -2366,7 +2413,17 @@ def admit_exercise(
         )
     )
     runner_path = canonical(args.runner / _RUNNER)
-    runner_parent, opts = parent_options(runner_path, exercise=exercise)
+    ordered = ordered_context is not None
+    runner_parent, opts = parent_options(
+        runner_path, exercise=exercise, ordered=ordered
+    )
+    if ordered:
+        require(
+            runner_path == ordered_context.runner
+            and runner_parent == ordered_context.parent_pid
+            and opts == ordered_context.runner_options
+            and opts["--expect-runner-commit"] == ordered_context.runner_commit
+        )
     parent = runner_parent if exercise is None else exercise
     require(
         os.getppid() == parent
@@ -2378,10 +2435,14 @@ def admit_exercise(
     )
     phase("runner-pin")
     commit = opts["--expect-runner-commit"]
+    expected_runner = expected[1] if expected is not None else None
+    if ordered:
+        expected_runner = ordered_context.runner_sha256
     runner, runner_sha = bootstrap_runner(
-        runner_path, commit, expected=expected[1] if expected is not None else None
+        runner_path, commit, expected=expected_runner, ordered=ordered
     )
-    runner_git = runner.clean_git(args.runner, commit)
+    git_options = {"trusted_guest_checkout": True} if ordered else {}
+    runner_git = runner.clean_git(args.runner, commit, **git_options)
     pins = {_RUNNER: runner_sha}
     helpers = []
     for name in _COMPANIONS:
@@ -2407,10 +2468,12 @@ def admit_exercise(
         archive_browser=archive_browser,
     )
     phase("tracked-acceptance-profile")
-    source_git = runner.clean_git(canonical(args.source), args.expect_commit)
+    source_git = runner.clean_git(
+        canonical(args.source), args.expect_commit, **git_options
+    )
     profile = runner.source_profile(source_git, contract)
     require(
-        not (stock_send or archive_browser is not None)
+        not (stock_send or archive_browser is not None or ordered)
         or profile == contract.WORKSPACE_ONLY_V2_PROFILE
     )
     phase("admission-pin")
@@ -2418,6 +2481,11 @@ def admit_exercise(
         args, runner, contract, opts, pins, profile=profile
     )
     require(expected is None or receipt_sha == expected[2])
+    if ordered:
+        require(
+            receipt_sha == ordered_context.admission_sha256
+            and receipt["launcher_sha256"] == ordered_context.launcher_sha256
+        )
     phase("frozen-source-and-wheel")
     identity = runner.source_snapshot(
         history, source_git, args.source, args.expect_commit
@@ -2439,7 +2507,7 @@ def admit_exercise(
         runner.read_pin(
             args.admission, maximum=runner._ADMISSION_MAX, expected=receipt_sha
         )
-        current_git = runner.clean_git(args.source, args.expect_commit)
+        current_git = runner.clean_git(args.source, args.expect_commit, **git_options)
         require(
             runner.source_snapshot(
                 history, current_git, args.source, args.expect_commit
@@ -2487,8 +2555,89 @@ def admit_exercise(
     ), contract
 
 
+def run_workspace_only_v2_case(name, *, argv, deadline, context):
+    """Authenticated ordered-worker callback; launch no earlier fallback."""
+    global _admitted_handoff
+    host_process()
+    args = exercise_parser().parse_args(argv)
+    handoff, contract = admit_exercise(args, ordered_context=context)
+    require(
+        _admitted_handoff is None
+        and handoff.profile == contract.WORKSPACE_ONLY_V2_PROFILE
+        and type(deadline) in (int, float)
+        and monotonic() < deadline < float("inf")
+    )
+    _admitted_handoff = handoff
+    try:
+        require_live_drivers(handoff)
+        if name != "conversion-decline":
+            raise LiveDriversUnavailable()
+        with fixture_modules(handoff) as load:
+            decline = load(_CONVERSION_DECLINE)
+            try:
+                result = decline.run(
+                    handoff, disk_mount=disk_mount, deadline=deadline, context=context
+                )
+            except decline.DeclineUnreaped:
+                # The fixture has already made its one cleanup request. Keep
+                # the exact owner and PTY in this process for outer guest
+                # disposition, rather than reporting a successful child reap.
+                print(
+                    "Installed Studio exercise INCOMPLETE: decline-owner-retained",
+                    file=sys.stderr,
+                )
+                while True:
+                    try:
+                        signal.pause()
+                    except KeyboardInterrupt:
+                        continue
+            require(
+                type(result) is decline.DeclineObservation
+                and result.store_sha256 == context.store_sha256
+            )
+            observation = {
+                "format": contract.WORKSPACE_ONLY_FORMATS[handoff.profile][
+                    "observations"
+                ],
+                "profile": handoff.profile,
+                "admission_sha256": handoff.receipt_sha,
+                "browser_control": contract._BROWSER_CONTROL,
+                "podman_version": result.podman_version,
+                "cases": [result.case()],
+            }
+            data = json.dumps(
+                observation, separators=(",", ":"), ensure_ascii=True
+            ).encode("ascii")
+            return data, result.store_sha256, result.podman_version, None, None
+    finally:
+        _admitted_handoff = None
+
+
+def _ordered_exercise(argv):
+    """Identify the root-owned runner, then let it authenticate the full handoff."""
+    host_process()
+    args = exercise_parser().parse_args(_ordered_prefix(argv, _CASE_EXERCISE))
+    runner_path = _guest_runner_path(args.runner / _RUNNER)
+    _, options = parent_options(runner_path, ordered=True)
+    runner, digest = bootstrap_runner(
+        runner_path, options["--expect-runner-commit"], ordered=True
+    )
+    require(runner.workspace_only_v2_exercise_bootstrap(argv) == (runner_path, digest))
+    return runner.workspace_only_v2_exercise_entry(argv, run_workspace_only_v2_case)
+
+
 def main(argv=None):
     global _admitted_handoff
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if _CASE_EXERCISE in argv:
+        try:
+            return _ordered_exercise(argv)
+        except (Exception, KeyboardInterrupt):
+            print(
+                "Installed Studio exercise INCOMPLETE: ordered-case-unverified",
+                file=sys.stderr,
+            )
+            return 1
     args = exercise_parser().parse_args(argv)
     phase = "disposable-runner-child"
 
