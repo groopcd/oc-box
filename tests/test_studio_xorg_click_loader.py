@@ -352,6 +352,7 @@ class SupervisorTests(unittest.TestCase):
         for action_role, tag in (
             ("show-panels", b"P"),
             ("return-chat", b"B"),
+            ("check-original-turn", b"K"),
             ("workspace-backup", b"W"),
             ("workspace-restore", b"T"),
             ("open-status", b"1"),
