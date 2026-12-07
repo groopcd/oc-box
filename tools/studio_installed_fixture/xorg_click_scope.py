@@ -124,6 +124,17 @@ def _role_hit(tab, target, role, deadline, native_origin, root):
         except ImportError:
             raise DeliveryUnverified(_CATEGORY) from None
         return hit(binding, target, deadline, enabled=True, previous=None)
+    if role in ("session-backup-select", "session-backup-request"):
+        try:
+            from . import archive_session_button
+        except ImportError:
+            raise DeliveryUnverified(_CATEGORY) from None
+        hit = (
+            archive_session_button.hit_select
+            if role == "session-backup-select"
+            else archive_session_button.hit_request
+        )
+        return hit(binding, target, deadline, enabled=True, previous=None)
     if role in ("primary", "repeat"):
         control = binding.acquire_send_control(deadline=deadline)
         return actor._hit(binding, control, target, deadline, enabled=True)

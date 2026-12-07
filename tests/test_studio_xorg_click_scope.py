@@ -352,11 +352,51 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(seen.kwargs, {"enabled": True, "previous": None})
             helper.hit.assert_not_called()
 
+    def test_session_backup_uses_the_matching_helper_on_every_placement_sample(self):
+        package = sys.modules[placement.__package__]
+        changed_path = (*_HIT[:-1], ("fixture", "/different-session-control"))
+        for role, name in (
+            ("session-backup-select", "hit_select"),
+            ("session-backup-request", "hit_request"),
+        ):
+            deadline = monotonic() + 5
+            helper = SimpleNamespace(
+                hit_select=Mock(side_effect=AssertionError),
+                hit_request=Mock(side_effect=AssertionError),
+            )
+            hit = Mock(side_effect=[_HIT, _HIT, changed_path])
+            setattr(helper, name, hit)
+            with (
+                self.subTest(role=role),
+                self._inert(_script() * 3) as (raw, _),
+                self._source(raw, expected_hit=None) as (browser, tab),
+                patch.object(package, "archive_session_button", helper, create=True),
+                placement.bind_click_scope(
+                    browser,
+                    tab,
+                    session="2",
+                    action_role=role,
+                    point=_POINT,
+                    deadline=deadline,
+                ) as bound,
+            ):
+                scope = bound.scope
+                self.assertEqual(scope.role, role)
+                with self.assertRaisesRegex(DeliveryUnverified, "placement-unverified"):
+                    bound.recheck(deadline=deadline)
+                self.assertEqual(hit.call_count, 3)
+                for seen in hit.call_args_list:
+                    self.assertEqual(seen.args, (tab._manager, scope.target, deadline))
+                    self.assertEqual(seen.kwargs, {"enabled": True, "previous": None})
+
     def test_only_closed_archive_actions_are_admitted(self):
         browser, tab = self._stocks()
         with patch.object(placement, "_account", side_effect=AssertionError):
             for role in (
                 "session-backup",
+                "session-backup-select-other",
+                "session-backup-request-other",
+                "refresh-sessions",
                 "workspace-restore-other",
                 "Restore workspace",
                 "workspace-backup-other",
