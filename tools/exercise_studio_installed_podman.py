@@ -1240,17 +1240,23 @@ class InstalledSendCase:
         return self.repeat
 
     def deliver_repeat(self):
+        self._owned()
+        # The child asks for the history loan only after the original repeat
+        # document redeems its approval. Awaiting it before the invitation
+        # would block the browser from reaching that document.
+        require("repeat" in self._manager_urls)
         self._advance("repeat", "spent")
         self._relay.deliver(self._plans["repeat"].held)
         self._phase = "delivered"
 
-    def take_invitation(self, foreground, *, deadline):
-        """Read the original owner's link once for the operator's manual open."""
+    def take_invitation(self, foreground, *, create_terminal, deadline):
+        """Make the two reviewed host decisions, then return one manual-open link."""
         self._owned()
         require(
             self._handoff is _admitted_handoff
             and sys.meta_path == [self._loader]
-            and self._phase in ("primary", "delivered")
+            and self._phase in ("primary", "repeat")
+            and type(create_terminal) is bool
             and type(deadline) in (float, int)
             and deadline <= self._deadline
         )
@@ -1262,10 +1268,25 @@ class InstalledSendCase:
             and foreground is current
             and foreground._controls is plan
             and plan._spent
+            and plan._scope is self._relay._scope
+            and plan._case_sha256 == hashlib.sha256(self._plan).hexdigest()
             and type(plan.held) is self._control_module.send.HeldSendChild
             and plan.held._process is foreground.process
+            and deadline <= plan._expires / self._control_module._SECOND
         )
         reader = self._loader.load(_FOREGROUND_INVITATION)
+        profile = self._fixture.profile
+        reader.review_owner(
+            foreground.master,
+            plan.held,
+            workspace=self._workspace,
+            project=self._staged._paths[0],
+            root=self._fixture.ROOT,
+            provider=profile._PROVIDER,
+            model=profile._MODEL,
+            create_terminal=create_terminal,
+            deadline=deadline,
+        )
         invitation = reader.take(foreground.master, plan.held, deadline=deadline)
         self._manager_urls[role] = invitation.manager_url
         self._native_origins[role] = invitation.native_origin

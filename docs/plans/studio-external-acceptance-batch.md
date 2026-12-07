@@ -257,7 +257,12 @@ controlling PTYs and browser windows. Only emit typed answers to positively
 matched current production prompts on the exact synthetic fixture. Read
 pairing and review output in bounded memory; no browser link in argv, files,
 logs, screenshots, or reports. Treat a prompt receipt as admission, not
-completion. Use case-bounded deadlines. On timeout or cancellation the runner
+completion. The installed Send case verifies the workspace, project and native
+root of the separate Send and Terminal prompts on the original controlling PTY
+before typing their fixture decisions. Enroll the repeat tab and redeem its
+approval before waiting for its prior-history loan; the repeat foreground
+requests that loan only after paired Chat is ready. Use case-bounded deadlines.
+On timeout or cancellation the runner
 requests one interrupt of the exact exercise child and waits for its real
 cleanup/exit; it does not kill a foreground owner or process group. If cleanup
 cannot be confirmed, stop and retain custody. The outer guest supervisor
