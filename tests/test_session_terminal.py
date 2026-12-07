@@ -1,11 +1,13 @@
 import base64
+import fcntl
 import hashlib
 from io import BytesIO
 import json
 import os
+import select
 import socket
 import struct
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -13,7 +15,7 @@ from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
 from oc_box import session_terminal as terminal
-from oc_box import tui_terminal
+from oc_box import web_manager_terminal
 from oc_box import web_studio_guest_terminal_attachment as borrowed_terminal
 
 
@@ -432,6 +434,28 @@ class SessionTerminalTests(unittest.TestCase):
             ("competing PTY", {base: {"data": [info, {"id": "pty_other"}]}}),
             ("PID changed", {base: {"data": [{**info, "pid": 43}]}}),
             ("controller selected", {base + "/read": {"data": {"ptyID": pty_id}}}),
+            (
+                "non-integer replay cursor",
+                {
+                    pty + "/snapshot": {
+                        "data": {
+                            "info": {**info, "output": {"tail": "12"}},
+                            "checkpoint": "",
+                        }
+                    }
+                },
+            ),
+            (
+                "invalid replay checkpoint",
+                {
+                    pty + "/snapshot": {
+                        "data": {
+                            "info": {**info, "output": {"tail": 12}},
+                            "checkpoint": "!",
+                        }
+                    }
+                },
+            ),
         )
         events = (
             ("exact exit", started + [text(exited), clean_close], receipt),
@@ -589,7 +613,8 @@ class SessionTerminalTests(unittest.TestCase):
                     else:
                         self.assertEqual(terminal._main(args), expected)
                 if override:
-                    self.assertNotIn(pty + "/snapshot", seen)
+                    if pty + "/snapshot" not in override:
+                        self.assertNotIn(pty + "/snapshot", seen)
                     websocket.assert_not_called()
                     output.assert_not_called()
                 else:
@@ -609,6 +634,12 @@ class SessionTerminalTests(unittest.TestCase):
                         )
 
     def test_counted_minted_client_uses_one_loan_for_metadata_upgrade_and_exit(self):
+        self._check_borrowed_terminal(cancel=False)
+
+    def test_closing_real_pty_at_delayed_snapshot_reaps_without_upgrade(self):
+        self._check_borrowed_terminal(cancel=True)
+
+    def _check_borrowed_terminal(self, *, cancel):
         session, cwd, pty_id, attachment = "ses_fixture", "/project", "pty_a", "T" * 24
         root = "/api/session/" + session
         listing = f"/api/experimental/session/{session}/terminal"
@@ -652,8 +683,21 @@ class SessionTerminalTests(unittest.TestCase):
                 },
             }
             stream = socket.create_connection(listener.getsockname(), timeout=3)
+            if not cancel:
+                try:
+                    high = fcntl.fcntl(stream, fcntl.F_DUPFD_CLOEXEC, 1024)
+                except OSError:
+                    pass  # Low-RLIMIT environments still exercise the same socket path.
+                else:
+                    stream.close()
+                    stream = socket.socket(fileno=high)
             peer, _ = listener.accept()
             marks, errors = [], []
+            waiting_for_snapshot, release_snapshot, saw_checkpoint = (
+                Event(),
+                Event(),
+                Event(),
+            )
 
             def service():
                 try:
@@ -679,12 +723,23 @@ class SessionTerminalTests(unittest.TestCase):
                         for path, reply in responses.items():
                             target, _ = request()
                             self.assertEqual(target, path)
+                            if cancel and path == detail + "/snapshot":
+                                waiting_for_snapshot.set()
+                                self.assertTrue(release_snapshot.wait(4))
                             body = json.dumps(reply).encode()
-                            peer.sendall(
+                            packet = (
                                 b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Type: application/json\r\n"
                                 + f"Content-Length: {len(body)}\r\n\r\n".encode()
                                 + body
                             )
+                            if cancel and path == detail + "/snapshot":
+                                try:
+                                    peer.sendall(packet)
+                                    self.assertEqual(peer.recv(1), b"")
+                                except (BrokenPipeError, ConnectionResetError):
+                                    pass
+                                return
+                            peer.sendall(packet)
                         target, fields = request()
                         route = urlsplit(target)
                         self.assertEqual(route.path, detail + "/connect")
@@ -705,34 +760,34 @@ class SessionTerminalTests(unittest.TestCase):
                                 usedforsecurity=False,
                             ).digest()
                         )
-                        events = [
-                            {
-                                "type": "attached",
-                                "attachmentID": attachment,
-                                "inputProtocol": 1,
-                                "role": "controller",
-                                "info": info,
-                                "replay": {"endOffset": 12},
-                            },
-                            {"type": "replay_complete", "endOffset": 12},
-                            {"type": "exited", "exitCode": 0, "finalOffset": 13},
-                        ]
+                        attached = {
+                            "type": "attached",
+                            "attachmentID": attachment,
+                            "inputProtocol": 1,
+                            "role": "controller",
+                            "info": info,
+                            "replay": {"endOffset": 12},
+                        }
+                        replay = {"type": "replay_complete", "endOffset": 12}
+                        exited = {"type": "exited", "exitCode": 0, "finalOffset": 13}
                         peer.sendall(
                             b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
                             + b"Sec-WebSocket-Accept: "
                             + accept
                             + b"\r\n\r\n"
-                            + b"".join(
-                                frame(json.dumps(event).encode(), opcode=1)
-                                for event in events
-                            )
+                            + frame(json.dumps(attached).encode(), opcode=1)
+                            + frame(json.dumps(replay).encode(), opcode=1)
+                        )
+                        self.assertTrue(saw_checkpoint.wait(4))
+                        peer.sendall(
+                            frame(json.dumps(exited).encode(), opcode=1)
                             + frame(b"\x03\xe8", opcode=8)
                         )
                 except Exception as error:
                     errors.append(error)
 
             provider = Thread(target=service)
-            client = tui_terminal.LocalPTY()
+            client = web_manager_terminal._BoundedPTY(minted=True)
             attempt = SimpleNamespace(
                 terminal=SimpleNamespace(
                     identity=SimpleNamespace(
@@ -758,20 +813,41 @@ class SessionTerminalTests(unittest.TestCase):
                     client.connect(argv, {}, _pass_fds=fds)
                 self.assertEqual(stream.fileno(), -1)
                 channel.take.assert_called_once()
-                self.assertEqual(
-                    client.process.wait(timeout=5), terminal.RESIDENT_MINTED_EXITED_ZERO
-                )
-                self.assertEqual(client.read(), b"checkpoint")
-                self.assertEqual(
-                    client.returncode, terminal.RESIDENT_MINTED_EXITED_ZERO
-                )
-                self.assertEqual(marks[:-1], list(responses))
+                if cancel:
+                    self.assertTrue(waiting_for_snapshot.wait(2))
+                    client.disconnect()
+                    release_snapshot.set()
+                    self.assertEqual(client.returncode, 1)
+                    self.assertFalse(client.native_exit_verified)
+                    self.assertEqual(marks, list(responses))
+                else:
+                    output = bytearray()
+                    end = monotonic() + 4
+                    poller = select.poll()
+                    poller.register(client.fd, select.POLLIN)
+                    while client.fd is not None:
+                        self.assertLess(monotonic(), end)
+                        poller.poll(20)
+                        output.extend(client.read())
+                        if output == b"checkpoint":
+                            saw_checkpoint.set()
+                    self.assertEqual(output, b"checkpoint")
+                    self.assertEqual(
+                        client.returncode, terminal.RESIDENT_MINTED_EXITED_ZERO
+                    )
+                    self.assertTrue(client.native_exit_verified)
+                    self.assertEqual(marks[:-1], list(responses))
+                self.assertTrue(client.cleanup_confirmed)
+                self.assertIsNone(client.process)
                 listener.setblocking(False)
                 with self.assertRaises(BlockingIOError):
                     listener.accept()
             finally:
+                release_snapshot.set()
+                saw_checkpoint.set()
                 stream.close()
-                client.disconnect()
+                if client.fd is not None:
+                    client.disconnect()
                 provider.join(timeout=5)
             self.assertFalse(provider.is_alive())
             self.assertEqual(errors, [])
