@@ -259,7 +259,11 @@ pairing and review output in bounded memory; no browser link in argv, files,
 logs, screenshots, or reports. Treat a prompt receipt as admission, not
 completion. The installed Send case verifies the workspace, project and native
 root of the separate Send and Terminal prompts on the original controlling PTY
-before typing their fixture decisions. Enroll the repeat tab and redeem its
+before typing their fixture decisions. Once the original tab is bound, the
+fixture confirms the exact read scope, makes a separate decision on workspace
+proposals, and declines the separate Settings proposal scope. Browser panel
+activation and each archive operation still need their own gestures and checks.
+Enroll the repeat tab and redeem its
 approval before waiting for its prior-history loan; the repeat foreground
 requests that loan only after paired Chat is ready. Use case-bounded deadlines.
 On timeout or cancellation the runner
@@ -605,6 +609,10 @@ The scoped return to Chat starts on the exact visible native session URL in
 that same tab. It requires stock XI2 delivery to the first-party Chat toggle
 and verifies afterward that Chat is visible and the Original frame is hidden.
 The gesture does not read either draft or verify the rendered transcript.
+The Show approved panels gesture similarly requires the original document's
+exact verified status and hit on the first-party button. Its routing check can
+observe that the button has already been replaced by the approved controls;
+the case still reads back the settled panel before using it.
 
 ### Rendered conversation observation (source only)
 

@@ -289,7 +289,7 @@ def result_parent(entry, handoff, mod, mode):
                     raise AssertionError("repeat history loan blocked the invitation")
                 # Synthetic browser-enrollment success. The fixture PTY tests
                 # exercise the independent reviews and original invitation.
-                case._manager_urls["repeat"] = "synthetic-enrolled-tab"
+                case._reviewed_panels.add("repeat")
                 case.deliver_repeat()
                 os.write(repeat.master, b"\\n")
                 evidence = case.collect_repeat()

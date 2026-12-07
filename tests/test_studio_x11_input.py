@@ -458,6 +458,7 @@ _CHOICE, _CHAT_TOGGLE, _ORIGINAL_TOGGLE, _REFRESH, _FRAME = map(
     _ref, ("choice", "chat_toggle", "original_toggle", "refresh", "frame_host")
 )
 _IFRAME, _NATIVE = map(_ref, ("iframe", "native_document"))
+_LAUNCH, _NOTICE, _GATE, _PANELS = map(_ref, ("launch", "notice", "gate", "panels"))
 _MANAGER_URL = f"http://manager.{'a' * 32}.localhost:8080/studio"
 _ORIGIN = f"http://native.{'a' * 32}.localhost:8081"
 _ROOT = "sesSynthetic"
@@ -473,6 +474,7 @@ class FirstPartyViewGestureTests(unittest.TestCase):
         fault=None,
         core_delivery=True,
         return_to_chat=False,
+        approve_panels=False,
     ):
         server = SyntheticServer(fault)
         server.writes = []
@@ -510,6 +512,10 @@ class FirstPartyViewGestureTests(unittest.TestCase):
         }
         if flattened:
             children[_MAIN] = [_FRAME, _CHAT_TOGGLE, _ORIGINAL_TOGGLE, _CHAT]
+        if approve_panels:
+            children[_MAIN].extend((_LAUNCH, _GATE, _PANELS))
+            children[_LAUNCH] = [_NOTICE]
+            children[_NOTICE] = []
         roles = {
             _MAIN: "landmark",
             _FRAME: "section",
@@ -521,6 +527,10 @@ class FirstPartyViewGestureTests(unittest.TestCase):
             _SEND: "push button",
             _IFRAME: "internal frame",
             _NATIVE: "document web",
+            _LAUNCH: "status bar",
+            _NOTICE: "static",
+            _GATE: "push button",
+            _PANELS: "landmark",
         }
         markup = {
             _MAIN: {"tag": "main"},
@@ -532,6 +542,9 @@ class FirstPartyViewGestureTests(unittest.TestCase):
             _REFRESH: {"tag": "button", "id": "studio-refresh-chat"},
             _SEND: {"tag": "button", "class": "send"},
             _IFRAME: {"tag": "iframe"},
+            _LAUNCH: {"tag": "p", "id": "studio-launch"},
+            _GATE: {"tag": "button", "id": "studio-approval-check"},
+            _PANELS: {"tag": "nav", "id": "studio-approved-panels"},
         }
         names = {
             _CHAT: "Chat",
@@ -539,6 +552,8 @@ class FirstPartyViewGestureTests(unittest.TestCase):
             _ORIGINAL_TOGGLE: "Original OpenCode",
             _REFRESH: "Refresh transcript",
             _IFRAME: "Original OpenCode",
+            _GATE: "Show approved panels",
+            _PANELS: "Approved workspace panels",
         }
         shown = (1 << stock_window._SHOWING) | (1 << stock_window._VISIBLE)
         enabled = (1 << stock_window._ENABLED) | (1 << stock_window._SENSITIVE)
@@ -547,6 +562,8 @@ class FirstPartyViewGestureTests(unittest.TestCase):
             if return_to_chat
             else (_ORIGINAL_TOGGLE if original else _REFRESH)
         )
+        if approve_panels:
+            target = _GATE
         states = {}
 
         def state(node):
@@ -558,14 +575,28 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                 node == _CHAT and show_original
             ):
                 default = 0
+            if (node == _GATE and server.acted) or (
+                node == _PANELS and not server.acted
+            ):
+                default = 0
             return states.get(node, default)
+
+        def name(node):
+            if node == _NOTICE:
+                if server.acted and state(_PANELS):
+                    return "Approved workspace reads are available."
+                return (
+                    "Manager document verified. Type APPROVE in the launcher terminal, "
+                    "then select Show approved panels here."
+                )
+            return names[node]
 
         read = Mock()
         read.bus_id.return_value = _BUS_ID
         read.children.side_effect = children.__getitem__
         read.role.side_effect = roles.__getitem__
         read.markup.side_effect = markup.__getitem__
-        read.name.side_effect = names.__getitem__
+        read.name.side_effect = name
         read.state.side_effect = state
         read.at_point.return_value = target
         read.document_url.return_value = stock_window._original_session_url(
@@ -618,6 +649,9 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                     arguments.update(
                         native_origin=_ORIGIN, root=_ROOT, xi2_devices=(2, 4)
                     )
+                if approve_panels:
+                    gesture = actor.click_show_approved_panels
+                    arguments["xi2_devices"] = (2, 4)
                 return gesture(browser, **(arguments | overrides))
 
             yield SimpleNamespace(
@@ -631,6 +665,7 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                 roles=roles,
                 states=states,
                 shown=shown,
+                enabled=enabled,
                 tab=tab,
             )
 
@@ -670,6 +705,50 @@ class FirstPartyViewGestureTests(unittest.TestCase):
                 self.assertIs(ax.click(xi2_devices=(2, 4)), routed)
                 self.assertEqual(ax.server.writes, [_PRESS_RELEASE])
                 self.assertTrue(ax.raw.closed)
+                core.assert_not_called()
+
+    def test_show_approved_panels_accepts_only_the_documented_async_transition(self):
+        routed = actor.xorg_click_trace.RoutedClick(_TARGET, (10, 20), 2, 4, 25, 26)
+
+        @contextmanager
+        def witness(*_args, **_kwargs):
+            yield SimpleNamespace(dispatch_window=nullcontext, receipt=routed)
+
+        for outcome in (
+            "settled",
+            "pending",
+            "unknown-target",
+            "unexpected-disappearance",
+        ):
+            with (
+                self.subTest(outcome=outcome),
+                self.fixture(approve_panels=True, core_delivery=False) as ax,
+                patch.object(x11, "collect_click") as core,
+                patch.object(
+                    actor.xorg_click_trace, "collect_output_click", side_effect=witness
+                ),
+            ):
+                if outcome == "pending":
+                    ax.states[_GATE] = ax.shown | ax.enabled
+                    ax.states[_PANELS] = 0
+                elif outcome == "unknown-target":
+                    ax.read.at_point.return_value = _REFRESH
+                elif outcome == "unexpected-disappearance":
+                    ax.states[_PANELS] = 0
+                if outcome in ("settled", "pending"):
+                    self.assertIs(ax.click(), routed)
+                else:
+                    error = (
+                        delivery.DeliveryUnverified
+                        if outcome == "unknown-target"
+                        else actor.ClickUnconfirmed
+                    )
+                    with self.assertRaises(error):
+                        ax.click()
+                self.assertEqual(
+                    ax.server.writes,
+                    [] if outcome == "unknown-target" else [_PRESS_RELEASE],
+                )
                 core.assert_not_called()
 
     def test_return_from_exact_original_session_to_chat(self):
