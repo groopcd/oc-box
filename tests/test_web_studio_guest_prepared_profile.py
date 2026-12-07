@@ -758,6 +758,24 @@ class PreparedProfileTests(unittest.TestCase):
                     prompt = terminal.write.call_args.args[0]
                     self.assertIn(f"Workspace: {self.data['id']}", prompt)
                     self.assertIn(f"Root session: {_CHAT_ROOT}", prompt)
+                if case == "declined":
+                    with (
+                        patch.object(
+                            state, "_engine", return_value=("podman", "--remote=false")
+                        ),
+                        patch.object(
+                            state, "_prepared_mounts", return_value=held._mounts
+                        ),
+                    ):
+                        candidate = prepared_carrier.build(held, deadline=deadline)
+                        self.assertEqual(
+                            prepared_wire.decode(candidate.frame, original.seal),
+                            original,
+                        )
+                        prepared_carrier.workspace_control.request_stop(self.path)
+                        with self.assertRaises(prepared_carrier.host.CustodyError):
+                            prepared_carrier.build(held, deadline=deadline)
+                    held._scope = replace(original)
                 with self.assertRaises(prepared_carrier.host.CustodyError):
                     prepared_carrier.build(held, deadline=deadline)
                 allocate.assert_not_called()
