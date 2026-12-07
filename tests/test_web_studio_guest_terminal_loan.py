@@ -9,6 +9,7 @@ import subprocess
 import sys
 from time import monotonic
 import unittest
+from unittest.mock import patch
 
 from oc_box import web_studio_guest_terminal_loan as loan
 
@@ -36,7 +37,7 @@ loan.native._OriginalTerminalPeer.connect = open_socket
 held = object.__new__(loan.native._OriginalTerminalPeer)
 server = loan.OwnerSocketServer(
     wire, held, host_pid=host, host_uid=os.getuid(), host_gid=os.getgid(),
-    seal=b"S" * 32, deadline=monotonic() + 4,
+    seal=b"S" * loan.SEAL_SIZE, deadline=monotonic() + 4,
 )
 try:
     if mode == "ok":
@@ -55,8 +56,17 @@ try:
         bound = int((monotonic() + 4) * loan._SECOND)
         raw = loan._receive(wire, bound, server._sender)
         _, seal, number, nonce, until = loan._FRAME.unpack(raw)
-        with held.connect(deadline=until / loan._SECOND) as stream:
-            loan._send(wire, loan._pack(b"TSL1", seal, number, nonce, until), until, stream)
+        packet = loan._pack(b"TSL1", seal, number, nonce, until)
+        if mode == "pipe":
+            one, two = os.pipe()
+            try:
+                wire.sendmsg([packet], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, loan._FD.pack(one))])
+            finally:
+                os.close(one)
+                os.close(two)
+        else:
+            with held.connect(deadline=until / loan._SECOND) as stream:
+                loan._send(wire, packet, until, stream)
         if mode == "wrong-serial":
             loan._send(wire, loan._pack(b"TSC1", seal, number + 1, nonce, until), until)
         elif mode == "wrong-sender":
@@ -120,7 +130,7 @@ class TerminalLoanTests(unittest.TestCase):
             pidfd=pidfd,
             uid=os.getuid(),
             gid=os.getgid(),
-            seal=b"S" * 32,
+            seal=b"S" * loan.SEAL_SIZE,
             port=listener.getsockname()[1],
             deadline=monotonic() + 4,
         )
@@ -184,7 +194,9 @@ class TerminalLoanTests(unittest.TestCase):
             client = self._client(endpoint, child, pidfd, listener)
             try:
                 until = int((monotonic() + 2) * loan._SECOND)
-                endpoint.send(loan._pack(b"TSQ1", b"S" * 32, 2, b"X" * 16, until))
+                endpoint.send(
+                    loan._pack(b"TSQ1", b"S" * loan.SEAL_SIZE, 2, b"X" * 16, until)
+                )
                 self.assertTrue(select.select([child.stdout], [], [], 2)[0])
                 self.assertEqual(child.stdout.readline(), b"refused\n")
                 listener.setblocking(False)
@@ -201,7 +213,7 @@ class TerminalLoanTests(unittest.TestCase):
             client = self._client(endpoint, child, pidfd, listener)
             try:
                 until = int((monotonic() + 2) * loan._SECOND)
-                frame = loan._pack(b"TSQ1", b"S" * 32, 1, b"X" * 16, until)
+                frame = loan._pack(b"TSQ1", b"S" * loan.SEAL_SIZE, 1, b"X" * 16, until)
                 endpoint.sendmsg(
                     [frame],
                     [
@@ -217,5 +229,42 @@ class TerminalLoanTests(unittest.TestCase):
                 listener.setblocking(False)
                 with self.assertRaises(BlockingIOError):
                     listener.accept()
+            finally:
+                client.close()
+
+    def test_non_socket_reply_does_not_leak_rcvd_or_duplicated_fd(self):
+        with (
+            self._listener() as listener,
+            self._launch(listener, "pipe") as (endpoint, child, pidfd),
+        ):
+            client = self._client(endpoint, child, pidfd, listener)
+            try:
+                baseline = len(os.listdir("/proc/self/fd"))
+                with self.assertRaises(loan.TerminalLoanError):
+                    client.take(deadline=monotonic() + 2)
+                self.assertEqual(len(os.listdir("/proc/self/fd")), baseline - 2)
+            finally:
+                client.close()
+
+    def test_waiter_expiring_after_lock_does_not_poison_channel(self):
+        with (
+            self._listener() as listener,
+            self._launch(listener, "ok") as (endpoint, child, pidfd),
+        ):
+            client = self._client(endpoint, child, pidfd, listener)
+            try:
+                with patch.object(
+                    loan, "_deadline", side_effect=loan.TerminalLoanError
+                ):
+                    with self.assertRaises(loan.TerminalLoanError):
+                        client.take(deadline=monotonic() + 3)
+                self.assertFalse(client._closed)
+                self.assertEqual(client._serial, 0)
+                for _ in range(2):
+                    with client.take(deadline=monotonic() + 3) as stream:
+                        peer, _ = listener.accept()
+                        with peer:
+                            stream.sendall(b"X")
+                            self.assertEqual(peer.recv(1), b"X")
             finally:
                 client.close()

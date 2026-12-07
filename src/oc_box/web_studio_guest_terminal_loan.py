@@ -1,6 +1,7 @@
 """Private connected-socket handoff from the original Terminal supervisor."""
 
 from contextlib import ExitStack
+import errno
 import os
 import re
 import secrets
@@ -11,16 +12,20 @@ from threading import Lock, current_thread
 from time import monotonic, monotonic_ns
 
 if __package__:
+    from .web_studio_guest_resident_authority import SEAL_SIZE
     from . import web_studio_guest_terminal_peer as native
 else:
+    from web_studio_guest_resident_authority import SEAL_SIZE
     import web_studio_guest_terminal_peer as native
 
 
-_FRAME = Struct("!4s32sQ16sQ")
+_FRAME = Struct(f"!4s{SEAL_SIZE}sQ16sQ")
 _CRED = Struct("=iII")
 _FD = Struct("=i")
 _SECOND = 1_000_000_000
 _WINDOW = 5
+_SO_PASSPIDFD = getattr(socket, "SO_PASSPIDFD", 76)
+_SCM_PIDFD = getattr(socket, "SCM_PIDFD", 4)
 
 
 class TerminalLoanError(ValueError):
@@ -46,7 +51,7 @@ def _pack(tag, seal, serial, nonce, until):
 
 
 def _seal(seal):
-    _require(type(seal) is bytes and len(seal) == 32 and any(seal))
+    _require(type(seal) is bytes and len(seal) == SEAL_SIZE and any(seal))
 
 
 def private_pair():
@@ -85,6 +90,11 @@ def _endpoint(endpoint, *, receive_credentials=True, peer_may_autobind=False):
         and not os.get_inheritable(endpoint.fileno())
         and not os.get_blocking(endpoint.fileno())
     )
+    try:
+        _require(endpoint.getsockopt(socket.SOL_SOCKET, _SO_PASSPIDFD) == 0)
+    except OSError as error:
+        if error.errno != errno.ENOPROTOOPT:
+            raise
 
 
 def _send(endpoint, frame, until, stream=None):
@@ -114,10 +124,11 @@ def _receive(endpoint, until, sender, *, into=None, watch=None):
         credentials, descriptors = [], []
         unexpected = False
         for level, kind, data in controls:
-            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            if level == socket.SOL_SOCKET and kind in (socket.SCM_RIGHTS, _SCM_PIDFD):
                 for (fd,) in _FD.iter_unpack(data):
                     cleanup.callback(os.close, fd)
                     descriptors.append(fd)
+                unexpected |= kind == _SCM_PIDFD
             elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
                 credentials.append(data)
             else:
@@ -135,7 +146,13 @@ def _receive(endpoint, until, sender, *, into=None, watch=None):
         _require(fd >= 3 and not os.get_inheritable(fd))
         # Duplicate once, then close the received fd before yielding the
         # independently owned descriptor. Do not leave a second socket alias.
-        return body, into.enter_context(socket.socket(fileno=os.dup(fd)))
+        duplicate = os.dup(fd)
+        try:
+            stream = socket.socket(fileno=duplicate)
+        except BaseException:
+            os.close(duplicate)
+            raise
+        return body, into.enter_context(stream)
 
 
 def _quiet(endpoint, pidfd=None):
@@ -203,11 +220,16 @@ class OwnerSocketClient:
         _require(self._process == os.getpid())
         remaining = deadline - monotonic()
         _require(remaining > 0 and self._lock.acquire(timeout=remaining))
+        attempted = False
         try:
             _require(not self._closed)
             until = int(deadline * _SECOND)
-            self._serial += 1
+            # A waiter that expires without issuing a request has not
+            # spent any step or made the shared channel uncertain.
+            _deadline(until)
             nonce = secrets.token_bytes(16)
+            attempted = True
+            self._serial += 1
             wire, pidfd = self._wire, self._pidfd
             _quiet(wire, pidfd)
             _send(wire, _pack(b"TSQ1", self._seal, self._serial, nonce, until), until)
@@ -233,10 +255,12 @@ class OwnerSocketClient:
                 held.pop_all()
                 return stream
         except (OSError, ValueError, OverflowError):
-            self._close()
+            if attempted:
+                self._close()
             raise TerminalLoanError() from None
         except BaseException:
-            self._close()
+            if attempted:
+                self._close()
             raise
         finally:
             self._lock.release()
@@ -262,7 +286,8 @@ class OwnerSocketServer:
             _seal(seal)
             _require(type(peer) is native._OriginalTerminalPeer)
             # The trusted launcher is outside a sibling PID namespace and
-            # can have kernel-translated PID 0 in this receiver's view.
+            # can have kernel-translated PID 0 in this receiver's view. The
+            # exact host-only endpoint must never be inherited by a helper.
             self._sender = _CRED.pack(host_pid, host_uid, host_gid)
             _require(type(deadline) in (int, float))
             bound = int(deadline * _SECOND)
