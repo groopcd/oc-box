@@ -726,6 +726,8 @@ def pinned_archive_service(host, env, cwd, *, gate, deadline):
         except Exception:
             clean = False
         except BaseException as exc:
+            if history_recovery.local_cleanup_unverified(failure):
+                exc.history_local_cleanup_failed = True
             failure = exc
     if failure is not None and not isinstance(failure, Exception):
         if history_recovery.local_cleanup_unverified(action_failure):
