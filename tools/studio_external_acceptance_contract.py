@@ -936,31 +936,28 @@ def workspace_only_observations(
 
 def workspace_only_v2_worker_observations(
     coordinator,
-    case_snapshots,
     oracle,
     *,
     coordination,
     batch_admission=None,
 ):
-    """Adjudicate four private worker snapshots using the pinned coordinator.
-
-    The supervisor supplies its live OrderedCaseWorkers instance, its pinned
-    coordination module, and same-invocation snapshots in dispatch order.
-    Each snapshot is (admission JSON bytes, raw one-case v2 observation JSON
-    bytes). The worker must commit the SHA-256 of those exact observation bytes
-    in its live result after cleanup and verification. A retained digest or a
-    sanitized case cannot replace that result or supply missing raw evidence.
-
-    An optional operator gesture receipt comes from a separate live witness
-    through the authenticated worker packet. It applies only to that
-    browser's `primary_original_open_code` slot under its own admission.
-    The worker must never reconstruct this digest from the observation snapshot.
-    Return private (worker receipt, sanitized case) pairs only.
-    """
+    """Adjudicate the private snapshots retained by the pinned live coordinator."""
     require(type(coordinator) is coordination.OrderedCaseWorkers)
-    inputs, receipts = coordinator.completed_batch()
+    inputs, snapshots = coordinator.completed_batch()
+    return _worker_observations(inputs, snapshots, oracle, batch_admission, final=True)
+
+
+def require_workspace_only_v2_worker_prefix(
+    coordinator, oracle, *, coordination, batch_admission
+):
+    """Require all nested and cross-case evidence so far before the next launch."""
+    require(type(coordinator) is coordination.OrderedCaseWorkers)
+    inputs, snapshots = coordinator.observed_prefix()
+    _worker_observations(inputs, snapshots, oracle, batch_admission, final=False)
+
+
+def _worker_observations(inputs, snapshots, oracle, batch_admission, *, final):
     profile = WORKSPACE_ONLY_V2_PROFILE
-    require(type(case_snapshots) is tuple and len(case_snapshots) == len(receipts))
     common_admission = (
         None
         if batch_admission is None
@@ -972,9 +969,7 @@ def workspace_only_v2_worker_observations(
     )
     cases = []
     operator_receipts = {}
-    for receipt, snapshots in zip(receipts, case_snapshots, strict=True):
-        require(type(snapshots) is tuple and len(snapshots) == 2)
-        handoff, data = snapshots
+    for receipt, handoff, data in snapshots:
         admission = _worker_snapshot(
             handoff, receipt.admission_sha256, _WORKER_ADMISSION_MAX
         )
@@ -1021,13 +1016,19 @@ def workspace_only_v2_worker_observations(
     operator_receipts = _operator_receipts(
         operator_receipts or None, _ORIGINAL_SEND_SLOTS
     )
-    sanitized, complete = _case_observations(cases, oracle, operator_receipts, profile)
+    sanitized, complete = _case_observations(
+        cases,
+        oracle,
+        operator_receipts,
+        profile,
+        expected_count=None if final else len(snapshots),
+    )
     require(complete)
-    return tuple(zip(receipts, sanitized, strict=True))
+    return tuple((row[0], case) for row, case in zip(snapshots, sanitized, strict=True))
 
 
 def workspace_only_v2_worker_summary(
-    coordinator, case_snapshots, admission, admission_sha256, oracle, *, coordination
+    coordinator, admission, admission_sha256, oracle, *, coordination
 ):
     """Build the public-shape summary from the live, verified coordinator.
 
@@ -1039,7 +1040,6 @@ def workspace_only_v2_worker_summary(
     require_workspace_only_handoff(admission, profile=WORKSPACE_ONLY_V2_PROFILE)
     pairs = workspace_only_v2_worker_observations(
         coordinator,
-        case_snapshots,
         oracle,
         coordination=coordination,
         batch_admission=admission,
@@ -1106,8 +1106,10 @@ def _observations(
     return {**report, "cases": sanitized}, complete
 
 
-def _case_observations(cases, oracle, receipts, profile):
+def _case_observations(cases, oracle, receipts, profile, *, expected_count=None):
     expected_cases = _CASES_BY_PROFILE[profile]
+    if expected_count is None:
+        expected_count = len(expected_cases)
     gap_check = workspace_only_oracle(oracle, profile)[0] if profile else None
     complete = True
     stores = set()
@@ -1245,7 +1247,7 @@ def _case_observations(cases, oracle, receipts, profile):
         )
         sanitized.append(row)
     require(not receipts)
-    return sanitized, complete and len(sanitized) == len(expected_cases)
+    return sanitized, complete and len(sanitized) == expected_count
 
 
 def _checks_match(row, keys, expected):
