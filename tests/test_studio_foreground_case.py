@@ -147,32 +147,25 @@ class ConsoleObservationTests(unittest.TestCase):
         self.assertEqual(start.call_args.kwargs["artifacts"], _ARTIFACTS)
         self.assertIs(start.call_args.kwargs["sources"], self.sources)
 
-    def test_opted_in_primary_only_publishes_after_send_service_completes(self):
+    def test_opted_in_primary_passes_the_result_without_wrapping_the_callback(self):
         plan = self.stage(terminal_identity=True)
         self.assertTrue(plan.startswith(prepared_terminal_identity.CASE_PREFIX))
-        run = object()
         owner = Mock()
-        owner.service.side_effect = [False, True]
 
         @contextmanager
         def watch(*_, service, deadline):
-            self.assertIsNot(service, owner.service)
-            self.assertIs(service(run, deadline=deadline), False)
-            publish.assert_not_called()
-            self.assertIs(service(run, deadline=deadline), True)
-            publish.assert_called_once_with(self.result, owner, run, deadline=deadline)
+            self.assertIs(service, owner.service)
             yield object()
 
         with (
             patch.object(
                 case.send, "ForegroundSendService", return_value=nullcontext(owner)
-            ),
+            ) as start,
             patch.object(case.send.installed, "_observe_installed_workspace", watch),
-            patch.object(prepared_terminal_identity, "publish") as publish,
             self.assertRaises(SystemExit),
             self.arm(plan),
         ):
-            # The live frame is distinct from the ordinary result at exit.
+            self.assertIs(start.call_args.kwargs["terminal_result"], self.result)
             self.result.publish.assert_not_called()
             raise SystemExit(130)
         self.result.publish.assert_not_called()

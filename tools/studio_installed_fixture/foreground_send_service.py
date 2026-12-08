@@ -51,6 +51,7 @@ class ForegroundSendService:
         artifacts,
         image_id,
         observe_profile,
+        terminal_result=None,
     ):
         _require(
             current_thread() is main_thread()
@@ -71,6 +72,15 @@ class ForegroundSendService:
             and type(artifacts) is ReviewedArtifacts
             and release._sha(image_id)
             and callable(observe_profile)
+            and (
+                terminal_result is None
+                or (
+                    role == "primary"
+                    and type(terminal_result) is foreground_controls._ChildResult
+                    and terminal_result._scope is scope
+                    and terminal_result._terminal_enabled is True
+                )
+            )
         )
         self._pid, self._parent = os.getpid(), os.getppid()
         self._controls, self._scope, self._root, self._browser = (
@@ -86,6 +96,7 @@ class ForegroundSendService:
             observe_profile,
         )
         self._role, self._control_deadline = role, controls.deadline
+        self._terminal_result = terminal_result
         self._release = controls.release
         self._roles = foreground_controls._ROLES[role][1]
         _require(type(controls.sends) is dict and tuple(controls.sends) == self._roles)
@@ -327,6 +338,13 @@ class ForegroundSendService:
                 return False
             self._stack.close()
             self._ready = True
+            if self._terminal_result is not None:
+                from . import prepared_terminal_identity
+
+                _require(self.cleanup_confirmed and monotonic() < until)
+                prepared_terminal_identity.publish(
+                    self._terminal_result, self, run, deadline=until
+                )
             return True
         except BaseException as error:
             self._failed = True

@@ -157,28 +157,16 @@ def observe_console(handoff, controls, plan, *, workspace, root, result):
             artifacts=artifacts,
             image_id=image,
             observe_profile=observe_profile,
+            terminal_result=result if transfer_terminal else None,
         ) as service,
     ):
-
-        def service_with_prepared_terminal(run, *, deadline):
-            # Keep both Send slots and their runtime gates. The extra frame
-            # is published only once from this same installed wait callback.
-            if not service.service(run, deadline=deadline):
-                return False
-            from . import prepared_terminal_identity as prepared_terminal
-
-            prepared_terminal.publish(result, service, run, deadline=deadline)
-            return True
-
         try:
             with send.installed._observe_installed_workspace(
                 handoff.args.oc_box,
                 path,
                 root,
                 deadline=controls.deadline,
-                service=service_with_prepared_terminal
-                if transfer_terminal
-                else service.service,
+                service=service.service,
             ) as observation:
                 yield
         except SystemExit as exit_status:
