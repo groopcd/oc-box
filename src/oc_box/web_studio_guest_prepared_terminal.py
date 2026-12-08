@@ -38,7 +38,7 @@ terminal = supervisor.terminal_exit
 _require = prepared._require
 
 
-def _confirmed_oci_label():
+def _confirmed_oci_state():
     """Refuse until a qualified protected carrier binds the local readbacks."""
     # The private OCI exchange can authenticate the issuer's confirmation,
     # but no approved carrier supplies the creation-time crun observation
@@ -198,7 +198,7 @@ class _PlacedPrepared:
     """
 
     def __init__(self, owner, local, shell, bun_cache, *, deadline):
-        original_label = _confirmed_oci_label()
+        original_label, original_speculation = _confirmed_oci_state()
         _require(
             type(owner) is _PlacedSupervisor
             and owner._placed is None
@@ -229,6 +229,7 @@ class _PlacedPrepared:
         )
         self.owner, self._scope, self.root = owner, scope, review.root
         self._sibling, self._original_label, self._shell = local, original_label, shell
+        self._original_speculation = original_speculation
         self._bun_cache = bun_cache
         self._peer = self._listener = self._requests = self._terminal = None
         self._source = None
@@ -249,7 +250,11 @@ class _PlacedPrepared:
         )
         try:
             oci.verify_placed_restrictions(
-                self._sibling, self._original_label, *children, deadline=deadline
+                self._sibling,
+                self._original_label,
+                *children,
+                speculation=self._original_speculation,
+                deadline=deadline,
             )
         except oci.TerminalOCIError:
             self._original_label = None

@@ -56,29 +56,6 @@ _F_SEAL_FUTURE_WRITE = 0x0010
 _F_SEAL_EXEC = 0x0020
 _SECCOMP_SET_MODE_FILTER = 1
 _SPEC_ALLOW = 4
-_PR_GET_SPECULATION_CTRL = 52
-_SPECULATION_FIELDS = (b"Speculation_Store_Bypass", b"SpeculationIndirectBranch")
-# Reviewed Linux 7.3.4 x86 prctl results and their procfs encodings.
-_SPECULATION_LABELS = (
-    {
-        0: b"not vulnerable",
-        2: b"vulnerable",
-        4: b"globally mitigated",
-        3: b"thread vulnerable",
-        5: b"thread mitigated",
-        9: b"thread force mitigated",
-        # PR_SPEC_PRCTL | PR_SPEC_DISABLE_NOEXEC also prints "vulnerable".
-        17: b"vulnerable",
-    },
-    {
-        0: b"not affected",
-        2: b"always enabled",
-        4: b"always disabled",
-        3: b"conditional enabled",
-        5: b"conditional disabled",
-        9: b"conditional force disabled",
-    },
-)
 _SUPPORTED_KERNEL_RELEASE = b"7.3.4+deb13-amd64"
 _KERNEL_IMAGE_SHA256 = (
     "954e792b6f3772e3e73ce4b91dd1ef322cbbc0f330249c79c831ae0c8ce0a6b0"
@@ -356,28 +333,6 @@ def _status(task):
     return _kernel_attr(task, b"status", 8192)
 
 
-def _status_speculation(status):
-    seen = oci._status_fields(status, _SPECULATION_FIELDS)
-    controls = []
-    for field, labels in zip(_SPECULATION_FIELDS, _SPECULATION_LABELS, strict=True):
-        matches = [code for code, label in labels.items() if label == seen.get(field)]
-        _require(len(matches) == 1)
-        controls.append(matches[0])
-    return tuple(controls)
-
-
-def _self_speculation(libc, status):
-    # Reject ambiguous text even if a GET could distinguish the local task:
-    # the issuer must independently verify the same state over pinned procfs.
-    expected = _status_speculation(status)
-    current = tuple(
-        libc.prctl(_PR_GET_SPECULATION_CTRL, control, 0, 0, 0)
-        for control in (0, 1)  # PR_SPEC_STORE_BYPASS, PR_SPEC_INDIRECT_BRANCH
-    )
-    _require(current == expected)
-    return current
-
-
 def _pidfd_pid(task, fd):
     rows = re.findall(
         rb"^Pid:\t([1-9][0-9]{0,9})$",
@@ -491,7 +446,7 @@ def _load_one(
         )
         libc = ctypes.CDLL(None, use_errno=True)
         _check_child_cut(libc)
-        _require(_self_speculation(libc, status) == speculation_before)
+        _require(oci._self_speculation(libc, status) == speculation_before)
         # Target only this thread with the witnessed flags, with no fallback.
         length = len(program) // ctypes.sizeof(_SockFilter)
         instructions = (_SockFilter * length).from_buffer_copy(program)
@@ -506,7 +461,7 @@ def _load_one(
         status = _status(task)
         oci.verify_parked_status(status, inherited_filters=inherited_filters)
         _check_child_cut(libc)
-        _require(_self_speculation(libc, status) == speculation_after)
+        _require(oci._self_speculation(libc, status) == speculation_after)
 
 
 def _pidfd_stamp(fd):
@@ -831,7 +786,7 @@ class _ParkedChildSelection:
         libc = ctypes.CDLL(None, use_errno=True)
         _check_child_cut(libc)
         status = _status(task)
-        _require(_self_speculation(libc, status) == speculation_after)
+        _require(oci._self_speculation(libc, status) == speculation_after)
         # The retained procfs is in the issuer's active PID namespace. Its
         # NSpid hierarchy tells whether the issuer is visible to this receiver.
         hierarchy = oci._status_fields(status, (b"NSpid",)).get(b"NSpid", b"").split()
@@ -861,7 +816,7 @@ class _ParkedChildSelection:
         self._check_task(task, pid, start)
         self._same_user_namespace(task)
         _check_child_cut(libc)
-        _require(_self_speculation(libc, _status(task)) == speculation_after)
+        _require(oci._self_speculation(libc, _status(task)) == speculation_after)
 
     def queue_confirmation(
         self, *, inherited_filters, active_lsms, speculation_after, recheck, deadline
@@ -891,7 +846,7 @@ class _ParkedChildSelection:
         self._check_direct(pidfd, task, pid, start)
         status = _status(task)
         oci.verify_parked_status(status, inherited_filters=inherited_filters)
-        _require(_status_speculation(status) == speculation_after)
+        _require(oci._status_speculation(status) == speculation_after)
         _lsm_task(task, active_lsms)
         self._check_direct(pidfd, task, pid, start)
         _require(
@@ -964,10 +919,10 @@ class _OriginalRuntimeScope:
         self._directory = self._state_directory(stack)
         self._watch = select.poll()
         self._watch.register(self._pidfd, select.POLLIN)
-        self._speculation_before = _self_speculation(
+        self._speculation_before = oci._self_speculation(
             ctypes.CDLL(None, use_errno=True), _status(self._issuer)
         )
-        self._speculation_after = _status_speculation(_status(self._init))
+        self._speculation_after = oci._status_speculation(_status(self._init))
         self._selection = _ParkedChildSelection(
             stack, self._proc, self._issuer, self._issuer_pid, measured.init_pid
         )
@@ -1026,7 +981,7 @@ class _OriginalRuntimeScope:
             status = _status(task)
             _require_single_thread(status)
             _check_chain(status, count)
-            _require(_status_speculation(status) == speculation)
+            _require(oci._status_speculation(status) == speculation)
             _lsm_task(task, names)
         _lsm_task(self_task, names)
         _require(not self._watch.poll(0))

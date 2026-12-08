@@ -33,6 +33,29 @@ _ERRNO_ENOSYS, _ALLOW = 0x00050026, 0x7FFF0000
 _STOCK_RETURNS = frozenset((0, 0x00050001, 0x00050016, _ERRNO_ENOSYS, _ALLOW))
 _CAP_FIELDS = (b"CapInh", b"CapPrm", b"CapEff", b"CapBnd", b"CapAmb")
 _PR_GET_DUMPABLE = 3
+_PR_GET_SPECULATION_CTRL = 52
+_SPECULATION_FIELDS = (b"Speculation_Store_Bypass", b"SpeculationIndirectBranch")
+# Audited Linux x86 prctl results and their procfs encodings. Two distinct
+# store-bypass controls can both print "vulnerable"; that value is ambiguous.
+_SPECULATION_LABELS = (
+    {
+        0: b"not vulnerable",
+        2: b"vulnerable",
+        4: b"globally mitigated",
+        3: b"thread vulnerable",
+        5: b"thread mitigated",
+        9: b"thread force mitigated",
+        17: b"vulnerable",
+    },
+    {
+        0: b"not affected",
+        2: b"always enabled",
+        4: b"always disabled",
+        3: b"conditional enabled",
+        5: b"conditional disabled",
+        9: b"conditional force disabled",
+    },
+)
 _TASK_DIRECTORY = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 
 
@@ -236,6 +259,28 @@ def _read_status(task):
         return stream.read(8193)
 
 
+def _status_speculation(status):
+    seen = _status_fields(status, _SPECULATION_FIELDS)
+    controls = []
+    for field, labels in zip(_SPECULATION_FIELDS, _SPECULATION_LABELS, strict=True):
+        matches = [code for code, label in labels.items() if label == seen.get(field)]
+        _require(len(matches) == 1)
+        controls.append(matches[0])
+    return tuple(controls)
+
+
+def _self_speculation(libc, status):
+    # A local getter cannot make an ambiguous procfs reading comparable to
+    # another task. Both representations must identify the same state.
+    expected = _status_speculation(status)
+    current = tuple(
+        libc.prctl(_PR_GET_SPECULATION_CTRL, control, 0, 0, 0)
+        for control in (0, 1)  # PR_SPEC_STORE_BYPASS, PR_SPEC_INDIRECT_BRANCH
+    )
+    _require(current == expected)
+    return current
+
+
 def _read_lsm_context(task):
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open("attr/current", flags, dir_fd=task), "rb") as stream:
@@ -275,16 +320,25 @@ def verify_parked_status(status, *, inherited_filters):
     _verify_restrictions(status, inherited_filters, parked=True)
 
 
-def verify_placed_restrictions(sibling, original_label, *children, deadline):
+def verify_placed_restrictions(
+    sibling, original_label, *children, speculation, deadline
+):
     """Corroborate a confirmed single-filter install in the local PID view."""
     try:
         _require(
             type(sibling) is _LocalSibling
             and type(original_label) is bytes
+            and type(speculation) is tuple
+            and len(speculation) == 2
+            and all(type(control) is int for control in speculation)
             and sibling.census(*children, deadline=deadline) is sibling
             and _dumpable() == 0
         )
-        verify_parked_status(_read_status(sibling._task), inherited_filters=0)
+        status = _read_status(sibling._task)
+        verify_parked_status(status, inherited_filters=0)
+        _require(
+            _self_speculation(ctypes.CDLL(None, use_errno=True), status) == speculation
+        )
         _require(_read_lsm_context(sibling._task) == original_label)
         with ExitStack() as tasks:
             for child in children:
@@ -292,7 +346,9 @@ def verify_placed_restrictions(sibling, original_label, *children, deadline):
                 fd = os.open(str(child), _TASK_DIRECTORY, dir_fd=sibling._proc)
                 tasks.callback(os.close, fd)
                 _require(prepared._mount(fd) == prepared._mount(sibling._proc))
-                _verify_restrictions(_read_status(fd), 0, parked=False)
+                status = _read_status(fd)
+                _verify_restrictions(status, 0, parked=False)
+                _require(_status_speculation(status) == speculation)
                 _require(_read_lsm_context(fd) == original_label)
         _require(sibling.census(*children, deadline=deadline) is sibling)
     except (OSError, ValueError, OverflowError):

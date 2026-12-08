@@ -193,7 +193,7 @@ class RuntimeEvidenceTests(unittest.TestCase):
         self,
     ):
         state = b"Speculation_Store_Bypass:\tthread force mitigated\nSpeculationIndirectBranch:\tconditional enabled\n"
-        self.assertEqual(loader._status_speculation(state), (9, 3))
+        self.assertEqual(loader.oci._status_speculation(state), (9, 3))
         for raw in (
             state.replace(b"thread force mitigated", b"vulnerable"),
             state.replace(b"thread force mitigated", b"unknown"),
@@ -202,15 +202,15 @@ class RuntimeEvidenceTests(unittest.TestCase):
             state.splitlines(keepends=True)[0],
         ):
             with self.subTest(raw=raw), self.assertRaises(_ERROR):
-                loader._status_speculation(raw)
+                loader.oci._status_speculation(raw)
         with patch("ctypes.CDLL") as library:
             for responses in ((5, 3), (9, 5), (9, -1)):
                 library.return_value.prctl.side_effect = responses
                 with self.subTest(responses=responses), self.assertRaises(_ERROR):
-                    loader._self_speculation(library.return_value, state)
+                    loader.oci._self_speculation(library.return_value, state)
             library.return_value.prctl.side_effect = (9, 3)
             self.assertEqual(
-                loader._self_speculation(library.return_value, state), (9, 3)
+                loader.oci._self_speculation(library.return_value, state), (9, 3)
             )
 
     def test_running_kernel_requires_exact_unique_build_id_from_sysfs(self):
@@ -439,7 +439,7 @@ def _probe_filter(mode, flags):
             loader._establish_child_cut(task)
         program = _PROGRAM
         expected_count = baseline
-        speculation_before = loader._self_speculation(libc, loader._status(task))
+        speculation_before = loader.oci._self_speculation(libc, loader._status(task))
         speculation_after = speculation_before
         if mode == "wrong-before":
             speculation_before = (speculation_before[0], -1)
@@ -465,7 +465,7 @@ def _probe_filter(mode, flags):
             assert libc.syscall(110) == -1 and ctypes.get_errno() == errno.ENOSYS
             assert _synthetic_mac_state(task) == before_lsm
             assert (
-                loader._self_speculation(libc, loader._status(task))
+                loader.oci._self_speculation(libc, loader._status(task))
                 == speculation_after
             )
             return "installed"
@@ -557,7 +557,7 @@ def _probe_selection(mode):
         proc = _open_dir(files, "/proc")
         issuer = loader._self_task(files, proc)
         baseline = _current_filters(issuer)
-        speculation = loader._status_speculation(loader._status(issuer))
+        speculation = loader.oci._status_speculation(loader._status(issuer))
         if mode not in ("stale", "revoked", "not-stopped"):
             caps = oci._status_fields(loader._status(issuer), oci._CAP_FIELDS)
             if int(caps[b"CapBnd"], 16) and not int(caps[b"CapEff"], 16) & (1 << 8):

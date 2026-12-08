@@ -36,6 +36,8 @@ _STATUS = (
     b"CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n"
     b"CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\n"
     b"CapAmb:\t0000000000000000\n"
+    b"Speculation_Store_Bypass:\tthread force mitigated\n"
+    b"SpeculationIndirectBranch:\tconditional enabled\n"
 )
 
 
@@ -247,9 +249,16 @@ class ParkedOCIReadbackTests(unittest.TestCase):
         deadline = monotonic() + 3
 
         def check():
-            oci.verify_placed_restrictions(local, label, 17, deadline=deadline)
+            oci.verify_placed_restrictions(
+                local, label, 17, speculation=(9, 3), deadline=deadline
+            )
 
-        with patch.object(oci, "_dumpable", return_value=0) as dumpable:
+        with (
+            patch.object(oci, "_dumpable", return_value=0) as dumpable,
+            patch.object(
+                oci, "_self_speculation", return_value=(9, 3)
+            ) as self_speculation,
+        ):
             check()
             self.assertEqual(local.census.call_count, 2)
             local.census.assert_called_with(17, deadline=deadline)
@@ -262,7 +271,18 @@ class ParkedOCIReadbackTests(unittest.TestCase):
             )
             with self.assertRaises(oci.TerminalOCIError):
                 check()
+            for changed in (b"thread mitigated", b"vulnerable"):
+                with self.subTest(changed=changed):
+                    (child / "status").write_bytes(
+                        _STATUS.replace(b"thread force mitigated", changed)
+                    )
+                    with self.assertRaises(oci.TerminalOCIError):
+                        check()
             (child / "status").write_bytes(_STATUS)
+            self_speculation.return_value = (5, 3)
+            with self.assertRaises(oci.TerminalOCIError):
+                check()
+            self_speculation.return_value = (9, 3)
             dumpable.return_value = 1
             with self.assertRaises(oci.TerminalOCIError):
                 check()
