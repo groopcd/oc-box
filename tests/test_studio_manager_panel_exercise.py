@@ -347,7 +347,6 @@ class ManagerPanelExerciseTests(unittest.TestCase):
                 browser._binding = tab
                 with bind as witness:
                     _show_dock(tree)
-                    tree.children[_MAIN].insert(0, _HOST)
                     _line(tree, "client", manager._LOCAL_CLIENT, card=_CARD)
                     if problem == "already-set":
                         _line(tree, "update", _CONFIRMED, card=_CARD)

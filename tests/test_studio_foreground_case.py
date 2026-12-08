@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tools.studio_installed_fixture import foreground_case as case
+from tools.studio_installed_fixture import prepared_terminal_identity
 
 
 _WORKSPACE = "a" * 32
@@ -53,7 +54,7 @@ class ConsoleObservationTests(unittest.TestCase):
             patch.object(case.box, "state_root", return_value=root / "state")
         )
 
-    def stage(self, browser="brave"):
+    def stage(self, browser="brave", *, terminal_identity=False):
         self.controls.deadline = monotonic() + 5
         staged = self.enterContext(
             case.profile.stage_profile(
@@ -65,7 +66,11 @@ class ConsoleObservationTests(unittest.TestCase):
             )
         )
         plan, binding = case.claim_stage(
-            self.handoff, staged, browser=browser, artifacts=_ARTIFACTS
+            self.handoff,
+            staged,
+            browser=browser,
+            artifacts=_ARTIFACTS,
+            terminal_identity=terminal_identity,
         )
         case.verify_stage(staged, binding, deadline=self.controls.deadline)
         with self.assertRaises(case.send.ForegroundSendRefused):
@@ -141,6 +146,29 @@ class ConsoleObservationTests(unittest.TestCase):
         self.result.publish.assert_called_once_with(browser="brave", evidence=evidence)
         self.assertEqual(start.call_args.kwargs["artifacts"], _ARTIFACTS)
         self.assertIs(start.call_args.kwargs["sources"], self.sources)
+
+    def test_opted_in_primary_passes_the_result_without_wrapping_the_callback(self):
+        plan = self.stage(terminal_identity=True)
+        self.assertTrue(plan.startswith(prepared_terminal_identity.CASE_PREFIX))
+        owner = Mock()
+
+        @contextmanager
+        def watch(*_, service, deadline):
+            self.assertIs(service, owner.service)
+            yield object()
+
+        with (
+            patch.object(
+                case.send, "ForegroundSendService", return_value=nullcontext(owner)
+            ) as start,
+            patch.object(case.send.installed, "_observe_installed_workspace", watch),
+            self.assertRaises(SystemExit),
+            self.arm(plan),
+        ):
+            self.assertIs(start.call_args.kwargs["terminal_result"], self.result)
+            self.result.publish.assert_not_called()
+            raise SystemExit(130)
+        self.result.publish.assert_not_called()
 
     def test_nonzero_console_exit_is_preserved_and_false_successes_are_refused(self):
         plan = self.stage()

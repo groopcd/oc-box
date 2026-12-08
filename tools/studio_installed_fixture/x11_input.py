@@ -18,6 +18,7 @@ from weakref import WeakSet
 
 from . import archive_session_button, archive_workspace_button, manager_panel_navigation
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
+from . import terminal_attach_button, terminal_size_controls
 from . import xorg_click_loader, xorg_click_trace
 from .x11_collect import _primary_mapping, _xtest_version
 
@@ -63,6 +64,16 @@ class _ViewButton(Enum):
         "Request: Back up sessions",
         "push button",
     )
+    TERMINAL_ATTACH = (
+        terminal_attach_button.ROLE,
+        terminal_attach_button.LABEL,
+        "push button",
+    )
+    TERMINAL_SIZE = (
+        terminal_size_controls.ROLE,
+        terminal_size_controls.LABEL,
+        "push button",
+    )
 
 
 _VIEW_ROLES = {
@@ -75,6 +86,12 @@ _VIEW_ROLES = {
     _ViewButton.CHECK_ORIGINAL: "check-original-turn",
     _ViewButton.SESSION_BACKUP_SELECT: "session-backup-select",
     _ViewButton.SESSION_BACKUP_REQUEST: "session-backup-request",
+    _ViewButton.TERMINAL_ATTACH: terminal_attach_button.ROLE,
+    _ViewButton.TERMINAL_SIZE: terminal_size_controls.ROLE,
+}
+_TERMINAL_HITS = {
+    _ViewButton.TERMINAL_ATTACH: terminal_attach_button.hit,
+    _ViewButton.TERMINAL_SIZE: terminal_size_controls.hit,
 }
 _ARCHIVE_HITS = {
     _ViewButton.WORKSPACE_BACKUP: archive_workspace_button.hit,
@@ -508,6 +525,77 @@ def click_check_original_turn(
     )
 
 
+def click_terminal_attachment(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Deliver only the original document's request for host review."""
+    return _click_terminal_control(
+        browser,
+        tab,
+        _ViewButton.TERMINAL_ATTACH,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def click_terminal_size_controls(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Open only the original dock's exact-size disclosure."""
+    return _click_terminal_control(
+        browser,
+        tab,
+        _ViewButton.TERMINAL_SIZE,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def _click_terminal_control(
+    browser,
+    tab,
+    control,
+    *,
+    native_origin,
+    root,
+    session,
+    window,
+    point,
+    deadline,
+    xi2_devices,
+):
+    original = (
+        stock_window._original_session_url(tab._url, native_origin, root)
+        if type(tab) is stock_window._ExistingTab
+        else None
+    )
+    delivery._require(
+        original is not None and xi2_devices is not None,
+        "x11-studio-view-tab-unverified",
+    )
+    return _click_view(
+        browser,
+        tab,
+        control,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+        original_url=original,
+    )
+
+
 def click_show_approved_panels(
     browser, tab, *, session, window, point, deadline, xi2_devices
 ):
@@ -706,7 +794,15 @@ def _arm_button(
             manager_panel_navigation.Panel,
         )
         and (
-            (control in (_ViewButton.CHAT, _ViewButton.CHECK_ORIGINAL))
+            (
+                control
+                in (
+                    _ViewButton.CHAT,
+                    _ViewButton.CHECK_ORIGINAL,
+                    _ViewButton.TERMINAL_ATTACH,
+                    _ViewButton.TERMINAL_SIZE,
+                )
+            )
             == (type(original_url) is str)
         )
         and ((xi2_devices is not None) == (type(action_role) is str))
@@ -825,6 +921,15 @@ def _arm_button(
                         binding,
                         target,
                         bound,
+                        enabled=enabled,
+                        previous=None if expected is None else expected[1],
+                    )
+                elif type(control) is _ViewButton and control in _TERMINAL_HITS:
+                    path = _TERMINAL_HITS[control](
+                        binding,
+                        target,
+                        bound,
+                        original_url=original_url,
                         enabled=enabled,
                         previous=None if expected is None else expected[1],
                     )

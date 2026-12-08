@@ -34,6 +34,7 @@ _SECOND = 10**9
 _MAX_SECONDS = 600
 _RESULT = b"OSR1"
 _REPEAT_RESULT = b"OSR2"
+_TERMINAL_CASE_PREFIX = b"OST1\0"
 _RESULT_FIELDS = {"binding", "browser", "case_sha256", "role", "sends"}
 _REPEAT_PROOF_FIELDS = {
     "repeat_before_send_turns_sha256",
@@ -169,6 +170,8 @@ class ParentForegroundControls:
         self._role, self._browser, self._relay = role, browser, relay
         self._owner = current_thread(), os.getpid()
         self._reserved = self._spent = self._result_spent = False
+        self._terminal_enabled = self._terminal_spent = False
+        self._terminal_received = False
         self._scope = self._case_sha256 = None
         self.held = None
         self.repeat_proof = None
@@ -202,6 +205,9 @@ class ParentForegroundControls:
         _fresh(self._expires)
         self._scope = scope
         self._case_sha256 = sha256(case_plan).hexdigest()
+        self._terminal_enabled = self._role == "primary" and case_plan.startswith(
+            _TERMINAL_CASE_PREFIX
+        )
         self._reserved = True
 
     def grant(self, wire, process, pins, *, case_plan=b""):
@@ -249,6 +255,18 @@ class ParentForegroundControls:
             ]
             _require(wire.sendmsg([frame], ancillary) == len(frame))
 
+    def take_prepared_terminal(self, witness, clicks, *, workspace, project, deadline):
+        """Consume the original live PTY frame before ordinary result collection."""
+        from . import prepared_terminal_identity as terminal
+
+        self._owned()
+        with terminal._fixed_errors():
+            terminal._require(self._terminal_enabled and not self._terminal_spent)
+            self._terminal_spent = True
+            receipt = terminal.take(self, witness, clicks, workspace, project, deadline)
+            self._terminal_received = True
+            return receipt
+
     def _collect_result(self):
         """Return fields only after this foreground's strict EOF and exact reap."""
         self._owned()
@@ -259,6 +277,7 @@ class ParentForegroundControls:
                 held = self.held
                 _result_require(
                     self._spent
+                    and (not self._terminal_enabled or self._terminal_received)
                     and self._case_sha256 is not None
                     and self._result_loan.fileno() < 0
                     and type(held) is send.HeldSendChild
@@ -364,6 +383,10 @@ class _ChildResult(release._ReleaseChild):
     def __init__(self, fd, scope, role, case_plan, *, deadline):
         super().__init__(fd, scope, deadline=deadline)
         self._role, self._case_sha256 = role, sha256(case_plan).hexdigest()
+        self._terminal_enabled = role == "primary" and case_plan.startswith(
+            _TERMINAL_CASE_PREFIX
+        )
+        self._terminal_spent = False
 
     def publish(self, *, browser, evidence, repeat=None):
         try:

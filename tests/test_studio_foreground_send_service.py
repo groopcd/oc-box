@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from oc_box.web_manager_document_reads import ReadScope
 from tools.studio_installed_fixture import foreground_send_service as service
 from tools.studio_installed_fixture import native_send_witness as native
+from tools.studio_installed_fixture import prepared_terminal_identity
 
 
 _ROOT = service.wire.legacy.GUEST_SESSION
@@ -409,6 +410,52 @@ class Composition(unittest.TestCase):
         with self.assertRaises(service.ForegroundSendRefused):
             joined.finalize(observation)
         self.publish.assert_not_called()
+
+    def test_terminal_identity_uses_the_canonical_wait_and_final_success_deadline(self):
+        for wrapped in (True, False):
+            with self.subTest(wrapped=wrapped):
+                result = object.__new__(service.foreground_controls._ChildResult)
+                result._scope = self.scope
+                result._terminal_enabled = True
+                joined, observation = self.bind(
+                    self.controls("primary"), terminal_result=result
+                )
+                self.assertEqual(observation._service, joined.service)
+                if wrapped:
+
+                    def wrapper(run, *, deadline):
+                        return joined.service(run, deadline=deadline)
+
+                    observation._service = wrapper
+                self.fixture.approved = True
+
+                def publish(received, sender, run, *, deadline):
+                    self.assertIs(received, result)
+                    self.assertIs(sender, joined)
+                    self.assertIs(run, self.run)
+                    self.assertEqual(
+                        tuple(row.role for row in sender._native), _PRIMARY
+                    )
+                    self.assertEqual(self.log[-1], "qualification-closed")
+                    self.assertTrue(sender.cleanup_confirmed)
+                    self.assertEqual(deadline, sender._until)
+                    self.assertLess(monotonic(), deadline)
+
+                with patch.object(
+                    prepared_terminal_identity, "publish", side_effect=publish
+                ) as emit:
+                    self.step(observation)
+                    emit.assert_not_called()
+                    if wrapped:
+                        self.assertIsNone(observation._service)
+                        self.assertFalse(observation._complete)
+                    else:
+                        self.run.transport._native_turn = None
+                        self.run.transport._native_turn_verified = True
+                        self.step(observation)
+                        self.assertTrue(observation._complete)
+                        self.step(observation)
+                        emit.assert_called_once()
 
     def test_chat_may_finish_before_original_is_mounted(self):
         _, observation = self.primary()

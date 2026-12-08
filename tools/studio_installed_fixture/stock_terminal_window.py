@@ -21,6 +21,8 @@ from threading import current_thread
 from time import monotonic
 from weakref import WeakSet
 
+from oc_box.web_manager_terminal_view import valid_viewport_size
+
 from . import stock_browser
 from . import stock_window as ax
 
@@ -32,6 +34,9 @@ _RETURN = "Return to dock and close window"
 _INPUT = "Terminal input"
 _VIEWPORT = "Terminal viewport"
 _WINDOW_NOTICE = "The same terminal is in a separate window. Return there to dock it."
+_BLOCKED_NOTICE = (
+    "The browser blocked the new window. The docked terminal is still available."
+)
 _RETIRED_NOTICE = (
     "The old terminal surface is retired. The same terminal is back in the dock."
 )
@@ -41,6 +46,13 @@ _ENABLED = (*_SHOWN, ax._ENABLED, ax._SENSITIVE)
 _SCOPE = "stock-terminal-window-scope-unverified"
 _PANEL = "stock-terminal-panel-unverified"
 _POPUP = "stock-terminal-popup-unverified"
+
+
+def local_resize_copy(columns, rows):
+    return (
+        f"Local resize and viewport confirmed at {columns} columns and {rows} rows; "
+        "native size was not verified."
+    )
 
 
 def _shown(read, ref):
@@ -162,7 +174,11 @@ def _manager_panel(read, document, *, phase):
         panel, "p", {"status bar"}, "workspace-manager-terminal-window-status"
     )
     line = tree.children(notice) if _shown(read, notice) else ()
-    copy = {"popup": _WINDOW_NOTICE, "passive": _RETIRED_NOTICE}.get(phase)
+    copy = {
+        "popup": _WINDOW_NOTICE,
+        "passive": _RETIRED_NOTICE,
+        "blocked": _BLOCKED_NOTICE,
+    }.get(phase)
     if copy is None:
         ax._require(not line, _PANEL)
     else:
@@ -210,6 +226,24 @@ def _manager_panel(read, document, *, phase):
     return path, (open_button, input_, viewport)
 
 
+def _resize_status(read, document, card, size):
+    tree = ax._TurnTree(read, document)
+    expected = local_resize_copy(*size)
+    matches = []
+    for node, role in tree.children(card):
+        if (
+            role == "status bar"
+            and read.markup(node) == {"tag": "p"}
+            and _shown(read, node)
+        ):
+            if tree.children(node):
+                path, digest = tree.body((node,), expected)
+                if digest is not None:
+                    matches.append(path)
+    ax._require(len(matches) == 1, _PANEL)
+    return matches[0]
+
+
 def _popup_controls(read, document):
     # Source: makeChild() creates the toolbar (Return, input), slot (the
     # adopted viewport), and hidden span ruler. Chrome may flatten divs.
@@ -248,19 +282,21 @@ def _popup_controls(read, document):
 
 
 class _TerminalWindow:
-    def __init__(self, browser, tab, deadline):
+    def __init__(self, browser, tab, original, deadline):
         self._browser, self._tab, self._binding = browser, tab, tab._manager
         self._anchors = self._binding._anchors
+        self._original, self._root_path = original, None
         self._thread, self._deadline = current_thread(), deadline
         self._phase = "original"
         self._panel = self._popup = None
+        self._dock_controls = None
 
     def _current(self):
         browser, tab, binding = self._browser, self._tab, self._binding
         ax._require(
             current_thread() is self._thread
             and monotonic() < self._deadline
-            and browser._binding
+            and browser._binding is tab
             and browser._navigation_started
             and tab._armed
             and tab._spent
@@ -273,7 +309,7 @@ class _TerminalWindow:
             _SCOPE,
         )
 
-    def _pair(self, phase):
+    def _pair(self, phase, *, size=None):
         binding, anchors = self._binding, self._anchors
         popped = phase == "popup"
         count = 2 if popped else 1
@@ -286,6 +322,7 @@ class _TerminalWindow:
                 == anchors,
                 _SCOPE,
             )
+            self._check_root(read)
             extra = None
             if popped:
                 (frame,) = frames - {anchors.frame}
@@ -297,6 +334,11 @@ class _TerminalWindow:
                 )
                 extra = child, _popup_controls(read, child.document)
             panel = _manager_panel(read, anchors.document, phase=phase)
+            sized = (
+                None
+                if size is None
+                else _resize_status(read, anchors.document, panel[0][-1], size)
+            )
             states = [read.state(frame) for frame in frames]
             ax._require(
                 all(
@@ -309,7 +351,16 @@ class _TerminalWindow:
                 and _frames(read, anchors, pid, binding._labels, count) == frames,
                 _SCOPE,
             )
-            return panel, extra
+            self._check_root(read)
+            return (panel, extra) if size is None else (panel, extra, sized)
+
+    def _check_root(self, read):
+        document = self._anchors.document
+        path = ax._studio_view_path(
+            ax._TurnTree(read, document), document, self._original
+        )
+        ax._require(self._root_path is None or path == self._root_path, _SCOPE)
+        return path
 
     def _settled(self, phase, probe):
         try:
@@ -326,12 +377,18 @@ class _TerminalWindow:
 
     def _sample(self, required, next_phase, observed):
         try:
-            (panel, _), extra = self._settled(required, lambda: self._pair(observed))
+            (panel, controls), extra = self._settled(
+                required, lambda: self._pair(observed)
+            )
             ax._require(self._panel is None or self._panel == panel, _PANEL)
             ax._require(
                 observed != "popup" or self._popup is None or self._popup == extra,
                 _POPUP,
             )
+            if observed == "blocked":
+                ax._require(self._dock_controls == controls, _PANEL)
+            elif observed == "dock" and next_phase == "dock":
+                self._dock_controls = controls
             self._panel, self._popup, self._phase = panel, extra, next_phase
         except BaseException:
             self._phase = "closed"
@@ -344,6 +401,30 @@ class _TerminalWindow:
     def observe_popout(self):
         """Check both frames and only the exact previously seen popup on recheck."""
         self._sample(("dock", "popup"), "popup", "popup")
+
+    def observe_popup_fit(self, columns, rows):
+        """Read the exact held popup and its paired manager's local size notice."""
+        try:
+            ax._require(valid_viewport_size(columns, rows), _PANEL)
+            (panel, _), popup, _ = self._settled(
+                ("popup",), lambda: self._pair("popup", size=(columns, rows))
+            )
+            ax._require(
+                panel == self._panel and popup is not None and popup == self._popup,
+                _POPUP,
+            )
+        except BaseException:
+            self._phase = "closed"
+            raise
+
+    def observe_blocked(self):
+        """Read the explicit blocked notice with the original usable dock.
+
+        Call only after a separately traced Open gesture. This does not infer
+        why `window.open` returned no window or establish controller continuity.
+        The observation consumes this excursion instead of retrying Open.
+        """
+        self._sample(("dock",), "closed", "blocked")
 
     def observe_redock(self, *, passive=False):
         """Check redock after separate evidence of Return or browser close.
@@ -367,7 +448,7 @@ def bind_terminal_window(browser, tab, *, native_origin, root, deadline):
     ax._require(
         type(browser) is stock_browser.StockBrowser
         and type(tab) is ax._ExistingTab
-        and browser._binding
+        and browser._binding is tab
         and browser._navigation_started
         and tab._armed
         and tab._spent
@@ -379,19 +460,16 @@ def bind_terminal_window(browser, tab, *, native_origin, root, deadline):
     )
     original = ax._original_session_url(tab._manager._url, native_origin, root)
     ax._require(original is not None, _SCOPE)
-    witness = _TerminalWindow(browser, tab, min(deadline, now + _MAX_SECONDS))
+    witness = _TerminalWindow(browser, tab, original, min(deadline, now + _MAX_SECONDS))
 
     def root_path():
         binding = witness._binding
         with binding._observation(deadline=witness._deadline) as read:
-            document = witness._anchors.document
-            return ax._studio_view_path(
-                ax._TurnTree(read, document), document, original
-            )
+            return witness._check_root(read)
 
     _ACTIVE.add(browser)
     try:
-        witness._settled(("original",), root_path)
+        witness._root_path = witness._settled(("original",), root_path)
         yield witness
     finally:
         witness._phase = "closed"

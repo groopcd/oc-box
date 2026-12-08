@@ -69,6 +69,8 @@ _BROWSER_IMPORTS = (
     "xorg_click_loader",
     "xorg_click_supervisor",
     "xorg_click_broker_wire",
+    "terminal_attach_button",
+    "terminal_size_controls",
     "xorg_click_scope",
     "xorg_click_broker",
 )
