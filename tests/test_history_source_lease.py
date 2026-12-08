@@ -1572,8 +1572,42 @@ class Database24Tests(unittest.TestCase):
         and hasattr(sqlite3.Connection, "setconfig"),
         "fixture requires SQLite no-checkpoint-on-close support",
     )
-    def test_detached_snapshot_refuses_paused_automation_only_in_committed_wal(self):
+    def test_detached_snapshot_classifies_work_only_in_committed_wal(self):
+        cases = (
+            (
+                "paused-automation",
+                "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
+                "status,time_created,time_updated) VALUES ('a','p','/p','a','{}',"
+                "'UTC','{}','paused',1,1)",
+                "SELECT status FROM main.automation",
+                [("paused",)],
+                history_reader.Refusal,
+                "schedule-present",
+            ),
+            (
+                "execution-claim",
+                "INSERT INTO session_v2 (id,time_busy) VALUES ('ses_claim',3)",
+                "SELECT time_busy,time_idle FROM main.session_v2",
+                [(3, None)],
+                None,
+                "execution-present",
+            ),
+        )
+        for name, statement, query, rows, raised, category in cases:
+            with (
+                self.subTest(work=name),
+                tempfile.TemporaryDirectory(dir=self.database.parent) as private,
+            ):
+                self._check_detached_wal_work(
+                    Path(private), statement, query, rows, raised, category
+                )
+
+    def _check_detached_wal_work(
+        self, private, statement, query, rows, raised, category
+    ):
         self.create()
+        source = private / "source.db"
+        source.write_bytes(self.database.read_bytes())
         suffixes = ("", "-wal", "-shm")
 
         def file(database, suffix):
@@ -1581,14 +1615,12 @@ class Database24Tests(unittest.TestCase):
 
         def fingerprint():
             return {
-                suffix: hashlib.sha256(
-                    file(self.database, suffix).read_bytes()
-                ).digest()
+                suffix: hashlib.sha256(file(source, suffix).read_bytes()).digest()
                 for suffix in suffixes
-                if file(self.database, suffix).exists()
+                if file(source, suffix).exists()
             }
 
-        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+        with contextlib.closing(sqlite3.connect(source)) as writer:
             self.assertEqual(
                 writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",)
             )
@@ -1600,24 +1632,20 @@ class Database24Tests(unittest.TestCase):
             writer.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             self.assertTrue(writer.getconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE))
             writer.execute("PRAGMA wal_autocheckpoint=0")
-            writer.execute(
-                "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
-                "status,time_created,time_updated) VALUES ('a','p','/p','a','{}',"
-                "'UTC','{}','paused',1,1)"
-            )
+            writer.execute(statement)
             writer.commit()
 
         preserved = fingerprint()
         self.assertEqual(set(preserved), set(suffixes))
         self.assertEqual(preserved[""], original_main)
-        self.assertGreater(file(self.database, "-wal").stat().st_size, 32)
-        negative = self.database.with_name("main-only.db")
-        positive = self.database.with_name("wal-copy.db")
+        self.assertGreater(file(source, "-wal").stat().st_size, 32)
+        negative = private / "main-only.db"
+        positive = private / "wal-copy.db"
         for copy in (negative, positive):
-            copy.write_bytes(self.database.read_bytes())
-        file(positive, "-wal").write_bytes(file(self.database, "-wal").read_bytes())
+            copy.write_bytes(source.read_bytes())
+        file(positive, "-wal").write_bytes(file(source, "-wal").read_bytes())
 
-        for copy, rows in ((negative, []), (positive, [("paused",)])):
+        for copy, expected_rows in ((negative, []), (positive, rows)):
             with (
                 self.subTest(wal=copy == positive),
                 contextlib.closing(
@@ -1631,10 +1659,7 @@ class Database24Tests(unittest.TestCase):
                 snapshot.set_progress_handler(
                     lambda: int(time.monotonic() >= deadline), 1000
                 )
-                self.assertEqual(
-                    snapshot.execute("SELECT status FROM main.automation").fetchall(),
-                    rows,
-                )
+                self.assertEqual(snapshot.execute(query).fetchall(), expected_rows)
 
                 def classify():
                     return bridge._history_source_work(
@@ -1645,12 +1670,15 @@ class Database24Tests(unittest.TestCase):
                         require_transcript_columns=False,
                     )
 
-                if rows:
-                    with self.assertRaises(history_reader.Refusal) as refusal:
-                        classify()
-                    self.assertEqual(refusal.exception.category, "schedule-present")
-                else:
+                if not expected_rows:
                     self.assertIsNone(classify())
+                elif raised is None:
+                    self.assertEqual(classify(), category)
+                else:
+                    with self.assertRaises(raised) as refusal:
+                        classify()
+                    self.assertEqual(refusal.exception.category, category)
+
                 self.assertTrue(snapshot.in_transaction)
         self.assertEqual(fingerprint(), preserved)
 
