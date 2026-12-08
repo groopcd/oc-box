@@ -9,7 +9,7 @@ import struct
 import subprocess
 import sys
 import termios
-from threading import Thread
+from threading import Thread, current_thread
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -79,16 +79,162 @@ def _prepared_scope(pid):
             native.pid = 3
         daemon._stamp = (native.pid, daemon.pid, 0)
         native.current, daemon.current = lambda: None, lambda: None
-        owner = object.__new__(terminal._FirstTerminal)
-        owner._identity = SimpleNamespace(pid=native.pid)
-        owner._shell, owner._daemon, owner._native = shell, daemon, native
-        owner._attempted = True
-        owner._exit_attempted = owner._normal_exit = False
+
+        class PlacedWitness(terminal._FirstTerminal):
+            pass
+
+        class PlacedOwner:
+            pass
+
+        owner = PlacedOwner()
+        witness = owner._terminal = object.__new__(PlacedWitness)
+        witness._identity = SimpleNamespace(pid=native.pid)
+        witness._shell, witness._daemon, witness._native = shell, daemon, native
+        witness._attempted = True
+        witness._normal_exit = witness._exit_attempted = False
+        witness._placed, witness._selected_root = owner, _ROOT
+        owner.root = _ROOT
+        owner.owner = SimpleNamespace(
+            _placed=owner, authority=SimpleNamespace(_identity=witness._identity)
+        )
+        owner._bind_attempted = owner._bound = True
+        owner._exited = None
+        owner._retirement_attempted = False
         bound = sizing.wire.TerminalBind(_PTY, pid)
-        yield owner, bound
+        owner._created = replace(bound)
+        local = owner._sibling = object.__new__(sizing.sibling._LocalSibling)
+        local._owner, local._live = current_thread(), True
+        local._root = sizing.prepared._open(files, "/", sizing.prepared._DIR)
+        local._proc = sizing.prepared._open(
+            files, "proc", sizing.prepared._DIR, local._root
+        )
+        pins = sizing._MountPins(files, local._root, local._proc, shell)
+        owner._terminal_size_pins = sizing._OriginalSizePins(
+            owner, bound, witness, local, pins
+        )
+        # Model only the protected supervisor type and guest PID-1 boundary.
+        # BIND identity, supervisor thread, fd anchoring and ioctls are real.
+        with patch.object(
+            sizing, "_protected_types", return_value=(PlacedOwner, PlacedWitness)
+        ):
+            yield owner, bound
 
 
 class KernelTerminalSizeTests(unittest.TestCase):
+    def test_ordinary_admission_is_closed_without_a_protected_supervisor(self):
+        with _shell() as (pid, _), patch.object(sizing, "_DevptsLeaf") as io:
+            ordinary = object.__new__(terminal._FirstTerminal)
+            bound = sizing.wire.TerminalBind(_PTY, pid)
+            with self.assertRaises(sizing.TerminalSizeUnverified):
+                with sizing.observe_shell_size(
+                    ordinary, bound, deadline=monotonic() + 3
+                ):
+                    self.fail("ordinary capture admitted a size read")
+            io.assert_not_called()
+
+    def test_ordinary_capture_or_protected_owner_without_issuer_pins_refuses_before_io(
+        self,
+    ):
+        with _shell() as (pid, _), _prepared_scope(pid) as (owner, bound):
+            ordinary = object.__new__(terminal._FirstTerminal)
+            ordinary._shell = owner._terminal._shell
+            with patch.object(sizing, "_DevptsLeaf") as io:
+                for caller in (ordinary, owner):
+                    owner._terminal_size_pins = None
+                    with self.assertRaises(sizing.TerminalSizeUnverified):
+                        with sizing.observe_shell_size(
+                            caller, bound, deadline=monotonic() + 3
+                        ):
+                            self.fail(
+                                "a numeric PID was substituted for protected custody"
+                            )
+                io.assert_not_called()
+
+    def test_copied_bind_and_wrong_supervisor_thread_refuse_before_io(self):
+        with _shell() as (pid, _), _prepared_scope(pid) as (owner, bound):
+            self.assertEqual(replace(bound), bound)
+            with patch.object(sizing, "_DevptsLeaf") as io:
+                for other in (
+                    replace(bound),
+                    owner._created,
+                    replace(bound, pty="ptyDifferent"),
+                ):
+                    with self.assertRaises(sizing.TerminalSizeUnverified):
+                        with sizing.observe_shell_size(
+                            owner, other, deadline=monotonic() + 3
+                        ):
+                            self.fail("a different BIND object became current")
+                outcomes = []
+
+                def on_other_thread():
+                    try:
+                        with sizing.observe_shell_size(
+                            owner, bound, deadline=monotonic() + 3
+                        ):
+                            outcomes.append("admitted")
+                    except sizing.TerminalSizeUnverified:
+                        outcomes.append("refused")
+
+                thread = Thread(target=on_other_thread)
+                thread.start()
+                thread.join(1)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(outcomes, ["refused"])
+                io.assert_not_called()
+
+    def test_winsize_uses_only_a_readonly_reopen_of_the_validated_leaf(self):
+        with _shell() as (pid, _), _prepared_scope(pid) as (owner, bound):
+            mounts = owner._terminal_size_pins.mounts
+            real_open = sizing.prepared._open
+            opened = []
+
+            def track(files, name, flags, parent=None):
+                fd = real_open(files, name, flags, parent)
+                opened.append((name, flags, parent, fd))
+                return fd
+
+            with (
+                patch.object(sizing.prepared, "_open", side_effect=track),
+                patch.object(sizing, "_winsize", wraps=sizing._winsize) as ioctl,
+                sizing.observe_shell_size(
+                    owner, bound, deadline=monotonic() + 3
+                ) as read,
+            ):
+                self.assertEqual(read.sample().dimensions, (80, 24))
+                (named,) = [entry for entry in opened if entry[2] == mounts._devpts]
+                (reader,) = [entry for entry in opened if entry[2] == mounts._self_fds]
+                self.assertEqual(named[1], sizing.prepared._PATH)
+                self.assertEqual(
+                    reader[:3], (str(named[3]), sizing._READ, mounts._self_fds)
+                )
+                self.assertTrue(reader[1] & os.O_NOCTTY)
+                self.assertEqual(
+                    [call.args for call in ioctl.call_args_list], [(reader[3],)] * 2
+                )
+
+    def test_borrowed_task_root_and_mounts_are_not_reconstructed_on_refusal(self):
+        for part in ("_root", "_task", "_task_fds", "_devpts"):
+            with (
+                self.subTest(part=part),
+                _shell() as (pid, _),
+                _prepared_scope(pid) as (owner, bound),
+                sizing.observe_shell_size(
+                    owner, bound, deadline=monotonic() + 3
+                ) as read,
+            ):
+                mounts = owner._terminal_size_pins.mounts
+                real = getattr(mounts, part)
+                setattr(mounts, part, mounts._proc)
+                with (
+                    patch.object(sizing, "_winsize", wraps=sizing._winsize) as ioctl,
+                    self.assertRaises(sizing.TerminalSizeUnverified),
+                ):
+                    read.sample()
+                ioctl.assert_not_called()
+                setattr(mounts, part, real)
+                with self.assertRaises(sizing.TerminalSizeUnverified):
+                    read.sample()
+
     def test_sample_reads_exact_kernel_geometry_not_the_expected_resize(self):
         with _shell() as (pid, master), _prepared_scope(pid) as (owner, bound):
             with sizing.observe_shell_size(
@@ -113,10 +259,10 @@ class KernelTerminalSizeTests(unittest.TestCase):
                 owner, bound, deadline=monotonic() + 3
             ) as read:
                 self.assertEqual(read.sample().dimensions, (80, 24))
-                owner._exit_attempted = True
+                owner._terminal._exit_attempted = True
                 with self.assertRaises(sizing.TerminalSizeUnverified):
                     read.sample()
-                owner._exit_attempted = False
+                owner._terminal._exit_attempted = False
                 with self.assertRaises(sizing.TerminalSizeUnverified):
                     read.sample()
 

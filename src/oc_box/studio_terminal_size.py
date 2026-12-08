@@ -1,7 +1,7 @@
 """Read-only kernel sizing for the shell already captured at Studio BIND.
 
 This is an in-guest observer. The caller must still hold the original
-``_FirstTerminal`` and exact BIND on the prepared supervisor thread. It
+protected sibling supervisor and exact acknowledged BIND on its thread. It
 accepts no PID/path lookup inputs, never reads PTY data or sets a size, and
 does not confer controller evidence. No live carrier operation invokes it.
 """
@@ -16,7 +16,7 @@ import stat
 import struct
 import sys
 import termios
-from threading import current_thread
+from threading import current_thread, main_thread
 from time import monotonic, monotonic_ns
 from weakref import WeakKeyDictionary, ref
 
@@ -24,10 +24,12 @@ if __package__:
     from . import web_studio_guest_prepared_profile as prepared
     from . import web_studio_guest_prepared_wire as wire
     from . import web_studio_guest_terminal_exit as terminal
+    from . import web_studio_guest_terminal_sibling as sibling
 else:
     import web_studio_guest_prepared_profile as prepared
     import web_studio_guest_prepared_wire as wire
     import web_studio_guest_terminal_exit as terminal
+    import web_studio_guest_terminal_sibling as sibling
 
 
 _DEVPTS = 0x1CD1
@@ -67,6 +69,223 @@ def _winsize(fd):
         fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(_WINSIZE.size))
     )
     return columns, rows
+
+
+def _same_mount(a, b):
+    return os.path.samestat(os.fstat(a), os.fstat(b)) and prepared._mount(
+        a
+    ) == prepared._mount(b)
+
+
+def _node(fd):
+    return _device(os.fstat(fd)), prepared._mount(fd)
+
+
+class _DevptsLeaf:
+    """Read only through a verified slave opened from the held proc-fd table."""
+
+    def __init__(self, files, shell, anchor):
+        self._shell, self._anchor = shell, anchor
+        self._task = anchor._task
+        self._fds = anchor._task_fds
+        self._match_task()
+        self._check_root()
+        self._name, self._device = self._stdio()
+        self._pin = prepared._open(files, self._name, prepared._PATH, anchor._devpts)
+        _fs(self._pin, _DEVPTS)
+        self._stamp = self._device, prepared._mount(anchor._devpts)
+        _require(_node(self._pin) == self._stamp)
+        self._match_task()
+        self._check_root()
+        anchor.check()
+        # Reopen the verified inode through this thread's own pinned proc-fd
+        # table. No second numeric-name open or shell magic-link I/O.
+        self._fd = prepared._open(files, str(self._pin), _READ, anchor._self_fds)
+        _require(
+            _node(self._fd) == self._stamp
+            and fcntl.fcntl(self._fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+            and not os.get_inheritable(self._fd)
+        )
+        self.check()
+
+    def _match_task(self):
+        shell = self._shell
+        shell.current()
+        _require(
+            self._task == self._anchor._task
+            and self._fds == self._anchor._task_fds
+            and os.path.samestat(
+                os.fstat(self._task),
+                os.stat(
+                    str(shell.pid), dir_fd=self._anchor._proc, follow_symlinks=False
+                ),
+            )
+            and os.path.samestat(shell._exe, os.stat("exe", dir_fd=self._task))
+        )
+
+    def _check_root(self):
+        # Only the exact retained task's kernel root handle may be followed.
+        with ExitStack() as files:
+            root = prepared._open(
+                files, "root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, self._task
+            )
+            _require(_same_mount(root, self._anchor._root))
+
+    def _stdio(self):
+        target = os.readlink("0", dir_fd=self._fds)
+        match = _SLAVE.fullmatch(target)
+        _require(match is not None)
+        device = _device(os.stat("0", dir_fd=self._fds))
+        _require(
+            # Linux /proc/<pid>/stat tty_nr uses the 32-bit new_encode_dev.
+            device[2] == self._shell._stamp[2] & 0xFFFFFFFF
+            and all(
+                os.readlink(name, dir_fd=self._fds) == target
+                and _device(os.stat(name, dir_fd=self._fds)) == device
+                for name in ("1", "2")
+            )
+        )
+        return match[1], device
+
+    def check(self):
+        self._match_task()
+        self._check_root()
+        self._anchor.check()
+        _require(
+            os.path.samestat(
+                os.fstat(self._fds),
+                os.stat("fd", dir_fd=self._task, follow_symlinks=False),
+            )
+            and self._stdio() == (self._name, self._device)
+            and _device(
+                os.stat(self._name, dir_fd=self._anchor._devpts, follow_symlinks=False)
+            )
+            == self._device
+            and _node(self._fd) == _node(self._pin) == self._stamp
+        )
+        self._shell.current()
+
+    def sample(self):
+        before = _winsize(self._fd)
+        self.check()
+        _require(all(before) and _winsize(self._fd) == before)
+        return before
+
+
+class _MountPins:
+    """Hold the original root, shell task and devpts from the issuer's BIND."""
+
+    def __init__(self, files, root, proc, shell):
+        self._root, self._proc = root, proc
+        shell.current()
+        _fs(proc, _PROC)
+        self._task = prepared._open(files, str(shell.pid), prepared._DIR, proc)
+        _fs(self._task, _PROC)
+        _require(os.path.samestat(shell._exe, os.stat("exe", dir_fd=self._task)))
+        self._task_fds = prepared._open(files, "fd", prepared._DIR, self._task)
+        _fs(self._task_fds, _PROC)
+        self._dev = prepared._open(files, "dev", prepared._DIR, root)
+        self._devpts = prepared._open(files, "pts", prepared._DIR, self._dev)
+        _fs(self._devpts, _DEVPTS)
+        task = prepared._open(files, str(os.getpid()), prepared._DIR, proc)
+        self._self_fds = prepared._open(files, "fd", prepared._DIR, task)
+        _fs(self._self_fds, _PROC)
+        # Ensure the held procfs actually addresses this process's fd table.
+        _require(
+            os.path.samestat(os.fstat(root), os.stat(str(root), dir_fd=self._self_fds))
+            and os.path.samestat(
+                os.fstat(proc), os.stat(str(proc), dir_fd=self._self_fds)
+            )
+        )
+        self.check()
+        shell.current()
+
+    def check(self):
+        with ExitStack() as files:
+            proc = prepared._open(files, "proc", prepared._DIR, self._root)
+            dev = prepared._open(files, "dev", prepared._DIR, self._root)
+            pts = prepared._open(files, "pts", prepared._DIR, dev)
+            _require(
+                _same_mount(proc, self._proc)
+                and _same_mount(dev, self._dev)
+                and _same_mount(pts, self._devpts)
+            )
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class _OriginalSizePins:
+    """Issuer pins from BIND, published only after its exact acknowledgment."""
+
+    owner: object
+    bound: wire.TerminalBind
+    witness: terminal._FirstTerminal
+    local: sibling._LocalSibling
+    mounts: _MountPins
+
+
+def _protected_types():
+    # The ordinary carrier has no protected BIND producer. Do not create
+    # proof from its PID/readback or from a value-equal TerminalBind.
+    _require(os.getpid() == 1)
+    try:
+        if __package__:
+            from .web_studio_guest_prepared_terminal import (
+                _PlacedPrepared,
+                _PlacedFirstTerminal,
+            )
+        else:
+            from web_studio_guest_prepared_terminal import (
+                _PlacedPrepared,
+                _PlacedFirstTerminal,
+            )
+    except ImportError:
+        raise TerminalSizeUnverified() from None
+    return _PlacedPrepared, _PlacedFirstTerminal
+
+
+def _protected_pins(owner, bound):
+    owner_type, witness_type = _protected_types()
+    _require(type(owner) is owner_type)
+    pins = getattr(owner, "_terminal_size_pins", None)
+    _require(
+        type(pins) is _OriginalSizePins
+        and pins.owner is owner
+        and pins.bound is bound
+        and owner._bound is True
+        and owner._bind_attempted is True
+        and type(owner._created) is wire.TerminalBind
+        and bound is not owner._created
+        and bound == owner._created
+        and owner._exited is None
+        and not owner._retirement_attempted
+        and owner.owner._placed is owner
+        and type(pins.local) is sibling._LocalSibling
+        and pins.local is owner._sibling
+        and pins.local._live
+        and current_thread() is main_thread() is pins.local._owner
+        and type(pins.mounts) is _MountPins
+        and (pins.mounts._root, pins.mounts._proc)
+        == (pins.local._root, pins.local._proc)
+        and type(pins.witness) is witness_type
+        and pins.witness is owner._terminal
+    )
+    witness = pins.witness
+    native, daemon, shell = witness._native, witness._daemon, witness._shell
+    _require(
+        witness._placed is owner
+        and witness._identity is owner.owner.authority._identity
+        and witness._selected_root == owner.root
+        and witness._attempted
+        and not (witness._exit_attempted or witness._normal_exit)
+        and type(native) is type(daemon) is type(shell) is terminal._Process
+        and native.pid == witness._identity.pid
+        and shell.pid == bound.pid
+        and daemon._stamp[:3] == (native.pid, daemon.pid, 0)
+        and shell._stamp[:2] == (daemon.pid, shell.pid)
+    )
+    for task in (native, daemon, shell):
+        task.current()
+    return pins
 
 
 @dataclass(frozen=True, eq=False)
@@ -110,91 +329,29 @@ class _SampleOrigin:
 
 
 class _ShellSize:
-    def __init__(self, owner, deadline):
-        self._owner, self._deadline = owner, deadline
+    def __init__(self, owner, bound, pins, leaf, deadline):
+        self._owner, self._bound, self._pins = owner, bound, pins
+        self._leaf, self._deadline = leaf, deadline
         self._thread, self._pid = current_thread(), os.getpid()
-        self._native, self._daemon, self._shell = (
-            owner._native,
-            owner._daemon,
-            owner._shell,
-        )
-        self._tty = None
         self._live = True
         self._serial = 0
 
     def _current(self):
-        owner, native, daemon, shell = (
-            self._owner,
-            self._native,
-            self._daemon,
-            self._shell,
-        )
         _require(
             self._live
-            and current_thread() is self._thread
-            and os.getpid() == self._pid
+            and self._thread is current_thread()
+            and self._pid == os.getpid()
             and monotonic() < self._deadline
-            and owner._native is native
-            and owner._daemon is daemon
-            and owner._shell is shell
-            and owner._attempted
-            and not (owner._exit_attempted or owner._normal_exit)
-            and type(native) is type(daemon) is type(shell) is terminal._Process
-            and native.pid == owner._identity.pid
-            and daemon._stamp[:3] == (native.pid, daemon.pid, 0)
-            and shell._stamp[:2] == (daemon.pid, shell.pid)
+            and _protected_pins(self._owner, self._bound) is self._pins
         )
-        for task in (native, daemon, shell):
-            task.current()
+        self._leaf.check()
         _require(monotonic() < self._deadline)
-
-    def _stdio(self, descriptors):
-        target = os.readlink("0", dir_fd=descriptors)
-        match = _SLAVE.fullmatch(target)
-        _require(match is not None)
-        device = _device(os.stat("0", dir_fd=descriptors))
-        _require(
-            # Linux /proc/<pid>/stat tty_nr uses the 32-bit new_encode_dev.
-            device[2] == self._shell._stamp[2] & 0xFFFFFFFF
-            and all(
-                os.readlink(name, dir_fd=descriptors) == target
-                and _device(os.stat(name, dir_fd=descriptors)) == device
-                for name in ("1", "2")
-            )
-        )
-        return match[1], device
 
     def _sample(self):
         self._current()
-        with ExitStack() as files:
-            task = prepared._open(files, self._shell._path, prepared._DIR)
-            _fs(task, _PROC)
-            fds = prepared._open(files, "fd", prepared._DIR, task)
-            name, device = self._stdio(fds)
-            pts = prepared._open(files, "/dev/pts", prepared._DIR)
-            _fs(pts, _DEVPTS)
-            # Validate the real devpts inode before opening its fixed numeric
-            # leaf. Do not open any proc magic link for I/O.
-            pin = prepared._open(files, name, prepared._PATH, pts)
-            _require(_device(os.fstat(pin)) == device)
-            _fs(pin, _DEVPTS)
-            fd = prepared._open(files, name, _READ | os.O_NOFOLLOW, pts)
-            _require(os.fstat(fd).st_mode == os.fstat(pin).st_mode)
-            _require(_device(os.fstat(fd)) == device)
-            _fs(fd, _DEVPTS)
-            self._current()
-            columns, rows = _winsize(fd)
-            _require(
-                0 < columns <= 65535
-                and 0 < rows <= 65535
-                and self._stdio(fds) == (name, device)
-                and _device(os.stat(name, dir_fd=pts, follow_symlinks=False)) == device
-                and (columns, rows) == _winsize(fd)
-            )
+        dimensions = self._leaf.sample()
         self._current()
-        _require(self._tty is None or self._tty == device)
-        self._tty = device
-        return columns, rows
+        return dimensions
 
     def sample(self):
         """Return stable kernel columns and rows of the same pinned slave."""
@@ -214,11 +371,10 @@ class _ShellSize:
 
 @contextmanager
 def observe_shell_size(owner, bound, *, deadline):
-    """Borrow the original supervisor's typed BIND and already pinned process."""
+    """Require the exact protected BIND; never substitute ordinary capture."""
     _require(
         sys.platform == "linux"
         and os.uname().machine == "x86_64"
-        and type(owner) is terminal._FirstTerminal
         and type(bound) is wire.TerminalBind
         and type(bound.pid) is int
         and 1 < bound.pid < 2**31
@@ -227,13 +383,15 @@ def observe_shell_size(owner, bound, *, deadline):
         and type(deadline) in (float, int)
         and 0 < deadline - monotonic() <= 5
     )
-    try:
-        observer = _ShellSize(owner, deadline)
-        _require(observer._shell is not None and observer._shell.pid == bound.pid)
-        observer._current()
-    except (AttributeError, OSError, ValueError, OverflowError):
-        raise TerminalSizeUnverified() from None
-    try:
-        yield observer
-    finally:
-        observer._live = False
+    with ExitStack() as files:
+        try:
+            pins = _protected_pins(owner, bound)
+            leaf = _DevptsLeaf(files, pins.witness._shell, pins.mounts)
+            observer = _ShellSize(owner, bound, pins, leaf, deadline)
+            observer._current()
+        except (AttributeError, OSError, ValueError, OverflowError):
+            raise TerminalSizeUnverified() from None
+        try:
+            yield observer
+        finally:
+            observer._live = False
