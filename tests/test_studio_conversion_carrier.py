@@ -14,7 +14,9 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from oc_box import studio_approval as protocol
+from tools import run_studio_external_acceptance as runner
 from tools.studio_installed_fixture import (
+    case_worker_coordination as ordered,
     conversion_carrier as carrier,
     conversion_case as case,
     conversion_case_supervisor as supervisor,
@@ -27,6 +29,30 @@ from tools.studio_installed_fixture import (
 
 
 class CarrierTests(TestCase):
+    def test_worker_marks_private_descriptors_cloexec_before_loading_runner(self):
+        with ExitStack() as files:
+            upstream = files.enter_context(socket.socket()).fileno()
+            descriptors = []
+            for _ in range(4):
+                fd = os.open("/dev/null", os.O_RDONLY)
+                os.set_inheritable(fd, True)
+                descriptors.append(fd)
+            words = (placement.CASE, *("x",) * 10, *placement.words_for(descriptors))
+            with ordered._approval_exec(words, upstream) as (pinned, custody):
+                self.assertEqual(pinned, tuple(descriptors))
+                self.assertTrue(all(not os.get_inheritable(fd) for fd in pinned))
+                self.assertEqual(runner._approval_words(words), (words[:-5], pinned))
+                with (
+                    self.assertRaises(runner.Refused),
+                    runner._approval_child(
+                        words, upstream, "runner", (pinned, custody)
+                    ),
+                ):
+                    self.fail("a worker loan changed roles")
+            for fd in descriptors:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+
     def test_nursery_does_not_greet_wrong_case_aliased_socket_or_worker_namespace(self):
         ident = supervisor.CaseIdentity(
             b"b" * 16, "1" * 64, "2" * 64, "3" * 64, 21, 22, "4" * 64
@@ -74,6 +100,48 @@ class CarrierTests(TestCase):
                         scope=scope,
                     )
                 wire.assert_not_called()
+
+    def test_nursery_checks_ancestry_again_after_the_startup_handshake(self):
+        ident = supervisor.CaseIdentity(
+            b"b" * 16, "1" * 64, "2" * 64, "3" * 64, 21, 22, "4" * 64
+        )
+        scope = Path("/fixture/approval")
+        deadline = monotonic_ns() + protocol.SECOND
+        with ExitStack() as files:
+            nursery = object.__new__(supervisor.Supervisor)
+            nursery._used = False
+            nursery.topology = link.Topology(
+                ident.boot, 0, 0, 0, 0, 0, 2, 3, "", "", "", 4, ""
+            )
+            nursery.runtime = Path("/fixture/a/r")
+            nursery.store = (None,) * 3
+            exercise = Mock()
+            exercise._live.return_value = Path("/proc/123")
+            ancestry = carrier._Ancestry(
+                (exercise,), 1, scope, (1, 2), ident, placement.CASE
+            )
+            (control, _), (approval, _) = supervisor._new_channels(files)
+            with (
+                patch.object(registry, "_require_verified_supervisor"),
+                patch.object(registry, "_require_guest_root"),
+                patch.object(link.Topology, "namespaces"),
+                patch.object(carrier._Ancestry, "current", side_effect=(True, False)),
+                patch.object(egress, "_net_identity", return_value=(1, 2)),
+                patch.object(egress, "_network", return_value=(1, 2)),
+                patch.object(protocol, "boot_identity", return_value=ident.boot),
+                patch.object(protocol, "Wire") as wire,
+                self.assertRaises(supervisor.SupervisorRefused),
+            ):
+                nursery.serve(
+                    control,
+                    approval,
+                    ancestry=ancestry,
+                    identity=ident,
+                    deadline_ns=deadline,
+                    scope=scope,
+                )
+            wire.return_value.server_start.assert_called_once_with(ident.boot, deadline)
+            wire.return_value.send.assert_not_called()
 
     def test_owner_ack_is_provisional_until_approver_reap_and_scope_retirement(self):
         deadline = monotonic_ns() + 3 * protocol.SECOND

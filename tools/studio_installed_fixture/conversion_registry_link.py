@@ -587,7 +587,7 @@ class IsolatedLink:
                 self._early = None
                 # The disposable approval namespace retains default deny
                 # even if successful cleanup cannot be proved.
-                check(deadline_ns=monotonic_ns() + protocol.SECOND)
+                check(deadline_ns=deadline_ns)
 
     @contextmanager
     def __call__(self, *, deadline_ns, approval):

@@ -7,17 +7,41 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from oc_box import native_preflight as preflight, studio_approval as protocol
 from oc_box import oc_box as box
 from tools.studio_installed_fixture import conversion_attach_supervisor as supervisor
+from tools.studio_installed_fixture import conversion_attach_trace as trace
 from tools.studio_installed_fixture import conversion_registry_fence as registry
 from tools.studio_installed_fixture import conversion_registry_guardian as guardian
 
 
 @skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open"), "Linux pidfds")
 class KernelTraceTests(TestCase):
+    def test_normal_drain_refuses_new_exec_or_fork_before_detaching_any_task(self):
+        for event in (trace._EXEC, trace._FORK):
+            with self.subTest(event=event), ExitStack() as files:
+                tracer = trace._Trace(files, Mock(pid=11), Mock(), 0)
+                tracer.tasks = {11: 11, 12: 12}
+                tracer.stopped = {11}
+                tracer.stop_status = {11: (trace._STOP << 16) | 0x57F}
+
+                def observed(*args, **kwargs):
+                    status = (event << 16) | 0x57F
+                    tracer.stopped.add(12)
+                    tracer.stop_status[12] = status
+                    return 12, status
+
+                with (
+                    patch.object(trace, "_ptrace") as ptrace,
+                    patch.object(tracer, "_next", side_effect=observed),
+                    self.assertRaises(protocol.Unverified),
+                ):
+                    tracer._drain()
+                ptrace.assert_called_once_with(trace._INTERRUPT, 12)
+                self.assertEqual(tracer.stopped, {11, 12})
+
     def test_held_exec_and_exact_daemon_fork_with_one_rootless_waiter(self):
         for variant in ("direct", "reexec", "wrong", "cancel"):
             with self.subTest(variant=variant), TemporaryDirectory() as directory:

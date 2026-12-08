@@ -257,7 +257,12 @@ class _Ancestry:
         for index, task in enumerate(self.tasks):
             task._live()
             parent = self.tasks[index + 1].pid if index < 2 else self.carrier
-            protocol.require(placement.process_status(task.pid)[b"PPid"] == (parent,))
+            fields = placement.process_status(task.pid)
+            protocol.require(
+                fields[b"PPid"] == (parent,)
+                and fields[b"Uid"] == (self.identity.uid,) * 4
+                and fields[b"Gid"] == (self.identity.gid,) * 4
+            )
             placement.current_scope(task.pid, self.scope, self.net)
             task._live()
         return True
@@ -295,6 +300,7 @@ class ScopedWorkerProcess:
     """The direct fork whose exact wait remains with the ordered carrier."""
 
     pid: int
+    pidfd: int | None = None
     returncode: int | None = None
 
 
@@ -385,6 +391,10 @@ class _Worker:
                 if pid == 0:
                     try:
                         signal.signal(signal.SIGINT, signal.SIG_DFL)
+                        protocol.require(
+                            guest._LIBC.prctl(1, signal.SIGKILL, 0, 0, 0) == 0
+                            and os.getppid() == bridge.carrier
+                        )
                         for fd in map(int, entries):
                             if fd not in inherited:
                                 with suppress(OSError):
@@ -410,6 +420,7 @@ class _Worker:
                     os._exit(1)
                 self.process = ScopedWorkerProcess(pid)
                 self.pidfd = os.pidfd_open(pid)
+                self.process.pidfd = self.pidfd
             finally:
                 try:
                     writer.close()

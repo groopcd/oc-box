@@ -15,19 +15,37 @@ from tools.studio_installed_fixture import operator_coordination as operator
 
 
 class FixtureManifestTests(unittest.TestCase):
-    def test_current_manifest_fits_exact_bound_and_rejects_an_addition(self):
+    def test_manifest_matches_tracked_files_and_enforces_shared_cap(self):
         def git(*argv):
             return subprocess.check_output(["git", *argv])
 
+        tracked = git(
+            "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", runner._FIXTURES
+        ).split(b"\0")[:-1]
+        expected = {Path(os.fsdecode(path)).name: os.fsdecode(path) for path in tracked}
         current = runner.fixture_sources(git)
-        self.assertEqual(len(current), 82)
+        self.assertEqual(current, expected)
+        self.assertEqual(len(current), len(tracked))
+        self.assertEqual(runner._FIXTURE_LIMIT, 96)
+        self.assertLessEqual(len(current), runner._FIXTURE_LIMIT)
         self.assertIn("browser_case.py", current)
         original = git("ls-tree", "-r", "-z", "HEAD", "--", runner._FIXTURES)
-        additional = (
-            f"100644 blob {'a' * 40}\t{runner._FIXTURES}/unreviewed.py".encode() + b"\0"
+        padding = {
+            f"synthetic-boundary-{index}.py": f"{runner._FIXTURES}/synthetic-boundary-{index}.py"
+            for index in range(runner._FIXTURE_LIMIT - len(current) + 1)
+        }
+        self.assertTrue(current.keys().isdisjoint(padding))
+
+        def entry(path):
+            return f"100644 blob {'a' * 40}\t{path}\0".encode()
+
+        over_limit = padding.popitem()[1]
+        at_limit = original + b"".join(map(entry, padding.values()))
+        self.assertEqual(
+            runner.fixture_sources(lambda *_: at_limit), {**current, **padding}
         )
         with self.assertRaises(runner.Refused):
-            runner.fixture_sources(lambda *_: original + additional)
+            runner.fixture_sources(lambda *_: at_limit + entry(over_limit))
 
     def test_malformed_tree_refuses_before_copying_any_file(self):
         def entry(mode, path):

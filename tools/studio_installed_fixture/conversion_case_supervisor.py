@@ -493,10 +493,13 @@ class Supervisor:
                 ready_sender=True,
             )
             wire.server_start(identity.boot, deadline_ns)
+            self.topology.namespaces()
             _require(
-                ancestry.current() is True
+                protocol.boot_identity() == identity.boot
+                and ancestry.current() is True
                 and egress._network(worker._live() / "ns/net") == ancestry.net
             )
+            protocol.Wire.remaining(deadline_ns)
             digest = identity.digest()
             wire.send(
                 _BIND.pack(

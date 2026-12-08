@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import fcntl
 import hashlib
 import io
+from importlib.util import spec_from_loader
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -31,7 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from time import monotonic
+from time import monotonic, monotonic_ns
 from types import ModuleType, SimpleNamespace
 from typing import NamedTuple
 import zipfile
@@ -41,7 +42,7 @@ _FORMAT = "oc-box-installed-studio-external-handoff-v3"
 _POLICY = ".github/studio-release-policy"
 _EXERCISE = "tools/exercise_studio_installed_podman.py"
 _FIXTURES = "tools/studio_installed_fixture"
-_FIXTURE_LIMIT = 82
+_FIXTURE_LIMIT = 96
 _CASE_WORKER = f"{_FIXTURES}/case_worker_coordination.py"
 _CAPTURE_MODULE = "original_capture_admission"
 _CAPTURE_IMPORTS = (
@@ -80,6 +81,8 @@ _LOCAL_CASE_EXERCISE = "--ordered-case-exercise-fd"
 _ORIGINAL_CAPTURE_SLOT = "original-capture-fd-v1"
 _XORG_ACTOR_SLOT = "xorg-actor-fd-v1"
 _OPERATOR_SLOT = "studio-operator-fd-v1"
+_APPROVAL_SLOT = "--internal-studio-conversion-approval-fds"
+_APPROVAL_CASE = "conversion-approve"
 _SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux amd64 UAPI.
 _EXERCISE_XORG_BROKER = "_installed_studio_fixture.xorg_click_broker"
 _EXERCISE_OPERATOR = "_installed_studio_fixture.operator_coordination"
@@ -946,6 +949,16 @@ class GuestCaseBatch(NamedTuple):
     boot: bytes
 
 
+@dataclass(frozen=True, repr=False, slots=True)
+class ConversionApprovalInput:
+    """Private embedding only; the digest comes from the guest authority."""
+
+    record_fd: int
+    expected_sha256: str
+    namespace_fds: tuple
+    sdk_fd: int
+
+
 class XorgActorControl(NamedTuple):
     """The root monitor's actor-side socket prepared for one browser case."""
 
@@ -990,6 +1003,20 @@ class _CaseExerciseContext:
     _source_inputs: object = None
     _case_binding: object = None
     _deadline: float = 0
+    _approval_loan: object = None
+
+    def check_conversion_placement(self):
+        require(
+            self._case_name == _APPROVAL_CASE
+            and self._approval_loan is not None
+            and self._approval_loan.role == "exercise"
+            and os.getppid() == self.parent_pid
+        )
+        return self._approval_loan.check()
+
+    def take_conversion_placement(self):
+        require(self.check_conversion_placement() is True)
+        return self._approval_loan.take_exercise()
 
     def take_original_capture(self):
         """Take the root receiver exactly once; the caller must consume it."""
@@ -1133,7 +1160,7 @@ def _guest_root_path(path, *, directory=False):
     return path
 
 
-def _require_guest(*, supervisor):
+def _require_guest(*, supervisor, approval=None):
     require(
         sys.platform == "linux"
         and os.uname().machine == "x86_64"
@@ -1147,8 +1174,11 @@ def _require_guest(*, supervisor):
         and os.environ.get("OC_BOX_CONTAINER") != "1"
         and "container" not in os.environ
         and not any(os.path.lexists(p) for p in ("/.dockerenv", "/run/.containerenv"))
-        and [name for _, name in socket.if_nameindex()] == ["lo"]
     )
+    if approval is None:
+        require([name for _, name in socket.if_nameindex()] == ["lo"])
+    else:
+        require(not supervisor and approval.check() is True)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         flags = fcntl.ioctl(probe, 0x8913, struct.pack("16s24x", b"lo"))
         require(struct.unpack_from("H", flags, 16)[0] & 1)
@@ -1489,6 +1519,136 @@ def _capture_modules(source, commit, pins, *, browser=False):
             sys.modules.pop(name, None)
 
 
+@contextmanager
+def _approval_modules(source, commit, pins):
+    """Load approval code from exact root Git bytes, with no checkout on sys.path."""
+    fixture = "_studio_ordered_conversion_fixture"
+    roots = {"oc_box": "src/oc_box", fixture: _FIXTURES}
+    require(
+        not any(
+            name == package or name.startswith(package + ".")
+            for name in sys.modules
+            for package in roots
+        )
+    )
+    git = clean_git(source, commit, trusted_guest_checkout=True)
+
+    class Loader:
+        def __init__(self):
+            self.loaded = []
+
+        def find_spec(self, name, _path=None, _target=None):
+            root, _, child = name.partition(".")
+            if root not in roots:
+                return None
+            require(not child or re.fullmatch(r"[_a-zA-Z0-9]+", child))
+            return spec_from_loader(name, self, is_package=not child)
+
+        def create_module(self, _spec):
+            return None
+
+        def exec_module(self, module):
+            root, _, member = module.__name__.partition(".")
+            self.loaded.append(module.__name__)
+            require(len(self.loaded) <= 256)
+            if root == fixture and not member:
+                return
+            leaf = (member or "__init__") + ".py"
+            relative = roots[root] + "/" + leaf
+            expected = pins[leaf] if root == fixture else None
+            path = _guest_root_path(source / relative)
+            _, code = read_pin(path, maximum=_MIB, expected=expected, read=True)
+            require(code == git("show", "HEAD:" + relative))
+            module.__file__ = str(path)
+            exec(compile(code, str(path), "exec"), module.__dict__)
+
+    loader = Loader()
+    sys.meta_path.insert(0, loader)
+    try:
+        yield __import__(fixture + ".conversion_deployment", fromlist=("_",))
+    finally:
+        sys.meta_path.remove(loader)
+        for name in reversed(loader.loaded):
+            sys.modules.pop(name, None)
+
+
+def _dispatch_conversion_approval(
+    invocation,
+    case,
+    batch,
+    deadline,
+    *,
+    deployment,
+    bound,
+    interpreter,
+    worker,
+    runner_path,
+    runner_sha,
+    worker_sha,
+    receive,
+    recheck,
+):
+    require(case.name == _APPROVAL_CASE)
+    binding = deployment.supervisor.CaseIdentity(
+        bound.topology.boot,
+        case.admission_sha256,
+        case.launcher_sha256,
+        case.store_sha256,
+        case.uid,
+        case.gid,
+        bound.measurements.warm_sdk,
+    )
+    common = (
+        *_case_child_words(
+            case,
+            deadline,
+            invocation.boot,
+            worker_sha,
+            runner_sha,
+            invocation.interpreter_sha256,
+        ),
+        "--",
+        *case.runner_argv,
+        "--",
+        *case.exercise_argv,
+    )
+    plan = deployment.carrier.OrderedPlan(
+        interpreter,
+        worker,
+        runner_path,
+        runner_sha,
+        case.runner_argv,
+        case.exercise_argv,
+        common,
+        batch,
+        _case_environment(case, batch),
+    )
+
+    def reviewed_guest(*, deadline_ns):
+        require(monotonic_ns() < deadline_ns)
+        recheck(deadline_ns=deadline_ns, initializing=not exchanged)
+        require(monotonic_ns() < deadline_ns)
+        return True
+
+    exchanged = False
+
+    def dispatch(spawn, cutoff_ns):
+        nonlocal exchanged
+        result = receive(spawn, cutoff_ns)
+        exchanged = True
+        return result
+
+    return deployment.run(
+        batch=batch,
+        identity=binding,
+        approved=bound,
+        reviewed_guest=reviewed_guest,
+        plan=plan,
+        dispatch=dispatch,
+        deadline_ns=bound.deadline_ns,
+    )
+
+
 def _run_workspace_only_v2_cases(
     invocation,
     admission,
@@ -1499,6 +1659,7 @@ def _run_workspace_only_v2_cases(
     capture_sessions=None,
     xorg_actor_endpoints=None,
     browser_review=None,
+    approval_review=None,
 ):
     """Run the live ordered worker exchange in the privileged guest supervisor."""
     require(type(invocation) is GuestCaseBatch)
@@ -1587,10 +1748,14 @@ def _run_workspace_only_v2_cases(
         inputs, bindings, boot=boot, deadline=deadline
     )
 
-    def recheck(case, *, initializing):
+    def recheck(case, *, initializing, deadline_ns=None):
         coordination._remaining(deadline)
         coordination._require_current_boot(boot)
-        invocation.recheck(case)
+        if deadline_ns is None:
+            invocation.recheck(case)
+        else:
+            require(monotonic_ns() < deadline_ns)
+            invocation.recheck(case, deadline_ns=deadline_ns)
         handoff, value, batch = _check_guest_case(
             case, runner, runner_sha, worker_sha, contract
         )
@@ -1610,11 +1775,43 @@ def _run_workspace_only_v2_cases(
             )
         require(digest == case.store_sha256)
         coordination._remaining(deadline)
+        if deadline_ns is not None:
+            require(monotonic_ns() < deadline_ns)
         return handoff, batch, stock
 
     # Pin all four installations and both independent stock stores before
     # dispatching Brave. An unavailable later case cannot authorize live work.
     initial = tuple(recheck(case, initializing=True) for case in invocation.cases)
+    if type(approval_review) is not ConversionApprovalInput:
+        raise Refused("conversion-approval-deployment-unavailable")
+
+    @contextmanager
+    def approved_inputs():
+        with (
+            _approval_modules(
+                Path(launch_options["--source"]),
+                inputs.source_commit,
+                admission["exercise_fixtures_sha256"],
+            ) as deployment,
+            deployment.sealed_inputs(
+                approval_review.record_fd,
+                expected_sha256=approval_review.expected_sha256,
+                boot=bytes.fromhex(boot[:-1].decode("ascii").replace("-", "")),
+                source_commit=inputs.source_commit,
+                runner_commit=inputs.runner_commit,
+                namespace_fds=approval_review.namespace_fds,
+                sdk_fd=approval_review.sdk_fd,
+                interpreter_sha256=invocation.interpreter_sha256,
+                deadline_ns=min(
+                    int(deadline * 1_000_000_000), monotonic_ns() + 720_000_000_000
+                ),
+            ) as bound,
+        ):
+            yield deployment, bound
+
+    # Validate the sealed identities before any case can start, including Brave.
+    with approved_inputs():
+        pass
     batches = [batch for _, batch, _ in initial]
     require(
         not any(
@@ -1633,6 +1830,46 @@ def _run_workspace_only_v2_cases(
     for case, binding, checked in zip(invocation.cases, bindings, initial, strict=True):
         require(recheck(case, initializing=True) == checked)
         handoff, batch, stock = checked
+
+        if case.name == _APPROVAL_CASE:
+
+            def recheck_approval(*, deadline_ns, initializing):
+                require(
+                    recheck(case, initializing=initializing, deadline_ns=deadline_ns)
+                    == checked
+                )
+
+            with approved_inputs() as (deployment, bound):
+                coordinator.accept_next(
+                    None,
+                    snapshot_required=True,
+                    expected_stock=stock,
+                    expected_store_sha256=case.store_sha256,
+                    admission_bytes=handoff,
+                    approval_completion=deployment.CompletedApproval,
+                    approval_dispatch=lambda receive: _dispatch_conversion_approval(
+                        invocation,
+                        case,
+                        batch,
+                        deadline,
+                        deployment=deployment,
+                        bound=bound,
+                        interpreter=interpreter,
+                        worker=worker,
+                        runner_path=runner_path,
+                        runner_sha=runner_sha,
+                        worker_sha=worker_sha,
+                        receive=receive,
+                        recheck=recheck_approval,
+                    ),
+                )
+            contract.require_workspace_only_v2_worker_prefix(
+                coordinator,
+                oracle,
+                coordination=coordination,
+                batch_admission=admission,
+            )
+            continue
 
         def argv(_binding, fd, cutoff):
             return [
@@ -1991,6 +2228,71 @@ def _studio_operator_loan(wire, coordination, case, supervisor):
         yield loan
 
 
+def _approval_words(words):
+    """Strip the last exec slot for bootstrap; this does not admit a loan."""
+    if _APPROVAL_SLOT not in words:
+        return words, None
+    require(
+        len(words) >= 16
+        and words[0] == _APPROVAL_CASE
+        and words[-5] == _APPROVAL_SLOT
+        and words.count(_APPROVAL_SLOT) == 1
+        and all(re.fullmatch(r"[1-9][0-9]{0,9}", word) for word in words[-4:])
+    )
+    descriptors = tuple(map(int, words[-4:]))
+    require(
+        len(set(descriptors)) == 4
+        and min(descriptors) >= 3
+        and max(descriptors) < 2**31
+    )
+    return words[:-5], descriptors
+
+
+@contextmanager
+def _approval_child(words, fd, role, inherited=None):
+    clean, descriptors = _approval_words(words)
+    require(clean and (clean[0] == _APPROVAL_CASE) is (descriptors is not None))
+    if descriptors is None:
+        require(inherited is None)
+        yield clean, None
+        return
+    with ExitStack() as custody:
+        require(fd not in descriptors)
+        if inherited is None:
+            require(role != "worker")
+            for item in descriptors:
+                custody.callback(os.close, item)
+                require(os.get_inheritable(item))
+                os.set_inheritable(item, False)
+        else:
+            pinned, files = inherited
+            custody.enter_context(files.pop_all())
+            require(
+                role == "worker"
+                and descriptors == pinned
+                and all(not os.get_inheritable(item) for item in descriptors)
+            )
+        context = _case_child_arguments(clean)
+        checkout = _guest_root_path(Path(__file__)).parents[1]
+        options = _case_options(context.case.runner_argv, switches=_CASE_SWITCHES)
+        git = clean_git(
+            checkout, options["--expect-runner-commit"], trusted_guest_checkout=True
+        )
+        module, _ = companion(
+            _guest_root_path(checkout / _FIXTURES / "conversion_placement.py"),
+            git,
+            checkout,
+        )
+        require(module.split_words(words) == (clean, descriptors))
+        require(role in module.ROLES)
+        custody.pop_all()  # Loan.adopt now owns the loans, including failure.
+        with module.Loan.adopt(
+            clean, descriptors, role=role, upstream_fd=fd, already_cloexec=True
+        ) as loan:
+            require(loan.cutoff / 1_000_000_000 == context.deadline)
+            yield clean, loan
+
+
 def _workspace_only_v2_child(
     coordination,
     role,
@@ -2004,8 +2306,13 @@ def _workspace_only_v2_child(
     actor_supervisor=None,
     operator_fd=None,
     operator_supervisor=None,
+    approval_exec=None,
 ):
-    with ExitStack() as capture_cleanup, ExitStack() as inherited:
+    with (
+        _approval_child(argv, fd, role, approval_exec) as (argv, approval),
+        ExitStack() as capture_cleanup,
+        ExitStack() as inherited,
+    ):
         pending = [
             value for value in (capture_fd, actor_fd, operator_fd) if value is not None
         ]
@@ -2021,6 +2328,8 @@ def _workspace_only_v2_child(
             for value in pending:
                 os.close(value)
         capture_wire, actor_wire, operator_wire = wires
+        if approval is not None:
+            require(all(value is None for value in wires))
         return _workspace_only_v2_child_checked(
             coordination,
             role,
@@ -2034,6 +2343,7 @@ def _workspace_only_v2_child(
             actor_supervisor,
             operator_wire,
             operator_supervisor,
+            approval,
         )
 
 
@@ -2050,11 +2360,12 @@ def _workspace_only_v2_child_checked(
     actor_supervisor,
     operator_wire,
     operator_supervisor,
+    approval=None,
 ):
     """Own the private upstream channel and the next exact direct-child wait."""
     context = _case_child_arguments(argv)
     case, boot, deadline = context.case, context.boot, context.deadline
-    _require_guest(supervisor=False)
+    _require_guest(supervisor=False, approval=approval)
     os.umask(0o077)
     own = os.getuid(), os.getgid()
     null = os.stat("/dev/null")
@@ -2159,8 +2470,12 @@ def _workspace_only_v2_child_checked(
                 *case.runner_argv,
                 _LOCAL_CASE_RUNNER,
             )
-            parent_words, parent_operator_fd, parent_operator = _operator_words(
+            parent_words, parent_approval = _approval_words(
                 command_line[len(runner_command) + 1 :]
+            )
+            require(parent_approval == (None if approval is None else approval._fds))
+            parent_words, parent_operator_fd, parent_operator = _operator_words(
+                parent_words
             )
             parent_words, parent_actor_fd, parent_actor = _xorg_actor_words(
                 parent_words
@@ -2204,6 +2519,7 @@ def _workspace_only_v2_child_checked(
                     _source_inputs=inputs,
                     _case_binding=binding,
                     _deadline=deadline,
+                    _approval_loan=approval,
                 ),
             )
             stock = initial[2]
@@ -2248,6 +2564,7 @@ def _workspace_only_v2_child_checked(
                 original_capture=capture,
                 xorg_actor=xorg_actor,
                 studio_operator=studio_operator,
+                approval_loan=approval,
             ) as child:
                 result, data = coordination._exchange(
                     inputs, binding, boot, deadline, child.spawn, snapshot_required=True
@@ -2306,7 +2623,7 @@ def _case_child_entry(role, before, after, *, collect=None):
             )
             os.set_inheritable(operator_fd, False)
             operator_adopted = True
-        context = _case_child_arguments(words)
+        context = _case_child_arguments(_approval_words(words)[0])
         expected = (
             context.case.runner_argv
             if role == "runner"
@@ -2346,7 +2663,10 @@ def workspace_only_v2_exercise_entry(argv, collect):
     require(type(argv) in (tuple, list) and argv.count(_LOCAL_CASE_EXERCISE) == 1)
     split = argv.index(_LOCAL_CASE_EXERCISE)
     return _case_child_entry(
-        "exercise", argv[:split], argv[split + 1 :], collect=collect
+        "exercise",
+        argv[:split],
+        argv[split + 1 :],
+        collect=collect,
     )
 
 
@@ -2362,6 +2682,7 @@ def workspace_only_v2_exercise_bootstrap(argv):
     words, _, _ = _operator_words(argv[split + 2 :])
     words, _, _ = _xorg_actor_words(words)
     words, _, _ = _original_capture_words(words)
+    words, _ = _approval_words(words)
     context = _case_child_arguments(words)
     require(tuple(argv[:split]) == context.case.exercise_argv[1:])
     return _guest_root_path(

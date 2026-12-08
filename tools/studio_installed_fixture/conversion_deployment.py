@@ -5,7 +5,7 @@ topology. Only this case's checked spawn callback receives the three anonymous
 descriptor loans. There is no executable entry point or environment fallback.
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
 from hashlib import sha256
@@ -66,6 +66,111 @@ class CompletedApproval:
     """Returned only after both the ordered waits and private scope cleanup."""
 
     ordered_result: object
+    cutoff_ns: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ApprovedDeployment:
+    topology: link.Topology
+    measurements: Measurements
+    sdk_fd: int
+    deadline_ns: int
+
+
+@contextmanager
+def sealed_inputs(
+    record_fd,
+    *,
+    expected_sha256,
+    boot,
+    source_commit,
+    runner_commit,
+    namespace_fds,
+    sdk_fd,
+    interpreter_sha256,
+    deadline_ns,
+):
+    """Check a sealed record against the external guest authority's digest.
+
+    The embedding supplies the independently authenticated digest and retains
+    the live namespaces. Sealing alone does not establish that provenance.
+    """
+    registry._require_guest_root()
+    protocol.Wire.remaining(deadline_ns)
+    fds = (record_fd, sdk_fd, *namespace_fds)
+    protocol.require(
+        len(namespace_fds) == 5
+        and len(set(fds)) == 7
+        and min(fds) >= 3
+        and all(not os.get_inheritable(fd) for fd in fds)
+        and owner._ID.fullmatch(expected_sha256)
+    )
+    info = os.fstat(record_fd)
+    seals = (
+        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+    )
+    protocol.require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == 0
+        and 0 < info.st_size <= 4096
+        and fcntl.fcntl(record_fd, fcntl.F_GET_SEALS) == seals
+    )
+    raw = os.pread(record_fd, info.st_size, 0)
+    protocol.require(sha256(raw).hexdigest() == expected_sha256)
+    record = workspace_podman._json(raw)
+    protocol.require(
+        type(record) is dict
+        and record.keys()
+        == {
+            "format",
+            "boot",
+            "source",
+            "runner",
+            "namespaces",
+            "link",
+            "sha256",
+            "sdk_policy_sha256",
+        }
+        and record["format"] == "studio-conversion-deployment-v1"
+        and record["boot"] == boot.hex()
+        and record["source"] == source_commit
+        and record["runner"] == runner_commit
+    )
+    measurements = Measurements(**record["sha256"])
+    protocol.require(measurements.interpreter == interpreter_sha256)
+    with ExitStack() as files:
+        retained = tuple(egress._retain(files, fd) for fd in namespace_fds)
+        protocol.require(
+            record["namespaces"]
+            == [[os.fstat(fd).st_dev, os.fstat(fd).st_ino] for fd in retained]
+        )
+        archive = egress._retain(files, sdk_fd)
+        info = os.fstat(archive)
+        protocol.require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == 0
+            and not info.st_mode & 0o022
+            and fcntl.fcntl(archive, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+        )
+        from .conversion_case_provision import _digest, sdk_policy_sha256
+
+        protocol.require(
+            record["sdk_policy_sha256"] == sdk_policy_sha256()
+            and _digest(archive, 256 * 1024**2, deadline_ns / protocol.SECOND)
+            == measurements.warm_sdk
+            and protocol.file_stamp(os.fstat(archive)) == protocol.file_stamp(info)
+        )
+        topology = link.Topology(boot, *retained, **record["link"])
+        topology.identities()
+        for path, digest in (
+            (link._IP, measurements.ip),
+            (registry._NFT, measurements.nft),
+            (passive._system_catatonit(), measurements.catatonit),
+            *egress._DEBIAN_PROGRAMS,
+        ):
+            link._pin_executable(files, path, digest, deadline_ns)
+        protocol.Wire.remaining(deadline_ns)
+        yield _ApprovedDeployment(topology, measurements, archive, deadline_ns)
 
 
 def _complete(approver, result, deadline_ns, *, retire_scope, reviewed_guest):
@@ -75,7 +180,7 @@ def _complete(approver, result, deadline_ns, *, retire_scope, reviewed_guest):
     protocol.Wire.remaining(deadline_ns)
     protocol.require(reviewed_guest(deadline_ns=deadline_ns) is True)
     protocol.Wire.remaining(deadline_ns)
-    return CompletedApproval(result)
+    return CompletedApproval(result, deadline_ns)
 
 
 def _pin(files, path, identity, *, directory=False, system=False):
@@ -439,9 +544,7 @@ def run(
     *,
     batch,
     identity,
-    topology,
-    measurements,
-    warm_sdk,
+    approved,
     reviewed_guest,
     plan,
     dispatch,
@@ -456,8 +559,9 @@ def run(
     continues to own each authoritative wait.
     """
     registry._require_guest_root()
-    protocol.require(type(deadline_ns) is int)
-    deadline_ns = min(deadline_ns, monotonic_ns() + protocol.MAX_NS)
+    protocol.require(type(deadline_ns) is int and type(approved) is _ApprovedDeployment)
+    topology, measurements = approved.topology, approved.measurements
+    protocol.require(deadline_ns == approved.deadline_ns)
     protocol.require(
         type(identity) is supervisor.CaseIdentity
         and identity.uid > 0
@@ -497,14 +601,19 @@ def run(
         catatonit = link._pin_executable(
             files, helper, measurements.catatonit, deadline_ns
         )
-        sdk_pin = _pin(files, warm_sdk, identity, system=True)
-        sdk = files.enter_context(open(f"/proc/self/fd/{sdk_pin.fd}", "rb"))
-        sdk_pin.recheck()
+        sdk = files.enter_context(os.fdopen(os.dup(approved.sdk_fd), "rb"))
         from .conversion_case_provision import _digest
 
+        before = os.fstat(sdk.fileno())
         protocol.require(
-            _digest(sdk.fileno(), 256 * 1024**2, deadline_ns / protocol.SECOND)
+            stat.S_ISREG(before.st_mode)
+            and before.st_uid == 0
+            and not before.st_mode & 0o022
+            and fcntl.fcntl(sdk.fileno(), fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+            and _digest(sdk.fileno(), 256 * 1024**2, deadline_ns / protocol.SECOND)
             == identity.warm_sdk
+            and protocol.file_stamp(os.fstat(sdk.fileno()))
+            == protocol.file_stamp(before)
         )
         scope, cgroup, retire_scope = files.enter_context(
             link._leaf(deadline_ns, approval=True)

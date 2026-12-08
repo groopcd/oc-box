@@ -568,9 +568,21 @@ def stock_send_environment(runner, batch, *, browser=None):
 
 
 def admit_placement(
-    args, runner, prerequisite, history, opts, *, stock_send=False, archive_browser=None
+    args,
+    runner,
+    prerequisite,
+    history,
+    opts,
+    *,
+    stock_send=False,
+    archive_browser=None,
+    approval_context=None,
 ):
-    prerequisite._host_guard()
+    if approval_context is None:
+        prerequisite._host_guard()
+    else:
+        require(not stock_send and archive_browser is None)
+        require(approval_context.check_conversion_placement() is True)
     for flag, exit_code in (("--container", 1), ("--vm", 0)):
         probe = subprocess.run(
             ["/usr/bin/systemd-detect-virt", flag, "--quiet"],
@@ -833,7 +845,7 @@ def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
         source_git, args.source, _EXERCISE, expected=receipt["exercise_sha256"]
     )
     fixtures = receipt["exercise_fixtures_sha256"]
-    require(type(fixtures) is dict and 0 < len(fixtures) <= 82)
+    require(type(fixtures) is dict and 0 < len(fixtures) <= runner._FIXTURE_LIMIT)
     tracked = source_git(
         "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", runner._FIXTURES
     ).split(b"\0")
@@ -3108,6 +3120,12 @@ def admit_exercise(
         pins["tools/" + name] = digest
     prerequisite, history, contract = helpers
     phase("private-placement")
+    approval = (
+        ordered_context
+        if ordered_context is not None
+        and getattr(ordered_context, "_case_name", None) == "conversion-approve"
+        else None
+    )
     mount = admit_placement(
         args,
         runner,
@@ -3116,6 +3134,7 @@ def admit_exercise(
         opts,
         stock_send=stock_send,
         archive_browser=archive_browser,
+        **({} if approval is None else {"approval_context": approval}),
     )
     phase("tracked-acceptance-profile")
 
@@ -3214,6 +3233,13 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=
     """Authenticated ordered-worker callback; launch no earlier fallback."""
     global _admitted_handoff
     host_process()
+    if name == "conversion-approve":
+        require(
+            ordered_runner is not None
+            and type(context) is ordered_runner._CaseExerciseContext
+            and context._case_name == name
+            and context.check_conversion_placement() is True
+        )
     args = exercise_parser().parse_args(argv)
     handoff, contract = admit_exercise(args, ordered_context=context)
     require(
@@ -3224,6 +3250,36 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=
     )
     _admitted_handoff = handoff
     try:
+        require_live_drivers(handoff)
+        if name == "conversion-approve":
+            with fixture_modules(handoff) as load:
+                approval = load(_FIXTURE_PACKAGE + ".conversion_case")
+                (control_fd, approval_fd, sdk_fd), digest, cutoff_ns = (
+                    context.take_conversion_placement()
+                )
+                try:
+                    return approval.collect_loan(
+                        handoff,
+                        contract,
+                        disk_mount=disk_mount,
+                        deadline=deadline,
+                        context=context,
+                        control_fd=control_fd,
+                        approval_fd=approval_fd,
+                        sdk_fd=sdk_fd,
+                        placement_digest=digest,
+                        cutoff_ns=cutoff_ns,
+                    )
+                except approval.ApprovalUnreaped:
+                    print(
+                        "Installed Studio exercise INCOMPLETE: conversion-approval-owner-retained",
+                        file=sys.stderr,
+                    )
+                    while True:
+                        try:
+                            signal.pause()
+                        except KeyboardInterrupt:
+                            continue
         if name in _BROWSERS:
             require(
                 ordered_runner is not None
@@ -3255,7 +3311,6 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=
                         deadline,
                         contract=contract,
                     )
-        require_live_drivers(handoff)
         if name != "conversion-decline":
             raise LiveDriversUnavailable()
         with fixture_modules(handoff) as load:

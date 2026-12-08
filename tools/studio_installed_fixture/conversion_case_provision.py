@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import socket
@@ -477,6 +478,15 @@ class WarmSDK:
     digest: str
 
 
+def sdk_policy_sha256():
+    """Identity of the exact candidate SDK security policy used by this case."""
+    overrides = sync_config.sdk_security_overrides(workspace_setup._VERSION)
+    _require(bool(overrides))
+    return hashlib.sha256(
+        json.dumps(overrides, sort_keys=True, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+
+
 def _digest(fd, limit, deadline):
     result = hashlib.sha256()
     offset = 0
@@ -573,5 +583,5 @@ def _install_sdk(config, sdk, deadline):
                 path.chmod(0o700 if member.mode & 0o111 else 0o600)
     _require(
         studio_approval.file_stamp(os.fstat(sdk.fd)) == stamp
-        and sync_config.sdk_modules_match(config, "2.4.1")
+        and sync_config.sdk_modules_match(config, workspace_setup._VERSION)
     )

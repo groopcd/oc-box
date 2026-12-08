@@ -21,7 +21,7 @@ import struct
 import sys
 import tarfile
 import tempfile
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 
 _ORDER = ("brave", "firefox", "conversion-decline", "conversion-approve")
@@ -984,7 +984,7 @@ def _validate_preparation(runner, contract, record, *, full, security_pin):
     )
 
 
-def supervise(runner, argv, args):
+def supervise(runner, argv, args, *, approval_review=None):
     """Prepare the four deployments and produce the sole batch result."""
     options = runner._case_options(
         argv, switches=runner._CASE_SWITCHES + ("--ordered-disposable-guest",)
@@ -1161,7 +1161,9 @@ def supervise(runner, argv, args):
             shared = None
             first_receipt = None
 
-            def recheck(case=None):
+            def recheck(case=None, *, deadline_ns=None):
+                if deadline_ns is not None:
+                    _require(monotonic_ns() < deadline_ns)
                 _require(
                     _guest_identity(args.expect_guest_boot_id) == guest
                     and disk() == mount
@@ -1233,6 +1235,8 @@ def supervise(runner, argv, args):
                             )
                             == store_pins[case.name]
                         )
+                if deadline_ns is not None:
+                    _require(monotonic_ns() < deadline_ns)
 
             try:
                 phase = "guest-conversion-controller-path"
@@ -1361,6 +1365,9 @@ def supervise(runner, argv, args):
                 _require(len({plan.launcher_sha256 for plan in plans}) == len(_ORDER))
                 _require(len({plan.admission_sha256 for plan in plans}) == len(_ORDER))
                 phase = "live-ordered-case-workers"
+                if approval_review is None:
+                    phase = "guest-conversion-approval-deployment"
+                    raise ValueError("conversion-approval-deployment-unavailable")
                 deployment = runner.GuestCaseBatch(
                     checkout,
                     args.expect_worker_sha256,
@@ -1378,6 +1385,7 @@ def supervise(runner, argv, args):
                     capture_dir=run,
                     capture_sessions={name: accounts[name][-1] for name in _BROWSERS},
                     browser_review=browser_review,
+                    approval_review=approval_review,
                 )
                 phase = "live-observations"
                 result["observations"] = contract.workspace_only_v2_worker_summary(

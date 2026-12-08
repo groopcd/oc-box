@@ -3,6 +3,7 @@
 from contextlib import ExitStack, nullcontext
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import socket
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from oc_box import studio_approval as protocol
+from oc_box import studio_approval as protocol, sync_config
 from tools import studio_external_acceptance_contract as contract
 from tools.studio_installed_fixture import conversion_case as case
 from tools.studio_installed_fixture import conversion_case_provision as provision
@@ -80,8 +81,6 @@ class ApprovalCaseTests(TestCase):
                 "b" * 64, "c" * 64, "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z"
             ),
         )
-        import json
-
         with patch.object(case, "run", return_value=result):
             raw, store, version, stock, operator = case.collect(
                 SimpleNamespace(
@@ -124,6 +123,58 @@ class ApprovalCaseTests(TestCase):
                     with self.assertRaises(provision.ProvisionRefused):
                         provision._install_sdk(config, sdk, monotonic() + 2)
                 self.assertFalse((path / "outside").exists())
+
+    def test_warm_sdk_requires_installed_inventory_at_the_candidate_policy_floor(self):
+        floors = (
+            ("cross-spawn", (0, 0, 0), (6, 0, 8)),
+            ("cross-spawn", (7, 0, 0), (7, 1, 1)),
+            ("minimatch", (7, 0, 0), (11, 0, 10)),
+        )
+        for name, safe, old in (
+            ("cross-spawn", "6.0.8", "6.0.7"),
+            ("cross-spawn", "7.1.1", "7.1.0"),
+            ("minimatch", "11.0.10", "11.0.8"),
+        ):
+            for locked, actual in ((safe, safe), (old, old), (safe, old)):
+                with (
+                    self.subTest(package=name, locked=locked, actual=actual),
+                    TemporaryDirectory() as directory,
+                    patch.object(sync_config, "SDK_PATCH_RANGES", floors),
+                ):
+                    config = Path(directory) / "config"
+                    config.mkdir()
+                    sdk_location = f"node_modules/{sync_config.V2_PLUGIN_PACKAGE}"
+                    package = f"node_modules/{name}"
+                    version = provision.workspace_setup._VERSION
+                    inventory = {
+                        "lockfileVersion": 3,
+                        "packages": {
+                            sdk_location: {"version": version},
+                            package: {"version": locked},
+                        },
+                    }
+                    files = {
+                        "package-lock.json": inventory,
+                        "node_modules/.package-lock.json": inventory,
+                        f"{sdk_location}/package.json": {"version": version},
+                        f"{package}/package.json": {"version": actual},
+                    }
+                    archive = config.parent / "sdk.tar"
+                    with tarfile.open(archive, "w") as output:
+                        for filename, data in files.items():
+                            raw = json.dumps(data).encode()
+                            entry = tarfile.TarInfo(filename)
+                            entry.size = len(raw)
+                            output.addfile(entry, io.BytesIO(raw))
+                    with archive.open("rb") as source:
+                        sdk = provision.WarmSDK(
+                            source.fileno(), hashlib.sha256(source.read()).hexdigest()
+                        )
+                        if locked == actual == safe:
+                            provision._install_sdk(config, sdk, monotonic() + 2)
+                        else:
+                            with self.assertRaises(provision.ProvisionRefused):
+                                provision._install_sdk(config, sdk, monotonic() + 2)
 
 
 class NurseryTests(TestCase):

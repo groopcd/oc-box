@@ -1,6 +1,7 @@
 """Offline process, scope and reserved-store checks for approval deployment."""
 
 from contextlib import ExitStack
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -19,6 +20,7 @@ from tools.studio_installed_fixture import (
     conversion_case_supervisor as supervisor,
     conversion_decline as donor,
     conversion_deployment as deployment,
+    conversion_case_provision as provision,
     conversion_lifecycle_trace as trace,
     conversion_lifecycle_witness as witness,
     conversion_registry_fence as registry,
@@ -27,6 +29,108 @@ from tools.studio_installed_fixture import (
 
 
 class DeploymentTests(TestCase):
+    def test_sealed_review_requires_the_current_sdk_policy_and_measured_archive(self):
+        if os.getuid() != 0:
+            self.skipTest("root-owned synthetic descriptors")
+        with ExitStack() as files:
+            archive = os.memfd_create("test-approval-sdk", os.MFD_CLOEXEC)
+            files.callback(os.close, archive)
+            os.fchmod(archive, 0o400)
+            os.write(archive, b"synthetic archive bytes")
+            archive_fd = files.enter_context(
+                open(f"/proc/self/fd/{archive}", "rb")
+            ).fileno()
+            namespaces = []
+            for _ in range(5):
+                fd = os.memfd_create("test-namespace", os.MFD_CLOEXEC)
+                files.callback(os.close, fd)
+                namespaces.append(fd)
+            boot = b"b" * 16
+            wanted = {
+                "format": "studio-conversion-deployment-v1",
+                "boot": boot.hex(),
+                "source": "1" * 40,
+                "runner": "2" * 40,
+                "namespaces": [
+                    [os.fstat(fd).st_dev, os.fstat(fd).st_ino] for fd in namespaces
+                ],
+                "link": dict(
+                    approval_index=2,
+                    guardian_index=3,
+                    approval_mac="",
+                    guardian_mac="",
+                    uplink="",
+                    uplink_index=4,
+                    resolver="",
+                ),
+                "sha256": dict(
+                    interpreter="a" * 64,
+                    ip="b" * 64,
+                    nft="c" * 64,
+                    catatonit="d" * 64,
+                    preflight_python="e" * 64,
+                    warm_sdk=sha256(b"synthetic archive bytes").hexdigest(),
+                ),
+                "sdk_policy_sha256": provision.sdk_policy_sha256(),
+            }
+            for mutation in (None, "sdk-policy", "sdk-bytes", "expected-digest"):
+                with self.subTest(mutation=mutation):
+                    record = {**wanted, "sha256": dict(wanted["sha256"])}
+                    if mutation == "sdk-policy":
+                        record["sdk_policy_sha256"] = "0" * 64
+                    elif mutation == "sdk-bytes":
+                        record["sha256"]["warm_sdk"] = "0" * 64
+                    descriptor = os.memfd_create(
+                        "test-approval-seal", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+                    )
+                    files.callback(os.close, descriptor)
+                    raw = json.dumps(record).encode()
+                    os.write(descriptor, raw)
+                    fcntl.fcntl(
+                        descriptor,
+                        fcntl.F_ADD_SEALS,
+                        fcntl.F_SEAL_SEAL
+                        | fcntl.F_SEAL_SHRINK
+                        | fcntl.F_SEAL_GROW
+                        | fcntl.F_SEAL_WRITE,
+                    )
+                    expected = (
+                        "0" * 64
+                        if mutation == "expected-digest"
+                        else sha256(raw).hexdigest()
+                    )
+                    with (
+                        patch.object(deployment.registry, "_require_guest_root"),
+                        patch.object(deployment.link.Topology, "identities"),
+                        patch.object(
+                            deployment.passive,
+                            "_system_catatonit",
+                            return_value=Path("/fixture/init"),
+                        ),
+                        patch.object(deployment.link, "_pin_executable") as executable,
+                    ):
+                        use = deployment.sealed_inputs(
+                            descriptor,
+                            expected_sha256=expected,
+                            boot=boot,
+                            source_commit=wanted["source"],
+                            runner_commit=wanted["runner"],
+                            namespace_fds=tuple(namespaces),
+                            sdk_fd=archive_fd,
+                            interpreter_sha256="a" * 64,
+                            deadline_ns=monotonic_ns() + 2 * protocol.SECOND,
+                        )
+                        if mutation is None:
+                            with use as bound:
+                                self.assertEqual(
+                                    bound.measurements.warm_sdk,
+                                    wanted["sha256"]["warm_sdk"],
+                                )
+                            self.assertEqual(executable.call_count, 5)
+                        else:
+                            with self.assertRaises(protocol.Unverified), use:
+                                self.fail("invalid deployment was admitted")
+
     def test_kernel_access_needs_the_current_deployment(self):
         for verifier, expected in (
             (None, False),

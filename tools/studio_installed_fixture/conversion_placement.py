@@ -194,14 +194,14 @@ class Loan:
     """One verified descent through the existing three ordered processes."""
 
     @classmethod
-    def adopt(cls, words, fds, *, role, upstream_fd):
+    def adopt(cls, words, fds, *, role, upstream_fd, already_cloexec=False):
         require(
             fds is not None
             and role in ROLES
             and len(words) >= 11
             and words[0] == CASE
             and upstream_fd not in fds
-            and all(os.get_inheritable(fd) for fd in fds)
+            and all(os.get_inheritable(fd) is not already_cloexec for fd in fds)
         )
         with ExitStack() as files:
             for fd in fds:
