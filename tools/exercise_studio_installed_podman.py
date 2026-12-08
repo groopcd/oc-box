@@ -117,6 +117,20 @@ _admitted_handoff = None
 _admitted_browser_primary = None
 _admitted_browser_repeat = None
 
+
+def _retain_unverified_browser():
+    """Keep the live fixture contexts and exact custody for guest disposition."""
+    print(
+        "Installed Studio exercise INCOMPLETE: browser-custody-retained",
+        file=sys.stderr,
+    )
+    while True:
+        try:
+            signal.pause()
+        except KeyboardInterrupt:
+            continue
+
+
 # The only code run before examining the inherited permission. It is an inline
 # stdlib-only program, so there is no mutable child-script path to execute.
 _FOREGROUND_BOOTSTRAP = """\
@@ -1181,6 +1195,10 @@ class InstalledForeground:
             )
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         master = None
+        self._process = None
+        self._spawn_uncertain = False
+        self._permission = parent
+        self.master = None
         try:
             with child:
                 parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
@@ -1196,30 +1214,52 @@ class InstalledForeground:
                     *arguments,
                 )
                 master, slave = pty.openpty()
+                self.master = master
                 try:
                     os.set_blocking(master, False)
                     termios.tcsetwinsize(slave, (40, 120))
-                    self._process = subprocess.Popen(
-                        self._command,
-                        # The admitted venv's Python aliases this already
-                        # running interpreter. Pin exec against a path swap;
-                        # argv[0] still selects the admitted venv identity.
-                        executable="/proc/self/exe",
-                        cwd=args.batch,
-                        env=environment,
-                        stdin=slave,
-                        stdout=slave,
-                        stderr=slave,
-                        start_new_session=True,
-                        pass_fds=(child.fileno(),),
-                    )
-                    self._pid = self._process.pid
+                    interrupted = False
+
+                    def defer(*_):
+                        nonlocal interrupted
+                        interrupted = True
+
+                    previous = signal.signal(signal.SIGINT, defer)
+                    try:
+                        self._spawn_uncertain = True
+                        self._process = subprocess.Popen(
+                            self._command,
+                            # The admitted venv's Python aliases this already running interpreter.
+                            executable="/proc/self/exe",
+                            cwd=args.batch,
+                            env=environment,
+                            stdin=slave,
+                            stdout=slave,
+                            stderr=slave,
+                            start_new_session=True,
+                            pass_fds=(child.fileno(),),
+                        )
+                        self._pid = self._process.pid
+                        self._spawn_uncertain = False
+                    finally:
+                        signal.signal(signal.SIGINT, previous)
+                    if interrupted:
+                        raise KeyboardInterrupt
                 finally:
                     os.close(slave)
         except BaseException:
-            parent.close()
-            if master is not None:
+            try:
+                parent.close()
+            except (Exception, KeyboardInterrupt):
+                self._spawn_uncertain = True
+                raise
+            if (
+                master is not None
+                and self._process is None
+                and not self._spawn_uncertain
+            ):
                 os.close(master)
+                self.master = None
             raise
         self.master = master
         self._permission = parent
@@ -1292,7 +1332,8 @@ class InstalledForeground:
 
     def refuse(self):
         """Withhold permission. The caller still owns direct-child cleanup."""
-        self._permission.close()
+        if self._permission is not None:
+            self._permission.close()
 
     def reap_archive(self, *, deadline):
         """Reap the original archive child after a refused result; send no signal."""
@@ -1411,13 +1452,20 @@ class InstalledSendCase:
         controls = self._plans[role] = self._control_module.ParentForegroundControls(
             role, self._relay, browser=self._browser, deadline=self._deadline
         )
-        return InstalledForeground(
+        # Retain the object before attempting the spawn; a failed constructor
+        # does not prove there was no original child or no retained PTY.
+        foreground = InstalledForeground.__new__(InstalledForeground)
+        foreground._process = foreground._permission = foreground.master = None
+        foreground._spawn_uncertain = False
+        setattr(self, role, foreground)
+        foreground.__init__(
             self._handoff,
             self._workspace,
             self._fixture.ROOT,
             controls=controls,
             case_plan=self._plan,
         )
+        return foreground
 
     def spawn_primary(self):
         self._advance("new", "primary")
@@ -1945,19 +1993,30 @@ class InstalledSendCase:
         self._owned()
         self._phase = "spent"
         self._archive_handoff = False
-        if self._archive_sequence is not None:
-            self._archive_sequence.close()
-        for foreground in (self.primary, self.repeat):
-            if foreground is not None:
-                foreground.refuse()
-        for plan in self._plans.values():
-            plan.close()
-        self._relay.close()
+        try:
+            if self._archive_sequence is not None:
+                self._archive_sequence.close()
+            for foreground in (self.primary, self.repeat):
+                if foreground is not None:
+                    foreground.refuse()
+            for plan in self._plans.values():
+                plan.close()
+            self._relay.close()
+        except (Exception, KeyboardInterrupt):
+            if _admitted_browser_primary is not None:
+                _retain_unverified_browser()
+            raise
 
 
 @contextmanager
 def prepare_installed_send_case(
-    handoff, browser, *, artifacts, deadline, expected_store_sha256=None
+    handoff,
+    browser,
+    *,
+    artifacts,
+    deadline,
+    expected_store_sha256=None,
+    cleanup_deadline=None,
 ):
     """Prepare and hold the original stock store and its installed Send case."""
     require(
@@ -2002,6 +2061,12 @@ def prepare_installed_send_case(
             disk_mount=disk_mount,
             deadline=deadline,
             expected_store_sha256=expected_store_sha256,
+            cleanup_deadline=cleanup_deadline,
+            retain_unverified=(
+                _retain_unverified_browser
+                if _admitted_browser_primary is not None
+                else None
+            ),
         ) as original:
             require(original.root == fixture.ROOT)
             original.require_initial(deadline=deadline)
@@ -3425,6 +3490,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                 artifacts=artifacts,
                 deadline=deadline,
                 expected_store_sha256=context.store_sha256,
+                cleanup_deadline=cleanup_deadline,
             ) as (original, case):
                 require(original.store.store_sha256 == context.store_sha256)
                 repeat = None
@@ -3450,6 +3516,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                             context,
                             desktop,
                             click_broker,
+                            operator,
                             operator_module,
                             scope,
                             plan,
@@ -3461,17 +3528,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                             contract,
                         )
                 except browser_case.BrowserCustodyUnverified:
-                    print(
-                        "Installed Studio exercise INCOMPLETE: browser-custody-retained",
-                        file=sys.stderr,
-                    )
-                    # Keep the original browser, owner, PTY and store pins until
-                    # the outer disposable-guest supervisor takes disposition.
-                    while True:
-                        try:
-                            signal.pause()
-                        except KeyboardInterrupt:
-                            continue
+                    _retain_unverified_browser()
         finally:
             _admitted_browser_primary = None
         return _primary_browser_observation(
@@ -3485,6 +3542,7 @@ def _run_retained_repeat(
     context,
     desktop,
     primary_broker,
+    primary_operator,
     module,
     primary_scope,
     plan,
@@ -3496,15 +3554,28 @@ def _run_retained_repeat(
     contract,
 ):
     global _admitted_browser_repeat
-    take_repeat = getattr(context, "take_studio_repeat", None)
-    if take_repeat is None:
-        print(
-            "Installed Studio exercise INCOMPLETE: brave-repeat-loans-unavailable",
-            file=sys.stderr,
-        )
-        return None
     require(_admitted_browser_repeat is None and primary_broker._closed)
-    broker, operator = take_repeat()
+    held = case._plans["primary"].held
+    browser_case = loader.load(_BROWSER_CASE)
+    require(
+        type(prior) is browser_case.PrimaryObservation
+        and prior.store is original.store
+        and prior.owner_exit == 0
+        and case._phase == "collected"
+        and case._relay._primary is held
+        and held._process is case.primary.process
+        and held.exit_code == case.primary.process.returncode == 0
+        and not held.custody_lost
+        and original.staged is case._staged
+        and original.root == case._fixture.ROOT
+    )
+    browser_case._verify_stopped(original, deadline)
+    workspace = module.RepeatWorkspace(
+        original.workspace_id, original.container_id, case._relay._scope.root_sha256
+    )
+    broker, operator = context.take_studio_repeat(
+        primary_operator, workspace, deadline=deadline
+    )
     actions = loader.load(_XORG_CLICK_BROKER)
     require(
         type(broker) is actions.ActorActionBroker

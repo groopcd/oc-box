@@ -368,7 +368,14 @@ class SeedReadback(unittest.TestCase):
 
 class PreparedLifetime(unittest.TestCase):
     def test_only_verified_seed_is_published_and_stage_stays_bound(self):
-        for mode in ("valid", "invalid-seed", "different-store"):
+        for mode in (
+            "valid",
+            "invalid-seed",
+            "different-store",
+            "firefox-drift",
+            "stopped-refusal",
+            "stopped-interrupt",
+        ):
             with self.subTest(mode=mode), ExitStack() as stack:
                 root = Path(stack.enter_context(TemporaryDirectory()))
                 case, home = root / "send-workspace", root / "home"
@@ -386,8 +393,16 @@ class PreparedLifetime(unittest.TestCase):
                         "native_sha256": _NATIVE_SHA,
                         "podman_executable_sha256": _IMAGE,
                     },
-                    args=SimpleNamespace(opencode_v2=root / "native"),
+                    args=SimpleNamespace(
+                        opencode_v2=root / "native",
+                        brave=root / "brave",
+                        firefox=root / "firefox",
+                    ),
                 )
+                handoff.receipt["browsers"] = {
+                    name: {"executable_sha256": _NATIVE_SHA}
+                    for name in ("brave", "firefox")
+                }
                 store = Mock()
                 state = {"Status": "exited", "Running": False, "Pid": 0}
                 mounts = (
@@ -430,6 +445,12 @@ class PreparedLifetime(unittest.TestCase):
                     (setup, "_CaseStore", store),
                 ):
                     stack.enter_context(patch.object(module, name, return_value=value))
+                preflight = stack.enter_context(
+                    patch.object(setup.stock_browser, "verify_reviewed_inputs")
+                )
+                if mode == "firefox-drift":
+                    preflight.side_effect = ValueError("Firefox runtime drifted")
+                retain = Mock()
                 stack.enter_context(patch.object(setup, "_seed", side_effect=seed))
                 fixture = setup.prepare_send_workspace(
                     handoff,
@@ -439,8 +460,9 @@ class PreparedLifetime(unittest.TestCase):
                     expected_store_sha256="b" * 64
                     if mode == "different-store"
                     else proof.store_sha256,
+                    retain_unverified=retain,
                 )
-                if mode == "different-store":
+                if mode in ("different-store", "firefox-drift"):
                     with self.assertRaises(setup.WorkspaceSetupRefused), fixture:
                         self.fail(
                             "published a workspace from a different ordered store"
@@ -448,6 +470,10 @@ class PreparedLifetime(unittest.TestCase):
                     self.assertFalse(case.exists())
                     store.load.assert_not_called()
                     store.provision.assert_not_called()
+                    if mode == "firefox-drift":
+                        preflight.assert_called_once()
+                    else:
+                        preflight.assert_not_called()
                 elif mode == "invalid-seed":
                     with self.assertRaisesRegex(
                         setup.WorkspaceSetupRefused,
@@ -458,6 +484,26 @@ class PreparedLifetime(unittest.TestCase):
                     (metadata,) = registry.glob("workspaces/*/workspace.json")
                     self.assertNotIn("ready", json.loads(metadata.read_bytes()))
                     self.assertTrue(home.is_dir())
+                elif mode in ("stopped-refusal", "stopped-interrupt"):
+                    probe = (
+                        KeyboardInterrupt if mode == "stopped-interrupt" else ValueError
+                    )
+                    prior = None
+
+                    def retained():
+                        self.assertIsNotNone(prior)
+                        self.assertTrue(prior.staged._open)
+
+                    retain.side_effect = retained
+                    with self.assertRaises(
+                        KeyboardInterrupt
+                        if mode == "stopped-interrupt"
+                        else setup.WorkspaceSetupRefused
+                    ):
+                        with fixture as prior:
+                            store._inspect.side_effect = probe
+                            raise ValueError("primary refused after provisioning")
+                    retain.assert_called_once()
                 else:
                     with fixture as selected:
                         self.assertEqual(

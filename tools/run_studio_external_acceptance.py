@@ -1027,7 +1027,13 @@ class _CaseExerciseContext:
     def take_xorg_actor(self):
         """Construct the sealed fixture's actor broker from the exact case loan."""
         try:
-            return self._take_xorg_actor()
+            with ExitStack() as files:
+                wire = self._take_browser_socket(self._actor_loan, cleanup=files)
+                action = self._adopt_xorg_actor(
+                    wire, self._actor_loan._supervisor, files
+                )
+                self._descriptor_cleanup.enter_context(files.pop_all())
+                return action
         except (AttributeError, OSError, ValueError, struct.error):
             raise Refused("case-xorg-actor-loan-unverified") from None
 
@@ -1070,64 +1076,136 @@ class _CaseExerciseContext:
         except (AttributeError, OSError, ValueError, struct.error):
             raise Refused("case-studio-operator-loan-unverified") from None
 
-    def _take_xorg_actor(self):
-        with ExitStack() as files:
+    def take_studio_repeat(self, primary, workspace, *, deadline):
+        """Take fresh Brave repeat sockets after the original owner's verified stop."""
+        try:
+            module = sys.modules.get(_EXERCISE_OPERATOR)
+            case = self._case_binding
             require(
-                self._actor_loan is not None
-                and self._source_inputs is not None
-                and self._case_binding is not None
+                type(module) is ModuleType
+                and type(primary) is module.ExerciseOperator
+                and self._case_name == "brave"
+                and case.name == self._case_name
+                and primary._scope.slot == "primary-pair"
+                and primary._scope.admission_sha256
+                == case.admission_sha256
+                == self.admission_sha256
+                and primary._scope.store_sha256
+                == self.store_sha256
+                == case.store_sha256
+                and primary._scope.exercise_sha256
+                == self._source_inputs.exercise_sha256
+                and primary._scope.launcher_sha256
+                == case.launcher_sha256
+                == self.launcher_sha256
+                and primary._scope.boot == self.boot
+                and (primary._scope.uid, primary._scope.gid) == (case.uid, case.gid)
+                and primary._supervisor == self._operator_loan._supervisor
+                and self._operator_loan._fd is None
+                and os.getppid() == self.parent_pid
+                and monotonic() < deadline <= self._deadline
             )
-            broker = sys.modules.get(_EXERCISE_XORG_BROKER)
-            require(type(broker) is ModuleType)
-            inputs = broker.BatchInputs(
-                **{
-                    key: getattr(self._source_inputs, key)
-                    for key in broker.BatchInputs.__dataclass_fields__
-                }
+            owner = primary._supervisor
+            actor_fd, operator_fd = primary.take_repeat_sockets(
+                workspace, deadline=deadline
             )
-            case = broker.CaseBinding(
-                **{
-                    key: getattr(self._case_binding, key)
-                    for key in broker.CaseBinding.__dataclass_fields__
-                }
-            )
-            require(
-                case.name == self._case_name
-                and case.admission_sha256 == self.admission_sha256
-            )
-            wire = self._take_browser_socket(self._actor_loan, cleanup=files)
-            pid = self._actor_loan._supervisor
-            (pidfd,) = struct.unpack(
-                "=i",
-                wire.getsockopt(
-                    socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("=i")
-                ),
-            )
-            files.callback(os.close, pidfd)
-            watch = select.poll()
-            watch.register(pidfd, select.POLLIN)
-            with open(f"/proc/self/fdinfo/{pidfd}", "rb") as info:
-                raw = info.read(513)
-            require(
-                pidfd >= 3
-                and not os.get_inheritable(pidfd)
-                and not watch.poll(0)
-                and len(raw) <= 512
-                and raw.splitlines().count(f"Pid:\t{pid}".encode()) == 1
-                and raw.splitlines().count(f"NSpid:\t{pid}".encode()) == 1
-            )
-            action = broker.ActorActionBroker(
-                wire,
-                inputs=inputs,
-                case=case,
-                boot=self.boot,
-                supervisor_pid=pid,
-                supervisor_pidfd=pidfd,
-                deadline=int(self._deadline * 1e9),
-            )
-            files.callback(action.close)
-            self._descriptor_cleanup.enter_context(files.pop_all())
-            return action
+            sockets = []
+            with ExitStack() as files:
+                try:
+                    for fd in (actor_fd, operator_fd):
+                        sockets.append(files.enter_context(socket.socket(fileno=fd)))
+                except BaseException:
+                    for fd in (actor_fd, operator_fd)[len(sockets) :]:
+                        os.close(fd)
+                    raise
+                actor_wire, operator_wire = sockets
+                stamp = lambda wire: os.fstat(wire.fileno())
+                require(
+                    not os.path.samestat(stamp(actor_wire), stamp(operator_wire))
+                    and all(
+                        wire.family == socket.AF_UNIX
+                        and wire.type == socket.SOCK_SEQPACKET
+                        and not wire.get_inheritable()
+                        and wire.getsockname() == wire.getpeername() == ""
+                        and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                        == struct.pack("=iII", owner, 0, 0)
+                        for wire in sockets
+                    )
+                )
+                actor = self._adopt_xorg_actor(
+                    actor_wire, owner, files, owner_role="repeat"
+                )
+                scope = module.CaseScope(
+                    case.name,
+                    "repeat",
+                    case.uid,
+                    case.gid,
+                    self.boot,
+                    self.admission_sha256,
+                    self._source_inputs.exercise_sha256,
+                    self.launcher_sha256,
+                    self.store_sha256,
+                    slot="repeat-workflow",
+                )
+                operator = files.enter_context(
+                    module.ExerciseOperator(
+                        operator_wire.detach(), scope, deadline=deadline
+                    )
+                )
+                self._descriptor_cleanup.enter_context(files.pop_all())
+                return actor, operator
+        except (AttributeError, OSError, ValueError, struct.error):
+            raise Refused("case-studio-repeat-loan-unverified") from None
+
+    def _adopt_xorg_actor(self, wire, pid, files, *, owner_role="primary"):
+        require(self._source_inputs is not None and self._case_binding is not None)
+        broker = sys.modules.get(_EXERCISE_XORG_BROKER)
+        require(type(broker) is ModuleType)
+        inputs = broker.BatchInputs(
+            **{
+                key: getattr(self._source_inputs, key)
+                for key in broker.BatchInputs.__dataclass_fields__
+            }
+        )
+        case = broker.CaseBinding(
+            **{
+                key: getattr(self._case_binding, key)
+                for key in broker.CaseBinding.__dataclass_fields__
+            }
+        )
+        require(
+            case.name == self._case_name
+            and case.admission_sha256 == self.admission_sha256
+        )
+        (pidfd,) = struct.unpack(
+            "=i",
+            wire.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("=i")),
+        )
+        files.callback(os.close, pidfd)
+        watch = select.poll()
+        watch.register(pidfd, select.POLLIN)
+        with open(f"/proc/self/fdinfo/{pidfd}", "rb") as info:
+            raw = info.read(513)
+        require(
+            pidfd >= 3
+            and not os.get_inheritable(pidfd)
+            and not watch.poll(0)
+            and len(raw) <= 512
+            and raw.splitlines().count(f"Pid:\t{pid}".encode()) == 1
+            and raw.splitlines().count(f"NSpid:\t{pid}".encode()) == 1
+        )
+        action = broker.ActorActionBroker(
+            wire,
+            inputs=inputs,
+            case=case,
+            boot=self.boot,
+            supervisor_pid=pid,
+            supervisor_pidfd=pidfd,
+            deadline=int(self._deadline * 1e9),
+            owner_role=owner_role,
+        )
+        files.callback(action.close)
+        return action
 
     def _take_browser_socket(self, loan, *, cleanup=None):
         require(
@@ -1987,6 +2065,11 @@ def _run_workspace_only_v2_cases(
                             binding,
                             boot,
                             plan=plans[case.name],
+                            repeat_plan=plans["brave_repeat"]
+                            if case.name == "brave"
+                            else None,
+                            contract=contract,
+                            batch=batch,
                             object_bytes=object_bytes,
                             interpreter=interpreter,
                             interpreter_sha=invocation.interpreter_sha256,

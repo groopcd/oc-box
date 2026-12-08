@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import pty
 import runpy
+import signal
 import socket
 import struct
 import subprocess
@@ -383,7 +384,7 @@ def parent():
     if mode in ("controls-primary", "controls-repeat", "controls-case", "controls-case-empty") or mode.startswith("result-"):
         control_parent(entry, mode, original)
         return
-    if mode in ("exact", "changed-child-command", "archive-case") or mode.startswith("archive-stock-"):
+    if mode in ("exact", "changed-child-command", "archive-case", "interrupted-before-handback") or mode.startswith("archive-stock-"):
         # Exercise the real Popen custody and permit with the synthetic
         # contents above. The real live-driver guard is separately tested.
         handoff = synthetic_scope(entry, os.getppid())
@@ -395,6 +396,28 @@ def parent():
         scope["require_live_drivers"] = lambda _: None
         scope["disk_mount"] = lambda _: handoff.mount
         scope["stock_send_environment"] = stock_environment
+        if mode == "interrupted-before-handback":
+            held = entry.InstalledForeground.__new__(entry.InstalledForeground)
+            launch_process = subprocess.Popen
+            def interrupt_after_exec(*args, **kwargs):
+                child = launch_process(*args, **kwargs)
+                signal.raise_signal(signal.SIGINT)
+                return child
+            subprocess.Popen = interrupt_after_exec
+            try:
+                held.__init__(handoff, workspace, root)
+            except KeyboardInterrupt:
+                assert type(held.process) is launch_process
+                assert held._spawn_uncertain is False
+                assert held._permission.fileno() == -1
+                assert os.isatty(held.master)
+                assert held.process.wait(timeout=5) != 0
+                os.close(held.master)
+                print("retained")
+                return
+            finally:
+                subprocess.Popen = launch_process
+            raise AssertionError("interrupted foreground returned successfully")
         browser = ("firefox" if mode == "archive-stock-firefox" else "brave"
                    if mode.startswith("archive-stock-") else None)
         if browser is not None:
@@ -826,6 +849,11 @@ def sha(code):
 
 
 class InstalledForegroundTests(unittest.TestCase):
+    def test_interrupt_before_handback_retains_the_original_spawn_and_pty(self):
+        self.assertEqual(
+            self.run_process("interrupted-before-handback"), (b"retained\n", False)
+        )
+
     def run_process(self, mode):
         with TemporaryDirectory() as root:
             batch = Path(root).resolve()

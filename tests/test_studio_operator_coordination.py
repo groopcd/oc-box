@@ -67,6 +67,9 @@ try:
             if mode.startswith("pair-"):
                 assert client.primary_plan.actions()[1] == ("primary", (21, 31))
                 client.prepare("blank", deadline=deadline)
+                if mode.startswith("pair-loan"):
+                    workspace = operator["RepeatWorkspace"]("4" * 32, "5" * 64, "6" * 64)
+                    client.bind_repeat_workspace(workspace, deadline=deadline)
             if mode == "repeat-workflow":
                 assert [role for role, _ in client.repeat_plan.actions()].count("repeat") == 1
                 client.prepare("blank", deadline=deadline)
@@ -93,6 +96,21 @@ try:
                     else:
                         client.prepare(step, deadline=deadline)
                 client.finish_primary(deadline=deadline)
+                if mode.startswith("pair-loan"):
+                    if mode == "pair-loan-wrong":
+                        workspace = operator["RepeatWorkspace"]("7" * 32, "5" * 64, "6" * 64)
+                    descriptors = client.take_repeat_sockets(workspace, deadline=deadline)
+                    assert len(descriptors) == 2 and not any(map(os.get_inheritable, descriptors))
+                    assert not os.path.samestat(*map(os.fstat, descriptors))
+                    for desc in descriptors:
+                        with socket.socket(fileno=desc) as wire:
+                            assert wire.recv(16) == b"fixture"
+                    try:
+                        client.take_repeat_sockets(workspace, deadline=deadline)
+                    except operator["OperatorRefused"]:
+                        pass
+                    else:
+                        raise AssertionError("replayed repeat loan")
                 assert client._wire.sock.fileno() == -1
                 sys.exit(0)
             if mode == "extra-after-last":
@@ -393,6 +411,56 @@ class KernelChannel(unittest.TestCase):
         )
         self.terminal.crop.assert_called_once()
         self.assertEqual(self.terminal.crop.call_args.args[:2], ("brave", "repeat"))
+
+    def test_primary_lends_only_once_after_retirement_and_exact_scope(self):
+        from contextlib import contextmanager
+
+        workspace = operator.RepeatWorkspace("4" * 32, "5" * 64, "6" * 64)
+        plan = operator.PrimaryPlan(
+            "a" * 64, "b" * 64, tuple((20 + i, 30 + i) for i in range(12))
+        )
+        scope = replace(self.scope, slot="primary-pair")
+        for mode in ("pair-loan", "pair-loan-wrong"):
+            with self.subTest(mode=mode):
+                seen = []
+                channel, peer = self.launch(mode, scope=scope)
+
+                def remember(selected):
+                    self.assertEqual(selected, workspace)
+                    seen.append(selected)
+
+                @contextmanager
+                def loan(selected):
+                    self.assertIs(selected, seen[0])
+                    self.assertEqual(
+                        self.terminal.prepare.call_args.args[:2],
+                        ("brave", "close-browser"),
+                    )
+                    seen.append("loan")
+                    left, first = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                    right, second = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                    with left, right, first, second:
+                        left.send(b"fixture")
+                        right.send(b"fixture")
+                        yield first.fileno(), second.fileno()
+
+                def serve():
+                    return channel.serve(
+                        peer,
+                        self.terminal,
+                        primary_plan=plan,
+                        repeat_handoff=(remember, loan),
+                    )
+
+                if mode == "pair-loan":
+                    self.assertTrue(serve())
+                    self.assertEqual(seen, [workspace, "loan"])
+                    self.assertEqual(self.process.wait(timeout=3), 0)
+                else:
+                    with self.assertRaises(operator.OperatorRefused):
+                        serve()
+                    self.assertEqual(seen, [workspace])
+                    self.assertEqual(self.process.wait(timeout=3), 19)
 
     def test_wrong_pidfd_does_not_reach_the_terminal(self):
         channel, peer = self.launch("success")

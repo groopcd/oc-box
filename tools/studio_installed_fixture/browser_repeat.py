@@ -273,6 +273,8 @@ def run_repeat(
     except primary.BrowserCustodyUnverified:
         raise
     except BaseException as refusal:
+        if owner is None:
+            owner = case.repeat
         primary._retire_refused(
             original,
             case,

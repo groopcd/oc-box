@@ -32,6 +32,7 @@ from oc_box import web_studio_guest_passive_stop as passive
 from oc_box import web_studio_guest_prepared_profile as prepared
 
 from . import provider_profile as profile
+from . import stock_browser
 from . import stock_store as stock
 
 
@@ -533,7 +534,14 @@ class PreparedSendWorkspace:
 
 @contextmanager
 def prepare_send_workspace(
-    handoff, browser, *, disk_mount, deadline, expected_store_sha256=None
+    handoff,
+    browser,
+    *,
+    disk_mount,
+    deadline,
+    expected_store_sha256=None,
+    retain_unverified=None,
+    cleanup_deadline=None,
 ):
     """Yield the staged inputs for InstalledSendCase.
 
@@ -544,6 +552,13 @@ def prepare_send_workspace(
     with ExitStack() as stack:
         try:
             _require(type(deadline) in (float, int) and math.isfinite(deadline))
+            _require(
+                cleanup_deadline is None
+                or (
+                    type(cleanup_deadline) in (float, int)
+                    and deadline <= cleanup_deadline < float("inf")
+                )
+            )
             _until(deadline, 1)
             case, donor = _admit(handoff, browser, disk_mount)
             receipt = handoff.receipt
@@ -576,6 +591,17 @@ def prepare_send_workspace(
                 )
             )
             _require_engine(engine, proof, receipt["podman_executable_sha256"])
+            if retain_unverified is not None:
+                stock_browser.verify_reviewed_inputs(
+                    {
+                        name: (
+                            getattr(handoff.args, name),
+                            receipt["browsers"][name]["executable_sha256"],
+                        )
+                        for name in ("brave", "firefox")
+                    },
+                    deadline=_until(deadline, 20),
+                )
             case.mkdir(mode=0o700)  # A failed or previous attempt is never reused.
             _require(disk_mount(case) == handoff.mount)
             store = _CaseStore(handoff, engine, recheck)
@@ -701,5 +727,14 @@ def prepare_send_workspace(
             )
         except Exception:
             raise WorkspaceSetupRefused(_REFUSAL) from None
-        yield setup
-        setup.require_stopped(deadline=deadline)
+        try:
+            yield setup
+        finally:
+            try:
+                setup.require_stopped(
+                    deadline=deadline if cleanup_deadline is None else cleanup_deadline
+                )
+            except (Exception, KeyboardInterrupt):
+                if retain_unverified is not None:
+                    retain_unverified()
+                raise

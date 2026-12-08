@@ -123,8 +123,17 @@ def _drive_tab(
 def _reap_refused(case, owner, browser, deadline, *, role="primary"):
     """Retire only exact children that can be measured without another action."""
     pending = []
-    if owner is not None:
+    if owner is not None and owner.process is None:
+        try:
+            owner.refuse()
+        except (Exception, KeyboardInterrupt):
+            pending.append(owner)
+        if owner._spawn_uncertain or owner.master is not None:
+            pending.append(owner)
+    elif owner is not None:
         controls = case._plans[role]
+        if owner._spawn_uncertain:
+            pending.append(owner)
         for cancel in (owner.refuse, controls.close):
             try:
                 cancel()
@@ -216,7 +225,11 @@ def _retire_refused(
 
 
 def _close_reaped_pty(owner):
-    if owner is not None and owner.process.returncode is not None:
+    if (
+        owner is not None
+        and owner.process is not None
+        and owner.process.returncode is not None
+    ):
         try:
             os.close(owner.master)
         except (Exception, KeyboardInterrupt):
@@ -253,6 +266,13 @@ def run_primary(
         browser.start(deadline=_until(deadline))
         operator.prepare("blank", deadline=_until(deadline))
         owner = case.spawn_primary()
+        if name == "brave":
+            workspace = operator_coordination.RepeatWorkspace(
+                original.workspace_id,
+                original.container_id,
+                case._relay._scope.root_sha256,
+            )
+            operator.bind_repeat_workspace(workspace, deadline=_until(deadline))
         owner.authorize()
         invitation = case.take_invitation(
             owner, create_terminal=True, deadline=_until(deadline)
@@ -297,6 +317,8 @@ def run_primary(
     except BrowserCustodyUnverified:
         raise  # A completed but unverified stopped readback does not authorize another.
     except BaseException as refusal:
+        if owner is None:
+            owner = case.primary
         _retire_refused(
             original,
             case,

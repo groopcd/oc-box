@@ -13,6 +13,7 @@ from tools import run_studio_external_acceptance as runner
 from tools import exercise_studio_installed_podman as exercise
 from tools import studio_browser_supervision as supervision
 from tools import studio_guest_deployment as deployment
+from tools import studio_external_acceptance_contract as contract
 from tools.studio_installed_fixture import operator_coordination as operator
 
 
@@ -111,6 +112,10 @@ class SupervisorTests(unittest.TestCase):
                 step: list(expected.point(step))
                 for step in reversed(operator.PrimaryPlan._POINTS)
             }
+        repeat = operator.RepeatPlan("a" * 64, "b" * 64, expected.points)
+        plan["brave_repeat"] = {
+            step: list(repeat.point(step)) for step in reversed(repeat._POINTS)
+        }
         modules = SimpleNamespace(
             operator_coordination=operator,
             _xorg_click_kernel=SimpleNamespace(_OBJECT_SHA256="c" * 64),
@@ -124,7 +129,10 @@ class SupervisorTests(unittest.TestCase):
             ) as read,
         ):
             plans, object_bytes = supervision.review(runner, modules, plan, object_path)
-            self.assertEqual(plans, dict.fromkeys(runner._BROWSERS, expected))
+            self.assertEqual(
+                plans,
+                {**dict.fromkeys(runner._BROWSERS, expected), "brave_repeat": repeat},
+            )
             self.assertEqual(object_bytes, b"fixture-object")
             self.assertEqual(verify.call_count, 2)
             read.assert_called_once_with(
@@ -145,6 +153,127 @@ class SupervisorTests(unittest.TestCase):
             [role for role, _ in plans["brave"].actions()],
             list(operator._PRIMARY_ACTIONS.values()),
         )
+        self.assertEqual(
+            [role for role, _ in plans["brave_repeat"].actions()].count("repeat"), 1
+        )
+
+    def test_repeat_rejects_live_and_zombie_children_and_accepts_exact_reaps(self):
+        with subprocess.Popen(["/usr/bin/cat"], stdin=subprocess.PIPE) as child:
+            fd = os.pidfd_open(child.pid)
+            try:
+                with self.assertRaises(runner.Refused):
+                    supervision._require_reaped(runner, fd)
+                child.stdin.close()
+                os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOWAIT)
+                with self.assertRaises(runner.Refused):
+                    supervision._require_reaped(runner, fd)
+                self.assertEqual(child.wait(timeout=3), 0)
+                supervision._require_reaped(runner, fd)
+            finally:
+                os.close(fd)
+
+    def test_repeat_pins_exact_registration_and_requires_unlocked_original(self):
+        import fcntl
+        import json
+        from contextlib import ExitStack
+
+        workspace = operator.RepeatWorkspace("a" * 32, "b" * 64, "c" * 64)
+        with TemporaryDirectory() as directory, ExitStack() as files:
+            batch = Path(directory)
+            base = batch / "send-workspace"
+            project = base / "project"
+            registry = base / "registry/workspaces" / workspace.workspace_id
+            project.mkdir(parents=True, mode=0o700)
+            registry.mkdir(parents=True, mode=0o700)
+            path = registry / "workspace.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "id": workspace.workspace_id,
+                        "container": "oc-box-" + workspace.workspace_id,
+                        "home_volume": "oc-box-home-" + workspace.workspace_id,
+                        "project": str(project),
+                        "ready": True,
+                        "opencode_version": "2.4.1",
+                    }
+                )
+            )
+            path.chmod(0o600)
+            lock = registry / "lock"
+            lock.touch(mode=0o600)
+            binding = supervision._RegisteredWorkspace(
+                runner,
+                contract,
+                files,
+                batch,
+                SimpleNamespace(uid=os.getuid()),
+                workspace,
+                "d" * 64,
+            )
+            with lock.open("rb") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError), binding.stopped_lock():
+                    self.fail("loan before the primary released its lifecycle lock")
+            with binding.stopped_lock():
+                pass
+            other = path.with_name("replacement")
+            other.write_bytes(path.read_bytes())
+            other.chmod(0o600)
+            other.replace(path)
+            with self.assertRaises(runner.Refused), binding.stopped_lock():
+                self.fail("loan after registration replacement")
+
+    def test_loan_gate_checks_both_reaps_before_stopped_engine(self):
+        from contextlib import contextmanager
+        from time import monotonic
+        from unittest.mock import Mock, call
+
+        events = Mock()
+        registration = events.registration
+
+        @contextmanager
+        def lock():
+            events.lock()
+            try:
+                yield
+            finally:
+                events.unlock()
+
+        registration.stopped_lock.side_effect = lock
+        deadline = monotonic() + 5
+        with patch.object(supervision, "_require_reaped", events.reap):
+            with supervision._stopped_repeat(
+                runner, registration, 7, 9, deadline=deadline, current=events.current
+            ):
+                events.release()
+            self.assertEqual(
+                events.mock_calls,
+                [
+                    call.reap(runner, 7),
+                    call.reap(runner, 9),
+                    call.registration.stopped_lock(),
+                    call.lock(),
+                    call.current(),
+                    call.registration.verify_stopped(deadline=deadline),
+                    call.current(),
+                    call.release(),
+                    call.unlock(),
+                ],
+            )
+            events.reset_mock()
+            registration.verify_stopped.side_effect = runner.Refused
+            with self.assertRaises(runner.Refused):
+                with supervision._stopped_repeat(
+                    runner,
+                    registration,
+                    7,
+                    9,
+                    deadline=deadline,
+                    current=events.current,
+                ):
+                    events.release()
+            events.release.assert_not_called()
+            events.unlock.assert_called_once()
 
     def test_root_module_loader_needs_only_the_pinned_candidate_files(self):
         source = Path(runner.__file__).parents[1]
