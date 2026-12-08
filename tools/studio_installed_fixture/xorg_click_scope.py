@@ -15,6 +15,7 @@ from threading import current_thread
 from time import monotonic
 
 from . import (
+    manager_sessions_actions,
     manager_storage_refresh,
     stock_browser,
     stock_window,
@@ -38,6 +39,9 @@ _ORIGINAL_ROLES = (
     terminal_size_controls.ROLE,
     manager_storage_refresh.ROLE,
     manager_storage_refresh.MEASURE_ROLE,
+    manager_sessions_actions.REFRESH,
+    manager_sessions_actions.FAVORITE,
+    manager_sessions_actions.INSPECT,
 )
 _SOURCE_ERRORS = (
     OSError,
@@ -115,6 +119,17 @@ def _role_hit(tab, target, role, deadline, native_origin, root):
     from . import x11_input as actor
 
     binding = tab._manager
+    sessions = {
+        manager_sessions_actions.REFRESH: manager_sessions_actions.hit_refresh,
+        manager_sessions_actions.FAVORITE: manager_sessions_actions.hit_favorite,
+        manager_sessions_actions.INSPECT: manager_sessions_actions.hit_inspect,
+    }
+    if role in sessions:
+        original = stock_window._original_session_url(tab._url, native_origin, root)
+        _require(original is not None, _CATEGORY)
+        return sessions[role](
+            binding, target, deadline, original_url=original, enabled=True
+        )
     if role in (manager_storage_refresh.ROLE, manager_storage_refresh.MEASURE_ROLE):
         original = stock_window._original_session_url(tab._url, native_origin, root)
         _require(original is not None, _CATEGORY)

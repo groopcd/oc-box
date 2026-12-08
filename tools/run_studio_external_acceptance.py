@@ -72,6 +72,8 @@ _BROWSER_IMPORTS = (
     "xorg_click_loader",
     "xorg_click_supervisor",
     "xorg_click_broker_wire",
+    "session_tree_target",
+    "manager_sessions_actions",
     "manager_storage_refresh",
     "terminal_attach_button",
     "terminal_size_controls",

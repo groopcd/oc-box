@@ -4,6 +4,7 @@ from time import monotonic_ns
 import math
 
 from . import (
+    manager_sessions_actions,
     manager_storage_refresh,
     terminal_attach_button,
     terminal_size_controls,
@@ -25,6 +26,9 @@ _ORIGINAL = frozenset(
         terminal_size_controls.ROLE,
         manager_storage_refresh.ROLE,
         manager_storage_refresh.MEASURE_ROLE,
+        manager_sessions_actions.REFRESH,
+        manager_sessions_actions.FAVORITE,
+        manager_sessions_actions.INSPECT,
     }
 )
 _ROUTES = {
@@ -137,7 +141,36 @@ class ForegroundClicks:
             deadline=deadline,
         )
 
-    def _paired_panel_control(self, role, route, point, *, window, deadline):
+    def sessions_refresh(self, point, *, window, deadline):
+        return self._paired_panel_control(
+            manager_sessions_actions.REFRESH,
+            actor.click_session_card,
+            point,
+            window=window,
+            deadline=deadline,
+            favorite=False,
+        )
+
+    def sessions_favorite(self, point, *, window, deadline):
+        return self._paired_panel_control(
+            manager_sessions_actions.FAVORITE,
+            actor.click_session_card,
+            point,
+            window=window,
+            deadline=deadline,
+            favorite=True,
+        )
+
+    def sessions_inspect(self, point, *, window, deadline):
+        return self._paired_panel_control(
+            manager_sessions_actions.INSPECT,
+            actor.click_session_tree,
+            point,
+            window=window,
+            deadline=deadline,
+        )
+
+    def _paired_panel_control(self, role, route, point, *, window, deadline, **options):
         actor.delivery._require(
             type(window) is int and 3 < window <= 0x1FFFFFFF, _CATEGORY
         )
@@ -151,6 +184,7 @@ class ForegroundClicks:
             device_name="xi2_devices",
             args=(self._browser, self._tab),
             expected_window=window,
+            **options,
             **scope,
         )
 

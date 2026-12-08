@@ -14,7 +14,7 @@ from oc_box.web_manager_terminal_view import valid_viewport_size
 
 from . import foreground_clicks, stock_terminal_window as terminal, stock_window as ax
 from . import terminal_attach_button
-from . import manager_storage_refresh
+from . import manager_sessions_actions, manager_storage_refresh
 from .manager_panel_navigation import Panel
 from .send_coordination import HeldSendChild
 from .x11_delivery import Target
@@ -47,11 +47,13 @@ def _require(ok):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ManagerPanelPlan:
-    """Four reviewed navigation points and optional separate Storage actions."""
+    """Four reviewed navigation points and optional fixed in-panel actions."""
 
     points: tuple[tuple[int, int], ...]
     storage_refresh_point: tuple[int, int] | None = None
     storage_measure_point: tuple[int, int] | None = None
+    sessions_points: tuple[tuple[int, int], tuple[int, int]] | None = None
+    sessions_tree_point: tuple[int, int] | None = None
 
     def __post_init__(self):
         _require(
@@ -72,7 +74,11 @@ class ManagerPanelPlan:
                         type(value) is int and 0 <= value <= 32767 for value in point
                     )
                 )
-                for point in (self.storage_refresh_point, self.storage_measure_point)
+                for point in (
+                    self.storage_refresh_point,
+                    self.storage_measure_point,
+                    self.sessions_tree_point,
+                )
             )
             and (
                 self.storage_measure_point is None
@@ -80,6 +86,27 @@ class ManagerPanelPlan:
                     self.storage_refresh_point is not None
                     and self.storage_measure_point != self.storage_refresh_point
                 )
+            )
+        )
+        if self.sessions_points is not None:
+            _require(
+                type(self.sessions_points) is tuple
+                and len(self.sessions_points) == 2
+                and all(
+                    type(point) is tuple
+                    and len(point) == 2
+                    and all(
+                        type(value) is int and 0 <= value <= 32767 for value in point
+                    )
+                    for point in self.sessions_points
+                )
+                and self.sessions_points[0] != self.sessions_points[1]
+            )
+        _require(
+            self.sessions_tree_point is None
+            or (
+                self.sessions_points is not None
+                and self.sessions_tree_point not in self.sessions_points
             )
         )
 
@@ -101,7 +128,18 @@ class ManagerPanelPlan:
             )
             if point is not None
         )
-        return (*navigation[:-1], *storage, navigation[-1])
+        sessions = ()
+        if self.sessions_points is not None:
+            refresh, favorite = self.sessions_points
+            sessions = (
+                (manager_sessions_actions.REFRESH, refresh),
+                (manager_sessions_actions.FAVORITE, favorite),
+            )
+            if self.sessions_tree_point is not None:
+                sessions += (
+                    (manager_sessions_actions.INSPECT, self.sessions_tree_point),
+                )
+        return (navigation[0], *sessions, *navigation[1:-1], *storage, navigation[-1])
 
 
 def _nodes(tree, parent, tag_role, css_class=None):
@@ -297,6 +335,10 @@ class _PanelVisits:
         self._measure_point = plan.storage_measure_point
         self._refreshed = self._measured = False
         self._storage_result = None
+        self._sessions_points = plan.sessions_points
+        self._sessions_tree_point = plan.sessions_tree_point
+        self._sessions = None
+        self._favorited = self._inspected = False
         self._step = 0
         self._spent = False
         self._panel = Panel.STATUS
@@ -330,7 +372,15 @@ class _PanelVisits:
                     tree, document, self._original, self._baseline[2]
                 )
             if storage is None:
-                panel, observed = _initial_panel(tree, root[1], allowed)
+                if (
+                    self._panel is Panel.SESSIONS
+                    and Panel.SESSIONS in allowed
+                    and self._sessions is not None
+                    and self._sessions.still_showing(tree, document, self._original)
+                ):
+                    panel, _, observed = self._baseline
+                else:
+                    panel, observed = _initial_panel(tree, root[1], allowed)
             else:
                 _require(storage == self._storage_result)
                 panel, _, observed = self._baseline
@@ -376,6 +426,14 @@ class _PanelVisits:
         _, point = self._actions[self._step]
         panel = _ORDER[self._step]
         _require(
+            self._panel is not Panel.SESSIONS
+            or self._sessions_points is None
+            or (
+                self._favorited
+                and (self._sessions_tree_point is None or self._inspected)
+            )
+        )
+        _require(
             self._panel is not Panel.STORAGE
             or (
                 (self._refresh_point is None or self._refreshed)
@@ -395,6 +453,57 @@ class _PanelVisits:
         self._step += 1
         self._spent = self._step == len(self._actions)
         return panel
+
+    def refresh_sessions(self, original, *, podman_sha256, deadline):
+        """Compare the complete small page with independent workspace metadata."""
+        _require(not self._spent)
+        self._spent = True
+        _require(
+            self._panel is Panel.SESSIONS
+            and self._sessions_points is not None
+            and self._sessions is None
+            and type(deadline) in (int, float)
+            and monotonic() < deadline <= self._terminal._deadline
+            and self._settled(Panel.SESSIONS, deadline) == self._baseline
+        )
+        from .manager_sessions_exercise import SessionsSequence
+
+        sequence = SessionsSequence(self, original, podman_sha256=podman_sha256)
+        sequence.refresh(self._sessions_points[0], deadline=deadline)
+        self._sessions, self._spent = sequence, False
+
+    def favorite_session(self, *, deadline):
+        """Toggle only the original synthetic Chat root's document favorite."""
+        _require(not self._spent)
+        self._spent = True
+        _require(
+            self._panel is Panel.SESSIONS
+            and self._sessions is not None
+            and not self._favorited
+            and type(deadline) in (int, float)
+            and monotonic() < deadline <= self._terminal._deadline
+        )
+        observed = self._sessions.favorite(self._sessions_points[1], deadline=deadline)
+        self._favorited, self._spent = True, False
+        return observed
+
+    def inspect_session_tree(self, *, deadline):
+        """Spend the separate approved archived-root Inspect tree step once."""
+        _require(not self._spent)
+        self._spent = True
+        _require(
+            self._panel is Panel.SESSIONS
+            and self._favorited
+            and self._sessions_tree_point is not None
+            and not self._inspected
+            and type(deadline) in (int, float)
+            and monotonic() < deadline <= self._terminal._deadline
+        )
+        observed = self._sessions.inspect_tree(
+            self._sessions_tree_point, deadline=deadline
+        )
+        self._inspected, self._spent = True, False
+        return observed
 
     def refresh_storage(self, *, deadline):
         """Spend the optional reviewed inventory step on the same open Storage card."""
@@ -455,6 +564,9 @@ def bind_manager_panels(clicks, held, plan, *, window, deadline):
     witness's 90-second bound. With a reviewed Storage point, call
     `refresh_storage` after opening Storage and before advancing. A separate
     reviewed measurement point requires `measure_storage` after Refresh.
+    With reviewed Sessions points, call `refresh_sessions` then
+    `favorite_session` on the same open Sessions panel before advancing.
+    A reviewed tree point also requires `inspect_session_tree` after Favorite.
     """
     _require(
         type(clicks) is foreground_clicks.ForegroundClicks

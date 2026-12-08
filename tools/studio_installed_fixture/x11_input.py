@@ -17,7 +17,7 @@ from time import monotonic
 from weakref import WeakSet
 
 from . import archive_session_button, archive_workspace_button, manager_panel_navigation
-from . import manager_storage_refresh
+from . import manager_sessions_actions, manager_storage_refresh
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
 from . import terminal_attach_button, terminal_size_controls
 from . import xorg_click_loader, xorg_click_trace
@@ -85,6 +85,21 @@ class _ViewButton(Enum):
         manager_storage_refresh.MEASURE_LABEL,
         "push button",
     )
+    SESSIONS_REFRESH = (
+        manager_sessions_actions.REFRESH,
+        manager_sessions_actions.REFRESH_LABEL,
+        "push button",
+    )
+    SESSIONS_FAVORITE = (
+        manager_sessions_actions.FAVORITE,
+        manager_sessions_actions.FAVORITE_LABEL,
+        "push button",
+    )
+    SESSIONS_TREE = (
+        manager_sessions_actions.INSPECT,
+        manager_sessions_actions.INSPECT_LABEL,
+        "push button",
+    )
 
 
 _VIEW_ROLES = {
@@ -101,12 +116,18 @@ _VIEW_ROLES = {
     _ViewButton.TERMINAL_SIZE: terminal_size_controls.ROLE,
     _ViewButton.STORAGE_REFRESH: manager_storage_refresh.ROLE,
     _ViewButton.STORAGE_MEASURE: manager_storage_refresh.MEASURE_ROLE,
+    _ViewButton.SESSIONS_REFRESH: manager_sessions_actions.REFRESH,
+    _ViewButton.SESSIONS_FAVORITE: manager_sessions_actions.FAVORITE,
+    _ViewButton.SESSIONS_TREE: manager_sessions_actions.INSPECT,
 }
 _PAIRED_PANEL_HITS = {
     _ViewButton.TERMINAL_ATTACH: terminal_attach_button.hit,
     _ViewButton.TERMINAL_SIZE: terminal_size_controls.hit,
     _ViewButton.STORAGE_REFRESH: manager_storage_refresh.hit,
     _ViewButton.STORAGE_MEASURE: manager_storage_refresh.hit_measure,
+    _ViewButton.SESSIONS_REFRESH: manager_sessions_actions.hit_refresh,
+    _ViewButton.SESSIONS_FAVORITE: manager_sessions_actions.hit_favorite,
+    _ViewButton.SESSIONS_TREE: manager_sessions_actions.hit_inspect,
 }
 _ARCHIVE_HITS = {
     _ViewButton.WORKSPACE_BACKUP: archive_workspace_button.hit,
@@ -612,6 +633,65 @@ def click_storage_measure(
     )
 
 
+def click_session_card(
+    browser,
+    tab,
+    *,
+    favorite,
+    native_origin,
+    root,
+    session,
+    window,
+    point,
+    deadline,
+    xi2_devices,
+):
+    """Use only the two closed Sessions controls."""
+    delivery._require(type(favorite) is bool, "x11-studio-view-tab-unverified")
+    control = (
+        _ViewButton.SESSIONS_FAVORITE if favorite else _ViewButton.SESSIONS_REFRESH
+    )
+    return _click_paired_panel_control(
+        browser,
+        tab,
+        control,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def click_session_tree(
+    browser,
+    tab,
+    *,
+    native_origin,
+    root,
+    session,
+    window,
+    point,
+    deadline,
+    xi2_devices,
+):
+    """Route only the fixed archived fixture's Inspect tree proposal."""
+    return _click_paired_panel_control(
+        browser,
+        tab,
+        _ViewButton.SESSIONS_TREE,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
 def _click_paired_panel_control(
     browser,
     tab,
@@ -854,6 +934,9 @@ def _arm_button(
                     _ViewButton.TERMINAL_SIZE,
                     _ViewButton.STORAGE_REFRESH,
                     _ViewButton.STORAGE_MEASURE,
+                    _ViewButton.SESSIONS_REFRESH,
+                    _ViewButton.SESSIONS_FAVORITE,
+                    _ViewButton.SESSIONS_TREE,
                 )
             )
             == (type(original_url) is str)

@@ -38,6 +38,9 @@ _TERMINAL_ATTACH_ROLE = "terminal-attach"
 _TERMINAL_SIZE_ROLE = "terminal-dock-size-controls"
 _STORAGE_REFRESH_ROLE = "storage-refresh"
 _STORAGE_MEASURE_ROLE = "storage-measure"
+_SESSIONS_REFRESH_ROLE = "sessions-refresh"
+_SESSIONS_FAVORITE_ROLE = "sessions-favorite"
+_SESSIONS_TREE_ROLE = "sessions-inspect-tree"
 _PANEL_ROLE_TAGS = {
     "open-status": b"1",
     "open-sessions": b"2",
@@ -63,6 +66,9 @@ _ROLES = {
     _TERMINAL_SIZE_ROLE: b"Z",
     _STORAGE_REFRESH_ROLE: b"G",
     _STORAGE_MEASURE_ROLE: b"M",
+    _SESSIONS_REFRESH_ROLE: b"E",
+    _SESSIONS_FAVORITE_ROLE: b"H",
+    _SESSIONS_TREE_ROLE: b"I",
     **_PANEL_ROLE_TAGS,
 }
 _MEMBERS = (
