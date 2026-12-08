@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import signal
 import socket
 import stat
 import struct
@@ -153,6 +154,24 @@ def _deadline(deadline):
         type(deadline) in (float, int) and 0 < deadline - monotonic() <= _CASE_SECONDS,
         "studio-operator-deadline-unverified",
     )
+
+
+@contextmanager
+def _defer_sigint():
+    """Record SIGINT until a syscall result has a cleanup owner."""
+    interrupted = False
+
+    def defer(*_):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, defer)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if interrupted:
+            raise KeyboardInterrupt
 
 
 def _hex(value):
@@ -596,41 +615,55 @@ class _Wire:
         )
 
     def _receive(self, *, into=None):
-        try:
-            raw, controls, flags, _ = self.sock.recvmsg(
-                _MAX_FRAME,
-                socket.CMSG_SPACE(_CRED.size) + socket.CMSG_SPACE(_FD_PAIR.size),
-                socket.MSG_CMSG_CLOEXEC,
-            )
-        except BlockingIOError:
-            return None
-        with ExitStack() as files:
-            rights, credentials, valid = [], [], True
-            for level, kind, value in controls:
-                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
-                    size = len(value) // _FD.size * _FD.size
-                    valid &= size == len(value)
-                    for (fd,) in _FD.iter_unpack(value[:size]):
-                        files.callback(os.close, fd)
-                        rights.append(fd)
-                elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
-                    credentials.append(value)
-                else:
-                    valid = False
-            _require(valid and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
-            if not (raw or controls):
-                return b""
-            _require(
-                bool(raw)
-                and credentials == [self._cred]
-                and raw.startswith(_MAGIC)
-                and len(rights) == (0 if into is None else 2)
-            )
-            self._check()
-            if into is not None:
-                into.enter_context(files.pop_all())
-                return raw, tuple(rights)
-            return raw
+        with ExitStack() as unexpected:
+            # Even an invalid packet can install descriptors. Register them
+            # before re-enabling SIGINT or checking any packet fields.
+            files = unexpected if into is None else into
+            with _defer_sigint():
+                try:
+                    raw, controls, flags, _ = self.sock.recvmsg(
+                        _MAX_FRAME,
+                        socket.CMSG_SPACE(_CRED.size)
+                        + socket.CMSG_SPACE(_FD_PAIR.size),
+                        socket.MSG_CMSG_CLOEXEC,
+                    )
+                except BlockingIOError:
+                    return None
+                rights, credentials, valid = [], [], True
+                for level, kind, value in controls:
+                    if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                        size = len(value) // _FD.size * _FD.size
+                        valid &= size == len(value)
+                        for (fd,) in _FD.iter_unpack(value[:size]):
+                            if into is None:
+                                files.callback(os.close, fd)
+                                rights.append(fd)
+                            else:
+                                # Python's socket constructor leaves an
+                                # invalid input FD open on failure.
+                                try:
+                                    endpoint = socket.socket(fileno=fd)
+                                except OSError:
+                                    files.callback(os.close, fd)
+                                    valid = False
+                                else:
+                                    files.callback(endpoint.close)
+                                    rights.append(endpoint)
+                    elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                        credentials.append(value)
+                    else:
+                        valid = False
+                _require(valid and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+                if not (raw or controls):
+                    return b""
+                _require(
+                    bool(raw)
+                    and credentials == [self._cred]
+                    and raw.startswith(_MAGIC)
+                    and len(rights) == (0 if into is None else 2)
+                )
+                self._check()
+                return raw if into is None else (raw, tuple(rights))
 
     def receive(self, pidfd, deadline, current, *, into=None):
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
@@ -1001,64 +1034,88 @@ class ExerciseOperator:
     """Exercise-only endpoint; holds no TTY and passes no fds to its children."""
 
     def __init__(self, fd, scope, *, deadline):
-        with _private_errors():
-            _require(type(fd) is int and fd >= 3)
-            os.set_inheritable(fd, False)
-            sock = socket.socket(fileno=fd)
-            try:
-                _deadline(deadline)
-                _require(type(scope) is CaseScope and current_thread() is main_thread())
-                pid = os.getpid()
-                _require(
-                    os.getuid() == os.geteuid() == scope.uid
-                    and os.getgid() == os.getegid() == scope.gid
-                    and not os.getgroups()
-                    and os.getsid(0) == os.getpgrp() == pid
-                    and _null_streams(os.fstat(stream) for stream in (0, 1, 2)),
-                    "studio-operator-exercise-unverified",
-                )
-                self._pid, self._scope, self._deadline = pid, scope, deadline
-                self._domain = _domain(Path("/proc/self"))
-                self._parent = os.getppid()
-                supervisor, uid, gid = _credentials(sock)
-                _require(supervisor > 1 and supervisor != pid and uid == gid == 0)
-                self._supervisor, self._origin = supervisor, None
-                self._wire = _Wire(sock, peer_pid=supervisor, uid=0, gid=0)
-                (self._pidfd,) = _FD.unpack(
-                    sock.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD, _FD.size)
-                )
+        _require(type(fd) is int and fd >= 3)
+        with ExitStack() as files:
+            with _defer_sigint():
                 try:
-                    _require(not os.get_inheritable(self._pidfd))
-                    binding = scope._binding()
-                    self._current(deadline)
-                    self._wire.send(_frame(_READY, binding))
-                    hello = self._receive(deadline)
-                    prefix = _frame(_HELLO, binding)
-                    _require(
-                        hello.startswith(prefix) and len(hello) == len(prefix) + 32
-                    )
-                    self._binding = hello[len(_MAGIC) + 1 :]
-                    self._wire.send(_frame(_BOUND, self._binding))
-                    self._plan = None
-                    self._index = 0
-                    self._repeat_workspace = None
-                    self._primary_retired = False
-                    self._repeat_spent = False
-                    workflow = _WORKFLOWS.get(scope.slot)
-                    if workflow is not None:
-                        prefix = _frame(_PLAN, self._binding)
-                        packet = self._receive(deadline)
-                        _require(
-                            packet.startswith(prefix)
-                            and len(packet) == len(prefix) + workflow._WIRE.size
-                        )
-                        self._plan = workflow._unpack(packet[len(prefix) :])
+                    sock = socket.socket(fileno=fd)
                 except BaseException:
-                    os.close(self._pidfd)
+                    os.close(fd)
                     raise
+                files.callback(sock.close)
+            self._bind(sock, scope, deadline=deadline)
+            try:
+                self._handshake(scope, deadline)
             except BaseException:
-                sock.close()
+                self.close()
                 raise
+            files.pop_all()  # The constructed operator owns the socket.
+
+    @classmethod
+    def borrow(cls, sock, scope, *, deadline, into):
+        """Use a socket already held by the adopter."""
+        _require(type(into) is ExitStack)
+        channel = cls.__new__(cls)
+        channel._bind(sock, scope, deadline=deadline)
+        into.callback(channel.close)
+        channel._handshake(scope, deadline)
+        return channel
+
+    def _bind(self, sock, scope, *, deadline):
+        with _private_errors():
+            _require(type(sock) is socket.socket and sock.fileno() >= 3)
+            sock.set_inheritable(False)
+            self._pidfd = None
+            _deadline(deadline)
+            _require(type(scope) is CaseScope and current_thread() is main_thread())
+            pid = os.getpid()
+            _require(
+                os.getuid() == os.geteuid() == scope.uid
+                and os.getgid() == os.getegid() == scope.gid
+                and not os.getgroups()
+                and os.getsid(0) == os.getpgrp() == pid
+                and _null_streams(os.fstat(stream) for stream in (0, 1, 2)),
+                "studio-operator-exercise-unverified",
+            )
+            self._pid, self._scope, self._deadline = pid, scope, deadline
+            self._domain = _domain(Path("/proc/self"))
+            self._parent = os.getppid()
+            supervisor, uid, gid = _credentials(sock)
+            _require(supervisor > 1 and supervisor != pid and uid == gid == 0)
+            self._supervisor, self._origin = supervisor, None
+            self._wire = _Wire(sock, peer_pid=supervisor, uid=0, gid=0)
+
+    def _handshake(self, scope, deadline):
+        with _private_errors():
+            with _defer_sigint():
+                (self._pidfd,) = _FD.unpack(
+                    self._wire.sock.getsockopt(
+                        socket.SOL_SOCKET, _SO_PEERPIDFD, _FD.size
+                    )
+                )
+                _require(not os.get_inheritable(self._pidfd))
+            binding = scope._binding()
+            self._current(deadline)
+            self._wire.send(_frame(_READY, binding))
+            hello = self._receive(deadline)
+            prefix = _frame(_HELLO, binding)
+            _require(hello.startswith(prefix) and len(hello) == len(prefix) + 32)
+            self._binding = hello[len(_MAGIC) + 1 :]
+            self._wire.send(_frame(_BOUND, self._binding))
+            self._plan = None
+            self._index = 0
+            self._repeat_workspace = None
+            self._primary_retired = False
+            self._repeat_spent = False
+            workflow = _WORKFLOWS.get(scope.slot)
+            if workflow is not None:
+                prefix = _frame(_PLAN, self._binding)
+                packet = self._receive(deadline)
+                _require(
+                    packet.startswith(prefix)
+                    and len(packet) == len(prefix) + workflow._WIRE.size
+                )
+                self._plan = workflow._unpack(packet[len(prefix) :])
 
     def _owned(self):
         _require(self._pid == os.getpid() and current_thread() is main_thread())
@@ -1253,43 +1310,45 @@ class ExerciseOperator:
             if not deferred:
                 self.close()
 
-    def take_repeat_sockets(self, workspace, *, deadline):
-        """Receive exactly one repeat pair after primary UI channels retired."""
+    def take_repeat_sockets(self, workspace, *, deadline, into):
+        """Receive one repeat pair into the active caller's cleanup stack."""
         self._owned()
-        with ExitStack() as files:
-            try:
-                with _private_errors():
-                    _require(
-                        self._primary_retired
-                        and not self._repeat_spent
-                        and type(workspace) is RepeatWorkspace
-                        and workspace == self._repeat_workspace
-                        and monotonic() < deadline <= self._deadline
-                    )
-                    self._repeat_spent = True
-                    self._current(deadline)
-                    key = self._origin + workspace.pack()
-                    self._wire.send(_frame(_REPEAT_REQUEST, self._binding, key))
-                    self._wire.sock.shutdown(socket.SHUT_WR)
-                    packet = self._wire.receive(
-                        self._pidfd, deadline, self._current, into=files
-                    )
-                    _require(type(packet) is tuple)
-                    payload, descriptors = packet
-                    _require(payload == _frame(_REPEAT_LOAN, self._binding, key))
-                    _require(self._receive(deadline) == b"")
-            finally:
-                self.close()
-            # The caller owns both descriptors only after strict channel EOF.
-            files.pop_all()
-            return descriptors
+        _require(type(into) is ExitStack)
+        try:
+            with _private_errors():
+                _require(
+                    self._primary_retired
+                    and not self._repeat_spent
+                    and type(workspace) is RepeatWorkspace
+                    and workspace == self._repeat_workspace
+                    and monotonic() < deadline <= self._deadline
+                )
+                self._repeat_spent = True
+                self._current(deadline)
+                key = self._origin + workspace.pack()
+                self._wire.send(_frame(_REPEAT_REQUEST, self._binding, key))
+                self._wire.sock.shutdown(socket.SHUT_WR)
+                packet = self._wire.receive(
+                    self._pidfd, deadline, self._current, into=into
+                )
+                _require(type(packet) is tuple)
+                payload, endpoints = packet
+                _require(payload == _frame(_REPEAT_LOAN, self._binding, key))
+                _require(self._receive(deadline) == b"")
+                return endpoints
+        finally:
+            self.close()
 
     def close(self):
         self._owned()
-        if self._pidfd is not None:
-            os.close(self._pidfd)
-            self._pidfd = None
-        self._wire.sock.close()
+        with _defer_sigint():
+            try:
+                if self._pidfd is not None:
+                    pidfd, self._pidfd = self._pidfd, None
+                    os.close(pidfd)
+            finally:
+                if self._wire is not None:
+                    self._wire.sock.close()
 
     def __enter__(self):
         return self

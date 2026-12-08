@@ -1106,19 +1106,13 @@ class _CaseExerciseContext:
                 and monotonic() < deadline <= self._deadline
             )
             owner = primary._supervisor
-            actor_fd, operator_fd = primary.take_repeat_sockets(
-                workspace, deadline=deadline
-            )
-            sockets = []
-            with ExitStack() as files:
-                try:
-                    for fd in (actor_fd, operator_fd):
-                        sockets.append(files.enter_context(socket.socket(fileno=fd)))
-                except BaseException:
-                    for fd in (actor_fd, operator_fd)[len(sockets) :]:
-                        os.close(fd)
-                    raise
-                actor_wire, operator_wire = sockets
+            # Register the same stack with the case before receive. It is
+            # closed locally on refusal and stays active on success.
+            files = self._descriptor_cleanup.enter_context(ExitStack())
+            try:
+                actor_wire, operator_wire = primary.take_repeat_sockets(
+                    workspace, deadline=deadline, into=files
+                )
                 stamp = lambda wire: os.fstat(wire.fileno())
                 require(
                     not os.path.samestat(stamp(actor_wire), stamp(operator_wire))
@@ -1129,11 +1123,15 @@ class _CaseExerciseContext:
                         and wire.getsockname() == wire.getpeername() == ""
                         and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
                         == struct.pack("=iII", owner, 0, 0)
-                        for wire in sockets
+                        for wire in (actor_wire, operator_wire)
                     )
                 )
                 actor = self._adopt_xorg_actor(
-                    actor_wire, owner, files, owner_role="repeat"
+                    actor_wire,
+                    owner,
+                    files,
+                    owner_role="repeat",
+                    defer_interrupt=module._defer_sigint,
                 )
                 scope = module.CaseScope(
                     case.name,
@@ -1147,17 +1145,23 @@ class _CaseExerciseContext:
                     self.store_sha256,
                     slot="repeat-workflow",
                 )
-                operator = files.enter_context(
-                    module.ExerciseOperator(
-                        operator_wire.detach(), scope, deadline=deadline
-                    )
+                operator = module.ExerciseOperator.borrow(
+                    operator_wire,
+                    scope,
+                    deadline=deadline,
+                    into=files,
                 )
-                self._descriptor_cleanup.enter_context(files.pop_all())
                 return actor, operator
+            except BaseException:
+                with module._defer_sigint():
+                    files.close()
+                raise
         except (AttributeError, OSError, ValueError, struct.error):
             raise Refused("case-studio-repeat-loan-unverified") from None
 
-    def _adopt_xorg_actor(self, wire, pid, files, *, owner_role="primary"):
+    def _adopt_xorg_actor(
+        self, wire, pid, files, *, owner_role="primary", defer_interrupt=nullcontext
+    ):
         require(self._source_inputs is not None and self._case_binding is not None)
         broker = sys.modules.get(_EXERCISE_XORG_BROKER)
         require(type(broker) is ModuleType)
@@ -1177,11 +1181,14 @@ class _CaseExerciseContext:
             case.name == self._case_name
             and case.admission_sha256 == self.admission_sha256
         )
-        (pidfd,) = struct.unpack(
-            "=i",
-            wire.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("=i")),
-        )
-        files.callback(os.close, pidfd)
+        with defer_interrupt():
+            (pidfd,) = struct.unpack(
+                "=i",
+                wire.getsockopt(
+                    socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("=i")
+                ),
+            )
+            files.callback(os.close, pidfd)
         watch = select.poll()
         watch.register(pidfd, select.POLLIN)
         with open(f"/proc/self/fdinfo/{pidfd}", "rb") as info:
