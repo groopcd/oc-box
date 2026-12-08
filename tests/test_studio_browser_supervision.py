@@ -138,6 +138,33 @@ class SupervisorTests(unittest.TestCase):
             read.assert_called_once_with(
                 object_path, maximum=128 * 1024, expected="c" * 64, read=True
             )
+            for plan_type in (operator.ManagerPrimaryPlan, operator.StoragePrimaryPlan):
+                selected = {
+                    step: [i, i + 1] for i, step in enumerate(plan_type._POINTS)
+                }
+                scheduled, _ = supervision.review(
+                    runner,
+                    modules,
+                    {**plan, "brave": selected},
+                    object_path,
+                )
+                self.assertIs(type(scheduled["brave"]), plan_type)
+                self.assertEqual(scheduled["firefox"], expected)
+                self.assertEqual(scheduled["brave_repeat"], repeat)
+                with self.assertRaises(runner.Refused):
+                    supervision.review(
+                        runner,
+                        modules,
+                        {**plan, "brave_repeat": selected},
+                        object_path,
+                    )
+            with self.assertRaises(runner.Refused):
+                supervision.review(
+                    runner,
+                    modules,
+                    {**plan, "brave": {**plan["brave"], "storage-refresh": [1, 2]}},
+                    object_path,
+                )
             with self.assertRaises(runner.Refused):
                 supervision.review(
                     runner, modules, {**plan, "arbitrary": "input"}, object_path

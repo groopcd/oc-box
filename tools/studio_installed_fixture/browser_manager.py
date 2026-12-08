@@ -16,10 +16,13 @@ from . import stock_browser, stock_window
 
 
 _CATEGORY = "installed-primary-manager-evidence-unverified"
-_PANEL_ROLES = ("open-sessions", "open-logs", "open-storage", "open-terminals")
-_REVIEWED_PANEL_DONOR = (
-    "897756f14425905ef64c818284a539e1bdc2189445e4ac87c4af76ce0def26d5"
-)
+_PANEL_ROLES = operator_coordination._MANAGER_NAVIGATION
+_STORAGE_REFRESH = operator_coordination._STORAGE_REFRESH
+# 259af03: reviewed together with its separate inventory hit/trace and view.
+_PANEL_DONORS = {
+    "manager_panel_exercise.py": "3d942125c2b50d1acc379187b6bbe838c58ea7113432abdf15991212ad163df3",
+    "manager_storage_refresh.py": "2e8e2f9f0cb594f9918cbf536c08b64b3acdf2546c524afbe598fe59441738a4",
+}
 _DEFERRED_ROUTES = (
     "session-merge-route-not-offered",
     "session-merge-capability-not-offered",
@@ -156,10 +159,44 @@ class PrimaryManager:
         # Native/provider corroboration happens at publication. This is not
         # the separate draft, invitation replay, or early-approval trial.
 
+    def _panel_module(self, loader):
+        _require(
+            all(
+                "_installed_studio_fixture." + leaf.removesuffix(".py")
+                in loader.fixtures
+                and self._fixture_hashes.get(leaf) == digest
+                for leaf, digest in _PANEL_DONORS.items()
+            )
+        )
+        return loader.load("_installed_studio_fixture.manager_panel_exercise")
+
+    def panel_plan(self, loader, plan):
+        """Translate the privileged schedule to the donor's exact plan type."""
+        self._check()
+        _require(
+            type(plan)
+            in (
+                operator_coordination.ManagerPrimaryPlan,
+                operator_coordination.StoragePrimaryPlan,
+            )
+        )
+        module = self._panel_module(loader)
+        roles = plan.manager_roles
+        panel_plan = module.ManagerPanelPlan(
+            tuple(plan.point(role) for role in _PANEL_ROLES),
+            storage_refresh_point=plan.point(_STORAGE_REFRESH)
+            if _STORAGE_REFRESH in roles
+            else None,
+        )
+        _require(
+            panel_plan.actions() == tuple((role, plan.point(role)) for role in roles)
+        )
+        return panel_plan
+
     def visit_initial_panels(
         self, loader, clicks, held, plan, *, prepare, window, deadline
     ):
-        """Use 062776a's four fixed initial visits after supervisor admission.
+        """Use 259af03's visits and optional inventory refresh after admission.
 
         `prepare` is the authenticated, scheduled operator's prepare method.
         Initial cards prove visits only; none of the current v2 rows is a visit.
@@ -167,13 +204,7 @@ class PrimaryManager:
         self._check()
         _require(not self._visits_spent and monotonic() < deadline <= self._deadline)
         self._visits_spent = True
-        member = "_installed_studio_fixture.manager_panel_exercise"
-        _require(
-            member in loader.fixtures
-            and self._fixture_hashes.get("manager_panel_exercise.py")
-            == _REVIEWED_PANEL_DONOR
-        )
-        module = loader.load(member)
+        module = self._panel_module(loader)
         _require(
             self._drawn
             and type(plan) is module.ManagerPanelPlan
@@ -183,7 +214,10 @@ class PrimaryManager:
             and clicks._foreground is self._case.primary
         )
         actions = plan.actions()
-        _require(tuple(role for role, _ in actions) == _PANEL_ROLES)
+        roles = _PANEL_ROLES
+        if plan.storage_refresh_point is not None:
+            roles = operator_coordination._MANAGER_STORAGE_ROLES
+        _require(tuple(role for role, _ in actions) == roles)
         _require(
             type(prepare.__self__) is operator_coordination.ExerciseOperator
             and prepare.__func__ is operator_coordination.ExerciseOperator.prepare
@@ -193,8 +227,11 @@ class PrimaryManager:
         ) as visits:
             for role, _ in actions:
                 prepare(role, deadline=deadline)
-                panel = visits.open_next(role, deadline=deadline)
-                _require(panel.value[0] == role)
+                if role == _STORAGE_REFRESH:
+                    visits.refresh_storage(deadline=deadline)
+                else:
+                    panel = visits.open_next(role, deadline=deadline)
+                    _require(panel.value[0] == role)
 
     def join_deferred(self, observed):
         """Join an authenticated stopped observation; no proposal is sent here."""

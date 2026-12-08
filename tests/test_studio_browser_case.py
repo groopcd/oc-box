@@ -72,13 +72,26 @@ class BrowserPrimaryTests(unittest.TestCase):
                 else:
                     original.require_stopped.assert_called_once()
 
-    def drive(self, *, original_visible=True, different_owner=False):
+    def drive(self, *, original_visible=True, different_owner=False, with_panels=False):
         events = []
         owner, browser, tab, broker = object(), object(), Mock(), object()
         case, desktop, channel = Mock(), Mock(), Mock()
-        plan = channel.primary_plan = operator.PrimaryPlan(
-            "a" * 64, "b" * 64, tuple((20 + i, 30 + i) for i in range(12))
+        case._plans = {"primary": SimpleNamespace(held=object())}
+        plan_type = operator.StoragePrimaryPlan if with_panels else operator.PrimaryPlan
+        plan = channel.primary_plan = plan_type(
+            "a" * 64,
+            "b" * 64,
+            tuple((20 + i, 30 + i) for i in range(len(plan_type._POINTS))),
         )
+        manager = None
+        if with_panels:
+            manager = Mock()
+            manager.observe_primary_tab.side_effect = lambda *_, **__: events.append(
+                ("manager-bind",)
+            )
+            manager.visit_initial_panels.side_effect = lambda *_, **__: events.append(
+                ("manager-visit",)
+            )
         clicks = Mock()
         clicks.click.side_effect = lambda role, point, **_: (
             events.append(("click", role, point))
@@ -142,6 +155,7 @@ class BrowserPrimaryTests(unittest.TestCase):
                 channel,
                 SimpleNamespace(native_origin="synthetic-native-origin"),
                 monotonic() + 10,
+                manager=manager,
             )
             if original_visible and not different_owner:
                 call()
@@ -151,6 +165,21 @@ class BrowserPrimaryTests(unittest.TestCase):
         case.review_panels.assert_called_once()
         self.assertIs(case.review_panels.call_args.kwargs["enable_workspace"], False)
         return events, plan
+
+    def test_optional_manager_visits_follow_both_turns_and_reopen_original(self):
+        events, plan = self.drive(with_panels=True)
+        reopen = ("click", "open-original", plan.point("manager-show-original"))
+        self.assertEqual(
+            events[-6:],
+            [
+                ("prepare", "chat-visible-original"),
+                ("observed-chat", "primary_original_open_code"),
+                ("manager-bind",),
+                ("prepare", "manager-show-original"),
+                reopen,
+                ("manager-visit",),
+            ],
+        )
 
     def test_both_origins_and_rendered_reads_use_one_held_tab_in_order(self):
         events, plan = self.drive()

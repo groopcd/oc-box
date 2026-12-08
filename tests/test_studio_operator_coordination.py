@@ -93,7 +93,12 @@ try:
                 client.finish_repeat(deadline=deadline)
                 sys.exit(0)
             if mode.startswith("pair-"):
-                for step in operator["_PAIR_STEPS"]:
+                plan = client.primary_plan
+                if mode.startswith("pair-storage"):
+                    assert type(plan) is operator["StoragePrimaryPlan"]
+                for step in plan._STEPS:
+                    if mode == "pair-storage-skipped" and step == "storage-refresh":
+                        continue
                     if step in operator["_PAIR_CROPS"]:
                         if step == "crop-original" and mode == "pair-wrong-crop":
                             step = "crop-primary"
@@ -568,6 +573,45 @@ class KernelChannel(unittest.TestCase):
         )
         self.terminal.crop.assert_called_once()
         self.assertEqual(self.terminal.crop.call_args.args[:2], ("brave", "repeat"))
+
+    def test_optional_storage_action_is_not_the_open_storage_action(self):
+        scope = replace(self.scope, slot="primary-pair")
+        cls = operator.StoragePrimaryPlan
+        plan = cls(
+            "a" * 64, "b" * 64, tuple((20 + i, 30 + i) for i in range(len(cls._POINTS)))
+        )
+        for mode in ("pair-storage", "pair-storage-skipped"):
+            with self.subTest(mode=mode):
+                channel, peer = self.launch(mode, scope=scope)
+                observed = []
+
+                def serve():
+                    return channel.serve(
+                        peer,
+                        self.terminal,
+                        primary_plan=plan,
+                        action_ready=observed.append,
+                    )
+
+                if mode == "pair-storage":
+                    self.assertTrue(serve())
+                    self.assertEqual(
+                        observed[-6:],
+                        [
+                            "manager-show-original",
+                            "open-sessions",
+                            "open-logs",
+                            "open-storage",
+                            "storage-refresh",
+                            "open-terminals",
+                        ],
+                    )
+                    self.assertEqual(self.process.wait(timeout=3), 0)
+                else:
+                    with self.assertRaises(operator.OperatorRefused):
+                        serve()
+                    self.assertEqual(observed[-1], "open-storage")
+                    self.assertEqual(self.process.wait(timeout=3), 19)
 
     def test_primary_lends_only_once_after_retirement_and_exact_scope(self):
         from contextlib import contextmanager

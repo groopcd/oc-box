@@ -23,16 +23,20 @@ def review(runner, modules, value, object_path):
         and value["format"] == "oc-box-studio-primary-plan-v1"
     )
     plans = {}
-    for name, plan in (
-        *((browser, operator.PrimaryPlan) for browser in runner._BROWSERS),
-        ("brave_repeat", operator.RepeatPlan),
-    ):
+    for name in (*runner._BROWSERS, "brave_repeat"):
         points = value[name]
         runner.require(
             type(points) is dict
-            and points.keys() == set(plan._POINTS)
             and all(type(point) is list for point in points.values())
         )
+        allowed = (
+            (operator.RepeatPlan,)
+            if name == "brave_repeat"
+            else operator._PRIMARY_PLANS
+        )
+        matched = tuple(plan for plan in allowed if points.keys() == set(plan._POINTS))
+        runner.require(len(matched) == 1)
+        (plan,) = matched
         plans[name] = plan(
             value["conmon_sha256"],
             value["crun_sha256"],
@@ -480,7 +484,7 @@ def primary(
         }
     )
     runner.require(
-        type(plan) is operator.PrimaryPlan
+        type(plan) in operator._PRIMARY_PLANS
         and (
             (case.name == "brave" and type(repeat_plan) is operator.RepeatPlan)
             or (case.name == "firefox" and repeat_plan is None)

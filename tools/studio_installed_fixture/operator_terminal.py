@@ -12,7 +12,12 @@ import termios
 from threading import current_thread, main_thread
 from time import monotonic
 
-from .operator_coordination import _PRIMARY_ACTIONS, _REPEAT_ACTIONS
+from .operator_coordination import (
+    _MANAGER_ACTIONS,
+    _PRIMARY_ACTIONS,
+    _REPEAT_ACTIONS,
+    _STORAGE_REFRESH,
+)
 from .operator_coordination import REPEAT_CHAT_DRAFT, REPEAT_ORIGINAL_DRAFT
 
 
@@ -35,6 +40,12 @@ _PRIMARY_INSTRUCTIONS = {
     "return-chat": "Position the pointer on Chat.",
     "chat-refresh-original": "Position the pointer on Refresh transcript.",
     "chat-visible-original": "Leave the second fixture turn visible in Chat.",
+    "manager-show-original": "Position the pointer on Original OpenCode in the same tab.",
+    "open-sessions": "Position the pointer on the approved Sessions panel control.",
+    "open-logs": "Position the pointer on the approved Logs panel control.",
+    "open-storage": "Position the pointer on the approved Storage panel control.",
+    "storage-refresh": "Position the pointer on Refresh storage. Leave Measure usage untouched.",
+    "open-terminals": "Position the pointer on the approved Terminals panel control.",
     "close-browser": "Close the exact fixture window from the stock browser UI.",
     "repeat-chat-draft": f"Type only this unsent Chat draft: {REPEAT_CHAT_DRAFT}",
     "repeat-open-draft": "Position the pointer on Original OpenCode.",
@@ -204,7 +215,12 @@ class _Terminal:
             browser in ("brave", "firefox")
             and step in _PRIMARY_INSTRUCTIONS
             and (point is not None)
-            == (step in _PRIMARY_ACTIONS or step in _REPEAT_ACTIONS)
+            == (
+                step in _PRIMARY_ACTIONS
+                or step in _REPEAT_ACTIONS
+                or step in _MANAGER_ACTIONS
+                or step == _STORAGE_REFRESH
+            )
         )
         if point is not None:
             _require(

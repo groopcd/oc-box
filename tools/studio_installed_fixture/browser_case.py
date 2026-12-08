@@ -49,6 +49,10 @@ def _drive_tab(
     manager=None,
 ):
     plan = operator.primary_plan
+    panel_plan = None
+    if plan.manager_roles:
+        _require(manager is not None)
+        panel_plan = manager.panel_plan(case._loader, plan)
     clicks = foreground_clicks.ForegroundClicks(
         broker,
         owner,
@@ -69,7 +73,7 @@ def _drive_tab(
     def click(step):
         nonlocal window
         prepare(step)
-        role = operator_coordination._PRIMARY_ACTIONS[step]
+        role = plan._ACTIONS[step]
         routed = clicks.click(role, plan.point(step), deadline=_until(deadline))
         _require(window is None or window == routed.target.window)
         window = routed.target.window
@@ -136,6 +140,17 @@ def _drive_tab(
             window=window,
             deadline=_until(deadline),
         )
+        if panel_plan is not None:
+            click(operator_coordination._MANAGER_REOPEN)
+            manager.visit_initial_panels(
+                case._loader,
+                clicks,
+                case._plans["primary"].held,
+                panel_plan,
+                prepare=operator.prepare,
+                window=window,
+                deadline=_until(deadline, 90),
+            )
 
 
 def _reap_refused(case, owner, browser, deadline, *, role="primary"):

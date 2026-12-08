@@ -66,6 +66,18 @@ _PAIR_STEPS = (
     "chat-visible-original",
     "close-browser",
 )
+_MANAGER_NAVIGATION = ("open-sessions", "open-logs", "open-storage", "open-terminals")
+_STORAGE_REFRESH = "storage-refresh"
+_MANAGER_REOPEN = "manager-show-original"
+_MANAGER_ACTIONS = {
+    _MANAGER_REOPEN: "open-original",
+    **dict(zip(_MANAGER_NAVIGATION, _MANAGER_NAVIGATION, strict=True)),
+}
+_MANAGER_STORAGE_ROLES = (
+    *_MANAGER_NAVIGATION[:-1],
+    _STORAGE_REFRESH,
+    _MANAGER_NAVIGATION[-1],
+)
 _REPEAT_ACTIONS = {
     "show-panels": "show-panels",
     "repeat-open-draft": "open-original",
@@ -324,6 +336,10 @@ class PrimaryPlan:
     def point(self, step):
         return self.points[self._POINTS.index(step)]
 
+    @property
+    def manager_roles(self):
+        return ()
+
     def actions(self):
         """The exact ordered (broker role, screen point) schedule."""
         return tuple((role, self.point(step)) for step, role in self._ACTIONS.items())
@@ -345,6 +361,43 @@ class PrimaryPlan:
         )
 
 
+class ManagerPrimaryPlan(PrimaryPlan):
+    """Original primary plus four exact read-panel visits before ordinary close."""
+
+    __slots__ = ()
+    _ACTIONS = {**_PRIMARY_ACTIONS, **_MANAGER_ACTIONS}
+    _STEPS = (*_PAIR_STEPS[:-1], *_MANAGER_ACTIONS, _PAIR_STEPS[-1])
+    _POINTS = (*PrimaryPlan._POINTS, *_MANAGER_ACTIONS)
+    _WIRE = struct.Struct(f"!32s32s{len(_POINTS) * 2}H")
+
+    @property
+    def manager_roles(self):
+        return _MANAGER_NAVIGATION
+
+
+class StoragePrimaryPlan(ManagerPrimaryPlan):
+    """Read-panel plan with one isolated inventory refresh between Storage and Terminals."""
+
+    __slots__ = ()
+    _ACTIONS = {
+        **_PRIMARY_ACTIONS,
+        _MANAGER_REOPEN: "open-original",
+        **dict(zip(_MANAGER_STORAGE_ROLES, _MANAGER_STORAGE_ROLES, strict=True)),
+    }
+    _STEPS = (
+        *_PAIR_STEPS[:-1],
+        _MANAGER_REOPEN,
+        *_MANAGER_STORAGE_ROLES,
+        _PAIR_STEPS[-1],
+    )
+    _POINTS = (*ManagerPrimaryPlan._POINTS, _STORAGE_REFRESH)
+    _WIRE = struct.Struct(f"!32s32s{len(_POINTS) * 2}H")
+
+    @property
+    def manager_roles(self):
+        return _MANAGER_STORAGE_ROLES
+
+
 class RepeatPlan(PrimaryPlan):
     """Brave's repeat schedule and only its three extra visual hits."""
 
@@ -354,7 +407,8 @@ class RepeatPlan(PrimaryPlan):
     _ACTIONS, _STEPS, _CROPS = _REPEAT_ACTIONS, _REPEAT_STEPS, _REPEAT_CROPS
 
 
-_WORKFLOWS = {"primary-pair": PrimaryPlan, "repeat-workflow": RepeatPlan}
+_PRIMARY_PLANS = (PrimaryPlan, ManagerPrimaryPlan, StoragePrimaryPlan)
+_WORKFLOWS = {"primary-pair": _PRIMARY_PLANS, "repeat-workflow": (RepeatPlan,)}
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -810,7 +864,7 @@ class OperatorCase:
             _require(
                 (primary_plan is None or scope.slot == "primary-pair")
                 and (repeat_plan is None or scope.slot == "repeat-workflow")
-                and (plan is None if workflow is None else type(plan) is workflow)
+                and (plan is None if workflow is None else type(plan) in workflow)
             )
             _require(
                 action_ready is None
@@ -1111,11 +1165,13 @@ class ExerciseOperator:
             if workflow is not None:
                 prefix = _frame(_PLAN, self._binding)
                 packet = self._receive(deadline)
-                _require(
-                    packet.startswith(prefix)
-                    and len(packet) == len(prefix) + workflow._WIRE.size
+                matches = tuple(
+                    plan
+                    for plan in workflow
+                    if len(packet) == len(prefix) + plan._WIRE.size
                 )
-                self._plan = workflow._unpack(packet[len(prefix) :])
+                _require(packet.startswith(prefix) and len(matches) == 1)
+                self._plan = matches[0]._unpack(packet[len(prefix) :])
 
     def _owned(self):
         _require(self._pid == os.getpid() and current_thread() is main_thread())
@@ -1138,7 +1194,7 @@ class ExerciseOperator:
     @property
     def primary_plan(self):
         self._current(self._deadline)
-        _require(type(self._plan) is PrimaryPlan)
+        _require(type(self._plan) in _PRIMARY_PLANS)
         return self._plan
 
     @property
@@ -1205,7 +1261,7 @@ class ExerciseOperator:
             with _private_errors():
                 _require(
                     self._scope.browser == "brave"
-                    and type(self._plan) is PrimaryPlan
+                    and type(self._plan) in _PRIMARY_PLANS
                     and self._origin is None
                     and self._index == 1
                     and self._repeat_workspace is None
@@ -1277,10 +1333,10 @@ class ExerciseOperator:
                 self.close()
 
     def finish_primary(self, *, deadline):
-        self._finish(PrimaryPlan, deadline)
+        self._finish(_PRIMARY_PLANS, deadline)
 
     def finish_repeat(self, *, deadline):
-        self._finish(RepeatPlan, deadline)
+        self._finish((RepeatPlan,), deadline)
 
     def _finish(self, workflow, deadline):
         """Retire the one-use channel; browser and owner reap are separate."""
@@ -1290,7 +1346,7 @@ class ExerciseOperator:
             with _private_errors():
                 self._current(deadline)
                 _require(
-                    type(self._plan) is workflow
+                    type(self._plan) in workflow
                     and self._origin is not None
                     and deadline <= self._deadline
                     and self._index == len(self._plan._STEPS) + 1

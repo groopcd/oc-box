@@ -158,6 +158,16 @@ match the existing stock Xorg BPF SHA-256; the runner does not build or
 select a replacement. The installed production input verifier remains
 closed; this transport does not establish live browser acceptance.
 
+For either primary browser, the reviewed point map may additionally contain
+`manager-show-original`, `open-sessions`, `open-logs`, `open-storage`, and
+`open-terminals` as a complete set. After the two rendered turns the fixture
+returns to the same Original OpenCode view and visits those four approved
+panels. `storage-refresh` is optional within that extended plan and runs once
+between opening Storage and opening Terminals. Its separate trace must hit
+**Refresh storage**, and the scoped view must show inventory with size fields
+still unknown. That does not satisfy the existing inventory-and-measurement
+row; there is no host metric comparison or **Measure usage** step here.
+
 Brave repeat is a separate owner and stock window on the same stopped
 workspace. The exercise can consume `context.take_studio_repeat()` only
 after the primary's ordinary browser exit, exact owner reap, and stopped

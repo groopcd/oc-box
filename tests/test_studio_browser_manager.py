@@ -13,6 +13,7 @@ from tools import check_studio_manager_browser_acceptance as oracle
 from tools import exercise_studio_installed_podman as exercise
 from tools import studio_external_acceptance_contract as contract
 from tools.studio_installed_fixture import browser_case, browser_manager as manager
+from tools.studio_installed_fixture import manager_panel_exercise as panel_donor
 
 
 def _hash(text):
@@ -197,71 +198,97 @@ class ManagerEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             witness.publish()
 
-    def test_062776a_initial_panel_schedule_is_single_use_and_not_a_sampler(self):
-        # The donor is optional here; exercise its public contract with the
-        # reviewed commit's four-role shape and the same operator method.
-        class ManagerPanelPlan:
-            def actions(self):
-                return tuple((role, (1, 2)) for role in manager._PANEL_ROLES)
+    def test_exact_donor_separates_inventory_from_navigation_and_leaves_rows_unset(
+        self,
+    ):
+        operator_module = manager.operator_coordination
+        for plan_type in (
+            operator_module.ManagerPrimaryPlan,
+            operator_module.StoragePrimaryPlan,
+        ):
+            with self.subTest(plan=plan_type.__name__):
+                witness, _, original = self.fixture()
+                self.live(witness, original)
+                witness._fixture_hashes.update(manager._PANEL_DONORS)
+                clicks = object.__new__(manager.foreground_clicks.ForegroundClicks)
+                clicks._browser, clicks._tab = witness._live_browser, witness._live_tab
+                clicks._foreground = witness._case.primary
+                operator = object.__new__(operator_module.ExerciseOperator)
+                events = []
+                visits = Mock()
+                panels = {panel.value[0]: panel for panel in panel_donor.Panel}
 
-        witness, _, original = self.fixture()
-        self.live(witness, original)
-        witness._fixture_hashes["manager_panel_exercise.py"] = (
-            manager._REVIEWED_PANEL_DONOR
-        )
-        clicks = object.__new__(manager.foreground_clicks.ForegroundClicks)
-        clicks._browser, clicks._tab = witness._live_browser, witness._live_tab
-        clicks._foreground = witness._case.primary
-        held = witness._live_held
-        operator = object.__new__(manager.operator_coordination.ExerciseOperator)
-        visits = Mock()
-        visits.open_next.side_effect = lambda role, **_: SimpleNamespace(value=(role,))
-        module = SimpleNamespace(
-            ManagerPanelPlan=ManagerPanelPlan,
-            bind_manager_panels=Mock(return_value=nullcontext(visits)),
-        )
-        leaf = "_installed_studio_fixture.manager_panel_exercise"
-        loader = SimpleNamespace(fixtures={leaf}, load=Mock(return_value=module))
-        prepare = Mock()
+                def open_panel(role, **_):
+                    events.append(("navigation", role))
+                    return panels[role]
 
-        def record(self, role, *, deadline):
-            prepare(self, role, deadline=deadline)
+                visits.open_next.side_effect = open_panel
+                visits.refresh_storage.side_effect = lambda **_: events.append(
+                    ("inventory", manager._STORAGE_REFRESH)
+                )
+                loader = SimpleNamespace(
+                    fixtures={
+                        "_installed_studio_fixture." + leaf[:-3]
+                        for leaf in manager._PANEL_DONORS
+                    },
+                    load=Mock(return_value=panel_donor),
+                )
 
-        self.enterContext(
-            patch.object(
-                manager.operator_coordination.ExerciseOperator, "prepare", record
-            )
-        )
-        deadline = monotonic() + 5
-        witness.visit_initial_panels(
-            loader,
-            clicks,
-            held,
-            ManagerPanelPlan(),
-            prepare=operator.prepare,
-            window=73,
-            deadline=deadline,
-        )
-        self.assertEqual(
-            [entry.args[1] for entry in prepare.call_args_list],
-            list(manager._PANEL_ROLES),
-        )
-        self.assertEqual(
-            [entry.args[0] for entry in visits.open_next.call_args_list],
-            list(manager._PANEL_ROLES),
-        )
-        with self.assertRaises(ValueError):
-            witness.visit_initial_panels(
-                loader,
-                clicks,
-                held,
-                ManagerPanelPlan(),
-                prepare=operator.prepare,
-                window=73,
-                deadline=deadline,
-            )
-        checks = witness.publish().manager["observation"]["checks"]
-        self.assertTrue(all(state == "NOT_RUN" for state in checks.values()))
+                def prepare(self, role, *, deadline):
+                    events.append(("prepare", role))
+
+                reviewed = plan_type(
+                    "a" * 64,
+                    "b" * 64,
+                    tuple((i, i + 1) for i in range(len(plan_type._POINTS))),
+                )
+                panel_plan = witness.panel_plan(loader, reviewed)
+                self.assertIs(type(panel_plan), panel_donor.ManagerPanelPlan)
+                self.assertEqual(
+                    panel_plan.actions(),
+                    tuple(
+                        (role, reviewed.point(role)) for role in reviewed.manager_roles
+                    ),
+                )
+                with (
+                    patch.object(operator_module.ExerciseOperator, "prepare", prepare),
+                    patch.object(
+                        panel_donor,
+                        "bind_manager_panels",
+                        return_value=nullcontext(visits),
+                    ),
+                ):
+
+                    def visit():
+                        witness.visit_initial_panels(
+                            loader,
+                            clicks,
+                            witness._live_held,
+                            panel_plan,
+                            prepare=operator.prepare,
+                            window=73,
+                            deadline=monotonic() + 5,
+                        )
+
+                    visit()
+                    with self.assertRaises(ValueError):
+                        visit()
+                expected = []
+                for role in reviewed.manager_roles:
+                    expected.extend(
+                        (
+                            ("prepare", role),
+                            (
+                                "inventory"
+                                if role == manager._STORAGE_REFRESH
+                                else "navigation",
+                                role,
+                            ),
+                        )
+                    )
+                self.assertEqual(events, expected)
+                checks = witness.publish().manager["observation"]["checks"]
+                self.assertTrue(all(state == "NOT_RUN" for state in checks.values()))
 
     def test_deferred_join_checks_workspace_mirror_and_independent_stopped_turns(self):
         witness, _, original = self.fixture()
@@ -309,9 +336,13 @@ class ManagerEvidenceTests(unittest.TestCase):
     def test_unpinned_panel_contract_refuses_before_operator_preparation(self):
         witness, _, original = self.fixture()
         self.live(witness, original)
-        witness._fixture_hashes["manager_panel_exercise.py"] = "0" * 64
+        witness._fixture_hashes.update(manager._PANEL_DONORS)
+        witness._fixture_hashes["manager_storage_refresh.py"] = "0" * 64
         loader = SimpleNamespace(
-            fixtures={"_installed_studio_fixture.manager_panel_exercise"},
+            fixtures={
+                "_installed_studio_fixture." + leaf[:-3]
+                for leaf in manager._PANEL_DONORS
+            },
             load=Mock(),
         )
         prepare = Mock()
