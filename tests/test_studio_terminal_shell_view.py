@@ -476,20 +476,26 @@ def _placement(root, artifacts):
 class StudioShellViewTests(unittest.TestCase):
     def test_bun_cache_mount_requires_one_private_readonly_tmpfs_superblock(self):
         path = view._BUN_CACHE_PATH.encode()
+        root = b"20 10 0:81 / / rw - tmpfs tmpfs rw\n"
         expected = b"41 20 0:82 / " + path + b" ro,nosuid,nodev - tmpfs tmpfs ro\n"
         parse = view.authority.linux._mounts
-        self.assertEqual(view._private_bun_mount(parse(expected)), 41)
+        self.assertEqual(
+            view._private_bun_mount(parse(root + expected), root_mount=20), 41
+        )
         alias = b"42 20 0:82 / /tmp/alias rw - tmpfs tmpfs ro\n"
         child = b"42 41 0:83 / " + path + b"/sub ro - tmpfs tmpfs ro\n"
+        run = b"42 20 0:83 / /run rw - tmpfs tmpfs rw\n"
         for rows in (
             expected.replace(b"tmpfs tmpfs ro", b"tmpfs tmpfs rw"),
             expected.replace(b"nodev - ", b"nodev shared:5 - "),
             expected.replace(b"0:82 / ", b"0:82 /sub "),
+            expected.replace(b"41 20 ", b"41 42 "),
             expected + alias,
             expected + child,
+            expected + run,
         ):
-            with self.subTest(rows=rows), self.assertRaises(view.ShellViewError):
-                view._private_bun_mount(parse(rows))
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                view._private_bun_mount(parse(root + rows), root_mount=20)
 
     def test_bun_cache_mapping_is_the_exact_inode_without_a_writable_code_mapping(self):
         cache = object.__new__(view._BunCache)

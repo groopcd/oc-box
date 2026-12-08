@@ -212,9 +212,11 @@ class _PlacedSharedELFs(NamedTuple):
     daemon_path: str
 
 
-def _private_bun_mount(mounts):
+def _private_bun_mount(mounts, *, root_mount):
     path = os.fsencode(_BUN_CACHE_PATH)
-    mount, _, line = authority.linux._exact_mount(mounts, path)
+    _require(authority.linux._exact_mount(mounts, b"/")[0] == root_mount)
+    _require(b"/run" not in mounts)
+    mount, _, line = authority.linux._exact_mount(mounts, path, parent=root_mount)
     fields = line.split(b" ")
     separator = fields.index(b"-", 6)
     _require(
@@ -325,16 +327,16 @@ class _BunCache:
             with ExitStack() as pins:
                 target = authority.linux._keep(
                     pins,
-                    authority.linux._openat2(
+                    authority.linux._pin_mount(
                         view._root,
                         os.fsencode(_BUN_CACHE_PATH[1:]),
                         _PATH_DIR,
-                        cross=True,
                     ),
                 )
                 mounts = authority._mount_table(sibling._task)
                 _require(
-                    prepared._mount(target) == _private_bun_mount(mounts)
+                    prepared._mount(target)
+                    == _private_bun_mount(mounts, root_mount=view._root_mount)
                     and os.path.samestat(os.fstat(self._fd), os.fstat(target))
                     and self._check_contents(target) == self._member
                 )
@@ -454,7 +456,7 @@ class _ShellView:
             )
         # There are no writes outstanding, no pathname mounts, and no source
         # file aliases: these bytes were copied from the original sealed FDs.
-        _make_readonly(self._call, view)
+        _make_superblock_readonly(self._call, view)
         self._check_scope(deadline)
         sources.recheck(deadline=deadline)
 
@@ -622,13 +624,16 @@ class _ShellView:
                 for path in _MOUNT_PATHS:
                     _budget(deadline)
                     target = b"/" + os.fsencode(path)
-                    mount, parent, _ = authority.linux._exact_mount(mounts, target)
+                    mount, parent, row = authority.linux._exact_mount(mounts, target)
+                    fs, _, super_options = row.rsplit(b" - ", 1)[1].split(b" ")
                     # The reviewed views replace only these targets
                     # on the original root. An overmount within the
                     # ELF/loader/Readline tree defeats that closure.
                     _require(
                         parent == self._root_mount
                         and not any(name.startswith(target + b"/") for name in mounts)
+                        and fs == b"tmpfs"
+                        and b"ro" in super_options.split(b",")
                     )
                     selected = authority.linux._keep(
                         stack,
