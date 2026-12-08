@@ -212,6 +212,49 @@ class InstalledStudioTests(unittest.TestCase):
                         scope, archive_receipt=None, release=release
                     )
 
+    def test_early_browser_preflight_failure_closes_only_the_unpublished_loan(self):
+        for error in (studio.browser.LaunchError(), KeyboardInterrupt()):
+            with self.subTest(error=type(error)):
+                scope = object.__new__(studio.retained._RetainedStudio)
+                generation = studio.PassiveGeneration(
+                    None,
+                    "fixture",
+                    "c" * 64,
+                    "synthetic",
+                    (),
+                    (),
+                    None,
+                    "a" * 64,
+                    native_send_review=studio.NativeSendReview(
+                        "ses_fixture", "test", "reviewed"
+                    ),
+                )
+                scope._passive_generation = generation
+                resident = object.__new__(studio.browser.HeldResidentOwner)
+                custody = object.__new__(studio.browser.Custody)
+                object.__setattr__(resident, "custody", custody)
+                scope._resident_owner = resident
+                custody._terminal_uncertain = False
+                custody._terminal_socket_client = None
+                channel = custody._pending_terminal_socket_client = Mock()
+                with (
+                    patch.object(studio, "_run_prepared", side_effect=error),
+                    patch.object(custody, "_on_owner_thread", return_value=True),
+                    self.assertRaises(type(error)),
+                ):
+                    studio.run_prepared(
+                        scope,
+                        "ses_fixture",
+                        approved_init=None,
+                        generation=generation,
+                        mode=studio.browser.Mode.REVIEWED_WORKSPACE_2_4_1,
+                        history_policy=studio.HistoryPolicy.WORKSPACE_ONLY,
+                    )
+                channel.close.assert_called_once()
+                self.assertIsNone(custody._pending_terminal_socket_client)
+                self.assertIs(scope._resident_owner, resident)
+                self.assertTrue(custody._terminal_uncertain)
+
     def test_prepared_home_binding_rejects_reuse_of_the_volume_name_or_path(self):
         uid = os.geteuid()
         workspace = "a" * 32

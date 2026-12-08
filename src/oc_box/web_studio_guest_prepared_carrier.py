@@ -951,9 +951,19 @@ class Custody(host.ResidentExecCustody):
         if not self._on_owner_thread():
             return False
         first = self._first_terminal
-        if (type(first) is _TerminalBinding and first.pin.foreground is foreground) or (
-            self._pending_terminal_socket_client is not None
-            and foreground.owner.custody is self
+        if type(first) is _TerminalBinding and first.pin.foreground is foreground:
+            self._terminal_uncertain = True
+            return self._close_terminal_socket_client()
+        if foreground.owner.custody is self:
+            return self.abort_pending_terminal()
+        return False
+
+    def abort_pending_terminal(self):
+        """Retire an unpublished loan even if foreground admission never ran."""
+        if (
+            self._on_owner_thread()
+            and self._pending_terminal_socket_client is not None
+            and self._terminal_socket_client is None
         ):
             self._terminal_uncertain = True
             return self._close_terminal_socket_client()

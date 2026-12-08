@@ -980,6 +980,13 @@ def run_prepared(
         launch = getattr(scope, "_resident_launch", None)
         finished = None
         try:
+            if mode is browser.Mode.REVIEWED_WORKSPACE_2_4_1:
+                resident = getattr(scope, "_resident_owner", None)
+                if (
+                    type(resident) is browser.HeldResidentOwner
+                    and type(resident.custody) is browser.Custody
+                ):
+                    resident.custody.abort_pending_terminal()
             if getattr(launch, "_workspace_handoff", None) is not None:
                 finished = actions.finish_resident_archive(
                     scope,
