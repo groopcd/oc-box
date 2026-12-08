@@ -177,6 +177,37 @@ directory and PTY, without accepting unrelated inherited descriptors. This
 does not install any of the protection or prove the effective startup inputs
 were sealed before execution.
 
+The reviewed ELF closure covers initial loader resolution for the exact
+OpenCode, embedded PTY daemon, and Bash. An isolated stock probe selected
+the immutable daemon through `OPENCODE_PTY_BIN` and refused a missing path
+without falling back to the cache. It reached the verified daemon but did
+not create a PTY. OpenCode also mapped an embedded library from writable
+scratch. The placed carrier still has to establish immutable startup and
+daemon selection together. Keep the original managed configuration visible
+in the placed process.
+
+The parked-child OCI verifier requires a trusted binding between the original
+running init, its effective filter and LSM state, and the child that will
+execute OpenCode. Reading the installed filter count and hashing a saved
+filter after startup do not establish that binding. Stock crun can hard-link
+its saved filter to a shared cache; an alternative to a trusted creation-time
+receipt would need exclusive workspace-writer exclusion over the whole
+runtime root, shared cache, and original OCI input bundle from before init
+creation through filter loading. The installed path retains the stock crun
+root. With Podman 5.4.2, a one-invocation runtime-root override is absent
+from conmon's exit callback and later ordinary stop and recovery commands;
+successful `inspect` can still describe a container whose runtime cannot be
+found by those commands. The stock shared root has not been qualified for
+the required creation-time filter proof.
+
+The same startup hold must protect path lookup as well as file contents.
+This includes candidate config names that are absent, project and managed
+inputs, executable caches, and exclusive access to the original writable
+SQLite database and WAL/SHM lifecycle. A read-only alias does not protect
+backing files owned through another mount or descriptor. Stock config
+switches cannot stand in for writer exclusion or silently disable existing
+integrations.
+
 The candidate pre-pair check brackets its empty-inventory reads with the
 same expected TCP listener. It requires the original guest's loopback-only
 network namespace, a single socket descriptor on the native process, and
