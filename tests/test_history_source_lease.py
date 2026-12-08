@@ -1567,6 +1567,93 @@ class Database24Tests(unittest.TestCase):
         with self.assertRaisesRegex(bridge.HistorySourceError, "^database-unsafe$"):
             self.check(expected=original)
 
+    @unittest.skipUnless(
+        hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE")
+        and hasattr(sqlite3.Connection, "setconfig"),
+        "fixture requires SQLite no-checkpoint-on-close support",
+    )
+    def test_detached_snapshot_refuses_paused_automation_only_in_committed_wal(self):
+        self.create()
+        suffixes = ("", "-wal", "-shm")
+
+        def file(database, suffix):
+            return database.with_name(database.name + suffix)
+
+        def fingerprint():
+            return {
+                suffix: hashlib.sha256(
+                    file(self.database, suffix).read_bytes()
+                ).digest()
+                for suffix in suffixes
+                if file(self.database, suffix).exists()
+            }
+
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            self.assertEqual(
+                writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",)
+            )
+            self.assertEqual(
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(),
+                (0, 0, 0),
+            )
+            original_main = fingerprint()[""]
+            writer.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            self.assertTrue(writer.getconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE))
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(
+                "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
+                "status,time_created,time_updated) VALUES ('a','p','/p','a','{}',"
+                "'UTC','{}','paused',1,1)"
+            )
+            writer.commit()
+
+        preserved = fingerprint()
+        self.assertEqual(set(preserved), set(suffixes))
+        self.assertEqual(preserved[""], original_main)
+        self.assertGreater(file(self.database, "-wal").stat().st_size, 32)
+        negative = self.database.with_name("main-only.db")
+        positive = self.database.with_name("wal-copy.db")
+        for copy in (negative, positive):
+            copy.write_bytes(self.database.read_bytes())
+        file(positive, "-wal").write_bytes(file(self.database, "-wal").read_bytes())
+
+        for copy, rows in ((negative, []), (positive, [("paused",)])):
+            with (
+                self.subTest(wal=copy == positive),
+                contextlib.closing(
+                    sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True, timeout=1)
+                ) as snapshot,
+            ):
+                snapshot.execute("PRAGMA trusted_schema=OFF")
+                snapshot.execute("PRAGMA query_only=ON")
+                snapshot.execute("BEGIN")
+                deadline = time.monotonic() + 5
+                snapshot.set_progress_handler(
+                    lambda: int(time.monotonic() >= deadline), 1000
+                )
+                self.assertEqual(
+                    snapshot.execute("SELECT status FROM main.automation").fetchall(),
+                    rows,
+                )
+
+                def classify():
+                    return bridge._history_source_work(
+                        snapshot,
+                        self.guards,
+                        deadline,
+                        strict_layout=True,
+                        require_transcript_columns=False,
+                    )
+
+                if rows:
+                    with self.assertRaises(history_reader.Refusal) as refusal:
+                        classify()
+                    self.assertEqual(refusal.exception.category, "schedule-present")
+                else:
+                    self.assertIsNone(classify())
+                self.assertTrue(snapshot.in_transaction)
+        self.assertEqual(fingerprint(), preserved)
+
     def test_only_known_preflight_disqualifiers_allow_fallback(self):
         self.assertEqual(self.check(preflight=True), "database-missing")
         stray = self.database.with_name(self.database.name + "-wal")
