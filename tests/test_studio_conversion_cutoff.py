@@ -73,7 +73,9 @@ with ExitStack() as files:
         guardian._Tunnel = unsafe
         guardian._LOCAL = "127.0.0.1"
         guardian._serve(dns, listener, [closed], None, (), deadline, witness=token)
-    child = files.enter_context(guest.child(serve, keep=(listener.fileno(), dns.fileno(), closed.fileno())))
+    child = files.enter_context(
+        guest.child(serve, keep=(listener.fileno(), dns.fileno(), closed.fileno()), deadline_ns=deadline)
+    )
 
     stream = files.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
     stream.setblocking(False)

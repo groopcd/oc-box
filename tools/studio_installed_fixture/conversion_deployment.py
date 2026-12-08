@@ -6,7 +6,7 @@ descriptor loans. There is no executable entry point or environment fallback.
 """
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 from hashlib import sha256
 import json
@@ -25,6 +25,7 @@ from oc_box import web_studio_guest_passive_stop as passive
 from . import conversion_case_supervisor as supervisor
 from . import conversion_carrier as carrier
 from . import conversion_decline as donor
+from . import conversion_deployment_inputs as deployment_inputs
 from . import conversion_guest_io as guest
 from . import conversion_lifecycle_trace as trace
 from . import conversion_lifecycle_witness as witness
@@ -69,12 +70,19 @@ class CompletedApproval:
     cutoff_ns: int
 
 
-@dataclass(frozen=True, slots=True, repr=False)
+@dataclass(slots=True, repr=False)
 class _ApprovedDeployment:
     topology: link.Topology
     measurements: Measurements
     sdk_fd: int
     deadline_ns: int
+    inputs: deployment_inputs.ReviewedInputs
+    _used: bool = field(default=False, init=False)
+
+    def claim(self, deadline_ns):
+        protocol.require(not self._used and self.deadline_ns == deadline_ns)
+        protocol.Wire.remaining(deadline_ns)
+        self._used = True
 
 
 @contextmanager
@@ -97,80 +105,43 @@ def sealed_inputs(
     """
     registry._require_guest_root()
     protocol.Wire.remaining(deadline_ns)
-    fds = (record_fd, sdk_fd, *namespace_fds)
-    protocol.require(
-        len(namespace_fds) == 5
-        and len(set(fds)) == 7
-        and min(fds) >= 3
-        and all(not os.get_inheritable(fd) for fd in fds)
-        and owner._ID.fullmatch(expected_sha256)
-    )
-    info = os.fstat(record_fd)
-    seals = (
-        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
-    )
-    protocol.require(
-        stat.S_ISREG(info.st_mode)
-        and info.st_uid == 0
-        and 0 < info.st_size <= 4096
-        and fcntl.fcntl(record_fd, fcntl.F_GET_SEALS) == seals
-    )
-    raw = os.pread(record_fd, info.st_size, 0)
-    protocol.require(sha256(raw).hexdigest() == expected_sha256)
-    record = workspace_podman._json(raw)
-    protocol.require(
-        type(record) is dict
-        and record.keys()
-        == {
-            "format",
-            "boot",
-            "source",
-            "runner",
-            "namespaces",
-            "link",
-            "sha256",
-            "sdk_policy_sha256",
-        }
-        and record["format"] == "studio-conversion-deployment-v1"
-        and record["boot"] == boot.hex()
-        and record["source"] == source_commit
-        and record["runner"] == runner_commit
-    )
-    measurements = Measurements(**record["sha256"])
-    protocol.require(measurements.interpreter == interpreter_sha256)
+    protocol.require(protocol.boot_identity() == boot)
     with ExitStack() as files:
-        retained = tuple(egress._retain(files, fd) for fd in namespace_fds)
-        protocol.require(
-            record["namespaces"]
-            == [[os.fstat(fd).st_dev, os.fstat(fd).st_ino] for fd in retained]
+        try:
+            record_fd, archive, *retained = deployment_inputs.retain(
+                files, record_fd, namespace_fds, sdk_fd
+            )
+            record, reviewed = deployment_inputs.read(
+                record_fd,
+                expected_sha256=expected_sha256,
+                boot=boot,
+                source=source_commit,
+                runner=runner_commit,
+            )
+            measurements = Measurements(**record["sha256"])
+            protocol.require(measurements.interpreter == interpreter_sha256)
+            protocol.require(
+                record["namespaces"]
+                == [[os.fstat(fd).st_dev, os.fstat(fd).st_ino] for fd in retained]
+            )
+            deployment_inputs.warm_sdk(
+                archive, measurements.warm_sdk, record["sdk_policy_sha256"], deadline_ns
+            )
+            topology = link.Topology(boot, *retained, **record["link"])
+            topology.identities()
+            for path, digest in (
+                (link._IP, measurements.ip),
+                (registry._NFT, measurements.nft),
+                (passive._system_catatonit(), measurements.catatonit),
+                *egress._DEBIAN_PROGRAMS,
+            ):
+                link._pin_executable(files, path, digest, deadline_ns)
+            protocol.Wire.remaining(deadline_ns)
+        except (OSError, ValueError, TypeError, LookupError):
+            raise deployment_inputs.InputsRefused() from None
+        yield _ApprovedDeployment(
+            topology, measurements, archive, deadline_ns, reviewed
         )
-        archive = egress._retain(files, sdk_fd)
-        info = os.fstat(archive)
-        protocol.require(
-            stat.S_ISREG(info.st_mode)
-            and info.st_uid == 0
-            and not info.st_mode & 0o022
-            and fcntl.fcntl(archive, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
-        )
-        from .conversion_case_provision import _digest, sdk_policy_sha256
-
-        protocol.require(
-            record["sdk_policy_sha256"] == sdk_policy_sha256()
-            and _digest(archive, 256 * 1024**2, deadline_ns / protocol.SECOND)
-            == measurements.warm_sdk
-            and protocol.file_stamp(os.fstat(archive)) == protocol.file_stamp(info)
-        )
-        topology = link.Topology(boot, *retained, **record["link"])
-        topology.identities()
-        for path, digest in (
-            (link._IP, measurements.ip),
-            (registry._NFT, measurements.nft),
-            (passive._system_catatonit(), measurements.catatonit),
-            *egress._DEBIAN_PROGRAMS,
-        ):
-            link._pin_executable(files, path, digest, deadline_ns)
-        protocol.Wire.remaining(deadline_ns)
-        yield _ApprovedDeployment(topology, measurements, archive, deadline_ns)
 
 
 def _complete(approver, result, deadline_ns, *, retire_scope, reviewed_guest):
@@ -560,8 +531,8 @@ def run(
     """
     registry._require_guest_root()
     protocol.require(type(deadline_ns) is int and type(approved) is _ApprovedDeployment)
+    approved.claim(deadline_ns)
     topology, measurements = approved.topology, approved.measurements
-    protocol.require(deadline_ns == approved.deadline_ns)
     protocol.require(
         type(identity) is supervisor.CaseIdentity
         and identity.uid > 0
@@ -571,6 +542,7 @@ def run(
         and type(measurements) is Measurements
         and type(plan) is carrier.OrderedPlan
         and measurements.warm_sdk == identity.warm_sdk
+        and (identity.uid, identity.gid) == (approved.inputs.uid, approved.inputs.gid)
         and egress._network(Path("/proc/thread-self/ns/net"))
         == egress._net_identity(topology.initial_net)
     )
@@ -581,6 +553,8 @@ def run(
     protocol.require(plan.common[7] == measurements.interpreter)
     topology.identities()
     with ExitStack() as files:
+        approved.inputs.account_current()
+        artifacts = approved.inputs.artifacts_current(files, batch, deadline_ns)
         launcher = batch / "installation/bin/oc-box"
         pinned_launcher = _pin(files, launcher, identity)
         protocol.require(
@@ -637,6 +611,7 @@ def run(
             podman.fd,
             pasta.fd,
             catatonit.fd,
+            *(pin.fd for pin in artifacts),
             topology.initial_net,
             topology.userns,
             topology.approval,
@@ -665,6 +640,8 @@ def run(
 
             def check_store():
                 pinned_launcher.recheck()
+                for pin in artifacts:
+                    pin.recheck()
                 topology.namespaces()
                 protocol.require(
                     os.path.samestat(
@@ -723,7 +700,9 @@ def run(
                 finally:
                     registry._DEPLOYMENT.reset(admission)
 
-        with guest.child(deploy, keep=(*resources, *bridge.child_fds())) as task:
+        with guest.child(
+            deploy, keep=(*resources, *bridge.child_fds()), deadline_ns=deadline_ns
+        ) as task:
             result = bridge.dispatch(task, dispatch)
             return _complete(
                 task,

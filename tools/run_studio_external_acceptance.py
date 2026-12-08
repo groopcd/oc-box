@@ -1736,6 +1736,20 @@ def _dispatch_conversion_approval(
     )
 
 
+def _approval_matches_case(bound, case, admission):
+    reviewed = bound.inputs
+    require(
+        case.name == _APPROVAL_CASE
+        and (case.uid, case.gid) == (reviewed.uid, reviewed.gid)
+        and reviewed.artifact_digests
+        == (
+            admission["image_archive_sha256"],
+            admission["preflight_image_archive_sha256"],
+            admission["native_sha256"],
+        )
+    )
+
+
 def _run_workspace_only_v2_cases(
     invocation,
     admission,
@@ -1907,8 +1921,8 @@ def _run_workspace_only_v2_cases(
             yield deployment, bound
 
     # Validate the sealed identities before any case can start, including Brave.
-    with approved_inputs():
-        pass
+    with approved_inputs() as (_, bound):
+        _approval_matches_case(bound, invocation.cases[-1], admission)
     batches = [batch for _, batch, _ in initial]
     require(
         not any(

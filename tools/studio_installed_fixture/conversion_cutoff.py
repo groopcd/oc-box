@@ -389,7 +389,9 @@ def _new_leaf_socket(port, leaf, deadline, check):
             with _fixed_socket(port) as stream:
                 guest.send_fd(child, b"S", stream.fileno())
 
-        task = files.enter_context(guest.child(create, keep=(child.fileno(), leaf)))
+        task = files.enter_context(
+            guest.child(create, keep=(child.fileno(), leaf), deadline_ns=deadline)
+        )
         child.close()
         fd = guest.receive_fd(parent, task.pid, b"S", deadline, check)
         stream = socket.socket(fileno=fd)

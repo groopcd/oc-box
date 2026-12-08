@@ -558,6 +558,7 @@ class IsolatedLink:
             with guest.child(
                 check_guardian,
                 keep=(topology.guardian, topology.approval, ip.fd, nft.fd),
+                deadline_ns=deadline_ns,
             ) as task:
                 guest.reap(task, deadline_ns)
             leaf, cgroup, _ = files.enter_context(_leaf(deadline_ns))
@@ -627,6 +628,7 @@ class IsolatedLink:
             task = files.enter_context(
                 guest.child(
                     serve,
+                    deadline_ns=deadline_ns,
                     keep=(
                         child.fileno(),
                         ip.fd,
@@ -706,7 +708,9 @@ class IsolatedLink:
                 not nft.run(("-n", "list", "ruleset"), deadline, limit=8192)
             )
 
-        with guest.child(check, keep=(topology.browser, ip.fd, nft.fd)) as task:
+        with guest.child(
+            check, keep=(topology.browser, ip.fd, nft.fd), deadline_ns=deadline
+        ) as task:
             guest.reap(task, deadline)
 
     @staticmethod
@@ -734,6 +738,7 @@ class IsolatedLink:
             task = files.enter_context(
                 guest.child(
                     capture,
+                    deadline_ns=deadline,
                     keep=(
                         child.fileno(),
                         topology.guardian,

@@ -378,7 +378,10 @@ class _Worker:
             nonlocal interrupted
             interrupted = True
 
-        with ExitStack() as files:
+        with (
+            ExitStack() as files,
+            guest.fork_gate(deadline_ns) as (child_ready, parent_ready),
+        ):
             reader, status = os.pipe2(os.O_CLOEXEC)
             files.callback(os.close, reader)
             writer = files.enter_context(os.fdopen(status, "wb", buffering=0))
@@ -395,6 +398,7 @@ class _Worker:
                             guest._LIBC.prctl(1, signal.SIGKILL, 0, 0, 0) == 0
                             and os.getppid() == bridge.carrier
                         )
+                        child_ready()
                         for fd in map(int, entries):
                             if fd not in inherited:
                                 with suppress(OSError):
@@ -419,7 +423,11 @@ class _Worker:
                             writer.write(b"X")
                     os._exit(1)
                 self.process = ScopedWorkerProcess(pid)
-                self.pidfd = os.pidfd_open(pid)
+                try:
+                    self.pidfd = parent_ready(pid, admit=not interrupted)
+                except (OSError, ValueError):
+                    self.process.returncode = guest.reap_unreleased(pid)
+                    raise protocol.Unverified() from None
                 self.process.pidfd = self.pidfd
             finally:
                 try:
@@ -452,12 +460,9 @@ class _Worker:
             return
         try:
             if self.process.returncode is None:
-                fd = (
-                    self.pidfd
-                    if self.pidfd is not None
-                    else os.pidfd_open(self.process.pid)
-                )
-                self.pidfd = fd
+                fd = self.pidfd
+                if fd is None:
+                    raise protocol.Unverified()
                 if (
                     os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
                     is None

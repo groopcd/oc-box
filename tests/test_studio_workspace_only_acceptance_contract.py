@@ -798,6 +798,35 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
             )
         guest.assert_not_called()
 
+    def test_approval_record_must_match_the_reserved_account_and_artifacts(self):
+        keys = (
+            "image_archive_sha256",
+            "preflight_image_archive_sha256",
+            "native_sha256",
+        )
+        reviewed = SimpleNamespace(
+            uid=1001,
+            gid=1001,
+            artifact_digests=tuple(self.admission[key] for key in keys),
+        )
+        bound = SimpleNamespace(inputs=reviewed)
+        case = SimpleNamespace(name="conversion-approve", uid=1001, gid=1001)
+        runner._approval_matches_case(bound, case, self.admission)
+        for key in keys:
+            with self.subTest(key=key), self.assertRaises(runner.Refused):
+                runner._approval_matches_case(
+                    bound, case, {**self.admission, key: "0" * 64}
+                )
+        for key, value in (
+            ("name", "conversion-decline"),
+            ("uid", 1002),
+            ("gid", 1002),
+        ):
+            with self.subTest(key=key), self.assertRaises(runner.Refused):
+                runner._approval_matches_case(
+                    bound, SimpleNamespace(**{**vars(case), key: value}), self.admission
+                )
+
     def test_digest_match_does_not_replace_case_or_admission_bindings(self):
         case = self.reports[1]["cases"][0]
         for row, key, wrong in (
