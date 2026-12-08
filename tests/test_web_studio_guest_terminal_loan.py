@@ -56,6 +56,9 @@ try:
         except loan.TerminalLoanError:
             # The borrower can close the channel before the close receipt.
             pass
+        # The loan reader checks both socket readiness and the exact owner
+        # pidfd. Keep the synthetic owner alive until the reader is done.
+        sys.stdin.buffer.read(1)
     elif mode == "bad-request":
         try:
             server.serve_next(deadline=monotonic() + 4)
