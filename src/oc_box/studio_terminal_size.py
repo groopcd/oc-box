@@ -179,17 +179,22 @@ class _MountPins:
         self._root, self._proc = root, proc
         shell.current()
         _fs(proc, _PROC)
+        self._proc_mount = prepared._mount(proc)
         self._task = prepared._open(files, str(shell.pid), prepared._DIR, proc)
         _fs(self._task, _PROC)
+        self._check_proc(self._task)
         _require(os.path.samestat(shell._exe, os.stat("exe", dir_fd=self._task)))
         self._task_fds = prepared._open(files, "fd", prepared._DIR, self._task)
         _fs(self._task_fds, _PROC)
+        self._check_proc(self._task_fds)
         self._dev = prepared._open(files, "dev", prepared._DIR, root)
         self._devpts = prepared._open(files, "pts", prepared._DIR, self._dev)
         _fs(self._devpts, _DEVPTS)
         task = prepared._open(files, str(os.getpid()), prepared._DIR, proc)
+        self._check_proc(task)
         self._self_fds = prepared._open(files, "fd", prepared._DIR, task)
         _fs(self._self_fds, _PROC)
+        self._check_proc(self._self_fds)
         # Ensure the held procfs actually addresses this process's fd table.
         _require(
             os.path.samestat(os.fstat(root), os.stat(str(root), dir_fd=self._self_fds))
@@ -200,7 +205,11 @@ class _MountPins:
         self.check()
         shell.current()
 
+    def _check_proc(self, *fds):
+        _require(all(prepared._mount(fd) == self._proc_mount for fd in fds))
+
     def check(self):
+        self._check_proc(self._proc, self._task, self._task_fds, self._self_fds)
         with ExitStack() as files:
             proc = prepared._open(files, "proc", prepared._DIR, self._root)
             dev = prepared._open(files, "dev", prepared._DIR, self._root)
@@ -243,7 +252,7 @@ def _protected_types():
     return _PlacedPrepared, _PlacedFirstTerminal
 
 
-def _protected_pins(owner, bound):
+def _protected_pins(owner, bound, deadline):
     owner_type, witness_type = _protected_types()
     _require(type(owner) is owner_type)
     pins = getattr(owner, "_terminal_size_pins", None)
@@ -285,6 +294,9 @@ def _protected_pins(owner, bound):
     )
     for task in (native, daemon, shell):
         task.current()
+    # _LocalSibling.current revalidates the issuer's private proc mount and
+    # PID namespace against a fresh mount table, rather than trusting magic.
+    _require(pins.local.current(deadline=deadline) is pins.local)
     return pins
 
 
@@ -342,7 +354,7 @@ class _ShellSize:
             and self._thread is current_thread()
             and self._pid == os.getpid()
             and monotonic() < self._deadline
-            and _protected_pins(self._owner, self._bound) is self._pins
+            and _protected_pins(self._owner, self._bound, self._deadline) is self._pins
         )
         self._leaf.check()
         _require(monotonic() < self._deadline)
@@ -385,7 +397,7 @@ def observe_shell_size(owner, bound, *, deadline):
     )
     with ExitStack() as files:
         try:
-            pins = _protected_pins(owner, bound)
+            pins = _protected_pins(owner, bound, deadline)
             leaf = _DevptsLeaf(files, pins.witness._shell, pins.mounts)
             observer = _ShellSize(owner, bound, pins, leaf, deadline)
             observer._current()

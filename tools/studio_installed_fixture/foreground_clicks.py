@@ -4,6 +4,7 @@ from time import monotonic_ns
 import math
 
 from . import (
+    manager_storage_refresh,
     terminal_attach_button,
     terminal_size_controls,
     x11_input as actor,
@@ -22,6 +23,7 @@ _ORIGINAL = frozenset(
         "check-original-turn",
         terminal_attach_button.ROLE,
         terminal_size_controls.ROLE,
+        manager_storage_refresh.ROLE,
     }
 )
 _ROUTES = {
@@ -96,7 +98,7 @@ class ForegroundClicks:
 
     def terminal_attachment(self, point, *, window, deadline):
         """Use the dedicated original-document slot, before any host review."""
-        return self._terminal_control(
+        return self._paired_panel_control(
             terminal_attach_button.ROLE,
             actor.click_terminal_attachment,
             point,
@@ -106,7 +108,7 @@ class ForegroundClicks:
 
     def terminal_size_controls(self, point, *, window, deadline):
         """Use the dedicated slot for the inert size disclosure only."""
-        return self._terminal_control(
+        return self._paired_panel_control(
             terminal_size_controls.ROLE,
             actor.click_terminal_size_controls,
             point,
@@ -114,7 +116,17 @@ class ForegroundClicks:
             deadline=deadline,
         )
 
-    def _terminal_control(self, role, route, point, *, window, deadline):
+    def storage_refresh(self, point, *, window, deadline):
+        """Use the dedicated inventory-only Storage role."""
+        return self._paired_panel_control(
+            manager_storage_refresh.ROLE,
+            actor.click_storage_refresh,
+            point,
+            window=window,
+            deadline=deadline,
+        )
+
+    def _paired_panel_control(self, role, route, point, *, window, deadline):
         actor.delivery._require(
             type(window) is int and 3 < window <= 0x1FFFFFFF, _CATEGORY
         )

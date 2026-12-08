@@ -17,6 +17,7 @@ from time import monotonic
 from weakref import WeakSet
 
 from . import archive_session_button, archive_workspace_button, manager_panel_navigation
+from . import manager_storage_refresh
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
 from . import terminal_attach_button, terminal_size_controls
 from . import xorg_click_loader, xorg_click_trace
@@ -74,6 +75,11 @@ class _ViewButton(Enum):
         terminal_size_controls.LABEL,
         "push button",
     )
+    STORAGE_REFRESH = (
+        manager_storage_refresh.ROLE,
+        manager_storage_refresh.LABEL,
+        "push button",
+    )
 
 
 _VIEW_ROLES = {
@@ -88,10 +94,12 @@ _VIEW_ROLES = {
     _ViewButton.SESSION_BACKUP_REQUEST: "session-backup-request",
     _ViewButton.TERMINAL_ATTACH: terminal_attach_button.ROLE,
     _ViewButton.TERMINAL_SIZE: terminal_size_controls.ROLE,
+    _ViewButton.STORAGE_REFRESH: manager_storage_refresh.ROLE,
 }
-_TERMINAL_HITS = {
+_PAIRED_PANEL_HITS = {
     _ViewButton.TERMINAL_ATTACH: terminal_attach_button.hit,
     _ViewButton.TERMINAL_SIZE: terminal_size_controls.hit,
+    _ViewButton.STORAGE_REFRESH: manager_storage_refresh.hit,
 }
 _ARCHIVE_HITS = {
     _ViewButton.WORKSPACE_BACKUP: archive_workspace_button.hit,
@@ -529,7 +537,7 @@ def click_terminal_attachment(
     browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
 ):
     """Deliver only the original document's request for host review."""
-    return _click_terminal_control(
+    return _click_paired_panel_control(
         browser,
         tab,
         _ViewButton.TERMINAL_ATTACH,
@@ -547,7 +555,7 @@ def click_terminal_size_controls(
     browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
 ):
     """Open only the original dock's exact-size disclosure."""
-    return _click_terminal_control(
+    return _click_paired_panel_control(
         browser,
         tab,
         _ViewButton.TERMINAL_SIZE,
@@ -561,7 +569,25 @@ def click_terminal_size_controls(
     )
 
 
-def _click_terminal_control(
+def click_storage_refresh(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Read inventory only on the held Storage panel."""
+    return _click_paired_panel_control(
+        browser,
+        tab,
+        _ViewButton.STORAGE_REFRESH,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def _click_paired_panel_control(
     browser,
     tab,
     control,
@@ -801,6 +827,7 @@ def _arm_button(
                     _ViewButton.CHECK_ORIGINAL,
                     _ViewButton.TERMINAL_ATTACH,
                     _ViewButton.TERMINAL_SIZE,
+                    _ViewButton.STORAGE_REFRESH,
                 )
             )
             == (type(original_url) is str)
@@ -924,8 +951,8 @@ def _arm_button(
                         enabled=enabled,
                         previous=None if expected is None else expected[1],
                     )
-                elif type(control) is _ViewButton and control in _TERMINAL_HITS:
-                    path = _TERMINAL_HITS[control](
+                elif type(control) is _ViewButton and control in _PAIRED_PANEL_HITS:
+                    path = _PAIRED_PANEL_HITS[control](
                         binding,
                         target,
                         bound,

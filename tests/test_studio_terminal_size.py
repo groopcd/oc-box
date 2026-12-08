@@ -13,7 +13,7 @@ from threading import Thread, current_thread
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_box import studio_terminal_size as sizing
 from oc_box import web_studio_guest_terminal_exit as terminal
@@ -104,6 +104,7 @@ def _prepared_scope(pid):
         owner._created = replace(bound)
         local = owner._sibling = object.__new__(sizing.sibling._LocalSibling)
         local._owner, local._live = current_thread(), True
+        local.current = Mock(return_value=local)
         local._root = sizing.prepared._open(files, "/", sizing.prepared._DIR)
         local._proc = sizing.prepared._open(
             files, "proc", sizing.prepared._DIR, local._root
@@ -234,6 +235,47 @@ class KernelTerminalSizeTests(unittest.TestCase):
                 setattr(mounts, part, real)
                 with self.assertRaises(sizing.TerminalSizeUnverified):
                     read.sample()
+
+    def test_same_procfs_magic_with_another_mount_id_refuses_before_ioctl(self):
+        for part in ("_task", "_task_fds", "_self_fds"):
+            with (
+                self.subTest(part=part),
+                _shell() as (pid, _),
+                _prepared_scope(pid) as (owner, bound),
+                sizing.observe_shell_size(
+                    owner, bound, deadline=monotonic() + 3
+                ) as read,
+            ):
+                mounts = owner._terminal_size_pins.mounts
+                real = sizing.prepared._mount
+                other = getattr(mounts, part)
+                sizing._fs(other, sizing._PROC)
+                with (
+                    patch.object(
+                        sizing.prepared,
+                        "_mount",
+                        side_effect=lambda fd: real(fd) + (fd == other),
+                    ),
+                    patch.object(sizing, "_winsize") as ioctl,
+                    self.assertRaises(sizing.TerminalSizeUnverified),
+                ):
+                    read.sample()
+                ioctl.assert_not_called()
+
+    def test_fresh_issuer_private_proc_check_required_before_each_read(self):
+        with _shell() as (pid, _), _prepared_scope(pid) as (owner, bound):
+            deadline = monotonic() + 3
+            with sizing.observe_shell_size(owner, bound, deadline=deadline) as read:
+                local = owner._sibling
+                local.current.reset_mock()
+                local.current.return_value = None
+                with (
+                    patch.object(sizing, "_winsize") as ioctl,
+                    self.assertRaises(sizing.TerminalSizeUnverified),
+                ):
+                    read.sample()
+                local.current.assert_called_once_with(deadline=deadline)
+                ioctl.assert_not_called()
 
     def test_sample_reads_exact_kernel_geometry_not_the_expected_resize(self):
         with _shell() as (pid, master), _prepared_scope(pid) as (owner, bound):
