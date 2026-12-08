@@ -128,6 +128,7 @@ RUNTIME_FILES = (
     "web_studio_provider_metadata.py",
     "web_studio_provider_endpoint.py",
     "web_studio_provider_https.py",
+    "web_studio_guest_startup_inputs.py",
     "web_studio_guest_static_config.py",
     "web_studio_guest_native_control.py",
     "web_studio_guest_native_entry.py",

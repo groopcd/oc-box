@@ -14,6 +14,7 @@ from unittest.mock import patch
 from oc_box import private_memory
 from oc_box import web_studio_guest_prepared_profile as prepared
 from oc_box import web_studio_guest_prepared_supervisor as supervisor
+from oc_box import web_studio_guest_prepared_terminal as terminal
 from oc_box import web_studio_guest_startup_inputs as inputs
 from test_web_studio_guest_prepared_work import KV_SCHEMA, _session_table
 from test_web_studio_guest_static_config import GuestStaticConfigFixture
@@ -113,6 +114,53 @@ class GuestStartupInputsTests(GuestStaticConfigFixture, unittest.TestCase):
         )
 
     @contextmanager
+    def placed_startup(self, owner, env, *, root=provider._ROOT):
+        # Reuse the original prepared facts and exercise the real input
+        # scanner. The detached loader/cache placement is synthetic here.
+        placed = terminal._PlacedSupervisor(owner.authority, owner._scope)
+        placed._scope = replace(
+            placed._scope, terminal_intent=prepared.TerminalIntent(root)
+        )
+        placed.profile, placed.native = owner.profile, owner.native
+        placed._startup_sqlite = owner._startup_sqlite
+        view = object.__new__(inputs.shell_view._ShellView)
+        cache = object.__new__(inputs.shell_view._BunCache)
+        local = object.__new__(inputs.sibling._LocalSibling)
+        view._profile = local._profile = owner.profile
+        daemon = "/usr/lib/x86_64-linux-gnu/oc-box-opencode-pty"
+        config = env | {
+            "BUN_TMPDIR": "/run/oc-box-studio-bun",
+            "OPENCODE_PTY_BIN": daemon,
+        }
+        selected = inputs.shell_view._PlacedSharedELFs(placed.native, daemon)
+        with (
+            patch.object(
+                type(view), "shared_executables", return_value=selected
+            ) as executables,
+            patch.object(type(cache), "check_placed", return_value=cache),
+            patch.object(type(local), "census", return_value=local),
+        ):
+            yield placed, (placed, view, cache, local), config, executables
+
+    def placed_pin(self, selection, env, *, password=_PASSWORD):
+        return inputs.pin_placed_startup_inputs(
+            *selection, env=env, password=password, deadline=self.deadline
+        )
+
+    def placed_spawn_args(self, owner, env):
+        return {
+            "argv": (
+                inputs.resident.NATIVE,
+                *inputs.resident.startup._ARGS,
+            ),
+            "native_fd": owner.native,
+            "cwd": owner._scope.cwd,
+            "home": owner._scope.home,
+            "env": env,
+            "deadline": self.deadline,
+        }
+
+    @contextmanager
     def send_startup(
         self,
         *,
@@ -191,6 +239,152 @@ class GuestStartupInputsTests(GuestStaticConfigFixture, unittest.TestCase):
                 [item.st_atime_ns for item in before],
             )
             self.assertFalse(select.select([self.host_in], [], [], 0)[0])
+
+    def test_placed_policy_rechecks_exact_exec_inputs_once_without_grant(self):
+        with (
+            self.send_startup() as (owner, env),
+            self.placed_startup(owner, env) as (placed, selection, stock, executable),
+            patch.object(owner.authority, "_ask", side_effect=AssertionError),
+        ):
+            # The Terminal extension must not become an option on the
+            # original staged Send observer or accept the ordinary owner.
+            with (
+                self.assertRaises(inputs.StartupInputsRefusal),
+                self.pin(owner, stock, staged_send=True),
+            ):
+                self.fail("The ordinary observer accepted Terminal selectors.")
+            with (
+                self.assertRaises(inputs.StartupInputsRefusal),
+                self.placed_pin((owner, *selection[1:]), stock),
+            ):
+                self.fail("The Terminal observer accepted an ordinary owner.")
+            exec_inputs = self.placed_spawn_args(placed, stock)
+            with self.placed_pin(selection, stock) as guard:
+                self.assertIsNone(guard.check_before_spawn(**exec_inputs))
+                self.assertIsNone(guard._password)
+                self.assertGreaterEqual(executable.call_count, 4)
+                self.assertFalse(select.select([self.host_in], [], [], 0)[0])
+                with self.assertRaises(inputs.StartupInputsRefusal):
+                    guard.check_before_spawn(**exec_inputs)
+            with (
+                self.assertRaises(inputs.StartupInputsRefusal),
+                self.placed_pin(selection, stock),
+            ):
+                self.fail("Rebased a second observer on the same prepared claim.")
+
+    def test_placed_policy_refuses_unknown_or_changed_startup_inputs(self):
+        for change in (
+            {"PATH": "/synthetic"},
+            {"LD_PRELOAD": "/synthetic"},
+            {"OPENAI_API_KEY": "synthetic"},
+            {"OPENCODE_CONFIG_CONTENT": "{}"},
+            {"OPENCODE_CONFIG": "/synthetic"},
+            {"HOME": "/synthetic"},
+            {"PWD": "/synthetic"},
+            {"BUN_TMPDIR": "/synthetic"},
+            {"OPENCODE_PTY_BIN": "/synthetic"},
+            {"OPENCODE_PASSWORD": "b" * 42 + "A"},
+        ):
+            with (
+                self.subTest(key=next(iter(change))),
+                self.send_startup() as (owner, env),
+                self.placed_startup(owner, env) as (_, selection, stock, _),
+                self.assertRaises(inputs.StartupInputsRefusal),
+                self.placed_pin(selection, stock | change),
+            ):
+                self.fail("The Terminal observer accepted unreviewed input.")
+        for key in ("BUN_TMPDIR", "OPENCODE_PTY_BIN"):
+            with (
+                self.subTest(absent=key),
+                self.send_startup() as (owner, env),
+                self.placed_startup(owner, env) as (_, selection, stock, _),
+            ):
+                del stock[key]
+                with (
+                    self.assertRaises(inputs.StartupInputsRefusal),
+                    self.placed_pin(selection, stock),
+                ):
+                    self.fail("A required Terminal selector was missing.")
+
+    def test_placed_policy_refuses_unproved_review_and_managed_input(self):
+        for review in (None, replace(_STAGED_REVIEW, provider_id="other")):
+            with (
+                self.subTest(review=review),
+                self.send_startup(review=review) as (owner, env),
+                self.placed_startup(owner, env) as (_, selection, stock, _),
+                self.assertRaises(inputs.StartupInputsRefusal),
+                self.placed_pin(selection, stock),
+            ):
+                self.fail("Accepted an unproved provider review.")
+        with (
+            self.send_startup() as (owner, env),
+            self.placed_startup(owner, env, root="sesOther") as (
+                _,
+                selection,
+                stock,
+                _,
+            ),
+            self.assertRaises(inputs.StartupInputsRefusal),
+            self.placed_pin(selection, stock),
+        ):
+            self.fail("Accepted an unrelated Terminal root.")
+        for name in ("opencode", "ld.so.preload"):
+            with (
+                self.subTest(name=name),
+                self.send_startup() as (owner, env),
+                self.placed_startup(owner, env) as (_, selection, stock, _),
+            ):
+                path = self.root / "etc" / name
+                path.symlink_to("missing")
+                with (
+                    self.assertRaises(inputs.StartupInputsRefusal),
+                    self.placed_pin(selection, stock),
+                ):
+                    self.fail("Accepted a competing original managed input.")
+
+    def test_placed_policy_cannot_rebase_or_retry_a_changed_exec(self):
+        for change in (
+            "argv",
+            "native_fd",
+            "cwd",
+            "home",
+            "env",
+            "scope",
+            "daemon",
+            "managed",
+        ):
+            with (
+                self.subTest(change=change),
+                self.send_startup() as (owner, env),
+                self.placed_startup(owner, env) as (
+                    placed,
+                    selection,
+                    stock,
+                    executable,
+                ),
+                self.placed_pin(selection, stock) as guard,
+            ):
+                arguments = self.placed_spawn_args(placed, stock)
+                if change in ("cwd", "home"):
+                    arguments[change] = "/synthetic"
+                elif change == "argv":
+                    arguments["argv"] += ("--synthetic",)
+                elif change == "native_fd":
+                    arguments["native_fd"] = placed.native + 1
+                elif change == "env":
+                    arguments["env"] = stock.copy()
+                elif change == "scope":
+                    placed._scope = replace(placed._scope)
+                elif change == "daemon":
+                    executable.return_value = executable.return_value._replace(
+                        daemon_path="/synthetic"
+                    )
+                else:
+                    (self.root / "etc/opencode").mkdir()
+                with self.assertRaises(inputs.StartupInputsRefusal):
+                    guard.check_before_spawn(**arguments)
+                with self.assertRaises(inputs.StartupInputsRefusal):
+                    guard.check_before_spawn(**self.placed_spawn_args(placed, stock))
 
     def test_staged_send_refuses_changed_profile_review_or_sealed_image(self):
         for change in (

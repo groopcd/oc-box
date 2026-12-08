@@ -6,31 +6,38 @@ effective-config resolver, a filesystem seal, or terminal-create authority.
 
 from contextlib import closing, contextmanager, ExitStack
 import hashlib
+from hmac import compare_digest
 import json
 import os
 import sqlite3
 import stat
+from threading import current_thread
 from time import monotonic
 
 if __package__:
     from . import private_memory
+    from . import studio_terminal_shell_view as shell_view
     from . import web_studio_guest_live_history as history
     from . import web_studio_guest_prepared_profile as prepared
     from . import web_studio_guest_prepared_work as work
     from . import web_studio_guest_resident_supervisor as resident
     from . import web_studio_guest_static_config as static
+    from . import web_studio_guest_terminal_sibling as sibling
 else:
     import private_memory
+    import studio_terminal_shell_view as shell_view
     import web_studio_guest_live_history as history
     import web_studio_guest_prepared_profile as prepared
     import web_studio_guest_prepared_work as work
     import web_studio_guest_resident_supervisor as resident
     import web_studio_guest_static_config as static
+    import web_studio_guest_terminal_sibling as sibling
 
 
 _DIR = static._DIR
 _READ_DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOATIME
 _MAX_PROFILE = 4096
+_REFUSALS = (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error)
 
 # Stock v2.4.1 (6f05140): config/discovery.ts walks to / and adds .agents
 # and .claude; config.ts also consults global and per-project config folders.
@@ -328,7 +335,7 @@ class _PinnedStartupInputs:
     def _bound(self, deadline):
         self._ancestors._bound(deadline)
         owner = self._owner
-        expected = static.supervisor._environment(owner._scope, self._password)
+        expected = self._environment()
         _require(
             getattr(owner, "_startup_sqlite", None) is self._sqlite
             and owner.native == self._native
@@ -337,6 +344,9 @@ class _PinnedStartupInputs:
             and all(type(k) is type(v) is str for k, v in self._env.items())
             and self._env == expected
         )
+
+    def _environment(self):
+        return static.supervisor._environment(self._ancestors._scope, self._password)
 
     def _observe(self, stack, deadline):
         self._bound(deadline)
@@ -462,7 +472,7 @@ class _PinnedStartupInputs:
                     and self._stamps(self._dirs, deadline) == self._snapshot[1]
                 )
                 self._bound(deadline)
-        except (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error):
+        except _REFUSALS:
             raise StartupInputsRefusal() from None
         self._live = True
 
@@ -488,7 +498,156 @@ def pin_startup_inputs(owner, *, env, deadline, staged_send=False):
             observation = _PinnedStartupInputs(
                 stack, ancestors, env, deadline, staged_send=staged_send
             )
-        except (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error):
+        except _REFUSALS:
+            raise StartupInputsRefusal() from None
+        try:
+            yield observation
+        finally:
+            observation._live = False
+            observation._env = observation._password = None
+
+
+def _terminal_ancestors(stack, owner, deadline):
+    # Defer the import so the source-only policy never imports the placed
+    # supervisor into the ordinary prepared carrier.
+    if __package__:
+        from .web_studio_guest_prepared_terminal import _PlacedSupervisor
+    else:
+        from web_studio_guest_prepared_terminal import _PlacedSupervisor
+
+    _require(type(owner) is _PlacedSupervisor and owner._placed is None)
+    _require(type(authority := owner.authority) is prepared.GuestAuthority)
+    claim = object()
+    _require(vars(authority).setdefault("_placed_inputs_claim", claim) is claim)
+    observation = static._PinnedGuestAncestors(
+        stack, owner, deadline, owner_type=_PlacedSupervisor
+    )
+    observation.check(deadline=deadline)
+    return observation, claim
+
+
+class _PlacedStartupInputs(_PinnedStartupInputs):
+    """Refusal-only policy for one protected pre-exec payload."""
+
+    def __init__(
+        self, stack, ancestors, view, cache, local, env, password, claim, deadline
+    ):
+        scope = ancestors._scope
+        review, intent = scope.native_send_review, scope.terminal_intent
+        _require(
+            type(review) is prepared.NativeSendReview
+            and type(intent) is prepared.TerminalIntent
+            and intent.root == review.root
+            and type(view) is shell_view._ShellView
+            and type(cache) is shell_view._BunCache
+            and type(local) is sibling._LocalSibling
+            and local._profile is view._profile is ancestors._pins
+            and type(env) is dict
+            and type(password) is str
+            and resident.startup._PASSWORD.fullmatch(password) is not None
+            and type(actual := env.get("OPENCODE_PASSWORD")) is str
+            and resident.startup._PASSWORD.fullmatch(actual) is not None
+            and compare_digest(actual, password)
+        )
+        self._view, self._cache, self._sibling = view, cache, local
+        self._process = os.getpid(), current_thread()
+        self._argv = (resident.NATIVE, *resident.startup._ARGS)
+        self._cwd, self._home = scope.cwd, scope.home
+        self._claim = claim
+        super().__init__(stack, ancestors, env, deadline, staged_send=True)
+
+    def _environment(self):
+        return {
+            **super()._environment(),
+            "BUN_TMPDIR": shell_view._BUN_CACHE_PATH,
+            "OPENCODE_PTY_BIN": "/" + shell_view._DAEMON,
+        }
+
+    def _bound(self, deadline):
+        super()._bound(deadline)
+        _require(
+            self._process == (os.getpid(), current_thread())
+            and self._owner._placed is None
+            and vars(self._ancestors._authority).get("_placed_inputs_claim")
+            is self._claim
+        )
+
+    def _observe(self, stack, deadline):
+        self._bound(deadline)
+        _require(self._sibling.census(deadline=deadline) is self._sibling)
+        # Reuse the already-placed loader view and its managed-config check.
+        # The stock input scanner still refuses managed config and preload
+        # names; a staged view is not permission to mask original policy.
+        self._check_placed(deadline)
+        result = super()._observe(stack, deadline)
+        self._check_placed(deadline)
+        _require(self._sibling.census(deadline=deadline) is self._sibling)
+        self._bound(deadline)
+        return result
+
+    def _check_placed(self, deadline):
+        _require(
+            self._cache.check_placed(self._view, self._sibling, deadline=deadline)
+            is self._cache
+        )
+        selected = self._view.shared_executables(deadline=deadline)
+        _require(
+            type(selected) is shell_view._PlacedSharedELFs
+            and type(selected.native) is int
+            and selected.daemon_path == "/" + shell_view._DAEMON
+            and os.path.samestat(os.fstat(selected.native), os.fstat(self._native))
+        )
+
+    def check_before_spawn(self, *, argv, native_fd, cwd, home, env, deadline):
+        """Check the exact reviewed selection once, immediately before exec."""
+        _require(self._live)
+        try:
+            _require(
+                type(argv) is tuple
+                and len(argv) == len(self._argv)
+                and all(type(arg) is str for arg in argv)
+                and argv == self._argv
+                and type(native_fd) is int
+                and native_fd == self._native
+                and type(cwd) is type(home) is str
+                and (cwd, home) == (self._cwd, self._home)
+            )
+            super().check_before_spawn(env=env, deadline=deadline)
+        except _REFUSALS:
+            raise StartupInputsRefusal() from None
+        finally:
+            self._live = False
+            self._env = self._password = None
+
+
+@contextmanager
+def pin_placed_startup_inputs(owner, view, cache, local, *, env, password, deadline):
+    """Corroborate the protected stock selection before the only native exec.
+
+    While native exec is still fenced, pass the unstarted placed supervisor
+    with its original sequence-two prepared claim, guest roots and SQLite
+    snapshot. The future carrier must prove creator and writer exclusion
+    independently, from before input observation through exec, including the
+    original unmasked managed policy and every other effective startup input.
+    It must place the fixed loader/cache view and use the same sealed native
+    fd, reserved password, cwd, home and complete env object at the final
+    non-mutating recheck and exec without ambient merging. The only additions
+    to the prepared environment are the fixed BUN_TMPDIR and OPENCODE_PTY_BIN.
+    Observing one selection spends the prepared claim, including on refusal.
+
+    This observes only the staged synthetic Send profile for the exact stock
+    binary and its original committed database selection. It does not admit
+    real providers, native execution, attachment, or replacement of an
+    independent fence with a snapshot. No installed path calls this adapter.
+    """
+    with ExitStack() as stack:
+        try:
+            prepared._budget(deadline)
+            ancestors, claim = _terminal_ancestors(stack, owner, deadline)
+            observation = _PlacedStartupInputs(
+                stack, ancestors, view, cache, local, env, password, claim, deadline
+            )
+        except _REFUSALS:
             raise StartupInputsRefusal() from None
         try:
             yield observation
