@@ -139,6 +139,7 @@ class _PlacedEntry(supervisor._PreparedEntry):
             placed._listener = placed._socket_census(identity, deadline)
             resident._no_system_config()
             placed._placement(identity.pid, deadline=deadline)
+            placed._native_selection(identity, deadline)
             if current(self, deadline) is not self._startup_scope:
                 return None
             self.verified = True
@@ -191,17 +192,20 @@ class _PlacedPrepared:
     """The one direct child and CREATE/BIND on the original authority pipes.
 
     The invoking carrier must already have the protected original issuer's
-    live hold. In particular a matching crun profile, PID census and sealed
-    Bash view are insufficient by themselves to authorize the spawn grant.
+    live hold. A matching crun profile, PID census and staged ELF/cache
+    readbacks are insufficient to authorize the spawn grant. Native startup
+    inputs, executable-memory policy and mount alias exclusion still need
+    independent proof.
     """
 
-    def __init__(self, owner, local, shell, *, deadline):
+    def __init__(self, owner, local, shell, bun_cache, *, deadline):
         original_label = _confirmed_oci_label()
         _require(
             type(owner) is _PlacedSupervisor
             and owner._placed is None
             and type(local) is sibling._LocalSibling
             and type(shell) is shell_view._ShellView
+            and type(bun_cache) is shell_view._BunCache
             and type(owner.authority) is prepared.GuestAuthority
             and type(scope := owner._scope) is prepared.PreparedScope
             and type(intent := scope.terminal_intent) is prepared.TerminalIntent
@@ -226,6 +230,7 @@ class _PlacedPrepared:
         )
         self.owner, self._scope, self.root = owner, scope, review.root
         self._sibling, self._original_label, self._shell = local, original_label, shell
+        self._bun_cache = bun_cache
         self._peer = self._listener = self._requests = self._terminal = None
         self._source = None
         self._created = self._project = None
@@ -251,15 +256,37 @@ class _PlacedPrepared:
             self._original_label = None
             raise
         _require(
-            self._shell.check_placed(deadline=deadline) is self._shell
+            self._bun_cache.check_placed(self._shell, self._sibling, deadline=deadline)
+            is self._bun_cache
             and socket.if_nameindex() == [(1, "lo")]
         )
+
+    def _native_selection(self, identity, deadline):
+        # The issuer must already enforce the pre-exec environment. This
+        # bounded kernel readback does not retroactively authorize startup.
+        selected = self._shell.shared_executables(deadline=deadline)
+        _require(
+            os.path.samestat(os.fstat(selected.native), os.fstat(self.owner.native))
+        )
+        raw = prepared._read_proc(identity.pid, "environ")
+        _require(raw.endswith(b"\0"))
+        entries = raw[:-1].split(b"\0")
+        for key, value in (
+            (b"BUN_TMPDIR", shell_view._BUN_CACHE_PATH),
+            (b"OPENCODE_PTY_BIN", selected.daemon_path),
+        ):
+            prefix = key + b"="
+            _require(
+                [item for item in entries if item.startswith(prefix)]
+                == [prefix + os.fsencode(value)]
+            )
+        self._bun_cache.check_loaded(identity.pid, self._sibling, deadline=deadline)
 
     def observe_ready(self, password, *, deadline):
         """Adopt an existing direct child; there is no native spawn in this module.
 
-        The Bash closure is not a shared native loader closure. A future issuer
-        must prove one before it can pass the already retained exact child here.
+        A future issuer must prove the initial ELF view, embedded cache and
+        executable startup policy before it can pass the exact child here.
         """
         owner, authority = self.owner, self.owner.authority
         _require(
@@ -297,6 +324,7 @@ class _PlacedPrepared:
         supervisor._child_alive(owner.child, identity.pid, deadline)
         self._placement(identity.pid, *extra, deadline=deadline)
         resident._no_system_config()
+        self._native_selection(identity, deadline)
         _require(type(self._source) is _LivePreparedFiles)
         self._source.check(identity, deadline)
         return identity
@@ -457,6 +485,7 @@ class _PlacedPrepared:
             == {"data": None}
             and self._root_project(deadline=deadline) == self._project
         )
+        self._shell.check_selected_daemon(witness._daemon, deadline=deadline)
         shell_view.check_first_shell(witness._shell, self._shell, deadline=deadline)
         witness._capture_graph(witness._daemon, witness._shell, deadline)
         _require(self._ready(*extras, deadline=deadline) is identity)
@@ -517,6 +546,7 @@ class _PlacedPrepared:
         )
         if kind is wire.TerminalBind:
             captured = self._terminal
+            self._shell.check_selected_daemon(captured._daemon, deadline=deadline)
             self._ready(captured._daemon.pid, captured._shell.pid, deadline=deadline)
         _require(not authority._events(deadline))
         _require(os.write(authority._tx[0], result) == len(result))
