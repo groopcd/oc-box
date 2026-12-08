@@ -368,6 +368,10 @@ class SeedReadback(unittest.TestCase):
 
 class PreparedLifetime(unittest.TestCase):
     def test_only_verified_seed_is_published_and_stage_stays_bound(self):
+        from tools.studio_installed_fixture import (
+            manager_archived_tree_stage as manager,
+        )
+
         for mode in (
             "valid",
             "invalid-seed",
@@ -375,6 +379,9 @@ class PreparedLifetime(unittest.TestCase):
             "firefox-drift",
             "stopped-refusal",
             "stopped-interrupt",
+            "manager-stage",
+            "fail-manager-stage",
+            "manager-owner-changed",
         ):
             with self.subTest(mode=mode), ExitStack() as stack:
                 root = Path(stack.enter_context(TemporaryDirectory()))
@@ -394,6 +401,7 @@ class PreparedLifetime(unittest.TestCase):
                         "podman_executable_sha256": _IMAGE,
                     },
                     args=SimpleNamespace(
+                        batch=root,
                         opencode_v2=root / "native",
                         brave=root / "brave",
                         firefox=root / "firefox",
@@ -513,6 +521,198 @@ class PreparedLifetime(unittest.TestCase):
                         self.assertTrue(json.loads(selected.path.read_bytes())["ready"])
                         self.assertEqual(selected.staged._image, _IMAGE)
                         selected.require_initial(deadline=deadline)
+                        if mode in (
+                            "manager-stage",
+                            "fail-manager-stage",
+                            "manager-owner-changed",
+                        ):
+                            request = Mock(
+                                return_value={
+                                    "directory": str(case / "project"),
+                                    "project": {
+                                        "id": manager.metadata.project_id(
+                                            str(case / "project")
+                                        ),
+                                        "directory": str(case / "project"),
+                                        "canonical": str(case / "project"),
+                                    },
+                                }
+                            )
+
+                            @contextmanager
+                            def synthetic_native(
+                                pinned, directory, environment, exit_info, until
+                            ):
+                                self.assertEqual(directory, str(case / "project"))
+                                self.assertLessEqual(until, deadline)
+                                self.assertEqual(
+                                    environment["OPENCODE_DB"], setup.prepared._DB
+                                )
+                                with self.assertRaises(setup.WorkspaceSetupRefused):
+                                    selected.require_initial(deadline=deadline)
+                                yield request
+                                exit_info.update(code=0, forced=False)
+
+                            def manager_write(*args, archived_inspection, **kwargs):
+                                self.assertIs(args[0], request)
+                                self.assertIs(args[1], selected)
+                                archived_inspection.before_write(
+                                    kwargs["verify_native"]
+                                )
+                                foreign = manager._ArchivedInspection(
+                                    handoff, selected, deadline
+                                )
+                                foreign._lock = archived_inspection._lock
+                                with self.assertRaises(
+                                    manager.seed.SessionTreeUnverified
+                                ):
+                                    manager.seed.prepare_archived_inspection(
+                                        handoff,
+                                        selected,
+                                        foreign,
+                                        deadline=deadline,
+                                    )
+                                with (
+                                    closing(sqlite3.connect(database)) as connection,
+                                    connection,
+                                ):
+                                    connection.execute(
+                                        "INSERT INTO fixture(id) VALUES ('synthetic')"
+                                    )
+                                if mode == "fail-manager-stage":
+                                    raise manager.ArchivedTreeStageUnverified()
+                                archived_inspection.spent = True
+                                return [{"messages": []}, {"messages": []}]
+
+                            def stopped_metadata(_):
+                                with setup.prepared.pin(
+                                    *selected.staged._paths, deadline=deadline
+                                ) as pins:
+                                    return setup.prepared._snapshot_sqlite(
+                                        pins, deadline
+                                    ).digests
+
+                            with (
+                                patch.object(
+                                    handoff.prerequisite, "_host_guard", create=True
+                                ),
+                                patch.object(setup, "admit_manager_seed"),
+                                patch.object(
+                                    manager.seed.tui_operation_io,
+                                    "protect_private_input",
+                                ),
+                                patch.object(
+                                    manager.seed.history_reader,
+                                    "fence_environment",
+                                    side_effect=lambda env, **_: env,
+                                ),
+                                patch.object(
+                                    manager.seed.history_reader, "_check_system_config"
+                                ),
+                                patch.object(
+                                    manager.seed.history_reader,
+                                    "_check_24_host_service",
+                                ),
+                                patch.object(
+                                    manager.seed.native,
+                                    "_pinned_history_source_binary",
+                                    return_value=nullcontext((__file__, Mock())),
+                                ),
+                                patch.object(
+                                    manager.seed.native, "_history_source_24_identity"
+                                ),
+                                patch.object(
+                                    manager.seed,
+                                    "_seed_server",
+                                    side_effect=synthetic_native,
+                                ) as server,
+                                patch.object(
+                                    manager.seed,
+                                    "_seed_tree",
+                                    side_effect=manager_write,
+                                ) as write,
+                                patch.object(manager.seed.session_backups, "_review"),
+                                patch.object(
+                                    manager._ArchivedInspection,
+                                    "verify_stopped_metadata",
+                                    stopped_metadata,
+                                ),
+                            ):
+                                # Merely holding the workspace lock and
+                                # pre-admitting a value-matching stage must
+                                # not open the native entry point.
+                                until = deadline
+                                standalone = manager._ArchivedInspection(
+                                    handoff, selected, until
+                                )
+                                with setup.box.workspace_lock(selected.path):
+                                    standalone.admit()
+                                    with self.assertRaises(
+                                        manager.seed.SessionTreeUnverified
+                                    ):
+                                        manager.seed.prepare_archived_inspection(
+                                            handoff,
+                                            selected,
+                                            standalone,
+                                            deadline=until,
+                                        )
+                                    server.assert_not_called()
+                                    write.assert_not_called()
+
+                                def stage_once():
+                                    return manager.prepare(
+                                        handoff,
+                                        selected,
+                                        approved=True,
+                                        deadline=deadline,
+                                    )
+
+                                if mode == "manager-owner-changed":
+                                    store._inspect.return_value = (
+                                        {"State": {**state, "Status": "running"}},
+                                        mounts,
+                                    )
+                                    with self.assertRaises(
+                                        manager.ArchivedTreeStageUnverified
+                                    ):
+                                        stage_once()
+                                    server.assert_not_called()
+                                    write.assert_not_called()
+                                    store._inspect.return_value = (
+                                        {"State": state},
+                                        mounts,
+                                    )
+                                    selected.require_initial(deadline=deadline)
+                                elif mode == "manager-stage":
+                                    self.assertEqual(stage_once().chat, selected.root)
+                                    selected.require_initial(deadline=deadline)
+                                else:
+                                    with self.assertRaises(
+                                        manager.ArchivedTreeStageUnverified
+                                    ):
+                                        stage_once()
+                                    with self.assertRaises(setup.WorkspaceSetupRefused):
+                                        selected.require_initial(deadline=deadline)
+                                if mode != "manager-owner-changed":
+                                    server.assert_called_once()
+                                    write.assert_called_once()
+                                    with self.assertRaises(
+                                        manager.seed.SessionTreeUnverified
+                                    ):
+                                        manager.seed.prepare(
+                                            handoff,
+                                            selected,
+                                            deadline=deadline,
+                                            send_evidence=(object(),),
+                                        )
+                                    server.assert_called_once()
+                                    write.assert_called_once()
+                                    with self.assertRaises(
+                                        manager.ArchivedTreeStageUnverified
+                                    ):
+                                        stage_once()
+                                    server.assert_called_once()
+                                    write.assert_called_once()
                         with database.open("ab") as stream:
                             stream.write(b"changed")
                         with self.assertRaises(setup.WorkspaceSetupRefused):

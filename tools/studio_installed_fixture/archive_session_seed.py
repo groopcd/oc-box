@@ -98,7 +98,17 @@ def verify_send_messages(chat, root, send_evidence):
         )
 
 
-def _seed_tree(request, original, project, directory, deadline, *, send_evidence=()):
+def _seed_tree(
+    request,
+    original,
+    project,
+    directory,
+    deadline,
+    *,
+    send_evidence=(),
+    archived_inspection=None,
+    verify_native=None,
+):
     def get(method, route, **bounds):
         _require(method == "GET")
         return request(
@@ -127,10 +137,15 @@ def _seed_tree(request, original, project, directory, deadline, *, send_evidence
     _require(set(before) == {original.root})
     chat = native.checked_export(get, original.root)
     verify_send_messages(chat, original.root, send_evidence)
+    if archived_inspection is not None:
+        archived_inspection.verify_chat(chat, project)
+        archived_inspection.verify_remaining_chat(get, inventory, chat, deadline)
     selected = []
     plans = _planned(directory, project)
     for plan in plans:
         wanted = plan["info"]
+        if archived_inspection is not None:
+            archived_inspection.before_write(verify_native)
         reply = request(
             "POST",
             "/api/experimental/session/import",
@@ -177,23 +192,86 @@ def _seed_tree(request, original, project, directory, deadline, *, send_evidence
         == session_backups._json(chat)
     )
     native.history_source_quiet(get, deadline=deadline, exact=True)
+    if archived_inspection is not None:
+        return archived_inspection.archive(
+            request,
+            get,
+            inventory,
+            chat,
+            selected,
+            deadline,
+            verify_native=verify_native,
+        )
     return selected
 
 
 def prepare(handoff, original, *, deadline, send_evidence=()):
     """Use the exact pinned 2.4.1 seed tool before the installed owner starts."""
+    return _prepare(handoff, original, deadline=deadline, send_evidence=send_evidence)
+
+
+def prepare_archived_inspection(handoff, original, stage, *, deadline):
+    """Manager-only opt-in; encrypted workspace archives keep their seed."""
+    _require(stage is not None)
+    return _prepare(handoff, original, deadline=deadline, archived_inspection=stage)
+
+
+@contextmanager
+def _seed_server(pinned, directory, environment, exit_info, deadline):
+    with (
+        _working_project(directory),
+        patch.dict(os.environ, environment, clear=True),
+        native.server(
+            pinned,
+            exact_history_source=True,
+            exit_info=exit_info,
+            startup_deadline=min(deadline, monotonic() + 25),
+        ) as request,
+    ):
+        yield request
+
+
+def _prepare(
+    handoff, original, *, deadline, send_evidence=(), archived_inspection=None
+):
     try:
         tui_operation_io.protect_private_input()
         handoff.prerequisite._host_guard()
-        if send_evidence:
-            original.require_stopped(deadline=deadline)
+        if archived_inspection is not None:
+            # The exact manager stage already admitted the untouched history
+            # under its held lock. Ordinary initial admission is fenced
+            # throughout this potentially mutating attempt.
+            from .manager_archived_tree_stage import _ArchivedInspection
+
+            _require(
+                type(archived_inspection) is _ArchivedInspection
+                and archived_inspection.original is original
+                and archived_inspection.handoff is handoff
+                and archived_inspection.deadline == deadline
+                and not archived_inspection.spent
+            )
+            archived_inspection.require_enrolled()
+            archived_inspection.current()
         else:
-            original.require_initial(deadline=deadline)
+            from .workspace_setup import PreparedSendWorkspace
+
+            if type(original) is PreparedSendWorkspace:
+                original.require_session_backup_seed(
+                    initial=not send_evidence, deadline=deadline
+                )
+            elif send_evidence:
+                original.require_stopped(deadline=deadline)
+            else:
+                original.require_initial(deadline=deadline)
         data = handoff.receipt
         binary, digest = handoff.args.opencode_v2, data["native_sha256"]
         _require(re.fullmatch(r"[a-f0-9]{64}", digest))
         directory, home = original.staged._paths
-        scratch = handoff.args.batch / "session-backup-seed"
+        scratch = handoff.args.batch / (
+            "manager-archived-tree-seed"
+            if archived_inspection is not None
+            else "session-backup-seed"
+        )
         scratch.mkdir(mode=0o700)
         for name in ("config", "cache", "state", "run"):
             (scratch / name).mkdir(mode=0o700)
@@ -221,19 +299,23 @@ def prepare(handoff, original, *, deadline, send_evidence=()):
                 pinned,
                 recheck,
             ),
-            _working_project(directory),
-            patch.dict(os.environ, environment, clear=True),
-            native.server(
+            _seed_server(
                 pinned,
-                exact_history_source=True,
-                exit_info=exit_info,
-                startup_deadline=min(deadline, monotonic() + 25),
+                directory,
+                environment,
+                exit_info,
+                deadline,
             ) as request,
         ):
             executable = native._source_stat_identity(os.stat(pinned))
-            native._history_source_24_identity(
-                request, "2.4.1", pinned, executable, deadline
-            )
+
+            def verify_native():
+                native._history_source_24_identity(
+                    request, "2.4.1", pinned, executable, deadline
+                )
+                recheck()
+
+            verify_native()
             location = request(
                 "GET",
                 "/api/location",
@@ -251,6 +333,10 @@ def prepare(handoff, original, *, deadline, send_evidence=()):
                 == directory
                 and not project.get("subpath")
             )
+            if archived_inspection is not None:
+                from .manager_session_metadata import project_id
+
+                _require(ident == project_id(directory))
             selected = _seed_tree(
                 request,
                 original,
@@ -258,13 +344,15 @@ def prepare(handoff, original, *, deadline, send_evidence=()):
                 directory,
                 deadline,
                 send_evidence=send_evidence,
+                archived_inspection=archived_inspection,
+                verify_native=verify_native,
             )
-            native._history_source_24_identity(
-                request, "2.4.1", pinned, executable, deadline
-            )
-            recheck()
+            verify_native()
         _require(exit_info == {"code": 0, "forced": False})
-        original.require_stopped(deadline=deadline)
+        if archived_inspection is not None:
+            archived_inspection.current()
+        else:
+            original.require_stopped(deadline=deadline)
         payload = {
             "source": {
                 "origin": "workspace",
