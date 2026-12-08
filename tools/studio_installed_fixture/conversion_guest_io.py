@@ -8,7 +8,7 @@ import select
 import signal
 import socket
 import subprocess
-from threading import active_count, get_native_id
+from threading import active_count, current_thread, get_native_id, main_thread
 from time import monotonic_ns
 
 from oc_box import studio_approval as protocol
@@ -28,38 +28,107 @@ def join_network(fd):
 
 
 @contextmanager
-def child(function, *, keep=()):
+def fork_gate(deadline):
+    """Keep the direct child idle until the parent holds its exact pidfd."""
+    with ExitStack() as files:
+        read, write = os.pipe2(os.O_CLOEXEC)
+        incoming = files.enter_context(os.fdopen(read, "rb", buffering=0))
+        outgoing = files.enter_context(os.fdopen(write, "wb", buffering=0))
+
+        def child_ready():
+            outgoing.close()
+            protocol.require(
+                select.select([incoming], [], [], protocol.Wire.remaining(deadline))[0]
+                == [incoming]
+                and incoming.read(1) == b"G"
+            )
+            incoming.close()
+
+        def parent_ready(pid, *, admit=True):
+            with outgoing:
+                incoming.close()
+                fd = os.pidfd_open(pid)
+                try:
+                    if admit:
+                        protocol.Wire.remaining(deadline)
+                        protocol.require(outgoing.write(b"G") == 1)
+                except BaseException:
+                    os.close(fd)
+                    raise
+            return fd
+
+        yield child_ready, parent_ready
+
+
+def reap_unreleased(pid):
+    """Bounded direct-child wait after the gate closes; no signal or lookup."""
+    deadline = monotonic_ns() + 3 * protocol.SECOND
+    while monotonic_ns() < deadline:
+        found, status = os.waitpid(pid, os.WNOHANG)
+        if found == pid:
+            return os.waitstatus_to_exitcode(status)
+        select.select([], [], [], min(0.01, protocol.Wire.remaining(deadline)))
+    raise protocol.Unverified()
+
+
+@contextmanager
+def child(function, *, keep=(), deadline_ns):
     """Run a fixed direct child with no inherited sockets except named FD custody."""
-    protocol.require(active_count() == 1 and get_native_id() == os.getpid())
+    protocol.require(
+        active_count() == 1
+        and current_thread() is main_thread()
+        and get_native_id() == os.getpid()
+    )
+    protocol.Wire.remaining(deadline_ns)
     parent = os.getpid()
     # Snapshot before fork so the child does not accidentally retain the
     # supervisor's endpoint, packet monitor or other namespace descriptors.
-    entries = os.listdir("/proc/thread-self/fd")
-    protocol.require(len(entries) <= 256 and all(item.isdecimal() for item in entries))
-    retained = {fd for fd in keep if fd is not None}
-    pid = os.fork()
-    if pid == 0:
+    fd = None
+    with fork_gate(deadline_ns) as (child_ready, parent_ready):
+        entries = os.listdir("/proc/thread-self/fd")
+        protocol.require(
+            len(entries) <= 256 and all(item.isdecimal() for item in entries)
+        )
+        retained = {fd for fd in keep if fd is not None}
+        interrupted = False
+
+        def interrupt(*_):
+            nonlocal interrupted
+            interrupted = True
+
+        previous = signal.signal(signal.SIGINT, interrupt)
         try:
-            if _LIBC.prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
-                os._exit(1)
-            for fd in map(int, entries):
-                if fd not in retained:
-                    with suppress(OSError):
-                        os.close(fd)
-            function()
-        except BaseException:
-            os._exit(1)
-        os._exit(0)
-    try:
-        fd = os.pidfd_open(pid)
-    except OSError:
-        # A still-unreaped direct child cannot have a reused PID.
-        with suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-        raise
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    signal.signal(signal.SIGINT, previous)
+                    if (
+                        _LIBC.prctl(1, signal.SIGKILL, 0, 0, 0)
+                        or os.getppid() != parent
+                    ):
+                        os._exit(1)
+                    child_ready()
+                    for fd in map(int, entries):
+                        if fd not in retained:
+                            with suppress(OSError):
+                                os.close(fd)
+                    function()
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            try:
+                fd = parent_ready(pid, admit=not interrupted)
+            except (OSError, ValueError):
+                reap_unreleased(pid)
+                raise protocol.Unverified() from None
+        finally:
+            if fd is None:
+                signal.signal(signal.SIGINT, previous)
     task = egress.HeldProcess(pid, fd)
     try:
+        signal.signal(signal.SIGINT, previous)
+        if interrupted:
+            raise KeyboardInterrupt
         yield task
     finally:
         try:

@@ -700,7 +700,9 @@ def run(
                 finally:
                     registry._DEPLOYMENT.reset(admission)
 
-        with guest.child(deploy, keep=(*resources, *bridge.child_fds())) as task:
+        with guest.child(
+            deploy, keep=(*resources, *bridge.child_fds()), deadline_ns=deadline_ns
+        ) as task:
             result = bridge.dispatch(task, dispatch)
             return _complete(
                 task,

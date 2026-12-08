@@ -40,3 +40,7 @@ There is no CLI, mutable-file or local self-signing fallback. The existing
 registry guardian still limits the one attempt to its approved DNS and
 registry HTTPS pass. No live deployment, signed artifact, or egress acceptance
 is established by the offline validation tests.
+
+Before a live attempt, the shared ordered runner must also pass the remaining
+approval cutoff into its Git subprocesses and artifact hash loops. Rejecting
+late results alone does not bound the time spent obtaining them.

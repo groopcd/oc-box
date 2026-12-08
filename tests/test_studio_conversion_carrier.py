@@ -380,6 +380,59 @@ class CarrierTests(TestCase):
             worker.close()
         self.assertEqual(worker.process.returncode, -signal.SIGKILL)
 
+    def test_pidfd_open_failure_never_releases_or_signals_the_forked_child(self):
+        with TemporaryDirectory() as directory:
+            batch = Path(directory)
+            marker = batch / "placement-ran"
+            worker = carrier._Worker(
+                SimpleNamespace(
+                    carrier=os.getpid(),
+                    plan=SimpleNamespace(batch=batch, environment={}),
+                ),
+                None,
+                (),
+                lambda: None,
+            )
+            deadline = monotonic_ns() + 2 * protocol.SECOND
+            with (
+                patch.object(os, "pidfd_open", side_effect=OSError) as pidfd,
+                patch.object(os, "kill") as numeric_signal,
+                patch.object(carrier.signal, "pidfd_send_signal") as exact_signal,
+            ):
+                with self.assertRaises(protocol.Unverified):
+                    worker._fork_worker(
+                        ("/usr/bin/true",), marker.touch, (), (), deadline
+                    )
+                worker.close()
+            pidfd.assert_called_once_with(worker.process.pid)
+            numeric_signal.assert_not_called()
+            exact_signal.assert_not_called()
+            self.assertFalse(marker.exists())
+            self.assertEqual(worker.process.returncode, 1)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(worker.process.pid, os.WNOHANG)
+
+    def test_guardian_helper_never_runs_when_the_pidfd_cannot_be_opened(self):
+        with TemporaryDirectory() as directory:
+            marker = Path(directory) / "guardian-ran"
+            with (
+                patch.object(os, "pidfd_open", side_effect=OSError) as pidfd,
+                patch.object(os, "kill") as numeric_signal,
+                patch.object(carrier.signal, "pidfd_send_signal") as exact_signal,
+                self.assertRaises(protocol.Unverified),
+                carrier.guest.child(
+                    marker.touch, deadline_ns=monotonic_ns() + 2 * protocol.SECOND
+                ),
+            ):
+                self.fail("guardian entered without pidfd custody")
+            child = pidfd.call_args.args[0]
+            pidfd.assert_called_once()
+            numeric_signal.assert_not_called()
+            exact_signal.assert_not_called()
+            self.assertFalse(marker.exists())
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child, os.WNOHANG)
+
     def test_exact_ancestry_and_role_commands_are_checked_from_live_processes(self):
         with TemporaryDirectory() as directory, ExitStack() as files:
             batch = Path(directory)
