@@ -1,6 +1,7 @@
 """Providerless exec admission for an already registered Studio relay."""
 
 import base64
+from contextlib import ExitStack
 import math
 import os
 from pathlib import Path
@@ -247,8 +248,8 @@ class _DuplexProcess:
 
     def _spawn_socket_worker(self, channel, *, deadline, current):
         until = min(deadline, monotonic() + web_studio_guest_terminal_loan._WINDOW)
-        stream = channel.take(deadline=until)
-        with stream:
+        with ExitStack() as held:
+            stream = channel.take(deadline=until, into=held)
             fd, port = stream.fileno(), channel._port
             if (
                 not current(deadline)
