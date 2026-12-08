@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -63,6 +64,56 @@ _PROGRAM = b"".join(
 
 
 class RuntimeEvidenceTests(unittest.TestCase):
+    def test_sigint_after_recvmsg_closes_every_received_descriptor_first(self):
+        with ExitStack() as held:
+            tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            held.enter_context(tx)
+            held.enter_context(rx)
+            rx.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            rx.setsockopt(socket.SOL_SOCKET, loader._SO_PASSPIDFD, 1)
+            watch = os.pidfd_open(os.getpid())
+            held.callback(os.close, watch)
+            frame = bytes(loader._INSTALL_FRAME.size)
+            rights = (socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("=i", watch))
+            self.assertEqual(tx.sendmsg([frame], [rights]), len(frame))
+            received_fds = []
+
+            class InterruptOnReceive:
+                fileno = staticmethod(rx.fileno)
+
+                def recvmsg(self, *args):
+                    packet = rx.recvmsg(*args)
+                    for level, kind, data in packet[1]:
+                        if level == socket.SOL_SOCKET and kind in (
+                            loader._SCM_PIDFD,
+                            socket.SCM_RIGHTS,
+                        ):
+                            received_fds.extend(
+                                fd for (fd,) in struct.iter_unpack("=i", data)
+                            )
+                    signal.raise_signal(signal.SIGINT)
+                    return packet
+
+            sender = loader._CREDENTIALS.pack(os.getpid(), os.getuid(), os.getgid())
+            previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    loader._receive_install_frame(
+                        InterruptOnReceive(),
+                        frame,
+                        watch,
+                        loader._pidfd_stamp(watch),
+                        sender,
+                        monotonic() + 3,
+                    )
+            finally:
+                signal.signal(signal.SIGINT, previous)
+            self.assertEqual(len(received_fds), 2)
+            for fd in received_fds:
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+
     def test_measurement_is_typed_and_refuses_privileged_or_unverified_inputs(self):
         loader._validate_measurement(_MEASURED)
         for name, value in (
@@ -725,6 +776,46 @@ def _probe_selection(mode):
         ):
             if mode == "acknowledge":
                 assert scope.confirm_installation(deadline=monotonic() + 5) is None
+            elif mode == "interrupted-reply":
+                wire = selection._issuer_wire
+                confirmed = selection._frame(loader._CONFIRMED, pid, start)
+
+                def interrupt_after_enqueue(frame, flags):
+                    sent = wire.send(frame, flags)
+                    if frame == confirmed:
+                        raise KeyboardInterrupt
+                    return sent
+
+                with (
+                    patch.object(
+                        selection,
+                        "_issuer_wire",
+                        SimpleNamespace(
+                            fileno=wire.fileno,
+                            recvmsg=wire.recvmsg,
+                            send=interrupt_after_enqueue,
+                            shutdown=wire.shutdown,
+                            close=wire.close,
+                        ),
+                    ),
+                    assertions.assertRaises(KeyboardInterrupt),
+                ):
+                    scope.confirm_installation(deadline=monotonic() + 5)
+                assert (
+                    os.pread(selection._record, 1, loader._CHILD_RECORD.size)
+                    == loader._WITHDRAWN
+                )
+            elif mode == "uncommitted-reply":
+                with patch.object(
+                    selection,
+                    "finish_confirmation",
+                    lambda *, deadline: selection._issuer_wire.close(),
+                ):
+                    scope.confirm_installation(deadline=monotonic() + 5)
+                assert (
+                    os.pread(selection._record, 1, loader._CHILD_RECORD.size)
+                    == loader._PUBLISHED
+                )
             else:
                 with assertions.assertRaises(_ERROR):
                     scope.confirm_installation(deadline=monotonic() + 5)
@@ -777,6 +868,12 @@ class ContainedOCIProcessTests(unittest.TestCase):
 
     def test_only_preselected_child_can_install_and_acknowledge_once(self):
         self.assertEqual(self._probe("selection", "acknowledge"), "confirmed")
+
+    def test_interrupted_reply_cannot_be_confirmed_by_queued_oci2_and_close(self):
+        self.assertEqual(self._probe("selection", "interrupted-reply"), "refused")
+
+    def test_queued_reply_and_eof_do_not_substitute_for_issuer_commit(self):
+        self.assertEqual(self._probe("selection", "uncommitted-reply"), "refused")
 
     def test_issuer_requires_correlated_ack_and_independent_filter_readback(self):
         for mode in (
