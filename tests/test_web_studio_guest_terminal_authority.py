@@ -392,8 +392,10 @@ class TerminalAuthorityTests(unittest.TestCase):
 
             check(new)
             self.assertEqual(same.call_count, 4)
+            check(new.replace(b"30 8 0:7", b"30 30 0:7"))
             for candidate in (
                 new + b"36 30 0:9 / /alias rw,nosuid - tmpfs tmpfs rw\n",
+                new.replace(b"30 8 0:7", b"30 34 0:7"),
                 new.replace(b"35 31", b"35 30"),
                 new.replace(b"32 31", b"32 21"),
                 new.replace(b"/null /proc/kcore", b"/other /proc/kcore"),

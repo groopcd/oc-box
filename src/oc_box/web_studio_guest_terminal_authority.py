@@ -646,7 +646,10 @@ def _unchanged_mount_view(original_root, placed_root, original, placed, deadline
         old_id, old_parent, old_row = linux._exact_mount(original, path)
         new_id, new_parent, new_row = linux._exact_mount(placed, path)
         if path == b"/":
-            _require(old_parent not in old_paths and new_parent not in new_paths)
+            _require(
+                (old_parent == old_id or old_parent not in old_paths)
+                and (new_parent == new_id or new_parent not in new_paths)
+            )
         else:
             _require(
                 old_parent in old_paths
@@ -773,6 +776,7 @@ class _SiblingPlacement:
         _require_cgroup_members(engine._cgroup, (engine._init._pid, self._pid))
         self._child_current()
         engine.check(deadline=deadline)
+        _require(_mount_table(self._task) == candidate)
         _require_cgroup_members(engine._cgroup, (engine._init._pid, self._pid))
         self._child_current()
         return child, placed, new_proc, original, candidate
