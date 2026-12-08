@@ -22,9 +22,14 @@ descriptors:
   configure the interfaces, routes or forwarding.
 - A root-owned, fully sealed memfd reopened read-only for the prebuilt warm
   SDK tar. Its bytes and the candidate's SDK policy must match the approved
-  record. The existing offline preparation still verifies the actual package
-  lockfiles and installed package versions before accepting cache reuse. The
-  warm archive never substitutes for the isolated registry preflight.
+  record. The embedding can call `conversion_deployment_inputs.warm_sdk`
+  before starting a guest. The ordered runner repeats this check before the
+  first case. It reads both npm lock inventories and the archived package
+  manifests, and accepts only a single uncompressed tar with regular files and
+  directories under the inventoried package locations. It does not extract
+  files. The private install still checks the resulting inventory before
+  accepting cache reuse. The warm archive never substitutes for the isolated
+  registry preflight.
 
 The remaining record fields are:
 

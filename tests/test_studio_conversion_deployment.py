@@ -3,12 +3,14 @@
 from contextlib import ExitStack
 import fcntl
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic_ns
 from types import SimpleNamespace
@@ -35,12 +37,49 @@ class DeploymentTests(TestCase):
         if os.getuid() != 0:
             self.skipTest("root-owned synthetic descriptors")
         with ExitStack() as files:
+            package = "node_modules/@opencode/plugin"
+            installed = {
+                package: {
+                    "version": "2.4.1",
+                    "resolved": "https://registry.npmjs.org/@opencode/plugin/-/plugin-2.4.1.tgz",
+                    "integrity": "sha512-" + "A" * 86 + "==",
+                }
+            }
+            payload = io.BytesIO()
+            with tarfile.open(
+                fileobj=payload, mode="w", format=tarfile.USTAR_FORMAT
+            ) as tar:
+                for name, content in (
+                    (
+                        "package-lock.json",
+                        {
+                            "lockfileVersion": 3,
+                            "packages": {
+                                "": {"dependencies": {"@opencode/plugin": "2.4.1"}},
+                                **installed,
+                            },
+                        },
+                    ),
+                    (
+                        "node_modules/.package-lock.json",
+                        {"lockfileVersion": 3, "packages": installed},
+                    ),
+                    (
+                        package + "/package.json",
+                        {"name": "@opencode/plugin", "version": "2.4.1"},
+                    ),
+                ):
+                    raw = json.dumps(content).encode()
+                    member = tarfile.TarInfo(name)
+                    member.size = len(raw)
+                    tar.addfile(member, io.BytesIO(raw))
+            archive_bytes = payload.getvalue()
             archive = os.memfd_create(
                 "test-approval-sdk", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
             )
             files.callback(os.close, archive)
             os.fchmod(archive, 0o400)
-            os.write(archive, b"synthetic archive bytes")
+            os.write(archive, archive_bytes)
             fcntl.fcntl(
                 archive,
                 fcntl.F_ADD_SEALS,
@@ -80,7 +119,7 @@ class DeploymentTests(TestCase):
                     nft="c" * 64,
                     catatonit="d" * 64,
                     preflight_python="e" * 64,
-                    warm_sdk=sha256(b"synthetic archive bytes").hexdigest(),
+                    warm_sdk=sha256(archive_bytes).hexdigest(),
                 ),
                 "sdk_policy_sha256": provision.sdk_policy_sha256(),
                 "artifacts": {
@@ -101,6 +140,7 @@ class DeploymentTests(TestCase):
                 "stage-reference",
                 "namespace-alias",
                 "unsealed-sdk",
+                "concatenated-sdk",
             ):
                 with self.subTest(mutation=mutation):
                     record = {**wanted, "sha256": dict(wanted["sha256"])}
@@ -122,6 +162,32 @@ class DeploymentTests(TestCase):
                             **wanted["artifacts"],
                             "stage_reference": "node:latest",
                         }
+                    candidate_fds = tuple(namespaces)
+                    if mutation == "namespace-alias":
+                        alias = os.dup(namespaces[-2])
+                        files.callback(os.close, alias)
+                        candidate_fds = (*namespaces[:-1], alias)
+                    candidate_sdk = archive_fd
+                    if mutation in ("unsealed-sdk", "concatenated-sdk"):
+                        alternate = os.memfd_create(
+                            "test-sdk-substitute", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+                        )
+                        files.callback(os.close, alternate)
+                        os.fchmod(alternate, 0o400)
+                        replacement = archive_bytes
+                        if mutation == "concatenated-sdk":
+                            replacement = archive_bytes + archive_bytes
+                            record["sha256"]["warm_sdk"] = sha256(
+                                replacement
+                            ).hexdigest()
+                        os.write(alternate, replacement)
+                        if mutation == "concatenated-sdk":
+                            fcntl.fcntl(
+                                alternate, fcntl.F_ADD_SEALS, inputs.placement._SEALS
+                            )
+                        candidate_sdk = files.enter_context(
+                            open(f"/proc/self/fd/{alternate}", "rb")
+                        ).fileno()
                     descriptor = os.memfd_create(
                         "test-approval-seal", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
                     )
@@ -129,35 +195,12 @@ class DeploymentTests(TestCase):
                     os.fchmod(descriptor, 0o400)
                     raw = json.dumps(record).encode()
                     os.write(descriptor, raw)
-                    fcntl.fcntl(
-                        descriptor,
-                        fcntl.F_ADD_SEALS,
-                        fcntl.F_SEAL_SEAL
-                        | fcntl.F_SEAL_SHRINK
-                        | fcntl.F_SEAL_GROW
-                        | fcntl.F_SEAL_WRITE,
-                    )
+                    fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS, inputs.placement._SEALS)
                     expected = (
                         "0" * 64
                         if mutation == "expected-digest"
                         else sha256(raw).hexdigest()
                     )
-                    candidate_fds = tuple(namespaces)
-                    if mutation == "namespace-alias":
-                        alias = os.dup(namespaces[-2])
-                        files.callback(os.close, alias)
-                        candidate_fds = (*namespaces[:-1], alias)
-                    candidate_sdk = archive_fd
-                    if mutation == "unsealed-sdk":
-                        unsealed = os.memfd_create(
-                            "unsealed-sdk", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
-                        )
-                        files.callback(os.close, unsealed)
-                        os.fchmod(unsealed, 0o400)
-                        os.write(unsealed, b"synthetic archive bytes")
-                        candidate_sdk = files.enter_context(
-                            open(f"/proc/self/fd/{unsealed}", "rb")
-                        ).fileno()
                     with (
                         patch.object(deployment.registry, "_require_guest_root"),
                         patch.object(protocol, "boot_identity", return_value=boot),

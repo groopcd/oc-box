@@ -149,15 +149,36 @@ class ApprovalCaseTests(TestCase):
                     inventory = {
                         "lockfileVersion": 3,
                         "packages": {
-                            sdk_location: {"version": version},
-                            package: {"version": locked},
+                            sdk_location: {
+                                "version": version,
+                                "resolved": f"https://registry.npmjs.org/@opencode/plugin/-/plugin-{version}.tgz",
+                                "integrity": "sha512-" + "A" * 86 + "==",
+                            },
+                            package: {
+                                "version": locked,
+                                "resolved": f"https://registry.npmjs.org/{name}/-/{name}-{locked}.tgz",
+                                "integrity": "sha512-" + "A" * 86 + "==",
+                            },
                         },
                     }
                     files = {
-                        "package-lock.json": inventory,
+                        "package-lock.json": {
+                            **inventory,
+                            "packages": {
+                                "": {
+                                    "dependencies": {
+                                        sync_config.V2_PLUGIN_PACKAGE: version
+                                    }
+                                },
+                                **inventory["packages"],
+                            },
+                        },
                         "node_modules/.package-lock.json": inventory,
-                        f"{sdk_location}/package.json": {"version": version},
-                        f"{package}/package.json": {"version": actual},
+                        f"{sdk_location}/package.json": {
+                            "name": sync_config.V2_PLUGIN_PACKAGE,
+                            "version": version,
+                        },
+                        f"{package}/package.json": {"name": name, "version": actual},
                     }
                     archive = config.parent / "sdk.tar"
                     with tarfile.open(archive, "w") as output:

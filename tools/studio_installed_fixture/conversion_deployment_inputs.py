@@ -202,10 +202,11 @@ def retain(files, record_fd, namespace_fds, sdk_fd):
 
 
 def warm_sdk(archive, expected, policy, deadline_ns):
-    """Check the signed cache seal and policy without extracting or executing it."""
+    """Check the signed cache, policy and inventory without installing it."""
     info = os.fstat(archive)
     _require(
-        stat.S_ISREG(info.st_mode)
+        type(deadline_ns) is int
+        and stat.S_ISREG(info.st_mode)
         and info.st_uid == 0
         and not info.st_mode & 0o7022
         and fcntl.fcntl(archive, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
@@ -214,9 +215,8 @@ def warm_sdk(archive, expected, policy, deadline_ns):
         and policy == provision.sdk_policy_sha256()
     )
     protocol.Wire.remaining(deadline_ns)
-    _require(
-        provision._digest(archive, 256 * 1024**2, deadline_ns / protocol.SECOND)
-        == expected
-        and protocol.file_stamp(os.fstat(archive)) == protocol.file_stamp(info)
+    provision.validate_sdk_archive(
+        provision.WarmSDK(archive, expected), deadline_ns / protocol.SECOND
     )
+    _require(protocol.file_stamp(os.fstat(archive)) == protocol.file_stamp(info))
     protocol.Wire.remaining(deadline_ns)

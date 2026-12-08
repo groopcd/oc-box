@@ -3,9 +3,12 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
+import shutil
 import socket
 import stat
 import sys
@@ -13,6 +16,7 @@ import tarfile
 from threading import current_thread, main_thread
 from time import monotonic
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from oc_box import (
     entrypoint_migration as migration,
@@ -478,6 +482,22 @@ class WarmSDK:
     digest: str
 
 
+_SDK_LOCK = "package-lock.json"
+_SDK_INSTALLED_LOCK = "node_modules/.package-lock.json"
+_SDK_ARCHIVE_MAX = 256 * 1024**2
+_SDK_CONTENT_MAX = 192 * 1024**2
+_SDK_MEMBERS_MAX = 32768
+_SDK_PATH_MAX = 2048
+_SDK_PACKAGE_MAX = 256 * 1024
+_SDK_LOCK_MAX = 2 * 1024**2
+_SDK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_SDK_PACKAGE_NAME = re.compile(
+    r"(?:@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*"
+)
+_SDK_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
+_SDK_INTEGRITY = re.compile(r"sha512-[A-Za-z0-9+/]{86}==")
+
+
 def sdk_policy_sha256():
     """Identity of the exact candidate SDK security policy used by this case."""
     overrides = sync_config.sdk_security_overrides(workspace_setup._VERSION)
@@ -536,52 +556,265 @@ def _offline_runtime_baseline(
     _require(sync_config.sync_config(home, payload, donor._VERSION))
 
 
-def _install_sdk(config, sdk, deadline):
-    """Copy only regular relative members of the signed SDK tree."""
+class _SDKReader(io.RawIOBase):
+    """Read the pinned tar without changing the supplier's descriptor offset."""
+
+    def __init__(self, fd, deadline):
+        self.fd, self.deadline, self.offset = fd, deadline, 0
+        self.size = os.fstat(fd).st_size
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.offset
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_CUR:
+            offset += self.offset
+        elif whence == os.SEEK_END:
+            offset += self.size
+        _require(offset >= 0)
+        self.offset = offset
+        return offset
+
+    def readinto(self, buffer):
+        _require(monotonic() < self.deadline)
+        raw = os.pread(self.fd, len(buffer), self.offset)
+        _require(monotonic() < self.deadline)
+        buffer[: len(raw)] = raw
+        self.offset += len(raw)
+        return len(raw)
+
+
+class _SDKTarMember(tarfile.TarInfo):
+    def _proc_member(self, archive):
+        # Reject extension records before tarfile could read an attacker-sized
+        # PAX or GNU metadata body, resolve a link, or apply sparse headers.
+        _require(self.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE))
+        return super()._proc_member(archive)
+
+
+@contextmanager
+def _sdk_archive(sdk, deadline):
     _require(type(sdk) is WarmSDK and owner._ID.fullmatch(sdk.digest))
     info = os.fstat(sdk.fd)
     _require(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022)
     stamp = studio_approval.file_stamp(info)
-    _require(_digest(sdk.fd, 256 * 1024**2, deadline) == sdk.digest)
-    budget, seen = 192 * 1024**2, set()
-    with os.fdopen(os.dup(sdk.fd), "rb") as stream:
-        stream.seek(0)
-        with tarfile.open(fileobj=stream, mode="r:") as archive:
-            for member in archive:
-                parts = member.name.split("/")
-                _require(
-                    monotonic() < deadline
-                    and len(seen) < 32768
-                    and member.name not in seen
-                    and all(part not in ("", ".", "..") for part in parts)
-                    and not member.pax_headers
-                    and not member.issparse()
-                    and (
-                        parts[0] == "node_modules" or member.name == "package-lock.json"
-                    )
-                    and len(member.name) < 2048
-                )
-                seen.add(member.name)
-                path = config.joinpath(*parts)
-                if member.isdir() and parts[0] == "node_modules":
-                    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    continue
-                _require(member.isfile() and 0 <= member.size <= budget)
-                budget -= member.size
-                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with (
-                    archive.extractfile(member) as source,
-                    path.open("xb") as destination,
-                ):
-                    remaining = member.size
-                    while remaining:
-                        _require(monotonic() < deadline)
-                        chunk = source.read(min(1024**2, remaining))
-                        _require(chunk)
-                        destination.write(chunk)
-                        remaining -= len(chunk)
-                path.chmod(0o700 if member.mode & 0o111 else 0o600)
+    _require(_digest(sdk.fd, _SDK_ARCHIVE_MAX, deadline) == sdk.digest)
+    try:
+        with (
+            io.BufferedReader(_SDKReader(sdk.fd, deadline)) as stream,
+            tarfile.open(fileobj=stream, mode="r:", tarinfo=_SDKTarMember) as archive,
+        ):
+            members = _sdk_archive_members(archive, stream, info.st_size)
+            _check_sdk_inventory(archive, members)
+            yield archive, members
+    except (OSError, tarfile.TarError, ValueError, RecursionError):
+        raise ProvisionRefused() from None
     _require(
-        studio_approval.file_stamp(os.fstat(sdk.fd)) == stamp
-        and sync_config.sdk_modules_match(config, workspace_setup._VERSION)
+        monotonic() < deadline and studio_approval.file_stamp(os.fstat(sdk.fd)) == stamp
     )
+
+
+def _sdk_archive_members(archive, stream, size):
+    remaining = _SDK_CONTENT_MAX
+    members = {}
+    directories = set()
+    for member in archive:
+        name = member.name
+        parts = name.split("/")
+        _require(
+            len(members) < _SDK_MEMBERS_MAX
+            and name not in members
+            and 0 < len(name) < _SDK_PATH_MAX
+            and all(32 < ord(char) < 127 and char != "\\" for char in name)
+            and all(part not in ("", ".", "..") for part in parts)
+            and not member.mode & 0o7000
+            and (parts[0] == "node_modules" or name == _SDK_LOCK)
+        )
+        parent = name.rpartition("/")[0]
+        while parent and parent not in directories:
+            _require(
+                len(directories) < _SDK_MEMBERS_MAX
+                and (parent not in members or members[parent].isdir())
+            )
+            directories.add(parent)
+            parent = parent.rpartition("/")[0]
+        _require(parent not in members or members[parent].isdir())
+        if member.isdir():
+            _require(parts[0] == "node_modules" and member.size == 0)
+        else:
+            _require(0 <= member.size <= remaining and name not in directories)
+            remaining -= member.size
+        members[name] = member
+    # tarfile stops at the first zero block (or an invalid subsequent header).
+    # Read the remainder explicitly so an appended archive or junk cannot hide.
+    _require(
+        size % tarfile.BLOCKSIZE == 0 and size - archive.offset >= 2 * tarfile.BLOCKSIZE
+    )
+    stream.seek(archive.offset)
+    while chunk := stream.read(1024**2):
+        _require(not any(chunk))
+    return members
+
+
+@dataclass(frozen=True, slots=True)
+class _SDKInventoryFile:
+    """The read_text interface used by the candidate's SDK lock verifier."""
+
+    archive: tarfile.TarFile
+    member: tarfile.TarInfo
+
+    def read_text(self):
+        with self.archive.extractfile(self.member) as source:
+            raw = source.read(self.member.size + 1)
+            _require(len(raw) == self.member.size)
+            return raw.decode("utf-8")
+
+
+def _sdk_metadata(archive, members, name, maximum):
+    member = members.get(name)
+    _require(member is not None and member.isfile() and 0 < member.size <= maximum)
+    return _SDKInventoryFile(archive, member)
+
+
+def _sdk_lock(archive, members, name):
+    lock = _sdk_metadata(archive, members, name, _SDK_LOCK_MAX)
+    # Reject duplicate keys and non-finite constants before the candidate's
+    # path-based parser applies its own version and security-range policy.
+    workspace_podman._json(lock.read_text())
+    packages = sync_config.sdk_lock_packages(lock, workspace_setup._VERSION)
+    _require(packages is not None and len(packages) <= _SDK_MEMBERS_MAX)
+    _require(
+        packages[f"node_modules/{sync_config.V2_PLUGIN_PACKAGE}"].get(
+            "name", sync_config.V2_PLUGIN_PACKAGE
+        )
+        == sync_config.V2_PLUGIN_PACKAGE
+    )
+    for location, package in packages.items():
+        if not location and name == _SDK_LOCK:
+            _require(
+                package.get("dependencies")
+                == {sync_config.V2_PLUGIN_PACKAGE: workspace_setup._VERSION}
+                and not any(
+                    package.get(key)
+                    for key in (
+                        "devDependencies",
+                        "optionalDependencies",
+                        "peerDependencies",
+                        "workspaces",
+                    )
+                )
+            )
+            continue
+        parts = location.split("/")
+        _require(0 < len(location) < _SDK_PATH_MAX)
+        index = 0
+        while index < len(parts):
+            _require(parts[index] == "node_modules" and index + 1 < len(parts))
+            component = parts[index + 1]
+            index += 2
+            if component.startswith("@"):
+                _require(_SDK_NAME.fullmatch(component[1:]) and index < len(parts))
+                component = parts[index]
+                index += 1
+            _require(_SDK_NAME.fullmatch(component) and component != "node_modules")
+        _require(
+            type(package.get("version")) is str
+            and _SDK_VERSION.fullmatch(package["version"])
+            and not package.get("link")
+        )
+        origin, integrity = package.get("resolved"), package.get("integrity")
+        _require(
+            type(origin) is str
+            and type(integrity) is str
+            and _SDK_INTEGRITY.fullmatch(integrity)
+        )
+        url = urlsplit(origin)
+        _require(
+            url.scheme == "https"
+            and url.netloc == "registry.npmjs.org"
+            and url.path.startswith("/")
+            and url.path.endswith(".tgz")
+            and not url.query
+            and not url.fragment
+        )
+    _require(name != _SDK_LOCK or "" in packages)
+    return packages
+
+
+def _check_sdk_inventory(archive, members):
+    locked = _sdk_lock(archive, members, _SDK_LOCK)
+    installed = _sdk_lock(archive, members, _SDK_INSTALLED_LOCK)
+    package_directories = set()
+    for location, entry in installed.items():
+        _require(
+            location in locked
+            and all(
+                locked[location].get(field) == entry.get(field)
+                for field in ("version", "resolved", "integrity")
+            )
+        )
+        name = location + "/package.json"
+        package = workspace_podman._json(
+            _sdk_metadata(archive, members, name, _SDK_PACKAGE_MAX).read_text()
+        )
+        expected_name = locked[location].get(
+            "name", location.rsplit("node_modules/", 1)[-1]
+        )
+        _require(
+            type(package) is dict
+            and package.get("version") == entry["version"]
+            and type(expected_name) is str
+            and _SDK_PACKAGE_NAME.fullmatch(expected_name)
+            and package.get("name") == expected_name
+            and entry.get("name", expected_name) == expected_name
+        )
+        for parent in PurePosixPath(location).parents:
+            package_directories.add(parent.as_posix())
+            _require(len(package_directories) <= _SDK_MEMBERS_MAX)
+    for location, entry in locked.items():
+        if location and location not in installed:
+            _require(entry.get("optional") is True)
+    for name in members:
+        if name in (_SDK_LOCK, _SDK_INSTALLED_LOCK):
+            continue
+        if members[name].isdir() and (name in package_directories or name in installed):
+            continue
+        parts = name.split("/")
+        # Everything below node_modules must belong to an inventoried package;
+        # for nested dependencies use the innermost node_modules directory.
+        package = len(parts) - parts[::-1].index("node_modules")
+        _require(
+            package < len(parts)
+            and "/".join(
+                parts[: package + (2 if parts[package].startswith("@") else 1)]
+            )
+            in installed
+        )
+
+
+def validate_sdk_archive(sdk, deadline):
+    """Validate a pinned archive in memory, without materializing an SDK."""
+    with _sdk_archive(sdk, deadline):
+        pass
+
+
+def _install_sdk(config, sdk, deadline):
+    """Copy only the same validated relative members into the private tree."""
+    with _sdk_archive(sdk, deadline) as (archive, members):
+        for name, member in members.items():
+            path = config.joinpath(*name.split("/"))
+            if member.isdir():
+                path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                continue
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with archive.extractfile(member) as source, path.open("xb") as destination:
+                shutil.copyfileobj(source, destination, length=1024**2)
+                _require(destination.tell() == member.size and monotonic() < deadline)
+            path.chmod(0o700 if member.mode & 0o111 else 0o600)
+    _require(sync_config.sdk_modules_match(config, workspace_setup._VERSION))
