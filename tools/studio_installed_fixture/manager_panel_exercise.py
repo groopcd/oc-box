@@ -14,6 +14,7 @@ from oc_box.web_manager_terminal_view import valid_viewport_size
 
 from . import foreground_clicks, stock_terminal_window as terminal, stock_window as ax
 from . import terminal_attach_button
+from . import manager_storage_refresh
 from .manager_panel_navigation import Panel
 from .send_coordination import HeldSendChild
 from .x11_delivery import Target
@@ -46,9 +47,10 @@ def _require(ok):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ManagerPanelPlan:
-    """The four reviewed Xorg root points, in the order in `_ORDER`."""
+    """Four reviewed navigation points and an optional Storage inventory point."""
 
     points: tuple[tuple[int, int], ...]
+    storage_refresh_point: tuple[int, int] | None = None
 
     def __post_init__(self):
         _require(
@@ -60,13 +62,35 @@ class ManagerPanelPlan:
                 and all(type(value) is int and 0 <= value <= 32767 for value in point)
                 for point in self.points
             )
+            and (
+                self.storage_refresh_point is None
+                or (
+                    type(self.storage_refresh_point) is tuple
+                    and len(self.storage_refresh_point) == 2
+                    and all(
+                        type(value) is int and 0 <= value <= 32767
+                        for value in self.storage_refresh_point
+                    )
+                )
+            )
         )
 
-    def actions(self):
+    def _navigation(self):
         """Exact (broker role, root point) suffix for the ordered caller."""
         return tuple(
             (panel.value[0], point)
             for panel, point in zip(_ORDER, self.points, strict=True)
+        )
+
+    def actions(self):
+        """Return the broker schedule, including the optional in-panel action."""
+        navigation = self._navigation()
+        if self.storage_refresh_point is None:
+            return navigation
+        return (
+            *navigation[:-1],
+            (manager_storage_refresh.ROLE, self.storage_refresh_point),
+            navigation[-1],
         )
 
 
@@ -258,7 +282,9 @@ class _PanelVisits:
         self._terminal = terminal_window
         self._clicks, self._held, self._window = clicks, held, window
         self._original = original
-        self._actions = plan.actions()
+        self._actions = plan._navigation()
+        self._refresh_point = plan.storage_refresh_point
+        self._refreshed = False
         self._step = 0
         self._spent = False
         self._panel = Panel.STATUS
@@ -282,7 +308,20 @@ class _PanelVisits:
             tree = ax._TurnTree(read, document)
             root = ax._studio_view_path(tree, document, self._original)
             _require(root == window._root_path)
-            panel, observed = _initial_panel(tree, root[1], allowed)
+            storage = None
+            if (
+                self._panel is Panel.STORAGE
+                and self._refreshed
+                and Panel.STORAGE in allowed
+            ):
+                storage = manager_storage_refresh.rendered_storage(
+                    tree, document, self._original, self._baseline[2]
+                )
+            if storage is None:
+                panel, observed = _initial_panel(tree, root[1], allowed)
+            else:
+                _require(storage == self._inventory)
+                panel, _, observed = self._baseline
         self._live()
         window._current()
         return panel, root, observed
@@ -324,6 +363,11 @@ class _PanelVisits:
         )
         _, point = self._actions[self._step]
         panel = _ORDER[self._step]
+        _require(
+            self._panel is not Panel.STORAGE
+            or self._refresh_point is None
+            or self._refreshed
+        )
         _require(self._settled(self._panel, deadline) == self._baseline)
         routed = self._clicks.click(role, point, deadline=deadline)
         _require(
@@ -338,6 +382,29 @@ class _PanelVisits:
         self._spent = self._step == len(self._actions)
         return panel
 
+    def refresh_storage(self, *, deadline):
+        """Spend the optional reviewed inventory step on the same open Storage card."""
+        _require(not self._spent)
+        self._spent = True
+        _require(
+            self._panel is Panel.STORAGE
+            and self._refresh_point is not None
+            and not self._refreshed
+            and type(deadline) in (int, float)
+            and monotonic() < deadline <= self._terminal._deadline
+            and self._settled(Panel.STORAGE, deadline) == self._baseline
+        )
+        self._inventory = manager_storage_refresh.refresh(
+            self._terminal,
+            self._clicks,
+            self._held,
+            self._baseline[2],
+            self._refresh_point,
+            self._window,
+            deadline=deadline,
+        )
+        self._refreshed, self._spent = True, False
+
 
 @contextmanager
 def bind_manager_panels(clicks, held, plan, *, window, deadline):
@@ -345,7 +412,8 @@ def bind_manager_panels(clicks, held, plan, *, window, deadline):
 
     Supply the same `ForegroundClicks`, `HeldSendChild` and XID used for the
     paired turn checks. The whole suffix has the existing Terminal window
-    witness's 90-second bound. This does not request any in-panel operation.
+    witness's 90-second bound. With a reviewed Storage point, call
+    `refresh_storage` after opening Storage and before advancing.
     """
     _require(
         type(clicks) is foreground_clicks.ForegroundClicks
