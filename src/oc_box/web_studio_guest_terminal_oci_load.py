@@ -21,7 +21,7 @@ import signal
 import socket
 import stat
 from struct import Struct
-from threading import Lock, current_thread
+from threading import Lock, current_thread, main_thread
 from time import monotonic
 
 if __package__:
@@ -32,6 +32,7 @@ else:
     import web_studio_guest_terminal_oci as oci
 
 
+_MASKED_SIGINT = (signal.SIGINT,)
 _PATH_DIR = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
 _READ = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
 _SECURITYFS = 0x73636673
@@ -49,6 +50,7 @@ _SCM_PIDFD = getattr(socket, "SCM_PIDFD", 4)
 _PIDFS = 0x50494446
 _PUBLISHED = b"\x01"
 _WITHDRAWN = b"\x02"
+_COMMITTED = b"\x03"
 _MFD_NOEXEC_SEAL = 0x0008
 _F_SEAL_FUTURE_WRITE = 0x0010
 _F_SEAL_EXEC = 0x0020
@@ -521,18 +523,38 @@ def _live_pidfd(fd):
     _require(not watch.poll(0))
 
 
-def _send_install_frame(endpoint, frame, watch, deadline):
+@contextmanager
+def _defer_sigint():
+    """Keep SIGINT out of short, nonblocking ownership transitions."""
+    # Restore the original mask even if Python dispatches an already pending
+    # interrupt in the call that acquires the mask.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, _MASKED_SIGINT)
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def _queue_install_frame(endpoint, frame, watch, deadline):
     _budget(deadline)
     _live_pidfd(watch)
     _require(
         endpoint.send(frame, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) == len(frame)
     )
+
+
+def _send_install_frame(endpoint, frame, watch, deadline):
+    _queue_install_frame(endpoint, frame, watch, deadline)
     endpoint.shutdown(socket.SHUT_WR)
     _budget(deadline)
 
 
 def _receive_install_frame(endpoint, frame, watch, stamp, sender, deadline):
     """Read exactly one authenticated packet and clean EOF for this direction."""
+    # Both scope call sites verify single-threaded kernel status. POSIX
+    # masks are per-thread, and Python dispatches SIGINT on its main thread.
+    _require(current_thread() is main_thread())
     _require(_pidfd_stamp(watch) == stamp)
     poller = select.poll()
     poller.register(endpoint, select.POLLIN)
@@ -547,7 +569,7 @@ def _receive_install_frame(endpoint, frame, watch, stamp, sender, deadline):
             and events & select.POLLIN
             and not events & ~(select.POLLIN | select.POLLHUP)
         )
-        with ExitStack() as received:
+        with _defer_sigint(), ExitStack() as received:
             body, controls, flags, _ = endpoint.recvmsg(
                 _INSTALL_FRAME.size + 1,
                 socket.CMSG_SPACE(_CREDENTIALS.size)
@@ -572,6 +594,7 @@ def _receive_install_frame(endpoint, frame, watch, stamp, sender, deadline):
                     credentials.append(data)
                 else:
                     unexpected = True
+            _budget(deadline)
             _require(
                 body == expected
                 and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
@@ -790,6 +813,14 @@ class _ParkedChildSelection:
     def _published(self):
         return os.pread(self._record, 1, _CHILD_RECORD.size) == _PUBLISHED
 
+    def _check_committed(self, pid, start, deadline):
+        _budget(deadline)
+        _require(
+            os.pread(self._record, _CHILD_RECORD.size + 1, 0)
+            == _CHILD_RECORD.pack(pid, start) + _COMMITTED
+        )
+        _live_pidfd(self._issuer_pidfd)
+
     def exchange_installation(self, task, pid, start, *, speculation_after, deadline):
         """Return to the exact child only after the issuer's authenticated reply."""
         _require(not self.is_issuer() and self._spent and not self._exchange_attempted)
@@ -825,13 +856,14 @@ class _ParkedChildSelection:
             sender,
             deadline,
         )
-        _require(self._sender(*peer, watch, stamp) == sender and self._published())
+        self._check_committed(pid, start, deadline)
+        _require(self._sender(*peer, watch, stamp) == sender)
         self._check_task(task, pid, start)
         self._same_user_namespace(task)
         _check_child_cut(libc)
         _require(_self_speculation(libc, _status(task)) == speculation_after)
 
-    def confirm(
+    def queue_confirmation(
         self, *, inherited_filters, active_lsms, speculation_after, recheck, deadline
     ):
         _require(
@@ -866,9 +898,23 @@ class _ParkedChildSelection:
             self._published()
             and self._sender(task, pid, start, pid, pidfd, stamp) == sender
         )
-        _send_install_frame(
+        _queue_install_frame(
             self._issuer_wire, self._frame(_CONFIRMED, pid, start), pidfd, deadline
         )
+
+    def finish_confirmation(self, *, deadline):
+        # The issuer has completed its checks and queued OCI2 while the slot
+        # was still provisional. The same issuer-only mapping commits that
+        # exact selected child's exchange before EOF can wake the receiver.
+        _require(
+            self.is_issuer()
+            and current_thread() is self._issuer_thread
+            and self._confirm_attempted
+            and self._published()
+        )
+        _budget(deadline)
+        ctypes.memmove(self._address + _CHILD_RECORD.size, _COMMITTED, 1)
+        self._issuer_wire.close()
 
     def revoke(self):
         if self.is_issuer():
@@ -1000,8 +1046,9 @@ class _OriginalRuntimeScope:
     def install(self, *, deadline):
         """Install in the selected child and wait for issuer confirmation.
 
-        A normal return means only this OCI exchange finished. No endpoint,
-        acknowledgment object or authorization is returned to the future carrier.
+        A normal return corroborates the OCI exchange only at this boundary.
+        The carrier still needs an independent exec gate; no endpoint, receipt
+        or authorization is returned.
         """
         try:
             _require(not self._selection.is_issuer())
@@ -1034,7 +1081,7 @@ class _OriginalRuntimeScope:
                         deadline=deadline,
                     )
                     self._check_runtime(task, deadline)
-                    _require(self._selection._published())
+                    self._selection._check_committed(pid, start, deadline)
                 finally:
                     self._selection._child_wire.close()
         except (OSError, ValueError, OverflowError, RecursionError):
@@ -1044,12 +1091,14 @@ class _OriginalRuntimeScope:
         """Authenticate the post-install acknowledgment and reply if readback agrees.
 
         The issuer must hold its independent exec gate closed and keep the scope
-        live while the child receives the reply. A normal issuer return means
-        the reply was sent, with no claim of receipt or post-exec dumpability.
+        live while the child receives the reply. A normal issuer return records
+        the committed reply, with no claim of receipt or post-exec dumpability.
         """
         _require(
             self._selection.is_issuer()
             and current_thread() is self._selection._issuer_thread
+            and current_thread() is main_thread()
+            and self._selection._issuer_wire.fileno() >= 3
         )
 
         def recheck(until):
@@ -1060,19 +1109,29 @@ class _OriginalRuntimeScope:
             _budget(deadline)
             deadline = min(self._deadline, deadline)
             _budget(deadline)
-            _require(self._live and self._selection._issuer_wire.fileno() >= 3)
+            _require(self._live)
             recheck(deadline)
-            self._selection.confirm(
+            self._selection.queue_confirmation(
                 inherited_filters=0,
                 active_lsms=self._measured.active_lsms,
                 speculation_after=self._speculation_after,
                 recheck=recheck,
                 deadline=deadline,
             )
-        except (OSError, ValueError, OverflowError, RecursionError):
-            raise oci.TerminalOCIError() from None
-        finally:
-            self._selection._issuer_wire.close()
+            # This is the wire commit boundary. SIGINT before it withdraws
+            # the slot; a deferred SIGINT is delivered after local close.
+            # Neither a committed reply nor local return opens the exec gate.
+            with _defer_sigint():
+                _require(signal.SIGINT not in signal.sigpending())
+                self._selection.finish_confirmation(deadline=deadline)
+        except BaseException as error:
+            # In particular, close must not turn an interrupted OCI2 enqueue
+            # into a committed reply. Withdraw before waking the receiver.
+            with _defer_sigint():
+                self._selection.revoke()
+            if isinstance(error, (OSError, ValueError, OverflowError, RecursionError)):
+                raise oci.TerminalOCIError() from None
+            raise
 
 
 @contextmanager
