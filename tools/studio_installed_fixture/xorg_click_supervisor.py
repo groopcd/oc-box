@@ -37,6 +37,7 @@ _ACTOR_PLAN = b"XCG2"
 _TERMINAL_ATTACH_ROLE = "terminal-attach"
 _TERMINAL_SIZE_ROLE = "terminal-dock-size-controls"
 _STORAGE_REFRESH_ROLE = "storage-refresh"
+_STORAGE_MEASURE_ROLE = "storage-measure"
 _PANEL_ROLE_TAGS = {
     "open-status": b"1",
     "open-sessions": b"2",
@@ -61,6 +62,7 @@ _ROLES = {
     _TERMINAL_ATTACH_ROLE: b"A",
     _TERMINAL_SIZE_ROLE: b"Z",
     _STORAGE_REFRESH_ROLE: b"G",
+    _STORAGE_MEASURE_ROLE: b"M",
     **_PANEL_ROLE_TAGS,
 }
 _MEMBERS = (

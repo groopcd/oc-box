@@ -24,6 +24,7 @@ _ORIGINAL = frozenset(
         terminal_attach_button.ROLE,
         terminal_size_controls.ROLE,
         manager_storage_refresh.ROLE,
+        manager_storage_refresh.MEASURE_ROLE,
     }
 )
 _ROUTES = {
@@ -121,6 +122,16 @@ class ForegroundClicks:
         return self._paired_panel_control(
             manager_storage_refresh.ROLE,
             actor.click_storage_refresh,
+            point,
+            window=window,
+            deadline=deadline,
+        )
+
+    def storage_measure(self, point, *, window, deadline):
+        """Use the dedicated measurement slot, never inventory or removal."""
+        return self._paired_panel_control(
+            manager_storage_refresh.MEASURE_ROLE,
+            actor.click_storage_measure,
             point,
             window=window,
             deadline=deadline,

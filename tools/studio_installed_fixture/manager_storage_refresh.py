@@ -1,24 +1,32 @@
-"""One read-only Storage inventory click and closed AX result on the stock tab.
+"""Separate read-only Storage inventory and measurement actions on the stock tab.
 
-The result is the browser's rendered inventory. Independent host evidence is
-needed to verify the actual storage inventory and engine calls.
+The result is a browser readback. Independent host evidence is needed to
+verify the actual storage inventory, sizes, and engine calls.
 """
 
+from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 import re
 from time import monotonic, sleep
 
 from . import stock_window as ax
 from .x11_delivery import Target
+from .xorg_click_supervisor import _STORAGE_MEASURE_ROLE as MEASURE_ROLE
 from .xorg_click_supervisor import _STORAGE_REFRESH_ROLE as ROLE
 from .xorg_click_trace import RoutedClick
 
 
 LABEL = "Refresh storage"
-_CATEGORY = "stock-storage-refresh-unverified"
+MEASURE_LABEL = "Measure usage"
+_CATEGORY = "stock-storage-view-unverified"
 _IDLE = "No snapshot requested."
 _PENDING = "Reading workspace snapshot…"
 _DONE = "Snapshot returned."
+_MEASURING = "Measuring workspace usage…"
+_MEASURED = "Storage measurement returned. Unknown sizes have no verified reading."
+_PENDING_STATES = (_PENDING, _MEASURING)
+_RESULT_STATES = (_DONE, _MEASURED)
 _WAIT = 12
 _ROOTS = (
     ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-status")),
@@ -46,6 +54,39 @@ _READINGS = (
 _UTC = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})? UTC"
 )
+_AMOUNT = re.compile(r"(0|[1-9][0-9]{0,15}) B")
+
+
+class StorageHostEvidenceUnavailable(ValueError):
+    """The held owner has no independent inventory/size-scan receipt."""
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserStorageMeasurement:
+    """Which numeric fields the Stock panel displayed; no byte counts."""
+
+    writable_layer_reported: bool
+    root_filesystem_reported: bool
+    private_home_reported: bool
+    project_reported: bool
+
+    def __post_init__(self):
+        if not all(
+            type(value) is bool
+            for value in (
+                self.writable_layer_reported,
+                self.root_filesystem_reported,
+                self.private_home_reported,
+                self.project_reported,
+            )
+        ):
+            raise ValueError("stock-storage-browser-projection-unverified")
+
+    def require_host_evidence(self):
+        """Fail a requested evidence join; display cannot satisfy it."""
+        raise StorageHostEvidenceUnavailable(
+            "stock-storage-host-scan-evidence-unavailable"
+        )
 
 
 def _require(ok):
@@ -71,11 +112,11 @@ def _card(tree, document, original):
             and ax._shown(read, node)
         ):
             label = read.name(node)
-            if label in (LABEL, "Measure usage"):
+            if label in (LABEL, MEASURE_LABEL):
                 _require(label not in choices)
                 choices[label] = node
-    _require(choices.keys() == {LABEL, "Measure usage"})
-    return scope, mount, card, heading, bar, choices[LABEL], choices["Measure usage"]
+    _require(choices.keys() == {LABEL, MEASURE_LABEL})
+    return scope, mount, card, heading, bar, choices[LABEL], choices[MEASURE_LABEL]
 
 
 def _notice(tree, card):
@@ -89,7 +130,7 @@ def _notice(tree, card):
     _require(len(nodes) == 1)
     (node,) = nodes
     text = _cell(tree, node)
-    _require(text in (_IDLE, _PENDING, _DONE))
+    _require(text in (_IDLE, *_PENDING_STATES, *_RESULT_STATES))
     return node, text
 
 
@@ -97,26 +138,48 @@ def _readiness(read, button, measure, text):
     ready = (ax._ENABLED, ax._SENSITIVE)
     for node in (button, measure):
         state = read.state(node)
-        _require(tuple(ax._has(state, bit) for bit in ready) == (text != _PENDING,) * 2)
+        _require(
+            tuple(ax._has(state, bit) for bit in ready)
+            == (text not in _PENDING_STATES,) * 2
+        )
 
 
 def hit(binding, target, deadline, *, original_url, enabled, previous=None):
     """Check the literal inventory action; never select Measure usage."""
+    return _hit(
+        binding, target, deadline, original_url, enabled, previous, measure=False
+    )
+
+
+def hit_measure(binding, target, deadline, *, original_url, enabled, previous=None):
+    """Check the distinct measure action only after this card's inventory."""
+    return _hit(
+        binding, target, deadline, original_url, enabled, previous, measure=True
+    )
+
+
+def _hit(binding, target, deadline, original_url, enabled, previous, *, measure):
     _require(type(original_url) is str and type(enabled) is bool)
     with binding._observation(deadline=deadline) as read:
         document = binding._anchors.document
         tree = ax._TurnTree(read, document)
         path = _card(tree, document, original_url)
         card = path[2]
-        button, measure = path[-2:]
+        refresh_, measure_ = path[-2:]
         notice, text = _notice(tree, card)
-        _readiness(read, button, measure, text)
+        _readiness(read, refresh_, measure_, text)
         result = (*path, notice)
+        prior, pending, done = (
+            (_DONE, _MEASURING, _MEASURED) if measure else (_IDLE, _PENDING, _DONE)
+        )
         _require(
-            (not enabled or text == _IDLE)
-            and read.at_point(document, (target.root_x, target.root_y)) == button
+            text in ((prior,) if enabled else (prior, pending, done))
+            and read.at_point(document, (target.root_x, target.root_y))
+            == (measure_ if measure else refresh_)
             and (previous is None or result == previous)
         )
+        if measure and enabled:
+            _snapshot(tree, card, measured=False)
         return result
 
 
@@ -132,7 +195,7 @@ def _cell(tree, cell):
     return read.name(cell)
 
 
-def _inventory(tree, card):
+def _snapshot(tree, card, *, measured):
     # The result has an anonymous wrapper; both it and the table's scrolling
     # wrapper may flatten. No traversal into any other panel or editor.
     wrapper = [
@@ -175,19 +238,22 @@ def _inventory(tree, card):
         else:
             _require(heading == _READINGS[index - 1])
             values.append(value)
-    # The reviewed running workspace has both directories. All size fields
-    # stay unknown for inventory-only reads; they are populated by Measure.
     stamp, project, home, *sizes = values
-    _require(
-        _UTC.fullmatch(stamp)
-        and project == home == "Present"
-        and sizes == ["Unknown"] * 4
-    )
+    _require(_UTC.fullmatch(stamp) and project == home == "Present")
+    if measured:
+        for size in sizes:
+            if size != "Unknown":
+                amount = _AMOUNT.fullmatch(size)
+                _require(amount is not None and int(amount[1]) <= 2**53 - 1)
+    else:
+        _require(sizes == ["Unknown"] * 4)
     try:
         datetime.fromisoformat(stamp.removesuffix(" UTC"))
     except ValueError:
         raise ax.WindowUnverified(_CATEGORY) from None
-    return table, tuple(rows), stamp
+    # Compare two settled readings without retaining the display's byte counts.
+    digest = sha256("\0".join((stamp, *sizes)).encode("ascii")).digest()
+    return table, tuple(rows), digest, tuple(value != "Unknown" for value in sizes)
 
 
 def _state(tree, document, original, initial):
@@ -199,7 +265,12 @@ def _state(tree, document, original, initial):
         (mount, card, heading, (refresh_, measure)) == initial[:4]
         and initial[4][0] == notice
     )
-    return (*path, notice), text, _inventory(tree, card) if text == _DONE else None
+    data = (
+        _snapshot(tree, card, measured=text == _MEASURED)
+        if text in _RESULT_STATES
+        else None
+    )
+    return (*path, notice), text, data
 
 
 def rendered_storage(tree, document, original, initial):
@@ -212,12 +283,25 @@ def rendered_storage(tree, document, original, initial):
     if panel is None or tree.locate(panel, _CARD) != initial[1]:
         return None
     path, text, data = _state(tree, document, original, initial)
-    _require(text == _DONE)
-    return path, data
+    _require(text in _RESULT_STATES)
+    return path, text, data
 
 
 def refresh(witness, clicks, held, initial, point, xid, *, deadline):
     """Trace one click and prove an inventory-only table in the held panel."""
+    return _act(witness, clicks, held, initial, point, xid, deadline, prior=None)
+
+
+def measure(witness, clicks, held, initial, point, xid, *, inventory, deadline):
+    """Trace one separate measurement against the retained inventory panel."""
+    _require(inventory is not None)
+    rendered = _act(
+        witness, clicks, held, initial, point, xid, deadline, prior=inventory
+    )
+    return rendered, BrowserStorageMeasurement(*rendered[2][-1])
+
+
+def _act(witness, clicks, held, initial, point, xid, deadline, *, prior):
     binding = witness._binding
 
     def sample(until):
@@ -235,9 +319,15 @@ def refresh(witness, clicks, held, initial, point, xid, *, deadline):
         witness._current()
         return path, text, data
 
-    before, text, _ = initial_state = sample(deadline)
-    _require(text == _IDLE and sample(deadline) == initial_state)
-    routed = clicks.storage_refresh(point, window=xid, deadline=deadline)
+    before, text, previous_table = initial_state = sample(deadline)
+    if prior is None:
+        _require(text == _IDLE)
+        route, pending, done = clicks.storage_refresh, _PENDING, _DONE
+    else:
+        _require(text == _DONE and initial_state == prior)
+        route, pending, done = clicks.storage_measure, _MEASURING, _MEASURED
+    _require(sample(deadline) == initial_state)
+    routed = route(point, window=xid, deadline=deadline)
     _require(
         type(routed) is RoutedClick
         and type(routed.target) is Target
@@ -248,8 +338,10 @@ def refresh(witness, clicks, held, initial, point, xid, *, deadline):
     while monotonic() < until:
         row = sample(until)
         _require(row[0] == before)
-        if row[1] == _DONE:
+        if row[1] == done:
+            _require(previous_table is None or row[2][0] != previous_table[0])
             _require(sample(until) == row)
-            return row[0], row[2]
+            return row
+        _require(row == initial_state or row[1] == pending)
         sleep(min(0.025, max(0, until - monotonic())))
     raise ax.WindowUnverified(_CATEGORY)

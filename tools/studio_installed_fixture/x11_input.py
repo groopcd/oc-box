@@ -80,6 +80,11 @@ class _ViewButton(Enum):
         manager_storage_refresh.LABEL,
         "push button",
     )
+    STORAGE_MEASURE = (
+        manager_storage_refresh.MEASURE_ROLE,
+        manager_storage_refresh.MEASURE_LABEL,
+        "push button",
+    )
 
 
 _VIEW_ROLES = {
@@ -95,11 +100,13 @@ _VIEW_ROLES = {
     _ViewButton.TERMINAL_ATTACH: terminal_attach_button.ROLE,
     _ViewButton.TERMINAL_SIZE: terminal_size_controls.ROLE,
     _ViewButton.STORAGE_REFRESH: manager_storage_refresh.ROLE,
+    _ViewButton.STORAGE_MEASURE: manager_storage_refresh.MEASURE_ROLE,
 }
 _PAIRED_PANEL_HITS = {
     _ViewButton.TERMINAL_ATTACH: terminal_attach_button.hit,
     _ViewButton.TERMINAL_SIZE: terminal_size_controls.hit,
     _ViewButton.STORAGE_REFRESH: manager_storage_refresh.hit,
+    _ViewButton.STORAGE_MEASURE: manager_storage_refresh.hit_measure,
 }
 _ARCHIVE_HITS = {
     _ViewButton.WORKSPACE_BACKUP: archive_workspace_button.hit,
@@ -587,6 +594,24 @@ def click_storage_refresh(
     )
 
 
+def click_storage_measure(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Use only the separately scheduled Measure usage button."""
+    return _click_paired_panel_control(
+        browser,
+        tab,
+        _ViewButton.STORAGE_MEASURE,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
 def _click_paired_panel_control(
     browser,
     tab,
@@ -828,6 +853,7 @@ def _arm_button(
                     _ViewButton.TERMINAL_ATTACH,
                     _ViewButton.TERMINAL_SIZE,
                     _ViewButton.STORAGE_REFRESH,
+                    _ViewButton.STORAGE_MEASURE,
                 )
             )
             == (type(original_url) is str)

@@ -47,10 +47,11 @@ def _require(ok):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ManagerPanelPlan:
-    """Four reviewed navigation points and an optional Storage inventory point."""
+    """Four reviewed navigation points and optional separate Storage actions."""
 
     points: tuple[tuple[int, int], ...]
     storage_refresh_point: tuple[int, int] | None = None
+    storage_measure_point: tuple[int, int] | None = None
 
     def __post_init__(self):
         _require(
@@ -62,15 +63,22 @@ class ManagerPanelPlan:
                 and all(type(value) is int and 0 <= value <= 32767 for value in point)
                 for point in self.points
             )
-            and (
-                self.storage_refresh_point is None
+            and all(
+                point is None
                 or (
-                    type(self.storage_refresh_point) is tuple
-                    and len(self.storage_refresh_point) == 2
+                    type(point) is tuple
+                    and len(point) == 2
                     and all(
-                        type(value) is int and 0 <= value <= 32767
-                        for value in self.storage_refresh_point
+                        type(value) is int and 0 <= value <= 32767 for value in point
                     )
+                )
+                for point in (self.storage_refresh_point, self.storage_measure_point)
+            )
+            and (
+                self.storage_measure_point is None
+                or (
+                    self.storage_refresh_point is not None
+                    and self.storage_measure_point != self.storage_refresh_point
                 )
             )
         )
@@ -83,15 +91,17 @@ class ManagerPanelPlan:
         )
 
     def actions(self):
-        """Return the broker schedule, including the optional in-panel action."""
+        """Return the broker schedule, including explicit Storage points."""
         navigation = self._navigation()
-        if self.storage_refresh_point is None:
-            return navigation
-        return (
-            *navigation[:-1],
-            (manager_storage_refresh.ROLE, self.storage_refresh_point),
-            navigation[-1],
+        storage = tuple(
+            (role, point)
+            for role, point in (
+                (manager_storage_refresh.ROLE, self.storage_refresh_point),
+                (manager_storage_refresh.MEASURE_ROLE, self.storage_measure_point),
+            )
+            if point is not None
         )
+        return (*navigation[:-1], *storage, navigation[-1])
 
 
 def _nodes(tree, parent, tag_role, css_class=None):
@@ -284,7 +294,9 @@ class _PanelVisits:
         self._original = original
         self._actions = plan._navigation()
         self._refresh_point = plan.storage_refresh_point
-        self._refreshed = False
+        self._measure_point = plan.storage_measure_point
+        self._refreshed = self._measured = False
+        self._storage_result = None
         self._step = 0
         self._spent = False
         self._panel = Panel.STATUS
@@ -320,7 +332,7 @@ class _PanelVisits:
             if storage is None:
                 panel, observed = _initial_panel(tree, root[1], allowed)
             else:
-                _require(storage == self._inventory)
+                _require(storage == self._storage_result)
                 panel, _, observed = self._baseline
         self._live()
         window._current()
@@ -365,8 +377,10 @@ class _PanelVisits:
         panel = _ORDER[self._step]
         _require(
             self._panel is not Panel.STORAGE
-            or self._refresh_point is None
-            or self._refreshed
+            or (
+                (self._refresh_point is None or self._refreshed)
+                and (self._measure_point is None or self._measured)
+            )
         )
         _require(self._settled(self._panel, deadline) == self._baseline)
         routed = self._clicks.click(role, point, deadline=deadline)
@@ -394,7 +408,7 @@ class _PanelVisits:
             and monotonic() < deadline <= self._terminal._deadline
             and self._settled(Panel.STORAGE, deadline) == self._baseline
         )
-        self._inventory = manager_storage_refresh.refresh(
+        self._storage_result = manager_storage_refresh.refresh(
             self._terminal,
             self._clicks,
             self._held,
@@ -405,6 +419,32 @@ class _PanelVisits:
         )
         self._refreshed, self._spent = True, False
 
+    def measure_storage(self, *, deadline):
+        """Spend the separate reviewed Measure usage point after inventory."""
+        _require(not self._spent)
+        self._spent = True
+        _require(
+            self._panel is Panel.STORAGE
+            and self._refreshed
+            and self._measure_point is not None
+            and not self._measured
+            and type(deadline) in (int, float)
+            and monotonic() < deadline <= self._terminal._deadline
+            and self._settled(Panel.STORAGE, deadline) == self._baseline
+        )
+        self._storage_result, measurement = manager_storage_refresh.measure(
+            self._terminal,
+            self._clicks,
+            self._held,
+            self._baseline[2],
+            self._measure_point,
+            self._window,
+            inventory=self._storage_result,
+            deadline=deadline,
+        )
+        self._measured, self._spent = True, False
+        return measurement
+
 
 @contextmanager
 def bind_manager_panels(clicks, held, plan, *, window, deadline):
@@ -413,7 +453,8 @@ def bind_manager_panels(clicks, held, plan, *, window, deadline):
     Supply the same `ForegroundClicks`, `HeldSendChild` and XID used for the
     paired turn checks. The whole suffix has the existing Terminal window
     witness's 90-second bound. With a reviewed Storage point, call
-    `refresh_storage` after opening Storage and before advancing.
+    `refresh_storage` after opening Storage and before advancing. A separate
+    reviewed measurement point requires `measure_storage` after Refresh.
     """
     _require(
         type(clicks) is foreground_clicks.ForegroundClicks
