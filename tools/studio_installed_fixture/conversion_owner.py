@@ -12,11 +12,13 @@ from dataclasses import dataclass, field
 import errno
 import fcntl
 from hashlib import sha256
+import hmac
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -889,6 +891,7 @@ class _OwnerPTY:
         self._answer_attempted = False
         self._exit = None
         self._native = None
+        self._endpoint_key = secrets.token_bytes(32)
         self._quit_attempted = self._quit_dispatched = False
         self._native_reap = None
         self._reap_armed = False
@@ -1169,9 +1172,14 @@ class _OwnerPTY:
             box.BoxError,
         ):
             raise ConversionRefused("conversion-native-readiness-unverified") from None
-        identity = sha256(
-            (endpoint["url"] + "\0" + endpoint["password"]).encode()
-        ).hexdigest()
+        # The readiness tag is comparable only for this held owner. Do not
+        # retain the credential or an unkeyed digest of it in the receipt.
+        identity = hmac.digest(
+            self._endpoint_key,
+            b"studio-conversion-endpoint-v1\0"
+            + json.dumps((endpoint["url"], endpoint["password"])).encode("ascii"),
+            "sha256",
+        ).hex()
         observed = NativeReady(
             binding,
             root,

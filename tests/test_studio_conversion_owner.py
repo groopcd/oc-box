@@ -974,6 +974,17 @@ else:
         self.release.touch()
         self.assertEqual(child.wait(deadline=monotonic() + 2).exit_code, 0)
 
+    def test_native_readiness_refuses_credential_drift_between_observations(self):
+        child = self.controlled_owner()
+        original = self.observe(child)
+        self.assertIs(self.observe(child), original)
+        self.control["password"] = "f" * 43
+        with self.assertRaisesRegex(conversion.ConversionRefused, "readiness-changed"):
+            self.observe(child)
+        self.assertIs(child._native, original)
+        self.release.touch()
+        self.assertEqual(child.wait(deadline=monotonic() + 2).exit_code, 0)
+
     def test_native_service_change_during_selection_does_not_seal_readiness(self):
         child = self.controlled_owner()
         pids = iter((42, 43))
