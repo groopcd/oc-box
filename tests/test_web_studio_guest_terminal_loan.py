@@ -294,7 +294,12 @@ class TerminalLoanTests(unittest.TestCase):
             finally:
                 client.close()
 
-    def test_interrupt_during_descriptor_receive_closes_both_received_handles(self):
+    def test_receive_and_adoption_interrupts_close_the_original_connection(self):
+        for phase in ("receive", "adopt"):
+            with self.subTest(phase=phase):
+                self._interrupted_transfer(phase)
+
+    def _interrupted_transfer(self, phase):
         with (
             self._listener() as listener,
             self._launch(listener, "interrupt") as (endpoint, child, pidfd),
@@ -302,6 +307,7 @@ class TerminalLoanTests(unittest.TestCase):
             client = self._client(endpoint, child, pidfd, listener)
             try:
                 recvmsg = socket.socket.recvmsg
+                dup = os.dup
                 baseline = len(os.listdir("/proc/self/fd"))
 
                 def interrupt_after_receive(stream, *args):
@@ -310,8 +316,18 @@ class TerminalLoanTests(unittest.TestCase):
                     signal.raise_signal(signal.SIGINT)
                     return result
 
+                def interrupt_after_duplicate(fd):
+                    duplicate = dup(fd)
+                    signal.raise_signal(signal.SIGINT)
+                    return duplicate
+
+                inject = (
+                    patch.object(socket.socket, "recvmsg", interrupt_after_receive)
+                    if phase == "receive"
+                    else patch.object(os, "dup", side_effect=interrupt_after_duplicate)
+                )
                 with (
-                    patch.object(socket.socket, "recvmsg", interrupt_after_receive),
+                    inject,
                     self.assertRaises(KeyboardInterrupt),
                 ):
                     client.take(deadline=monotonic() + 3)

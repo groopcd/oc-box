@@ -121,7 +121,7 @@ def _send(endpoint, frame, until, stream=None):
 
 @contextmanager
 def _defer_receive_interrupt():
-    """Register received descriptors before replaying a foreground Ctrl-C."""
+    """Keep a local descriptor owned before replaying a foreground Ctrl-C."""
     handler = signal.getsignal(signal.SIGINT)
     if current_thread() is not main_thread() or not callable(handler):
         yield
@@ -186,13 +186,15 @@ def _receive(endpoint, until, sender, *, watch, into=None):
         _require(fd >= 3 and not os.get_inheritable(fd))
         # Duplicate once, then close the received fd before yielding the
         # independently owned descriptor. Do not leave a second socket alias.
-        duplicate = os.dup(fd)
-        try:
-            stream = socket.socket(fileno=duplicate)
-        except BaseException:
-            os.close(duplicate)
-            raise
-        return body, into.enter_context(stream)
+        with _defer_receive_interrupt():
+            duplicate = os.dup(fd)
+            try:
+                stream = socket.socket(fileno=duplicate)
+            except BaseException:
+                os.close(duplicate)
+                raise
+            into.enter_context(stream)
+        return body, stream
 
 
 def _quiet(endpoint, pidfd=None):
