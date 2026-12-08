@@ -221,6 +221,16 @@ class ForegroundSettingsTests(unittest.TestCase):
                 custody._first_terminal_decision.side_effect = reviewed
                 custody.prepare_first_terminal.side_effect = prepare
 
+                def accept(run, selected, root, *, deadline):
+                    self.assertIs(run, launch)
+                    self.assertIs(selected, binding)
+                    self.assertEqual(root, "ses_fixture")
+                    self.assertIsNone(launch._terminal_binding)
+                    launch._terminal_binding = selected
+                    return selected
+
+                custody.accept_first_terminal.side_effect = accept
+
                 def reserve(*, _retain):
                     self.assertIsNone(launch._first_terminal_review)
                     events.append("reserve")
@@ -274,6 +284,40 @@ class ForegroundSettingsTests(unittest.TestCase):
                         for call in terminal.write.call_args_list
                     )
                 )
+
+    def test_interrupted_prepared_binding_is_fenced_before_pairing(self):
+        resident = object.__new__(foreground.HeldResidentOwner)
+        launch = foreground._ForegroundLaunch(
+            resident,
+            SimpleNamespace(workspace_id="a" * 32),
+            frozenset({foreground.Capability.SESSIONS}),
+            settings=True,
+            send_only_chat=True,
+            workspace_only=True,
+        )
+        custody = Mock()
+        object.__setattr__(resident, "custody", custody)
+        custody._first_terminal_decision.return_value = True
+        binding = _TerminalBinding(_TerminalPin(launch, "ses_fixture"), object())
+        custody.prepare_first_terminal.return_value = binding
+
+        def interrupted(run, selected, root, *, deadline):
+            self.assertIs(run, launch)
+            self.assertIs(selected, binding)
+            self.assertEqual(root, "ses_fixture")
+            self.assertIsNone(launch._terminal_binding)
+            raise KeyboardInterrupt
+
+        custody.accept_first_terminal.side_effect = interrupted
+        with (
+            patch.object(foreground, "_WORKSPACE_TERMINAL_ENABLED", True),
+            patch.object(foreground.ports, "DualReservations") as reserve,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            launch._serve(Mock(), "ses_fixture")
+        custody.abort_first_terminal.assert_called_once_with(launch)
+        self.assertIsNone(launch._first_terminal_review)
+        reserve.assert_not_called()
 
     def test_prepared_terminal_cannot_use_browser_only_shutdown(self):
         launch = foreground._ForegroundLaunch(None, None, frozenset())
@@ -557,6 +601,13 @@ class ForegroundSettingsTests(unittest.TestCase):
                             _TerminalPin(launch, "ses_fixture"), object()
                         ),
                     ) as prepare_terminal,
+                    patch.object(
+                        Custody,
+                        "accept_first_terminal",
+                        side_effect=lambda run, binding, root, **_: (
+                            setattr(run, "_terminal_binding", binding) or binding
+                        ),
+                    ),
                     patch.object(launch, "_arm_terminal") as arm_terminal,
                 ):
                     self.assertIs(launch._serve(terminal, "ses_fixture"), outcome)

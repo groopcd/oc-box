@@ -120,8 +120,8 @@ def _send(endpoint, frame, until, stream=None):
 
 
 @contextmanager
-def _defer_receive_interrupt():
-    """Register received descriptors before replaying a foreground Ctrl-C."""
+def _defer_interrupt():
+    """Finish a short custody change before replaying a foreground Ctrl-C."""
     handler = signal.getsignal(signal.SIGINT)
     if current_thread() is not main_thread() or not callable(handler):
         yield
@@ -132,8 +132,8 @@ def _defer_receive_interrupt():
         if not pending:
             pending.append((number, frame))
 
-    signal.signal(signal.SIGINT, remember)
     try:
+        signal.signal(signal.SIGINT, remember)
         yield
     finally:
         signal.signal(signal.SIGINT, handler)
@@ -149,7 +149,7 @@ def _receive(endpoint, until, sender, *, watch, into=None):
     _deadline(until)
     _require(ready == [(endpoint.fileno(), select.POLLIN)])
     with ExitStack() as cleanup:
-        with _defer_receive_interrupt():
+        with _defer_interrupt():
             body, controls, flags, _ = endpoint.recvmsg(
                 _FRAME.size + 1,
                 socket.CMSG_SPACE(_CRED.size) + 2 * socket.CMSG_SPACE(_FD.size),
@@ -252,7 +252,7 @@ class OwnerSocketClient:
         self._process = os.getpid()
         self._lock = Lock()
         self._serial = 0
-        self._fenced = self._closed = False
+        self._fenced = self._closed = self._close_failed = False
 
     def take(self, *, deadline):
         """Return the sole socket only after the owner confirms its copy closed."""
@@ -261,9 +261,13 @@ class OwnerSocketClient:
         )
         _require(self._process == os.getpid())
         remaining = deadline - monotonic()
-        _require(remaining > 0 and self._lock.acquire(timeout=remaining))
+        _require(remaining > 0)
+        acquired = False
         attempted = False
         try:
+            with _defer_interrupt():
+                acquired = self._lock.acquire(timeout=remaining)
+            _require(acquired)
             _require(not self._closed and not self._fenced)
             until = int(deadline * _SECOND)
             # A waiter that expires without issuing a request has not
@@ -305,44 +309,54 @@ class OwnerSocketClient:
                 self._close()
             raise
         finally:
-            self._lock.release()
+            if acquired:
+                self._lock.release()
 
     def fence_for_exit(self):
         """Stop loans after counted host drain; keep custody alive for EXIT."""
-        _require(
-            self._process == os.getpid()
-            and current_thread() is main_thread()
-            and self._lock.acquire(blocking=False)
-        )
-        try:
-            _require(not self._closed and not self._fenced and self._serial > 0)
-            _quiet(self._wire, self._pidfd)
-            self._fenced = True
-        finally:
-            self._lock.release()
+        _require(self._process == os.getpid() and current_thread() is main_thread())
+        with _defer_interrupt():
+            _require(self._lock.acquire(blocking=False))
+            try:
+                _require(not self._closed and not self._fenced and self._serial > 0)
+                _quiet(self._wire, self._pidfd)
+                self._fenced = True
+            finally:
+                self._lock.release()
 
     def check_before_bind(self):
-        _require(
-            self._process == os.getpid()
-            and current_thread() is main_thread()
-            and self._lock.acquire(blocking=False)
-        )
-        try:
-            _require(not self._closed and not self._fenced and not self._serial)
-            _quiet(self._wire, self._pidfd)
-        finally:
-            self._lock.release()
+        _require(self._process == os.getpid() and current_thread() is main_thread())
+        with _defer_interrupt():
+            _require(self._lock.acquire(blocking=False))
+            try:
+                _require(not self._closed and not self._fenced and not self._serial)
+                _quiet(self._wire, self._pidfd)
+            finally:
+                self._lock.release()
 
     def close(self):
         _require(self._process == os.getpid())
-        with self._lock:
-            self._close()
+        with _defer_interrupt():
+            with self._lock:
+                self._close()
 
     def _close(self):
+        _require(not self._close_failed)
         if not self._closed:
-            self._closed = True
-            self._wire.close()
-            os.close(self._pidfd)
+            with _defer_interrupt():
+                try:
+                    try:
+                        self._wire.close()
+                    finally:
+                        os.close(self._pidfd)
+                except OSError:
+                    self._close_failed = True
+                    raise TerminalLoanError() from None
+                finally:
+                    # Linux has already released the descriptor number
+                    # if close(2) reports EINTR or a late I/O error.
+                    self._pidfd = None
+                    self._closed = True
 
 
 class OwnerSocketServer:

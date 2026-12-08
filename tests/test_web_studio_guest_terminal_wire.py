@@ -344,6 +344,7 @@ class TerminalWireTests(unittest.TestCase):
             launch.allocation = launch.pair = launch.transport = launch.state = None
             launch.sockets = launch.browser = launch._terminal_broker = None
             launch._first_terminal_review = _ROOT
+            launch._terminal_binding = None
             custody._held = SimpleNamespace(
                 _owner=SimpleNamespace(
                     _prepared_owner=owner,
@@ -491,6 +492,7 @@ class TerminalWireTests(unittest.TestCase):
                         if case in (
                             "prepair-complete",
                             "prepair-loan-publication-failed",
+                            "prepair-handoff-interrupted",
                         ):
                             custody._pending_terminal_socket_client = pending_channel
 
@@ -499,11 +501,16 @@ class TerminalWireTests(unittest.TestCase):
                                 return original_exchange(*args, **kwargs)
 
                             custody._terminal_exchange = exchange
-                            if case == "prepair-loan-publication-failed":
+                            if case in (
+                                "prepair-loan-publication-failed",
+                                "prepair-handoff-interrupted",
+                            ):
 
                                 def reject_publication():
                                     self.assertTrue(custody._terminal_uncertain)
                                     self.assertIsNone(custody._terminal_socket_client)
+                                    if case == "prepair-handoff-interrupted":
+                                        raise KeyboardInterrupt
                                     raise ValueError("synthetic quiet/unspent refusal")
 
                                 pending_channel.check_before_bind.side_effect = (
@@ -513,13 +520,38 @@ class TerminalWireTests(unittest.TestCase):
                             launch, _ROOT, deadline=deadline()
                         )
                         custody._terminal_exchange = original_exchange
+                        if binding is not None:
+                            self.assertIsNone(custody._terminal_socket_client)
+                            if case in (
+                                "prepair-complete",
+                                "prepair-loan-publication-failed",
+                                "prepair-handoff-interrupted",
+                            ):
+                                self.assertTrue(custody._terminal_uncertain)
+                            try:
+                                binding = custody.accept_first_terminal(
+                                    launch, binding, _ROOT, deadline=deadline()
+                                )
+                            except (KeyboardInterrupt, ValueError) as error:
+                                self.assertIs(
+                                    type(error),
+                                    {
+                                        "prepair-loan-publication-failed": ValueError,
+                                        "prepair-handoff-interrupted": KeyboardInterrupt,
+                                    }.get(case),
+                                )
+                                binding = None
                         if case == "prepair-complete":
                             self.assertIs(
                                 custody._terminal_socket_client, pending_channel
                             )
                             self.assertIsNone(custody._pending_terminal_socket_client)
+                            self.assertIs(launch._terminal_binding, binding)
                             pending_channel.check_before_bind.assert_called_once()
-                        if case == "prepair-loan-publication-failed":
+                        if case in (
+                            "prepair-loan-publication-failed",
+                            "prepair-handoff-interrupted",
+                        ):
                             self.assertIsNone(binding)
                             self.assertTrue(custody._terminal_uncertain)
                             self.assertIs(
@@ -527,6 +559,7 @@ class TerminalWireTests(unittest.TestCase):
                             )
                             self.assertIsNone(custody._terminal_socket_client)
                             self.assertIsNone(custody._pending_terminal_socket_client)
+                            self.assertIsNone(launch._terminal_binding)
                             pending_channel.check_before_bind.assert_called_once()
                             pending_channel.close.assert_called_once()
                             self.assertEqual(len(posts), 1)
@@ -746,6 +779,7 @@ class TerminalWireTests(unittest.TestCase):
             "prepair-unqualified",
             "prepair-complete",
             "prepair-loan-publication-failed",
+            "prepair-handoff-interrupted",
             "prepair-undrained",
             "prepair-loan-fence-failed",
             "prepair-replay",

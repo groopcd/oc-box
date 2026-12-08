@@ -848,8 +848,8 @@ class Custody(host.ResidentExecCustody):
                 and not self._terminal_uncertain
             )
             self._terminal_prepair(foreground, root)
-            self._terminal_create_attempted = True
             pending_channel = self._pending_terminal_socket_client
+            self._terminal_create_attempted = True
             options = {"deadline": deadline, "prepair_root": root}
             pin = _TerminalPin(foreground, root)
             self._terminal_exchange(
@@ -870,16 +870,9 @@ class Custody(host.ResidentExecCustody):
             )
             binding = self._first_terminal = _TerminalBinding(pin, exact)
             self._terminal_exchange(foreground, created, **options)
-            if pending_channel is not None:
-                _require(
-                    self._pending_terminal_socket_client is pending_channel
-                    and self._terminal_socket_client is None
-                )
-                pending_channel.check_before_bind()
-                self._terminal_socket_client = pending_channel
-                self._pending_terminal_socket_client = None
-                self._terminal_uncertain = False
-                pending_channel = None
+            # Keep the post-BIND channel private until the exact
+            # foreground installs this binding before any pairing.
+            pending_channel = None
             return binding
         except Exception:
             return None
@@ -887,10 +880,78 @@ class Custody(host.ResidentExecCustody):
             if pending_channel is not None:
                 if type(self._first_terminal) is _TerminalBinding:
                     self._terminal_uncertain = True
-                if self._terminal_socket_client is pending_channel:
-                    self._terminal_socket_client = None
+                self._close_terminal_socket_client()
+
+    def _close_terminal_socket_client(self):
+        if __package__:
+            from .web_studio_guest_terminal_loan import _defer_interrupt
+        else:
+            from web_studio_guest_terminal_loan import _defer_interrupt
+
+        with _defer_interrupt():
+            closed = None
+            for name in ("_pending_terminal_socket_client", "_terminal_socket_client"):
+                channel = getattr(self, name)
+                if channel is not None:
+                    try:
+                        if channel is not closed:
+                            channel.close()
+                    except (OSError, ValueError):
+                        # Keep the exact reference if even local cleanup
+                        # could not be confirmed; admission stays fenced.
+                        continue
+                    else:
+                        closed = channel
+                        setattr(self, name, None)
+
+    def accept_first_terminal(self, foreground, binding, root, *, deadline):
+        """Install the exact foreground binding before releasing loan custody."""
+        try:
+            self._terminal_prepair(foreground, root)
+            channel = self._pending_terminal_socket_client
+            _require(
+                type(binding) is _TerminalBinding
+                and binding is self._first_terminal
+                and binding.pin.foreground is foreground
+                and binding.pin.root == root
+                and binding.created.identity is self._ready.identity
+                and foreground._terminal_binding is None
+                and self._terminal_socket_client is None
+                and self._terminal_uncertain is (channel is not None)
+            )
+            self._check_outer(deadline)
+            self._check_handles(deadline)
+            self._run.check_live_borrow(self._ready.identity, deadline=deadline)
+            _require(self._wait(peek=True) is None and not self._readable.poll(0))
+            self._terminal_prepair(foreground, root)
+            if channel is not None:
+                channel.check_before_bind()
+            host.retirement._remaining(deadline)
+            if __package__:
+                from .web_studio_guest_terminal_loan import _defer_interrupt
+            else:
+                from web_studio_guest_terminal_loan import _defer_interrupt
+
+            with _defer_interrupt():
+                foreground._terminal_binding = binding
+                self._terminal_socket_client = channel
                 self._pending_terminal_socket_client = None
-                pending_channel.close()
+            self._terminal_uncertain = False
+            return binding
+        except BaseException:
+            self.abort_first_terminal(foreground)
+            raise
+
+    def abort_first_terminal(self, foreground):
+        """Fence an interrupted handoff without giving up the native owner."""
+        first = self._first_terminal
+        if (
+            self._on_owner_thread()
+            and type(first) is _TerminalBinding
+            and first.pin.foreground is foreground
+        ):
+            self._terminal_uncertain = True
+            self._close_terminal_socket_client()
 
     def finish_first_terminal(self, binding, pending, *, deadline):
         """Return the exact worker-owned exit receipt after the guest accepts it."""

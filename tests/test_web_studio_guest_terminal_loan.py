@@ -340,6 +340,62 @@ class TerminalLoanTests(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_interrupt_after_before_bind_lock_acquire_leaves_cleanup_possible(self):
+        with (
+            self._listener() as listener,
+            self._launch(listener, "interrupt") as (endpoint, child, pidfd),
+        ):
+            client = self._client(endpoint, child, pidfd, listener)
+            lock = client._lock
+
+            class InterruptOnAcquire:
+                def acquire(self, **options):
+                    acquired = lock.acquire(**options)
+                    signal.raise_signal(signal.SIGINT)
+                    return acquired
+
+                def release(self):
+                    lock.release()
+
+            client._lock = InterruptOnAcquire()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    client.check_before_bind()
+                self.assertFalse(lock.locked())
+                self.assertEqual(client._serial, 0)
+            finally:
+                client._lock = lock
+                if lock.locked():  # Keep a regression failure bounded.
+                    lock.release()
+                client.close()
+
+    def test_interrupt_between_socket_and_pidfd_close_releases_both(self):
+        with (
+            self._listener() as listener,
+            self._launch(listener, "interrupt") as (endpoint, child, pidfd),
+        ):
+            client = self._client(endpoint, child, pidfd, listener)
+            watch = client._pidfd
+            original = socket.socket.close
+
+            def close_and_interrupt(stream):
+                original(stream)
+                if stream is endpoint:
+                    signal.raise_signal(signal.SIGINT)
+
+            with (
+                patch.object(socket.socket, "close", close_and_interrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                client.close()
+            self.assertFalse(client._lock.locked())
+            self.assertTrue(client._closed)
+            self.assertEqual(endpoint.fileno(), -1)
+            self.assertIsNone(client._pidfd)
+            with self.assertRaises(OSError):
+                os.fstat(watch)
+            client.close()
+
     def test_pid_zero_in_sibling_still_requires_exact_sender(self):
         unshare = shutil.which("unshare")
         if unshare is None:
