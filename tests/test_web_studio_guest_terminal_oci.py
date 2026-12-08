@@ -209,12 +209,13 @@ class ParkedOCIReadbackTests(unittest.TestCase):
         stream.fileno.return_value = 6
         with (
             patch.object(oci.linux, "_openat2", return_value=6) as open_leaf,
-            patch.object(oci.os, "fdopen", return_value=stream),
+            patch.object(oci.os, "fdopen", return_value=stream) as adopt,
             patch.object(oci.os, "fstat", return_value=Mock(st_mode=0o100400)),
         ):
             stream.read.side_effect = (b"unconfined\n", OSError(errno.EINVAL, "unset"))
             oci._lsm_task(5, ("capability", "apparmor"))
             open_leaf.assert_called_with(5, b"attr/apparmor/exec", oci._KERNEL_READ)
+            adopt.assert_called_with(6, "rb", buffering=0)
             stream.read.side_effect = (b"unconfined\n", OSError(errno.EACCES, "denied"))
             with self.assertRaises(PermissionError):
                 oci._lsm_task(5, ("capability", "apparmor"))

@@ -297,7 +297,11 @@ def _require_supported_lsms(names):
 
 
 def _kernel_attr(directory, name, limit, *, read_errno=None):
-    with os.fdopen(linux._openat2(directory, name, _KERNEL_READ), "rb") as stream:
+    with os.fdopen(
+        linux._openat2(directory, name, _KERNEL_READ),
+        "rb",
+        buffering=0 if read_errno is not None else -1,
+    ) as stream:
         _require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
         try:
             value = stream.read(limit + 1)
@@ -366,6 +370,7 @@ def _verify_process_threads(
                     _require(
                         len(seen) < _MAX_THREADS
                         and re.fullmatch(r"[1-9][0-9]{0,9}", entry.name)
+                        and entry.name not in seen
                     )
                     seen.add(entry.name)
             _require(group in seen)
