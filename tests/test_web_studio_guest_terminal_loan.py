@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -21,10 +22,12 @@ from time import monotonic
 
 from oc_box import web_studio_guest_terminal_loan as loan
 
-fd, host, port, mode = sys.argv[1:]
+fd, host, host_pin, port, mode = sys.argv[1:]
 wire = socket.socket(fileno=int(fd))
 wire.set_inheritable(False)
 host = int(host)
+host_pin = int(host_pin)
+os.set_inheritable(host_pin, False)
 
 @contextmanager
 def open_socket(_, *, deadline):
@@ -36,9 +39,10 @@ def open_socket(_, *, deadline):
 loan.native._OriginalTerminalPeer.connect = open_socket
 held = object.__new__(loan.native._OriginalTerminalPeer)
 server = loan.OwnerSocketServer(
-    wire, held, host_pid=host, host_uid=os.getuid(), host_gid=os.getgid(),
+    wire, held, host_pid=host, host_pidfd=host_pin, host_uid=os.getuid(), host_gid=os.getgid(),
     seal=b"S" * loan.SEAL_SIZE, deadline=monotonic() + 4,
 )
+os.close(host_pin)
 try:
     if mode == "ok":
         server.serve_next(deadline=monotonic() + 4)
@@ -54,7 +58,7 @@ try:
             raise AssertionError("invalid request admitted")
     else:
         bound = int((monotonic() + 4) * loan._SECOND)
-        raw = loan._receive(wire, bound, server._sender)
+        raw = loan._receive(wire, bound, server._sender, watch=server._pidfd)
         _, seal, number, nonce, until = loan._FRAME.unpack(raw)
         packet = loan._pack(b"TSL1", seal, number, nonce, until)
         if mode == "pipe":
@@ -82,10 +86,20 @@ finally:
 
 
 class TerminalLoanTests(unittest.TestCase):
+    def setUp(self):
+        if not hasattr(os, "pidfd_open"):
+            self.skipTest("Linux pidfds unavailable")
+        try:
+            host, owner = loan.private_pair()
+            with host, owner, os.fdopen(os.pidfd_open(os.getpid()), "rb") as sender:
+                loan._pin_pidfd(sender.fileno())
+        except (OSError, loan.TerminalLoanError):
+            self.skipTest("Linux pidfs and per-message pidfds unavailable")
+
     @contextmanager
     def _launch(self, listener, mode):
         host, owner = loan.private_pair()
-        with host, owner:
+        with host, owner, os.fdopen(os.pidfd_open(os.getpid()), "rb") as sender:
             env = {
                 "PYTHONPATH": str(Path(loan.__file__).resolve().parents[1]),
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -98,10 +112,11 @@ class TerminalLoanTests(unittest.TestCase):
                     _OWNER,
                     str(owner.fileno()),
                     str(os.getpid()),
+                    str(sender.fileno()),
                     str(listener.getsockname()[1]),
                     mode,
                 ],
-                pass_fds=(owner.fileno(),),
+                pass_fds=(owner.fileno(), sender.fileno()),
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -268,3 +283,108 @@ class TerminalLoanTests(unittest.TestCase):
                             self.assertEqual(peer.recv(1), b"X")
             finally:
                 client.close()
+
+    def test_pid_zero_in_sibling_still_requires_exact_sender(self):
+        unshare = shutil.which("unshare")
+        if unshare is None:
+            self.skipTest("disposable PID namespaces unavailable")
+        prefix = (unshare, "--user", "--map-root-user", "--pid", "--fork", "--")
+        if subprocess.run(
+            (*prefix, "/bin/true"), capture_output=True, timeout=4
+        ).returncode:
+            self.skipTest("disposable PID namespaces unavailable")
+
+        program = """
+import os, socket, sys
+import select
+from time import monotonic_ns
+from oc_box import web_studio_guest_terminal_loan as loan
+
+endpoint, pin, mode = sys.argv[1:]
+pin = int(pin)
+os.set_inheritable(pin, False)
+with socket.socket(fileno=int(endpoint)) as wire:
+    observed = loan._CRED.pack(0, os.getuid(), os.getgid())
+    if mode == "foreign":
+        # The other ancestor has the same receiver-visible credentials.
+        # The kernel pidfs identity is what must distinguish it.
+        poller = select.poll()
+        poller.register(wire, select.POLLIN)
+        assert poller.poll(2000)
+        _, controls, _, _ = wire.recvmsg(
+            loan._FRAME.size, 128, socket.MSG_PEEK | socket.MSG_CMSG_CLOEXEC
+        )
+        translated = []
+        for level, kind, value in controls:
+            assert level == socket.SOL_SOCKET
+            if kind == loan._SCM_PIDFD:
+                (received,) = loan._FD.unpack(value)
+                try:
+                    assert not os.path.samestat(os.fstat(received), os.fstat(pin))
+                finally:
+                    os.close(received)
+            elif kind == socket.SCM_CREDENTIALS:
+                translated.append(value)
+        assert translated == [observed]
+    try:
+        raw = loan._receive(wire, monotonic_ns() + 3_000_000_000, observed, watch=pin)
+    except loan.TerminalLoanError:
+        assert mode == "foreign"
+    else:
+        assert mode == "original" and raw == bytes(loan._FRAME.size)
+"""
+        for mode in ("original", "foreign"):
+            with self.subTest(mode=mode):
+                host, owner = loan.private_pair()
+                pin = os.pidfd_open(os.getpid())
+                with host, owner, os.fdopen(pin, "rb"):
+                    args = (
+                        *prefix,
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        program,
+                        str(owner.fileno()),
+                        str(pin),
+                        mode,
+                    )
+                    env = {"PYTHONPATH": str(Path(loan.__file__).resolve().parents[1])}
+                    with subprocess.Popen(
+                        args,
+                        pass_fds=(owner.fileno(), pin),
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    ) as sibling:
+                        owner.close()
+                        payload = bytes(loan._FRAME.size)
+                        if mode == "foreign":
+                            code = (
+                                "import socket,sys; "
+                                "wire=socket.socket(fileno=int(sys.argv[1])); "
+                                "wire.sendall(bytes(int(sys.argv[2]))); "
+                                "sys.stdin.buffer.read(1)"
+                            )
+                            with subprocess.Popen(
+                                (
+                                    sys.executable,
+                                    "-I",
+                                    "-S",
+                                    "-c",
+                                    code,
+                                    str(host.fileno()),
+                                    str(len(payload)),
+                                ),
+                                stdin=subprocess.PIPE,
+                                pass_fds=(host.fileno(),),
+                            ) as other:
+                                self.assertEqual(
+                                    sibling.wait(timeout=5), 0, sibling.stderr.read()
+                                )
+                                other.stdin.close()
+                                self.assertEqual(other.wait(timeout=3), 0)
+                        else:
+                            host.send(payload)
+                            self.assertEqual(
+                                sibling.wait(timeout=5), 0, sibling.stderr.read()
+                            )
