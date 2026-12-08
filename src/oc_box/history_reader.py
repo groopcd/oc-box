@@ -46,6 +46,7 @@ MAX_SERVICE_ENTRIES = 4096
 BLOB_MAX_AGE = 7 * 24 * 3600 - 3600
 MAX_CONTROL = 16384
 MAX_PAYLOAD = 131072
+MAX_PEER_CONTROLLERS = 128
 PATH = "/opt/oc-box/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 MARKER = "oc-box-history-reader: "
 GUARD_CATEGORIES = frozenset(
@@ -221,7 +222,13 @@ def _history_source_242_refusal(connection, project):
 
 
 def _startup_state_refusal(
-    connection, projects, migration_count, migration_digest, *, deadline=None
+    connection,
+    projects,
+    migration_count,
+    migration_digest,
+    *,
+    deadline=None,
+    peer_controller=None,
 ):
     # Stock 2.4.2 and 2.4.3 start push watchers even for unregistered servers.
     # Refuse persisted settings, devices, bells and sent records without
@@ -343,13 +350,34 @@ def _startup_state_refusal(
     except OSError:
         return "project-state"
     allowed = ",".join("?" for _ in projects)
-    if connection.execute(
-        "SELECT 1 FROM project WHERE time_archived IS NULL AND ("
+    unrecognized = (
+        "FROM project WHERE time_archived IS NULL AND ("
         "typeof(id) != 'text' OR (id COLLATE BINARY != 'global' AND "
-        f"(typeof(worktree) != 'text' OR worktree COLLATE BINARY NOT IN ({allowed})))) LIMIT 1",
-        projects,
-    ).fetchone():
+        f"(typeof(worktree) != 'text' OR worktree COLLATE BINARY NOT IN ({allowed}))))"
+    )
+    if peer_controller is None:
+        if connection.execute(
+            "SELECT 1 " + unrecognized + " LIMIT 1", projects
+        ).fetchone():
+            return "project-state"
+        return None
+    # Host archives from other oc-box workspaces use their own controller
+    # as a native project. Admit only names independently bound to the
+    # active registry. Never follow arbitrary worktree paths from SQLite.
+    peers = connection.execute(
+        "SELECT DISTINCT CASE WHEN typeof(id)='text' AND typeof(worktree)='text' "
+        "AND length(CAST(worktree AS BLOB)) BETWEEN 1 AND 4095 THEN worktree END "
+        + unrecognized
+        + " LIMIT ?",
+        (*projects, MAX_PEER_CONTROLLERS + 1),
+    ).fetchall()
+    if len(peers) > MAX_PEER_CONTROLLERS:
         return "project-state"
+    for (controller,) in peers:
+        if time.monotonic() >= deadline:
+            return "deadline"
+        if not peer_controller(controller):
+            return "project-state"
 
 
 def _check_space_epoch(connection):
@@ -850,6 +878,7 @@ def _check_database(
     version=None,
     require_completed_legacy_auth=False,
     startup_projects=None,
+    startup_peer_controller=None,
 ):
     """Inspect scheduler and explicitly selected job metadata without mutation.
 
@@ -953,6 +982,7 @@ def _check_database(
                     65,
                     _DISCONNECT_READER_243_MIGRATIONS,
                     deadline=deadline,
+                    peer_controller=startup_peer_controller,
                 )
                 if reason is not None:
                     raise Refusal(reason)
@@ -1152,21 +1182,29 @@ def assert_host_safe(
             or len(candidate) > 4096
         ):
             raise Refusal("host-database-path")
+        startup = {}
+        if audited_startup:
+            # Host-only import: the transmitted Reader never traverses other
+            # workspace registrations, and the 2.4.2 source contract stays closed.
+            if __package__:
+                from .workspace_uninstall import verified_archive_controller
+            else:
+                from workspace_uninstall import verified_archive_controller
+            if path.name != "workspace.json" or path.parent.parent.name != "workspaces":
+                raise Refusal("project-state")
+            state_root = path.parents[2]
+            startup = {
+                "startup_projects": (str(path.parent / "controller"), data["project"]),
+                "startup_peer_controller": lambda directory: (
+                    verified_archive_controller(state_root, directory)
+                ),
+            }
         _check_database(
             candidate,
             allow_missing=not legacy_auth_input and not audited_startup,
             timeout=_budget(remaining, 1),
             version=data["opencode_version"],
-            **(
-                {
-                    "startup_projects": (
-                        str(path.parent / "controller"),
-                        data["project"],
-                    )
-                }
-                if audited_startup
-                else {}
-            ),
+            **startup,
             **({"require_completed_legacy_auth": True} if legacy_auth_input else {}),
         )
         return result_env

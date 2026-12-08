@@ -1287,7 +1287,9 @@ again or refresh credentials. The 2.4.3 connection-loss route requires the
 matching verified executable on both sides, fully initialized databases, and
 verified native startup state. Pending migrations, push records, an unsafe or
 missing epoch, an unknown canonical project directory, or a detected host
-service can prevent recovery. These checks are snapshots of native state, not
+service can prevent recovery. On the host, other active oc-box workspaces'
+private `controller` directories are recognized only through their verified
+registrations. These checks are snapshots of native state, not
 exclusive locks against other native host processes. Archive operations use a
 fresh, verified private host server for each native command, including
 independent readback, against the normal host archive database.

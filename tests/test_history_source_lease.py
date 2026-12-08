@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 from oc_box import guarded_discard, history_reader, history_recovery, oc_box
 from oc_box import opencode_v2_io as bridge, workspace_service as service
-from oc_box import runtime_safeguard
+from oc_box import runtime_safeguard, workspace_uninstall
 from test_history_reader import (
     AUTOMATION_SCHEMA,
     BoxError,
@@ -1594,6 +1594,42 @@ class Database24Tests(unittest.TestCase):
         restored.mkdir()
         self.assert_243_refused("project-state")
         self.inspect_243(projects=(self.project, restored))
+
+    def test_243_host_admits_only_live_registered_peer_controllers(self):
+        self.create_243()
+        root = self.project.with_name("state")
+        peer = self.project.with_name("peer")
+        peer.mkdir()
+        with patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(root)}):
+            record, data = oc_box.create_workspace(peer, "tumbleweed")
+        controller = record.parent / "controller"
+        verified = {
+            "startup_peer_controller": lambda directory: (
+                workspace_uninstall.verified_archive_controller(root, directory)
+            ),
+        }
+        self.update(
+            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+            "VALUES ('peer',?,1,1,'[]')",
+            (str(controller),),
+        )
+        self.assert_243_refused("project-state")  # Source has no peer authority.
+        self.inspect_243(**verified)
+
+        self.update("UPDATE project SET worktree=?", (str(peer),))
+        self.assert_243_refused("project-state", **verified)
+        self.update("UPDATE project SET worktree=?", (str(controller),))
+        controller.chmod(0o755)
+        self.assert_243_refused("project-state", **verified)
+        controller.chmod(0o700)
+        oc_box.atomic_json(record, {**data, "restore_incomplete": True})
+        self.assert_243_refused("project-state", **verified)
+        oc_box.atomic_json(record, data)
+        self.inspect_243(**verified)
+
+        controller.rmdir()
+        controller.symlink_to(peer, target_is_directory=True)
+        self.assert_243_refused("project-state", **verified)
 
     def test_r24_default_guard_never_treats_durable_work_as_quiet(self):
         cases = (

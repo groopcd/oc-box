@@ -397,7 +397,9 @@ def _child_directory(parent, name, mount, *, owned):
         os.close(fd)
 
 
-def _read_record(directory, ident, mount, state_root, *, include_data=False):
+def _read_record(
+    directory, ident, mount, state_root, *, include_data=False, require_controller=False
+):
     try:
         with _child_directory(directory, ident, mount, owned=True) as (
             workspace,
@@ -438,6 +440,28 @@ def _read_record(directory, ident, mount, state_root, *, include_data=False):
                         _fail("registry-changed")
             finally:
                 os.close(pinned)
+            if require_controller:
+                with _child_directory(workspace, "controller", mount, owned=True) as (
+                    _,
+                    controller,
+                ):
+                    if stat.S_IMODE(controller[4]) != 0o700:
+                        _fail("unsafe-registry", ident)
+                    current = os.stat(
+                        "controller", dir_fd=workspace, follow_symlinks=False
+                    )
+                    if (
+                        current.st_dev,
+                        current.st_ino,
+                        current.st_uid,
+                        current.st_mode,
+                    ) != (controller[0], controller[1], controller[3], controller[4]):
+                        _fail("registry-changed", ident)
+                    record = os.stat(
+                        "workspace.json", dir_fd=workspace, follow_symlinks=False
+                    )
+                    if _file_stamp(record) != expected:
+                        _fail("registry-changed", ident)
     except FileNotFoundError:
         _fail("missing-registration", ident)
     except OSError:
@@ -495,7 +519,7 @@ def _read_record(directory, ident, mount, state_root, *, include_data=False):
     return (registration, data) if include_data else registration
 
 
-def _registry(state_root, *, selected=None):
+def _registry(state_root, *, selected=None, require_controller=False):
     components = Path(state_root).parts[1:]
     fd = os.open("/", _DIR)
     try:
@@ -541,6 +565,7 @@ def _registry(state_root, *, selected=None):
                     mount,
                     state_root,
                     include_data=selected is not None,
+                    **({"require_controller": True} if require_controller else {}),
                 )
                 for name in sorted(names)
             )
@@ -565,6 +590,26 @@ def read_discard_registration(state_root, ident):
     if not present or len(records) != 1:
         _fail("missing-registration", ident)
     return records[0]
+
+
+def verified_archive_controller(state_root, controller):
+    """Check a literal controller directory under a valid active registration."""
+    try:
+        root = _validate_selectors(state_root, ())
+        if not _path(controller):
+            return False
+        path = Path(controller)
+        ident = path.parent.name
+        if (
+            path.name != "controller"
+            or path.parent.parent != Path(root) / "workspaces"
+            or not _matches(_WORKSPACE_ID, ident)
+        ):
+            return False
+        _, present, records = _registry(root, selected=ident, require_controller=True)
+        return present and len(records) == 1
+    except (OSError, WorkspacePlanError):
+        return False
 
 
 def _label(value):
