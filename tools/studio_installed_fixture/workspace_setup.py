@@ -532,7 +532,9 @@ class PreparedSendWorkspace:
 
 
 @contextmanager
-def prepare_send_workspace(handoff, browser, *, disk_mount, deadline):
+def prepare_send_workspace(
+    handoff, browser, *, disk_mount, deadline, expected_store_sha256=None
+):
     """Yield the staged inputs for InstalledSendCase.
 
     The dedicated worker must select its real case-account environment before
@@ -561,7 +563,13 @@ def prepare_send_workspace(handoff, browser, *, disk_mount, deadline):
                     disk_mount=disk_mount,
                 )
             )
-            _require(proof.browser == browser)
+            _require(
+                proof.browser == browser
+                and (
+                    expected_store_sha256 is None
+                    or proof.store_sha256 == expected_store_sha256
+                )
+            )
             engine = stack.enter_context(
                 history_overlap_engine.pin_local_witness_engine(
                     entrypoint_migration.engine_environment(box)

@@ -24,7 +24,8 @@ _CHALLENGE, _PLACE, _LOAN, _DONE, _RETIRED = (
 _AUTH = Struct("!32sBB16sQ")
 _PLACEMENT = Struct("!6I4H3H")
 _RECTS = Struct("!hhHHhhHH")
-_SIZE = 4 + _AUTH.size + _PLACEMENT.size + _RECTS.size
+_PLACEMENT_EXPIRY = Struct("!Q")
+_SIZE = 4 + _AUTH.size + _PLACEMENT.size + _RECTS.size + _PLACEMENT_EXPIRY.size
 _FDS = (Struct("=i"), Struct("=2i"))
 
 

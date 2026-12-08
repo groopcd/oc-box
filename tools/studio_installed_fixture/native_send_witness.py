@@ -349,6 +349,7 @@ def _check_released_history(projection, root, selected, rows, revisions):
             _PRIMARY_ROLES[1], _ORIGINAL, (original.transcript[-1][1], original.reply)
         ),
     )
+    turns = []
     for history, attempt, expected in zip(
         (rows[-6:-3], rows[-3:]), attempts, projection.native_ids, strict=True
     ):
@@ -357,6 +358,20 @@ def _check_released_history(projection, root, selected, rows, revisions):
             turn is not None
             and (turn.user_id_sha256, turn.assistant_id_sha256) == expected
         )
+        turns.append(turn)
+    return tuple(turns)
+
+
+def turn_fields(turn):
+    """Exact normalized history fields, independent of a Send queue receipt."""
+    _require(type(turn) is _Turn)
+    return {
+        "root_sha256": turn.root_sha256,
+        "user_id_sha256": turn.user_id_sha256,
+        "assistant_id_sha256": turn.assistant_id_sha256,
+        "prompt_sha256": turn.prompt_sha256,
+        "reply_sha256": turn.reply_sha256,
+    }
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -368,16 +383,9 @@ class NativeReceipt:
     _turn: _Turn
 
     def report_fields(self):
-        turn = self._turn
         return {
             "queue_id_sha256": self.queue_id_sha256,
-            "native": {
-                "root_sha256": turn.root_sha256,
-                "user_id_sha256": turn.user_id_sha256,
-                "assistant_id_sha256": turn.assistant_id_sha256,
-                "prompt_sha256": turn.prompt_sha256,
-                "reply_sha256": turn.reply_sha256,
-            },
+            "native": turn_fields(self._turn),
             "checks": dict.fromkeys(
                 ("native_assistant_completed", "native_inbox_empty"),
                 True,
@@ -442,6 +450,7 @@ class PreparedSendWitness:
         self._flags = set()
         self._retained = self._primary_scope = None
         self._repeat_release = None
+        self._repeat_before = None
         self._failed = self._busy = self._repeat_claimed = False
         _require(self._live() and self._source not in _ATTEMPTED)
         if repeat_release is not None:
@@ -513,10 +522,11 @@ class PreparedSendWitness:
             )
         )
 
-    def _require_workspace_release(self, result):
+    def _require_workspace_release(self, result, *, retained_scope=None):
         # The installed wrapper returns after the original unlock and launcher
         # pin cleanup. Match its receipts to the scope captured while held.
-        launch, scope = self._run, self._primary_scope
+        launch = self._run
+        scope = self._primary_scope if retained_scope is None else retained_scope
         owner = launch.owner
         custody = owner.custody
         _require(
@@ -887,7 +897,8 @@ class PreparedSendWitness:
             and scope() == selected
         )
         if self._repeat_release is not None:
-            _check_released_history(
+            _require(self._repeat_before is None)
+            self._repeat_before = _check_released_history(
                 self._repeat_release.primary, root, selected, initial, revisions
             )
         return revisions, previous_ids

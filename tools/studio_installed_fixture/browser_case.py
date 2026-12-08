@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import os
+import signal
 from time import monotonic
 
 from . import browser_enrollment, foreground_clicks, foreground_invitation
@@ -119,36 +120,109 @@ def _drive_tab(
     chat_turn("primary_original_open_code")
 
 
-def _reap_refused(case, owner, browser, deadline):
+def _reap_refused(case, owner, browser, deadline, *, role="primary"):
     """Retire only exact children that can be measured without another action."""
     pending = []
     if owner is not None:
-        owner.refuse()
-        controls = case._plans["primary"]
-        controls.close()
+        controls = case._plans[role]
+        for cancel in (owner.refuse, controls.close):
+            try:
+                cancel()
+            except (Exception, KeyboardInterrupt):
+                pending.append(owner)
         held = controls.held
         try:
             if held is None:
                 held = case._control_module.send.HeldSendChild(owner.process)
             if held.exit_code is None:
                 held.reap(deadline=_until(deadline, 4))
-        except Exception:
-            pass
-        if held is None or held.exit_code is None:
+        except (Exception, KeyboardInterrupt):
+            pending.append(owner)
+        if held is None or held.exit_code is None or held.custody_lost:
             pending.append((owner, held))
-    if browser._process is not None and browser._process.returncode is None:
+    if (
+        browser is not None
+        and browser._process is not None
+        and browser._process.returncode is None
+    ):
         try:
             if not browser._exit_started:
-                browser.observe_exit(deadline=_until(deadline, 4))
-        except Exception:
-            pass
+                browser.observe_exit(deadline=_until(deadline, 4), cleanup_only=True)
+        except (Exception, KeyboardInterrupt):
+            pending.append(browser)
         if browser._process.returncode is None:
             pending.append(browser)
+    if browser is not None and browser._exit_cleanup_failed:
+        pending.append(browser)
     if pending:
         # A normal return would close the proof/pins while custody is uncertain.
         error = BrowserCustodyUnverified("installed-stock-browser-custody-retained")
         error.pending = pending
         raise error from None
+
+
+def _verify_stopped(original, deadline):
+    try:
+        original.require_stopped(deadline=_until(deadline))
+    except (Exception, KeyboardInterrupt):
+        raise BrowserCustodyUnverified(
+            "installed-stock-browser-stop-unverified"
+        ) from None
+
+
+def _retire_refused(
+    original,
+    case,
+    owner,
+    browser,
+    invitation,
+    operator,
+    broker,
+    deadline,
+    *,
+    interrupted,
+    role="primary",
+):
+    """Attempt each owned cleanup once; keep the workspace pins on uncertainty."""
+
+    def defer_interrupt(*_):
+        nonlocal interrupted
+        interrupted = True
+
+    try:
+        previous = signal.signal(signal.SIGINT, defer_interrupt)
+        try:
+            closers = [operator.close, broker.close]
+            if type(invitation) is foreground_invitation._Invitation:
+                closers.insert(0, invitation.discard)
+            failed = False
+            for close in closers:
+                try:
+                    close()
+                except (Exception, KeyboardInterrupt):
+                    failed = True
+            _reap_refused(case, owner, browser, deadline, role=role)
+            _verify_stopped(original, deadline)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        if failed or interrupted:
+            raise BrowserCustodyUnverified("installed-stock-browser-custody-retained")
+    except BrowserCustodyUnverified:
+        raise
+    except (Exception, KeyboardInterrupt):
+        raise BrowserCustodyUnverified(
+            "installed-stock-browser-custody-retained"
+        ) from None
+
+
+def _close_reaped_pty(owner):
+    if owner is not None and owner.process.returncode is not None:
+        try:
+            os.close(owner.master)
+        except (Exception, KeyboardInterrupt):
+            raise BrowserCustodyUnverified(
+                "installed-stock-browser-custody-retained"
+            ) from None
 
 
 def run_primary(
@@ -165,17 +239,17 @@ def run_primary(
         == case._browser
         and monotonic() < deadline < cleanup_deadline
     )
-    name = desktop.role
-    home, environment = desktop.browser_environment(deadline=_until(deadline))
-    browser = stock_browser.StockBrowser(
-        name,
-        getattr(handoff.args, name),
-        executable_sha256=handoff.receipt["browsers"][name]["executable_sha256"],
-        home=home,
-        desktop=environment,
-    )
-    owner = None
+    owner = browser = invitation = None
     try:
+        name = desktop.role
+        home, environment = desktop.browser_environment(deadline=_until(deadline))
+        browser = stock_browser.StockBrowser(
+            name,
+            getattr(handoff.args, name),
+            executable_sha256=handoff.receipt["browsers"][name]["executable_sha256"],
+            home=home,
+            desktop=environment,
+        )
         browser.start(deadline=_until(deadline))
         operator.prepare("blank", deadline=_until(deadline))
         owner = case.spawn_primary()
@@ -217,14 +291,23 @@ def run_primary(
         _require(
             held.exit_code == owner.process.returncode == 0 and not held.custody_lost
         )
-        original.require_stopped(deadline=_until(deadline))
+        _verify_stopped(original, deadline)
         sends = case.primary_send_attempts()
         return PrimaryObservation(original.store, held.exit_code, sends)
-    except BaseException:
-        operator.close()
-        broker.close()
-        _reap_refused(case, owner, browser, cleanup_deadline)
+    except BrowserCustodyUnverified:
+        raise  # A completed but unverified stopped readback does not authorize another.
+    except BaseException as refusal:
+        _retire_refused(
+            original,
+            case,
+            owner,
+            browser,
+            invitation,
+            operator,
+            broker,
+            cleanup_deadline,
+            interrupted=isinstance(refusal, KeyboardInterrupt),
+        )
         raise
     finally:
-        if owner is not None and owner.process.returncode is not None:
-            os.close(owner.master)
+        _close_reaped_pty(owner)

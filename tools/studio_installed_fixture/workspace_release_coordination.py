@@ -126,6 +126,22 @@ class ReceivedWorkspaceRelease:
     __slots__ = ("__weakref__",)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class RepeatAdmission:
+    """The authenticated new epoch and the exact primary release sent to it."""
+
+    primary_owner_sha256: str
+    repeat_owner_sha256: str
+    primary_stop_receipt_sha256: str
+
+
+def owner_digest(epoch):
+    _require(len(epoch) == 2 and all(map(_sha, epoch)), _SCOPE)
+    return sha256(
+        b"oc-box/studio/repeat-owner/v1\0" + b"".join(map(bytes.fromhex, epoch))
+    ).hexdigest()
+
+
 def _record(scope, projection, providers):
     """Accept precisely the bounded digest fields exported by the native witness."""
     _require(type(projection) is dict and projection.keys() == _PROJECTION)
@@ -404,6 +420,11 @@ class WorkspaceReleaseRelay:
                 )
                 _different(_epoch(self._record), epoch)
                 _write_one(self._sock, self._packet, current)
+                return RepeatAdmission(
+                    owner_digest(_epoch(self._record)),
+                    owner_digest(epoch),
+                    sha256(self._packet).hexdigest(),
+                )
         finally:
             self.close()
 
@@ -619,6 +640,7 @@ class _RepeatRelease:
     bound: tuple
     epoch: tuple[str, str]
     primary: _PrimaryProjection
+    primary_packet_sha256: str
 
     def _matches(self, binding):
         identity = binding[-1]
@@ -670,7 +692,9 @@ class RepeatReleaseChild(_ReleaseChild):
             data = _read_one(self._sock, self._parent, self._current, self._deadline)
             received = _projection(data, self._scope)
             _different(_epoch(received), epoch)
-            claim = _RepeatRelease(self, run, root, bound, epoch, received)
+            claim = _RepeatRelease(
+                self, run, root, bound, epoch, received, sha256(data).hexdigest()
+            )
             current = _live_repeat(run, root, self._scope, self._deadline)
             _require(claim._matches(current) and claim.current(), _SCOPE)
         # Publish only after the inherited endpoint has also closed.

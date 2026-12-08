@@ -187,6 +187,49 @@ class BrowserExit:
     ordinary_exit: bool
 
 
+def _reviewed_images(browser, executable, executable_sha256):
+    if browser == "brave" and executable == _BRAVE_ELF:
+        _require(
+            type(executable_sha256) is str
+            and re.fullmatch(r"[a-f0-9]{64}", executable_sha256),
+            "stock-browser-selection-unverified",
+        )
+        return ((_BRAVE_ELF, executable_sha256, 512 * _MIB),)
+    launcher, binary = stock_window._DEBIAN_FIREFOX_LAUNCH
+    _require(
+        browser == "firefox" and (executable, executable_sha256) == launcher,
+        "stock-browser-selection-unverified",
+    )
+    return tuple(
+        (path, digest, stock_window._LAUNCH_BYTES)
+        for path, digest in (launcher, binary)
+    )
+
+
+def verify_reviewed_inputs(browsers, *, deadline):
+    """Check both deployed launch profiles before either case can provision."""
+    _require(
+        type(browsers) is dict and browsers.keys() == {"brave", "firefox"},
+        "stock-browser-selection-unverified",
+    )
+    specs = tuple(
+        _reviewed_images(browser, *browsers[browser])
+        for browser in ("brave", "firefox")
+    )
+    with ExitStack() as files:
+        pins = tuple(_pin(files, *item, deadline) for spec in specs for item in spec)
+        _require(
+            len({(entry[2][0], entry[2][1]) for entry in pins}) == len(pins)
+            and all(
+                stock_window._file_stamp(os.fstat(fd))
+                == stock_window._file_stamp(path.lstat())
+                == stamp
+                for path, fd, stamp in pins
+            ),
+            "stock-browser-files-changed",
+        )
+
+
 class StockBrowser:
     """Launch once on the pre-admitted seat; never signal or adopt a browser.
 
@@ -205,23 +248,7 @@ class StockBrowser:
             "stock-browser-environment-unverified",
         )
         self._desktop = desktop.copy()
-        if browser == "brave" and executable == _BRAVE_ELF:
-            _require(
-                type(executable_sha256) is str
-                and re.fullmatch(r"[a-f0-9]{64}", executable_sha256),
-                "stock-browser-selection-unverified",
-            )
-            self._spec = ((_BRAVE_ELF, executable_sha256, 512 * _MIB),)
-        else:
-            launcher, binary = stock_window._DEBIAN_FIREFOX_LAUNCH
-            _require(
-                browser == "firefox" and (executable, executable_sha256) == launcher,
-                "stock-browser-selection-unverified",
-            )
-            self._spec = tuple(
-                (path, digest, stock_window._LAUNCH_BYTES)
-                for path, digest in (launcher, binary)
-            )
+        self._spec = _reviewed_images(browser, executable, executable_sha256)
         self._files = ExitStack()
         self._pins = ()
         self._process = None
@@ -230,6 +257,7 @@ class StockBrowser:
         self._navigation_started = False
         self._close_deadline = None
         self._exit_started = False
+        self._exit_cleanup_failed = False
 
     def _check_files(self):
         stamp = stock_window._file_stamp
@@ -366,7 +394,7 @@ class StockBrowser:
         _require(monotonic() < deadline, category)
         self._close_deadline = deadline
 
-    def observe_exit(self, *, deadline):
+    def observe_exit(self, *, deadline, cleanup_only=False):
         """Observe and reap by pidfd, with no signals or numeric-PID fallback.
 
         Timeout or lost status is incomplete. A later cleanup wait may still
@@ -376,7 +404,8 @@ class StockBrowser:
         _require(
             not self._binding
             and self._pidfd is not None
-            and self._process.returncode is None,
+            and self._process.returncode is None
+            and type(cleanup_only) is bool,
             category,
         )
         close_deadline = self._close_deadline
@@ -420,15 +449,19 @@ class StockBrowser:
             self._check_files()
             return BrowserExit(
                 code,
-                code == 0
+                not cleanup_only
+                and code == 0
                 and close_deadline is not None
                 and monotonic() < min(close_deadline, deadline),
             )
         except (OSError, BrowserUnverified, stock_window.WindowUnverified):
             return BrowserExit(code, False)
         finally:
-            pidfd, self._pidfd = self._pidfd, None
             try:
-                os.close(pidfd)
-            finally:
+                os.close(self._pidfd)
+                self._pidfd = None
                 self._files.close()
+            except (Exception, KeyboardInterrupt):
+                # Never use this pidfd again: close may already have taken effect.
+                self._exit_cleanup_failed = True
+                raise BrowserUnverified(category) from None

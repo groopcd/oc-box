@@ -41,6 +41,7 @@ _FORMAT = "oc-box-installed-studio-external-handoff-v3"
 _POLICY = ".github/studio-release-policy"
 _EXERCISE = "tools/exercise_studio_installed_podman.py"
 _FIXTURES = "tools/studio_installed_fixture"
+_FIXTURE_LIMIT = 96
 _CASE_WORKER = f"{_FIXTURES}/case_worker_coordination.py"
 _CAPTURE_MODULE = "original_capture_admission"
 _CAPTURE_IMPORTS = (
@@ -53,6 +54,24 @@ _CAPTURE_IMPORTS = (
     "original_pipewire_peer",
     _CAPTURE_MODULE,
 )
+_BROWSER_SUPERVISOR = "tools/studio_browser_supervision.py"
+_BROWSER_IMPORTS = (
+    "operator_coordination",
+    "operator_terminal",
+    "case_worker_coordination",
+    "send_coordination",
+    "conversion_stage_egress",
+    "conversion_registry_fence",
+    "conversion_registry_guardian",
+    "xorg_click_guest",
+    "xorg_click_trace",
+    "_xorg_click_kernel",
+    "xorg_click_loader",
+    "xorg_click_supervisor",
+    "xorg_click_broker_wire",
+    "xorg_click_scope",
+    "xorg_click_broker",
+)
 _GUEST_DEPLOYMENT = "studio_guest_deployment.py"
 _GUEST_STAGE = "--internal-ordered-stage-fd"
 _CASE_COLLECTOR = "run_workspace_only_v2_case"
@@ -60,8 +79,10 @@ _LOCAL_CASE_RUNNER = "--ordered-case-runner-fd"
 _LOCAL_CASE_EXERCISE = "--ordered-case-exercise-fd"
 _ORIGINAL_CAPTURE_SLOT = "original-capture-fd-v1"
 _XORG_ACTOR_SLOT = "xorg-actor-fd-v1"
+_OPERATOR_SLOT = "studio-operator-fd-v1"
 _SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux amd64 UAPI.
 _EXERCISE_XORG_BROKER = "_installed_studio_fixture.xorg_click_broker"
+_EXERCISE_OPERATOR = "_installed_studio_fixture.operator_coordination"
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _CONVERSION_STORE = "conversion-store"
 _CONVERSION_DIRS = (
@@ -470,13 +491,12 @@ def _ordered_exercise_source(path, expected):
     )
 
 
-def fixture_inputs(git, source, destination):
-    """Copy only reviewed fixture code and resources from the exact candidate."""
+def fixture_sources(git):
+    """Return only bounded regular, flat members of the exact candidate tree."""
     records = git("ls-tree", "-r", "-z", "HEAD", "--", _FIXTURES).split(b"\0")
-    require(len(records) <= 65)
-    pins = {}
-    destination.mkdir(mode=0o700)
-    for record in filter(None, records):
+    require(records[-1] == b"" and 0 < len(records) - 1 <= _FIXTURE_LIMIT)
+    tracked = {}
+    for record in records[:-1]:
         header, name = record.split(b"\t", 1)
         mode, kind, _ = header.split()
         relative = name.decode("ascii")
@@ -484,12 +504,23 @@ def fixture_inputs(git, source, destination):
         require(
             local != relative
             and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,100}", local)
+            and local not in tracked
             and local not in _PROVIDER_DONORS
             and mode in (b"100644", b"100755")
             and kind == b"blob"
         )
-        pins[local] = source_file(git, source, relative, copy_to=destination / local)
-    return pins
+        tracked[local] = relative
+    return tracked
+
+
+def fixture_inputs(git, source, destination):
+    """Copy only reviewed fixture code and resources from the exact candidate."""
+    tracked = fixture_sources(git)
+    destination.mkdir(mode=0o700)
+    return {
+        local: source_file(git, source, relative, copy_to=destination / local)
+        for local, relative in tracked.items()
+    }
 
 
 def _provider_sources(git):
@@ -955,6 +986,7 @@ class _CaseExerciseContext:
     _case_name: str
     _descriptor_cleanup: ExitStack
     _actor_loan: object = None
+    _operator_loan: object = None
     _source_inputs: object = None
     _case_binding: object = None
     _deadline: float = 0
@@ -969,6 +1001,45 @@ class _CaseExerciseContext:
             return self._take_xorg_actor()
         except (AttributeError, OSError, ValueError, struct.error):
             raise Refused("case-xorg-actor-loan-unverified") from None
+
+    def take_studio_operator(self):
+        """Consume the original supervisor's private primary-pair endpoint."""
+        try:
+            loan, case, inputs = (
+                self._operator_loan,
+                self._case_binding,
+                self._source_inputs,
+            )
+            module = sys.modules.get(_EXERCISE_OPERATOR)
+            require(
+                type(module) is ModuleType
+                and loan is not None
+                and case is not None
+                and inputs is not None
+                and case.name == self._case_name
+                and case.admission_sha256 == self.admission_sha256
+                and case.launcher_sha256 == self.launcher_sha256
+                and case.store_sha256 == self.store_sha256
+                and os.getppid() == self.parent_pid
+            )
+            scope = module.CaseScope(
+                case.name,
+                "primary",
+                case.uid,
+                case.gid,
+                self.boot,
+                case.admission_sha256,
+                inputs.exercise_sha256,
+                case.launcher_sha256,
+                case.store_sha256,
+                slot="primary-pair",
+            )
+            channel = module.ExerciseOperator(
+                loan._take(case.name), scope, deadline=self._deadline
+            )
+            return self._descriptor_cleanup.enter_context(channel)
+        except (AttributeError, OSError, ValueError, struct.error):
+            raise Refused("case-studio-operator-loan-unverified") from None
 
     def _take_xorg_actor(self):
         with ExitStack() as files:
@@ -1388,17 +1459,19 @@ def _case_interpreter(expected):
 
 
 @contextmanager
-def _capture_modules(source, commit, pins):
+def _capture_modules(source, commit, pins, *, browser=False):
     """Load only the candidate-pinned capture package in the root supervisor."""
     git = clean_git(source, commit, trusted_guest_checkout=True)
     package = "_studio_ordered_capture_fixture"
-    names = (package, *(package + "." + name for name in _CAPTURE_IMPORTS))
+    imports = _CAPTURE_IMPORTS + (_BROWSER_IMPORTS if browser else ())
+    names = (package, *(package + "." + name for name in imports))
     require(not any(name in sys.modules for name in names))
     parent = ModuleType(package)
+    parent.__package__ = package
     parent.__path__ = []
     sys.modules[package] = parent
     try:
-        for name, qualified in zip(_CAPTURE_IMPORTS, names[1:], strict=True):
+        for name, qualified in zip(imports, names[1:], strict=True):
             leaf = name + ".py"
             relative = f"{_FIXTURES}/{leaf}"
             path = _guest_root_path(source / relative)
@@ -1406,10 +1479,11 @@ def _capture_modules(source, commit, pins):
             require(data == git("show", f"HEAD:{relative}"))
             module = ModuleType(qualified)
             module.__file__ = str(path)
+            module.__package__ = package
             sys.modules[qualified] = module
             exec(compile(data, str(path), "exec"), module.__dict__)
             setattr(parent, name, module)
-        yield sys.modules[package + "." + _CAPTURE_MODULE]
+        yield parent if browser else sys.modules[package + "." + _CAPTURE_MODULE]
     finally:
         for name in reversed(names):
             sys.modules.pop(name, None)
@@ -1424,6 +1498,7 @@ def _run_workspace_only_v2_cases(
     capture_dir=None,
     capture_sessions=None,
     xorg_actor_endpoints=None,
+    browser_review=None,
 ):
     """Run the live ordered worker exchange in the privileged guest supervisor."""
     require(type(invocation) is GuestCaseBatch)
@@ -1474,6 +1549,30 @@ def _run_workspace_only_v2_cases(
     )
     launch_options = _case_options(invocation.runner_argv, switches=_CASE_SWITCHES)
     require(launch_options.pop("--work-dir"))
+    if browser_review is not None:
+        require(xorg_actor_endpoints is None)
+        source = _guest_root_path(Path(launch_options["--source"]), directory=True)
+        pins = admission["exercise_fixtures_sha256"]
+        browser_supervisor, _ = companion(
+            _guest_root_path(runner / _BROWSER_SUPERVISOR), runner_git, runner
+        )
+        plan_record, object_path = browser_review
+        with _capture_modules(
+            source, admission["source"]["commit"], pins, browser=True
+        ) as modules:
+            modules.stock_browser.verify_reviewed_inputs(
+                {
+                    name: (
+                        Path(launch_options["--" + name]),
+                        admission["browsers"][name]["executable_sha256"],
+                    )
+                    for name in _BROWSERS
+                },
+                deadline=min(deadline, monotonic() + 20),
+            )
+            plans, object_bytes = browser_supervisor.review(
+                sys.modules[__name__], modules, plan_record, object_path
+            )
     for case in invocation.cases:
         options = _case_options(case.runner_argv, switches=_CASE_SWITCHES)
         require(options.pop("--work-dir") and options == launch_options)
@@ -1541,7 +1640,7 @@ def _run_workspace_only_v2_cases(
             for _, _, prior in initial[:index]
         )
     )
-    for case, checked in zip(invocation.cases, initial, strict=True):
+    for case, binding, checked in zip(invocation.cases, bindings, initial, strict=True):
         require(recheck(case, initializing=True) == checked)
         handoff, batch, stock = checked
 
@@ -1570,15 +1669,24 @@ def _run_workspace_only_v2_cases(
             ]
 
         with ExitStack() as stack:
-            capture = None
-            actor = None
+            capture = actor = operator = serve = None
             if case.name in _BROWSERS:
                 source = _guest_root_path(
                     Path(launch_options["--source"]), directory=True
                 )
                 pins = admission["exercise_fixtures_sha256"]
-                desktop = stack.enter_context(
-                    _capture_modules(source, inputs.source_commit, pins)
+                loaded = stack.enter_context(
+                    _capture_modules(
+                        source,
+                        inputs.source_commit,
+                        pins,
+                        browser=browser_review is not None,
+                    )
+                )
+                desktop = (
+                    loaded.original_capture_admission
+                    if browser_review is not None
+                    else loaded
                 )
                 build = stack.enter_context(
                     desktop.build_worker(
@@ -1620,7 +1728,55 @@ def _run_workspace_only_v2_cases(
                     )
                 )
                 receiver.detach()
-                if xorg_actor_endpoints is not None:
+                if browser_review is not None:
+                    words = tuple(
+                        _case_child_words(
+                            case,
+                            deadline,
+                            boot,
+                            worker_sha,
+                            runner_sha,
+                            invocation.interpreter_sha256,
+                        )
+                    ) + ("--", *case.runner_argv, "--", *case.exercise_argv)
+                    endpoint, operator_wire, serve = stack.enter_context(
+                        browser_supervisor.primary(
+                            sys.modules[__name__],
+                            loaded,
+                            inputs,
+                            case,
+                            binding,
+                            boot,
+                            plan=plans[case.name],
+                            object_bytes=object_bytes,
+                            interpreter=interpreter,
+                            interpreter_sha=invocation.interpreter_sha256,
+                            runner_path=runner_path,
+                            words=words,
+                            source=source,
+                            pins=pins,
+                            session=session,
+                            display=display,
+                            browser=Path(launch_options["--" + case.name]),
+                            browser_sha=admission["browsers"][case.name][
+                                "executable_sha256"
+                            ],
+                            deadline=deadline,
+                        )
+                    )
+                    actor = stack.enter_context(
+                        coordination.XorgActorLoan(
+                            endpoint.fileno(), case.name, os.getpid()
+                        )
+                    )
+                    endpoint.detach()
+                    operator = stack.enter_context(
+                        coordination.StudioOperatorLoan(
+                            operator_wire.fileno(), case.name, os.getpid()
+                        )
+                    )
+                    operator_wire.detach()
+                elif xorg_actor_endpoints is not None:
                     endpoint = xorg_actor_endpoints[case.name]
                     actor = stack.enter_context(
                         coordination.XorgActorLoan(
@@ -1642,10 +1798,18 @@ def _run_workspace_only_v2_cases(
                     },
                     original_capture=capture,
                     xorg_actor=actor,
+                    studio_operator=operator,
                 )
             )
+
+            def spawn(*args):
+                process = child.spawn(*args)
+                if serve is not None:
+                    serve(process)
+                return process
+
             coordinator.accept_next(
-                child.spawn,
+                spawn,
                 snapshot_required=True,
                 expected_stock=stock,
                 expected_store_sha256=case.store_sha256,
@@ -1748,6 +1912,22 @@ def _case_child_modules(context):
     return coordination, contract, runner, runner_path
 
 
+def _operator_words(words):
+    if _OPERATOR_SLOT not in words:
+        return words, None, None
+    require(
+        len(words) >= 22
+        and words[0] in _BROWSERS
+        and words[-6] == _XORG_ACTOR_SLOT
+        and words[-3] == _OPERATOR_SLOT
+        and words.count(_OPERATOR_SLOT) == 1
+        and all(re.fullmatch(r"[1-9][0-9]{0,9}", word) for word in words[-2:])
+    )
+    fd, supervisor = map(int, words[-2:])
+    require(3 <= fd < 2**31 and 1 < supervisor < 2**31)
+    return words[:-3], fd, supervisor
+
+
 def _xorg_actor_words(words):
     if _XORG_ACTOR_SLOT not in words:
         return words, None, None
@@ -1809,6 +1989,18 @@ def _xorg_actor_loan(wire, coordination, case, supervisor):
         yield loan
 
 
+@contextmanager
+def _studio_operator_loan(wire, coordination, case, supervisor):
+    if wire is None:
+        require(supervisor is None)
+        yield None
+        return
+    loan = coordination.StudioOperatorLoan(wire.fileno(), case.name, supervisor)
+    wire.detach()
+    with loan:
+        yield loan
+
+
 def _workspace_only_v2_child(
     coordination,
     role,
@@ -1820,35 +2012,39 @@ def _workspace_only_v2_child(
     capture_supervisor=None,
     actor_fd=None,
     actor_supervisor=None,
+    operator_fd=None,
+    operator_supervisor=None,
 ):
-    with ExitStack() as capture_cleanup:
-        capture_wire = actor_wire = None
-        with ExitStack() as inherited:
-            try:
-                if capture_fd is not None:
-                    capture_wire = inherited.enter_context(
-                        socket.socket(fileno=capture_fd)
-                    )
-                if actor_fd is not None:
-                    actor_wire = inherited.enter_context(socket.socket(fileno=actor_fd))
-            except BaseException:
-                if capture_fd is not None and capture_wire is None:
-                    os.close(capture_fd)
-                if actor_fd is not None and actor_wire is None:
-                    os.close(actor_fd)
-                raise
-            return _workspace_only_v2_child_checked(
-                coordination,
-                role,
-                fd,
-                argv,
-                collect,
-                capture_cleanup,
-                capture_wire,
-                capture_supervisor,
-                actor_wire,
-                actor_supervisor,
-            )
+    with ExitStack() as capture_cleanup, ExitStack() as inherited:
+        pending = [
+            value for value in (capture_fd, actor_fd, operator_fd) if value is not None
+        ]
+        try:
+            wires = []
+            for value in (capture_fd, actor_fd, operator_fd):
+                wire = None
+                if value is not None:
+                    wire = inherited.enter_context(socket.socket(fileno=value))
+                    pending.remove(value)
+                wires.append(wire)
+        finally:
+            for value in pending:
+                os.close(value)
+        capture_wire, actor_wire, operator_wire = wires
+        return _workspace_only_v2_child_checked(
+            coordination,
+            role,
+            fd,
+            argv,
+            collect,
+            capture_cleanup,
+            capture_wire,
+            capture_supervisor,
+            actor_wire,
+            actor_supervisor,
+            operator_wire,
+            operator_supervisor,
+        )
 
 
 def _workspace_only_v2_child_checked(
@@ -1862,6 +2058,8 @@ def _workspace_only_v2_child_checked(
     capture_supervisor,
     actor_wire,
     actor_supervisor,
+    operator_wire,
+    operator_supervisor,
 ):
     """Own the private upstream channel and the next exact direct-child wait."""
     context = _case_child_arguments(argv)
@@ -1910,6 +2108,7 @@ def _workspace_only_v2_child_checked(
     inputs = inputs_from(admitted)
     supervisor_uid, supervisor_gid = (0, 0) if role == "worker" else own
     require(role != "worker" or capture_supervisor in (None, os.getppid()))
+    require(operator_supervisor in (None, capture_supervisor))
     with (
         coordination._WorkerChannel(
             fd,
@@ -1927,6 +2126,9 @@ def _workspace_only_v2_child_checked(
         _xorg_actor_loan(
             actor_wire, coordination, case, actor_supervisor
         ) as xorg_actor,
+        _studio_operator_loan(
+            operator_wire, coordination, case, operator_supervisor
+        ) as studio_operator,
     ):
 
         def recheck(*, initializing):
@@ -1967,8 +2169,11 @@ def _workspace_only_v2_child_checked(
                 *case.runner_argv,
                 _LOCAL_CASE_RUNNER,
             )
-            parent_words, parent_actor_fd, parent_actor = _xorg_actor_words(
+            parent_words, parent_operator_fd, parent_operator = _operator_words(
                 command_line[len(runner_command) + 1 :]
+            )
+            parent_words, parent_actor_fd, parent_actor = _xorg_actor_words(
+                parent_words
             )
             parent_words, _, parent_supervisor = _original_capture_words(parent_words)
             require(
@@ -1977,6 +2182,8 @@ def _workspace_only_v2_child_checked(
                 and parent_supervisor == capture_supervisor
                 and parent_actor == actor_supervisor
                 and (parent_actor_fd is None) == (xorg_actor is None)
+                and parent_operator == operator_supervisor
+                and (parent_operator_fd is None) == (studio_operator is None)
                 and os.getppid() == parent
             )
             store_root = None if case.name in _BROWSERS else batch / _CONVERSION_STORE
@@ -2003,6 +2210,7 @@ def _workspace_only_v2_child_checked(
                     _case_name=case.name,
                     _descriptor_cleanup=capture_cleanup,
                     _actor_loan=xorg_actor,
+                    _operator_loan=studio_operator,
                     _source_inputs=inputs,
                     _case_binding=binding,
                     _deadline=deadline,
@@ -2049,6 +2257,7 @@ def _workspace_only_v2_child_checked(
                 env=_case_environment(case, batch),
                 original_capture=capture,
                 xorg_actor=xorg_actor,
+                studio_operator=studio_operator,
             ) as child:
                 result, data = coordination._exchange(
                     inputs, binding, boot, deadline, child.spawn, snapshot_required=True
@@ -2068,7 +2277,8 @@ def _case_child_entry(role, before, after, *, collect=None):
     fd = int(after[0])
     require(fd >= 3 and os.get_inheritable(fd))
     os.set_inheritable(fd, False)
-    words, actor_fd, actor_supervisor = _xorg_actor_words(after[1:])
+    words, operator_fd, operator_supervisor = _operator_words(after[1:])
+    words, actor_fd, actor_supervisor = _xorg_actor_words(words)
     words, capture_fd, supervisor = _original_capture_words(words)
     if capture_fd is not None:
         require(
@@ -2078,6 +2288,7 @@ def _case_child_entry(role, before, after, *, collect=None):
         )
         os.set_inheritable(capture_fd, False)
     actor_adopted = False
+    operator_adopted = False
     try:
         if actor_fd is not None:
             require(
@@ -2091,6 +2302,20 @@ def _case_child_entry(role, before, after, *, collect=None):
             )
             os.set_inheritable(actor_fd, False)
             actor_adopted = True
+        if operator_fd is not None:
+            distinct = (fd, capture_fd, actor_fd)
+            require(
+                actor_fd is not None
+                and operator_supervisor == supervisor
+                and operator_fd not in distinct
+                and os.get_inheritable(operator_fd)
+                and all(
+                    not os.path.samestat(os.fstat(operator_fd), os.fstat(other))
+                    for other in distinct
+                )
+            )
+            os.set_inheritable(operator_fd, False)
+            operator_adopted = True
         context = _case_child_arguments(words)
         expected = (
             context.case.runner_argv
@@ -2099,6 +2324,8 @@ def _case_child_entry(role, before, after, *, collect=None):
         )
         require(tuple(before) == expected)
     except BaseException:
+        if operator_adopted:
+            os.close(operator_fd)
         if actor_adopted:
             os.close(actor_fd)
         if capture_fd is not None:
@@ -2114,6 +2341,8 @@ def _case_child_entry(role, before, after, *, collect=None):
         capture_supervisor=supervisor,
         actor_fd=actor_fd,
         actor_supervisor=actor_supervisor,
+        operator_fd=operator_fd,
+        operator_supervisor=operator_supervisor,
     )
 
 
@@ -2140,7 +2369,8 @@ def workspace_only_v2_exercise_bootstrap(argv):
     require(type(argv) in (list, tuple) and argv.count(_LOCAL_CASE_EXERCISE) == 1)
     split = argv.index(_LOCAL_CASE_EXERCISE)
     options = _case_options(argv[:split])
-    words, _, _ = _xorg_actor_words(argv[split + 2 :])
+    words, _, _ = _operator_words(argv[split + 2 :])
+    words, _, _ = _xorg_actor_words(words)
     words, _, _ = _original_capture_words(words)
     context = _case_child_arguments(words)
     require(tuple(argv[:split]) == context.case.exercise_argv[1:])
@@ -2285,11 +2515,18 @@ def main(argv=None):
         args.expect_guest_boot_id,
         args.expect_guest_disk_uuid,
     )
+    browser_review = (
+        args.studio_browser_plan,
+        args.expect_studio_browser_plan_sha256,
+        args.studio_xorg_object,
+    )
     if args.ordered_disposable_guest:
         if not all(guest_pins):
             parser.error("missing guest pins")
+        if not all(browser_review):
+            parser.error("missing reviewed browser plan and Xorg object")
         return _guest_deployment_entry(argv, args=args)
-    if any(pin is not None for pin in guest_pins):
+    if any(pin is not None for pin in (*guest_pins, *browser_review)):
         parser.error("guest pins require the ordered guest entry")
     return _main_batch(args, argv)
 
@@ -2323,6 +2560,9 @@ def _batch_parser():
         parser.add_argument("--expect-" + name, required=True)
     parser.add_argument("--preflight-image-archive", type=Path)
     parser.add_argument("--expect-preflight-image-sha256")
+    parser.add_argument("--studio-browser-plan", type=Path)
+    parser.add_argument("--expect-studio-browser-plan-sha256")
+    parser.add_argument("--studio-xorg-object", type=Path)
     parser.add_argument(
         "--ordered-disposable-guest",
         action="store_true",

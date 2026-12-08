@@ -40,7 +40,7 @@ from .xorg_click_guest import _BOOT, _BOOT_ID, _mount
 _CATEGORY = wire._CATEGORY
 _MAX_ACTIONS = 64
 _MAX_CASE_NS = 4 * 60 * 60 * trace._NS
-_MAX_STEP_NS = 30 * trace._NS
+_MAX_STEP_NS = collect._MAX_SECONDS * trace._NS
 _NO_ACTOR = "xorg-click-broker-actor-unverified"
 _NO_PLACEMENT = "xorg-click-broker-placement-unverified"
 private_pair = wire.private_pair
@@ -110,18 +110,25 @@ class ExerciseProcess:
     script: Path
 
 
-def _case_digest(inputs, case, boot):
+def _case_digest(inputs, case, boot, *, owner_role="primary"):
     _require(
         type(inputs) is BatchInputs
         and type(case) is CaseBinding
         and case.name in ("brave", "firefox")
+        and type(owner_role) is str
+        and (
+            owner_role == "primary" or (owner_role == "repeat" and case.name == "brave")
+        )
         and type(boot) is bytes
         and _BOOT.fullmatch(boot),
         _CATEGORY,
     )
-    return sha256(
-        b"oc-box/studio/xorg-action-broker/v1\0" + _binding(inputs, case, boot)
-    ).digest()
+    domain = (
+        b"oc-box/studio/xorg-action-broker/v1\0"
+        if owner_role == "primary"
+        else b"oc-box/studio/xorg-repeat-action-broker/v1\0"
+    )
+    return sha256(domain + _binding(inputs, case, boot)).digest()
 
 
 def _schedule(actions, browser):
@@ -308,11 +315,9 @@ def _stock_cookie(files, task, seat, uid, deadline):
 
 def _control_sample(control, case, seat, action, claimed, deadline):
     """Independently derive the route; the claimed AX extent is no authority."""
-    from . import x11_input as actor
-
     until = deadline / trace._NS
     xres, xi, xtest = scope_probe._extensions(control, until)
-    actor._xtest_version(control, xtest, until)
+    collect._xtest_version(control, xtest, until)
     window = collect._pointer_leaf(control, control.root, action.point, until)
     _require(
         collect._focus(control, until) == window and window != control.root,
@@ -325,7 +330,7 @@ def _control_sample(control, case, seat, action, claimed, deadline):
     viewport = collect._covers_document(control, target, claimed.document_rect, until)
     _require(viewport == claimed.viewport, _NO_PLACEMENT)
     devices = scope_probe._devices(control, xi, until)
-    actor._primary_mapping(control, until)
+    collect._primary_mapping(control, until)
     point = trace._sample_recipient(control, target, xres, until)
     _require(
         point == (action.point[0] - viewport[0], action.point[1] - viewport[1]),
@@ -478,6 +483,7 @@ class RootActionBroker(_Endpoint):
         pins,
         object_bytes,
         deadline,
+        owner_role="primary",
     ):
         super().__init__(control)
         self._files = ExitStack()
@@ -492,8 +498,17 @@ class RootActionBroker(_Endpoint):
                     _CATEGORY,
                 )
                 _case_live(deadline)
-                self._digest = _case_digest(inputs, case, boot)
+                self._digest = _case_digest(inputs, case, boot, owner_role=owner_role)
                 self._actions = _schedule(actions, case.name)
+                if owner_role == "repeat":
+                    roles = tuple(action.role for action in self._actions)
+                    _require(
+                        roles.count("repeat") == 1
+                        and not {"primary", "primary_original_open_code"}.intersection(
+                            roles
+                        ),
+                        _CATEGORY,
+                    )
                 _same_case_account(case)
                 setup_deadline = min(
                     deadline / trace._NS,
@@ -597,8 +612,12 @@ class RootActionBroker(_Endpoint):
                 and len(descriptors) == 2,
                 _CATEGORY,
             )
+            end = len(payload) - wire._PLACEMENT_EXPIRY.size
+            (placement_deadline,) = wire._PLACEMENT_EXPIRY.unpack_from(payload, end)
+            _step_live(placement_deadline, deadline)
+            deadline = placement_deadline
             claimed = wire.Placement.decode(
-                payload[len(prefix) :],
+                payload[len(prefix) : end],
                 browser=case.name,
                 role=action.role,
                 session=seat.session,
@@ -685,13 +704,23 @@ class ActorActionBroker(_Endpoint):
     """The exact installed exercise's control endpoint, never forwarded."""
 
     def __init__(
-        self, control, *, inputs, case, boot, supervisor_pid, supervisor_pidfd, deadline
+        self,
+        control,
+        *,
+        inputs,
+        case,
+        boot,
+        supervisor_pid,
+        supervisor_pidfd,
+        deadline,
+        owner_role="primary",
     ):
         super().__init__(control)
         try:
             with _fixed_errors():
                 _case_live(deadline)
-                self._digest = _case_digest(inputs, case, boot)
+                self._digest = _case_digest(inputs, case, boot, owner_role=owner_role)
+                self._owner_role = owner_role
                 uid, gid = _same_case_account(case)
                 _require(
                     os.getuid() == os.geteuid() == uid
@@ -722,6 +751,8 @@ class ActorActionBroker(_Endpoint):
             )
             claimed = wire.Placement.from_bound(placement)
             _require(claimed.scope.browser == self._case.name, _NO_PLACEMENT)
+            deadline = min(deadline, int(placement._deadline * trace._NS))
+            _step_live(deadline, self._deadline)
             expected = (self._supervisor, 0, 0)
             challenge, _ = wire.expect(
                 self._control, expected, deadline, liveness=self._supervisor_fd
@@ -747,7 +778,10 @@ class ActorActionBroker(_Endpoint):
             )
             wire.send(
                 self._control,
-                wire._PLACE + auth + claimed.encode(),
+                wire._PLACE
+                + auth
+                + claimed.encode()
+                + wire._PLACEMENT_EXPIRY.pack(until),
                 (placement.xorg_pidfd, placement.browser_pidfd),
             )
             payload, fds = wire.expect(

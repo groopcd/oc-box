@@ -368,8 +368,8 @@ class SeedReadback(unittest.TestCase):
 
 class PreparedLifetime(unittest.TestCase):
     def test_only_verified_seed_is_published_and_stage_stays_bound(self):
-        for fail_seed in (False, True):
-            with self.subTest(fail_seed=fail_seed), ExitStack() as stack:
+        for mode in ("valid", "invalid-seed", "different-store"):
+            with self.subTest(mode=mode), ExitStack() as stack:
                 root = Path(stack.enter_context(TemporaryDirectory()))
                 case, home = root / "send-workspace", root / "home"
                 home.mkdir()
@@ -398,10 +398,10 @@ class PreparedLifetime(unittest.TestCase):
                 )
                 store.provision.return_value = _CONTAINER, home, Mock(), mounts, state
                 store._inspect.return_value = {"State": state}, mounts
-                proof = SimpleNamespace(browser="brave")
+                proof = SimpleNamespace(browser="brave", store_sha256="a" * 64)
 
                 def seed(*_):
-                    if fail_seed:
+                    if mode == "invalid-seed":
                         raise ValueError("private diagnostic")
                     database.parent.mkdir()
                     with closing(sqlite3.connect(database)) as connection, connection:
@@ -436,8 +436,19 @@ class PreparedLifetime(unittest.TestCase):
                     "brave",
                     disk_mount=lambda _: handoff.mount,
                     deadline=deadline,
+                    expected_store_sha256="b" * 64
+                    if mode == "different-store"
+                    else proof.store_sha256,
                 )
-                if fail_seed:
+                if mode == "different-store":
+                    with self.assertRaises(setup.WorkspaceSetupRefused), fixture:
+                        self.fail(
+                            "published a workspace from a different ordered store"
+                        )
+                    self.assertFalse(case.exists())
+                    store.load.assert_not_called()
+                    store.provision.assert_not_called()
+                elif mode == "invalid-seed":
                     with self.assertRaisesRegex(
                         setup.WorkspaceSetupRefused,
                         "Studio stopped Send workspace was not verified",

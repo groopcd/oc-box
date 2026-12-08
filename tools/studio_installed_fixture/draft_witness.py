@@ -164,3 +164,16 @@ class DraftContinuity:
         _require(not self._lost and self._index == len(_ORDER))
         self._binding.recheck(deadline=self._deadline)
         return True
+
+    def require_chat_prompt(self, expected):
+        """Check the prescribed replacement in the original Chat editor before Send."""
+        _require(
+            self._index == len(_ORDER) and not self._lost and ax._fixture_line(expected)
+        )
+        with self._binding._observation(deadline=self._deadline) as read:
+            document = self._binding._anchors.document
+            tree = ax._TurnTree(read, document)
+            branch = ax._studio_view_path(tree, document, None)
+            path = _chat_path(tree, branch[-1], self._seed)
+            _require((*branch, *path) == self._paths["chat"])
+            _match_draft(read, path[-1], expected)

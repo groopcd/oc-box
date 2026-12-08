@@ -36,9 +36,11 @@ deadline = float(sys.argv[4])
 from hashlib import sha256
 digest = sha256(Path(__file__).read_bytes()).hexdigest()
 scope = operator["CaseScope"](
-    "firefox" if mode == "wrong-case" else "brave", "primary", uid, gid,
+    "firefox" if mode == "wrong-case" else "brave",
+    "repeat" if mode == "repeat-workflow" else "primary", uid, gid,
     boot, "1" * 64, digest, "2" * 64, "3" * 64,
-    slot="primary-pair" if mode.startswith("pair-") else "primary_original_open_code",
+    slot="repeat-workflow" if mode == "repeat-workflow" else
+         "primary-pair" if mode.startswith("pair-") else "primary_original_open_code",
 )
 try:
     if mode in ("fork", "rights", "surplus"):
@@ -65,12 +67,23 @@ try:
             if mode.startswith("pair-"):
                 assert client.primary_plan.actions()[1] == ("primary", (21, 31))
                 client.prepare("blank", deadline=deadline)
+            if mode == "repeat-workflow":
+                assert [role for role, _ in client.repeat_plan.actions()].count("repeat") == 1
+                client.prepare("blank", deadline=deadline)
             client.invitation(operator["Invitation"](link))
             if mode == "second-invitation":
                 client.invitation(operator["Invitation"](link))
             if mode == "wrong-origin":
                 manager = manager.replace("54321", "12345")
             review = operator["CropReview"]((1920, 1080), ((1, 10, 120, 25), (8, 60, 432, 45), (455, 72, 24, 24)))
+            if mode == "repeat-workflow":
+                for step in operator["_REPEAT_STEPS"]:
+                    if step == "crop-repeat":
+                        client.crop(review, manager_url=manager, deadline=deadline, step=step)
+                    else:
+                        client.prepare(step, deadline=deadline)
+                client.finish_repeat(deadline=deadline)
+                sys.exit(0)
             if mode.startswith("pair-"):
                 for step in operator["_PAIR_STEPS"]:
                     if step in operator["_PAIR_CROPS"]:
@@ -308,14 +321,28 @@ class KernelChannel(unittest.TestCase):
                 self.terminal.reset_mock()
                 self.terminal.crop.side_effect = [True, mode != "pair-decline-second"]
                 channel, peer = self.launch(mode, scope=scope)
+                observed = []
+
+                def action_ready(step):
+                    self.assertEqual(
+                        self.terminal.prepare.call_args.args,
+                        ("brave", step, plan.point(step)),
+                    )
+                    observed.append(step)
+
+                def serve():
+                    return channel.serve(
+                        peer,
+                        self.terminal,
+                        primary_plan=plan,
+                        action_ready=action_ready,
+                    )
+
                 if mode == "pair-wrong-crop":
                     with self.assertRaises(operator.OperatorRefused):
-                        channel.serve(peer, self.terminal, primary_plan=plan)
+                        serve()
                 else:
-                    self.assertIs(
-                        channel.serve(peer, self.terminal, primary_plan=plan),
-                        mode == "pair-success",
-                    )
+                    self.assertIs(serve(), mode == "pair-success")
                 self.assertEqual(
                     self.process.wait(timeout=3), 0 if mode == "pair-success" else 19
                 )
@@ -339,6 +366,33 @@ class KernelChannel(unittest.TestCase):
                             for call in self.terminal.prepare.call_args_list
                         )
                     )
+                self.assertEqual(
+                    observed,
+                    list(operator._PRIMARY_ACTIONS)[
+                        : 8 if mode == "pair-success" else 6
+                    ],
+                )
+
+    def test_brave_repeat_uses_distinct_scope_plan_invitation_and_one_crop(self):
+        scope = replace(self.scope, slot="repeat-workflow", owner_role="repeat")
+        with self.assertRaises(operator.OperatorRefused):
+            replace(scope, browser="firefox")
+        plan = operator.RepeatPlan("a" * 64, "b" * 64, ((20, 30),) * 12)
+        channel, peer = self.launch("repeat-workflow", scope=scope)
+        dispatched = []
+        self.assertTrue(
+            channel.serve(
+                peer, self.terminal, repeat_plan=plan, action_ready=dispatched.append
+            )
+        )
+        self.assertEqual(self.process.wait(timeout=3), 0)
+        self.assertEqual(dispatched, list(operator._REPEAT_ACTIONS))
+        self.terminal.invitation.assert_called_once()
+        self.assertEqual(
+            self.terminal.invitation.call_args.args[:2], ("brave", "repeat")
+        )
+        self.terminal.crop.assert_called_once()
+        self.assertEqual(self.terminal.crop.call_args.args[:2], ("brave", "repeat"))
 
     def test_wrong_pidfd_does_not_reach_the_terminal(self):
         channel, peer = self.launch("success")

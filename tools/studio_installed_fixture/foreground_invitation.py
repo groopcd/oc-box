@@ -64,6 +64,10 @@ class _Invitation:
         _require(link is not None)
         return link.decode("ascii")
 
+    def discard(self):
+        """Retire an invitation that failed before the one-use display."""
+        self._link = None
+
 
 def _parse(body):
     _require(len(body) <= _LIMIT)

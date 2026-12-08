@@ -193,3 +193,26 @@ class OrderedExerciseTests(unittest.TestCase):
                     callback()
                 self.assertTrue(all(item is context for item in calls))
             self.assertIsNone(exercise._admitted_handoff)
+
+    def test_disabled_ordered_browser_refuses_before_taking_any_custody(self):
+        handoff = SimpleNamespace(profile=contract.WORKSPACE_ONLY_V2_PROFILE)
+        with (
+            patch.object(exercise, "_admitted_handoff", None),
+            patch.object(exercise, "host_process"),
+            patch.object(exercise, "exercise_parser"),
+            patch.object(exercise, "admit_exercise", return_value=(handoff, contract)),
+            patch.object(exercise, "fixture_modules") as fixtures,
+        ):
+            for name in ("brave", "firefox"):
+                with (
+                    self.subTest(name=name),
+                    self.assertRaises(exercise.LiveDriversUnavailable),
+                ):
+                    exercise.run_workspace_only_v2_case(
+                        name,
+                        argv=[],
+                        deadline=monotonic() + 5,
+                        context=object(),
+                    )
+                self.assertIsNone(exercise._admitted_handoff)
+            fixtures.assert_not_called()

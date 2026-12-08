@@ -63,14 +63,13 @@ remains authoritative.
    projection is single-use. Approval of the three exact rectangles is
    separate from the privileged loan.
 
-The isolated exercise starts a new session with `/dev/null`. It cannot use
-the adapter's direct `/dev/tty` reviewer. A separately authenticated operator
-relay must validate a fresh display of the exact ordered `AreaReview.rects`,
-the retained stage/binding and deadline, and the two-sample, hidden-cursor
-scope. The adapter should return the original `AreaReview` object to
-`AreaCapture` only after that decision and a binding recheck. The capture
-descriptor itself provides no operator approval. Until the separate relay is
-integrated, ordered capture refuses at review.
+The isolated exercise starts a new session with `/dev/null`. It uses the
+root supervisor's separate controlling terminal through `take_studio_operator()`.
+For the primary pair, the operator sees one private invitation and two
+independently reviewed crop requests for the same original tab. Only the
+original bounded `AreaReview` is returned to `AreaCapture`, after the matching
+approval and a binding recheck. The capture descriptor itself provides no
+operator approval.
 
 ## Host and guest requirements
 
@@ -136,14 +135,35 @@ ordered accessor has no public path, environment selector or report-channel
 authority. A capture-only deployment can omit the map; the Xorg accessor
 then refuses.
 
-The transport does not start or drive a root monitor. That monitor must
-own `RootActionBroker` and its exact loader child waits on its own root
-process main thread. It supplies the broker's pinned Python, fixture sources,
-and BPF object bytes and the fixed, independently reviewed `Action(role,
-point)` sequence for the exact browser account. Before serving it must bind
-the exact live `ExerciseProcess` and its original runner using independent
-argv/script expectations and retained pidfds. Each `serve_next` still needs
-the donor's `StockSeat` with held original stock browser and Xorg pidfds and
-the independently admitted session/display. Scope changes, bad/residual
-steps, monitor loss, and absent guest authority refuse. An endpoint alone
-does not schedule a click.
+The ordered deployment appends a third browser-only slot after the Xorg slot:
+`studio-operator-fd-v1 <operator-fd> <root-supervisor-pid>`. The root main
+thread owns both protocols and all exact loader waits. It acquires the actor
+and original runner pidfds using their fixed launch commands under the
+original direct worker. After each approved preparation it acknowledges the
+actor, then serves the next independently scheduled broker step. The broker
+binds the stock browser child and the Xorg listener independently; the actor's
+placement and pidfd loans are comparisons against those pins. A terminal
+`READY` or crop approval supplies no Send or native completion evidence.
+
+The ordered guest invocation requires `--studio-browser-plan`, its
+`--expect-studio-browser-plan-sha256`, and `--studio-xorg-object`. These
+are root-controlled input files; their paths do not go to any case account.
+The plan is private JSON with `format` set to
+`oc-box-studio-primary-plan-v1`, `conmon_sha256` and `crun_sha256`, and
+two point maps (`brave` and `firefox`). Each map has the exact keys in
+`PrimaryPlan._POINTS`, each value a pair of screen coordinates. The root
+broker uses `PrimaryPlan.actions()` in its fixed order. The object must
+match the existing stock Xorg BPF SHA-256; the runner does not build or
+select a replacement. The installed production input verifier remains
+closed; this transport does not establish live browser acceptance.
+
+Brave repeat is a separate owner and stock window on the same stopped
+workspace. The exercise can consume `context.take_studio_repeat()` only
+after the primary's ordinary browser exit, exact owner reap, and stopped
+readback. The accessor must return a fresh `ActorActionBroker` and
+`ExerciseOperator` for the same case, with broker owner role `repeat`,
+operator slot `repeat-workflow`, and the fixed `RepeatPlan`. The repeat
+monitor must bind the new stock browser process and use that plan's
+`actions()`; it must not reset or reuse
+the primary broker. The current privileged runner supplies only the primary
+pair, so the missing repeat loan leaves the ordered case incomplete.

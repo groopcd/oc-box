@@ -539,7 +539,7 @@ def observe_original_pair(
 ):
     """One exact operator review followed by two independently sampled roles."""
     from .original_capture_admission import DesktopAdmission
-    from .operator_coordination import CropReview, ExerciseOperator, _PAIR_CROPS
+    from .operator_coordination import CropReview, ExerciseOperator
 
     area._require(
         type(desktop) is DesktopAdmission
@@ -574,8 +574,7 @@ def observe_original_pair(
             or (
                 type(operator) is ExerciseOperator
                 and operator._scope.browser == browser._browser
-                and operator._scope.slot == "primary-pair"
-                and operator_step in _PAIR_CROPS
+                and operator.crop_role(operator_step) is not None
             )
         ),
         _SEAT,

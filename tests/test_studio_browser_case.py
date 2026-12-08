@@ -18,6 +18,53 @@ from tools.studio_installed_fixture import (
 
 
 class BrowserPrimaryTests(unittest.TestCase):
+    def test_refusal_cleanup_attempts_each_operation_and_retains_on_interrupt(self):
+        for stage in ("invitation", "operator", "broker", "reap", "original"):
+            with self.subTest(stage=stage):
+                events = Mock()
+                original, control, broker = (
+                    events.original,
+                    events.control,
+                    events.broker,
+                )
+                invitation = browser_case.foreground_invitation._Invitation(
+                    "http://manager.example/studio", "http://native.example", b"secret"
+                )
+                target = {
+                    "operator": control.close,
+                    "broker": broker.close,
+                    "reap": events.reap,
+                }.get(stage)
+                if target is not None:
+                    target.side_effect = KeyboardInterrupt
+                discard = Mock(
+                    side_effect=KeyboardInterrupt if stage == "invitation" else None
+                )
+                with (
+                    patch.object(type(invitation), "discard", discard),
+                    patch.object(browser_case, "_reap_refused", events.reap),
+                    self.assertRaises(browser_case.BrowserCustodyUnverified),
+                ):
+                    browser_case._retire_refused(
+                        original,
+                        object(),
+                        object(),
+                        object(),
+                        invitation,
+                        control,
+                        broker,
+                        monotonic() + 10,
+                        interrupted=stage == "original",
+                    )
+                discard.assert_called_once()
+                control.close.assert_called_once()
+                broker.close.assert_called_once()
+                events.reap.assert_called_once()
+                if stage == "reap":
+                    original.require_stopped.assert_not_called()
+                else:
+                    original.require_stopped.assert_called_once()
+
     def drive(self, *, original_visible=True, different_owner=False):
         events = []
         owner, browser, tab, broker = object(), object(), Mock(), object()
@@ -217,8 +264,13 @@ class BrowserPrimaryTests(unittest.TestCase):
     def test_ordinary_browser_close_precedes_owner_disconnect_and_stopped_readback(
         self,
     ):
-        for ordinary in (True, False):
-            with self.subTest(ordinary=ordinary):
+        for ordinary, stopped in (
+            (True, True),
+            (False, True),
+            (False, False),
+            (True, False),
+        ):
+            with self.subTest(ordinary=ordinary, stopped=stopped):
                 events = Mock()
                 browser, owner, desktop, original, case = (
                     events.browser,
@@ -251,6 +303,10 @@ class BrowserPrimaryTests(unittest.TestCase):
                 browser.observe_exit.return_value = (
                     browser_case.stock_browser.BrowserExit(0, ordinary)
                 )
+                if not stopped:
+                    original.require_stopped.side_effect = ValueError(
+                        "unverified exact stop"
+                    )
                 handoff = SimpleNamespace(
                     args=SimpleNamespace(brave=Path("/fixture/brave")),
                     receipt={"browsers": {"brave": {"executable_sha256": "a" * 64}}},
@@ -277,8 +333,9 @@ class BrowserPrimaryTests(unittest.TestCase):
                     ),
                 ):
                     until = monotonic() + 10
-                    if ordinary:
-                        result = browser_case.run_primary(
+
+                    def run():
+                        return browser_case.run_primary(
                             handoff,
                             original,
                             case,
@@ -288,22 +345,21 @@ class BrowserPrimaryTests(unittest.TestCase):
                             deadline=until,
                             cleanup_deadline=until + 5,
                         )
-                        self.assertIs(result.store, original.store)
+
+                    if ordinary and stopped:
+                        self.assertIs(run().store, original.store)
                     else:
-                        with self.assertRaises(browser_case.BrowserCaseRefused):
-                            browser_case.run_primary(
-                                handoff,
-                                original,
-                                case,
-                                desktop,
-                                broker,
-                                channel,
-                                deadline=until,
-                                cleanup_deadline=until + 5,
-                            )
+                        failure = (
+                            browser_case.BrowserCaseRefused
+                            if stopped
+                            else browser_case.BrowserCustodyUnverified
+                        )
+                        with self.assertRaises(failure):
+                            run()
 
                 names = [entry[0] for entry in events.mock_calls]
                 self.assertLess(names.index("unbind"), names.index("browser.arm_close"))
+                original.require_stopped.assert_called_once()
                 if ordinary:
                     joined = [
                         "browser.arm_close",
@@ -317,5 +373,9 @@ class BrowserPrimaryTests(unittest.TestCase):
                     events.reap_refused.assert_not_called()
                 else:
                     events.reap_refused.assert_called_once()
+                    self.assertLess(
+                        names.index("reap_refused"),
+                        names.index("original.require_stopped"),
+                    )
                     events.disconnect_owner.assert_not_called()
                     case.collect_primary.assert_not_called()

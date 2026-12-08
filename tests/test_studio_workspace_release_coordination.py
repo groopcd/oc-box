@@ -443,11 +443,16 @@ class WorkspaceReleaseTests(unittest.TestCase):
             relay.collect(primary, chat=chat, original=original)
             self.assertEqual(primary.exit_code, 0)
             self.assertFalse(primary.custody_lost)
+            expected = release.RepeatAdmission(
+                release.owner_digest(release._epoch(relay._record)),
+                release.owner_digest(tuple(map(_digest, _NEW))),
+                sha256(relay._packet).hexdigest(),
+            )
             repeat, commands, notices = stack.enter_context(
                 self.launch(relay.repeat_fd(), "repeat", "clean")
             )
             self.assertNotEqual(primary._pid, repeat._pid)
-            self.assertIsNone(relay.deliver(repeat))  # No native or acceptance verdict.
+            self.assertEqual(relay.deliver(repeat), expected)
             self.assertEqual(_read(notices, self.deadline), b"r")
             with self.assertRaises(_REFUSAL), relay.repeat_fd():
                 self.fail("a replacement repeat child was allowed")

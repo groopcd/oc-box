@@ -33,7 +33,15 @@ _CASE_MAX = 16 * 1024
 _SECOND = 10**9
 _MAX_SECONDS = 600
 _RESULT = b"OSR1"
+_REPEAT_RESULT = b"OSR2"
 _RESULT_FIELDS = {"binding", "browser", "case_sha256", "role", "sends"}
+_REPEAT_PROOF_FIELDS = {
+    "repeat_before_send_turns_sha256",
+    "repeat_stopped_turns_sha256",
+    "repeat_scope_sha256",
+    "repeat_verified_prior_stop_receipt_sha256",
+    "repeat_reaped_owner_sha256",
+}
 _SEND_FIELDS = {
     "checks",
     "native",
@@ -92,7 +100,7 @@ def _case_browser(role, browser):
     )
 
 
-def _result_record(scope, role, browser, case_sha256, evidence):
+def _result_record(scope, role, browser, case_sha256, evidence, *, repeat=None):
     """Validate the fixed finalized fields independently of other evidence."""
     roles = _ROLES[role][1]
     _result_require(
@@ -125,12 +133,21 @@ def _result_record(scope, role, browser, case_sha256, evidence):
     _result_require(
         len(native_ids) == 2 * len(roles) and len(provider_ids) == len(roles)
     )
+    if role == "repeat":
+        _result_require(
+            type(repeat) is dict
+            and repeat.keys() == _REPEAT_PROOF_FIELDS
+            and all(map(release._sha, repeat.values()))
+        )
+    else:
+        _result_require(repeat is None)
     return {
         "binding": scope._wire(),
         "browser": browser,
         "case_sha256": case_sha256,
         "role": role,
         "sends": evidence,
+        **({"repeat": repeat} if repeat is not None else {}),
     }
 
 
@@ -154,6 +171,7 @@ class ParentForegroundControls:
         self._reserved = self._spent = self._result_spent = False
         self._scope = self._case_sha256 = None
         self.held = None
+        self.repeat_proof = None
         with ExitStack() as cleanup:
             self.attempts = tuple(
                 cleanup.enter_context(send.ParentSendAttempt(item))
@@ -263,7 +281,17 @@ class ParentForegroundControls:
                     held._peek()  # A still-pinned, unreaped zombie is valid here.
 
                 packet = release._read_one(self._result, held._pid, current, deadline)
-                record = release._decode(packet, _RESULT, _RESULT_FIELDS, self._scope)
+                if self._role == "repeat":
+                    record = release._decode(
+                        packet, _REPEAT_RESULT, _RESULT_FIELDS | {"repeat"}, self._scope
+                    )
+                    repeat = record["repeat"]
+                    _result_require(type(repeat) is dict)
+                else:
+                    record = release._decode(
+                        packet, _RESULT, _RESULT_FIELDS, self._scope
+                    )
+                    repeat = None
                 evidence = record["sends"]
                 _result_require(
                     record
@@ -273,6 +301,7 @@ class ParentForegroundControls:
                         self._browser,
                         self._case_sha256,
                         evidence,
+                        repeat=repeat,
                     )
                 )
 
@@ -290,6 +319,7 @@ class ParentForegroundControls:
                     and held.exit_code == 0
                     and not held.custody_lost
                 )
+                self.repeat_proof = repeat
                 return evidence
         except Exception:
             raise ForegroundResultRefused(_RESULT_REFUSED) from None
@@ -335,14 +365,23 @@ class _ChildResult(release._ReleaseChild):
         super().__init__(fd, scope, deadline=deadline)
         self._role, self._case_sha256 = role, sha256(case_plan).hexdigest()
 
-    def publish(self, *, browser, evidence):
+    def publish(self, *, browser, evidence, repeat=None):
         try:
             with self._use():
                 record = _result_record(
-                    self._scope, self._role, browser, self._case_sha256, evidence
+                    self._scope,
+                    self._role,
+                    browser,
+                    self._case_sha256,
+                    evidence,
+                    repeat=repeat,
                 )
                 release._write_one(
-                    self._sock, release._encode(_RESULT, record), self._current
+                    self._sock,
+                    release._encode(
+                        _RESULT if repeat is None else _REPEAT_RESULT, record
+                    ),
+                    self._current,
                 )
         except Exception:
             raise ForegroundResultRefused(_RESULT_REFUSED) from None
