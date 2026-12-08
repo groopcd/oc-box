@@ -219,7 +219,8 @@ def _private_disk(runner, path, uuid):
         os.close(fd)
 
 
-def _login(runner, case_name):
+def _login(runner, case_name, *, deadline_ns=None):
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
     name = "studio-" + case_name
     account = pwd.getpwnam(name)
     home = runner._STOCK_HOMES / name
@@ -244,7 +245,11 @@ def _login(runner, case_name):
     info = bus.lstat()
     _require(stat.S_ISSOCK(info.st_mode) and info.st_uid == account.pw_uid)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-        peer.settimeout(2)
+        peer.settimeout(
+            2
+            if deadline_ns is None
+            else runner._approval_remaining(deadline_ns, seconds=2)
+        )
         peer.connect(str(bus))
         pid, uid, _ = struct.unpack(
             "=iII", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -254,7 +259,7 @@ def _login(runner, case_name):
     # alone and arbitrary shell processes started with a fabricated HOME.
     login = runner._guest_root_path(Path("/usr/bin/loginctl"))
     fields = ("UID", "Name", "RuntimePath", "Sessions", "State")
-    values = _logind(runner, login, "show-user", str(account.pw_uid), fields)
+    values = _logind(runner, login, "show-user", str(account.pw_uid), fields, **budget)
     _require(
         values["UID"] == str(account.pw_uid)
         and values["Name"] == name
@@ -267,7 +272,12 @@ def _login(runner, case_name):
     for session in sessions:
         _require(re.fullmatch(r"[A-Za-z0-9]{1,32}", session))
         values = _logind(
-            runner, login, "show-session", session, ("User", "Remote", "State", "Class")
+            runner,
+            login,
+            "show-session",
+            session,
+            ("User", "Remote", "State", "Class"),
+            **budget,
         )
         _require(values["User"] == str(account.pw_uid) and values["Remote"] == "no")
         if values["State"] in ("online", "active") and values["Class"] == "user":
@@ -286,7 +296,8 @@ def _login(runner, case_name):
     )
 
 
-def _logind(runner, login, command, subject, fields):
+def _logind(runner, login, command, subject, fields, *, deadline_ns=None):
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
     output = (
         runner.command(
             [
@@ -300,6 +311,7 @@ def _logind(runner, login, command, subject, fields):
             "/",
             seconds=5,
             maximum=4096,
+            **budget,
         )
         .decode("ascii")
         .splitlines()
@@ -845,8 +857,11 @@ def _fresh_inputs(runner, contract, args, candidate, checkout, podman):
     return paths
 
 
-def _installed_readback(runner, contract, case, batch, shared, source_git, interpreter):
+def _installed_readback(
+    runner, contract, case, batch, shared, source_git, interpreter, *, deadline_ns=None
+):
     """Read the exact installation as root without importing or executing it."""
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
     uid = case.uid
     mount = _disk(batch)
     install = batch / "installation"
@@ -857,6 +872,8 @@ def _installed_readback(runner, contract, case, batch, shared, source_git, inter
     package = site / "oc_box"
 
     def owned(path, directory=False):
+        if deadline_ns is not None:
+            runner._approval_remaining(deadline_ns)
         info = path.lstat() if directory else _mount_file(path, mount)
         _require(
             path.resolve(strict=True) == path
@@ -876,12 +893,12 @@ def _installed_readback(runner, contract, case, batch, shared, source_git, inter
     launcher = install / "bin/oc-box"
     _require(owned(launcher).st_mode & 0o100)
     _, script = runner.read_pin(
-        launcher, maximum=8192, expected=case.launcher_sha256, read=True
+        launcher, maximum=8192, expected=case.launcher_sha256, read=True, **budget
     )
     _require(script.startswith(b"#!" + os.fsencode(python) + b"\n"))
     cfg = install / "pyvenv.cfg"
     owned(cfg)
-    _, settings = runner.read_pin(cfg, maximum=8192, read=True)
+    _, settings = runner.read_pin(cfg, maximum=8192, read=True, **budget)
     _require(
         [
             line
@@ -891,6 +908,8 @@ def _installed_readback(runner, contract, case, batch, shared, source_git, inter
         == [b"include-system-site-packages = false"]
     )
     for entry in site.iterdir():
+        if deadline_ns is not None:
+            runner._approval_remaining(deadline_ns)
         name = entry.name
         _require(
             not entry.is_symlink()
@@ -900,7 +919,7 @@ def _installed_readback(runner, contract, case, batch, shared, source_git, inter
         if name.endswith(".pth"):
             owned(entry)
             _require(name == "distutils-precedence.pth")
-            _, shim = runner.read_pin(entry, maximum=1024, read=True)
+            _, shim = runner.read_pin(entry, maximum=1024, read=True, **budget)
             _require(
                 shim == b"import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = "
                 b"os.environ.get(var, 'local') == 'local'; "
@@ -915,16 +934,20 @@ def _installed_readback(runner, contract, case, batch, shared, source_git, inter
             continue
         owned(entry)
         relative = entry.relative_to(package).as_posix()
-        runner.read_pin(entry, maximum=48 * runner._MIB, expected=paths[relative])
+        runner.read_pin(
+            entry, maximum=48 * runner._MIB, expected=paths[relative], **budget
+        )
         seen.add(relative)
     _require(seen == paths.keys())
     for relative, digest in shared["installation_data_sha256"].items():
         owned(install / relative)
-        runner.read_pin(install / relative, maximum=6 * runner._MIB, expected=digest)
+        runner.read_pin(
+            install / relative, maximum=6 * runner._MIB, expected=digest, **budget
+        )
     for relative in shared[contract.VIEWPORT_DEPENDENCY_PINS]:
         owned(site / relative)
     runner.verify_viewport_install(
-        site, shared[contract.VIEWPORT_DEPENDENCY_PINS], owner=uid
+        site, shared[contract.VIEWPORT_DEPENDENCY_PINS], owner=uid, **budget
     )
     fixture = batch / "inputs/live-fixtures"
     owned(fixture, directory=True)
@@ -935,14 +958,20 @@ def _installed_readback(runner, contract, case, batch, shared, source_git, inter
     for name, digest in shared["exercise_fixtures_sha256"].items():
         _require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,100}", name))
         owned(fixture / name)
-        runner.read_pin(fixture / name, maximum=runner._MIB, expected=digest)
+        runner.read_pin(fixture / name, maximum=runner._MIB, expected=digest, **budget)
     source = Path(case.exercise_argv[case.exercise_argv.index("--source") + 1])
+    if deadline_ns is not None:
+        # The preparation-time reader has no approval budget.
+        source_git = runner.clean_git(
+            source, shared["source"]["commit"], trusted_guest_checkout=True, **budget
+        )
     runner.check_provider_inputs(
         source_git,
         source,
         batch / "inputs/provider-fixtures",
         shared["exercise_provider_donors_sha256"],
         owner=uid,
+        **budget,
     )
 
 
@@ -1178,7 +1207,9 @@ def supervise(runner, argv, args, *, approval_review=None):
             first_receipt = None
 
             def recheck(case=None, *, deadline_ns=None):
+                budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
                 if deadline_ns is not None:
+                    _require(case is not None and case.name == "conversion-approve")
                     _require(monotonic_ns() < deadline_ns)
                 _require(
                     _guest_identity(args.expect_guest_boot_id) == guest
@@ -1186,7 +1217,7 @@ def supervise(runner, argv, args, *, approval_review=None):
                 )
                 check_run()
                 for name, evidence in accounts.items():
-                    _require(_login(runner, name) == evidence)
+                    _require(_login(runner, name, **budget) == evidence)
                     binding, prior, home_mount = stock[name]
                     _require(
                         runner._stock_case_identity(worker, binding, boot) == prior
@@ -1232,7 +1263,14 @@ def supervise(runner, argv, args, *, approval_review=None):
                     for source_key in ("wheel", "sdist"):
                         _mount_file(batch / "dist" / paths[source_key].name, mount)
                     _installed_readback(
-                        runner, contract, case, batch, shared, source_git, interpreter
+                        runner,
+                        contract,
+                        case,
+                        batch,
+                        shared,
+                        source_git,
+                        interpreter,
+                        **budget,
                     )
                     if case.name not in _BROWSERS:
                         _require_conversion_socket(batch, case.name, case.uid)
@@ -1248,6 +1286,7 @@ def supervise(runner, argv, args, *, approval_review=None):
                                 boot,
                                 root,
                                 initializing=before,
+                                **budget,
                             )
                             == store_pins[case.name]
                         )
