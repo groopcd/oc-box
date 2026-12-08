@@ -30,6 +30,7 @@ class _LocalSibling:
         self._profile = profile
         self._owner = current_thread()
         self._live = True
+        self._daemon_reap = None
         self._root = authority._open(resources, "/", _DIR)
         self._proc = authority._open(resources, "proc", _DIR, self._root)
         self._task = authority._open(resources, "1", _DIR, self._proc)
@@ -93,7 +94,8 @@ class _LocalSibling:
         return self
 
     def reap_adopted_daemon(self, daemon, native, monitor, *, deadline):
-        """Consume only the original daemon wait after native's exact EOF reap."""
+        """Consume the original daemon wait once across retirement rechecks."""
+        self.current(deadline=deadline)
         _require(
             type(daemon) is terminal._Process
             and type(native) is terminal._Process
@@ -105,6 +107,16 @@ class _LocalSibling:
             and signal.getsignal(signal.SIGCHLD) is signal.SIG_DFL
         )
         native.reaped()
+        if self._daemon_reap is not None:
+            held_daemon, held_native, held_monitor = self._daemon_reap
+            _require(
+                daemon is held_daemon
+                and native is held_native
+                and monitor is held_monitor
+            )
+            daemon.reaped()
+            self.census(deadline=deadline)
+            return
         while True:
             self.current(deadline=deadline)
             old = os.waitid(
@@ -119,6 +131,7 @@ class _LocalSibling:
                 _require(os.waitid(os.P_PIDFD, daemon._pidfd, os.WEXITED) == old)
                 daemon.reaped()
                 self.census(deadline=deadline)
+                self._daemon_reap = daemon, native, monitor
                 return
             sleep(min(0.02, max(0, deadline - monotonic())))
 

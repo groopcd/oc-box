@@ -39,6 +39,7 @@ class TerminalSiblingTests(unittest.TestCase):
     def test_adopted_daemon_wait_consumes_only_the_original_pidfd(self):
         module = sibling.terminal
         scope = object.__new__(sibling._LocalSibling)
+        scope._daemon_reap = None
         original = object.__new__(module._Process)
         retirement = object.__new__(module.GuestNativeRetirement)
         original.pid = 2
@@ -63,9 +64,23 @@ class TerminalSiblingTests(unittest.TestCase):
                     scope.reap_adopted_daemon(
                         pinned, original, retirement, deadline=monotonic() + 4
                     )
-                self.assertEqual(reaped.call_count, 2)
+                    daemon.returncode = 0
+                    with patch.object(
+                        os, "waitid", side_effect=AssertionError("duplicate wait")
+                    ):
+                        scope.reap_adopted_daemon(
+                            pinned, original, retirement, deadline=monotonic() + 4
+                        )
+                        different = object.__new__(module.GuestNativeRetirement)
+                        different._pid = original.pid
+                        with self.assertRaises(
+                            sibling.authority.TerminalAuthorityError
+                        ):
+                            scope.reap_adopted_daemon(
+                                pinned, original, different, deadline=monotonic() + 4
+                            )
+                self.assertEqual(reaped.call_count, 5)
                 self.assertFalse(Path(f"/proc/{daemon.pid}").exists())
                 self.assertIsNone(unrelated.poll())
-                daemon.returncode = 0
             finally:
                 unrelated.stdin.close()
