@@ -2,13 +2,15 @@
 
 import re
 
-from . import stock_window as ax
+from . import session_tree_target as target_tree, stock_window as ax
 from .xorg_click_supervisor import _SESSIONS_REFRESH_ROLE as REFRESH
 from .xorg_click_supervisor import _SESSIONS_FAVORITE_ROLE as FAVORITE
+from .xorg_click_supervisor import _SESSIONS_TREE_ROLE as INSPECT
 
 
 REFRESH_LABEL = "Refresh sessions"
 FAVORITE_LABEL = "Favorite"
+INSPECT_LABEL = "Inspect tree"
 _CATEGORY = "stock-sessions-view-unverified"
 IDLE, PENDING, DONE = (
     "No snapshot requested.",
@@ -33,6 +35,8 @@ _TABLE = ax.MarkupStep(
 _FAVORITES = (
     "Favorites stay in this Studio document. Only verified rows on this page are shown."
 )
+TREE_PENDING = "Approve the read-only tree inspection on the host. Keep this page open."
+TREE_COMPLETE = "The read-only tree was shown on the host. No change was made."
 _ID = re.compile(r"ses[A-Za-z0-9_-]{1,125}")
 _FIXTURE_ROOT = "ses_managed_guest_fixture"
 _FIXTURE_TITLE = "Synthetic Studio browser fixture"
@@ -90,7 +94,7 @@ def panel(tree, document, original):
     return (view, mount, card, heading, buttons[0], notice), state
 
 
-def catalog(tree, card, chat, *, seed_title):
+def catalog(tree, card, chat, *, seed_title, inspect=False):
     read = tree.read
     wrappers = [
         node
@@ -124,7 +128,7 @@ def catalog(tree, card, chat, *, seed_title):
         == ("Title", "Session ID", "Type", "Archive status", "Parent in workspace")
         and labels[5:] in (("Favorites",), ("Review", "Favorites"))
     )
-    values, favorite = {}, None
+    values, favorite, inspection = {}, None, None
     for node in rows[1:]:
         columns = tree.children(node)
         require(ax._shown(read, node) and len(columns) == len(labels))
@@ -169,6 +173,25 @@ def catalog(tree, card, chat, *, seed_title):
             favorite = (node, button, pressed)
         else:
             require(not pressed)
+        if inspect and ident == target_tree.ROOT:
+            require(
+                len(columns) == 7
+                and record
+                == (target_tree.TITLE, target_tree.ROOT, "Root", "Archived", "—")
+                and ident != chat
+            )
+            review = columns[6][0]
+            buttons = [
+                ref
+                for ref, role in tree.children(review)
+                if role in ("push button", "button")
+                and read.markup(ref) == {"tag": "button"}
+                and ax._shown(read, ref)
+                and read.name(ref) == f"{INSPECT_LABEL} {ident}"
+            ]
+            require(len(buttons) == 1)
+            (control,) = buttons
+            inspection = node, review, control
     require(favorite is not None)
     summaries = []
     count = len(values)
@@ -185,12 +208,36 @@ def catalog(tree, card, chat, *, seed_title):
         ):
             if tree.children(node):
                 summaries.append(cell(tree, node))
-    require(len(summaries) == 3 and set(summaries) == copies)
-    return (
+    extra = [text for text in summaries if text not in copies]
+    require(sum(text in copies for text in summaries) == 3 and copies <= set(summaries))
+    result = (
         (section, table, tuple(rows)),
         tuple(values[key] for key in sorted(values)),
         favorite,
     )
+    if not inspect:
+        require(not extra)
+        return result
+    child = values.get(target_tree.CHILD)
+    require(
+        inspection is not None
+        and extra in ([], [TREE_PENDING], [TREE_COMPLETE])
+        and set(values) == {chat, target_tree.ROOT, target_tree.CHILD}
+        and child
+        == (
+            target_tree.TITLE + " child",
+            target_tree.CHILD,
+            "Child",
+            "Archived",
+            target_tree.ROOT,
+        )
+    )
+    state = read.state(inspection[-1])
+    require(
+        tuple(ax._has(state, bit) for bit in (ax._ENABLED, ax._SENSITIVE))
+        == (not extra,) * 2
+    )
+    return result, inspection, extra[0] if extra else None
 
 
 def hit_refresh(binding, target, deadline, *, original_url, enabled, previous=None):
@@ -224,6 +271,32 @@ def hit_favorite(binding, target, deadline, *, original_url, enabled, previous=N
         require(
             (not enabled or not pressed)
             and read.at_point(document, (target.root_x, target.root_y)) == button
+            and (previous is None or result == previous)
+        )
+        return result
+
+
+def hit_inspect(binding, target, deadline, *, original_url, enabled, previous=None):
+    """Trace only the exact archived fixture's Inspect tree proposal."""
+    require(type(original_url) is str and type(enabled) is bool)
+    require(original_url.rsplit("/", 1)[-1] == _FIXTURE_ROOT)
+    with binding._observation(deadline=deadline) as read:
+        document = binding._anchors.document
+        tree = ax._TurnTree(read, document)
+        path, state = panel(tree, document, original_url)
+        require(state == DONE)
+        base, inspection, notice = catalog(
+            tree,
+            path[2],
+            _FIXTURE_ROOT,
+            seed_title=_FIXTURE_TITLE,
+            inspect=True,
+        )
+        result = path, base, inspection
+        require(
+            notice in ((None,) if enabled else (None, TREE_PENDING))
+            and read.at_point(document, (target.root_x, target.root_y))
+            == inspection[-1]
             and (previous is None or result == previous)
         )
         return result

@@ -118,15 +118,17 @@ def _rows(image, project, directory, chat, deadline):
     return tuple(sorted(rows.values(), key=lambda row: row.session))
 
 
+def project_id(directory):
+    return sha1(("directory:" + directory).encode(), usedforsecurity=False).hexdigest()
+
+
 def sample(original, engine, *, deadline):
     """Use the original private home pins and stock committed SQLite projection."""
     try:
         _require(type(original) is PreparedSendWorkspace)
         stage = original.staged
         directory, home = stage._paths
-        project = sha1(
-            ("directory:" + directory).encode(), usedforsecurity=False
-        ).hexdigest()
+        project = project_id(directory)
         deadline = min(deadline, monotonic() + 8)
         binding = stage.binding()
 

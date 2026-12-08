@@ -53,6 +53,7 @@ class ManagerPanelPlan:
     storage_refresh_point: tuple[int, int] | None = None
     storage_measure_point: tuple[int, int] | None = None
     sessions_points: tuple[tuple[int, int], tuple[int, int]] | None = None
+    sessions_tree_point: tuple[int, int] | None = None
 
     def __post_init__(self):
         _require(
@@ -73,7 +74,11 @@ class ManagerPanelPlan:
                         type(value) is int and 0 <= value <= 32767 for value in point
                     )
                 )
-                for point in (self.storage_refresh_point, self.storage_measure_point)
+                for point in (
+                    self.storage_refresh_point,
+                    self.storage_measure_point,
+                    self.sessions_tree_point,
+                )
             )
             and (
                 self.storage_measure_point is None
@@ -97,6 +102,13 @@ class ManagerPanelPlan:
                 )
                 and self.sessions_points[0] != self.sessions_points[1]
             )
+        _require(
+            self.sessions_tree_point is None
+            or (
+                self.sessions_points is not None
+                and self.sessions_tree_point not in self.sessions_points
+            )
+        )
 
     def _navigation(self):
         """Exact (broker role, root point) suffix for the ordered caller."""
@@ -123,6 +135,10 @@ class ManagerPanelPlan:
                 (manager_sessions_actions.REFRESH, refresh),
                 (manager_sessions_actions.FAVORITE, favorite),
             )
+            if self.sessions_tree_point is not None:
+                sessions += (
+                    (manager_sessions_actions.INSPECT, self.sessions_tree_point),
+                )
         return (navigation[0], *sessions, *navigation[1:-1], *storage, navigation[-1])
 
 
@@ -320,8 +336,9 @@ class _PanelVisits:
         self._refreshed = self._measured = False
         self._storage_result = None
         self._sessions_points = plan.sessions_points
+        self._sessions_tree_point = plan.sessions_tree_point
         self._sessions = None
-        self._favorited = False
+        self._favorited = self._inspected = False
         self._step = 0
         self._spent = False
         self._panel = Panel.STATUS
@@ -411,7 +428,10 @@ class _PanelVisits:
         _require(
             self._panel is not Panel.SESSIONS
             or self._sessions_points is None
-            or self._favorited
+            or (
+                self._favorited
+                and (self._sessions_tree_point is None or self._inspected)
+            )
         )
         _require(
             self._panel is not Panel.STORAGE
@@ -465,6 +485,24 @@ class _PanelVisits:
         )
         observed = self._sessions.favorite(self._sessions_points[1], deadline=deadline)
         self._favorited, self._spent = True, False
+        return observed
+
+    def inspect_session_tree(self, *, deadline):
+        """Spend the separate approved archived-root Inspect tree step once."""
+        _require(not self._spent)
+        self._spent = True
+        _require(
+            self._panel is Panel.SESSIONS
+            and self._favorited
+            and self._sessions_tree_point is not None
+            and not self._inspected
+            and type(deadline) in (int, float)
+            and monotonic() < deadline <= self._terminal._deadline
+        )
+        observed = self._sessions.inspect_tree(
+            self._sessions_tree_point, deadline=deadline
+        )
+        self._inspected, self._spent = True, False
         return observed
 
     def refresh_storage(self, *, deadline):
@@ -528,6 +566,7 @@ def bind_manager_panels(clicks, held, plan, *, window, deadline):
     reviewed measurement point requires `measure_storage` after Refresh.
     With reviewed Sessions points, call `refresh_sessions` then
     `favorite_session` on the same open Sessions panel before advancing.
+    A reviewed tree point also requires `inspect_session_tree` after Favorite.
     """
     _require(
         type(clicks) is foreground_clicks.ForegroundClicks

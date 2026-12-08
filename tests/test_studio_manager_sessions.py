@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from oc_box.web_manager_tree_preflight import TreeScopeReview
+
 from test_studio_manager_panel_exercise import (
     _case,
     _node,
@@ -23,8 +25,10 @@ from tools.studio_installed_fixture import (
     foreground_controls,
     manager_panel_exercise as manager,
     manager_session_metadata as metadata,
+    manager_session_tree,
     manager_sessions_actions as ui,
     manager_sessions_exercise as sessions,
+    session_tree_target,
     stock_window as ax,
     xorg_click_broker,
     xorg_click_scope,
@@ -45,6 +49,23 @@ _ROWS = (
     metadata.SessionRow(_ARCHIVED, "Synthetic archived root", None, True),
     metadata.SessionRow(_CHILD, "Synthetic archived child", _ARCHIVED, True),
     metadata.SessionRow(_ROOT, _TITLE, None, False),
+)
+_TREE_ROWS = tuple(
+    sorted(
+        (
+            metadata.SessionRow(
+                session_tree_target.ROOT, session_tree_target.TITLE, None, True
+            ),
+            metadata.SessionRow(
+                session_tree_target.CHILD,
+                session_tree_target.TITLE + " child",
+                session_tree_target.ROOT,
+                True,
+            ),
+            metadata.SessionRow(_ROOT, _TITLE, None, False),
+        ),
+        key=lambda row: row.session,
+    )
 )
 
 
@@ -97,7 +118,7 @@ def _reading(db):
     return metadata._rows(db, _PROJECT, _DIRECTORY, _ROOT, monotonic() + 3)
 
 
-def _catalog(tree, rows):
+def _catalog(tree, rows, *, inspection=False):
     table_section = _node(tree, "session_results", "section", "section", parent=_RESULT)
     table = _node(
         tree,
@@ -142,7 +163,19 @@ def _catalog(tree, rows):
             label=f"Favorite: {values.title} ({values.session})",
         )
         tree.states[button] = tree.shown | (1 << ax._ENABLED) | (1 << ax._SENSITIVE)
-        _node(tree, f"review_cell_{index}", "td", "table cell", parent=row)
+        review = _node(tree, f"review_cell_{index}", "td", "table cell", parent=row)
+        if inspection:
+            control = _node(
+                tree,
+                f"inspect_button_{index}",
+                "button",
+                "push button",
+                label=f"Inspect tree {values.session}",
+                parent=review,
+            )
+            tree.states[control] = (
+                tree.shown | (1 << ax._ENABLED) | (1 << ax._SENSITIVE)
+            )
     for index, text in enumerate(
         (
             "Showing 1–3 of 3 sessions in this snapshot. Refresh to see changes.",
@@ -260,6 +293,8 @@ class StockSessionsSequenceTests(unittest.TestCase):
     def test_refresh_and_exact_favorite_join_independent_workspace_metadata(self):
         for problem in (
             None,
+            "tree",
+            "tree-metadata-absent",
             "foreign-owner",
             "wrong-archive",
             "no-toggle",
@@ -298,12 +333,17 @@ class StockSessionsSequenceTests(unittest.TestCase):
                     _WORKSPACE,
                     "d" * 64 if problem == "foreign-owner" else _CONTAINER,
                     _ROOT,
-                    None,
+                    SimpleNamespace(_paths=(_DIRECTORY, "/fixture/home")),
                     None,
                     None,
                 )
+                clicks._foreground.master = 3
                 plan = manager.ManagerPanelPlan(
-                    _POINTS, sessions_points=_POINTS_SESSIONS
+                    _POINTS,
+                    sessions_points=_POINTS_SESSIONS,
+                    sessions_tree_point=(90, 90)
+                    if problem in ("tree", "tree-metadata-absent")
+                    else None,
                 )
                 self.assertEqual(
                     plan.actions()[1:3],
@@ -322,7 +362,7 @@ class StockSessionsSequenceTests(unittest.TestCase):
                     "open-terminals": "Terminals",
                 }
                 deadline = monotonic() + 4
-                before = _reading(_database())
+                before = _TREE_ROWS if problem == "tree" else _reading(_database())
                 current = metadata.Snapshot(("start", 42), before)
 
                 def navigate(role, point, *, deadline):
@@ -339,19 +379,58 @@ class StockSessionsSequenceTests(unittest.TestCase):
                         if problem == "wrong-archive"
                         else before
                     )
-                    _catalog(tree, shown)
+                    _catalog(tree, shown, inspection=problem == "tree")
                     return _receipt(point)
 
                 def favorite(point, *, window, deadline):
                     nonlocal current
                     self.assertEqual((point, window), (_POINTS_SESSIONS[1], _WINDOW))
                     if problem != "no-toggle":
-                        tree.states[_ref("favorite_button_2")] |= 1 << ui._PRESSED
+                        chat = next(
+                            index
+                            for index, row in enumerate(before)
+                            if row.session == _ROOT
+                        )
+                        tree.states[_ref(f"favorite_button_{chat}")] |= 1 << ui._PRESSED
                     if problem == "workspace-changed":
                         current = metadata.Snapshot(current.generation, before[:-1])
                     if problem == "generation-changed":
                         current = metadata.Snapshot(("new-start", 43), before)
                     return _receipt(point)
+
+                def inspection_notice(text):
+                    section = _ref("session_results")
+                    if _ref("tree_notice") not in tree.children[section]:
+                        notice = _node(
+                            tree, "tree_notice", "p", "status bar", parent=section
+                        )
+                        _node(tree, "tree_line", "span", "static", parent=notice)
+                    tree.names[_ref("tree_line")] = text
+
+                def inspect(point, *, window, deadline):
+                    self.assertEqual((point, window), ((90, 90), _WINDOW))
+                    for index in range(3):
+                        tree.states[_ref(f"inspect_button_{index}")] = tree.shown
+                    inspection_notice(ui.TREE_PENDING)
+                    return _receipt(point)
+
+                def review(
+                    master,
+                    child,
+                    snapshot,
+                    *,
+                    workspace,
+                    directory,
+                    chat,
+                    current,
+                    deadline,
+                ):
+                    self.assertEqual(
+                        (master, child, workspace, directory, chat),
+                        (3, held, _WORKSPACE, _DIRECTORY, _ROOT),
+                    )
+                    self.assertEqual(current(), ui.TREE_PENDING)
+                    inspection_notice(ui.TREE_COMPLETE)
 
                 with (
                     patch.object(
@@ -377,6 +456,14 @@ class StockSessionsSequenceTests(unittest.TestCase):
                         "sessions_favorite",
                         side_effect=favorite,
                     ) as toggling,
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "sessions_inspect",
+                        side_effect=inspect,
+                    ) as inspecting,
+                    patch.object(
+                        manager_session_tree, "review", side_effect=review
+                    ) as host_review,
                     patch.object(sessions, "_FAVORITE_SECONDS", 0.15),
                 ):
 
@@ -396,21 +483,29 @@ class StockSessionsSequenceTests(unittest.TestCase):
                             )
                             for require in (
                                 observed.require_archived_filter,
-                                observed.require_tree_inspection,
                                 observed.require_favorites_lifetime,
                             ):
                                 with self.assertRaises(
                                     sessions.SessionsEvidenceUnavailable
                                 ):
                                     require()
+                            if problem in ("tree", "tree-metadata-absent"):
+                                self.assertEqual(
+                                    views.inspect_session_tree(deadline=deadline),
+                                    sessions.SessionTreeReadback(2),
+                                )
                             for route in tuple(labels)[1:]:
                                 views.open_next(route, deadline=deadline)
 
-                    if problem is None:
+                    if problem in (None, "tree"):
                         visit()
                     else:
-                        with self.assertRaises(ax.WindowUnverified):
+                        with self.assertRaises(
+                            (ax.WindowUnverified, metadata.SessionsMetadataUnverified)
+                        ):
                             visit()
+                    self.assertEqual(inspecting.call_count, int(problem == "tree"))
+                    self.assertEqual(host_review.call_count, int(problem == "tree"))
                     self.assertEqual(
                         refreshing.call_count, int(problem != "foreign-owner")
                     )
@@ -446,6 +541,148 @@ class StockSessionsSequenceTests(unittest.TestCase):
                     xorg_click_scope._role_hit(
                         tab, target, ui.FAVORITE, deadline, _NATIVE_ORIGIN, _ROOT
                     )
+
+    def test_tree_role_selects_the_fixed_archived_root_and_never_its_child(self):
+        with _case() as (tree, tab, replies, _, _, _, _):
+            replies[_ORIGINAL, "URI"] = _URL
+            _panel(tree, "Sessions")
+            _catalog(tree, _TREE_ROWS, inspection=True)
+            root = _ref(
+                f"inspect_button_{next(i for i, row in enumerate(_TREE_ROWS) if row.session == session_tree_target.ROOT)}"
+            )
+            target = _receipt((90, 90)).target
+            deadline = monotonic() + 3
+            with patch.object(ax._Read, "at_point", return_value=root) as hit:
+                path = xorg_click_scope._role_hit(
+                    tab, target, ui.INSPECT, deadline, _NATIVE_ORIGIN, _ROOT
+                )
+                self.assertEqual(path[-1][-1], root)
+                for wrong in (
+                    _ref(f"inspect_button_{i}")
+                    for i in range(3)
+                    if _ref(f"inspect_button_{i}") != root
+                ):
+                    hit.return_value = wrong
+                    with self.assertRaises(ax.WindowUnverified):
+                        xorg_click_scope._role_hit(
+                            tab, target, ui.INSPECT, deadline, _NATIVE_ORIGIN, _ROOT
+                        )
+                self.assertEqual(
+                    manager.ManagerPanelPlan(
+                        _POINTS,
+                        sessions_points=_POINTS_SESSIONS,
+                        sessions_tree_point=(90, 90),
+                    ).actions()[3],
+                    (ui.INSPECT, (90, 90)),
+                )
+
+
+class StockSessionsTreeReviewTests(unittest.TestCase):
+    def test_archived_tree_inventory_requires_the_exact_fixed_root_and_child(self):
+        snapshot = metadata.Snapshot(("start", 42), _TREE_ROWS)
+        root, child = manager_session_tree.members(snapshot, _ROOT)
+        self.assertEqual((root.session, child.parent), (session_tree_target.ROOT,) * 2)
+        for wrong in (
+            _ROWS,
+            _TREE_ROWS[1:],
+            (
+                _TREE_ROWS[0],
+                metadata.SessionRow(
+                    session_tree_target.ROOT,
+                    session_tree_target.TITLE,
+                    None,
+                    False,
+                ),
+                _TREE_ROWS[2],
+            ),
+        ):
+            with self.assertRaises(metadata.SessionsMetadataUnverified):
+                manager_session_tree.members(
+                    metadata.Snapshot(("start", 42), wrong), _ROOT
+                )
+
+    def test_private_tree_review_checks_host_members_not_browser_success_copy(self):
+        snapshot = metadata.Snapshot(("start", 42), _TREE_ROWS)
+        root, child = manager_session_tree.members(snapshot, _ROOT)
+        warning = TreeScopeReview(None, _PROJECT, _DIRECTORY, root.session).warning
+        prompt = (
+            f"Studio read-only tree inspection: {root.session!a}\r\n"
+            f"Workspace: {_WORKSPACE}; native project: {_PROJECT!a}\r\n"
+            f"Directory: {_DIRECTORY!a}\r\n{warning}\r\n"
+            "Keep this Sessions page open. Type INSPECT TREE and press Enter to approve this read: "
+        ).encode("ascii")
+        result = (
+            f"Verified read-only session tree:\r\n  {root.session!a}  parent=none  archived\r\n"
+            f"  {child.session!a}  parent={root.session!a}  archived\r\n"
+        ).encode("ascii")
+        for failure in (
+            None,
+            "foreign-prompt",
+            "missing-child",
+            "wrong-parent",
+            "lost-view",
+            "premature-success",
+        ):
+            with self.subTest(failure=failure), _case() as (_, _, _, _, held, _, _):
+                replies = iter(
+                    (
+                        prompt.replace(_PROJECT.encode("ascii"), b"other")
+                        if failure == "foreign-prompt"
+                        else prompt,
+                        result.split(b"\r\n", 2)[0]
+                        if failure == "missing-child"
+                        else result.replace(
+                            f"parent={root.session!a}".encode("ascii"), b"parent=none"
+                        )
+                        if failure == "wrong-parent"
+                        else result,
+                    )
+                )
+
+                def read(master, child, *, deadline, match):
+                    self.assertIs(child, held)
+                    if match(next(replies)) is not True:
+                        raise manager_session_tree.tty.InvitationRefused()
+
+                with (
+                    patch.object(type(held), "_owned"),
+                    patch.object(
+                        manager_session_tree.tty, "_binding", return_value=(1, 2, 3)
+                    ),
+                    patch.object(manager_session_tree.tty, "_read", side_effect=read),
+                    patch.object(
+                        manager_session_tree.os,
+                        "write",
+                        return_value=len(b"INSPECT TREE\n"),
+                    ) as write,
+                ):
+
+                    def review():
+                        manager_session_tree.review(
+                            3,
+                            held,
+                            snapshot,
+                            workspace=_WORKSPACE,
+                            directory=_DIRECTORY,
+                            chat=_ROOT,
+                            current=lambda: {
+                                "lost-view": None,
+                                "premature-success": ui.TREE_COMPLETE,
+                            }.get(failure, ui.TREE_PENDING),
+                            deadline=monotonic() + 3,
+                        )
+
+                    if failure is None:
+                        review()
+                    else:
+                        with self.assertRaises(metadata.SessionsMetadataUnverified):
+                            review()
+                    with self.assertRaises(metadata.SessionsMetadataUnverified):
+                        review()
+                    if failure in ("foreign-prompt", "lost-view", "premature-success"):
+                        write.assert_not_called()
+                    else:
+                        write.assert_called_once_with(3, b"INSPECT TREE\n")
 
 
 if __name__ == "__main__":

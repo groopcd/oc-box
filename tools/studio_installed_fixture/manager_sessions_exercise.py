@@ -29,15 +29,17 @@ class SessionsObservation:
             "stock-sessions-archived-option-trace-unavailable"
         )
 
-    def require_tree_inspection(self):
-        raise SessionsEvidenceUnavailable(
-            "stock-sessions-reviewed-tree-target-unavailable"
-        )
-
     def require_favorites_lifetime(self):
         raise SessionsEvidenceUnavailable(
             "stock-sessions-favorites-lifetime-unverified"
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionTreeReadback:
+    """Count of exact host-rendered archived members matched to SQLite."""
+
+    members: int
 
 
 class SessionsSequence:
@@ -78,6 +80,8 @@ class SessionsSequence:
         self._initial = visits._baseline[2]
         self._rendered = self._metadata = None
         self._refresh_spent = self._favorite_spent = False
+        self._tree_spent = False
+        self._tree_view = None
 
     def _guard(self):
         visits = self.visits
@@ -103,7 +107,7 @@ class SessionsSequence:
         self._guard()
         return rows
 
-    def _read(self, deadline):
+    def _read(self, deadline, *, inspect=False):
         visits = self.visits
         witness = visits._terminal
         self._guard()
@@ -123,6 +127,7 @@ class SessionsSequence:
                     card,
                     self.original.root,
                     seed_title=provider_profile.SEED_TITLE,
+                    inspect=inspect,
                 )
                 if state == ui.DONE
                 else None
@@ -163,6 +168,58 @@ class SessionsSequence:
                 )
                 self._rendered = rendered
                 return
+            sleep(min(0.025, max(0, until - monotonic())))
+        raise ax.WindowUnverified("stock-sessions-view-unverified")
+
+    def inspect_tree(self, point, *, deadline):
+        ui.require(
+            not self._tree_spent and self._favorite_spent and self._rendered is not None
+        )
+        self._tree_spent = True
+        from . import manager_session_tree
+
+        expected = manager_session_tree.members(self._metadata, self.original.root)
+        ui.require(self._snapshot(deadline) == self._metadata)
+        path, state, inspected = self._read(deadline, inspect=True)
+        catalog, button, notice = inspected
+        ui.require((path, state, catalog) == self._rendered and notice is None)
+        self._click(self.visits._clicks.sessions_inspect, point, deadline)
+
+        def current():
+            latest, status, received = self._read(deadline, inspect=True)
+            if received is None:
+                return None
+            rows, selected, notice = received
+            if (latest, status, rows, selected) == (path, state, catalog, button):
+                return notice
+            return None
+
+        self._guard()
+        manager_session_tree.review(
+            self.visits._clicks._foreground.master,
+            self.visits._held,
+            self._metadata,
+            workspace=self.original.workspace_id,
+            directory=self.original.staged._paths[0],
+            chat=self.original.root,
+            current=current,
+            deadline=min(deadline, monotonic() + 34),
+        )
+        until = min(deadline, monotonic() + 3)
+        while monotonic() < until:
+            after = self._read(until, inspect=True)
+            received, selected, notice = after[2]
+            ui.require(
+                (*after[:2], received, selected) == (path, state, catalog, button)
+                and notice in (ui.TREE_PENDING, ui.TREE_COMPLETE)
+            )
+            if notice == ui.TREE_COMPLETE:
+                ui.require(
+                    self._read(until, inspect=True) == after
+                    and self._snapshot(deadline) == self._metadata
+                )
+                self._tree_view = after
+                return SessionTreeReadback(len(expected))
             sleep(min(0.025, max(0, until - monotonic())))
         raise ax.WindowUnverified("stock-sessions-view-unverified")
 
@@ -208,7 +265,11 @@ class SessionsSequence:
             return False
         path, state = ui.panel(tree, document, original)
         result = ui.catalog(
-            tree, path[2], self.original.root, seed_title=provider_profile.SEED_TITLE
+            tree,
+            path[2],
+            self.original.root,
+            seed_title=provider_profile.SEED_TITLE,
+            inspect=self._tree_view is not None,
         )
-        ui.require((path, state, result) == self._rendered)
+        ui.require((path, state, result) == (self._tree_view or self._rendered))
         return True

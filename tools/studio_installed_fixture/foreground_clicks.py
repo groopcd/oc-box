@@ -28,6 +28,7 @@ _ORIGINAL = frozenset(
         manager_storage_refresh.MEASURE_ROLE,
         manager_sessions_actions.REFRESH,
         manager_sessions_actions.FAVORITE,
+        manager_sessions_actions.INSPECT,
     }
 )
 _ROUTES = {
@@ -158,6 +159,15 @@ class ForegroundClicks:
             window=window,
             deadline=deadline,
             favorite=True,
+        )
+
+    def sessions_inspect(self, point, *, window, deadline):
+        return self._paired_panel_control(
+            manager_sessions_actions.INSPECT,
+            actor.click_session_tree,
+            point,
+            window=window,
+            deadline=deadline,
         )
 
     def _paired_panel_control(self, role, route, point, *, window, deadline, **options):
