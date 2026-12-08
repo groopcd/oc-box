@@ -914,6 +914,7 @@ class InstalledForegroundTests(unittest.TestCase):
                 "foreground_case.py",
                 "foreground_controls.py",
                 "send_coordination.py",
+                "session_tree_target.py",
                 "workspace_release_coordination.py",
             ):
                 code = (
