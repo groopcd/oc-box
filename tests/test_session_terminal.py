@@ -804,7 +804,9 @@ class SessionTerminalTests(unittest.TestCase):
             provider.start()
             try:
                 channel = Mock()
-                channel.take.return_value = stream
+                channel.take.side_effect = lambda *, deadline, into: into.enter_context(
+                    stream
+                )
                 with borrowed_terminal.prepare_child(
                     channel, attempt, secret.decode(), deadline=monotonic() + 3
                 ) as (argv, fds):
@@ -851,6 +853,26 @@ class SessionTerminalTests(unittest.TestCase):
                 provider.join(timeout=5)
             self.assertFalse(provider.is_alive())
             self.assertEqual(errors, [])
+
+    def test_interrupted_terminal_attachment_owns_the_loan_before_launch(self):
+        stream, peer = socket.socketpair()
+        channel = Mock()
+        attempt = SimpleNamespace(terminal=object())
+
+        def interrupted(*, into, deadline):
+            into.enter_context(stream)
+            raise KeyboardInterrupt
+
+        channel.take.side_effect = interrupted
+        with stream, peer:
+            peer.settimeout(2)
+            with self.assertRaises(KeyboardInterrupt):
+                with borrowed_terminal.prepare_child(
+                    channel, attempt, "A" * 43, deadline=monotonic() + 2
+                ):
+                    self.fail("an interrupted borrow presented launch descriptors")
+            self.assertEqual(stream.fileno(), -1)
+            self.assertEqual(peer.recv(1), b"")
 
     def test_new_session_shell_uses_server_environment_not_connecting_client_values(
         self,

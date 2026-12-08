@@ -1,7 +1,7 @@
 """Run the original minted Terminal client on a single verified socket loan."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from math import ceil
 import os
 from pathlib import Path
@@ -111,7 +111,8 @@ def prepare_child(channel, attempt, password, *, deadline):
     )
     module = Path(__file__).resolve()
     root = module.parent.parent if __package__ else module.parent
-    with channel.take(deadline=deadline) as stream:
+    with ExitStack() as held:
+        stream = channel.take(deadline=deadline, into=held)
         reader, writer = os.pipe2(os.O_CLOEXEC)
         try:
             try:

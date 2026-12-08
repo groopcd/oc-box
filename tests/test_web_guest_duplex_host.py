@@ -12,7 +12,7 @@ from threading import Thread
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_box import web_guest_duplex_host as host
 from oc_box import web_guest_duplex_exec as executor
@@ -215,6 +215,10 @@ class DuplexHostTests(unittest.TestCase):
 
                 service = Thread(target=native_info)
                 service.start()
+
+                def adopt(*, deadline, into):
+                    return into.enter_context(connected)
+
                 try:
                     with (
                         patch.object(
@@ -229,7 +233,7 @@ class DuplexHostTests(unittest.TestCase):
                             executor, "_command", side_effect=AssertionError("redial")
                         ),
                         patch.object(
-                            OwnerSocketClient, "take", return_value=connected
+                            OwnerSocketClient, "take", side_effect=adopt
                         ) as take,
                     ):
                         tunnel = process.start(
@@ -257,6 +261,32 @@ class DuplexHostTests(unittest.TestCase):
                         child.stdin.close()
                         child.stdout.close()
                     service.join(timeout=3)
+
+    def test_interrupted_host_worker_take_closes_the_registered_socket_without_spawn(
+        self,
+    ):
+        connected, peer = socket.socketpair()
+        process = executor._DuplexProcess()
+        with connected, peer:
+            peer.settimeout(2)
+
+            def interrupted(*, into, deadline):
+                into.enter_context(connected)
+                raise KeyboardInterrupt
+
+            channel = Mock()
+            channel.take.side_effect = interrupted
+            with (
+                patch.object(executor.subprocess, "Popen") as spawn,
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                process._spawn_socket_worker(
+                    channel, deadline=monotonic() + 3, current=lambda _: True
+                )
+            spawn.assert_not_called()
+            self.assertFalse(process._attempted)
+            self.assertEqual(connected.fileno(), -1)
+            self.assertEqual(peer.recv(1), b"")
 
     @contextmanager
     def child(self, arguments):

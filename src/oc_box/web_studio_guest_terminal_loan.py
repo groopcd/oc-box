@@ -148,29 +148,27 @@ def _receive(endpoint, until, sender, *, watch, into=None):
     ready = poller.poll(max(1, int(_deadline(until) * 1000)))
     _deadline(until)
     _require(ready == [(endpoint.fileno(), select.POLLIN)])
-    with ExitStack() as cleanup:
-        with _defer_interrupt():
-            body, controls, flags, _ = endpoint.recvmsg(
-                _FRAME.size + 1,
-                socket.CMSG_SPACE(_CRED.size) + 2 * socket.CMSG_SPACE(_FD.size),
-                socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
-            )
-            credentials, descriptors, pidfds = [], [], []
-            unexpected = False
-            for level, kind, data in controls:
-                if level == socket.SOL_SOCKET and kind in (
-                    socket.SCM_RIGHTS,
-                    _SCM_PIDFD,
-                ):
-                    whole = len(data) // _FD.size * _FD.size
-                    for (fd,) in _FD.iter_unpack(data[:whole]):
-                        cleanup.callback(os.close, fd)
-                        (pidfds if kind == _SCM_PIDFD else descriptors).append(fd)
-                    unexpected |= whole != len(data)
-                elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
-                    credentials.append(data)
-                else:
-                    unexpected = True
+    # Defer through cleanup as well as registration. Otherwise SIGINT can
+    # land after ExitStack has popped a raw-fd callback but before it closes.
+    with _defer_interrupt(), ExitStack() as cleanup:
+        body, controls, flags, _ = endpoint.recvmsg(
+            _FRAME.size + 1,
+            socket.CMSG_SPACE(_CRED.size) + 2 * socket.CMSG_SPACE(_FD.size),
+            socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+        )
+        credentials, descriptors, pidfds = [], [], []
+        unexpected = False
+        for level, kind, data in controls:
+            if level == socket.SOL_SOCKET and kind in (socket.SCM_RIGHTS, _SCM_PIDFD):
+                whole = len(data) // _FD.size * _FD.size
+                for (fd,) in _FD.iter_unpack(data[:whole]):
+                    cleanup.callback(os.close, fd)
+                    (pidfds if kind == _SCM_PIDFD else descriptors).append(fd)
+                unexpected |= whole != len(data)
+            elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                credentials.append(data)
+            else:
+                unexpected = True
         _require(
             len(body) == _FRAME.size
             and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
@@ -186,14 +184,13 @@ def _receive(endpoint, until, sender, *, watch, into=None):
         _require(fd >= 3 and not os.get_inheritable(fd))
         # Duplicate once, then close the received fd before yielding the
         # independently owned descriptor. Do not leave a second socket alias.
-        with _defer_interrupt():
-            duplicate = os.dup(fd)
-            try:
-                stream = socket.socket(fileno=duplicate)
-            except BaseException:
-                os.close(duplicate)
-                raise
-            into.enter_context(stream)
+        duplicate = os.dup(fd)
+        try:
+            stream = socket.socket(fileno=duplicate)
+        except BaseException:
+            os.close(duplicate)
+            raise
+        into.enter_context(stream)
         return body, stream
 
 
@@ -256,8 +253,9 @@ class OwnerSocketClient:
         self._serial = 0
         self._fenced = self._closed = self._close_failed = False
 
-    def take(self, *, deadline):
-        """Return the sole socket only after the owner confirms its copy closed."""
+    def take(self, *, deadline, into):
+        """Return the verified socket with its cleanup in the caller's stack."""
+        _require(type(into) is ExitStack)
         _require(
             type(deadline) in (int, float) and 0 < deadline - monotonic() <= _WINDOW
         )
@@ -266,6 +264,7 @@ class OwnerSocketClient:
         _require(remaining > 0)
         acquired = False
         attempted = False
+        stream = None
         try:
             with _defer_interrupt():
                 acquired = self._lock.acquire(timeout=remaining)
@@ -300,19 +299,29 @@ class OwnerSocketClient:
                 )
                 _quiet(wire, pidfd)
                 _deadline(until)
-                held.pop_all()
+                with _defer_interrupt():
+                    into.enter_context(stream)
+                    held.pop_all()
                 return stream
         except (OSError, ValueError, OverflowError):
             if attempted:
-                self._close()
+                self._close_failed_transfer(stream)
             raise TerminalLoanError() from None
         except BaseException:
             if attempted:
-                self._close()
+                self._close_failed_transfer(stream)
             raise
         finally:
             if acquired:
                 self._lock.release()
+
+    def _close_failed_transfer(self, stream):
+        with _defer_interrupt():
+            try:
+                if stream is not None:
+                    stream.close()
+            finally:
+                self._close()
 
     def fence_for_exit(self):
         """Stop loans after counted host drain; keep custody alive for EXIT."""

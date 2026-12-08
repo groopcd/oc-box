@@ -1,6 +1,6 @@
 """Private socket loan behavior using real AF_UNIX credentials and pidfds."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack, nullcontext
 import os
 from pathlib import Path
 import select
@@ -189,7 +189,8 @@ class TerminalLoanTests(unittest.TestCase):
             client = self._client(endpoint, child, pidfd, listener)
             try:
                 for marker in (b"a", b"b"):
-                    with client.take(deadline=monotonic() + 3) as stream:
+                    with ExitStack() as held:
+                        stream = client.take(deadline=monotonic() + 3, into=held)
                         peer, _ = listener.accept()
                         with peer:
                             peer.settimeout(2)
@@ -203,7 +204,7 @@ class TerminalLoanTests(unittest.TestCase):
                 client.fence_for_exit()
                 self.assertGreaterEqual(endpoint.fileno(), 3)
                 with self.assertRaises(loan.TerminalLoanError):
-                    client.take(deadline=monotonic() + 1)
+                    client.take(deadline=monotonic() + 1, into=ExitStack())
             finally:
                 client.close()
 
@@ -217,10 +218,10 @@ class TerminalLoanTests(unittest.TestCase):
                 client = self._client(endpoint, child, pidfd, listener)
                 try:
                     with self.assertRaises(loan.TerminalLoanError):
-                        client.take(deadline=monotonic() + 0.8)
+                        client.take(deadline=monotonic() + 0.8, into=ExitStack())
                     self.assertEqual(endpoint.fileno(), -1)
                     with self.assertRaises(loan.TerminalLoanError):
-                        client.take(deadline=monotonic() + 1)
+                        client.take(deadline=monotonic() + 1, into=ExitStack())
                     peer, _ = listener.accept()
                     with peer:
                         peer.settimeout(2)
@@ -283,7 +284,7 @@ class TerminalLoanTests(unittest.TestCase):
             try:
                 baseline = len(os.listdir("/proc/self/fd"))
                 with self.assertRaises(loan.TerminalLoanError):
-                    client.take(deadline=monotonic() + 2)
+                    client.take(deadline=monotonic() + 2, into=ExitStack())
                 self.assertEqual(len(os.listdir("/proc/self/fd")), baseline - 2)
             finally:
                 client.close()
@@ -299,11 +300,12 @@ class TerminalLoanTests(unittest.TestCase):
                     loan, "_deadline", side_effect=loan.TerminalLoanError
                 ):
                     with self.assertRaises(loan.TerminalLoanError):
-                        client.take(deadline=monotonic() + 3)
+                        client.take(deadline=monotonic() + 3, into=ExitStack())
                 self.assertFalse(client._closed)
                 self.assertEqual(client._serial, 0)
                 for _ in range(2):
-                    with client.take(deadline=monotonic() + 3) as stream:
+                    with ExitStack() as held:
+                        stream = client.take(deadline=monotonic() + 3, into=held)
                         peer, _ = listener.accept()
                         with peer:
                             stream.sendall(b"X")
@@ -312,7 +314,7 @@ class TerminalLoanTests(unittest.TestCase):
                 client.close()
 
     def test_receive_and_adoption_interrupts_close_the_original_connection(self):
-        for phase in ("receive", "adopt"):
+        for phase in ("receive", "adopt", "cleanup"):
             with self.subTest(phase=phase):
                 self._interrupted_transfer(phase)
 
@@ -325,12 +327,22 @@ class TerminalLoanTests(unittest.TestCase):
             try:
                 recvmsg = socket.socket.recvmsg
                 dup = os.dup
+                close = os.close
+                raw = []
                 baseline = len(os.listdir("/proc/self/fd"))
 
                 def interrupt_after_receive(stream, *args):
                     result = recvmsg(stream, *args)
                     self.assertEqual(len(result[1]), 3)
-                    signal.raise_signal(signal.SIGINT)
+                    if phase == "receive":
+                        signal.raise_signal(signal.SIGINT)
+                    if phase == "cleanup":
+                        for level, kind, data in result[1]:
+                            if level == socket.SOL_SOCKET and kind in (
+                                socket.SCM_RIGHTS,
+                                loan._SCM_PIDFD,
+                            ):
+                                raw.extend(fd for (fd,) in loan._FD.iter_unpack(data))
                     return result
 
                 def interrupt_after_duplicate(fd):
@@ -338,17 +350,66 @@ class TerminalLoanTests(unittest.TestCase):
                     signal.raise_signal(signal.SIGINT)
                     return duplicate
 
-                inject = (
-                    patch.object(socket.socket, "recvmsg", interrupt_after_receive)
-                    if phase == "receive"
-                    else patch.object(os, "dup", side_effect=interrupt_after_duplicate)
-                )
+                def interrupt_between_callbacks(fd):
+                    if raw and fd == raw[-1]:
+                        signal.raise_signal(signal.SIGINT)
+                    close(fd)
+
+                inject = {
+                    "receive": nullcontext(),
+                    "adopt": patch.object(
+                        os, "dup", side_effect=interrupt_after_duplicate
+                    ),
+                    "cleanup": patch.object(
+                        os, "close", side_effect=interrupt_between_callbacks
+                    ),
+                }[phase]
                 with (
+                    patch.object(socket.socket, "recvmsg", interrupt_after_receive),
                     inject,
                     self.assertRaises(KeyboardInterrupt),
                 ):
-                    client.take(deadline=monotonic() + 3)
+                    client.take(deadline=monotonic() + 3, into=ExitStack())
                 self.assertEqual(len(os.listdir("/proc/self/fd")), baseline - 2)
+                peer, _ = listener.accept()
+                with peer:
+                    peer.settimeout(2)
+                    self.assertEqual(peer.recv(1), b"")
+            finally:
+                client.close()
+
+    def test_interrupted_final_transfer_remains_owned_by_the_caller_stack(self):
+        with (
+            self._listener() as listener,
+            self._launch(listener, "interrupt") as (endpoint, child, pidfd),
+        ):
+            client = self._client(endpoint, child, pidfd, listener)
+            move = ExitStack.pop_all
+            original = ExitStack.enter_context
+            moved = []
+            try:
+                with ExitStack() as caller:
+
+                    def adopt(stack, value):
+                        if stack is caller:
+                            moved.append(value)
+                        return original(stack, value)
+
+                    def interrupt_after_transfer(stack):
+                        transferred = move(stack)
+                        signal.raise_signal(signal.SIGINT)
+                        return transferred
+
+                    with (
+                        patch.object(ExitStack, "enter_context", adopt),
+                        patch.object(ExitStack, "pop_all", interrupt_after_transfer),
+                        self.assertRaises(KeyboardInterrupt),
+                    ):
+                        client.take(deadline=monotonic() + 3, into=caller)
+                    self.assertEqual(len(moved), 1)
+                    self.assertEqual(moved[0].fileno(), -1)
+                self.assertTrue(client._closed)
+                self.assertFalse(client._lock.locked())
                 peer, _ = listener.accept()
                 with peer:
                     peer.settimeout(2)
