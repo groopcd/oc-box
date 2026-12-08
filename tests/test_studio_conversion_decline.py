@@ -102,7 +102,7 @@ os._exit(37)
             changed["State"]["StartedAt"],
         )
         ready = transport.NativeReady(
-            generation, ROOT, 21, (1, 2), (1, 3), ("", "", ""), 22, None
+            generation, ROOT, 21, (1, 2), (1, 3), ("", ""), 22, None
         )
         self.assertIs(finish(changed, ready).new_start_generation, True)
         with self.assertRaisesRegex(decline.DeclineRefused, "unobserved-transition"):

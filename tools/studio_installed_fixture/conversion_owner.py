@@ -11,8 +11,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 import errno
 import fcntl
-from hashlib import sha256
-import hmac
+from hashlib import pbkdf2_hmac, sha256
+from hmac import compare_digest
 import json
 import os
 from pathlib import Path
@@ -302,7 +302,7 @@ class NativeReady:
     service_pid: int  # Authenticated `/api/info`, in the native PID namespace.
     lock_identity: tuple[int, int]
     runtime_identity: tuple[int, int]
-    ui_identity: tuple[str, str, str]
+    ui_identity: tuple[str, str]
     init_pid: int
     guarded_digest: str | None
 
@@ -891,7 +891,8 @@ class _OwnerPTY:
         self._answer_attempted = False
         self._exit = None
         self._native = None
-        self._endpoint_key = secrets.token_bytes(32)
+        self._endpoint_verifier = None
+        self._endpoint_salt = secrets.token_bytes(32)
         self._quit_attempted = self._quit_dispatched = False
         self._native_reap = None
         self._reap_armed = False
@@ -1157,6 +1158,14 @@ class _OwnerPTY:
                 and _runtime_identity(address) == runtime_identity,
                 "conversion-native-readiness-changed",
             )
+            # This private verifier lives only with the held owner. Apply the
+            # password KDF before comparing observations; never export its bytes.
+            verifier = pbkdf2_hmac(
+                "sha256",
+                json.dumps((endpoint["url"], endpoint["password"])).encode("ascii"),
+                b"studio-conversion-endpoint-v1\0" + self._endpoint_salt,
+                600_000,
+            )
             self._raw_foreground()
             _remaining(until)
         except ConversionRefused:
@@ -1172,27 +1181,25 @@ class _OwnerPTY:
             box.BoxError,
         ):
             raise ConversionRefused("conversion-native-readiness-unverified") from None
-        # The readiness tag is comparable only for this held owner. Do not
-        # retain the credential or an unkeyed digest of it in the receipt.
-        identity = hmac.digest(
-            self._endpoint_key,
-            b"studio-conversion-endpoint-v1\0"
-            + json.dumps((endpoint["url"], endpoint["password"])).encode("ascii"),
-            "sha256",
-        ).hex()
         observed = NativeReady(
             binding,
             root,
             info["pid"],
             stamp,
             runtime_identity,
-            (meta["generation"], meta["ownerClient"], identity),
+            (meta["generation"], meta["ownerClient"]),
             init_pid,
             control.get("_runtime_digest"),
         )
         if self._native is None:
             self._native = observed
-        _require(observed == self._native, "conversion-native-readiness-changed")
+            self._endpoint_verifier = verifier
+        _require(
+            observed == self._native
+            and self._endpoint_verifier is not None
+            and compare_digest(verifier, self._endpoint_verifier),
+            "conversion-native-readiness-changed",
+        )
         return self._native
 
     @contextmanager
