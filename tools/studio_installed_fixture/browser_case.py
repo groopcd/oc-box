@@ -253,6 +253,13 @@ def run_primary(
         browser.start(deadline=_until(deadline))
         operator.prepare("blank", deadline=_until(deadline))
         owner = case.spawn_primary()
+        if name == "brave":
+            workspace = operator_coordination.RepeatWorkspace(
+                original.workspace_id,
+                original.container_id,
+                case._relay._scope.root_sha256,
+            )
+            operator.bind_repeat_workspace(workspace, deadline=_until(deadline))
         owner.authorize()
         invitation = case.take_invitation(
             owner, create_terminal=True, deadline=_until(deadline)

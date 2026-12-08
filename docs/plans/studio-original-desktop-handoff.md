@@ -150,9 +150,10 @@ The ordered guest invocation requires `--studio-browser-plan`, its
 are root-controlled input files; their paths do not go to any case account.
 The plan is private JSON with `format` set to
 `oc-box-studio-primary-plan-v1`, `conmon_sha256` and `crun_sha256`, and
-two point maps (`brave` and `firefox`). Each map has the exact keys in
-`PrimaryPlan._POINTS`, each value a pair of screen coordinates. The root
-broker uses `PrimaryPlan.actions()` in its fixed order. The object must
+three point maps (`brave`, `firefox`, and `brave_repeat`). The primary maps
+use the exact keys in `PrimaryPlan._POINTS`; `brave_repeat` uses the
+exact `RepeatPlan._POINTS`. Each value is a pair of screen coordinates.
+The root brokers use the respective plan's fixed `actions()` order. The object must
 match the existing stock Xorg BPF SHA-256; the runner does not build or
 select a replacement. The installed production input verifier remains
 closed; this transport does not establish live browser acceptance.
@@ -164,6 +165,11 @@ readback. The accessor must return a fresh `ActorActionBroker` and
 `ExerciseOperator` for the same case, with broker owner role `repeat`,
 operator slot `repeat-workflow`, and the fixed `RepeatPlan`. The repeat
 monitor must bind the new stock browser process and use that plan's
-`actions()`; it must not reset or reuse
-the primary broker. The current privileged runner supplies only the primary
-pair, so the missing repeat loan leaves the ordered case incomplete.
+`actions()`; it does not reset or reuse the primary broker. The repeat
+descriptors are sent in one authenticated frame and are never inherited
+at startup. Before sending them, the root supervisor checks the original
+browser and foreground pidfds are reaped, checks the original registration
+and takes its lifecycle lock. The installed exercise independently checks
+both successful exits and the exact stopped container, store, project, and
+home before requesting the loan and again before starting the repeat owner.
+The handoff does not supply a Send, cleanup, or acceptance result.

@@ -13,7 +13,7 @@ only. The admitted exercise and its live owner/window checks own the evidence.
 """
 
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from math import ceil
@@ -113,6 +113,9 @@ _READY, _HELLO, _BOUND = b"R", b"H", b"B"
 _INVITE, _SHOWN, _CROP = b"I", b"S", b"C"
 _APPROVED, _LAST, _RETIRED = b"A", b"X", b"T"
 _PLAN, _PREPARE, _PREPARED = b"P", b"D", b"Y"
+_WORKSPACE, _WORKSPACE_BOUND, _REPEAT_REQUEST, _REPEAT_LOAN = b"W", b"K", b"Q", b"L"
+_REPEAT_BINDING = struct.Struct("!16s32s32s")
+_FD_PAIR = struct.Struct("=2i")
 _MAX_FRAME = 256
 _CASE_SECONDS = 35 * 60
 _INVITATION_SECONDS = 60
@@ -193,6 +196,35 @@ class Invitation:
             and base64.urlsafe_b64encode(decoded)[:-1].decode("ascii") == token,
             "studio-operator-invitation-unverified",
         )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class RepeatWorkspace:
+    """Opaque registration, container and native-root binding within this case."""
+
+    workspace_id: str
+    container_id: str
+    root_sha256: str
+
+    def __post_init__(self):
+        _require(
+            type(self.workspace_id) is str
+            and re.fullmatch(r"[a-f0-9]{32}", self.workspace_id)
+            and _hex(self.container_id)
+            and _hex(self.root_sha256)
+        )
+
+    def pack(self):
+        return _REPEAT_BINDING.pack(
+            bytes.fromhex(self.workspace_id),
+            bytes.fromhex(self.container_id),
+            bytes.fromhex(self.root_sha256),
+        )
+
+    @classmethod
+    def unpack(cls, data):
+        _require(len(data) == _REPEAT_BINDING.size)
+        return cls(*(value.hex() for value in _REPEAT_BINDING.unpack(data)))
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -563,38 +595,51 @@ class _Wire:
             and not os.get_inheritable(self.sock.fileno())
         )
 
-    def _receive(self):
+    def _receive(self, *, into=None):
         try:
             raw, controls, flags, _ = self.sock.recvmsg(
                 _MAX_FRAME,
-                socket.CMSG_SPACE(_CRED.size),
+                socket.CMSG_SPACE(_CRED.size) + socket.CMSG_SPACE(_FD_PAIR.size),
                 socket.MSG_CMSG_CLOEXEC,
             )
         except BlockingIOError:
             return None
-        for level, kind, value in controls:
-            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
-                for offset in range(0, len(value) - _FD.size + 1, _FD.size):
-                    os.close(_FD.unpack_from(value, offset)[0])
-        _require(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
-        if not (raw or controls):
-            return b""
-        _require(
-            bool(raw)
-            and controls == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, self._cred)]
-            and raw.startswith(_MAGIC)
-        )
-        self._check()
-        return raw
+        with ExitStack() as files:
+            rights, credentials, valid = [], [], True
+            for level, kind, value in controls:
+                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    size = len(value) // _FD.size * _FD.size
+                    valid &= size == len(value)
+                    for (fd,) in _FD.iter_unpack(value[:size]):
+                        files.callback(os.close, fd)
+                        rights.append(fd)
+                elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                    credentials.append(value)
+                else:
+                    valid = False
+            _require(valid and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+            if not (raw or controls):
+                return b""
+            _require(
+                bool(raw)
+                and credentials == [self._cred]
+                and raw.startswith(_MAGIC)
+                and len(rights) == (0 if into is None else 2)
+            )
+            self._check()
+            if into is not None:
+                into.enter_context(files.pop_all())
+                return raw, tuple(rights)
+            return raw
 
-    def receive(self, pidfd, deadline, current):
+    def receive(self, pidfd, deadline, current, *, into=None):
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         poll = select.poll()
         poll.register(self.sock, select.POLLIN)
         poll.register(pidfd, select.POLLIN)
         while True:
             _remaining(deadline)
-            packet = self._receive()
+            packet = self._receive(into=into)
             if packet is not None:
                 current(deadline)
                 return packet
@@ -613,7 +658,7 @@ class _Wire:
     def quiet(self):
         _require(self._receive() is None)
 
-    def send(self, body):
+    def send(self, body, *, descriptors=()):
         self._check()
         # Linux autobinds an unnamed sender if its own SO_PASSCRED is on.
         # Credential reception is enabled only while this end is reading.
@@ -622,12 +667,13 @@ class _Wire:
         # Preserve actual sender credentials even if the peer is between
         # sending a reply and enabling credential reception for its next read.
         credentials = _CRED.pack(os.getpid(), os.getuid(), os.getgid())
-        _require(
-            self.sock.sendmsg(
-                [body], [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
+        controls = [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
+        if descriptors:
+            _require(len(descriptors) == 2 and descriptors[0] != descriptors[1])
+            controls.append(
+                (socket.SOL_SOCKET, socket.SCM_RIGHTS, _FD_PAIR.pack(*descriptors))
             )
-            == len(body)
-        )
+        _require(self.sock.sendmsg([body], controls) == len(body))
 
 
 def _credentials(sock):
@@ -703,6 +749,7 @@ class OperatorCase:
         primary_plan=None,
         repeat_plan=None,
         action_ready=None,
+        repeat_handoff=None,
     ):
         """Serve only the root terminal's ``invitation`` and ``crop`` methods.
 
@@ -736,6 +783,16 @@ class OperatorCase:
                 action_ready is None
                 or (workflow is not None and callable(action_ready))
             )
+            _require(
+                repeat_handoff is None
+                or (
+                    scope.browser == "brave"
+                    and scope.slot == "primary-pair"
+                    and type(repeat_handoff) is tuple
+                    and len(repeat_handoff) == 2
+                    and all(map(callable, repeat_handoff))
+                )
+            )
             if manager_url is not None:
                 _manager(manager_url)
             exercise = _Exercise(scope, peer, self._domain, deadline)
@@ -767,6 +824,16 @@ class OperatorCase:
                     "blank",
                     plan,
                 )
+            workspace = None
+            if repeat_handoff is not None:
+                remember, loan = repeat_handoff
+                prefix = _frame(_WORKSPACE, binding)
+                packet = receive()
+                _require(packet.startswith(prefix))
+                workspace = RepeatWorkspace.unpack(packet[len(prefix) :])
+                remember(workspace)
+                wire.quiet()
+                wire.send(_frame(_WORKSPACE_BOUND, binding, workspace.pack()))
             prefix = _frame(_INVITE, binding)
             packet = receive()
             _require(packet.startswith(prefix))
@@ -821,8 +888,21 @@ class OperatorCase:
                         if action_ready is not None and step in plan._ACTIONS:
                             action_ready(step)
                 end = _frame(_LAST, binding, origin)
-                _require(receive() == end and receive() == b"")
-                wire.send(_frame(_RETIRED, binding, origin))
+                _require(receive() == end)
+                if workspace is None:
+                    _require(receive() == b"")
+                    wire.send(_frame(_RETIRED, binding, origin))
+                else:
+                    wire.quiet()
+                    wire.send(_frame(_RETIRED, binding, origin))
+                    key = origin + workspace.pack()
+                    _require(receive() == _frame(_REPEAT_REQUEST, binding, key))
+                    _require(receive() == b"")
+                    with loan(workspace) as descriptors:
+                        current(deadline)
+                        wire.send(
+                            _frame(_REPEAT_LOAN, binding, key), descriptors=descriptors
+                        )
                 return True
 
             prefix = _frame(_CROP, binding, origin)
@@ -961,6 +1041,9 @@ class ExerciseOperator:
                     self._wire.send(_frame(_BOUND, self._binding))
                     self._plan = None
                     self._index = 0
+                    self._repeat_workspace = None
+                    self._primary_retired = False
+                    self._repeat_spent = False
                     workflow = _WORKFLOWS.get(scope.slot)
                     if workflow is not None:
                         prefix = _frame(_PLAN, self._binding)
@@ -1058,6 +1141,32 @@ class ExerciseOperator:
             self.close()
             raise
 
+    def bind_repeat_workspace(self, workspace, *, deadline):
+        """Pin this Brave primary's registered target before its invitation."""
+        self._owned()
+        try:
+            with _private_errors():
+                _require(
+                    self._scope.browser == "brave"
+                    and type(self._plan) is PrimaryPlan
+                    and self._origin is None
+                    and self._index == 1
+                    and self._repeat_workspace is None
+                    and type(workspace) is RepeatWorkspace
+                    and monotonic() < deadline <= self._deadline
+                )
+                self._current(deadline)
+                key = workspace.pack()
+                self._wire.send(_frame(_WORKSPACE, self._binding, key))
+                _require(
+                    self._receive(deadline)
+                    == _frame(_WORKSPACE_BOUND, self._binding, key)
+                )
+                self._repeat_workspace = workspace
+        except BaseException:
+            self.close()
+            raise
+
     def crop(self, review, *, manager_url, deadline, step=None):
         """Approve the exact current Original review once, or raise."""
         self._owned()
@@ -1119,6 +1228,7 @@ class ExerciseOperator:
     def _finish(self, workflow, deadline):
         """Retire the one-use channel; browser and owner reap are separate."""
         self._owned()
+        deferred = False
         try:
             with _private_errors():
                 self._current(deadline)
@@ -1129,14 +1239,50 @@ class ExerciseOperator:
                     and self._index == len(self._plan._STEPS) + 1
                 )
                 self._wire.send(_frame(_LAST, self._binding, self._origin))
-                self._wire.sock.shutdown(socket.SHUT_WR)
+                if self._repeat_workspace is None:
+                    self._wire.sock.shutdown(socket.SHUT_WR)
                 _require(
                     self._receive(deadline)
                     == _frame(_RETIRED, self._binding, self._origin)
-                    and self._receive(deadline) == b""
                 )
+                if self._repeat_workspace is None:
+                    _require(self._receive(deadline) == b"")
+                else:
+                    self._primary_retired = deferred = True
         finally:
-            self.close()
+            if not deferred:
+                self.close()
+
+    def take_repeat_sockets(self, workspace, *, deadline):
+        """Receive exactly one repeat pair after primary UI channels retired."""
+        self._owned()
+        with ExitStack() as files:
+            try:
+                with _private_errors():
+                    _require(
+                        self._primary_retired
+                        and not self._repeat_spent
+                        and type(workspace) is RepeatWorkspace
+                        and workspace == self._repeat_workspace
+                        and monotonic() < deadline <= self._deadline
+                    )
+                    self._repeat_spent = True
+                    self._current(deadline)
+                    key = self._origin + workspace.pack()
+                    self._wire.send(_frame(_REPEAT_REQUEST, self._binding, key))
+                    self._wire.sock.shutdown(socket.SHUT_WR)
+                    packet = self._wire.receive(
+                        self._pidfd, deadline, self._current, into=files
+                    )
+                    _require(type(packet) is tuple)
+                    payload, descriptors = packet
+                    _require(payload == _frame(_REPEAT_LOAN, self._binding, key))
+                    _require(self._receive(deadline) == b"")
+            finally:
+                self.close()
+            # The caller owns both descriptors only after strict channel EOF.
+            files.pop_all()
+            return descriptors
 
     def close(self):
         self._owned()

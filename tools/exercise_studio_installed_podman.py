@@ -3237,6 +3237,7 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=
     )
     _admitted_handoff = handoff
     try:
+        require_live_drivers(handoff)
         if name in _BROWSERS:
             require(
                 ordered_runner is not None
@@ -3268,7 +3269,6 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=
                         deadline,
                         contract=contract,
                     )
-        require_live_drivers(handoff)
         if name != "conversion-decline":
             raise LiveDriversUnavailable()
         with fixture_modules(handoff) as load:
@@ -3395,6 +3395,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                             context,
                             desktop,
                             click_broker,
+                            operator,
                             operator_module,
                             scope,
                             plan,
@@ -3430,6 +3431,7 @@ def _run_retained_repeat(
     context,
     desktop,
     primary_broker,
+    primary_operator,
     module,
     primary_scope,
     plan,
@@ -3441,15 +3443,28 @@ def _run_retained_repeat(
     contract,
 ):
     global _admitted_browser_repeat
-    take_repeat = getattr(context, "take_studio_repeat", None)
-    if take_repeat is None:
-        print(
-            "Installed Studio exercise INCOMPLETE: brave-repeat-loans-unavailable",
-            file=sys.stderr,
-        )
-        return None
     require(_admitted_browser_repeat is None and primary_broker._closed)
-    broker, operator = take_repeat()
+    held = case._plans["primary"].held
+    browser_case = loader.load(_BROWSER_CASE)
+    require(
+        type(prior) is browser_case.PrimaryObservation
+        and prior.store is original.store
+        and prior.owner_exit == 0
+        and case._phase == "collected"
+        and case._relay._primary is held
+        and held._process is case.primary.process
+        and held.exit_code == case.primary.process.returncode == 0
+        and not held.custody_lost
+        and original.staged is case._staged
+        and original.root == case._fixture.ROOT
+    )
+    browser_case._verify_stopped(original, deadline)
+    workspace = module.RepeatWorkspace(
+        original.workspace_id, original.container_id, case._relay._scope.root_sha256
+    )
+    broker, operator = context.take_studio_repeat(
+        primary_operator, workspace, deadline=deadline
+    )
     actions = loader.load(_XORG_CLICK_BROKER)
     require(
         type(broker) is actions.ActorActionBroker

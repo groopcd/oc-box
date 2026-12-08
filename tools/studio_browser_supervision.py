@@ -1,9 +1,13 @@
 """Private root-side supervision of the ordered Studio browser primary pair."""
 
 from contextlib import ExitStack, contextmanager
+import ast
+import fcntl
+import hashlib
 from pathlib import Path
 import os
 import re
+import select
 import socket
 import stat
 from time import monotonic, monotonic_ns, sleep
@@ -15,21 +19,24 @@ def review(runner, modules, value, object_path):
     runner.require(
         type(value) is dict
         and value.keys()
-        == {"format", "conmon_sha256", "crun_sha256", *runner._BROWSERS}
+        == {"format", "conmon_sha256", "crun_sha256", "brave_repeat", *runner._BROWSERS}
         and value["format"] == "oc-box-studio-primary-plan-v1"
     )
     plans = {}
-    for name in runner._BROWSERS:
+    for name, plan in (
+        *((browser, operator.PrimaryPlan) for browser in runner._BROWSERS),
+        ("brave_repeat", operator.RepeatPlan),
+    ):
         points = value[name]
         runner.require(
             type(points) is dict
-            and points.keys() == set(operator.PrimaryPlan._POINTS)
+            and points.keys() == set(plan._POINTS)
             and all(type(point) is list for point in points.values())
         )
-        plans[name] = operator.PrimaryPlan(
+        plans[name] = plan(
             value["conmon_sha256"],
             value["crun_sha256"],
-            tuple(tuple(points[step]) for step in operator.PrimaryPlan._POINTS),
+            tuple(tuple(points[step]) for step in plan._POINTS),
         )
     runner.system_elf(Path("/usr/bin/conmon"), value["conmon_sha256"])
     runner.system_elf(Path("/usr/bin/crun"), value["crun_sha256"])
@@ -55,6 +62,252 @@ def _command(pid):
     if not data or not data.endswith(b"\0"):
         return ()
     return tuple(os.fsdecode(word) for word in data[:-1].split(b"\0"))
+
+
+def _primary_owner(
+    runner, modules, files, actor, case, batch, bootstrap, workspace, deadline
+):
+    """Discover only the original installed foreground under the held exercise."""
+    actor_pid, actor_fd = actor
+    loader, operator = modules.xorg_click_loader, modules.operator_coordination
+    python = batch / "installation/bin/python"
+    prefix = (str(python), "-I", "-S", "-B", "-c")
+    while monotonic() < deadline:
+        loader._live_pidfd(actor_fd, actor_pid)
+        matching = []
+        for pid in _children(actor_pid):
+            try:
+                command = _command(pid)
+            except FileNotFoundError:
+                continue
+            if command[:5] == prefix:
+                matching.append((pid, command))
+        runner.require(len(matching) <= 1)
+        if matching:
+            ((pid, command),) = matching
+            runner.require(
+                len(command) == 13
+                and command[5] == bootstrap
+                and re.fullmatch(r"[1-9][0-9]{0,9}", command[6])
+                and 3 <= int(command[6]) < 2**31
+                and command[7:12]
+                == (
+                    "web",
+                    "--studio",
+                    "--workspace",
+                    workspace.workspace_id,
+                    "--session",
+                )
+                and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", command[12])
+                and hashlib.sha256(command[12].encode("ascii")).hexdigest()
+                == workspace.root_sha256
+            )
+            fd = os.pidfd_open(pid)
+            files.callback(os.close, fd)
+            proc = Path(f"/proc/{pid}")
+            status = _bounded(proc / "status", 32 * 1024)
+            tty = (proc / "fd/0").stat()
+            runner.require(
+                operator._status(status, b"Uid") == (case.uid,) * 4
+                and operator._status(status, b"Gid") == (case.gid,) * 4
+                and operator._status(status, b"PPid") == (actor_pid,)
+                and operator._groups_cleared(status)
+                and os.getsid(pid) == os.getpgid(pid) == pid
+                and os.path.samefile(proc / "exe", python)
+                and stat.S_ISCHR(tty.st_mode)
+                and all(
+                    os.path.samestat(tty, (proc / f"fd/{i}").stat()) for i in (1, 2)
+                )
+                and _command(pid) == command
+            )
+            loader._live_pidfd(fd, pid)
+            loader._live_pidfd(actor_fd, actor_pid)
+            return fd
+        sleep(min(0.04, max(0, deadline - monotonic())))
+    raise ValueError("studio-browser-primary-owner-unavailable")
+
+
+def _require_reaped(runner, fd):
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    # Linux adds POLLHUP after reaping. POLLIN alone means an exited zombie.
+    runner.require(poll.poll(0) == [(fd, select.POLLIN | select.POLLHUP)])
+
+
+@contextmanager
+def _stopped_repeat(runner, registration, browser_fd, owner_fd, *, deadline, current):
+    """Check exact reaps and keep the original registration locked through the loan."""
+    _require_reaped(runner, browser_fd)
+    _require_reaped(runner, owner_fd)
+    with registration.stopped_lock():
+        current()
+        registration.verify_stopped(deadline=deadline)
+        current()
+        yield
+
+
+class _RegisteredWorkspace:
+    def __init__(self, runner, contract, files, batch, case, workspace, podman_sha256):
+        self.runner, self.contract, self.case = runner, contract, case
+        self.workspace, self.project = workspace, batch / "send-workspace/project"
+        self.podman_sha256 = podman_sha256
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        registry = batch / "send-workspace/registry/workspaces" / workspace.workspace_id
+        self.path = registry / "workspace.json"
+        self.directory = os.open(registry, flags | os.O_DIRECTORY)
+        files.callback(os.close, self.directory)
+        self.registration = os.open(self.path.name, flags, dir_fd=self.directory)
+        files.callback(os.close, self.registration)
+        self.lock = os.open("lock", flags, dir_fd=self.directory)
+        files.callback(os.close, self.lock)
+        self.mount = runner._case_mount(batch)[1]
+        self.project_pin = runner._case_mount(self.project)
+        self.original = self._read()
+
+    def _read(self):
+        runner, uid, workspace = self.runner, self.case.uid, self.workspace
+        info = os.fstat(self.registration)
+        folder, lock = os.fstat(self.directory), os.fstat(self.lock)
+        runner.require(
+            self.path.parent.resolve(strict=True) == self.path.parent
+            and os.path.samestat(folder, self.path.parent.lstat())
+            and info.st_uid == lock.st_uid == folder.st_uid == uid
+            and all(not row.st_mode & 0o7077 for row in (info, lock, folder))
+            and all(
+                stat.S_ISREG(row.st_mode) and row.st_nlink == 1 for row in (info, lock)
+            )
+            and runner.stamp(info) == runner.stamp(self.path.lstat())
+            and os.path.samestat(
+                lock, os.stat("lock", dir_fd=self.directory, follow_symlinks=False)
+            )
+            and (project := runner._case_mount(self.project))[1]
+            == self.mount
+            == runner._case_mount(self.path)[1]
+            and os.path.samestat(project[0], self.project_pin[0])
+            and self.project.resolve(strict=True) == self.project
+            and stat.S_ISDIR(project[0].st_mode)
+            and project[0].st_uid == uid
+            and 0 < info.st_size <= 8192
+        )
+        raw = os.pread(self.registration, info.st_size + 1, 0)
+        value = self.contract.load_json(raw)
+        runner.require(
+            len(raw) == info.st_size
+            and runner.stamp(os.fstat(self.registration)) == runner.stamp(info)
+            and type(value) is dict
+            and value["id"] == workspace.workspace_id
+            and value["container"] == "oc-box-" + workspace.workspace_id
+            and value["home_volume"] == "oc-box-home-" + workspace.workspace_id
+            and value["project"] == str(self.project)
+            and value["ready"] is True
+            and value["opencode_version"] == "2.4.1"
+        )
+        return raw, value
+
+    @contextmanager
+    def stopped_lock(self):
+        """Observe the old lifecycle lock released and keep it held through sendmsg."""
+        fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            self.runner.require(self._read() == self.original)
+            yield
+        finally:
+            fcntl.flock(self.lock, fcntl.LOCK_UN)
+
+    def verify_stopped(self, *, deadline):
+        """Use the original account's local engine, never root's Podman store."""
+        runner, case, workspace = self.runner, self.case, self.workspace
+        batch = self.project.parents[1]
+        podman = Path("/usr/bin/podman")
+        pin = runner.system_elf(podman, self.podman_sha256)
+        account = runner.pwd.getpwuid(case.uid)
+        home = runner._STOCK_HOMES / "studio-brave"
+        runtime = f"/run/user/{case.uid}"
+        runner.require(
+            case.name == "brave"
+            and account.pw_dir == str(home)
+            and account.pw_name == home.name
+            and account.pw_gid == case.gid
+        )
+        # The stock browser uses its real home/store, including the local user
+        # runtime directory; no extra selectors are taken from the exercise.
+        env = {
+            **runner._ENV,
+            "PATH": "/usr/bin",
+            "HOME": str(home),
+            "USER": account.pw_name,
+            "LOGNAME": account.pw_name,
+            "XDG_RUNTIME_DIR": runtime,
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+            "OC_BOX_STATE_HOME": str(batch / "send-workspace/registry"),
+        }
+        seconds = min(5, deadline - monotonic())
+        runner.require(seconds > 0)
+        with runner.subprocess.Popen(
+            [
+                str(podman),
+                "--remote=false",
+                "container",
+                "inspect",
+                "--",
+                workspace.container_id,
+            ],
+            env=env,
+            cwd=batch,
+            user=case.uid,
+            group=case.gid,
+            extra_groups=(),
+            stdin=runner.subprocess.DEVNULL,
+            stdout=runner.subprocess.PIPE,
+            stderr=runner.subprocess.DEVNULL,
+            close_fds=True,
+        ) as child:
+            out = child.stdout
+            os.set_blocking(out.fileno(), False)
+            poll = select.poll()
+            poll.register(out, select.POLLIN)
+            end = monotonic() + seconds
+            data = bytearray()
+            try:
+                while True:
+                    remaining = end - monotonic()
+                    runner.require(
+                        remaining > 0 and poll.poll(max(1, int(remaining * 1000)))
+                    )
+                    try:
+                        chunk = os.read(out.fileno(), 4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    runner.require(len(data) <= 64 * 1024)
+                remaining = end - monotonic()
+                runner.require(remaining > 0 and child.wait(timeout=remaining) == 0)
+            except BaseException:
+                if child.poll() is None:
+                    child.kill()  # The disposable, read-only inspect helper only.
+                raise
+        runner.require(runner.system_elf(podman, self.podman_sha256) == pin)
+        rows = self.contract.load_json(bytes(data))
+        runner.require(type(rows) is list and len(rows) == 1)
+        (row,) = rows
+        state = row["State"]
+        runner.require(
+            row["Id"] == workspace.container_id
+            and row["Name"] == "oc-box-" + workspace.workspace_id
+            and row["Image"].removeprefix("sha256:") == self.original[1]["image"]
+            and row["Config"]["Labels"]["io.oc-box.workspace"] == workspace.workspace_id
+            and state["Status"] == "exited"
+            and state["Running"] is False
+            and type(state["Pid"]) is int
+            and state["Pid"] == 0
+            and state["OOMKilled"] is False
+            and state.get("Restarting", False) is False
+            and state.get("Paused", False) is False
+            and monotonic() < deadline
+            and self._read() == self.original
+        )
 
 
 def _children(parent):
@@ -195,6 +448,9 @@ def primary(
     boot,
     *,
     plan,
+    repeat_plan=None,
+    contract=None,
+    batch=None,
     object_bytes,
     interpreter,
     interpreter_sha,
@@ -223,24 +479,33 @@ def primary(
             for key in broker.CaseBinding.__dataclass_fields__
         }
     )
-    scope = operator.CaseScope(
-        case.name,
-        "primary",
-        case.uid,
-        case.gid,
-        boot,
-        case.admission_sha256,
-        inputs.exercise_sha256,
-        case.launcher_sha256,
-        case.store_sha256,
-        slot="primary-pair",
+    runner.require(
+        type(plan) is operator.PrimaryPlan
+        and (
+            (case.name == "brave" and type(repeat_plan) is operator.RepeatPlan)
+            or (case.name == "firefox" and repeat_plan is None)
+        )
     )
-    with ExitStack() as files:
-        review = files.enter_context(operator.OperatorCase(scope, deadline=deadline))
+
+    def launch(files, role, reviewed):
+        slot = "primary-pair" if role == "primary" else "repeat-workflow"
+        scope = operator.CaseScope(
+            case.name,
+            role,
+            case.uid,
+            case.gid,
+            boot,
+            case.admission_sha256,
+            inputs.exercise_sha256,
+            case.launcher_sha256,
+            case.store_sha256,
+            slot=slot,
+        )
+        channel = files.enter_context(operator.OperatorCase(scope, deadline=deadline))
         control, peer = broker.private_pair()
         files.enter_context(control)
         files.enter_context(peer)
-        actions = tuple(broker.Action(role, point) for role, point in plan.actions())
+        actions = tuple(broker.Action(tag, point) for tag, point in reviewed.actions())
         root = files.enter_context(
             broker.RootActionBroker(
                 control,
@@ -257,8 +522,56 @@ def primary(
                 },
                 object_bytes=object_bytes,
                 deadline=int(deadline * 1e9),
+                owner_role=role,
             )
         )
+        return channel, root, peer, actions
+
+    def action_window(files, actor, root, reviewed, actions, *, previous_seat=None):
+        seat = None
+        steps = iter(zip(reviewed._ACTIONS, actions, strict=True))
+
+        def action_ready(step):
+            nonlocal seat
+            expected, action = next(steps)
+            runner.require(step == expected and action.point == reviewed.point(step))
+            expires = min(int(deadline * 1e9), monotonic_ns() + broker._MAX_STEP_NS)
+            if seat is None:
+                seat = _seat(
+                    runner,
+                    modules,
+                    files,
+                    broker,
+                    actor,
+                    case,
+                    session,
+                    display,
+                    browser,
+                    browser_sha,
+                    expires / 1e9,
+                )
+                if previous_seat is not None:
+                    runner.require(
+                        seat.browser_pid != previous_seat.browser_pid
+                        and seat.xorg_pid == previous_seat.xorg_pid
+                        and os.path.samestat(
+                            os.fstat(seat.xorg_pidfd),
+                            os.fstat(previous_seat.xorg_pidfd),
+                        )
+                    )
+            root.serve_next(seat, deadline=expires)
+
+        def finish():
+            runner.require(next(steps, None) is None and seat is not None)
+            root.finish(
+                deadline=min(int(deadline * 1e9), monotonic_ns() + broker._MAX_STEP_NS)
+            )
+            return seat
+
+        return action_ready, finish
+
+    with ExitStack() as files:
+        review, root, peer, actions = launch(files, "primary", plan)
         terminal = files.enter_context(
             modules.operator_terminal.open_operator_terminal()
         )
@@ -305,44 +618,123 @@ def primary(
             )
             _check_child_tail(runner, argv, exercise_prefix, words)
             script = Path(case.exercise_argv[0])
-            root.attach(broker.ExerciseProcess(*actor, *parent, argv, script))
+            process = broker.ExerciseProcess(*actor, *parent, argv, script)
+            root.attach(process)
             operator_peer = operator.ExercisePeer(*actor, parent[0], argv)
-            seat = None
-            steps = iter(zip(operator._PRIMARY_ACTIONS, actions, strict=True))
+            action, finish = action_window(files, actor, root, plan, actions)
+            if repeat_plan is None:
+                runner.require(
+                    review.serve(
+                        operator_peer, terminal, primary_plan=plan, action_ready=action
+                    )
+                )
+                finish()
+                return
 
-            def action_ready(step):
-                nonlocal seat
-                expected, action = next(steps)
-                runner.require(step == expected and action.point == plan.point(step))
-                expires = min(int(deadline * 1e9), monotonic_ns() + broker._MAX_STEP_NS)
-                if seat is None:
-                    seat = _seat(
+            registered = owner_fd = seat = repeat_channel = repeat_finish = None
+            ready = None
+            _, code = runner.read_pin(
+                script, maximum=runner._MIB, expected=inputs.exercise_sha256, read=True
+            )
+            (bootstrap,) = (
+                item.value.value
+                for item in ast.parse(code).body
+                if type(item) is ast.Assign
+                and any(
+                    type(name) is ast.Name and name.id == "_FOREGROUND_BOOTSTRAP"
+                    for name in item.targets
+                )
+                and type(item.value) is ast.Constant
+                and type(item.value.value) is str
+            )
+            with ExitStack() as repeat_files:
+
+                def remember(workspace):
+                    nonlocal registered, owner_fd
+                    runner.require(registered is None)
+                    registered = _RegisteredWorkspace(
+                        runner,
+                        contract,
+                        files,
+                        batch,
+                        case,
+                        workspace,
+                        inputs.podman_executable_sha256,
+                    )
+                    owner_fd = _primary_owner(
                         runner,
                         modules,
                         files,
-                        broker,
                         actor,
                         case,
-                        session,
-                        display,
-                        browser,
-                        browser_sha,
-                        expires / 1e9,
+                        batch,
+                        bootstrap,
+                        workspace,
+                        min(deadline, monotonic() + 5),
                     )
-                root.serve_next(seat, deadline=expires)
 
-            runner.require(
-                review.serve(
-                    operator_peer,
-                    terminal,
-                    primary_plan=plan,
-                    action_ready=action_ready,
+                @contextmanager
+                def loan(workspace):
+                    nonlocal seat, repeat_channel, ready, repeat_finish
+                    runner.require(
+                        repeat_channel is None and registered.workspace is workspace
+                    )
+                    seat = finish()
+
+                    def current_store():
+                        runner.require(
+                            runner._stock_case_identity(
+                                modules.case_worker_coordination, case, boot
+                            )[1]
+                            == case.store_sha256
+                        )
+
+                    with _stopped_repeat(
+                        runner,
+                        registered,
+                        seat.browser_pidfd,
+                        owner_fd,
+                        deadline=deadline,
+                        current=current_store,
+                    ):
+                        repeat_channel, repeat_root, repeat_peer, repeat_actions = (
+                            launch(
+                                repeat_files,
+                                "repeat",
+                                repeat_plan,
+                            )
+                        )
+                        repeat_root.attach(process)
+                        ready, repeat_finish = action_window(
+                            repeat_files,
+                            actor,
+                            repeat_root,
+                            repeat_plan,
+                            repeat_actions,
+                            previous_seat=seat,
+                        )
+                        with repeat_peer, repeat_channel.loan() as operator_fd:
+                            yield repeat_peer.fileno(), operator_fd
+
+                runner.require(
+                    review.serve(
+                        operator_peer,
+                        terminal,
+                        primary_plan=plan,
+                        action_ready=action,
+                        repeat_handoff=(remember, loan),
+                    )
                 )
-            )
-            runner.require(next(steps, None) is None)
-            root.finish(
-                deadline=min(int(deadline * 1e9), monotonic_ns() + broker._MAX_STEP_NS)
-            )
+                runner.require(repeat_channel is not None)
+                runner.require(
+                    repeat_channel.serve(
+                        operator_peer,
+                        terminal,
+                        repeat_plan=repeat_plan,
+                        action_ready=ready,
+                    )
+                )
+                repeat_finish()
 
         with review.loan() as operator_fd:
             operator_wire = files.enter_context(

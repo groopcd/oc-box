@@ -14,6 +14,30 @@ from tools import studio_external_acceptance_contract as contract
 
 
 class OrderedExerciseTests(unittest.TestCase):
+    def test_closed_live_driver_gate_precedes_all_browser_capabilities(self):
+        handoff = SimpleNamespace(profile=contract.WORKSPACE_ONLY_V2_PROFILE)
+        context = SimpleNamespace()
+        with (
+            patch.object(exercise, "host_process"),
+            patch.object(exercise, "exercise_parser"),
+            patch.object(exercise, "admit_exercise", return_value=(handoff, contract)),
+            patch.object(exercise, "fixture_modules") as fixtures,
+        ):
+            for name in (
+                "brave",
+                "firefox",
+                "conversion-decline",
+                "conversion-approve",
+            ):
+                with (
+                    self.subTest(name=name),
+                    self.assertRaises(exercise.LiveDriversUnavailable),
+                ):
+                    exercise.run_workspace_only_v2_case(
+                        name, argv=(), deadline=monotonic() + 5, context=context
+                    )
+            fixtures.assert_not_called()
+
     def test_private_suffix_must_be_explicit_and_present_once(self):
         marker = exercise._CASE_EXERCISE
         prefix = ["--source", "/synthetic/source"]

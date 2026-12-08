@@ -280,12 +280,15 @@ class BrowserPrimaryTests(unittest.TestCase):
                     events.case,
                 )
                 desktop.role = case._browser = "brave"
+                original.workspace_id, original.container_id = "a" * 32, "b" * 64
+                case._relay._scope.root_sha256 = "c" * 64
                 desktop.browser_environment.return_value = (
                     Path("/fixture/home"),
                     {"DISPLAY": ":0"},
                 )
                 channel = object.__new__(operator.ExerciseOperator)
                 channel._scope = SimpleNamespace(browser="brave", slot="primary-pair")
+                channel.bind_repeat_workspace = events.bind_repeat_workspace
                 channel.prepare, channel.finish_primary, channel.close = (
                     events.prepare,
                     events.finish_operator,
