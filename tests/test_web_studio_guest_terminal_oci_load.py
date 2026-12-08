@@ -63,8 +63,28 @@ _PROGRAM = b"".join(
 )
 
 
+def _require_pidfs_messages(test):
+    if not hasattr(os, "pidfd_open"):
+        test.skipTest("Linux pidfds unavailable")
+    with ExitStack() as files:
+        endpoint = files.enter_context(
+            socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        )
+        try:
+            endpoint.setsockopt(socket.SOL_SOCKET, loader._SO_PASSPIDFD, 1)
+            fd = os.pidfd_open(os.getpid())
+        except OSError as error:
+            if error.errno in (errno.ENOPROTOOPT, errno.ENOSYS, errno.EOPNOTSUPP):
+                test.skipTest("Linux per-message pidfds unavailable")
+            raise
+        files.callback(os.close, fd)
+        if loader._fs_type(fd) != loader._PIDFS:
+            test.skipTest("Linux pidfs identity unavailable")
+
+
 class RuntimeEvidenceTests(unittest.TestCase):
     def test_sigint_after_recvmsg_closes_every_received_descriptor_first(self):
+        _require_pidfs_messages(self)
         with ExitStack() as held:
             tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             held.enter_context(tx)
@@ -831,6 +851,8 @@ def _probe_selection(mode):
 )
 class ContainedOCIProcessTests(unittest.TestCase):
     def _probe(self, *argv):
+        if argv[0] == "selection":
+            _require_pidfs_messages(self)
         result = subprocess.run(
             [sys.executable, "-B", __file__, "--probe", *map(str, argv)],
             stdout=subprocess.PIPE,
