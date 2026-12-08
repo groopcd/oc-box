@@ -58,9 +58,9 @@ def _absent_names(fd, names, deadline):
 
 
 class _PinnedGuestAncestors:
-    def __init__(self, stack, owner, deadline):
+    def __init__(self, stack, owner, deadline, *, owner_type=supervisor._Supervisor):
         prepared._budget(deadline)
-        _require(type(owner) is supervisor._Supervisor)
+        _require(type(owner) is owner_type)
         self._owner = owner
         self._authority = authority = owner.authority
         self._scope = scope = owner._scope

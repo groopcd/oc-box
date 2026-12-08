@@ -170,6 +170,7 @@ _WEB_RUNTIME_FILES = (
     "web_studio_guest_root_preflight.py",
     "web_studio_guest_prepared_carrier.py",
     "web_studio_guest_prepared_terminal.py",
+    "web_studio_guest_startup_inputs.py",
     "web_studio_guest_terminal_attachment.py",
     "web_studio_guest_terminal_authority.py",
     "web_studio_guest_terminal_carrier.py",
