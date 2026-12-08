@@ -294,6 +294,7 @@ def refresh(witness, clicks, held, initial, point, xid, *, deadline):
 
 def measure(witness, clicks, held, initial, point, xid, *, inventory, deadline):
     """Trace one separate measurement against the retained inventory panel."""
+    _require(inventory is not None)
     rendered = _act(
         witness, clicks, held, initial, point, xid, deadline, prior=inventory
     )

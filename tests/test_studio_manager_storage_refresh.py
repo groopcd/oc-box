@@ -231,6 +231,23 @@ class StockStorageRefreshTests(unittest.TestCase):
 
 
 class StockStorageMeasureTests(unittest.TestCase):
+    def test_direct_measure_without_inventory_does_not_dispatch_refresh(self):
+        with (
+            patch.object(storage, "_act") as action,
+            self.assertRaises(ax.WindowUnverified),
+        ):
+            storage.measure(
+                None,
+                None,
+                None,
+                None,
+                _MEASURE_POINT,
+                _WINDOW,
+                inventory=None,
+                deadline=monotonic() + 3,
+            )
+        action.assert_not_called()
+
     def test_measure_role_has_distinct_pre_post_hits(self):
         with _case() as (tree, tab, _, _, _, _, _):
             _panel(tree, "Storage")
