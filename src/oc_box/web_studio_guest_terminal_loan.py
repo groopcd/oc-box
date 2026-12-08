@@ -1,14 +1,15 @@
 """Private connected-socket handoff from the original Terminal supervisor."""
 
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
 import ctypes
 import os
 import re
 import secrets
 import select
+import signal
 import socket
 from struct import Struct
-from threading import Lock, current_thread
+from threading import Lock, current_thread, main_thread
 from time import monotonic, monotonic_ns
 
 if __package__:
@@ -118,6 +119,28 @@ def _send(endpoint, frame, until, stream=None):
     _require(endpoint.sendmsg([frame], controls, socket.MSG_DONTWAIT) == len(frame))
 
 
+@contextmanager
+def _defer_receive_interrupt():
+    """Register received descriptors before replaying a foreground Ctrl-C."""
+    handler = signal.getsignal(signal.SIGINT)
+    if current_thread() is not main_thread() or not callable(handler):
+        yield
+        return
+    pending = []
+
+    def remember(number, frame):
+        if not pending:
+            pending.append((number, frame))
+
+    signal.signal(signal.SIGINT, remember)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, handler)
+        if pending:
+            handler(*pending[0])
+
+
 def _receive(endpoint, until, sender, *, watch, into=None):
     poller = select.poll()
     poller.register(endpoint, select.POLLIN)
@@ -126,22 +149,28 @@ def _receive(endpoint, until, sender, *, watch, into=None):
     _deadline(until)
     _require(ready == [(endpoint.fileno(), select.POLLIN)])
     with ExitStack() as cleanup:
-        body, controls, flags, _ = endpoint.recvmsg(
-            _FRAME.size + 1,
-            socket.CMSG_SPACE(_CRED.size) + 2 * socket.CMSG_SPACE(_FD.size),
-            socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
-        )
-        credentials, descriptors, pidfds = [], [], []
-        unexpected = False
-        for level, kind, data in controls:
-            if level == socket.SOL_SOCKET and kind in (socket.SCM_RIGHTS, _SCM_PIDFD):
-                for (fd,) in _FD.iter_unpack(data):
-                    cleanup.callback(os.close, fd)
-                    (pidfds if kind == _SCM_PIDFD else descriptors).append(fd)
-            elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
-                credentials.append(data)
-            else:
-                unexpected = True
+        with _defer_receive_interrupt():
+            body, controls, flags, _ = endpoint.recvmsg(
+                _FRAME.size + 1,
+                socket.CMSG_SPACE(_CRED.size) + 2 * socket.CMSG_SPACE(_FD.size),
+                socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+            )
+            credentials, descriptors, pidfds = [], [], []
+            unexpected = False
+            for level, kind, data in controls:
+                if level == socket.SOL_SOCKET and kind in (
+                    socket.SCM_RIGHTS,
+                    _SCM_PIDFD,
+                ):
+                    whole = len(data) // _FD.size * _FD.size
+                    for (fd,) in _FD.iter_unpack(data[:whole]):
+                        cleanup.callback(os.close, fd)
+                        (pidfds if kind == _SCM_PIDFD else descriptors).append(fd)
+                    unexpected |= whole != len(data)
+                elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                    credentials.append(data)
+                else:
+                    unexpected = True
         _require(
             len(body) == _FRAME.size
             and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)

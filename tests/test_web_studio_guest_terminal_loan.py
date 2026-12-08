@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -49,6 +50,12 @@ try:
         server.serve_next(deadline=monotonic() + 4)
         print("closed copies", flush=True)
         sys.stdin.buffer.read(1)
+    elif mode == "interrupt":
+        try:
+            server.serve_next(deadline=monotonic() + 4)
+        except loan.TerminalLoanError:
+            # The borrower can close the channel before the close receipt.
+            pass
     elif mode == "bad-request":
         try:
             server.serve_next(deadline=monotonic() + 4)
@@ -281,6 +288,35 @@ class TerminalLoanTests(unittest.TestCase):
                         with peer:
                             stream.sendall(b"X")
                             self.assertEqual(peer.recv(1), b"X")
+            finally:
+                client.close()
+
+    def test_interrupt_during_descriptor_receive_closes_both_received_handles(self):
+        with (
+            self._listener() as listener,
+            self._launch(listener, "interrupt") as (endpoint, child, pidfd),
+        ):
+            client = self._client(endpoint, child, pidfd, listener)
+            try:
+                recvmsg = socket.socket.recvmsg
+                baseline = len(os.listdir("/proc/self/fd"))
+
+                def interrupt_after_receive(stream, *args):
+                    result = recvmsg(stream, *args)
+                    self.assertEqual(len(result[1]), 3)
+                    signal.raise_signal(signal.SIGINT)
+                    return result
+
+                with (
+                    patch.object(socket.socket, "recvmsg", interrupt_after_receive),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    client.take(deadline=monotonic() + 3)
+                self.assertEqual(len(os.listdir("/proc/self/fd")), baseline - 2)
+                peer, _ = listener.accept()
+                with peer:
+                    peer.settimeout(2)
+                    self.assertEqual(peer.recv(1), b"")
             finally:
                 client.close()
 
