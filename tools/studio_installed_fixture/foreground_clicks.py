@@ -5,6 +5,7 @@ import math
 
 from . import (
     terminal_attach_button,
+    terminal_size_controls,
     x11_input as actor,
     xorg_click_broker as broker,
     xorg_click_scope as measured,
@@ -20,6 +21,7 @@ _ORIGINAL = frozenset(
         "return-chat",
         "check-original-turn",
         terminal_attach_button.ROLE,
+        terminal_size_controls.ROLE,
     }
 )
 _ROUTES = {
@@ -94,16 +96,34 @@ class ForegroundClicks:
 
     def terminal_attachment(self, point, *, window, deadline):
         """Use the dedicated original-document slot, before any host review."""
+        return self._terminal_control(
+            terminal_attach_button.ROLE,
+            actor.click_terminal_attachment,
+            point,
+            window=window,
+            deadline=deadline,
+        )
+
+    def terminal_size_controls(self, point, *, window, deadline):
+        """Use the dedicated slot for the inert size disclosure only."""
+        return self._terminal_control(
+            terminal_size_controls.ROLE,
+            actor.click_terminal_size_controls,
+            point,
+            window=window,
+            deadline=deadline,
+        )
+
+    def _terminal_control(self, role, route, point, *, window, deadline):
         actor.delivery._require(
             type(window) is int and 3 < window <= 0x1FFFFFFF, _CATEGORY
         )
-        role = terminal_attach_button.ROLE
         scope = self._scope(role)
         return self._run(
             role,
             point,
             deadline,
-            actor.click_terminal_attachment,
+            route,
             scope=scope,
             device_name="xi2_devices",
             args=(self._browser, self._tab),

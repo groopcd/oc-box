@@ -1,6 +1,7 @@
 """Offline tests of the closed installed Terminal action and AX boundaries."""
 
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -23,6 +24,7 @@ from tools.studio_installed_fixture import (
     stock_terminal_window as window,
     stock_window as ax,
     terminal_attach_button as attach,
+    terminal_size_controls as sizing,
     x11_input as actor,
     xorg_click_scope,
 )
@@ -44,7 +46,7 @@ _ATTACH_BUTTON = _ref("terminals_control_0")
 
 
 class ManagerTerminalMovementTests(unittest.TestCase):
-    def test_only_attachment_proposal_gets_a_broker_slot(self):
+    def test_only_attachment_proposal_and_size_disclosure_get_broker_slots(self):
         self.assertEqual(
             [(step.value[0], point) for step, point in _PLAN.schedule()],
             [
@@ -58,7 +60,11 @@ class ManagerTerminalMovementTests(unittest.TestCase):
         )
         action = _PLAN.broker_action(movement.TerminalStep.ATTACH)
         self.assertEqual((action.role, action.point), ("terminal-attach", _PLAN.attach))
-        for step, _ in _PLAN.schedule()[1:]:
+        action = _PLAN.broker_action(movement.TerminalStep.DOCK_SIZE_CONTROLS)
+        self.assertEqual(
+            (action.role, action.point), (sizing.ROLE, _PLAN.dock_size_controls)
+        )
+        for step, _ in _PLAN.schedule()[2:]:
             with (
                 self.subTest(step=step),
                 self.assertRaisesRegex(
@@ -197,7 +203,9 @@ class ManagerTerminalMovementTests(unittest.TestCase):
                     patch.object(
                         identity,
                         "consume",
-                        return_value=_PTY,
+                        return_value=SimpleNamespace(
+                            reading=(_PTY, 15, 10), check=Mock()
+                        ),
                         side_effect=identity.PreparedIdentityRefused()
                         if problem == "no-prepared-pty"
                         else None,
@@ -212,10 +220,13 @@ class ManagerTerminalMovementTests(unittest.TestCase):
                         deadline=deadline,
                     )
                     if problem is None:
-                        self.assertIsNone(
-                            movement.propose_and_review(
-                                witness, router, held, _PLAN, **options
-                            )
+                        self.assertIs(
+                            type(
+                                movement.propose_and_review(
+                                    witness, router, held, _PLAN, **options
+                                )
+                            ),
+                            movement.ReviewedDock,
                         )
                         approve.assert_called_once_with(3, b"CONNECT TERMINAL\n")
                     else:

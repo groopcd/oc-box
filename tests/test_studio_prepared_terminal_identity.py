@@ -14,7 +14,8 @@ from oc_box.web_manager_foreground import _ForegroundLaunch
 from oc_box.web_manager_resident_terminal import NativeTerminal
 from oc_box.web_studio_guest_prepared_carrier import _TerminalBinding, _TerminalPin
 
-from test_studio_manager_panel_exercise import _case
+from test_studio_manager_panel_exercise import _case, _node
+from test_studio_stock_terminal_window import _CARD, _show_dock
 from test_studio_stock_window import _MANAGER_URL, _NATIVE_ORIGIN
 from tools.studio_installed_fixture import (
     foreground_controls as controls,
@@ -23,8 +24,11 @@ from tools.studio_installed_fixture import (
     manager_terminal_movement as movement,
     foreground_invitation as invitation,
     stock_terminal_window,
+    stock_window as ax,
+    terminal_size_controls as sizing,
     workspace_release_coordination as release,
     xorg_click_broker,
+    xorg_click_scope,
 )
 from tools.studio_installed_fixture.send_coordination import HeldSendChild
 
@@ -161,7 +165,8 @@ class PreparedTerminalIdentityTests(unittest.TestCase):
                 with self.assertRaises(identity.PreparedIdentityRefused):
                     plan.take_prepared_terminal(witness, router, **options)
                 self.assertEqual(
-                    identity.consume(result, witness, router, held, **options), _PTY
+                    identity.consume(result, witness, router, held, **options).reading,
+                    (_PTY, *_PIDS),
                 )
                 with self.assertRaises(identity.PreparedIdentityRefused):
                     identity.consume(result, witness, router, held, **options)
@@ -198,7 +203,7 @@ class PreparedTerminalIdentityTests(unittest.TestCase):
                 workspace=_WORKSPACE, project=_PROJECT, deadline=monotonic() + 3
             )
             prepared = plan.take_prepared_terminal(witness, router, **options)
-            movement.propose_and_review(
+            reviewed = movement.propose_and_review(
                 witness,
                 router,
                 held,
@@ -207,10 +212,148 @@ class PreparedTerminalIdentityTests(unittest.TestCase):
                 prepared=prepared,
                 **options,
             )
+            self.assertIs(type(reviewed), movement.ReviewedDock)
             trace.assert_called_once_with(
                 _PLAN.attach, window=_WINDOW, deadline=options["deadline"]
             )
             review.assert_called_once_with(3, held, root=_ROOT, pty_id=_PTY, **options)
+
+    def test_reviewed_dock_spends_only_the_exact_sizing_disclosure(self):
+        from test_studio_manager_terminal_movement import _PLAN, _WINDOW, _receipt
+
+        for problem in (
+            None,
+            "already-open",
+            "unchanged",
+            "changed-broker",
+            "wrong-hit",
+        ):
+            with (
+                self.subTest(problem=problem),
+                _case() as (tree, tab, _, router, _, _, _),
+                stock_terminal_window.bind_terminal_window(
+                    router._browser,
+                    tab,
+                    native_origin=_NATIVE_ORIGIN,
+                    root=_ROOT,
+                    deadline=monotonic() + 8,
+                ) as witness,
+                _channel(router, witness) as (plan, held, _, _),
+                patch.object(
+                    type(router),
+                    "terminal_attachment",
+                    return_value=_receipt(_PLAN.attach),
+                ),
+                patch.object(invitation, "review_terminal_connection"),
+                patch.object(movement, "_DISCLOSURE_SECONDS", 0.15),
+            ):
+                held._studio_panels_ready = True
+                router._foreground.master = 3
+                options = dict(
+                    workspace=_WORKSPACE, project=_PROJECT, deadline=monotonic() + 3
+                )
+                prepared = plan.take_prepared_terminal(witness, router, **options)
+                reviewed = movement.propose_and_review(
+                    witness,
+                    router,
+                    held,
+                    _PLAN,
+                    xid=_WINDOW,
+                    prepared=prepared,
+                    **options,
+                )
+                _show_dock(tree)
+                witness.observe_dock()
+                details = _node(tree, "details", "details", "section", parent=_CARD)
+                summary = _node(
+                    tree,
+                    "summary",
+                    "summary",
+                    "toggle button",
+                    parent=details,
+                    label=sizing.LABEL,
+                )
+                tree.states[summary] = (
+                    tree.shown
+                    | (1 << ax._ENABLED)
+                    | (1 << ax._SENSITIVE)
+                    | (1 << sizing._EXPANDABLE)
+                )
+
+                def expand():
+                    tree.states[summary] |= 1 << sizing._EXPANDED
+                    toolbar = _node(
+                        tree,
+                        "size_bar",
+                        "div",
+                        "section",
+                        parent=details,
+                        css_class="workspace-manager-toolbar",
+                    )
+                    resize = _node(
+                        tree,
+                        "resize",
+                        "button",
+                        "push button",
+                        parent=toolbar,
+                        label="Resize local client",
+                        css_class="workspace-action",
+                    )
+                    tree.states[resize] = (
+                        tree.shown | (1 << ax._ENABLED) | (1 << ax._SENSITIVE)
+                    )
+
+                if problem == "already-open":
+                    expand()
+                if problem == "changed-broker":
+                    router._channel = object()
+                target = _receipt(_PLAN.dock_size_controls).target
+                with patch.object(
+                    ax._Read,
+                    "at_point",
+                    return_value=witness._dock_controls[0]
+                    if problem == "wrong-hit"
+                    else summary,
+                ):
+
+                    def trace(point, *, window, deadline):
+                        self.assertEqual(
+                            (point, window), (_PLAN.dock_size_controls, _WINDOW)
+                        )
+                        xorg_click_scope._role_hit(
+                            tab,
+                            target,
+                            sizing.ROLE,
+                            deadline,
+                            _NATIVE_ORIGIN,
+                            _ROOT,
+                        )
+                        if problem != "unchanged":
+                            expand()
+                        return _receipt(point)
+
+                    with patch.object(
+                        type(router), "terminal_size_controls", side_effect=trace
+                    ) as click:
+                        if problem is None:
+                            movement.open_dock_sizing(
+                                reviewed, deadline=options["deadline"]
+                            )
+                        else:
+                            with self.assertRaises(
+                                (ax.WindowUnverified, identity.PreparedIdentityRefused)
+                            ):
+                                movement.open_dock_sizing(
+                                    reviewed, deadline=options["deadline"]
+                                )
+                        if problem in ("already-open", "changed-broker"):
+                            click.assert_not_called()
+                        else:
+                            click.assert_called_once()
+                        with self.assertRaises(ax.WindowUnverified):
+                            movement.open_dock_sizing(
+                                reviewed, deadline=options["deadline"]
+                            )
 
     def test_wrong_child_or_context_refuses_without_recovery(self):
         for problem in (

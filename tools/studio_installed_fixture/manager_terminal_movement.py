@@ -1,19 +1,21 @@
 """Installed Studio Terminal proposal and bounded movement observation plan.
 
-The existing broker can trace the original document's attachment proposal.
-It cannot yet trace a dimension-bound resize or a popup transition. The
-movement schedule explicitly withholds dispatch and native evidence there.
+The broker traces the original document's attachment proposal and the dock's
+read-only sizing disclosure. A prepared PTY and a reviewed dock do not prove
+native controller identity. No resize or popup transition is dispatched here.
 """
 
 from dataclasses import dataclass
 from enum import Enum
-from time import monotonic
+from time import monotonic, sleep
+from weakref import WeakKeyDictionary
 
 from oc_box.web_manager_terminal_view import valid_viewport_size
 
 from . import foreground_clicks, foreground_invitation, stock_terminal_window as window
 from . import prepared_terminal_identity as identity
-from . import stock_window as ax, terminal_attach_button, xorg_click_broker
+from . import stock_window as ax, terminal_attach_button, terminal_size_controls
+from . import xorg_click_broker
 from .send_coordination import HeldSendChild
 from .x11_delivery import Target
 from .xorg_click_trace import RoutedClick
@@ -21,7 +23,7 @@ from .xorg_click_trace import RoutedClick
 
 class TerminalStep(Enum):
     ATTACH = (terminal_attach_button.ROLE, terminal_attach_button.LABEL)
-    DOCK_SIZE_CONTROLS = ("terminal-dock-size-controls", "Set exact size")
+    DOCK_SIZE_CONTROLS = (terminal_size_controls.ROLE, terminal_size_controls.LABEL)
     DOCK_RESIZE = ("terminal-dock-resize", "Resize local client")
     POPOUT = ("terminal-popout", "Open in new window")
     POPUP_FIT = ("terminal-popup-fit", None)  # Layout-triggered; no extra click.
@@ -29,13 +31,14 @@ class TerminalStep(Enum):
 
 
 _CATEGORY = "installed-stock-terminal-movement-unverified"
+_DISCLOSURE_SECONDS = 3
 _UNAVAILABLE = {
-    TerminalStep.DOCK_SIZE_CONTROLS: "stock-terminal-size-controls-trace-unavailable",
     TerminalStep.DOCK_RESIZE: "stock-terminal-dimension-bound-trace-unavailable",
     TerminalStep.POPOUT: "stock-terminal-popup-transition-trace-unavailable",
     TerminalStep.POPUP_FIT: "stock-terminal-native-fit-readback-unavailable",
     TerminalStep.REDOCK: "stock-terminal-popup-return-trace-unavailable",
 }
+_DOCKS = WeakKeyDictionary()
 
 
 class TerminalMovementUnavailable(ValueError):
@@ -102,11 +105,39 @@ class TerminalMovementPlan:
         )
 
     def broker_action(self, step):
-        """Admit only steps with their own current Xorg and native contract."""
+        """Return scheduled roles with an exact existing Xorg contract."""
         _require(type(step) is TerminalStep)
-        if step is not TerminalStep.ATTACH:
-            raise TerminalMovementUnavailable(_UNAVAILABLE[step])
-        return xorg_click_broker.Action(step.value[0], self.attach)
+        if step is TerminalStep.ATTACH:
+            return xorg_click_broker.Action(step.value[0], self.attach)
+        if step is TerminalStep.DOCK_SIZE_CONTROLS:
+            return xorg_click_broker.Action(step.value[0], self.dock_size_controls)
+        raise TerminalMovementUnavailable(_UNAVAILABLE[step])
+
+
+class ReviewedDock:
+    """Opaque outcome of the exact attachment proposal review, not an attach."""
+
+    __slots__ = ("__weakref__",)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _DockScope:
+    loan: identity._Loan
+    plan: TerminalMovementPlan
+    window: int
+    workspace: str
+    project: str
+    deadline: float
+
+
+def _routed(delivered, witness, xid, point):
+    _require(
+        type(delivered) is RoutedClick
+        and type(delivered.target) is Target
+        and (delivered.target.pid, delivered.target.window)
+        == (witness._tab._child.pid, xid)
+        and (delivered.target.root_x, delivered.target.root_y) == point
+    )
 
 
 def propose_and_review(
@@ -117,7 +148,8 @@ def propose_and_review(
     Take `prepared` only through the authenticated foreground control plan.
     The privately transferred PTY is never derived from the prompt being
     approved, the page, or its URL. A review answer does not prove attachment,
-    native control, size, or cleanup.
+    native control, size, or cleanup. The result can be spent only to observe
+    the traced sizing disclosure on the same reviewed dock.
     """
     _require(
         type(witness) is window._TerminalWindow
@@ -162,7 +194,7 @@ def propose_and_review(
         held._live()
 
     current()
-    expected_pty = identity.consume(
+    loan = identity.consume(
         prepared, witness, clicks, held, workspace, project, deadline
     )
     held._studio_terminal_proposal_spent = True
@@ -170,13 +202,7 @@ def propose_and_review(
         delivered = clicks.terminal_attachment(
             action.point, window=xid, deadline=deadline
         )
-        _require(
-            type(delivered) is RoutedClick
-            and type(delivered.target) is Target
-            and (delivered.target.pid, delivered.target.window)
-            == (clicks._tab._child.pid, xid)
-            and (delivered.target.root_x, delivered.target.root_y) == action.point
-        )
+        _routed(delivered, witness, xid, action.point)
         current()
         foreground_invitation.review_terminal_connection(
             master,
@@ -184,10 +210,52 @@ def propose_and_review(
             workspace=workspace,
             project=project,
             root=root,
-            pty_id=expected_pty,
+            pty_id=loan.reading[0],
             deadline=deadline,
         )
         current()
+        loan.check(workspace, project, deadline, phase="original")
+    except BaseException:
+        witness._phase = "closed"
+        raise
+    dock = ReviewedDock()
+    _DOCKS[dock] = _DockScope(loan, plan, xid, workspace, project, deadline)
+    return dock
+
+
+def open_dock_sizing(reviewed, *, deadline):
+    """Trace the local disclosure on the reviewed original dock once.
+
+    Call after the exact witness's `observe_dock`, with the pointer already
+    on the reviewed summary. No keyboard input, dimensions, resize request,
+    or native attachment evidence is delegated by this scope.
+    """
+    scope = _DOCKS.pop(reviewed, None) if type(reviewed) is ReviewedDock else None
+    _require(
+        scope is not None
+        and type(deadline) in (int, float)
+        and monotonic() < deadline <= scope.deadline
+    )
+    loan = scope.loan
+    witness, clicks = loan.witness, loan.actor
+    try:
+        loan.check(scope.workspace, scope.project, deadline, phase="dock")
+        before, expanded = terminal_size_controls.observe(witness, deadline=deadline)
+        _require(not expanded)
+        action = scope.plan.broker_action(TerminalStep.DOCK_SIZE_CONTROLS)
+        delivered = clicks.terminal_size_controls(
+            action.point, window=scope.window, deadline=deadline
+        )
+        _routed(delivered, witness, scope.window, action.point)
+        until = min(deadline, monotonic() + _DISCLOSURE_SECONDS)
+        while monotonic() < until:
+            after, expanded = terminal_size_controls.observe(witness, deadline=until)
+            _require(before == after)
+            if expanded:
+                loan.check(scope.workspace, scope.project, deadline, phase="dock")
+                return
+            sleep(min(0.025, max(0, until - monotonic())))
+        raise ax.WindowUnverified(_CATEGORY)
     except BaseException:
         witness._phase = "closed"
         raise

@@ -217,8 +217,29 @@ class _Loan:
     reading: tuple[str, int, int]
     deadline: float
 
+    def check(self, workspace, project, deadline, *, phase):
+        with _fixed_errors():
+            _require(
+                self.held is self.plan.held
+                and self.plan._terminal_received
+                and self.broker is self.actor._channel
+                and monotonic() < deadline <= self.deadline
+                and _parent_context(
+                    self.plan,
+                    self.witness,
+                    self.actor,
+                    workspace,
+                    project,
+                    deadline,
+                    phase=phase,
+                )
+                == self.context
+            )
 
-def _parent_context(plan, witness, clicks, workspace, project, deadline):
+
+def _parent_context(
+    plan, witness, clicks, workspace, project, deadline, *, phase="original"
+):
     from .foreground_controls import ParentForegroundControls
 
     _require(type(plan) is ParentForegroundControls)
@@ -237,7 +258,7 @@ def _parent_context(plan, witness, clicks, workspace, project, deadline):
         and broker._case.name == plan._browser
         and clicks._browser._browser == plan._browser
         and type(witness) is terminal_window._TerminalWindow
-        and witness._phase == "original"
+        and witness._phase == phase
         and witness._browser is clicks._browser
         and witness._tab is clicks._tab
         and clicks._foreground._controls is plan
@@ -303,20 +324,9 @@ def consume(receipt, witness, clicks, held, workspace, project, deadline):
         loan = _ISSUED.pop(receipt, None) if type(receipt) is PreparedIdentity else None
         _require(
             loan is not None
-            and loan.held is held is loan.plan.held
-            and loan.plan._terminal_received
+            and loan.held is held
             and loan.actor is clicks
-            and loan.broker is clicks._channel
             and loan.witness is witness
-            and monotonic() < deadline <= loan.deadline
-            and _parent_context(
-                loan.plan,
-                witness,
-                clicks,
-                workspace,
-                project,
-                deadline,
-            )
-            == loan.context
         )
-        return loan.reading[0]
+        loan.check(workspace, project, deadline, phase="original")
+        return loan

@@ -18,7 +18,7 @@ from weakref import WeakSet
 
 from . import archive_session_button, archive_workspace_button, manager_panel_navigation
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
-from . import terminal_attach_button
+from . import terminal_attach_button, terminal_size_controls
 from . import xorg_click_loader, xorg_click_trace
 
 
@@ -68,6 +68,11 @@ class _ViewButton(Enum):
         terminal_attach_button.LABEL,
         "push button",
     )
+    TERMINAL_SIZE = (
+        terminal_size_controls.ROLE,
+        terminal_size_controls.LABEL,
+        "push button",
+    )
 
 
 _VIEW_ROLES = {
@@ -81,6 +86,11 @@ _VIEW_ROLES = {
     _ViewButton.SESSION_BACKUP_SELECT: "session-backup-select",
     _ViewButton.SESSION_BACKUP_REQUEST: "session-backup-request",
     _ViewButton.TERMINAL_ATTACH: terminal_attach_button.ROLE,
+    _ViewButton.TERMINAL_SIZE: terminal_size_controls.ROLE,
+}
+_TERMINAL_HITS = {
+    _ViewButton.TERMINAL_ATTACH: terminal_attach_button.hit,
+    _ViewButton.TERMINAL_SIZE: terminal_size_controls.hit,
 }
 _ARCHIVE_HITS = {
     _ViewButton.WORKSPACE_BACKUP: archive_workspace_button.hit,
@@ -539,6 +549,51 @@ def click_terminal_attachment(
     browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
 ):
     """Deliver only the original document's request for host review."""
+    return _click_terminal_control(
+        browser,
+        tab,
+        _ViewButton.TERMINAL_ATTACH,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def click_terminal_size_controls(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Open only the original dock's exact-size disclosure."""
+    return _click_terminal_control(
+        browser,
+        tab,
+        _ViewButton.TERMINAL_SIZE,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def _click_terminal_control(
+    browser,
+    tab,
+    control,
+    *,
+    native_origin,
+    root,
+    session,
+    window,
+    point,
+    deadline,
+    xi2_devices,
+):
     original = (
         stock_window._original_session_url(tab._url, native_origin, root)
         if type(tab) is stock_window._ExistingTab
@@ -551,7 +606,7 @@ def click_terminal_attachment(
     return _click_view(
         browser,
         tab,
-        _ViewButton.TERMINAL_ATTACH,
+        control,
         session=session,
         window=window,
         point=point,
@@ -765,6 +820,7 @@ def _arm_button(
                     _ViewButton.CHAT,
                     _ViewButton.CHECK_ORIGINAL,
                     _ViewButton.TERMINAL_ATTACH,
+                    _ViewButton.TERMINAL_SIZE,
                 )
             )
             == (type(original_url) is str)
@@ -888,8 +944,8 @@ def _arm_button(
                         enabled=enabled,
                         previous=None if expected is None else expected[1],
                     )
-                elif control is _ViewButton.TERMINAL_ATTACH:
-                    path = terminal_attach_button.hit(
+                elif type(control) is _ViewButton and control in _TERMINAL_HITS:
+                    path = _TERMINAL_HITS[control](
                         binding,
                         target,
                         bound,
