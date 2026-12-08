@@ -1,17 +1,21 @@
 """Offline operator transport: real Linux peer credentials, pidfds and socket I/O."""
 
+from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
+import signal
 import socket
 from subprocess import DEVNULL, Popen
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from tools import run_studio_external_acceptance as runner
 from tools.studio_installed_fixture import operator_coordination as operator
 
 
@@ -24,6 +28,7 @@ _UID = 62003
 _GID = 62003
 _CHILD = r"""
 import os, runpy, socket, struct, sys, time
+from contextlib import ExitStack
 from pathlib import Path
 operator = runpy.run_path(sys.argv[1])
 fd, mode = int(sys.argv[2]), sys.argv[3]
@@ -99,18 +104,19 @@ try:
                 if mode.startswith("pair-loan"):
                     if mode == "pair-loan-wrong":
                         workspace = operator["RepeatWorkspace"]("7" * 32, "5" * 64, "6" * 64)
-                    descriptors = client.take_repeat_sockets(workspace, deadline=deadline)
-                    assert len(descriptors) == 2 and not any(map(os.get_inheritable, descriptors))
-                    assert not os.path.samestat(*map(os.fstat, descriptors))
-                    for desc in descriptors:
-                        with socket.socket(fileno=desc) as wire:
+                    with ExitStack() as files:
+                        endpoints = client.take_repeat_sockets(workspace, deadline=deadline, into=files)
+                        assert len(endpoints) == 2 and not any(wire.get_inheritable() for wire in endpoints)
+                        assert not os.path.samestat(*(os.fstat(wire.fileno()) for wire in endpoints))
+                        for wire in endpoints:
                             assert wire.recv(16) == b"fixture"
-                    try:
-                        client.take_repeat_sockets(workspace, deadline=deadline)
-                    except operator["OperatorRefused"]:
-                        pass
-                    else:
-                        raise AssertionError("replayed repeat loan")
+                        try:
+                            client.take_repeat_sockets(workspace, deadline=deadline, into=files)
+                        except operator["OperatorRefused"]:
+                            pass
+                        else:
+                            raise AssertionError("replayed repeat loan")
+                    assert all(wire.fileno() == -1 for wire in endpoints)
                 assert client._wire.sock.fileno() == -1
                 sys.exit(0)
             if mode == "extra-after-last":
@@ -144,6 +150,157 @@ def _scope(exercise, **kwargs):
 
 
 class ClosedRecords(unittest.TestCase):
+    @unittest.skipUnless(
+        os.getuid() == os.getgid() == 0, "repeat sockets require a root creator"
+    )
+    def test_runner_keeps_repeat_sockets_owned_across_adoption(self):
+        workspace = operator.RepeatWorkspace("4" * 32, "5" * 64, "6" * 64)
+        for stage in ("after-receive", "during-actor", "during-operator", "success"):
+            with self.subTest(stage=stage), ExitStack() as files:
+                primary = object.__new__(operator.ExerciseOperator)
+                primary._scope = _scope("a" * 64, slot="primary-pair")
+                primary._supervisor = os.getpid()
+                peer_a, source_a = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                peer_b, source_b = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                for wire in (peer_a, source_a, peer_b, source_b):
+                    files.enter_context(wire)
+                received = []
+
+                def receive(selected, *, deadline, into):
+                    self.assertIs(selected, workspace)
+                    for wire in (source_a, source_b):
+                        received.append(into.enter_context(wire.dup()))
+                    if stage == "after-receive":
+                        raise KeyboardInterrupt
+                    return tuple(received)
+
+                primary.take_repeat_sockets = receive
+                deadline = monotonic() + 5
+                scope = primary._scope
+                case = SimpleNamespace(
+                    name="brave",
+                    uid=scope.uid,
+                    gid=scope.gid,
+                    admission_sha256=scope.admission_sha256,
+                    launcher_sha256=scope.launcher_sha256,
+                    store_sha256=scope.store_sha256,
+                )
+                context = runner._CaseExerciseContext(
+                    Path(__file__),
+                    "",
+                    "",
+                    os.getppid(),
+                    (),
+                    {},
+                    scope.admission_sha256,
+                    scope.launcher_sha256,
+                    scope.boot,
+                    None,
+                    scope.store_sha256,
+                    "",
+                    None,
+                    "brave",
+                    files,
+                    _operator_loan=SimpleNamespace(_supervisor=os.getpid(), _fd=None),
+                    _source_inputs=SimpleNamespace(
+                        exercise_sha256=scope.exercise_sha256
+                    ),
+                    _case_binding=case,
+                    _deadline=deadline,
+                )
+                with (
+                    patch.dict(sys.modules, {runner._EXERCISE_OPERATOR: operator}),
+                    patch.object(
+                        runner._CaseExerciseContext, "_adopt_xorg_actor"
+                    ) as actor,
+                    patch.object(operator.ExerciseOperator, "borrow") as borrow,
+                ):
+                    if stage == "during-actor":
+                        actor.side_effect = KeyboardInterrupt
+                    if stage == "during-operator":
+                        borrow.side_effect = ValueError
+                    before = set(os.listdir("/proc/self/fd"))
+                    if stage == "success":
+                        self.assertEqual(
+                            context.take_studio_repeat(
+                                primary, workspace, deadline=deadline
+                            ),
+                            (actor.return_value, borrow.return_value),
+                        )
+                        self.assertTrue(all(wire.fileno() >= 3 for wire in received))
+                        files.close()
+                        self.assertTrue(all(wire.fileno() == -1 for wire in received))
+                    else:
+                        error = (
+                            runner.Refused
+                            if stage == "during-operator"
+                            else KeyboardInterrupt
+                        )
+                        with self.assertRaises(error):
+                            context.take_studio_repeat(
+                                primary, workspace, deadline=deadline
+                            )
+                        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+                        self.assertTrue(all(wire.fileno() == -1 for wire in received))
+
+    def test_caller_owns_both_rights_when_sigint_arrives_during_recvmsg(self):
+        class InterruptedReceiver(socket.socket):
+            def recvmsg(self, *args):
+                packet = super().recvmsg(*args)
+                signal.raise_signal(signal.SIGINT)
+                return packet
+
+        sender, raw = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with sender, InterruptedReceiver(fileno=raw.detach()) as receiver:
+            first, second = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            with first, second:
+                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                wire = operator._Wire(
+                    receiver, peer_pid=os.getpid(), uid=os.getuid(), gid=os.getgid()
+                )
+                sender.sendmsg(
+                    [operator._MAGIC + b"fixture"],
+                    [
+                        (
+                            socket.SOL_SOCKET,
+                            socket.SCM_RIGHTS,
+                            operator._FD_PAIR.pack(
+                                first.fileno(),
+                                second.fileno(),
+                            ),
+                        )
+                    ],
+                )
+                before = set(os.listdir("/proc/self/fd"))
+                with self.assertRaises(KeyboardInterrupt), ExitStack() as files:
+                    wire._receive(into=files)
+                self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_malformed_first_right_does_not_leak_the_second(self):
+        sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with sender, receiver, open("/dev/null", "rb") as invalid:
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            wire = operator._Wire(
+                receiver, peer_pid=os.getpid(), uid=os.getuid(), gid=os.getgid()
+            )
+            sender.sendmsg(
+                [operator._MAGIC + b"fixture"],
+                [
+                    (
+                        socket.SOL_SOCKET,
+                        socket.SCM_RIGHTS,
+                        operator._FD_PAIR.pack(
+                            invalid.fileno(),
+                            sender.fileno(),
+                        ),
+                    )
+                ],
+            )
+            before = set(os.listdir("/proc/self/fd"))
+            with self.assertRaises(operator.OperatorRefused), ExitStack() as files:
+                wire._receive(into=files)
+            self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
     def test_invitation_is_canonical_loopback_and_has_no_secret_repr(self):
         invitation = operator.Invitation(_LINK)
         self.assertEqual(invitation.manager_url, _MANAGER)
