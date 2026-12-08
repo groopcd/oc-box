@@ -177,7 +177,9 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
             lane.bind = Mock(return_value=lane._terminal)
             lane._ready.side_effect = placed.prepared.PreparedProfileError
             with self.assertRaises(placed.prepared.PreparedProfileError):
-                lane.serve_terminal_frame(frame[:1], deadline=self.deadline)
+                lane.serve_terminal_frame(
+                    frame[:1], deadline=self.deadline, before_bind_ack=lambda: None
+                )
             lane.bind.assert_called_once()
             lane._ready.assert_called_once_with(21, 22, deadline=self.deadline)
             self.assertFalse(select.select([reader], [], [], 0)[0])
@@ -216,7 +218,11 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
                 if lost_ack:
                     read_end.close()
                     with self.assertRaises(BrokenPipeError):
-                        lane.serve_terminal_frame(frame[:1], deadline=self.deadline)
+                        lane.serve_terminal_frame(
+                            frame[:1],
+                            deadline=self.deadline,
+                            before_bind_ack=lambda: None,
+                        )
                     self.assertIsNone(lane._bound)
                     with self.assertRaises(placed.prepared.PreparedProfileError):
                         lane.observe_exit(
@@ -225,7 +231,11 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
                         )
                 else:
                     self.assertIsNone(
-                        lane.serve_terminal_frame(frame[:1], deadline=self.deadline)
+                        lane.serve_terminal_frame(
+                            frame[:1],
+                            deadline=self.deadline,
+                            before_bind_ack=lambda: None,
+                        )
                     )
                     ack = placed.wire.terminal_ack(seal, frame)
                     self.assertEqual(read_end.read(len(ack)), ack)
@@ -253,7 +263,9 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
         lane.bind = Mock(return_value=lane._terminal)
         lane._shell.check_selected_daemon.side_effect = placed.shell_view.ShellViewError
         with self.assertRaises(placed.shell_view.ShellViewError):
-            lane.serve_terminal_frame(frame[:1], deadline=self.deadline)
+            lane.serve_terminal_frame(
+                frame[:1], deadline=self.deadline, before_bind_ack=lambda: None
+            )
         lane.bind.assert_called_once()
         lane._ready.assert_not_called()
 
@@ -387,6 +399,9 @@ class PlacedLoanWaitTests(unittest.TestCase):
             server._peer, server._fenced, server._serial = lane._peer, False, 0
             server._pidfd = os.dup(host_life)
             held.callback(server.close)
+            channel_pins = tuple(
+                os.fstat(fd) for fd in (server.fileno(), server._pidfd)
+            )
             frame = placed.wire.terminal_frame(
                 placed.wire.TerminalExit("ptyOriginal", 22), authority._seal, 9
             )
@@ -413,11 +428,24 @@ class PlacedLoanWaitTests(unittest.TestCase):
             server.serve_next = Mock(side_effect=one_loan)
             if case == "no-bind":
                 lane._bound = None
-            if case == "queued-before-bind":
+            if case in ("queued-before-bind", "queued-at-bind-ack"):
                 lane._bound = None
                 owner = object.__new__(placed._PlacedSupervisor)
                 owner._placed, owner.authority, owner.entry = lane, authority, entry
+                owner._final_ready = False
+                owner._history_witness = None
                 lane.owner = owner
+                if case == "queued-at-bind-ack":
+                    lane.bind = Mock()
+                    host_input.write(
+                        placed.wire.terminal_frame(lane._created, authority._seal, 9)
+                    )
+
+                    def late_loan(*args, **kwargs):
+                        outgoing.send(b"L")
+                        return authority._identity
+
+                    lane._ready.side_effect = late_loan
             if case == "early-settle":
                 host_input.write(placed.wire.SETTLE + authority._seal)
             elif case == "queued-at-exit":
@@ -425,13 +453,15 @@ class PlacedLoanWaitTests(unittest.TestCase):
                 host_input.write(frame)
             elif case == "host-lost":
                 outgoing.close()
-            if case not in ("host-lost", "early-settle"):
+            if case not in ("host-lost", "early-settle", "queued-at-bind-ack"):
                 outgoing.send(b"L")
 
             with patch.object(placed.history, "_exact_native"):
                 if case in ("live", "shell-reaped"):
                     lane._requests = Mock()
-                    self.assertIs(lane.wait_for_terminal_exit(server), witness)
+                    self.assertIs(
+                        lane.wait_for_terminal_exit(server, channel_pins), witness
+                    )
                     extras = (21,) if case == "shell-reaped" else (21, 22)
                     self.assertEqual(lane._ready.call_args_list[0].args, extras)
                     witness.observe_normal_exit.assert_called_once()
@@ -440,16 +470,17 @@ class PlacedLoanWaitTests(unittest.TestCase):
                     self.assertEqual(host_output.read(len(ack)), ack)
                 else:
                     with self.assertRaises((ValueError, KeyboardInterrupt)):
-                        if case == "queued-before-bind":
+                        if case in ("queued-before-bind", "queued-at-bind-ack"):
                             lane.owner.finish_terminal_owner(server)
                         else:
-                            lane.wait_for_terminal_exit(server)
+                            lane.wait_for_terminal_exit(server, channel_pins)
                     witness.observe_normal_exit.assert_not_called()
                     self.assertFalse(lane._loan_drained)
                     self.assertFalse(select.select([host_output], [], [], 0)[0])
             if case in (
                 "no-bind",
                 "queued-before-bind",
+                "queued-at-bind-ack",
                 "queued-at-exit",
                 "early-settle",
                 "host-lost",
@@ -464,6 +495,7 @@ class PlacedLoanWaitTests(unittest.TestCase):
             "shell-reaped",
             "no-bind",
             "queued-before-bind",
+            "queued-at-bind-ack",
             "early-settle",
             "queued-at-exit",
             "unknown-tree",

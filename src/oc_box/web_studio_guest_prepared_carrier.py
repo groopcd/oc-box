@@ -487,6 +487,8 @@ class Custody(host.ResidentExecCustody):
         self._first_terminal = None
         self._terminal_create_attempted = False
         self._terminal_uncertain = False
+        self._pending_terminal_socket_client = None
+        self._terminal_socket_client = None
         super().__init__(
             child,
             original_pid=child.pid,
@@ -803,6 +805,28 @@ class Custody(host.ResidentExecCustody):
         self._terminal_uncertain = created is not None
         return created
 
+    def hold_terminal_socket_client(self, channel):
+        """Retain one issuer-authenticated channel privately through BIND."""
+        if __package__:
+            from .web_studio_guest_terminal_loan import OwnerSocketClient
+        else:
+            from web_studio_guest_terminal_loan import OwnerSocketClient
+
+        intent = self._held._scope.terminal_intent
+        _require(
+            type(channel) is OwnerSocketClient
+            and type(intent) is profile.TerminalIntent
+            and self._first_terminal_decision(intent.root) is True
+            and self._pending_terminal_socket_client is None
+            and self._terminal_socket_client is None
+            and not self._terminal_create_attempted
+            and channel._seal == self._seal
+            and channel._port
+            == history.native.named_native_port(self._ready.identity.endpoint)
+        )
+        channel.check_before_bind()
+        self._pending_terminal_socket_client = channel
+
     def prepare_first_terminal(
         self, foreground, root, *, deadline
     ) -> _TerminalBinding | None:
@@ -841,6 +865,11 @@ class Custody(host.ResidentExecCustody):
             )
             binding = self._first_terminal = _TerminalBinding(pin, exact)
             self._terminal_exchange(foreground, created, **options)
+            channel = self._pending_terminal_socket_client
+            if channel is not None:
+                channel.check_before_bind()
+                self._terminal_socket_client = channel
+                self._pending_terminal_socket_client = None
             return binding
         except Exception:
             return None

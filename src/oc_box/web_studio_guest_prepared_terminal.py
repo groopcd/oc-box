@@ -69,21 +69,41 @@ class _PlacedSupervisor(supervisor._Supervisor):
             and server._peer is placed._peer
             and server._seal == self.authority._seal
             and placed._loan_server is None
+            and placed._bound is None
             and placed._exited is None
             and self.authority._held is self.entry
         )
         try:
+            loan_fd, host_pidfd = server.fileno(), server._pidfd
+            _require(min(loan_fd, host_pidfd) >= 3 and loan_fd != host_pidfd)
+            channel_pins = tuple(os.fstat(fd) for fd in (loan_fd, host_pidfd))
+
+            def unspent_loan():
+                _require(
+                    server.fileno() == loan_fd
+                    and server._pidfd == host_pidfd
+                    and not server._serial
+                    and not server._fenced
+                    and all(
+                        os.path.samestat(os.fstat(fd), stamp)
+                        for fd, stamp in zip(
+                            (loan_fd, host_pidfd), channel_pins, strict=True
+                        )
+                    )
+                )
+                server.check_exit()
+
             if placed._bound is None:
                 # Nothing reads the loan requests before BIND ACK.
                 idle = select.poll()
                 idle.register(self.authority._rx[0], select.POLLIN)
                 idle.register(self.authority._tx[0], 0)
-                idle.register(server.fileno(), select.POLLIN)
-                idle.register(server._pidfd, select.POLLIN)
+                idle.register(loan_fd, select.POLLIN)
+                idle.register(host_pidfd, select.POLLIN)
                 while placed._bound is None:
                     idle.poll(250)
                     deadline = monotonic() + wire.TERMINAL_SECONDS
-                    server.check_exit()
+                    unspent_loan()
                     if not self.authority._events(deadline):
                         continue
                     prefix = os.read(self.authority._rx[0], 1)
@@ -95,8 +115,10 @@ class _PlacedSupervisor(supervisor._Supervisor):
                             wire.TERMINAL_BIND[:1],
                         )
                     )
-                    placed.serve_terminal_frame(prefix, deadline=deadline)
-            witness = placed.wait_for_terminal_exit(server)
+                    placed.serve_terminal_frame(
+                        prefix, deadline=deadline, before_bind_ack=unspent_loan
+                    )
+            witness = placed.wait_for_terminal_exit(server, channel_pins)
         except BaseException:
             self.authority._lost = True
             server.close()
@@ -591,7 +613,7 @@ class _PlacedPrepared:
         self._exited = witness
         return witness
 
-    def serve_terminal_frame(self, prefix, *, deadline):
+    def serve_terminal_frame(self, prefix, *, deadline, before_bind_ack=None):
         """Consume one typed frame on the original main-thread authority pipes."""
         owner, authority = self.owner, self.owner.authority
         _require(
@@ -629,12 +651,15 @@ class _PlacedPrepared:
             else wire.terminal_ack(seal, frame)
         )
         if kind is wire.TerminalBind:
+            _require(callable(before_bind_ack))
             captured = self._terminal
             self._shell.check_selected_daemon(captured._daemon, deadline=deadline)
             self._ready(captured._daemon.pid, captured._shell.pid, deadline=deadline)
         if kind is wire.TerminalExit:
             self._loan_server.check_exit()
         _require(not authority._events(deadline))
+        if kind is wire.TerminalBind:
+            before_bind_ack()
         if kind is wire.TerminalExit:
             # From here the fenced channel has no remaining work. Close on
             # the guest side before publishing ACK, so a host receiving it
@@ -646,7 +671,7 @@ class _PlacedPrepared:
             self._bound = record
         return exited
 
-    def wait_for_terminal_exit(self, server):
+    def wait_for_terminal_exit(self, server, channel_pins):
         """Enter only after BIND ACK; prioritize authority over socket borrows."""
         owner = self.owner
         authority = owner.authority
@@ -692,6 +717,12 @@ class _PlacedPrepared:
             control, output = authority._rx[0], authority._tx[0]
             descriptor, watch = server.fileno(), server._pidfd
             _require(len({control, output, descriptor, watch}) == 4 and descriptor >= 3)
+            _require(
+                all(
+                    os.path.samestat(os.fstat(fd), stamp)
+                    for fd, stamp in zip((descriptor, watch), channel_pins, strict=True)
+                )
+            )
             poller = select.poll()
             for fd in (control, descriptor, watch):
                 poller.register(fd, select.POLLIN)
