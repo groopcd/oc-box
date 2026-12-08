@@ -33,8 +33,14 @@ class FixtureManifestTests(unittest.TestCase):
             ]
             return subprocess.check_output(["git", *actual], cwd=source)
 
+        tracked = git(
+            "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", runner._FIXTURES
+        ).split(b"\0")[:-1]
+        expected = {Path(os.fsdecode(path)).name: os.fsdecode(path) for path in tracked}
         current = runner.fixture_sources(git)
-        self.assertLessEqual(len(current), 96)
+        self.assertEqual(current, expected)
+        self.assertEqual(len(current), len(tracked))
+        self.assertLessEqual(len(current), runner._FIXTURE_LIMIT)
         self.assertIn("browser_case.py", current)
         self.assertIn("browser_repeat.py", current)
         issued = deployment._exercise_file_pins(runner, git, source)[
@@ -56,18 +62,22 @@ class FixtureManifestTests(unittest.TestCase):
                     args, runner, {**issued, "browser_case.py": "0" * 64}, git
                 )
         original = git("ls-tree", "-r", "-z", "HEAD", "--", runner._FIXTURES)
-        additional = [
-            f"100644 blob {'a' * 40}\t{runner._FIXTURES}/unreviewed-{index}.py\0".encode()
-            for index in range(97 - len(current))
-        ]
+        padding = {
+            f"synthetic-boundary-{index}.py": f"{runner._FIXTURES}/synthetic-boundary-{index}.py"
+            for index in range(runner._FIXTURE_LIMIT - len(current) + 1)
+        }
+        self.assertTrue(current.keys().isdisjoint(padding))
+
+        def entry(path):
+            return f"100644 blob {'a' * 40}\t{path}\0".encode()
+
+        over_limit = padding.popitem()[1]
+        at_limit = original + b"".join(map(entry, padding.values()))
         self.assertEqual(
-            len(
-                runner.fixture_sources(lambda *_: original + b"".join(additional[:-1]))
-            ),
-            96,
+            runner.fixture_sources(lambda *_: at_limit), {**current, **padding}
         )
         with self.assertRaises(runner.Refused):
-            runner.fixture_sources(lambda *_: original + b"".join(additional))
+            runner.fixture_sources(lambda *_: at_limit + entry(over_limit))
 
     def test_malformed_tree_refuses_before_copying_any_file(self):
         def entry(mode, path):

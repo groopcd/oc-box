@@ -28,7 +28,8 @@ _CONT, _DETACH = 7, 17
 _GETEVENTMSG = 0x4201
 _SEIZE, _INTERRUPT = 0x4206, 0x4207
 _FORK, _VFORK, _CLONE, _EXEC, _STOP = 1, 2, 3, 4, 128
-_OPTIONS = (1 << _FORK) | (1 << _VFORK) | (1 << _CLONE) | (1 << _EXEC)
+_EXITKILL = 1 << 20
+_OPTIONS = (1 << _FORK) | (1 << _VFORK) | (1 << _CLONE) | (1 << _EXEC) | _EXITKILL
 _WALL = 0x40000000
 _MAX_TASKS = 192
 _MAX_EVENTS = 2048
@@ -76,6 +77,7 @@ class _Trace:
         self.tracer = get_native_id()
         self.tasks = {}
         self.stopped = set()
+        self.stop_status = {}
         self.births = {}
         self.pinned = {owner.pid: owner}
         self.events = 0
@@ -149,6 +151,7 @@ class _Trace:
                     protocol.require(draining or self.events <= _MAX_EVENTS)
                     if os.WIFSTOPPED(status):
                         self.stopped.add(tid)
+                        self.stop_status[tid] = status
                     else:
                         self.tasks.pop(tid, None)
                     return found, status
@@ -166,18 +169,16 @@ class _Trace:
         protocol.require(tid in self.stopped)
         _ptrace(operation, tid, sig)
         self.stopped.remove(tid)
+        del self.stop_status[tid]
         if operation == _DETACH:
             del self.tasks[tid]
 
-    def _birth(self, tid, *, cleanup_deadline=None):
+    def _birth(self, tid):
         child = _event_id(tid)
         parent = self.tasks[tid]
         protocol.require(child not in self.tasks and len(self.tasks) < _MAX_TASKS)
         self.tasks[child] = None
-        until = self.deadline if cleanup_deadline is None else cleanup_deadline
-        found, stopped = self._next(
-            until, selected=(child,), draining=cleanup_deadline is not None
-        )
+        found, stopped = self._next(self.deadline, selected=(child,))
         protocol.require(found == child and self._event(stopped) == _STOP)
         group = _task_group(child)
         protocol.require(group in (parent, child))
@@ -253,8 +254,7 @@ class _Trace:
         """Leave only the held pasta exec under trace; nothing network-capable was let loose."""
         # Parent death after enrollment must stop pasta until its exact daemon
         # fork is held and both can be detached under the fence's lifetime.
-        _ptrace(0x4200, pasta.pid, _OPTIONS | (1 << 20))  # SETOPTIONS | EXITKILL
-        self._drain(exclude=pasta.pid, strict=True)
+        self._drain(exclude=pasta.pid)
 
     def daemon(self, fence, pasta):
         self._resume(pasta.pid, _CONT)
@@ -273,7 +273,7 @@ class _Trace:
             protocol.require(event == 0)
             self._resume(tid, _CONT, self._ordinary_signal(status))
 
-    def _drain(self, *, exclude=None, strict=False):
+    def _drain(self, *, exclude=None):
         # Cleanup has a separate short deadline, but never authorizes progress.
         # Preserve pending ordinary signals when detaching known borrowed tasks.
         deadline = monotonic_ns() + 2 * protocol.SECOND
@@ -284,30 +284,26 @@ class _Trace:
                 except OSError as error:
                     if error.errno != errno.ESRCH:
                         raise
-        for tid in tuple(self.stopped):
-            if tid != exclude:
-                self._resume(tid, _DETACH)
-        while self.tasks.keys() - {exclude}:
+        while self.tasks.keys() - self.stopped - {exclude}:
             tid, status = self._next(
                 deadline, selected=tuple(self.tasks.keys() - {exclude}), draining=True
             )
-            if tid is None:
-                protocol.require(not (self.tasks.keys() - {exclude}))
-                return
-            if os.WIFSTOPPED(status):
-                event = self._event(status)
-                if event in (_FORK, _VFORK, _CLONE):
-                    child, process = self._birth(tid, cleanup_deadline=deadline)
-                    if strict:
-                        protocol.require(not process)
-                    self._resume(child, _DETACH)
-                sig = os.WSTOPSIG(status) if event == 0 else 0
-                self._resume(tid, _DETACH, sig)
+            protocol.require(tid is not None)
+        # Nothing is detached until every outstanding stop is accounted for.
+        # A newly reported fork may already have created an unclassified child;
+        # leave kernel custody intact instead of resuming the parent or child.
+        stops = {tid: self.stop_status[tid] for tid in self.stopped if tid != exclude}
+        protocol.require(
+            all(self._event(status) in (0, _STOP) for status in stops.values())
+        )
+        for tid, status in stops.items():
+            sig = os.WSTOPSIG(status) if self._event(status) == 0 else 0
+            self._resume(tid, _DETACH, sig)
 
 
 @contextmanager
 def seize_owner(owner, approval, deadline, *, abort=None):
-    """Private primitive; only the still-closed adapter may employ it on the owner."""
+    """Dedicated approver trace; a refusal retains EXITKILL custody until exit."""
     with ExitStack() as files:
         trace = _Trace(files, owner, approval, deadline)
         try:
@@ -316,6 +312,9 @@ def seize_owner(owner, approval, deadline, *, abort=None):
         except BaseException:
             if abort is not None:
                 abort()
+            # Detaching an unadmitted exec would run it. The dedicated
+            # one-attempt tracer exits on refusal; Linux terminates its exact
+            # remaining tracees instead. Final scope retirement is separate.
             raise
-        finally:
+        else:
             trace._drain()

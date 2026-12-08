@@ -7,17 +7,41 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from oc_box import native_preflight as preflight, studio_approval as protocol
 from oc_box import oc_box as box
 from tools.studio_installed_fixture import conversion_attach_supervisor as supervisor
+from tools.studio_installed_fixture import conversion_attach_trace as trace
 from tools.studio_installed_fixture import conversion_registry_fence as registry
 from tools.studio_installed_fixture import conversion_registry_guardian as guardian
 
 
 @skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open"), "Linux pidfds")
 class KernelTraceTests(TestCase):
+    def test_normal_drain_refuses_new_exec_or_fork_before_detaching_any_task(self):
+        for event in (trace._EXEC, trace._FORK):
+            with self.subTest(event=event), ExitStack() as files:
+                tracer = trace._Trace(files, Mock(pid=11), Mock(), 0)
+                tracer.tasks = {11: 11, 12: 12}
+                tracer.stopped = {11}
+                tracer.stop_status = {11: (trace._STOP << 16) | 0x57F}
+
+                def observed(*args, **kwargs):
+                    status = (event << 16) | 0x57F
+                    tracer.stopped.add(12)
+                    tracer.stop_status[12] = status
+                    return 12, status
+
+                with (
+                    patch.object(trace, "_ptrace") as ptrace,
+                    patch.object(tracer, "_next", side_effect=observed),
+                    self.assertRaises(protocol.Unverified),
+                ):
+                    tracer._drain()
+                ptrace.assert_called_once_with(trace._INTERRUPT, 12)
+                self.assertEqual(tracer.stopped, {11, 12})
+
     def test_held_exec_and_exact_daemon_fork_with_one_rootless_waiter(self):
         for variant in ("direct", "reexec", "wrong", "cancel"):
             with self.subTest(variant=variant), TemporaryDirectory() as directory:
@@ -88,29 +112,29 @@ with ExitStack() as files:
         with trace.seize_owner(owner, wire, deadline) as tracer:
             os.write(release, b"G")
             tracer.release_owner()
-            try:
-                if variant == "cancel":
-                    wire.active = False
-                leader, worker, first, status = tracer.first_pasta(
-                    attach_argv=tuple(map(os.fsencode, argv)),
-                    podman_stamp=egress._executable_stamp(attach.stat()),
-                    pasta_stamp=egress._executable_stamp(pasta.stat()),
-                )
-            except protocol.Unverified:
-                assert variant in ("wrong", "cancel")
-            else:
-                assert variant in ("direct", "reexec")
-                assert (leader.pid != worker.pid) == (variant == "reexec")
-                assert fence._stock_exec_stop(first.pid, status)
-                assert not marker.exists()
-                tracer.detach_others(first)
-                class DaemonObserver:
-                    def record_daemon_fork(self, *, wait_status):
-                        child = fence._forked_pid(first.pid, wait_status)
-                        assert marker.exists() and child > 1
-                        return tracer.pin(child)
-                tracer.daemon(DaemonObserver(), first)
-                assert not tracer.tasks
+            if variant == "cancel":
+                wire.active = False
+            leader, worker, first, status = tracer.first_pasta(
+                attach_argv=tuple(map(os.fsencode, argv)),
+                podman_stamp=egress._executable_stamp(attach.stat()),
+                pasta_stamp=egress._executable_stamp(pasta.stat()),
+            )
+            assert variant in ("direct", "reexec")
+            assert (leader.pid != worker.pid) == (variant == "reexec")
+            assert fence._stock_exec_stop(first.pid, status)
+            assert not marker.exists()
+            tracer.detach_others(first)
+            class DaemonObserver:
+                def record_daemon_fork(self, *, wait_status):
+                    child = fence._forked_pid(first.pid, wait_status)
+                    assert marker.exists() and child > 1
+                    return tracer.pin(child)
+            tracer.daemon(DaemonObserver(), first)
+            assert not tracer.tasks
+    except protocol.Unverified:
+        assert variant in ("wrong", "cancel")
+        assert not marker.exists()
+        os._exit(0)  # Exact attached tasks stay held until tracer EXITKILL.
     except OSError as error:
         if error.errno not in (errno.EPERM, errno.ENOSYS):
             raise

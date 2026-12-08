@@ -150,7 +150,26 @@ def receive_fd(wire, pid, expected, deadline, check):
 
 def bounded_command(argv, *, deadline_ns, limit, pass_fds=(), input_bytes=None):
     """Keep stdout and subprocess lifetime bounded even on failed kernel reads."""
-    deadline = min(deadline_ns, monotonic_ns() + protocol.SECOND)
+    return command_status(
+        argv,
+        deadline_ns=min(deadline_ns, monotonic_ns() + protocol.SECOND),
+        limit=limit,
+        pass_fds=pass_fds,
+        input_bytes=input_bytes,
+    )[1]
+
+
+def command_status(
+    argv,
+    *,
+    deadline_ns,
+    limit,
+    pass_fds=(),
+    input_bytes=None,
+    env=None,
+    credentials=None,
+    exits=(0,),
+):
     with (
         _command_input(input_bytes)
         if input_bytes is not None
@@ -159,23 +178,23 @@ def bounded_command(argv, *, deadline_ns, limit, pass_fds=(), input_bytes=None):
         child = subprocess.Popen(
             argv,
             cwd="/",
-            env={"PATH": os.defpath, "LC_ALL": "C"},
+            env={"PATH": os.defpath, "LC_ALL": "C"} if env is None else env,
             stdin=source if source is not None else subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             pass_fds=pass_fds,
+            **({} if credentials is None else credentials),
         )
     try:
         raw = bytearray()
-        while select.select([child.stdout], [], [], protocol.Wire.remaining(deadline))[
-            0
-        ]:
+        while select.select(
+            [child.stdout], [], [], protocol.Wire.remaining(deadline_ns)
+        )[0]:
             part = os.read(child.stdout.fileno(), min(4096, limit + 1 - len(raw)))
             if not part:
-                protocol.require(
-                    child.wait(timeout=protocol.Wire.remaining(deadline)) == 0
-                )
-                return bytes(raw)
+                status = child.wait(timeout=protocol.Wire.remaining(deadline_ns))
+                protocol.require(status in exits)
+                return status, bytes(raw)
             raw.extend(part)
             protocol.require(len(raw) <= limit)
         raise protocol.Unverified()

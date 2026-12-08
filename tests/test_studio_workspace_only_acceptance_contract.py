@@ -5,7 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
-from time import monotonic
+from time import monotonic, monotonic_ns
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -574,7 +574,13 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
             self.reports.append({**self.record, "cases": [case]})
 
     def coordinator(
-        self, *, count=4, operator=None, input_changes=None, digest_only=False
+        self,
+        *,
+        count=4,
+        operator=None,
+        input_changes=None,
+        digest_only=False,
+        approval_fault=None,
     ):
         inputs = workers.BatchInputs(
             source_commit=self.admission["source"]["commit"],
@@ -646,20 +652,67 @@ class OrderedWorkerObservationsTests(unittest.TestCase):
             ]
         )
         with patch.object(workers, "_exchange", side_effect=replies):
-            for result, (handoff, _) in zip(
-                results[:count], snapshots[:count], strict=True
+            for result, case, (handoff, _) in zip(
+                results[:count], plan[:count], snapshots[:count], strict=True
             ):
                 if digest_only:
                     coordinator.accept_next(None)
                 else:
-                    coordinator.accept_next(
-                        None,
-                        snapshot_required=True,
-                        expected_stock=result.stock,
-                        expected_store_sha256=result.store_sha256,
-                        admission_bytes=handoff,
-                    )
+
+                    def accept(**extra):
+                        return coordinator.accept_next(
+                            None,
+                            snapshot_required=True,
+                            expected_stock=result.stock,
+                            expected_store_sha256=result.store_sha256,
+                            admission_bytes=handoff,
+                            **extra,
+                        )
+
+                    if case.name != "conversion-approve":
+                        accept()
+                        continue
+
+                    class Completed:
+                        def __init__(self, ordered_result, cutoff_ns):
+                            self.ordered_result = ordered_result
+                            self.cutoff_ns = cutoff_ns
+
+                    def dispatch(receive):
+                        cutoff = monotonic_ns() + 1_000_000_000
+                        staged = receive(None, cutoff)
+                        self.assertEqual(len(coordinator._receipts), 3)
+                        with self.assertRaises(workers.CaseWorkerRefused):
+                            coordinator.observed_prefix()
+                        with self.assertRaises(workers.CaseWorkerRefused):
+                            coordinator.accept_next(None)
+                        if approval_fault == "provisional":
+                            return staged
+                        if approval_fault == "cutoff":
+                            return Completed(staged, cutoff + 1)
+                        return Completed(staged, cutoff)
+
+                    if approval_fault == "expired":
+                        with patch.object(
+                            workers, "monotonic_ns", side_effect=(0, 2**63)
+                        ):
+                            accept(
+                                approval_dispatch=dispatch,
+                                approval_completion=Completed,
+                            )
+                    else:
+                        accept(
+                            approval_dispatch=dispatch, approval_completion=Completed
+                        )
         return (coordinator,)
+
+    def test_provisional_approval_cannot_publish_a_prefix(self):
+        for fault in ("provisional", "cutoff", "expired"):
+            with (
+                self.subTest(fault=fault),
+                self.assertRaises(workers.CaseWorkerRefused),
+            ):
+                self.coordinator(approval_fault=fault)
 
     def intake(self, coordinator):
         return contract.workspace_only_v2_worker_observations(

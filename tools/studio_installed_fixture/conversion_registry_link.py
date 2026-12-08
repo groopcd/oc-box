@@ -443,9 +443,10 @@ def _basic_guardian(topology, tool, nft, deadline):
 
 
 @contextmanager
-def _leaf(deadline):
+def _leaf(deadline, *, approval=False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    name = "ocbox-studio-pasta-" + os.urandom(16).hex()
+    prefix = "ocbox-studio-approve-" if approval else "ocbox-studio-pasta-"
+    name = prefix + os.urandom(16).hex()
     with ExitStack() as files:
         root = os.open(registry._CGROUP_ROOT, flags)
         files.callback(os.close, root)
@@ -525,6 +526,7 @@ class RegistryLink:
     witness: cutoff.Cutoff
     nft: _Executable
     retire_leaf: Callable
+    early: bool = False
 
 
 class IsolatedLink:
@@ -534,6 +536,58 @@ class IsolatedLink:
         self.topology = topology
         self.ip_sha256, self.nft_sha256 = ip_sha256, nft_sha256
         self._used = False
+        self._early = None
+
+    @contextmanager
+    def initial_deny(self, *, deadline_ns):
+        """Install the stage fence with empty permissions before any case child."""
+        registry._require_verified_supervisor(registry.FenceUnverified)
+        registry._require_guest_root()
+        protocol.require(not self._used and self._early is None)
+        with ExitStack() as files:
+            topology = self.topology.retain(files)
+            ip = _pin_executable(files, _IP, self.ip_sha256, deadline_ns)
+            nft = _pin_executable(files, registry._NFT, self.nft_sha256, deadline_ns)
+            _basic_approval(topology, ip, deadline_ns, route=True)
+            self._browser(topology, ip, nft, deadline_ns)
+
+            def check_guardian():
+                guest.join_network(topology.guardian)
+                _basic_guardian(topology, ip, nft, deadline_ns)
+
+            with guest.child(
+                check_guardian,
+                keep=(topology.guardian, topology.approval, ip.fd, nft.fd),
+            ) as task:
+                guest.reap(task, deadline_ns)
+            leaf, cgroup, _ = files.enter_context(_leaf(deadline_ns))
+            rules = registry._Rules(leaf, os.fstat(cgroup).st_ino, witness=True)
+
+            def check(*, deadline_ns):
+                _basic_approval(topology, ip, deadline_ns, route=True)
+                _check_empty_leaf(leaf, cgroup)
+                rules.readback(
+                    nft.run(("-n", "-T", "-y", "list", "ruleset"), deadline_ns), 0, 0
+                )
+                return True
+
+            protocol.require(not nft.run(("-n", "list", "ruleset"), deadline_ns))
+            protocol.require(
+                not nft.run(
+                    ("-f", "-"),
+                    deadline_ns,
+                    input_bytes=rules.install().encode("ascii"),
+                )
+            )
+            check(deadline_ns=deadline_ns)
+            self._early = topology, ip, nft, leaf, cgroup, check
+            try:
+                yield check
+            finally:
+                self._early = None
+                # The disposable approval namespace retains default deny
+                # even if successful cleanup cannot be proved.
+                check(deadline_ns=deadline_ns)
 
     @contextmanager
     def __call__(self, *, deadline_ns, approval):
@@ -542,12 +596,9 @@ class IsolatedLink:
         protocol.require(not self._used and type(self.topology) is Topology)
         self._used = True
         with ExitStack() as files:
-            topology = self.topology.retain(files)
-            ip = _pin_executable(files, _IP, self.ip_sha256, deadline_ns)
-            nft = _pin_executable(files, registry._NFT, self.nft_sha256, deadline_ns)
-            _basic_approval(topology, ip, deadline_ns, route=True)
-            self._browser(topology, ip, nft, deadline_ns)
-            leaf, cgroup, retire = files.enter_context(_leaf(deadline_ns))
+            protocol.require(self._early is not None)
+            topology, ip, nft, leaf, cgroup, initial = self._early
+            initial(deadline_ns=deadline_ns)
             packet = files.enter_context(
                 self._packet_monitor(topology, ip, nft, deadline_ns, approval)
             )
@@ -576,7 +627,18 @@ class IsolatedLink:
             task = files.enter_context(
                 guest.child(
                     serve,
-                    keep=(child.fileno(), topology.guardian, ip.fd, nft.fd),
+                    keep=(
+                        child.fileno(),
+                        ip.fd,
+                        nft.fd,
+                        self.topology.initial_net,
+                        self.topology.userns,
+                        self.topology.approval,
+                        self.topology.guardian,
+                        self.topology.browser,
+                        topology.guardian,
+                        topology.approval,
+                    ),
                 )
             )
             child.close()
@@ -616,6 +678,9 @@ class IsolatedLink:
                     topology, ip, monotonic_ns() + protocol.SECOND, route=False
                 )
 
+            def retire():
+                _check_empty_leaf(leaf, cgroup)
+
             yield RegistryLink(
                 leaf,
                 topology.approval,
@@ -627,6 +692,7 @@ class IsolatedLink:
                 witness,
                 nft,
                 retire,
+                True,
             )
 
     @staticmethod
@@ -668,7 +734,13 @@ class IsolatedLink:
             task = files.enter_context(
                 guest.child(
                     capture,
-                    keep=(child.fileno(), topology.guardian, ip.fd, nft.fd),
+                    keep=(
+                        child.fileno(),
+                        topology.guardian,
+                        topology.approval,
+                        ip.fd,
+                        nft.fd,
+                    ),
                 )
             )
             child.close()
@@ -682,3 +754,12 @@ class IsolatedLink:
             )
             packet.setblocking(False)
             yield packet
+
+
+def _check_empty_leaf(name, fd):
+    protocol.require(
+        os.path.samestat((registry._CGROUP_ROOT / name).lstat(), os.fstat(fd))
+        and registry._leaf_read(fd, "cgroup.events") == b"populated 0\nfrozen 0\n"
+        and not registry._leaf_read(fd, "cgroup.procs")
+        and not registry._leaf_read(fd, "cgroup.threads")
+    )

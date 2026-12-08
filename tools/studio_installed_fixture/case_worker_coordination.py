@@ -30,7 +30,7 @@ import struct
 from subprocess import DEVNULL, Popen, TimeoutExpired
 import sys
 from threading import current_thread, main_thread
-from time import monotonic
+from time import monotonic, monotonic_ns
 from types import ModuleType
 
 
@@ -58,6 +58,8 @@ _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 _ORIGINAL_CAPTURE_SLOT = "original-capture-fd-v1"
 _XORG_ACTOR_SLOT = "xorg-actor-fd-v1"
 _OPERATOR_SLOT = "studio-operator-fd-v1"
+_APPROVAL_SLOT = "--internal-studio-conversion-approval-fds"
+_APPROVAL_CASE = _ORDER[-1]
 
 
 class CaseWorkerRefused(ValueError):
@@ -327,14 +329,29 @@ def _wait(fd, deadline):
     _remaining(deadline)
 
 
-def _read_result(process, sock, case, deadline, *, maximum=_LIMIT):
-    _require(type(process) is Popen and process.returncode is None)
-    pidfd = os.pidfd_open(process.pid)
+def _read_result(
+    process, sock, case, deadline, *, maximum=_LIMIT, approval_cutoff_ns=None
+):
+    scoped = type(process) is not Popen
+    _require(
+        scoped is (approval_cutoff_ns is not None)
+        and (not scoped or case.name == _APPROVAL_CASE)
+        and type(process.pid) is int
+        and process.pid > 1
+        and process.returncode is None
+    )
+    if scoped:
+        _require(type(process.pidfd) is int and process.pidfd >= 3)
+        pidfd = os.dup(process.pidfd)
+    else:
+        pidfd = os.pidfd_open(process.pid)
     try:
         while (status := os.waitid(os.P_PIDFD, pidfd, _WAIT | os.WNOWAIT)) is None:
             _wait(pidfd, deadline)
         try:
             _remaining(deadline)
+            if scoped:
+                _require(monotonic_ns() < approval_cutoff_ns, "case-worker-timeout")
             _require(
                 status.si_pid == process.pid
                 and status.si_uid == case.uid
@@ -359,6 +376,8 @@ def _read_result(process, sock, case, deadline, *, maximum=_LIMIT):
                 else -status.si_status
             )
         _remaining(deadline)
+        if scoped:
+            _require(monotonic_ns() < approval_cutoff_ns, "case-worker-timeout")
         return packet
     finally:
         os.close(pidfd)
@@ -546,6 +565,37 @@ def _adopt_capture(words, result_fd, *, root_parent=False):
     return words[:-3], fd, supervisor
 
 
+def _approval_words(words):
+    """Parse only the internal approval suffix; kernel admission is separate."""
+    if _APPROVAL_SLOT not in words:
+        return words, None
+    _require(
+        len(words) >= 16
+        and words[0] == _APPROVAL_CASE
+        and words[-5] == _APPROVAL_SLOT
+        and words.count(_APPROVAL_SLOT) == 1
+        and all(re.fullmatch(r"[1-9][0-9]{0,9}", word) for word in words[-4:])
+    )
+    fds = tuple(map(int, words[-4:]))
+    _require(len(set(fds)) == 4 and min(fds) >= 3 and max(fds) < 2**31)
+    return words[:-5], fds
+
+
+@contextmanager
+def _approval_exec(words, upstream_fd):
+    """Clear inherited approval descriptors before running any companion code."""
+    clean, fds = _approval_words(words)
+    _require(clean and (clean[0] == _APPROVAL_CASE) is (fds is not None))
+    with ExitStack() as files:
+        if fds is not None:
+            _require(upstream_fd not in fds)
+            for fd in fds:
+                files.callback(os.close, fd)
+                _require(os.get_inheritable(fd))
+                os.set_inheritable(fd, False)
+        yield fds, files
+
+
 class DirectCaseChild:
     """Exclusive custody of one Popen child, including an interrupted launch."""
 
@@ -559,6 +609,7 @@ class DirectCaseChild:
         original_capture=None,
         xorg_actor=None,
         studio_operator=None,
+        approval_loan=None,
     ):
         self._argv, self._cwd, self._env = argv, cwd, env
         self._credentials = {} if credentials is None else credentials
@@ -586,6 +637,8 @@ class DirectCaseChild:
             (_XORG_ACTOR_SLOT, xorg_actor),
             (_OPERATOR_SLOT, studio_operator),
         )
+        _require(approval_loan is None or not any(loan for _, loan in self._loans))
+        self._approval_loan = approval_loan
 
     def spawn(self, case, fd, deadline):
         _require(
@@ -620,6 +673,22 @@ class DirectCaseChild:
                         transferred.callback(os.close, descriptor)
                         descriptors.append(descriptor)
                         argv = [*argv, slot, str(descriptor), str(loan._supervisor)]
+                if self._approval_loan is not None:
+                    _require(case.name == _APPROVAL_CASE and not self._credentials)
+                    approval = self._approval_loan
+                    transferred.callback(approval.close)
+                    argv, borrowed = approval.forward(argv)
+                    _require(
+                        len(borrowed) == 4
+                        and len(
+                            {
+                                (os.fstat(item).st_dev, os.fstat(item).st_ino)
+                                for item in (fd, *borrowed)
+                            }
+                        )
+                        == 5
+                    )
+                    descriptors.extend(borrowed)
                 self._child = Popen(
                     argv,
                     cwd=self._cwd,
@@ -662,7 +731,16 @@ class DirectCaseChild:
                 os.close(pidfd)
 
 
-def _exchange(inputs, case, boot, deadline, spawn, *, snapshot_required=False):
+def _exchange(
+    inputs,
+    case,
+    boot,
+    deadline,
+    spawn,
+    *,
+    snapshot_required=False,
+    approval_cutoff_ns=None,
+):
     _remaining(deadline)
     _require(os.getuid() == os.geteuid() and os.getgid() == os.getegid())
     parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -683,7 +761,17 @@ def _exchange(inputs, case, boot, deadline, spawn, *, snapshot_required=False):
         process = spawn(case, worker.fileno(), deadline)
         worker.close()
         maximum = _LIMIT + (_SNAPSHOT_LIMIT if snapshot_required else 0)
-        packet = _read_result(process, parent, case, deadline, maximum=maximum)
+        if approval_cutoff_ns is not None:
+            packet = _read_result(
+                process,
+                parent,
+                case,
+                deadline,
+                maximum=maximum,
+                approval_cutoff_ns=approval_cutoff_ns,
+            )
+        else:
+            packet = _read_result(process, parent, case, deadline, maximum=maximum)
     return _observation(
         packet, challenge, case.name, boot, snapshot_required=snapshot_required
     )
@@ -927,6 +1015,8 @@ class OrderedCaseWorkers:
         expected_stock=None,
         expected_store_sha256=None,
         admission_bytes=None,
+        approval_dispatch=None,
+        approval_completion=None,
     ):
         """`spawn` loans fd only to the independently pinned exact direct worker.
 
@@ -960,14 +1050,58 @@ class OrderedCaseWorkers:
                     )
                 )
             )
-            exchange = _exchange(
-                self._inputs,
-                case,
-                self._boot,
-                self._deadline,
-                spawn,
-                snapshot_required=snapshot_required,
-            )
+            approval = snapshot_required and case.name == _APPROVAL_CASE
+            _require((approval_dispatch is not None) is approval)
+            _require((approval_completion is not None) is approval)
+            if approval:
+                _require(
+                    spawn is None
+                    and callable(approval_dispatch)
+                    and isinstance(approval_completion, type)
+                )
+                staged = []
+                attempted_cutoff = None
+
+                def receive(approval_spawn, cutoff_ns):
+                    nonlocal attempted_cutoff
+                    _require(type(cutoff_ns) is int and attempted_cutoff is None)
+                    attempted_cutoff = cutoff_ns
+                    _require(
+                        monotonic_ns()
+                        < cutoff_ns
+                        <= int(self._deadline * 1_000_000_000)
+                    )
+                    cutoff = cutoff_ns / 1_000_000_000
+                    staged.append(
+                        _exchange(
+                            self._inputs,
+                            case,
+                            self._boot,
+                            cutoff,
+                            approval_spawn,
+                            snapshot_required=True,
+                            approval_cutoff_ns=cutoff_ns,
+                        )
+                    )
+                    return staged[0]
+
+                completed = approval_dispatch(receive)
+                _require(
+                    type(completed) is approval_completion
+                    and len(staged) == 1
+                    and completed.ordered_result is staged[0]
+                    and completed.cutoff_ns == attempted_cutoff
+                )
+                exchange = staged[0]
+            else:
+                exchange = _exchange(
+                    self._inputs,
+                    case,
+                    self._boot,
+                    self._deadline,
+                    spawn,
+                    snapshot_required=snapshot_required,
+                )
             result, snapshot = exchange if snapshot_required else (exchange, None)
             _require_current_boot(self._boot)
             _require(
@@ -1021,6 +1155,8 @@ class OrderedCaseWorkers:
                 result.operator_original_receipt_sha256,
             )
             _remaining(self._deadline)
+            if approval:
+                _require(monotonic_ns() < attempted_cutoff)
             self._receipts.append(receipt)
             if snapshot_required:
                 self._stores.append(result.stock)
@@ -1064,6 +1200,11 @@ def _worker_main(argv):
     fd = int(argv[0])
     _require(fd >= 3 and os.get_inheritable(fd))
     os.set_inheritable(fd, False)
+    with _approval_exec(argv[3:], fd) as (approval_fds, approval_files):
+        return _worker_handoff(argv, fd, approval_fds, approval_files)
+
+
+def _worker_handoff(argv, fd, approval_fds, approval_files):
     words, operator_fd, operator_supervisor = _operator_words(argv[3:])
     words, actor_fd, actor_supervisor = _xorg_actor_words(words)
     # The worker is the first Python code run after exec. Set CLOEXEC before
@@ -1106,6 +1247,8 @@ def _worker_main(argv):
     )
     if operator_fd is not None:
         extra.update(operator_fd=operator_fd, operator_supervisor=operator_supervisor)
+    if approval_fds is not None:
+        extra["approval_exec"] = (approval_fds, approval_files)
     return module._workspace_only_v2_child(
         sys.modules[__name__],
         "worker",

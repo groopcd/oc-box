@@ -31,6 +31,7 @@ TLS/DNS withdrawal and cleared before guardian reap and probe admission.
 """
 
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import ctypes
 from dataclasses import replace
 import os
@@ -80,10 +81,15 @@ def _require(ok):
         raise FenceUnverified(_REFUSAL)
 
 
+_DEPLOYMENT = ContextVar("studio_conversion_deployment", default=None)
+
+
 def _require_verified_supervisor(refusal):
-    # The isolated link and stock trace still require one measured, signed
-    # disposable-guest deployment. Guest root alone cannot admit this path.
-    raise refusal(_PROOF_UNAVAILABLE)
+    verifier = _DEPLOYMENT.get()
+    try:
+        _require(verifier is not None and verifier() is True)
+    except (OSError, ValueError):
+        raise refusal(_PROOF_UNAVAILABLE) from None
 
 
 def _require_guest_root():
@@ -827,6 +833,7 @@ def kernel_fence(
     approval=None,
     topology=None,
     executable=None,
+    early=False,
 ):
     """Refuse until a verified supervisor can safely install default deny."""
     _require_verified_supervisor(FenceUnverified)
@@ -881,9 +888,10 @@ def kernel_fence(
             )
             fence._scope()
             _require(not _leaf_read(fd, "cgroup.procs"))
-            _require(not fence._native("-n", "list", "ruleset"))
             stack.callback(fence.close_and_reap)
-            _require(not fence._native("-f", "-", script=fence._rules.install()))
+            if not early:
+                _require(not fence._native("-n", "list", "ruleset"))
+                _require(not fence._native("-f", "-", script=fence._rules.install()))
             fence._readback()
             watched = [wire, guard.pidfd]
             if approval is not None:

@@ -157,13 +157,15 @@ def _identity(data):
     )
 
 
-def _directory_stamps(mounts):
+def _directory_stamps(mounts, *, uid=None):
+    if uid is None:
+        uid = os.getuid()
     stamps = []
     for path in (Path(mounts[0]), Path(mounts[2])):
         row = path.lstat()
         _require(
             stat.S_ISDIR(row.st_mode)
-            and row.st_uid == os.getuid()
+            and row.st_uid == uid
             and path.resolve(strict=True) == path
         )
         stamps.append((row.st_dev, row.st_ino))
@@ -183,7 +185,7 @@ class StoppedLegacy:
     finished_at: str
 
     @classmethod
-    def bind(cls, box, data, row):
+    def bind(cls, box, data, row, *, uid=None):
         """Check the stopped fixture projection; full eligibility is product-owned."""
         try:
             ident, project, name, _, volume = _identity(data)
@@ -222,7 +224,7 @@ class StoppedLegacy:
                 row["Id"],
                 image,
                 mounts,
-                _directory_stamps(mounts),
+                _directory_stamps(mounts, uid=uid),
                 started,
                 finished,
             )

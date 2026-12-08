@@ -14,6 +14,40 @@ from tools import studio_external_acceptance_contract as contract
 
 
 class OrderedExerciseTests(unittest.TestCase):
+    def test_common_live_gate_refuses_every_route_before_fixture_or_descriptor_custody(
+        self,
+    ):
+        handoff = SimpleNamespace(profile=contract.WORKSPACE_ONLY_V2_PROFILE)
+        with (
+            patch.object(exercise, "_admitted_handoff", None),
+            patch.object(exercise, "host_process"),
+            patch.object(exercise, "exercise_parser"),
+            patch.object(exercise, "admit_exercise", return_value=(handoff, contract)),
+            patch.object(exercise, "fixture_modules") as fixtures,
+        ):
+            for name in (
+                "brave",
+                "firefox",
+                "conversion-decline",
+                "conversion-approve",
+            ):
+                with self.subTest(case=name):
+                    context = SimpleNamespace(
+                        _case_name=name, check_conversion_placement=lambda: True
+                    )
+                    with self.assertRaises(exercise.LiveDriversUnavailable):
+                        exercise.run_workspace_only_v2_case(
+                            name,
+                            argv=(),
+                            deadline=monotonic() + 5,
+                            context=context,
+                            ordered_runner=SimpleNamespace(
+                                _CaseExerciseContext=SimpleNamespace
+                            ),
+                        )
+                    self.assertIsNone(exercise._admitted_handoff)
+            fixtures.assert_not_called()
+
     def test_private_suffix_must_be_explicit_and_present_once(self):
         marker = exercise._CASE_EXERCISE
         prefix = ["--source", "/synthetic/source"]
