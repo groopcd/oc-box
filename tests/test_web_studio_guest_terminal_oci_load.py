@@ -251,7 +251,7 @@ class RuntimeEvidenceTests(unittest.TestCase):
                 "_fs_type",
                 return_value=loader._SYSFS,
             ),
-            patch.object(loader, "_kernel_attr") as attr,
+            patch.object(oci, "_kernel_attr") as attr,
         ):
             attr.return_value = stream
             loader._check_kernel_build(42)
@@ -305,14 +305,12 @@ class RuntimeEvidenceTests(unittest.TestCase):
             (b"unconfined\n", b"other (enforce)\n"),
         ):
             with self.subTest(current=current, pending=pending):
-                with patch.object(
-                    loader, "_kernel_attr", side_effect=(current, pending)
-                ):
+                with patch.object(oci, "_kernel_attr", side_effect=(current, pending)):
                     if current == b"unconfined\n" and pending == b"":
-                        loader._lsm_task(42, names)
+                        oci._lsm_task(42, names)
                     else:
                         with self.assertRaises(_ERROR):
-                            loader._lsm_task(42, names)
+                            oci._lsm_task(42, names)
         with tempfile.TemporaryDirectory() as directory, ExitStack() as files:
             # Contents resembling securityfs on an ordinary filesystem refuse.
             (Path(directory) / "lsm").write_bytes(b"capability\n")
@@ -419,7 +417,7 @@ def _synthetic_mac_state(task):
     attrs = []
     for name in (b"attr/current", b"attr/exec", b"attr/apparmor/current"):
         try:
-            attrs.append(loader._kernel_attr(task, name, 1024))
+            attrs.append(oci._kernel_attr(task, name, 1024))
         except (OSError, ValueError):
             attrs.append(None)
     return tuple(attrs)

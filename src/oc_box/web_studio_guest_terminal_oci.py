@@ -17,9 +17,11 @@ import stat
 from struct import Struct
 
 if __package__:
+    from . import file_preview_io as linux
     from . import web_studio_guest_prepared_profile as prepared
     from .web_studio_guest_terminal_sibling import _LocalSibling
 else:
+    import file_preview_io as linux
     import web_studio_guest_prepared_profile as prepared
     from web_studio_guest_terminal_sibling import _LocalSibling
 
@@ -32,6 +34,8 @@ _RETURN = 0x06  # Both the BPF_RET class and the BPF_RET | BPF_K opcode.
 _ERRNO_ENOSYS, _ALLOW = 0x00050026, 0x7FFF0000
 _STOCK_RETURNS = frozenset((0, 0x00050001, 0x00050016, _ERRNO_ENOSYS, _ALLOW))
 _CAP_FIELDS = (b"CapInh", b"CapPrm", b"CapEff", b"CapBnd", b"CapAmb")
+_SUPPORTED_LSMS = frozenset(("capability", "lockdown", "yama", "apparmor"))
+_KERNEL_READ = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
 _PR_GET_DUMPABLE = 3
 _PR_GET_SPECULATION_CTRL = 52
 _SPECULATION_FIELDS = (b"Speculation_Store_Bypass", b"SpeculationIndirectBranch")
@@ -281,15 +285,30 @@ def _self_speculation(libc, status):
     return current
 
 
-def _read_lsm_context(task):
-    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open("attr/current", flags, dir_fd=task), "rb") as stream:
-        raw = stream.read(513)
-    _require(0 < len(raw) <= 512)
-    # The supported primary LSM reports one ASCII label with at most one
-    # kernel terminator. Availability and label drift must be explicit.
-    _require(re.fullmatch(rb"[ -~]+[\n\0]?", raw) is not None)
-    return raw
+def _require_supported_lsms(names):
+    _require(
+        type(names) is tuple
+        and all(type(name) is str and name in _SUPPORTED_LSMS for name in names)
+        and len(names) == len(set(names))
+        and "capability" in names
+    )
+
+
+def _kernel_attr(directory, name, limit):
+    with os.fdopen(linux._openat2(directory, name, _KERNEL_READ), "rb") as stream:
+        _require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
+        value = stream.read(limit + 1)
+    _require(len(value) <= limit)
+    return value
+
+
+def _lsm_task(task, names):
+    if "apparmor" in names:
+        # A missing or unreadable pending transition is not a clean result.
+        _require(
+            _kernel_attr(task, b"attr/apparmor/current", 128) == b"unconfined\n"
+            and _kernel_attr(task, b"attr/apparmor/exec", 128) == b""
+        )
 
 
 def _verify_restrictions(status, inherited_filters, *, parked):
@@ -320,14 +339,12 @@ def verify_parked_status(status, *, inherited_filters):
     _verify_restrictions(status, inherited_filters, parked=True)
 
 
-def verify_placed_restrictions(
-    sibling, original_label, *children, speculation, deadline
-):
+def verify_placed_restrictions(sibling, active_lsms, *children, speculation, deadline):
     """Corroborate a confirmed single-filter install in the local PID view."""
     try:
+        _require_supported_lsms(active_lsms)
         _require(
             type(sibling) is _LocalSibling
-            and type(original_label) is bytes
             and type(speculation) is tuple
             and len(speculation) == 2
             and all(type(control) is int for control in speculation)
@@ -339,7 +356,7 @@ def verify_placed_restrictions(
         _require(
             _self_speculation(ctypes.CDLL(None, use_errno=True), status) == speculation
         )
-        _require(_read_lsm_context(sibling._task) == original_label)
+        _lsm_task(sibling._task, active_lsms)
         with ExitStack() as tasks:
             for child in children:
                 prepared._budget(deadline)
@@ -349,7 +366,7 @@ def verify_placed_restrictions(
                 status = _read_status(fd)
                 _verify_restrictions(status, 0, parked=False)
                 _require(_status_speculation(status) == speculation)
-                _require(_read_lsm_context(fd) == original_label)
+                _lsm_task(fd, active_lsms)
         _require(sibling.census(*children, deadline=deadline) is sibling)
     except (OSError, ValueError, OverflowError):
         raise TerminalOCIError() from None

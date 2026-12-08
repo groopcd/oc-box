@@ -34,11 +34,9 @@ else:
 
 _MASKED_SIGINT = (signal.SIGINT,)
 _PATH_DIR = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
-_READ = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
 _SECURITYFS = 0x73636673
 _SYSFS = 0x62656572
 _ELF_NOTE = Struct("<III")
-_SUPPORTED_LSMS = frozenset(("capability", "lockdown", "yama", "apparmor"))
 _CHILD_RECORD = Struct(">QQ")
 _INSTALL_FRAME = Struct(">4s16s16sQQQQ")
 _INSTALLED = b"OCI1"
@@ -215,17 +213,8 @@ def _validate_measurement(measurement):
         and type(measurement.runtime_overrides) is tuple
         and measurement.runtime_overrides == ()
     )
-    _require_supported_lsms(measurement.active_lsms)
+    oci._require_supported_lsms(measurement.active_lsms)
     return _scope_install_flags(measurement)
-
-
-def _require_supported_lsms(names):
-    _require(
-        type(names) is tuple
-        and all(type(name) is str and name in _SUPPORTED_LSMS for name in names)
-        and len(names) == len(set(names))
-        and "capability" in names
-    )
 
 
 def _budget(deadline):
@@ -235,15 +224,6 @@ def _budget(deadline):
 def _borrow(stack, fd):
     _require(type(fd) is int and fd >= 3 and not os.get_inheritable(fd))
     return linux._keep(stack, os.dup(fd))
-
-
-def _kernel_attr(directory, name, limit):
-    """Read an exact file on the caller's already pinned kernel filesystem."""
-    with os.fdopen(linux._openat2(directory, name, _READ), "rb") as stream:
-        _require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
-        value = stream.read(limit + 1)
-    _require(len(value) <= limit)
-    return value
 
 
 def _fs_type(fd):
@@ -274,31 +254,21 @@ def _kernel_build_id(notes):
 def _check_kernel_build(sysfs):
     _require(
         _fs_type(sysfs) == _SYSFS
-        and _kernel_build_id(_kernel_attr(sysfs, b"kernel/notes", 4096))
+        and _kernel_build_id(oci._kernel_attr(sysfs, b"kernel/notes", 4096))
         == _KERNEL_BUILD_ID
     )
 
 
 def _lsm_names(securityfs):
     _require(_fs_type(securityfs) == _SECURITYFS)
-    raw = _kernel_attr(securityfs, b"lsm", 256)
+    raw = oci._kernel_attr(securityfs, b"lsm", 256)
     names = tuple(raw.removesuffix(b"\n").decode("ascii").split(","))
-    _require_supported_lsms(names)
+    oci._require_supported_lsms(names)
     return names
 
 
-def _lsm_task(task, names):
-    if "apparmor" in names:
-        # Read both the effective and pending transition attributes. An
-        # unobservable pending label isn't evidence that no transition exists.
-        _require(
-            _kernel_attr(task, b"attr/apparmor/current", 128) == b"unconfined\n"
-            and _kernel_attr(task, b"attr/apparmor/exec", 128) == b""
-        )
-
-
 def _boot(proc):
-    raw = _kernel_attr(proc, b"sys/kernel/random/boot_id", 64)
+    raw = oci._kernel_attr(proc, b"sys/kernel/random/boot_id", 64)
     _require(re.fullmatch(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n", raw))
     return bytes.fromhex(raw.decode("ascii").replace("-", ""))
 
@@ -317,7 +287,7 @@ def _self_task(stack, proc):
 
 
 def _task_start(task, pid):
-    prefix, separator, tail = _kernel_attr(task, b"stat", 8192).rpartition(b") ")
+    prefix, separator, tail = oci._kernel_attr(task, b"stat", 8192).rpartition(b") ")
     fields = tail.split()
     _require(
         separator
@@ -330,13 +300,13 @@ def _task_start(task, pid):
 
 
 def _status(task):
-    return _kernel_attr(task, b"status", 8192)
+    return oci._kernel_attr(task, b"status", 8192)
 
 
 def _pidfd_pid(task, fd):
     rows = re.findall(
         rb"^Pid:\t([1-9][0-9]{0,9})$",
-        _kernel_attr(task, f"fdinfo/{fd}".encode("ascii"), 4096),
+        oci._kernel_attr(task, f"fdinfo/{fd}".encode("ascii"), 4096),
         re.M,
     )
     _require(len(rows) == 1)
@@ -847,7 +817,7 @@ class _ParkedChildSelection:
         status = _status(task)
         oci.verify_parked_status(status, inherited_filters=inherited_filters)
         _require(oci._status_speculation(status) == speculation_after)
-        _lsm_task(task, active_lsms)
+        oci._lsm_task(task, active_lsms)
         self._check_direct(pidfd, task, pid, start)
         _require(
             self._published()
@@ -956,7 +926,7 @@ class _OriginalRuntimeScope:
             self._live
             and not self._watch.poll(0)
             and _boot(self._proc) == measured.boot_id
-            and _kernel_attr(self._proc, b"sys/kernel/osrelease", 128)
+            and oci._kernel_attr(self._proc, b"sys/kernel/osrelease", 128)
             == _SUPPORTED_KERNEL_RELEASE + b"\n"
             and _lsm_names(self._securityfs) == names
         )
@@ -964,7 +934,7 @@ class _OriginalRuntimeScope:
             _pidfd_pid(self_task, self._pidfd) == measured.init_pid
             and _task_start(self._init, measured.init_pid) == measured.init_start_ticks
             and _task_start(self._issuer, self._issuer_pid) == self._issuer_start
-            and _kernel_attr(self._init, b"cgroup", 8192)
+            and oci._kernel_attr(self._init, b"cgroup", 8192)
             == b"0::" + os.fsencode(measured.cgroup) + b"\n"
         )
         with ExitStack() as stack:
@@ -982,8 +952,8 @@ class _OriginalRuntimeScope:
             _require_single_thread(status)
             _check_chain(status, count)
             _require(oci._status_speculation(status) == speculation)
-            _lsm_task(task, names)
-        _lsm_task(self_task, names)
+            oci._lsm_task(task, names)
+        oci._lsm_task(self_task, names)
         _require(not self._watch.poll(0))
         _budget(deadline)
 

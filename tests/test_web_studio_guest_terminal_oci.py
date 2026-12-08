@@ -233,13 +233,15 @@ class ParkedOCIReadbackTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         local = object.__new__(oci._LocalSibling)
         label = b"unconfined\n"
+        active_lsms = ("capability", "apparmor")
         child = root / "17"
         for directory, status in (
             (root / "1", _STATUS),
             (child, _STATUS.replace(b"Threads:\t1", b"Threads:\t2")),
         ):
-            (directory / "attr").mkdir(parents=True)
-            (directory / "attr/current").write_bytes(label)
+            (directory / "attr/apparmor").mkdir(parents=True)
+            (directory / "attr/apparmor/current").write_bytes(label)
+            (directory / "attr/apparmor/exec").write_bytes(b"")
             (directory / "status").write_bytes(status)
         local._proc = os.open(root, oci._TASK_DIRECTORY)
         self.addCleanup(os.close, local._proc)
@@ -248,9 +250,9 @@ class ParkedOCIReadbackTests(unittest.TestCase):
         local.census = Mock(return_value=local)
         deadline = monotonic() + 3
 
-        def check():
+        def check(names=active_lsms):
             oci.verify_placed_restrictions(
-                local, label, 17, speculation=(9, 3), deadline=deadline
+                local, names, 17, speculation=(9, 3), deadline=deadline
             )
 
         with (
@@ -262,10 +264,24 @@ class ParkedOCIReadbackTests(unittest.TestCase):
             check()
             self.assertEqual(local.census.call_count, 2)
             local.census.assert_called_with(17, deadline=deadline)
-            (child / "attr/current").write_bytes(b"changed\n")
+            child_label = child / "attr/apparmor/current"
+            pending = child / "attr/apparmor/exec"
+            child_label.write_bytes(b"changed\n")
             with self.assertRaises(oci.TerminalOCIError):
                 check()
-            (child / "attr/current").write_bytes(label)
+            child_label.write_bytes(label)
+            pending.write_bytes(b"other (enforce)\n")
+            with self.assertRaises(oci.TerminalOCIError):
+                check()
+            pending.unlink()
+            with self.assertRaises(oci.TerminalOCIError):
+                check()
+            # Without AppArmor in the independently verified stack the
+            # generic attr/current entry need not expose any label.
+            check(("capability",))
+            with self.assertRaises(oci.TerminalOCIError):
+                check(("capability", "unknown"))
+            pending.write_bytes(b"")
             (child / "status").write_bytes(
                 _STATUS.replace(b"Seccomp_filters:\t1", b"Seccomp_filters:\t2")
             )

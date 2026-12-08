@@ -198,7 +198,7 @@ class _PlacedPrepared:
     """
 
     def __init__(self, owner, local, shell, bun_cache, *, deadline):
-        original_label, original_speculation = _confirmed_oci_state()
+        active_lsms, original_speculation = _confirmed_oci_state()
         _require(
             type(owner) is _PlacedSupervisor
             and owner._placed is None
@@ -228,7 +228,7 @@ class _PlacedPrepared:
             and signal.getsignal(signal.SIGINT) == owner._interrupt
         )
         self.owner, self._scope, self.root = owner, scope, review.root
-        self._sibling, self._original_label, self._shell = local, original_label, shell
+        self._sibling, self._active_lsms, self._shell = local, active_lsms, shell
         self._original_speculation = original_speculation
         self._bun_cache = bun_cache
         self._peer = self._listener = self._requests = self._terminal = None
@@ -251,13 +251,13 @@ class _PlacedPrepared:
         try:
             oci.verify_placed_restrictions(
                 self._sibling,
-                self._original_label,
+                self._active_lsms,
                 *children,
                 speculation=self._original_speculation,
                 deadline=deadline,
             )
         except oci.TerminalOCIError:
-            self._original_label = None
+            self._active_lsms = None
             raise
         _require(
             self._bun_cache.check_placed(self._shell, self._sibling, deadline=deadline)
