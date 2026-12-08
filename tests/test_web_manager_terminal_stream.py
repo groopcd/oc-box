@@ -778,9 +778,11 @@ class PumpTests(ContextTestCase):
         custody._held = SimpleNamespace(_scope=scope)
         custody._terminal_socket_client = channel
         custody._seal = scope.seal
+        foreground = SimpleNamespace()
         custody._first_terminal = _TerminalBinding(
-            _TerminalPin(None, target.session_id), target
+            _TerminalPin(foreground, target.session_id), target
         )
+        foreground._terminal_binding = custody._first_terminal
         custody._terminal_uncertain = False
         command = ["fixed-borrowed-client"]
         descriptors = (123, 124)

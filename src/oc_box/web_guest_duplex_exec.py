@@ -147,6 +147,7 @@ def _bound_socket_client(owner, identity):
     if (
         type(bound) is not _TerminalBinding
         or custody._terminal_uncertain is not False
+        or getattr(bound.pin.foreground, "_terminal_binding", None) is not bound
         or bound.created.identity is not identity
         or bound.created.session_id != intent.root
         or bound.created.directory != scope.cwd

@@ -96,12 +96,13 @@ class DuplexHostTests(unittest.TestCase):
         channel = object.__new__(OwnerSocketClient)
         channel._seal = scope.seal
         channel._port = port
+        foreground = SimpleNamespace()
         custody = SimpleNamespace(
             _held=SimpleNamespace(_scope=scope),
             _terminal_socket_client=channel,
             _seal=scope.seal,
             _first_terminal=_TerminalBinding(
-                _TerminalPin(None, scope.terminal_intent.root),
+                _TerminalPin(foreground, scope.terminal_intent.root),
                 NativeTerminal(
                     identity,
                     scope.terminal_intent.root,
@@ -112,6 +113,7 @@ class DuplexHostTests(unittest.TestCase):
             ),
             _terminal_uncertain=False,
         )
+        foreground._terminal_binding = custody._first_terminal
         owner = SimpleNamespace(
             owner=SimpleNamespace(path=Path("/synthetic")),
             ready=SimpleNamespace(password="synthetic"),

@@ -269,17 +269,32 @@ class _ForegroundLaunch:
             if decision is None:
                 return Outcome.OWNER_LOST
             if decision is True:
-                self._first_terminal_review = selected_root
+                custody = self.owner.custody
                 try:
-                    binding = self.owner.custody.prepare_first_terminal(
-                        self,
-                        selected_root,
-                        deadline=monotonic() + TERMINAL_SECONDS,
+                    self._first_terminal_review = selected_root
+                    deadline = monotonic() + TERMINAL_SECONDS
+                    binding = custody.prepare_first_terminal(
+                        self, selected_root, deadline=deadline
                     )
+                    if binding is not None:
+                        if (
+                            custody.accept_first_terminal(
+                                self, binding, selected_root, deadline=deadline
+                            )
+                            is not binding
+                        ):
+                            raise LaunchError()
+                except KeyboardInterrupt:
+                    custody.abort_first_terminal(self)
+                    raise
+                except Exception:
+                    custody.abort_first_terminal(self)
+                    binding = None
                 finally:
                     self._first_terminal_review = None
                 if (
                     type(binding) is not _TerminalBinding
+                    or self._terminal_binding is not binding
                     or binding.pin.foreground is not self
                     or binding.pin.root != selected_root
                 ):
@@ -288,7 +303,6 @@ class _ForegroundLaunch:
                         deadline=monotonic() + 3,
                     )
                     return Outcome.REFUSED
-                self._terminal_binding = binding
         manager_terminal = self._terminal_binding is not None
         ports.DualReservations(_retain=self._retain_allocation)
         self.pair = self.allocation.take()
@@ -605,6 +619,18 @@ class _ForegroundLaunch:
         if coordinator is not None and coordinator._attempted:
             try:
                 self.browser = coordinator.drain_review()
+            except (KeyboardInterrupt, Exception):
+                uncertain = True
+        if (
+            first
+            and type(self._terminal_binding) is _TerminalBinding
+            and self._terminal_broker is None
+        ):
+            # No Terminal attachment could supply the original exit receipt.
+            # Close this loan without authorizing native retirement.
+            try:
+                if not self.owner.custody.abort_first_terminal(self):
+                    uncertain = True
             except (KeyboardInterrupt, Exception):
                 uncertain = True
         if (
