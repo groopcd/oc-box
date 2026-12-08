@@ -9,9 +9,10 @@ no preflight-only fallback, browser substitute, publication, or outer VM control
 import argparse
 import ast
 import configparser
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+import ctypes
 from email.parser import BytesParser
-from contextlib import ExitStack, contextmanager
+import errno
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -32,6 +33,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import active_count, current_thread, main_thread
 from time import monotonic, monotonic_ns
 from types import ModuleType, SimpleNamespace
 from typing import NamedTuple
@@ -85,6 +87,7 @@ _XORG_ACTOR_SLOT = "xorg-actor-fd-v1"
 _OPERATOR_SLOT = "studio-operator-fd-v1"
 _APPROVAL_SLOT = "--internal-studio-conversion-approval-fds"
 _APPROVAL_CASE = "conversion-approve"
+_APPROVAL_CERTIFICATE = struct.Struct("!4s32s16sQIIII32sI" + "QQ" * 5)
 _SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux amd64 UAPI.
 _EXERCISE_XORG_BROKER = "_installed_studio_fixture.xorg_click_broker"
 _EXERCISE_OPERATOR = "_installed_studio_fixture.operator_coordination"
@@ -142,6 +145,17 @@ def require(condition):
         raise Refused()
 
 
+def _approval_remaining(deadline_ns, *, seconds=None):
+    if deadline_ns is None:
+        return seconds
+    require(type(deadline_ns) is int)
+    remaining = deadline_ns - monotonic_ns()
+    if remaining <= 0:
+        raise Refused("conversion-approval-review-expired")
+    remaining /= 1_000_000_000
+    return remaining if seconds is None else min(seconds, remaining)
+
+
 def source_profile(git, contract):
     """Derive the evidence profile from the candidate's tracked policy."""
     entry = git("ls-tree", "HEAD", "--", _POLICY)
@@ -185,10 +199,21 @@ def stamp(row):
     )
 
 
-def read_pin(path, *, maximum, expected=None, copy_to=None, read=False):
+def read_pin(
+    path, *, maximum, expected=None, copy_to=None, read=False, deadline_ns=None
+):
     """Bound and hash regular input bytes, optionally preserving a private copy."""
+    if deadline_ns is not None:
+        require(copy_to is None)
+        return _timed_pin(path, maximum, expected, read, deadline_ns)
+    return _read_pin(path, maximum, expected, copy_to, read, None)
+
+
+def _read_pin(path, maximum, expected, copy_to, read, deadline_ns):
+    _approval_remaining(deadline_ns)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as stream:
+        _approval_remaining(deadline_ns)
         info = os.fstat(stream.fileno())
         require(
             stat.S_ISREG(info.st_mode)
@@ -198,33 +223,45 @@ def read_pin(path, *, maximum, expected=None, copy_to=None, read=False):
             and stamp(info) == stamp(path.lstat())
         )
         digest = hashlib.sha256()
-        if copy_to is None and read:
+        if copy_to is None and read and deadline_ns is None:
             value = stream.read(info.st_size + 1)
             require(len(value) == info.st_size)
             digest.update(value)
         else:
             destination = copy_to.open("xb") if copy_to is not None else nullcontext()
+            chunks = bytearray() if read and copy_to is None else None
             with destination as target:
                 # The copied bytes, not a later reopen of the input, go to tools.
                 remaining = info.st_size
                 while remaining:
+                    _approval_remaining(deadline_ns)
                     chunk = stream.read(min(_MIB, remaining))
+                    # O_NONBLOCK does not make page faults or storage reads
+                    # preemptible. A late result cannot become a valid pin.
+                    _approval_remaining(deadline_ns)
                     require(chunk)
                     remaining -= len(chunk)
                     digest.update(chunk)
                     if target is not None:
                         target.write(chunk)
+                    if chunks is not None:
+                        chunks.extend(chunk)
+                _approval_remaining(deadline_ns)
                 require(not stream.read(1))
             if copy_to is not None:
                 copy_to.chmod(0o500 if info.st_mode & stat.S_IXUSR else 0o400)
-            value = None
+            value = None if chunks is None else bytes(chunks)
         require(stamp(info) == stamp(os.fstat(stream.fileno())) == stamp(path.lstat()))
         require(expected is None or digest.hexdigest() == expected)
+        _approval_remaining(deadline_ns)
         return digest.hexdigest(), value
 
 
-def companion(path, git, runner, *, expected=None):
-    digest, data = read_pin(path, maximum=2 * _MIB, expected=expected, read=True)
+def companion(path, git, runner, *, expected=None, deadline_ns=None):
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
+    digest, data = read_pin(
+        path, maximum=2 * _MIB, expected=expected, read=True, **budget
+    )
     relative = path.relative_to(runner).as_posix()
     require(data == git("show", f"HEAD:{relative}"))
     module = ModuleType("_studio_external_" + path.stem)
@@ -233,22 +270,206 @@ def companion(path, git, runner, *, expected=None):
     return module, digest
 
 
-def command(argv, env, cwd, *, seconds=20, maximum=64 * 1024, quiet=False):
-    result = subprocess.run(
-        argv,
-        env=env,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL if quiet else subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=seconds,
-        check=False,
+def command(
+    argv, env, cwd, *, seconds=20, maximum=64 * 1024, quiet=False, deadline_ns=None
+):
+    kwargs = {
+        "env": env,
+        "cwd": cwd,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL if quiet else subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+    }
+    if deadline_ns is None:
+        result = subprocess.run(argv, timeout=seconds, check=False, **kwargs)
+        require(result.returncode == 0 and (quiet or len(result.stdout) <= maximum))
+        return result.stdout
+
+    def execute(output):
+        if quiet:
+            output = os.open("/dev/null", os.O_WRONLY | os.O_CLOEXEC)
+        with open("/dev/null", "rb", buffering=0) as empty:
+            for target in (0, 2):
+                os.dup2(empty.fileno(), target)
+        os.dup2(output, 1)
+        os.chdir(cwd)
+        os.execve(argv[0], argv, env)
+
+    _approval_remaining(deadline_ns)
+    cutoff = min(deadline_ns, monotonic_ns() + int(seconds * 1_000_000_000))
+    result = _approval_process(execute, 0 if quiet else maximum, cutoff)
+    return None if quiet else result
+
+
+def _approval_output(fd, maximum, deadline_ns):
+    output = bytearray()
+    os.set_blocking(fd, False)
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    while True:
+        if not poller.poll(_approval_remaining(deadline_ns) * 1000):
+            raise Refused("conversion-approval-review-expired")
+        _approval_remaining(deadline_ns)
+        try:
+            chunk = os.read(fd, min(_MIB, maximum + 1 - len(output)))
+        except BlockingIOError:
+            continue
+        if not chunk:
+            return bytes(output)
+        output.extend(chunk)
+        require(len(output) <= maximum)
+
+
+def _retire_review_child(pidfd):
+    try:
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        raise Refused("conversion-approval-review-cleanup-unconfirmed") from None
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    if not poller.poll(1000):
+        # A kernel-blocked task need not honor the signal within our budget.
+        raise Refused("conversion-approval-review-cleanup-unconfirmed")
+
+
+def _timed_pin(path, maximum, expected, read, deadline_ns):
+    def verify():
+        digest, value = _read_pin(path, maximum, expected, None, read, deadline_ns)
+        return digest.encode("ascii") + (value if read else b"")
+
+    result = _approval_read(verify, 64 + maximum if read else 64, deadline_ns)
+    require(len(result) >= 64)
+    digest = result[:64].decode("ascii")
+    require(_SHA.fullmatch(digest) and (expected is None or expected == digest))
+    _approval_remaining(deadline_ns)
+    return digest, result[64:] if read else None
+
+
+def _approval_read(verify, maximum, deadline_ns):
+    """Keep synchronous regular-file I/O out of the approval review process."""
+
+    def report(fd):
+        with os.fdopen(fd, "wb") as writer:
+            writer.write(verify())
+
+    return _approval_process(report, maximum, deadline_ns)
+
+
+def _approval_process(operation, maximum, deadline_ns):
+    """Fork a gated, private review child and accept only exact EOF and reap."""
+    require(active_count() == 1 and current_thread() is main_thread())
+    _approval_remaining(deadline_ns)
+    libc = ctypes.CDLL(None, use_errno=True)
+    parent = os.getpid()
+    interrupted = False
+
+    def interrupt(*_):
+        nonlocal interrupted
+        interrupted = True
+
+    with ExitStack() as files:
+        output, report = os.pipe2(os.O_CLOEXEC)
+        files.callback(os.close, output)
+        writer = files.enter_context(os.fdopen(report, "wb"))
+        gate, release = os.pipe2(os.O_CLOEXEC)
+        reader = files.enter_context(os.fdopen(gate, "rb"))
+        starter = files.enter_context(os.fdopen(release, "wb", buffering=0))
+        previous = signal.signal(signal.SIGINT, interrupt)
+        pidfd = None
+        try:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    require(
+                        libc.prctl(1, signal.SIGKILL, 0, 0, 0) == 0
+                        and os.getppid() == parent
+                    )
+                    os.close(output)
+                    starter.close()
+                    if reader.read(1) != b"G":
+                        os._exit(1)
+                    reader.close()
+                    _approval_remaining(deadline_ns)
+                    report_fd = writer.fileno()
+                    # This verifier receives no case sockets, result writers,
+                    # namespace descriptors or other inherited capabilities.
+                    for entry in os.listdir("/proc/self/fd"):
+                        fd = int(entry)
+                        if fd > 2 and fd != report_fd:
+                            try:
+                                os.close(fd)
+                            except OSError as exc:
+                                if exc.errno != errno.EBADF:
+                                    raise
+                    _approval_remaining(deadline_ns)
+                    operation(report_fd)
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            writer.close()
+            reader.close()
+            try:
+                pidfd = os.pidfd_open(pid)
+            except OSError:
+                starter.close()
+                _reap_gated_review_child(pid)
+                raise Refused("conversion-approval-review-pidfd-unavailable") from None
+            files.callback(os.close, pidfd)
+        finally:
+            if pidfd is None:
+                signal.signal(signal.SIGINT, previous)
+        reaped = False
+        try:
+            signal.signal(signal.SIGINT, previous)
+            with starter:
+                if interrupted:
+                    raise KeyboardInterrupt
+                _approval_remaining(deadline_ns)
+                require(starter.write(b"G") == 1)
+            result = _approval_output(output, maximum, deadline_ns)
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            if not poller.poll(_approval_remaining(deadline_ns) * 1000):
+                raise Refused("conversion-approval-review-expired")
+            status = os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG)
+            reaped = status is not None
+            require(
+                reaped
+                and status.si_pid == pid
+                and status.si_code == os.CLD_EXITED
+                and status.si_status == 0
+            )
+            _approval_remaining(deadline_ns)
+            return result
+        finally:
+            if not reaped:
+                _retire_review_child(pidfd)
+                status = os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG)
+                if status is None or status.si_pid != pid:
+                    raise Refused("conversion-approval-review-cleanup-unconfirmed")
+
+
+def _reap_gated_review_child(pid):
+    """Reap the direct child without sending a signal before it was admitted."""
+    cleanup_until = monotonic_ns() + 1_000_000_000
+    while monotonic_ns() < cleanup_until:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return
+        select.select([], [], [], 0.005)
+    raise Refused("conversion-approval-review-cleanup-unconfirmed")
+
+
+def clean_git(source, expected, *, trusted_guest_checkout=False, deadline_ns=None):
+    _approval_remaining(deadline_ns)
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
+    env = (
+        _ENV
+        if deadline_ns is None
+        else {**_ENV, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
     )
-    require(result.returncode == 0 and (quiet or len(result.stdout) <= maximum))
-    return result.stdout
-
-
-def clean_git(source, expected, *, trusted_guest_checkout=False):
     extra = []
     if trusted_guest_checkout:
         _guest_root_path(source, directory=True)
@@ -282,9 +503,10 @@ def clean_git(source, expected, *, trusted_guest_checkout=False):
                 source,
                 *args,
             ],
-            _ENV,
+            env,
             "/",
             maximum=6 * _MIB,
+            **budget,
         )
 
     require(
@@ -442,8 +664,18 @@ def wheel_members(path, identity, git):
         return package, installed_data
 
 
-def system_elf(path, wanted):
+def system_elf(path, wanted, *, deadline_ns=None):
     """Require a reviewed, system-installed executable, not a lab artifact."""
+    if deadline_ns is not None:
+        return _approval_read(
+            lambda: _system_elf(path, wanted, deadline_ns).encode("ascii"),
+            64,
+            deadline_ns,
+        ).decode("ascii")
+    return _system_elf(path, wanted, None)
+
+
+def _system_elf(path, wanted, deadline_ns):
     require(
         path == path.resolve(strict=True)
         and any(path.is_relative_to(base) for base in ("/usr", "/opt"))
@@ -453,7 +685,10 @@ def system_elf(path, wanted):
         info = selected.lstat()
         require(info.st_uid == 0 and not info.st_mode & 0o022)
     require(path.is_file() and os.access(path, os.X_OK))
-    digest, _ = read_pin(path, maximum=512 * _MIB, expected=wanted)
+    if deadline_ns is None:
+        digest, _ = read_pin(path, maximum=512 * _MIB, expected=wanted)
+    else:
+        digest, _ = _read_pin(path, 512 * _MIB, wanted, None, False, deadline_ns)
     with path.open("rb") as binary:
         require(binary.read(4) == b"\x7fELF")
     return digest
@@ -478,16 +713,29 @@ def new_json(path, value):
     path.chmod(0o400)
 
 
-def source_file(git, source, relative, *, maximum=_MIB, expected=None, copy_to=None):
+def source_file(
+    git,
+    source,
+    relative,
+    *,
+    maximum=_MIB,
+    expected=None,
+    copy_to=None,
+    deadline_ns=None,
+):
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
     blob = git("show", f"HEAD:{relative}")
     digest = hashlib.sha256(blob).hexdigest()
     require(expected is None or digest == expected)
-    read_pin(source / relative, maximum=maximum, expected=digest, copy_to=copy_to)
+    read_pin(
+        source / relative, maximum=maximum, expected=digest, copy_to=copy_to, **budget
+    )
     return digest
 
 
-def _ordered_exercise_source(path, expected):
-    _, code = read_pin(path, maximum=_MIB, expected=expected, read=True)
+def _ordered_exercise_source(path, expected, *, deadline_ns=None):
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
+    _, code = read_pin(path, maximum=_MIB, expected=expected, read=True, **budget)
     require(
         any(
             type(node) is ast.FunctionDef and node.name == _CASE_COLLECTOR
@@ -554,9 +802,12 @@ def copy_provider_inputs(git, source, destination):
     return pins
 
 
-def check_provider_inputs(git, source, destination, pins, *, owner=None):
-    owner = os.getuid() if owner is None else owner
+def check_provider_inputs(
+    git, source, destination, pins, *, owner=None, deadline_ns=None
+):
     """Verify an existing private copy and its independent candidate provenance."""
+    owner = os.getuid() if owner is None else owner
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
     paths = _provider_sources(git)
     require(
         type(pins) is dict
@@ -583,12 +834,15 @@ def check_provider_inputs(git, source, destination, pins, *, owner=None):
             and info.st_uid == owner
             and original.resolve(strict=True) == original
         )
-        source_file(git, source, relative, expected=digest)
-        read_pin(path, maximum=_MIB, expected=digest)
+        source_file(git, source, relative, expected=digest, **budget)
+        read_pin(path, maximum=_MIB, expected=digest, **budget)
 
 
-def checked_json(contract, path, *, maximum=16 * 1024, expected=None):
-    digest, data = read_pin(path, maximum=maximum, expected=expected, read=True)
+def checked_json(contract, path, *, maximum=16 * 1024, expected=None, deadline_ns=None):
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
+    digest, data = read_pin(
+        path, maximum=maximum, expected=expected, read=True, **budget
+    )
     return digest, contract.load_json(data)
 
 
@@ -1332,10 +1586,20 @@ def _case_mount(path):
 
 
 def _case_store_identity(
-    coordination, case, boot, paths, marker, domain, *, initializing=False
+    coordination,
+    case,
+    boot,
+    paths,
+    marker,
+    domain,
+    *,
+    initializing=False,
+    deadline_ns=None,
 ):
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
     directories = []
     for path in paths:
+        _approval_remaining(deadline_ns)
         info, mount = _case_mount(path)
         require(
             path.resolve(strict=True) == path
@@ -1357,7 +1621,7 @@ def _case_store_identity(
     else:
         info, mount = _case_mount(marker)
         require(info.st_uid == case.uid and mount == directories[-1][1][2])
-        _, value = read_pin(marker, maximum=64, read=True)
+        _, value = read_pin(marker, maximum=64, read=True, **budget)
         require(value == boot)
     coordination._require_current_boot(boot)
     identity = coordination._StockIdentity(
@@ -1366,20 +1630,34 @@ def _case_store_identity(
     digest = hashlib.sha256(
         domain + boot + json.dumps(directories, separators=(",", ":")).encode("ascii")
     ).hexdigest()
+    _approval_remaining(deadline_ns)
     return identity, digest
 
 
-def _conversion_case_identity(coordination, case, boot, root, *, initializing=False):
+def _conversion_case_identity(
+    coordination,
+    case,
+    boot,
+    root,
+    *,
+    initializing=False,
+    deadline_ns=None,
+):
     require(case.name in ("conversion-decline", "conversion-approve"))
+    require(deadline_ns is None or case.name == _APPROVAL_CASE)
+    _approval_remaining(deadline_ns)
     require(root.is_absolute() and root.name == _CONVERSION_STORE)
     require(root.resolve(strict=True) == root and root.is_dir())
     if initializing:
         expected = {Path(relative) for relative in _CONVERSION_DIRS}
         expected.update(parent for path in tuple(expected) for parent in path.parents)
-        require(
-            {path.relative_to(root) for path in root.rglob("*")}
-            == expected - {Path(".")}
-        )
+        expected.remove(Path("."))
+        for path in root.rglob("*"):
+            _approval_remaining(deadline_ns)
+            relative = path.relative_to(root)
+            require(relative in expected)
+            expected.remove(relative)
+        require(not expected)
     paths = (root, *(root / path for path in _CONVERSION_DIRS))
     return _case_store_identity(
         coordination,
@@ -1389,11 +1667,17 @@ def _conversion_case_identity(coordination, case, boot, root, *, initializing=Fa
         root / "podman-tmp/alive",
         b"studio-conversion-store-v2\0",
         initializing=initializing,
+        **({} if deadline_ns is None else {"deadline_ns": deadline_ns}),
     )
 
 
-def _check_guest_case(case, runner, expected_runner_sha256, worker_sha256, contract):
+def _check_guest_case(
+    case, runner, expected_runner_sha256, worker_sha256, contract, *, deadline_ns=None
+):
     """Reopen only the original reviewed options and canonical private copies."""
+    require(deadline_ns is None or case.name == _APPROVAL_CASE)
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
+    _approval_remaining(deadline_ns)
     options = _case_options(case.runner_argv, switches=_CASE_SWITCHES)
     args = _case_options(case.exercise_argv[1:])
     require(
@@ -1444,6 +1728,7 @@ def _check_guest_case(case, runner, expected_runner_sha256, worker_sha256, contr
         == inputs / "preflight-image.archive"
         and all(args["--" + name] == options["--" + name] for name in _BROWSERS)
     )
+
     for path in (
         batch.parent,
         batch,
@@ -1454,6 +1739,7 @@ def _check_guest_case(case, runner, expected_runner_sha256, worker_sha256, contr
         inputs / "live-fixtures",
         inputs / "provider-fixtures",
     ):
+        _approval_remaining(deadline_ns)
         info = path.lstat()
         require(
             path.resolve(strict=True) == path
@@ -1462,7 +1748,11 @@ def _check_guest_case(case, runner, expected_runner_sha256, worker_sha256, contr
             and not info.st_mode & 0o7077
         )
     _, handoff = read_pin(
-        receipt, maximum=_ADMISSION_MAX, expected=case.admission_sha256, read=True
+        receipt,
+        maximum=_ADMISSION_MAX,
+        expected=case.admission_sha256,
+        read=True,
+        **budget,
     )
     require(receipt.lstat().st_uid == case.uid)
     admission = contract.load_json(handoff)
@@ -1479,16 +1769,19 @@ def _check_guest_case(case, runner, expected_runner_sha256, worker_sha256, contr
         is options.get("--allow-operator-original-send", False)
     )
     runner_git = clean_git(
-        runner, options["--expect-runner-commit"], trusted_guest_checkout=True
+        runner, options["--expect-runner-commit"], trusted_guest_checkout=True, **budget
     )
     source_file(
         runner_git,
         runner,
         "tools/run_studio_external_acceptance.py",
         expected=expected_runner_sha256,
+        **budget,
     )
-    source_file(runner_git, runner, _CASE_WORKER, expected=worker_sha256)
-    source_git = clean_git(source, args["--expect-commit"], trusted_guest_checkout=True)
+    source_file(runner_git, runner, _CASE_WORKER, expected=worker_sha256, **budget)
+    source_git = clean_git(
+        source, args["--expect-commit"], trusted_guest_checkout=True, **budget
+    )
     require(source_profile(source_git, contract) == profile)
     for pin, option in (
         ("exercise_sha256", "exercise"),
@@ -1517,8 +1810,9 @@ def _check_guest_case(case, runner, expected_runner_sha256, worker_sha256, contr
             _IMAGE_MAX,
         ),
     ):
+        _approval_remaining(deadline_ns)
         require(path.lstat().st_uid == case.uid and not path.lstat().st_mode & 0o077)
-        read_pin(path, maximum=maximum, expected=digest)
+        read_pin(path, maximum=maximum, expected=digest, **budget)
     # Original external paths remain part of the launch; never switch to
     # an environment-selected or newly supplied archive/artifact.
     for option, pin, maximum in (
@@ -1529,16 +1823,22 @@ def _check_guest_case(case, runner, expected_runner_sha256, worker_sha256, contr
         ("preflight-image-archive", "preflight_image_archive_sha256", _IMAGE_MAX),
     ):
         path = Path(options["--" + option])
+        _approval_remaining(deadline_ns)
         require(path.is_absolute() and path.resolve(strict=True) == path)
-        read_pin(path, maximum=maximum, expected=admission[pin])
+        read_pin(path, maximum=maximum, expected=admission[pin], **budget)
     for name in _BROWSERS:
         pin = admission["browsers"][name]["executable_sha256"]
         require(pin == options[f"--expect-{name}-sha256"])
-        system_elf(Path(args["--" + name]), pin)
+        system_elf(Path(args["--" + name]), pin, **budget)
     require(Path(args["--podman"]) == Path("/usr/bin/podman"))
-    system_elf(Path(args["--podman"]), admission["podman_executable_sha256"])
-    source_file(source_git, source, _EXERCISE, expected=admission["exercise_sha256"])
-    _ordered_exercise_source(Path(case.exercise_argv[0]), admission["exercise_sha256"])
+    system_elf(Path(args["--podman"]), admission["podman_executable_sha256"], **budget)
+    source_file(
+        source_git, source, _EXERCISE, expected=admission["exercise_sha256"], **budget
+    )
+    _ordered_exercise_source(
+        Path(case.exercise_argv[0]), admission["exercise_sha256"], **budget
+    )
+    _approval_remaining(deadline_ns)
     return handoff, admission, batch
 
 
@@ -1561,10 +1861,11 @@ def _case_environment(case, batch):
     }
 
 
-def _case_interpreter(expected):
+def _case_interpreter(expected, *, deadline_ns=None):
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
     path = _guest_root_path(Path(sys.executable).resolve(strict=True))
     require(Path("/proc/self/exe").resolve(strict=True) == path)
-    system_elf(path, expected)
+    system_elf(path, expected, **budget)
     return path
 
 
@@ -1600,7 +1901,7 @@ def _capture_modules(source, commit, pins, *, browser=False):
 
 
 @contextmanager
-def _approval_modules(source, commit, pins):
+def _approval_modules(source, commit, pins, *, deadline_ns):
     """Load approval code from exact root Git bytes, with no checkout on sys.path."""
     fixture = "_studio_ordered_conversion_fixture"
     roots = {"oc_box": "src/oc_box", fixture: _FIXTURES}
@@ -1611,7 +1912,9 @@ def _approval_modules(source, commit, pins):
             for package in roots
         )
     )
-    git = clean_git(source, commit, trusted_guest_checkout=True)
+    git = clean_git(
+        source, commit, trusted_guest_checkout=True, deadline_ns=deadline_ns
+    )
 
     class Loader:
         def __init__(self):
@@ -1637,7 +1940,13 @@ def _approval_modules(source, commit, pins):
             relative = roots[root] + "/" + leaf
             expected = pins[leaf] if root == fixture else None
             path = _guest_root_path(source / relative)
-            _, code = read_pin(path, maximum=_MIB, expected=expected, read=True)
+            _, code = read_pin(
+                path,
+                maximum=_MIB,
+                expected=expected,
+                read=True,
+                deadline_ns=deadline_ns,
+            )
             require(code == git("show", "HEAD:" + relative))
             module.__file__ = str(path)
             exec(compile(code, str(path), "exec"), module.__dict__)
@@ -1705,15 +2014,18 @@ def _dispatch_conversion_approval(
     )
 
     def reviewed_guest(*, deadline_ns):
-        require(monotonic_ns() < deadline_ns)
+        require(type(deadline_ns) is int and deadline_ns == bound.deadline_ns)
+        _approval_remaining(deadline_ns)
         recheck(deadline_ns=deadline_ns, initializing=not exchanged)
-        require(monotonic_ns() < deadline_ns)
+        _approval_remaining(deadline_ns)
         return True
 
     exchanged = False
 
     def dispatch(spawn, cutoff_ns):
         nonlocal exchanged
+        require(type(cutoff_ns) is int and cutoff_ns == bound.deadline_ns)
+        _approval_remaining(cutoff_ns)
         result = receive(spawn, cutoff_ns)
         exchanged = True
         return result
@@ -1839,15 +2151,14 @@ def _run_workspace_only_v2_cases(
     )
 
     def recheck(case, *, initializing, deadline_ns=None):
+        require(deadline_ns is None or case.name == _APPROVAL_CASE)
+        budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
         coordination._remaining(deadline)
         coordination._require_current_boot(boot)
-        if deadline_ns is None:
-            invocation.recheck(case)
-        else:
-            require(monotonic_ns() < deadline_ns)
-            invocation.recheck(case, deadline_ns=deadline_ns)
+        _approval_remaining(deadline_ns)
+        invocation.recheck(case, **budget)
         handoff, value, batch = _check_guest_case(
-            case, runner, runner_sha, worker_sha, contract
+            case, runner, runner_sha, worker_sha, contract, **budget
         )
         require(
             {key: item for key, item in value.items() if key != "launcher_sha256"}
@@ -1862,6 +2173,7 @@ def _run_workspace_only_v2_cases(
                 boot,
                 batch / _CONVERSION_STORE,
                 initializing=initializing,
+                **budget,
             )
         require(digest == case.store_sha256)
         coordination._remaining(deadline)
@@ -1877,11 +2189,13 @@ def _run_workspace_only_v2_cases(
 
     @contextmanager
     def approved_inputs():
+        cutoff_ns = min(int(deadline * 1_000_000_000), monotonic_ns() + 720_000_000_000)
         with (
             _approval_modules(
                 Path(launch_options["--source"]),
                 inputs.source_commit,
                 admission["exercise_fixtures_sha256"],
+                deadline_ns=cutoff_ns,
             ) as deployment,
             deployment.sealed_inputs(
                 approval_review.record_fd,
@@ -1892,9 +2206,7 @@ def _run_workspace_only_v2_cases(
                 namespace_fds=approval_review.namespace_fds,
                 sdk_fd=approval_review.sdk_fd,
                 interpreter_sha256=invocation.interpreter_sha256,
-                deadline_ns=min(
-                    int(deadline * 1_000_000_000), monotonic_ns() + 720_000_000_000
-                ),
+                deadline_ns=cutoff_ns,
             ) as bound,
         ):
             yield deployment, bound
@@ -2207,29 +2519,32 @@ def _case_child_arguments(argv):
     )
 
 
-def _case_child_modules(context):
+def _case_child_modules(context, *, deadline_ns=None):
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
     runner_path = _guest_root_path(Path(__file__))
     runner = runner_path.parents[1]
-    read_pin(runner_path, maximum=_MIB, expected=context.runner_sha)
+    read_pin(runner_path, maximum=_MIB, expected=context.runner_sha, **budget)
     case = context.case
     options = _case_options(case.runner_argv, switches=_CASE_SWITCHES)
     git = clean_git(
-        runner, options["--expect-runner-commit"], trusted_guest_checkout=True
+        runner, options["--expect-runner-commit"], trusted_guest_checkout=True, **budget
     )
     source_file(
         git,
         runner,
         runner_path.relative_to(runner).as_posix(),
         expected=context.runner_sha,
+        **budget,
     )
     coordination, _ = companion(
         _guest_root_path(runner / _CASE_WORKER),
         git,
         runner,
         expected=context.worker_sha,
+        **budget,
     )
     contract, _ = companion(
-        _guest_root_path(runner_path.with_name(_CONTRACT)), git, runner
+        _guest_root_path(runner_path.with_name(_CONTRACT)), git, runner, **budget
     )
     return coordination, contract, runner, runner_path
 
@@ -2343,6 +2658,30 @@ def _approval_words(words):
     return words[:-5], descriptors
 
 
+def _approval_bootstrap_cutoff(fd, boot):
+    """Read an immutable time cap before loading the code that authenticates it."""
+    row = os.fstat(fd)
+    seals = (
+        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+    )
+    require(
+        stat.S_ISREG(row.st_mode)
+        and row.st_uid == 0
+        and row.st_size == _APPROVAL_CERTIFICATE.size
+        and fcntl.fcntl(fd, fcntl.F_GET_SEALS) == seals
+    )
+    magic, _, observed_boot, cutoff_ns, *_ = _APPROVAL_CERTIFICATE.unpack(
+        os.pread(fd, _APPROVAL_CERTIFICATE.size, 0)
+    )
+    require(
+        magic == b"CAP2"
+        and observed_boot == bytes.fromhex(boot[:-1].decode("ascii").replace("-", ""))
+        and cutoff_ns - monotonic_ns() <= 720_000_000_000
+    )
+    _approval_remaining(cutoff_ns)
+    return cutoff_ns
+
+
 @contextmanager
 def _approval_child(words, fd, role, inherited=None):
     clean, descriptors = _approval_words(words)
@@ -2368,15 +2707,20 @@ def _approval_child(words, fd, role, inherited=None):
                 and all(not os.get_inheritable(item) for item in descriptors)
             )
         context = _case_child_arguments(clean)
+        cutoff_ns = _approval_bootstrap_cutoff(descriptors[-1], context.boot)
         checkout = _guest_root_path(Path(__file__)).parents[1]
         options = _case_options(context.case.runner_argv, switches=_CASE_SWITCHES)
         git = clean_git(
-            checkout, options["--expect-runner-commit"], trusted_guest_checkout=True
+            checkout,
+            options["--expect-runner-commit"],
+            trusted_guest_checkout=True,
+            deadline_ns=cutoff_ns,
         )
         module, _ = companion(
             _guest_root_path(checkout / _FIXTURES / "conversion_placement.py"),
             git,
             checkout,
+            deadline_ns=cutoff_ns,
         )
         require(module.split_words(words) == (clean, descriptors))
         require(role in module.ROLES)
@@ -2384,7 +2728,10 @@ def _approval_child(words, fd, role, inherited=None):
         with module.Loan.adopt(
             clean, descriptors, role=role, upstream_fd=fd, already_cloexec=True
         ) as loan:
-            require(loan.cutoff / 1_000_000_000 == context.deadline)
+            require(
+                loan.cutoff == cutoff_ns
+                and loan.cutoff / 1_000_000_000 == context.deadline
+            )
             yield clean, loan
 
 
@@ -2460,6 +2807,7 @@ def _workspace_only_v2_child_checked(
     """Own the private upstream channel and the next exact direct-child wait."""
     context = _case_child_arguments(argv)
     case, boot, deadline = context.case, context.boot, context.deadline
+    budget = {} if approval is None else {"deadline_ns": approval.cutoff}
     _require_guest(supervisor=False, approval=approval)
     os.umask(0o077)
     own = os.getuid(), os.getgid()
@@ -2473,8 +2821,8 @@ def _workspace_only_v2_child_checked(
             for info in (os.fstat(stream) for stream in (0, 1, 2))
         )
     )
-    interpreter = _case_interpreter(context.interpreter_sha)
-    loaded, contract, runner, runner_path = _case_child_modules(context)
+    interpreter = _case_interpreter(context.interpreter_sha, **budget)
+    loaded, contract, runner, runner_path = _case_child_modules(context, **budget)
     if coordination is None:
         coordination = loaded
     binding = coordination.CaseBinding(
@@ -2500,6 +2848,7 @@ def _workspace_only_v2_child_checked(
         batch / "admission.json",
         maximum=_ADMISSION_MAX,
         expected=case.admission_sha256,
+        **budget,
     )
     inputs = inputs_from(admitted)
     supervisor_uid, supervisor_gid = (0, 0) if role == "worker" else own
@@ -2530,7 +2879,7 @@ def _workspace_only_v2_child_checked(
         def recheck(*, initializing):
             coordination._remaining(deadline)
             raw, value, checked_batch = _check_guest_case(
-                case, runner, context.runner_sha, context.worker_sha, contract
+                case, runner, context.runner_sha, context.worker_sha, contract, **budget
             )
             require(
                 batch == checked_batch and os.environ == _case_environment(case, batch)
@@ -2544,6 +2893,7 @@ def _workspace_only_v2_child_checked(
                     boot,
                     batch / _CONVERSION_STORE,
                     initializing=initializing,
+                    **budget,
                 )
             require(digest == case.store_sha256)
             return raw, value, store
@@ -2821,14 +3171,16 @@ def install_viewport_dependencies(site, payloads):
         path.chmod(0o400)
 
 
-def verify_viewport_install(site, expected, *, owner=None):
+def verify_viewport_install(site, expected, *, owner=None, deadline_ns=None):
     """Verify the complete package trees at the product's exact install origin."""
+    budget = {} if deadline_ns is None else {"deadline_ns": deadline_ns}
     owner = os.getuid() if owner is None else owner
     require(site.resolve(strict=True) == site)
     roots = {name.split("/", 1)[0] for name in expected}
     directories = {str(Path(name).parent) for name in expected}
     actual = set()
     for root in roots:
+        _approval_remaining(deadline_ns)
         path = site / root
         info = path.lstat()
         require(
@@ -2837,6 +3189,7 @@ def verify_viewport_install(site, expected, *, owner=None):
             and not info.st_mode & 0o7077
         )
         for path in path.rglob("*"):
+            _approval_remaining(deadline_ns)
             relative = path.relative_to(site).as_posix()
             info = path.lstat()
             require(info.st_uid == owner and not info.st_mode & 0o7077)
@@ -2844,7 +3197,7 @@ def verify_viewport_install(site, expected, *, owner=None):
                 require(relative in directories)
                 continue
             require(relative in expected)
-            read_pin(path, maximum=_MIB, expected=expected[relative])
+            read_pin(path, maximum=_MIB, expected=expected[relative], **budget)
             actual.add(relative)
     require(actual == expected.keys())
 
