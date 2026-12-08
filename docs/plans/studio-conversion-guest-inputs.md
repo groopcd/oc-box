@@ -41,6 +41,9 @@ registry guardian still limits the one attempt to its approved DNS and
 registry HTTPS pass. No live deployment, signed artifact, or egress acceptance
 is established by the offline validation tests.
 
-Before a live attempt, the shared ordered runner must also pass the remaining
-approval cutoff into its Git subprocesses and artifact hash loops. Rejecting
-late results alone does not bound the time spent obtaining them.
+The ordered runner passes the exact approval cutoff into its approval-specific
+Git, logind, and file-read workers. It requires bounded output, EOF, and a
+verified direct-child reap before accepting a result. This does not bound
+synchronous account, path, mount, or deployment checks, or guarantee that a
+worker stuck in kernel I/O can be reaped. An unconfirmed cleanup cannot publish
+an approval result.
