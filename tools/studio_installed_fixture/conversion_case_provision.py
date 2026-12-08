@@ -775,11 +775,19 @@ def _check_sdk_inventory(archive, members):
             and entry.get("name", expected_name) == expected_name
         )
         for parent in PurePosixPath(location).parents:
+            # A nested node_modules belongs to an installed package. The tar
+            # can imply that package directory without listing it explicitly.
+            if parent.name == "node_modules" and parent.parent != PurePosixPath("."):
+                _require(parent.parent.as_posix() in installed)
             package_directories.add(parent.as_posix())
             _require(len(package_directories) <= _SDK_MEMBERS_MAX)
     for location, entry in locked.items():
         if location and location not in installed:
-            _require(entry.get("optional") is True)
+            _require(
+                entry.get("optional") is True
+                and location not in members
+                and location not in package_directories
+            )
     for name in members:
         if name in (_SDK_LOCK, _SDK_INSTALLED_LOCK):
             continue
