@@ -936,10 +936,14 @@ class Admission:
                 self.require_live(box, data, running=True)
                 self.host.command(box)
                 if self.record.ready:
+                    self._unchanged(box)
                     return
                 completed = replace(self.record, ready=True)
-                self._publish(box, self.record, completed)
-                self.record = completed
+                # Order the ready acknowledgement with explicit stop intent.
+                with workspace_control.retirement_gate(self.path):
+                    self._unchanged(box)
+                    self._publish(box, self.record, completed)
+                    self.record = completed
         except workspace_control.ControlError as exc:
             raise box.BoxError(str(exc)) from None
 

@@ -1613,6 +1613,65 @@ class RuntimeSafeguardTests(unittest.TestCase):
         ):
             workspace_service.confirm_guarded_owner(box, self.data, connection, NEW, 50)
 
+    def test_stop_during_final_owner_host_check_does_not_mark_floor_ready(self):
+        with (
+            self.synthetic_admission(),
+            patch.object(native_preflight, "check", return_value=DIGEST),
+            guard.admit(box, self.path, self.data, self.args(), None) as scope,
+        ):
+            scope.begin(box, self.data)
+            pending = scope.record
+
+            def verify_host(_box):
+                workspace_control.request_stop(self.path)
+                return "/pinned/native/opencode"
+
+            with (
+                patch.object(guard.HostBinary, "command", side_effect=verify_host),
+                self.assertRaisesRegex(box.BoxError, "Stop was requested"),
+            ):
+                scope.ready(box, self.data)
+
+        self.assertFalse(pending.ready)
+        self.assertEqual(scope.record, pending)
+        self.assertEqual(native_runtime_guard.load(self.path), pending)
+
+    def test_stop_cannot_publish_while_ready_floor_is_written(self):
+        publish = native_runtime_guard.publish
+        retirement_gate = workspace_control.retirement_gate
+
+        def publish_with_competing_stop(path, pending, ready):
+            with (
+                patch.object(
+                    workspace_control,
+                    "retirement_gate",
+                    side_effect=lambda path: retirement_gate(path, timeout=0),
+                ),
+                self.assertRaises(workspace_control.ControlError) as refused,
+            ):
+                workspace_control.request_stop(path)
+            self.assertEqual(refused.exception.category, "control-timeout")
+            publish(path, pending, ready)
+
+        with (
+            self.synthetic_admission(),
+            patch.object(native_preflight, "check", return_value=DIGEST),
+            guard.admit(box, self.path, self.data, self.args(), None) as scope,
+        ):
+            scope.begin(box, self.data)
+            pending = scope.record
+            with patch.object(
+                native_runtime_guard, "publish", side_effect=publish_with_competing_stop
+            ) as publication:
+                scope.ready(box, self.data)
+                publication.assert_called_once_with(self.path, pending, scope.record)
+            self.assertTrue(scope.record.ready)
+            self.assertTrue(workspace_control.unchanged(self.path, scope.stop_token))
+            self.assertNotEqual(
+                workspace_control.request_stop(self.path), scope.stop_token
+            )
+        self.assertEqual(native_runtime_guard.load(self.path), scope.record)
+
     def test_real_owner_signal_completes_receipt_and_warm_launch_skips_probe(self):
         with (
             self.synthetic_admission(),
@@ -1631,6 +1690,18 @@ class RuntimeSafeguardTests(unittest.TestCase):
                 self.assertEqual(command[0], "/pinned/native/opencode")
                 with self.assertRaisesRegex(box.BoxError, "does not match"):
                     box.host_command(self.data, "auth", "export")
+                stamp = guard.guard_stamp(box, self.path)
+
+                def verify_host(_box):
+                    workspace_control.request_stop(self.path)
+                    return "/pinned/native/opencode"
+
+                with (
+                    patch.object(guard.HostBinary, "command", side_effect=verify_host),
+                    self.assertRaisesRegex(box.BoxError, "Stop was requested"),
+                ):
+                    warm.ready(box, self.data)
+                self.assertEqual(guard.guard_stamp(box, self.path), stamp)
             check.assert_called_once_with(box, NEW)
 
     def test_no_mutating_alternate_route_on_version_upgrade(self):
