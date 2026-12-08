@@ -823,6 +823,7 @@ class Custody(host.ResidentExecCustody):
             and self._pending_terminal_socket_client is None
             and self._terminal_socket_client is None
             and not self._terminal_create_attempted
+            and not self._terminal_uncertain
             and channel._seal == self._seal
             and channel._port
             == history.native.named_native_port(self._ready.identity.endpoint)
