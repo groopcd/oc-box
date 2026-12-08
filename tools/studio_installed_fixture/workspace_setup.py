@@ -519,6 +519,7 @@ class PreparedSendWorkspace:
     _verify: Callable
     _adopt_restore: Callable
     mounts: tuple = ()
+    _manager_seed: Callable | None = None
 
     def require_initial(self, *, deadline):
         """Check the original seed and untouched passive generation before primary."""
@@ -528,9 +529,46 @@ class PreparedSendWorkspace:
         """Recheck retained exact resources, separately from owner exit evidence."""
         self._verify(deadline, initial=False)
 
+    def require_session_backup_seed(self, *, initial, deadline):
+        """The unarchived backup seed cannot reuse a manager-staged source."""
+        if self._manager_seed is not None:
+            _require(not self._manager_seed.attempted())
+        self._verify(deadline, initial=initial)
+
     def adopt_archive_restore(self, restore_witness, *, deadline):
         """Record only the independently verified, still-stopped archive addition."""
         self._adopt_restore(self, restore_witness, deadline)
+
+
+def admit_manager_seed(handoff, original):
+    """Check the still-open sealed disposable case before a manager seed write."""
+    loader = __spec__.loader
+    batch = handoff.args.batch
+    case = batch / "send-workspace"
+    registry = case / "registry"
+    _require(
+        sys.meta_path == [loader]
+        and __name__ in loader.fixtures
+        and loader.handoff is handoff
+        and handoff.profile == "studio-workspace-only-v2"
+        and current_thread() is main_thread()
+        and active_count() == 1
+        and os.getppid() == handoff.parent
+        and box.PACKAGE == handoff.site / "oc_box"
+        and handoff.recheck_inputs() == handoff.site
+        and __package__ + ".manager_archived_tree_stage" in loader.fixtures
+        and type(original) is PreparedSendWorkspace
+        and type(original.store) is stock.StockStoreProof
+        and type(original.staged) is profile._StagedProfile
+        and original.staged._unused_case
+        and original.staged._workspace == original.workspace_id
+        and original.path
+        == registry / "workspaces" / original.workspace_id / "workspace.json"
+        and original.staged._paths[0] == str(case / "project")
+        and box.state_root() == registry
+        and os.environ.get("OC_BOX_STATE_HOME") == str(registry)
+    )
+    handoff.prerequisite._host_guard()
 
 
 @contextmanager
@@ -649,9 +687,26 @@ def prepare_send_workspace(
                 )
                 baseline = prepared._snapshot_sqlite(pins, _until(deadline, 10)).digests
                 extra = None
+                manager_seed_attempted = manager_seed_failed = False
+                active_manager_seed = None
 
-                def verify(deadline, *, initial, registration=None, addition=None):
+                def verify(
+                    deadline,
+                    *,
+                    initial,
+                    registration=None,
+                    addition=None,
+                    completed_manager_seed=None,
+                ):
                     try:
+                        _require(
+                            not initial
+                            or not manager_seed_failed
+                            or (
+                                active_manager_seed is not None
+                                and completed_manager_seed is active_manager_seed
+                            )
+                        )
                         expected = data if registration is None else registration
                         row, current_mounts = store._inspect(data, container, deadline)
                         _require(
@@ -695,18 +750,83 @@ def prepare_send_workspace(
                                 and not os.path.lexists(
                                     path.with_name("sessions-v2.json")
                                 )
-                                and prepared._snapshot_sqlite(
-                                    pins, _until(deadline, 10)
-                                ).digests
-                                == baseline
+                                and initial_history_current(deadline)
                             )
                     except Exception:
                         raise WorkspaceSetupRefused(_REFUSAL) from None
+
+                def initial_history_current(deadline):
+                    bound = _until(deadline, 10)
+                    if not manager_seed_attempted:
+                        return (
+                            prepared._snapshot_sqlite(pins, bound).digests == baseline
+                        )
+                    pins.check_roots(bound)
+                    with pins.reopen(deadline=bound) as current:
+                        _require(
+                            current.evidence.roots[:2] == pins.evidence.roots[:2]
+                            and current._mounts == pins._mounts
+                            and current.evidence.database[:2]
+                            == pins.evidence.database[:2]
+                        )
+                        return (
+                            prepared._snapshot_sqlite(current, bound).digests
+                            == baseline
+                        )
 
                 verify(deadline, initial=True, registration=original)
                 data["ready"] = True
                 box.atomic_json(path, data, durable=True)
                 _require(box.find_workspace(project) == (path, data))
+
+            def manager_seed(original, stage, deadline):
+                nonlocal \
+                    baseline, \
+                    manager_seed_attempted, \
+                    manager_seed_failed, \
+                    active_manager_seed
+                from .manager_archived_tree_stage import _ArchivedInspection
+
+                _require(
+                    original is setup
+                    and not manager_seed_attempted
+                    and extra is None
+                    and type(stage) is _ArchivedInspection
+                    and stage.original is original
+                    and stage.handoff is handoff
+                    and stage.deadline == deadline
+                )
+                with box.workspace_lock(path):
+                    # Bind the exact stage to this lock and the untouched
+                    # initial workspace before the mutation latch closes
+                    # ordinary initial admission.
+                    stage.admit()
+                    manager_seed_attempted = manager_seed_failed = True
+                    active_manager_seed = stage
+                    try:
+                        result = stage.run()
+                        captured = stage.verify_stopped_metadata()
+                        _require(
+                            workspace_control.observe(path) is None
+                            and not os.path.lexists(path.with_name("sessions-v2.json"))
+                        )
+                        baseline = captured
+                        verify(deadline, initial=True, completed_manager_seed=stage)
+                        manager_seed_failed = False
+                        return result
+                    finally:
+                        active_manager_seed = None
+
+            def enrollment_is_current(stage):
+                return (
+                    active_manager_seed is stage
+                    and setup._manager_seed is manager_seed
+                    and manager_seed_attempted
+                    and manager_seed_failed
+                )
+
+            manager_seed.enrollment_is_current = enrollment_is_current
+            manager_seed.attempted = lambda: manager_seed_attempted
 
             def adopt_restore(original, witness, deadline):
                 nonlocal extra
@@ -733,6 +853,7 @@ def prepare_send_workspace(
                 verify,
                 adopt_restore,
                 mounts=mounts,
+                _manager_seed=manager_seed,
             )
         except Exception:
             raise WorkspaceSetupRefused(_REFUSAL) from None
