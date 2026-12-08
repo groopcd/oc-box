@@ -236,7 +236,7 @@ class _PlacedPrepared:
         self._create_quiet = None
         self._create_attempted = self._bind_attempted = False
         self._quiet_endpoint = None
-        self._bound = False
+        self._bound = None
         self._exited = None
         self._retirement_attempted = False
         self._placement(owner.child.pid, deadline=deadline)
@@ -442,7 +442,7 @@ class _PlacedPrepared:
         return created
 
     def bind(self, record, *, deadline):
-        """Recheck the exact original shell before allowing BIND."""
+        """Recheck the original shell; only a written ACK makes BIND current."""
         _require(
             not self._bind_attempted
             and self._created is not None
@@ -452,7 +452,6 @@ class _PlacedPrepared:
         self._bind_attempted = True
         self._grant(deadline)
         self._check_capture(record, deadline=deadline)
-        self._bound = True
         return self._terminal
 
     def _check_capture(self, record, *, deadline):
@@ -492,11 +491,11 @@ class _PlacedPrepared:
     def observe_exit(self, record, *, deadline):
         """Consume the original host's drained, attached exit proof once."""
         _require(
-            self._bound
+            type(self._bound) is wire.TerminalBind
             and type(record) is wire.TerminalExit
-            and (record.pty, record.pid) == (self._created.pty, self._created.pid)
+            and (record.pty, record.pid) == (self._bound.pty, self._bound.pid)
         )
-        self._bound = False
+        self._bound = None
         self._grant(deadline)
         witness = self._terminal
         identity = self._ready(witness._daemon.pid, deadline=deadline)
@@ -549,6 +548,8 @@ class _PlacedPrepared:
             self._ready(captured._daemon.pid, captured._shell.pid, deadline=deadline)
         _require(not authority._events(deadline))
         _require(os.write(authority._tx[0], result) == len(result))
+        if kind is wire.TerminalBind:
+            self._bound = record
         return exited
 
     def _live_history_source(self):

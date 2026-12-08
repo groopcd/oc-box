@@ -34,7 +34,8 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
         lane._socket_census = Mock(return_value="original listener")
         lane._listener = "original listener"
         lane._created = lane._project = None
-        lane._create_attempted = lane._bind_attempted = lane._bound = False
+        lane._create_attempted = lane._bind_attempted = False
+        lane._bound = None
         lane._shell = Mock(spec=placed.shell_view._ShellView)
         lane._terminal = Mock(
             _daemon=SimpleNamespace(pid=21), _shell=SimpleNamespace(pid=22)
@@ -98,6 +99,7 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
         self.assertEqual(record, placed.wire.TerminalBind("ptyOriginal", 22))
         lane._terminal.capture.assert_called_once_with(22, deadline=self.deadline)
         self.assertIs(lane.bind(record, deadline=self.deadline), lane._terminal)
+        self.assertIsNone(lane._bound)
         self.assertEqual(lane._grant.call_count, 2)
         self.assertEqual(self.shell.call_count, 2)
         self.assertEqual(lane._shell.check_selected_daemon.call_count, 2)
@@ -176,6 +178,56 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
             lane.bind.assert_called_once()
             lane._ready.assert_called_once_with(21, 22, deadline=self.deadline)
             self.assertFalse(select.select([reader], [], [], 0)[0])
+            self.assertIsNone(lane._bound)
+
+    def test_parsed_binding_is_published_only_after_the_complete_ack(self):
+        for lost_ack in (False, True):
+            with self.subTest(lost_ack=lost_ack), ExitStack() as files:
+                lane = self.lane
+                self.posts = 0
+                lane._create_attempted = lane._bind_attempted = False
+                lane._bound = None
+                created = lane.create(deadline=self.deadline)
+                seal = b"s" * placed.wire.SEAL_SIZE
+                frame = placed.wire.terminal_frame(created, seal, 4)
+                reader, writer = os.pipe()
+                files.callback(os.close, writer)
+                read_end = files.enter_context(os.fdopen(reader, "rb"))
+                entry = object.__new__(placed._PlacedEntry)
+                entry._placed = lane
+                authority = SimpleNamespace(
+                    _held=entry,
+                    _seal=seal,
+                    _sequence=3,
+                    _read=Mock(return_value=frame[1:]),
+                    _events=Mock(return_value=False),
+                    _tx=(writer,),
+                )
+                lane.owner = SimpleNamespace(
+                    authority=authority,
+                    entry=entry,
+                    _final_ready=False,
+                    _history_witness=None,
+                )
+                lane._grant.side_effect = lambda _: setattr(authority, "_sequence", 4)
+                if lost_ack:
+                    read_end.close()
+                    with self.assertRaises(BrokenPipeError):
+                        lane.serve_terminal_frame(frame[:1], deadline=self.deadline)
+                    self.assertIsNone(lane._bound)
+                    with self.assertRaises(placed.prepared.PreparedProfileError):
+                        lane.observe_exit(
+                            placed.wire.TerminalExit(created.pty, created.pid),
+                            deadline=self.deadline,
+                        )
+                else:
+                    self.assertIsNone(
+                        lane.serve_terminal_frame(frame[:1], deadline=self.deadline)
+                    )
+                    ack = placed.wire.terminal_ack(seal, frame)
+                    self.assertEqual(read_end.read(len(ack)), ack)
+                    self.assertEqual(lane._bound, created)
+                    self.assertIsNot(lane._bound, created)
 
     def test_loss_of_selected_daemon_at_bind_ack_sends_no_receipt(self):
         lane = self.lane

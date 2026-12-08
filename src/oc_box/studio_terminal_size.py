@@ -260,7 +260,7 @@ def _protected_pins(owner, bound, deadline):
         type(pins) is _OriginalSizePins
         and pins.owner is owner
         and pins.bound is bound
-        and owner._bound is True
+        and owner._bound is bound
         and owner._bind_attempted is True
         and type(owner._created) is wire.TerminalBind
         and bound is not owner._created

@@ -97,10 +97,11 @@ def _prepared_scope(pid):
         owner.owner = SimpleNamespace(
             _placed=owner, authority=SimpleNamespace(_identity=witness._identity)
         )
-        owner._bind_attempted = owner._bound = True
+        owner._bind_attempted = True
         owner._exited = None
         owner._retirement_attempted = False
         bound = sizing.wire.TerminalBind(_PTY, pid)
+        owner._bound = bound
         owner._created = replace(bound)
         local = owner._sibling = object.__new__(sizing.sibling._LocalSibling)
         local._owner, local._live = current_thread(), True
