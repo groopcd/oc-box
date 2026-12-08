@@ -24,6 +24,7 @@ from tools.studio_installed_fixture import (
 
 
 _POINT = (100, 125)
+_MEASURE_POINT = (220, 125)
 _REFRESH = _ref("storage_control_0")
 _MEASURE = _ref("storage_control_1")
 _NOTICE = _ref("storage_notice_text")
@@ -45,16 +46,18 @@ _ROWS = (
 )
 
 
-def _render(tree, *, measure=False, wrapped=True):
+def _render(tree, *, numeric_inventory=False, wrapped=True, measurement=None):
     card = _ref("storage_card")
     parent = _RESULT
+    prefix = "measure" if measurement is not None else "storage"
+    tree.children[parent].clear()
     if not wrapped:
         tree.children[card].remove(_RESULT)
         parent = card
     else:
         parent = _node(
             tree,
-            "storage_scroll",
+            prefix + "_scroll",
             "div",
             "section",
             parent=parent,
@@ -62,7 +65,7 @@ def _render(tree, *, measure=False, wrapped=True):
         )
     table = _node(
         tree,
-        "storage_table",
+        prefix + "_table",
         "table",
         "table",
         parent=parent,
@@ -71,24 +74,26 @@ def _render(tree, *, measure=False, wrapped=True):
     )
     if wrapped:
         parents = (
-            _node(tree, "storage_thead", "thead", "section", parent=table),
-            _node(tree, "storage_tbody", "tbody", "section", parent=table),
+            _node(tree, prefix + "_thead", "thead", "section", parent=table),
+            _node(tree, prefix + "_tbody", "tbody", "section", parent=table),
         )
     else:
         parents = table, table
     for index, (title, value) in enumerate(_ROWS):
-        if measure and index == len(_ROWS) - 1:
+        if numeric_inventory and index == len(_ROWS) - 1:
             value = "32 B"
+        if measurement is not None and index >= len(_ROWS) - 4:
+            value = measurement[index - (len(_ROWS) - 4)]
         row = _node(
             tree,
-            f"row_{index}",
+            f"{prefix}_row_{index}",
             "tr",
             "table row",
             parent=parents[bool(index)],
         )
         _node(
             tree,
-            f"heading_{index}",
+            f"{prefix}_heading_{index}",
             "th",
             "row header" if index else "column header",
             label=title,
@@ -96,13 +101,15 @@ def _render(tree, *, measure=False, wrapped=True):
         )
         _node(
             tree,
-            f"reading_{index}",
+            f"{prefix}_reading_{index}",
             "td" if index else "th",
             "table cell" if index else "column header",
             label=value,
             parent=row,
         )
-    tree.names[_NOTICE] = storage._DONE
+    tree.names[_NOTICE] = (
+        storage._MEASURED if measurement is not None else storage._DONE
+    )
 
 
 class StockStorageRefreshTests(unittest.TestCase):
@@ -175,7 +182,7 @@ class StockStorageRefreshTests(unittest.TestCase):
                     if problem != "unacknowledged":
                         _render(
                             tree,
-                            measure=problem == "measured",
+                            numeric_inventory=problem == "measured",
                             wrapped=problem != "flattened",
                         )
                     if problem == "replaced":
@@ -221,6 +228,203 @@ class StockStorageRefreshTests(unittest.TestCase):
                             with self.assertRaises(ax.WindowUnverified):
                                 views.refresh_storage(deadline=deadline)
                             dispatch.assert_called_once()
+
+
+class StockStorageMeasureTests(unittest.TestCase):
+    def test_measure_role_has_distinct_pre_post_hits(self):
+        with _case() as (tree, tab, _, _, _, _, _):
+            _panel(tree, "Storage")
+            target = _receipt(_MEASURE_POINT).target
+            deadline = monotonic() + 3
+            with patch.object(ax._Read, "at_point", return_value=_MEASURE) as hit:
+                with self.assertRaises(ax.WindowUnverified):
+                    xorg_click_scope._role_hit(
+                        tab,
+                        target,
+                        storage.MEASURE_ROLE,
+                        deadline,
+                        _NATIVE_ORIGIN,
+                        "sesSeed",
+                    )
+                _render(tree)
+                path = xorg_click_scope._role_hit(
+                    tab,
+                    target,
+                    storage.MEASURE_ROLE,
+                    deadline,
+                    _NATIVE_ORIGIN,
+                    "sesSeed",
+                )
+                hit.return_value = _REFRESH
+                with self.assertRaises(ax.WindowUnverified):
+                    xorg_click_scope._role_hit(
+                        tab,
+                        target,
+                        storage.MEASURE_ROLE,
+                        deadline,
+                        _NATIVE_ORIGIN,
+                        "sesSeed",
+                    )
+                hit.return_value = _MEASURE
+                tree.names[_ref("storage_reading_7")] = "32 B"
+                with self.assertRaises(ax.WindowUnverified):
+                    xorg_click_scope._role_hit(
+                        tab,
+                        target,
+                        storage.MEASURE_ROLE,
+                        deadline,
+                        _NATIVE_ORIGIN,
+                        "sesSeed",
+                    )
+                tree.names[_ref("storage_reading_7")] = "Unknown"
+                for ref in (_REFRESH, _MEASURE):
+                    tree.states[ref] = tree.shown
+                tree.names[_NOTICE] = storage._MEASURING
+                self.assertEqual(
+                    storage.hit_measure(
+                        tab._manager,
+                        target,
+                        deadline,
+                        original_url=_ORIGINAL_URL,
+                        enabled=False,
+                        previous=path,
+                    ),
+                    path,
+                )
+
+    def test_measure_requires_a_separate_reviewed_point(self):
+        for refresh, measure in ((None, _MEASURE_POINT), (_POINT, _POINT)):
+            with self.assertRaises(ax.WindowUnverified):
+                manager.ManagerPanelPlan(
+                    _POINTS,
+                    storage_refresh_point=refresh,
+                    storage_measure_point=measure,
+                )
+        with self.assertRaisesRegex(
+            ValueError, "^stock-storage-browser-projection-unverified$"
+        ):
+            storage.BrowserStorageMeasurement(512, False, False, False)
+
+    def test_measurement_only_returns_browser_flags_and_refuses_the_host_join(self):
+        for problem in (
+            None,
+            "all-unknown",
+            "malformed",
+            "stale-table",
+            "unsettled",
+            "wrong-root",
+            "no-inventory",
+            "no-plan",
+            "skipped",
+        ):
+            with (
+                self.subTest(problem=problem),
+                _case() as (tree, _, replies, clicks, held, _, _),
+            ):
+                plan = manager.ManagerPanelPlan(
+                    _POINTS,
+                    storage_refresh_point=_POINT,
+                    storage_measure_point=None
+                    if problem == "no-plan"
+                    else _MEASURE_POINT,
+                )
+                if problem != "no-plan":
+                    self.assertEqual(
+                        plan.actions()[-3:-1],
+                        (
+                            (storage.ROLE, _POINT),
+                            (storage.MEASURE_ROLE, _MEASURE_POINT),
+                        ),
+                    )
+                labels = {
+                    "open-sessions": "Sessions",
+                    "open-logs": "Logs",
+                    "open-storage": "Storage",
+                    "open-terminals": "Terminals",
+                }
+                deadline = monotonic() + 4
+
+                def navigate(role, point, *, deadline):
+                    _panel(tree, labels[role])
+                    return _receipt(point)
+
+                def refresh(point, *, window, deadline):
+                    _render(tree)
+                    return _receipt(point)
+
+                def measure(point, *, window, deadline):
+                    self.assertEqual((point, window), (_MEASURE_POINT, _WINDOW))
+                    if problem == "stale-table":
+                        tree.names[_NOTICE] = storage._MEASURED
+                    elif problem != "unsettled":
+                        readings = {
+                            "all-unknown": ("Unknown",) * 4,
+                            "malformed": ("00 B", "Unknown", "Unknown", "10 B"),
+                        }.get(problem, ("0 B", "Unknown", "2000 B", "512 B"))
+                        _render(tree, measurement=readings)
+                    if problem == "wrong-root":
+                        replies[_ORIGINAL, "URI"] = _ORIGINAL_URL.replace(
+                            "sesSeed", "sesOther"
+                        )
+                    return _receipt(point)
+
+                with (
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "click",
+                        side_effect=navigate,
+                    ),
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "storage_refresh",
+                        side_effect=refresh,
+                    ),
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "storage_measure",
+                        side_effect=measure,
+                    ) as dispatch,
+                    patch.object(storage, "_WAIT", 0.15),
+                ):
+
+                    def visit():
+                        with manager.bind_manager_panels(
+                            clicks, held, plan, window=_WINDOW, deadline=deadline
+                        ) as views:
+                            for role in tuple(labels)[:3]:
+                                views.open_next(role, deadline=deadline)
+                            if problem != "no-inventory":
+                                views.refresh_storage(deadline=deadline)
+                            if problem == "skipped":
+                                views.open_next("open-terminals", deadline=deadline)
+                            result = views.measure_storage(deadline=deadline)
+                            self.assertEqual(
+                                result,
+                                storage.BrowserStorageMeasurement(
+                                    *(
+                                        (False,) * 4
+                                        if problem == "all-unknown"
+                                        else (True, False, True, True)
+                                    )
+                                ),
+                            )
+                            self.assertNotIn("512", repr(result))
+                            with self.assertRaisesRegex(
+                                storage.StorageHostEvidenceUnavailable,
+                                "^stock-storage-host-scan-evidence-unavailable$",
+                            ):
+                                result.require_host_evidence()
+                            views.open_next("open-terminals", deadline=deadline)
+
+                    if problem in (None, "all-unknown"):
+                        visit()
+                    else:
+                        with self.assertRaises(ax.WindowUnverified):
+                            visit()
+                    if problem in ("no-inventory", "no-plan", "skipped"):
+                        dispatch.assert_not_called()
+                    else:
+                        dispatch.assert_called_once()
 
 
 if __name__ == "__main__":

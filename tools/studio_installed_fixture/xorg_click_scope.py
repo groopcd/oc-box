@@ -37,6 +37,7 @@ _ORIGINAL_ROLES = (
     terminal_attach_button.ROLE,
     terminal_size_controls.ROLE,
     manager_storage_refresh.ROLE,
+    manager_storage_refresh.MEASURE_ROLE,
 )
 _SOURCE_ERRORS = (
     OSError,
@@ -114,12 +115,15 @@ def _role_hit(tab, target, role, deadline, native_origin, root):
     from . import x11_input as actor
 
     binding = tab._manager
-    if role == manager_storage_refresh.ROLE:
+    if role in (manager_storage_refresh.ROLE, manager_storage_refresh.MEASURE_ROLE):
         original = stock_window._original_session_url(tab._url, native_origin, root)
         _require(original is not None, _CATEGORY)
-        return manager_storage_refresh.hit(
-            binding, target, deadline, original_url=original, enabled=True
+        hit = (
+            manager_storage_refresh.hit
+            if role == manager_storage_refresh.ROLE
+            else manager_storage_refresh.hit_measure
         )
+        return hit(binding, target, deadline, original_url=original, enabled=True)
     if role in (terminal_attach_button.ROLE, terminal_size_controls.ROLE):
         original = stock_window._original_session_url(tab._url, native_origin, root)
         _require(original is not None, _CATEGORY)
