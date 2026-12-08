@@ -48,14 +48,27 @@ try:
     if mode == "ok":
         server.serve_next(deadline=monotonic() + 4)
         server.serve_next(deadline=monotonic() + 4)
+        server.fence_for_exit()
         print("closed copies", flush=True)
         sys.stdin.buffer.read(1)
-    elif mode == "interrupt":
+    elif mode in ("interrupt", "lost-placement"):
+        checks = []
+
+        def current(_deadline):
+            checks.append(True)
+            if len(checks) == 3:
+                raise ValueError("synthetic placement lost after owner closes its copy")
+
         try:
-            server.serve_next(deadline=monotonic() + 4)
+            server.serve_next(
+                deadline=monotonic() + 4,
+                current=current if mode == "lost-placement" else None,
+            )
         except loan.TerminalLoanError:
             # The borrower can close the channel before the close receipt.
             pass
+        else:
+            assert mode != "lost-placement"
         # The loan reader checks both socket readiness and the exact owner
         # pidfd. Keep the synthetic owner alive until the reader is done.
         sys.stdin.buffer.read(1)
@@ -187,11 +200,15 @@ class TerminalLoanTests(unittest.TestCase):
                             self.assertEqual(peer.recv(1), b"")
                 self.assertTrue(select.select([child.stdout], [], [], 2)[0])
                 self.assertEqual(child.stdout.readline(), b"closed copies\n")
+                client.fence_for_exit()
+                self.assertGreaterEqual(endpoint.fileno(), 3)
+                with self.assertRaises(loan.TerminalLoanError):
+                    client.take(deadline=monotonic() + 1)
             finally:
                 client.close()
 
     def test_unconfirmed_or_mismatched_close_destroys_socket_and_channel(self):
-        for mode in ("wrong-serial", "wrong-sender", "missing-close"):
+        for mode in ("wrong-serial", "wrong-sender", "missing-close", "lost-placement"):
             with (
                 self.subTest(mode=mode),
                 self._listener() as listener,

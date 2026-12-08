@@ -495,6 +495,8 @@ class TerminalWireTests(unittest.TestCase):
                         "prepair-complete",
                         "prepair-replay",
                         "prepair-missing-exit",
+                        "prepair-undrained",
+                        "prepair-loan-fence-failed",
                     ):
                         self.assertIs(type(binding), carrier._TerminalBinding)
                         self.assertIs(type(binding.created), terminal.NativeTerminal)
@@ -603,7 +605,11 @@ class TerminalWireTests(unittest.TestCase):
                     proof.capture.assert_not_called()
                     self.assertEqual(posts, [])
                     return
-                if case == "prepair-complete":
+                if case in (
+                    "prepair-complete",
+                    "prepair-undrained",
+                    "prepair-loan-fence-failed",
+                ):
                     attempt = terminal.NativeAttempt(
                         selected, "private-attachment", "project"
                     )
@@ -618,12 +624,36 @@ class TerminalWireTests(unittest.TestCase):
                         return identity if terminal_pending is pending else None
 
                     launch._resident_work_fenced = fenced
-                    self.assertIs(
-                        custody.finish_first_terminal(
-                            binding, pending, deadline=deadline()
-                        ),
-                        receipt,
-                    )
+                    from oc_box import web_guest_duplex_exec
+
+                    channel = Mock()
+                    if case == "prepair-undrained":
+                        launch._resident_work_fenced = lambda **_: None
+                    elif case == "prepair-loan-fence-failed":
+                        channel.fence_for_exit.side_effect = ValueError
+                    with patch.object(
+                        web_guest_duplex_exec,
+                        "_bound_socket_client",
+                        return_value=channel,
+                    ):
+                        self.assertIs(
+                            custody.finish_first_terminal(
+                                binding, pending, deadline=deadline()
+                            ),
+                            receipt if case == "prepair-complete" else None,
+                        )
+                    if case != "prepair-complete":
+                        self.assertTrue(custody._terminal_uncertain)
+                        self.assertIs(custody._first_terminal, binding)
+                        proof.observe_normal_exit.assert_not_called()
+                        channel.close.assert_not_called()
+                        if case == "prepair-undrained":
+                            channel.fence_for_exit.assert_not_called()
+                        else:
+                            channel.fence_for_exit.assert_called_once()
+                        return
+                    channel.fence_for_exit.assert_called_once()
+                    channel.close.assert_called_once()
                 os.write(host_out, wire.SETTLE + _SEAL)
                 outcome = outcomes.get(timeout=3)
                 if case == "prepair-complete":
@@ -657,6 +687,8 @@ class TerminalWireTests(unittest.TestCase):
         for case in (
             "prepair-unqualified",
             "prepair-complete",
+            "prepair-undrained",
+            "prepair-loan-fence-failed",
             "prepair-replay",
             "prepair-proof-lost",
             "prepair-proof-replaced-before-bind",

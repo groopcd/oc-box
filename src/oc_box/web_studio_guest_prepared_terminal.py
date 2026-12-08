@@ -15,17 +15,20 @@ import select
 import signal
 import socket
 import subprocess
+from time import monotonic
 
 if __package__:
     from . import studio_terminal_shell_view as shell_view
     from . import web_studio_guest_prepared_supervisor as supervisor
     from . import web_studio_guest_terminal_oci as oci
+    from . import web_studio_guest_terminal_loan as loan
     from . import web_studio_guest_terminal_peer as peer
     from . import web_studio_guest_terminal_sibling as sibling
 else:
     import studio_terminal_shell_view as shell_view
     import web_studio_guest_prepared_supervisor as supervisor
     import web_studio_guest_terminal_oci as oci
+    import web_studio_guest_terminal_loan as loan
     import web_studio_guest_terminal_peer as peer
     import web_studio_guest_terminal_sibling as sibling
 
@@ -54,6 +57,66 @@ class _PlacedSupervisor(supervisor._Supervisor):
     def _live_history_source(self, *, terminal=None):
         _require(type(self._placed) is _PlacedPrepared and terminal is None)
         return self._placed._live_history_source()
+
+    def finish_terminal_owner(self, server):
+        """Finish the placed lifecycle on the issuer's original pipes and loan."""
+        # The issuer invokes this only in its existing retain-on-uncertainty
+        # owner lifecycle; this method does not close native stdin on refusal.
+        placed = self._placed
+        _require(
+            type(placed) is _PlacedPrepared
+            and type(server) is loan.OwnerSocketServer
+            and server._peer is placed._peer
+            and server._seal == self.authority._seal
+            and placed._loan_server is None
+            and placed._exited is None
+            and self.authority._held is self.entry
+        )
+        try:
+            if placed._bound is None:
+                # Nothing reads the loan requests before BIND ACK.
+                idle = select.poll()
+                idle.register(self.authority._rx[0], select.POLLIN)
+                idle.register(self.authority._tx[0], 0)
+                idle.register(server.fileno(), select.POLLIN)
+                idle.register(server._pidfd, select.POLLIN)
+                while placed._bound is None:
+                    idle.poll(250)
+                    deadline = monotonic() + wire.TERMINAL_SECONDS
+                    server.check_exit()
+                    if not self.authority._events(deadline):
+                        continue
+                    prefix = os.read(self.authority._rx[0], 1)
+                    _require(
+                        prefix
+                        in (
+                            wire.TERMINAL_PIN[:1],
+                            wire.TERMINAL_CREATE[:1],
+                            wire.TERMINAL_BIND[:1],
+                        )
+                    )
+                    placed.serve_terminal_frame(prefix, deadline=deadline)
+            witness = placed.wait_for_terminal_exit(server)
+        except BaseException:
+            self.authority._lost = True
+            server.close()
+            raise
+        self.authority.wait_for_retirement()
+        expected = placed.checked_history(deadline=monotonic() + history._MAX_SECONDS)
+        self.authority.wait_for_retirement()
+        self._finalize_or_check_tree(
+            expected, monotonic() + resident.retirement._MAX_SECONDS
+        )
+        self.authority.wait_for_retirement()
+        result = placed.retire_checked(
+            witness, deadline=monotonic() + resident.retirement._MAX_SECONDS
+        )
+        if (
+            result.delivery is resident.control.Delivery.WRITTEN_WITHOUT_ACK
+            and not self.authority._interrupted
+        ):
+            return 0
+        return None
 
 
 class _LivePreparedFiles:
@@ -173,6 +236,18 @@ class _PlacedFirstTerminal(terminal._FirstTerminal):
         self._census(self._baseline | {daemon.pid, shell.pid}, deadline)
         super()._capture_graph(daemon, shell, deadline)
 
+    def loan_processes(self, *, deadline):
+        """Check either exact live tree or exact daemon after the shell is reaped."""
+        daemon, shell = self._daemon, self._shell
+        if shell.gone():
+            daemon.current()
+            self._census(self._baseline | {daemon.pid}, deadline)
+            daemon.current()
+            shell.reaped()
+            return (daemon.pid,)
+        self._capture_graph(daemon, shell, deadline)
+        return daemon.pid, shell.pid
+
     def check_after_owner_eof(self, monitor, *, deadline, current):
         _require(
             self._normal_exit
@@ -238,6 +313,8 @@ class _PlacedPrepared:
         self._quiet_endpoint = None
         self._bound = None
         self._exited = None
+        self._loan_server = None
+        self._loan_drained = False
         self._retirement_attempted = False
         self._placement(owner.child.pid, deadline=deadline)
         owner._placed = self
@@ -491,17 +568,21 @@ class _PlacedPrepared:
     def observe_exit(self, record, *, deadline):
         """Consume the original host's drained, attached exit proof once."""
         _require(
-            type(self._bound) is wire.TerminalBind
+            type(self._loan_server) is loan.OwnerSocketServer
+            and self._loan_server._fenced
+            and type(self._bound) is wire.TerminalBind
             and type(record) is wire.TerminalExit
             and (record.pty, record.pid) == (self._bound.pty, self._bound.pid)
         )
         self._bound = None
+        self._loan_server.check_exit()
         self._grant(deadline)
         witness = self._terminal
         identity = self._ready(witness._daemon.pid, deadline=deadline)
         history._exact_native(identity, self._requests, deadline)
         witness.observe_normal_exit(record.pid, deadline=deadline)
         _require(self._ready(witness._daemon.pid, deadline=deadline) is identity)
+        self._loan_server.check_exit()
         self._exited = witness
         return witness
 
@@ -546,17 +627,104 @@ class _PlacedPrepared:
             captured = self._terminal
             self._shell.check_selected_daemon(captured._daemon, deadline=deadline)
             self._ready(captured._daemon.pid, captured._shell.pid, deadline=deadline)
+        if kind is wire.TerminalExit:
+            self._loan_server.check_exit()
         _require(not authority._events(deadline))
+        if kind is wire.TerminalExit:
+            # From here the fenced channel has no remaining work. Close on
+            # the guest side before publishing ACK, so a host receiving it
+            # can close without racing the final guest channel check.
+            self._loan_server.close()
+            _require(not authority._events(deadline))
         _require(os.write(authority._tx[0], result) == len(result))
         if kind is wire.TerminalBind:
             self._bound = record
         return exited
+
+    def wait_for_terminal_exit(self, server):
+        """Enter only after BIND ACK; prioritize authority over socket borrows."""
+        owner = self.owner
+        authority = owner.authority
+        _require(
+            type(server) is loan.OwnerSocketServer
+            and server._peer is self._peer
+            and server._seal == authority._seal
+            and server._pidfd is not None
+            and not server._fenced
+            and server._serial == 0
+            and self._loan_server is None
+            and type(self._bound) is wire.TerminalBind
+            and self._bound == self._created
+            and type(terminal_witness := self._terminal) is _PlacedFirstTerminal
+            and owner._placed is self
+            and authority._held is owner.entry
+        )
+        self._loan_server = server
+
+        def current(deadline):
+            _require(
+                self._loan_server is server
+                and owner._placed is self
+                and self._bound == self._created
+                and self._terminal is terminal_witness
+                and type(self._bound) is wire.TerminalBind
+            )
+            extras = terminal_witness.loan_processes(deadline=deadline)
+            self._shell.check_selected_daemon(
+                terminal_witness._daemon, deadline=deadline
+            )
+            _require(
+                self._ready(*extras, deadline=deadline) is terminal_witness._identity
+            )
+            _require(
+                server.fileno() == descriptor
+                and server._pidfd == watch
+                and not lifetime.poll(0)
+                and not authority._events(deadline)
+            )
+
+        try:
+            control, output = authority._rx[0], authority._tx[0]
+            descriptor, watch = server.fileno(), server._pidfd
+            _require(len({control, output, descriptor, watch}) == 4 and descriptor >= 3)
+            poller = select.poll()
+            for fd in (control, descriptor, watch):
+                poller.register(fd, select.POLLIN)
+            poller.register(output, 0)
+            lifetime = select.poll()
+            lifetime.register(watch, select.POLLIN)
+            lifetime.register(output, 0)
+            while True:
+                events = dict(poller.poll(250))
+                deadline = monotonic() + wire.TERMINAL_SECONDS
+                _require(
+                    server.fileno() == descriptor
+                    and server._pidfd == watch
+                    and not events.get(watch)
+                    and not events.get(output)
+                )
+                if authority._events(deadline):
+                    server.fence_for_exit()
+                    prefix = os.read(control, 1)
+                    _require(prefix == wire.TERMINAL_EXIT[:1])
+                    exited = self.serve_terminal_frame(prefix, deadline=deadline)
+                    _require(exited is terminal_witness is self._exited)
+                    self._loan_drained = True
+                    return exited
+                if events.get(descriptor):
+                    _require(events[descriptor] == select.POLLIN)
+                    server.serve_next(deadline=deadline, current=current)
+        except BaseException:
+            authority._lost = True
+            server.close()
+            raise
 
     def _live_history_source(self):
         owner, witness = self.owner, self._exited
         _require(
             type(witness) is _PlacedFirstTerminal
             and self._terminal is witness
+            and self._loan_drained
             and owner._placed is self
         )
         identity, held = owner.authority._identity, owner.ready_profile
@@ -587,6 +755,7 @@ class _PlacedPrepared:
         _require(
             type(witness) is _PlacedFirstTerminal
             and witness is self._terminal
+            and self._loan_drained
             and owner._history_witness is owner._terminal_history is None
             and not owner._final_ready
         )
@@ -612,6 +781,7 @@ class _PlacedPrepared:
             and owner.entry._startup.identity is authority._identity
             and witness is self._terminal
             and type(witness) is _PlacedFirstTerminal
+            and self._loan_drained
             and type(owner._history_witness) is history._DataVersion
             and owner._final_ready
             and owner._terminal_history is witness
