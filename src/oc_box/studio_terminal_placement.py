@@ -218,6 +218,8 @@ def _listener_cookie(inode, path, endpoint, deadline):
     authority._budget(deadline)
     info = os.fstat(endpoint)
     major, minor = os.major(info.st_dev), os.minor(info.st_dev)
+    # SOCK_DIAG returns a u32 VFS inode. The placement issuer must prove
+    # the fresh tmpfs has not reached inode truncation or wrap.
     _require(info.st_ino < 2**32 and major < 2**12 and minor < 2**20)
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_SOCK_DIAG) as diag:
         diag.bind((0, 0))
@@ -288,7 +290,7 @@ def _listener_cookie(inode, path, endpoint, deadline):
 
 def _daemon_listener(task, path, endpoint, deadline):
     namespace = os.stat("ns/net", dir_fd=task)
-    _require(os.path.samestat(namespace, os.stat("/proc/self/ns/net")))
+    _require(os.path.samestat(namespace, os.stat("/proc/thread-self/ns/net")))
     inode = _listener_inode(task, path, deadline)
     with ExitStack() as pins:
         fds = _path(pins, task, b"fd", flags=os.O_RDONLY | os.O_DIRECTORY)
@@ -298,6 +300,7 @@ def _daemon_listener(task, path, endpoint, deadline):
             _listener_file(fds, inode, deadline) == file
             and _listener_inode(task, path, deadline) == inode
             and os.path.samestat(namespace, os.stat("ns/net", dir_fd=task))
+            and os.path.samestat(namespace, os.stat("/proc/thread-self/ns/net"))
         )
     return inode, cookie
 

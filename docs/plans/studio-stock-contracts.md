@@ -179,8 +179,11 @@ The daemon pathname observer checks that the pinned socket leaf is the
 listening Unix socket held by the exact stock daemon. It joins the daemon's
 process file descriptor, the kernel's socket identity and filesystem binding,
 and two confined pathname readbacks. A merely bound socket or a replacement
-at the old name refuses. The registration remains a metadata observation
-on the original home mount; neither check isolates it from workspace writers.
+observed at the old name refuses. The kernel reports a 32-bit filesystem
+inode, so admission also requires proof that the issuer's fresh private
+tmpfs cannot produce an alias through truncation or wrap. The registration
+remains a metadata observation on the original home mount. These samples do
+not exclude subsequent replacements or isolate registration from workspace writers.
 
 The private CREATE connector uses the same authenticated TCP socket for
 its native identity check and request. It sends one fixed stock Bash
