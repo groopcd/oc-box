@@ -185,6 +185,7 @@ class DeferredObservations:
     mirror_before_sha256: str
     mirror_after_sha256: str
     snapshots: dict
+    primary_stopped_turns_sha256: str | None = None
 
 
 class DeferredMergeInputs:
@@ -288,15 +289,16 @@ class DeferredMergeInputs:
         checked = _checked_payload(
             a._owner.custody, a._identity, result.history.source._payload, witness._root
         )
-        final_mirror = None
+        final_mirror = final_turns = None
 
         def stopped(*, deadline):
-            nonlocal final_mirror
+            nonlocal final_mirror, final_turns
             with self._store.stopped_lock():
                 sql = self._store.sample(deadline, running=False)
                 final_mirror = self._mirror.finish(deadline)
                 observed = self._readback(sql, checked, final_mirror)
                 self._store.check(deadline, running=False)
+                final_turns = observed.turns_sha256
                 return observed
 
         snapshots = a.join_stopped(readback=stopped)
@@ -306,4 +308,5 @@ class DeferredMergeInputs:
             self._before_mirror,
             final_mirror,
             snapshots,
+            final_turns,
         )

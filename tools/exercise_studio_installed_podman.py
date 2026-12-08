@@ -6,7 +6,7 @@ is always INCOMPLETE.
 """
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -71,6 +71,7 @@ _ORIGINAL_CAPTURE_ADMISSION = _FIXTURE_PACKAGE + ".original_capture_admission"
 _XORG_CLICK_BROKER = _FIXTURE_PACKAGE + ".xorg_click_broker"
 _BROWSER_CASE = _FIXTURE_PACKAGE + ".browser_case"
 _BROWSER_REPEAT = _FIXTURE_PACKAGE + ".browser_repeat"
+_BROWSER_MANAGER = _FIXTURE_PACKAGE + ".browser_manager"
 _OPERATOR_COORDINATION = _FIXTURE_PACKAGE + ".operator_coordination"
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
 _COMPANIONS = (
@@ -3397,6 +3398,12 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
         raise LiveDriversUnavailable(
             "installed-stock-browser-operator-loan-unavailable"
         )
+    oracle, _ = handoff.runner.companion(
+        handoff.args.source / handoff.runner._MANAGER_ORACLE,
+        handoff.source_git(),
+        handoff.args.source,
+        expected=handoff.receipt["manager_oracle_sha256"],
+    )
     # This accessor, like the Xorg accessor, consumes an exact private runner
     # loan and constructs the sealed fixture module's own ExerciseOperator.
     operator = take_operator()
@@ -3429,15 +3436,27 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
         require(monotonic() < deadline)
         _admitted_browser_primary = (handoff, name)
         try:
-            with prepare_installed_send_case(
-                handoff,
-                name,
-                artifacts=artifacts,
-                deadline=deadline,
-                expected_store_sha256=context.store_sha256,
-                cleanup_deadline=cleanup_deadline,
-            ) as (original, case):
+            with (
+                ExitStack() as files,
+                prepare_installed_send_case(
+                    handoff,
+                    name,
+                    artifacts=artifacts,
+                    deadline=deadline,
+                    expected_store_sha256=context.store_sha256,
+                    cleanup_deadline=cleanup_deadline,
+                ) as (original, case),
+            ):
                 require(original.store.store_sha256 == context.store_sha256)
+                manager = loader.load(_BROWSER_MANAGER).PrimaryManager(
+                    files,
+                    handoff,
+                    original,
+                    contract,
+                    oracle,
+                    case=case,
+                    deadline=deadline,
+                )
                 repeat = None
                 try:
                     result = browser_case.run_primary(
@@ -3449,11 +3468,13 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                         operator,
                         deadline=deadline,
                         cleanup_deadline=cleanup_deadline,
+                        manager=manager,
                     )
                     require(
                         type(result) is browser_case.PrimaryObservation
                         and result.store is original.store
                     )
+                    manager_result = manager.publish()
                     if name == "brave":
                         repeat = _run_retained_repeat(
                             loader,
@@ -3477,7 +3498,12 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
         finally:
             _admitted_browser_primary = None
         return _primary_browser_observation(
-            handoff, contract, name, result, repeat=repeat
+            handoff,
+            contract,
+            name,
+            result,
+            repeat=repeat,
+            manager_result=manager_result,
         )
 
 
@@ -3567,7 +3593,9 @@ def _run_retained_repeat(
             _admitted_browser_repeat = None
 
 
-def _primary_browser_observation(handoff, contract, name, result, *, repeat=None):
+def _primary_browser_observation(
+    handoff, contract, name, result, *, repeat=None, manager_result=None
+):
     checks, _, _ = contract.WORKSPACE_ONLY_V2_CASES[name]
     attempts = dict.fromkeys(contract._SEND_ROLES[name])
     require(tuple(result.sends) == ("primary", "primary_original_open_code"))
@@ -3589,6 +3617,24 @@ def _primary_browser_observation(handoff, contract, name, result, *, repeat=None
         "history": None,
         "deferred_session_merge": None,
     }
+    if manager_result is not None:
+        case["manager"] = manager_result.manager
+        case["deferred_session_merge"] = manager_result.deferred
+        history = manager_result.history
+        if history is not None:
+            case["history"] = {
+                **dict.fromkeys(
+                    contract._PRIMARY_HISTORY
+                    | (contract._REPEAT_HISTORY if name == "brave" else set())
+                ),
+                **history,
+                "host_mirror": {
+                    **dict.fromkeys(
+                        ("before", *contract.WORKSPACE_ONLY_V2_CASES[name][1])
+                    ),
+                    **history["host_mirror"],
+                },
+            }
     if name == "brave":
         case["repeat_owner"] = None
         if repeat is not None:
@@ -3601,6 +3647,7 @@ def _primary_browser_observation(handoff, contract, name, result, *, repeat=None
                 "host_mirror": dict.fromkeys(
                     ("before", *contract.WORKSPACE_ONLY_V2_CASES[name][1])
                 ),
+                **(case["history"] or {}),
                 **repeat.history,
             }
             case["checks"]["repeat_same_resources_new_owner"] = True

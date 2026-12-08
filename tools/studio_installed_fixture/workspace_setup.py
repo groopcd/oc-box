@@ -518,6 +518,7 @@ class PreparedSendWorkspace:
     staged: profile._StagedProfile
     _verify: Callable
     _adopt_restore: Callable
+    mounts: tuple = ()
 
     def require_initial(self, *, deadline):
         """Check the original seed and untouched passive generation before primary."""
@@ -723,7 +724,15 @@ def prepare_send_workspace(
                 extra = witness
 
             setup = PreparedSendWorkspace(
-                proof, path, data["id"], container, root, staged, verify, adopt_restore
+                proof,
+                path,
+                data["id"],
+                container,
+                root,
+                staged,
+                verify,
+                adopt_restore,
+                mounts=mounts,
             )
         except Exception:
             raise WorkspaceSetupRefused(_REFUSAL) from None
