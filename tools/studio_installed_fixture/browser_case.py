@@ -36,7 +36,17 @@ class PrimaryObservation:
 
 
 def _drive_tab(
-    case, owner, browser, tab, desktop, broker, operator, invitation, deadline
+    case,
+    owner,
+    browser,
+    tab,
+    desktop,
+    broker,
+    operator,
+    invitation,
+    deadline,
+    *,
+    manager=None,
 ):
     plan = operator.primary_plan
     clicks = foreground_clicks.ForegroundClicks(
@@ -118,6 +128,14 @@ def _drive_tab(
     original_turn("primary_original_open_code", "original", original)
     click("return-chat")
     chat_turn("primary_original_open_code")
+    if manager is not None:
+        manager.observe_primary_tab(
+            clicks,
+            case._plans["primary"].held,
+            case,
+            window=window,
+            deadline=_until(deadline),
+        )
 
 
 def _reap_refused(case, owner, browser, deadline, *, role="primary"):
@@ -239,7 +257,16 @@ def _close_reaped_pty(owner):
 
 
 def run_primary(
-    handoff, original, case, desktop, broker, operator, *, deadline, cleanup_deadline
+    handoff,
+    original,
+    case,
+    desktop,
+    broker,
+    operator,
+    *,
+    deadline,
+    cleanup_deadline,
+    manager=None,
 ):
     """Run and close the real owner; return no evidence on a refused cleanup."""
     _require(
@@ -294,6 +321,7 @@ def run_primary(
                 operator,
                 invitation,
                 deadline,
+                manager=manager,
             )
         broker.close()
         desktop.check(_until(deadline), full=True)
