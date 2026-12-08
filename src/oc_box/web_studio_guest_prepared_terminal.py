@@ -39,11 +39,10 @@ _require = prepared._require
 
 
 def _confirmed_oci_label():
-    """Refuse until the protected issuer can complete the cross-process handoff."""
-    # The child-local install ACK is only a correlation record. There is
-    # no launcher yet that supplies a trusted observation of the original
-    # crun install, confirms the selected child on the issuer side, and
-    # authenticates that confirmation to this exact supervisor before exec.
+    """Refuse until a qualified protected carrier binds the local readbacks."""
+    # The private OCI exchange can authenticate the issuer's confirmation,
+    # but no approved carrier supplies the creation-time crun observation
+    # or binds the exchange to this supervisor's independent exec gate.
     raise oci.TerminalOCIError()
 
 
