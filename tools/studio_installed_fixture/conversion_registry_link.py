@@ -34,7 +34,8 @@ from . import conversion_registry_guardian as guardian
 from . import conversion_stage_egress as egress
 
 
-_IP = Path("/usr/sbin/ip")
+# The signed Debian iproute2 package installs /usr/sbin/ip as a symlink.
+_IP = Path("/usr/bin/ip")
 _NS_GET_USERNS = 0xB701
 _NS_GET_NSTYPE = 0xB703
 _USER_NS = 0x10000000

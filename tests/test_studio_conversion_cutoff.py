@@ -1,6 +1,7 @@
 """Contained socket/capture tests, not a stock guest or nft acceptance."""
 
 import shutil
+from pathlib import Path
 import socket
 import subprocess
 import sys
@@ -114,6 +115,23 @@ with ExitStack() as files:
 
 
 class AdmissionTests(TestCase):
+    def test_signed_debian_ip_uses_the_canonical_executable_without_following_links(
+        self,
+    ):
+        self.assertEqual(link._IP, Path("/usr/bin/ip"))
+        with (
+            ExitStack() as files,
+            patch.object(link.os, "open", side_effect=OSError) as open_elf,
+            self.assertRaises(OSError),
+        ):
+            link._pin_executable(
+                files, link._IP, "a" * 64, protocol.monotonic_ns() + protocol.SECOND
+            )
+        (path, flags) = open_elf.call_args.args
+        self.assertEqual(path, Path("/usr/bin/ip"))
+        self.assertTrue(flags & link.os.O_NOFOLLOW)
+        open_elf.assert_called_once()
+
     def test_signed_tool_readback_is_bounded_before_its_result_is_used(self):
         limit = protocol.monotonic_ns() + 3 * protocol.SECOND
         argv = [
