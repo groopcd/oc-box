@@ -321,6 +321,18 @@ class OwnerSocketClient:
         finally:
             self._lock.release()
 
+    def check_before_bind(self):
+        _require(
+            self._process == os.getpid()
+            and current_thread() is main_thread()
+            and self._lock.acquire(blocking=False)
+        )
+        try:
+            _require(not self._closed and not self._fenced and not self._serial)
+            _quiet(self._wire, self._pidfd)
+        finally:
+            self._lock.release()
+
     def close(self):
         _require(self._process == os.getpid())
         with self._lock:

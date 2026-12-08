@@ -368,6 +368,9 @@ class TerminalWireTests(unittest.TestCase):
                 custody._retirement_attempted
             ) = False
             custody._terminal_create_attempted = custody._terminal_uncertain = False
+            custody._pending_terminal_socket_client = (
+                custody._terminal_socket_client
+            ) = None
             custody._native_send_granted = review
             custody._on_owner_thread = Mock(return_value=True)
             custody._check_outer = custody._check_handles = Mock()
@@ -483,9 +486,26 @@ class TerminalWireTests(unittest.TestCase):
                             )
                         binding = None
                     else:
+                        original_exchange = custody._terminal_exchange
+                        pending_channel = Mock()
+                        if case == "prepair-complete":
+                            custody._pending_terminal_socket_client = pending_channel
+
+                            def exchange(*args, **kwargs):
+                                self.assertIsNone(custody._terminal_socket_client)
+                                return original_exchange(*args, **kwargs)
+
+                            custody._terminal_exchange = exchange
                         binding = custody.prepare_first_terminal(
                             launch, _ROOT, deadline=deadline()
                         )
+                        custody._terminal_exchange = original_exchange
+                        if case == "prepair-complete":
+                            self.assertIs(
+                                custody._terminal_socket_client, pending_channel
+                            )
+                            self.assertIsNone(custody._pending_terminal_socket_client)
+                            pending_channel.check_before_bind.assert_called_once()
                     self.assertIsNone(
                         custody.prepare_first_terminal(
                             launch, _ROOT, deadline=deadline()
