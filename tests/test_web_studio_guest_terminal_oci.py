@@ -1,4 +1,5 @@
 import copy
+import errno
 from hashlib import sha256
 import json
 import os
@@ -7,7 +8,7 @@ import struct
 import tempfile
 from time import monotonic
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from oc_box import web_studio_guest_terminal_oci as oci
 
@@ -202,6 +203,27 @@ class OriginalOCIReadTests(unittest.TestCase):
 
 
 class ParkedOCIReadbackTests(unittest.TestCase):
+    def test_apparmor_accepts_only_unset_error_from_the_opened_exec_leaf(self):
+        stream = MagicMock()
+        stream.__enter__.return_value = stream
+        stream.fileno.return_value = 6
+        with (
+            patch.object(oci.linux, "_openat2", return_value=6) as open_leaf,
+            patch.object(oci.os, "fdopen", return_value=stream),
+            patch.object(oci.os, "fstat", return_value=Mock(st_mode=0o100400)),
+        ):
+            stream.read.side_effect = (b"unconfined\n", OSError(errno.EINVAL, "unset"))
+            oci._lsm_task(5, ("capability", "apparmor"))
+            open_leaf.assert_called_with(5, b"attr/apparmor/exec", oci._KERNEL_READ)
+            stream.read.side_effect = (b"unconfined\n", OSError(errno.EACCES, "denied"))
+            with self.assertRaises(PermissionError):
+                oci._lsm_task(5, ("capability", "apparmor"))
+            open_leaf.side_effect = (6, OSError(errno.EINVAL, "open failed"))
+            stream.read.side_effect = None
+            stream.read.return_value = b"unconfined\n"
+            with self.assertRaises(OSError):
+                oci._lsm_task(5, ("capability", "apparmor"))
+
     def test_requires_one_new_filter_and_zero_of_every_capability_set(self):
         oci.verify_parked_status(_STATUS, inherited_filters=0)
         cases = [
@@ -259,11 +281,22 @@ class ParkedOCIReadbackTests(unittest.TestCase):
                 local, names, 17, speculation=(9, 3), deadline=deadline
             )
 
+        read = oci._kernel_attr
+
+        def apparmor(directory, name, limit, *, read_errno=None):
+            value = read(directory, name, limit)
+            if name == b"attr/apparmor/exec":
+                self.assertEqual(read_errno, errno.EINVAL)
+                if value == b"":
+                    return None  # Reviewed kernel read reports unset with EINVAL.
+            return value
+
         with (
             patch.object(oci, "_dumpable", return_value=0) as dumpable,
             patch.object(
                 oci, "_self_speculation", return_value=(9, 3)
             ) as self_speculation,
+            patch.object(oci, "_kernel_attr", side_effect=apparmor),
         ):
             check()
             self.assertEqual(local.census.call_count, 2)

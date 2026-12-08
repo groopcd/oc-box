@@ -300,13 +300,14 @@ class RuntimeEvidenceTests(unittest.TestCase):
     def test_lsm_requires_known_stack_and_no_unproven_transition(self):
         names = ("capability", "apparmor")
         for current, pending in (
+            (b"unconfined\n", None),
             (b"unconfined\n", b""),
             (b"profile (enforce)\n", b""),
             (b"unconfined\n", b"other (enforce)\n"),
         ):
             with self.subTest(current=current, pending=pending):
                 with patch.object(oci, "_kernel_attr", side_effect=(current, pending)):
-                    if current == b"unconfined\n" and pending == b"":
+                    if current == b"unconfined\n" and pending is None:
                         oci._lsm_task(42, names)
                     else:
                         with self.assertRaises(_ERROR):

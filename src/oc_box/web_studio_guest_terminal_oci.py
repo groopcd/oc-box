@@ -9,6 +9,7 @@ local readbacks neither install restrictions nor authorize a launch.
 
 from contextlib import ExitStack
 import ctypes
+import errno
 from hashlib import sha256
 import json
 import os
@@ -295,20 +296,28 @@ def _require_supported_lsms(names):
     )
 
 
-def _kernel_attr(directory, name, limit):
+def _kernel_attr(directory, name, limit, *, read_errno=None):
     with os.fdopen(linux._openat2(directory, name, _KERNEL_READ), "rb") as stream:
         _require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
-        value = stream.read(limit + 1)
+        try:
+            value = stream.read(limit + 1)
+        except OSError as error:
+            if read_errno is None or error.errno != read_errno:
+                raise
+            return None
     _require(len(value) <= limit)
     return value
 
 
 def _lsm_task(task, names):
     if "apparmor" in names:
-        # A missing or unreadable pending transition is not a clean result.
+        # The reviewed AppArmor getprocattr hook returns EINVAL *from read*
+        # when the exec label is unset. Opening the exact proc leaf must still
+        # succeed; missing files and other read errors are refusals.
         _require(
             _kernel_attr(task, b"attr/apparmor/current", 128) == b"unconfined\n"
-            and _kernel_attr(task, b"attr/apparmor/exec", 128) == b""
+            and _kernel_attr(task, b"attr/apparmor/exec", 128, read_errno=errno.EINVAL)
+            is None
         )
 
 
