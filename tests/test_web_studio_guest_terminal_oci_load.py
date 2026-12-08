@@ -8,10 +8,12 @@ import json
 import os
 import select
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -438,7 +440,7 @@ def _recv(fd, size):
     return data
 
 
-def _fork_parked(files, run):
+def _fork_parked(files, run, *, stop=True):
     command_r, command_w = os.pipe2(os.O_CLOEXEC)
     answer_r, answer_w = os.pipe2(os.O_CLOEXEC)
     pid = os.fork()
@@ -447,6 +449,8 @@ def _fork_parked(files, run):
         os.close(answer_r)
         try:
             os.write(answer_w, b"P")
+            if stop:
+                os.kill(os.getpid(), signal.SIGSTOP)
             run(command_r, answer_w)
             os._exit(0)
         except BaseException:
@@ -464,14 +468,30 @@ def _fork_parked(files, run):
                 cleanup.callback(os.close, fd)
             if not select.select([pidfd], [], [], 1)[0]:
                 try:
-                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                    signal.pidfd_send_signal(pidfd, signal.SIGCONT)
                 except ProcessLookupError:
                     pass
+                if not select.select([pidfd], [], [], 1)[0]:
+                    try:
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
             _, status = os.waitpid(pid, 0)
             assert status == 0
 
     files.callback(reap)
     assert _recv(answer_r, 1) == b"P"
+    if stop:
+        deadline = monotonic() + 3
+        flags = os.WSTOPPED | os.WNOHANG | os.WNOWAIT
+        while not (witness := os.waitid(os.P_PIDFD, pidfd, flags)):
+            assert monotonic() < deadline
+            select.select([], [], [], 0.01)
+        assert (witness.si_pid, witness.si_code, witness.si_status) == (
+            pid,
+            os.CLD_STOPPED,
+            signal.SIGSTOP,
+        )
     return pid, pidfd, command_w, answer_r
 
 
@@ -479,18 +499,42 @@ def _probe_selection(mode):
     libc = ctypes.CDLL(None, use_errno=True)
     assertions = unittest.TestCase()
     with ExitStack() as files:
+        # Some test containers shadow /proc/sys. Keep the transport's boot
+        # comparison active against a fixed synthetic accessor, without
+        # relaxing the production procfs read or the wire comparison.
+        files.enter_context(patch.object(loader, "_boot", return_value=b"B" * 16))
         proc = _open_dir(files, "/proc")
         issuer = loader._self_task(files, proc)
         baseline = _current_filters(issuer)
         speculation = loader._status_speculation(loader._status(issuer))
-        if mode not in ("stale", "revoked"):
+        if mode not in ("stale", "revoked", "not-stopped"):
             caps = oci._status_fields(loader._status(issuer), oci._CAP_FIELDS)
             if int(caps[b"CapBnd"], 16) and not int(caps[b"CapEff"], 16) & (1 << 8):
                 return "unsupported"
         selection = loader._ParkedChildSelection(files, proc, issuer, os.getpid(), 1)
+        scope = object.__new__(loader._OriginalRuntimeScope)
+        scope._selection, scope._issuer = selection, issuer
+        scope._proc, scope._measured = proc, _MEASURED
+        scope._program, scope._live, scope._deadline = _PROGRAM, True, monotonic() + 12
+        scope._speculation_before = scope._speculation_after = speculation
+        scope._install_flags = 4
+        scope._check_runtime = lambda task, deadline: loader._budget(deadline)
+        scope._read_program = lambda: _PROGRAM
+        cutoff = monotonic() + 8
+
+        def child_exchange(task, pid, start):
+            selection.exchange_installation(
+                task,
+                pid,
+                start,
+                speculation_after=speculation,
+                deadline=monotonic() + 5,
+            )
 
         def child(command, answer):
             operation = _recv(command, 1)
+            if operation == b"Q":
+                return
             with assertions.assertRaises(PermissionError):
                 os.pwrite(selection._record, b"f", 0)
             with assertions.assertRaises(PermissionError):
@@ -503,12 +547,29 @@ def _probe_selection(mode):
                         selection.spend(task)
                     os.write(answer, b"R")
                     return
+                if mode == "acknowledge":
+                    assert _drop_caps(libc, task)
+                    install = loader._load_one
+                    with patch.object(
+                        loader,
+                        "_load_one",
+                        side_effect=lambda program, proc, _, **options: install(
+                            program, proc, baseline, **options
+                        ),
+                    ):
+                        assert scope.install(deadline=monotonic() + 5) is None
+                        with assertions.assertRaises(_ERROR):
+                            scope.install(deadline=monotonic() + 5)
+                    assert selection._child_wire.fileno() == -1
+                    os.write(answer, b"A")
+                    assert _recv(command, 1) == b"X"
+                    return
                 pid, start = selection.spend(task)
                 with assertions.assertRaises(_ERROR):
                     selection.spend(task)
                 assert _drop_caps(libc, task)
                 loader._establish_child_cut(task)
-                if operation == b"I":
+                if mode != "no-install":
                     loader._load_one(
                         _PROGRAM,
                         proc,
@@ -517,58 +578,159 @@ def _probe_selection(mode):
                         speculation_before=speculation,
                         speculation_after=speculation,
                     )
-                ack = selection.acknowledge(
-                    task, pid, start, speculation_after=speculation
-                )
-                os.write(
-                    answer,
-                    struct.pack(">QQ16s", ack.pid, ack.start_ticks, ack.scope_nonce),
-                )
+                if mode in (
+                    "wrong-boot",
+                    "wrong-stamp",
+                    "wrong-phase",
+                    "wrong-slot",
+                    "duplicate",
+                    "rights",
+                ):
+                    wire = selection._child_wire
+                    phase = (
+                        loader._CONFIRMED
+                        if mode == "wrong-phase"
+                        else loader._INSTALLED
+                    )
+                    frame = selection._frame(
+                        phase, pid, start + (mode == "wrong-stamp")
+                    )
+                    if mode in ("wrong-boot", "wrong-slot"):
+                        offset = 4 if mode == "wrong-boot" else 20
+                        frame = (
+                            frame[:offset]
+                            + bytes([frame[offset] ^ 1])
+                            + frame[offset + 1 :]
+                        )
+                    if mode == "duplicate":
+                        assert wire.send(frame) == len(frame)
+                    if mode == "rights":
+                        rights = (
+                            socket.SOL_SOCKET,
+                            socket.SCM_RIGHTS,
+                            struct.pack("=i", answer),
+                        )
+                        assert wire.sendmsg([frame], [rights]) == len(frame)
+                        wire.shutdown(socket.SHUT_WR)
+                    else:
+                        loader._send_install_frame(
+                            wire, frame, selection._issuer_pidfd, monotonic() + 5
+                        )
+                    assert select.select([wire], [], [], 5)[0]
+                    assert wire.recv(1) == b""
+                    os.write(answer, b"R")
+                else:
+                    with assertions.assertRaises(_ERROR):
+                        child_exchange(task, pid, start)
+                    with assertions.assertRaises(_ERROR):
+                        child_exchange(task, pid, start)
+                    os.write(answer, b"R")
                 assert _recv(command, 1) == b"X"
 
-        pid, pidfd, command, answer = _fork_parked(files, child)
+        pid, pidfd, command, answer = _fork_parked(
+            files, child, stop=mode != "not-stopped"
+        )
         start = loader._task_start(loader._task_at(files, proc, pid), pid)
-        if mode == "stale":
+        if mode in ("stale", "not-stopped"):
             with assertions.assertRaises(_ERROR):
-                selection.select(pidfd, start + 1, baseline)
+                selection.select(
+                    pidfd, start + (mode == "stale"), baseline, deadline=cutoff
+                )
             with assertions.assertRaises(_ERROR):
-                selection.select(pidfd, start, baseline)
+                selection.select(pidfd, start, baseline, deadline=cutoff)
             os.write(command, b"R")
+            if mode == "stale":
+                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
             assert _recv(answer, 1) == b"R"
             return "refused"
-        selection.select(pidfd, start, baseline)
+        if mode == "wrong-peer":
+
+            def impostor(command, answer):
+                assert _recv(command, 1) == b"I"
+                selection._issuer_wire.close()
+                loader._send_install_frame(
+                    selection._child_wire,
+                    selection._frame(loader._INSTALLED, pid, start),
+                    selection._issuer_pidfd,
+                    cutoff,
+                )
+                os.write(answer, b"S")
+                assert _recv(command, 1) == b"X"
+
+            _, wrong_fd, wrong_command, wrong_answer = _fork_parked(files, impostor)
+            selection.select(pidfd, start, baseline, deadline=cutoff)
+            os.write(wrong_command, b"I")
+            signal.pidfd_send_signal(wrong_fd, signal.SIGCONT)
+            assert _recv(wrong_answer, 1) == b"S"
+            with (
+                assertions.assertRaises(_ERROR),
+                patch.object(oci, "verify_parked_status") as readback,
+            ):
+                scope.confirm_installation(deadline=cutoff)
+            readback.assert_not_called()
+            os.write(wrong_command, b"X")
+            os.write(command, b"Q")
+            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+            return "refused"
         other_pid, other_pidfd, other_command, other_answer = _fork_parked(files, child)
+        selection.select(pidfd, start, baseline, deadline=cutoff)
         other_start = loader._task_start(
             loader._task_at(files, proc, other_pid), other_pid
         )
         with assertions.assertRaises(_ERROR):
-            selection.select(other_pidfd, other_start, baseline)
+            selection.select(other_pidfd, other_start, baseline, deadline=cutoff)
         os.write(other_command, b"R")
+        signal.pidfd_send_signal(other_pidfd, signal.SIGCONT)
         assert _recv(other_answer, 1) == b"R"
         if mode == "revoked":
             selection.revoke()
             os.write(command, b"R")
+            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
             assert _recv(answer, 1) == b"R"
             return "refused"
-        os.write(command, b"N" if mode == "no-install" else b"I")
-        ack = loader.ParkedOCIInstallAck(*struct.unpack(">QQ16s", _recv(answer, 32)))
-        confirm_options = {
-            "inherited_filters": baseline,
-            "active_lsms": ("capability",),
-            "speculation_after": (speculation[0], -1)
-            if mode == "wrong-speculation"
-            else speculation,
-        }
-        if mode == "acknowledge":
-            selection.confirm(ack, **confirm_options)
-        else:
-            candidate = None if mode == "missing-ack" else ack
-            if mode == "wrong-ack":
-                candidate = replace(ack, scope_nonce=bytes(16))
+        if mode == "timeout":
+            scope._deadline = monotonic() + 0.15
             with assertions.assertRaises(_ERROR):
-                selection.confirm(candidate, **confirm_options)
+                scope.confirm_installation(deadline=cutoff)
+            assert monotonic() < cutoff - 1
+            os.write(command, b"Q")
+            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+            return "refused"
+        if mode == "wrong-reply":
+            os.write(command, b"I")
+            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+            watch, task, _, _, stamp = selection._selected
+            sender = selection._sender(task, pid, start, pid, watch, stamp)
+            frame = selection._frame(loader._INSTALLED, pid, start)
+            loader._receive_install_frame(
+                selection._issuer_wire, frame, watch, stamp, sender, cutoff
+            )
+            # Even an exact issuer may not replay the child's phase as a reply.
+            loader._send_install_frame(selection._issuer_wire, frame, watch, cutoff)
+            assert _recv(answer, 1) == b"R"
+            os.write(command, b"X")
+            return "refused"
+        # The synthetic worker can start with a container-imposed filter;
+        # only adjust the count oracle, never the production scope's floor.
+        verify = oci.verify_parked_status
+        scope._speculation_after = (
+            (speculation[0], -1) if mode == "wrong-speculation" else speculation
+        )
+        os.write(command, b"I")
+        signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+        with patch.object(
+            oci,
+            "verify_parked_status",
+            side_effect=lambda status, **_: verify(status, inherited_filters=baseline),
+        ):
+            if mode == "acknowledge":
+                assert scope.confirm_installation(deadline=monotonic() + 5) is None
+            else:
+                with assertions.assertRaises(_ERROR):
+                    scope.confirm_installation(deadline=monotonic() + 5)
         with assertions.assertRaises(_ERROR):
-            selection.confirm(ack, **confirm_options)
+            scope.confirm_installation(deadline=monotonic() + 5)
+        assert _recv(answer, 1) == (b"A" if mode == "acknowledge" else b"R")
         os.write(command, b"X")
         return "confirmed" if mode == "acknowledge" else "refused"
 
@@ -617,12 +779,24 @@ class ContainedOCIProcessTests(unittest.TestCase):
         self.assertEqual(self._probe("selection", "acknowledge"), "confirmed")
 
     def test_issuer_requires_correlated_ack_and_independent_filter_readback(self):
-        for mode in ("missing-ack", "wrong-ack", "no-install", "wrong-speculation"):
+        for mode in (
+            "wrong-boot",
+            "wrong-stamp",
+            "wrong-phase",
+            "wrong-slot",
+            "duplicate",
+            "rights",
+            "wrong-peer",
+            "wrong-reply",
+            "timeout",
+            "no-install",
+            "wrong-speculation",
+        ):
             with self.subTest(mode=mode):
                 self.assertEqual(self._probe("selection", mode), "refused")
 
     def test_stale_generation_and_revocation_refuse_selection(self):
-        for mode in ("stale", "revoked"):
+        for mode in ("stale", "revoked", "not-stopped"):
             with self.subTest(mode=mode):
                 self.assertEqual(self._probe("selection", mode), "refused")
 

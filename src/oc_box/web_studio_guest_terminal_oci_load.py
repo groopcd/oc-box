@@ -17,9 +17,11 @@ import os
 from pathlib import PurePosixPath
 import re
 import select
+import signal
+import socket
 import stat
 from struct import Struct
-from threading import Lock
+from threading import Lock, current_thread
 from time import monotonic
 
 if __package__:
@@ -37,6 +39,14 @@ _SYSFS = 0x62656572
 _ELF_NOTE = Struct("<III")
 _SUPPORTED_LSMS = frozenset(("capability", "lockdown", "yama", "apparmor"))
 _CHILD_RECORD = Struct(">QQ")
+_INSTALL_FRAME = Struct(">4s16s16sQQQQ")
+_INSTALLED = b"OCI1"
+_CONFIRMED = b"OCI2"
+_CREDENTIALS = Struct("=iII")
+_DESCRIPTOR = Struct("=i")
+_SO_PASSPIDFD = getattr(socket, "SO_PASSPIDFD", 76)
+_SCM_PIDFD = getattr(socket, "SCM_PIDFD", 4)
+_PIDFS = 0x50494446
 _PUBLISHED = b"\x01"
 _WITHDRAWN = b"\x02"
 _MFD_NOEXEC_SEAL = 0x0008
@@ -142,15 +152,6 @@ class MeasuredCrunRuntime:
     active_lsms: tuple
     privileged: bool
     runtime_overrides: tuple
-
-
-@dataclass(frozen=True, slots=True)
-class ParkedOCIInstallAck:
-    """Correlation fields from the selected child, not authentication by themselves."""
-
-    pid: int
-    start_ticks: int
-    scope_nonce: bytes
 
 
 def _valid_number(value):
@@ -506,8 +507,86 @@ def _load_one(
         _require(_self_speculation(libc, status) == speculation_after)
 
 
+def _pidfd_stamp(fd):
+    # Older anon-inode pidfds cannot be compared across independently
+    # obtained descriptors. Require a real pidfs inode with no PID fallback.
+    _require(fd >= 3 and not os.get_inheritable(fd) and _fs_type(fd) == _PIDFS)
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+def _live_pidfd(fd):
+    watch = select.poll()
+    watch.register(fd, select.POLLIN)
+    _require(not watch.poll(0))
+
+
+def _send_install_frame(endpoint, frame, watch, deadline):
+    _budget(deadline)
+    _live_pidfd(watch)
+    _require(
+        endpoint.send(frame, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) == len(frame)
+    )
+    endpoint.shutdown(socket.SHUT_WR)
+    _budget(deadline)
+
+
+def _receive_install_frame(endpoint, frame, watch, stamp, sender, deadline):
+    """Read exactly one authenticated packet and clean EOF for this direction."""
+    _require(_pidfd_stamp(watch) == stamp)
+    poller = select.poll()
+    poller.register(endpoint, select.POLLIN)
+    poller.register(watch, select.POLLIN)
+    for expected in (frame, b""):
+        _budget(deadline)
+        ready = dict(poller.poll(max(1, int((deadline - monotonic()) * 1000))))
+        _budget(deadline)
+        events = ready.get(endpoint.fileno(), 0)
+        _require(
+            watch not in ready
+            and events & select.POLLIN
+            and not events & ~(select.POLLIN | select.POLLHUP)
+        )
+        with ExitStack() as received:
+            body, controls, flags, _ = endpoint.recvmsg(
+                _INSTALL_FRAME.size + 1,
+                socket.CMSG_SPACE(_CREDENTIALS.size)
+                + 2 * socket.CMSG_SPACE(_DESCRIPTOR.size),
+                socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+            )
+            credentials, pidfds = [], []
+            unexpected = False
+            for level, kind, data in controls:
+                if level == socket.SOL_SOCKET and kind in (
+                    _SCM_PIDFD,
+                    socket.SCM_RIGHTS,
+                ):
+                    size = _DESCRIPTOR.size
+                    whole = len(data) // size * size
+                    for (fd,) in _DESCRIPTOR.iter_unpack(data[:whole]):
+                        received.callback(os.close, fd)
+                        if kind == _SCM_PIDFD:
+                            pidfds.append(fd)
+                    unexpected |= whole != len(data) or kind == socket.SCM_RIGHTS
+                elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                    credentials.append(data)
+                else:
+                    unexpected = True
+            _require(
+                body == expected
+                and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                and not unexpected
+                and credentials == ([sender] if expected else [])
+                and len(pidfds) == bool(expected)
+                and (not expected or _pidfd_stamp(pidfds[0]) == stamp)
+            )
+        _live_pidfd(watch)
+    _require(_pidfd_stamp(watch) == stamp)
+    _budget(deadline)
+
+
 class _ParkedChildSelection:
-    """An issuer-only write mapping, and one kernel-bound child reader."""
+    """An issuer-only selection and one kernel-authenticated install exchange."""
 
     def __init__(self, stack, proc, issuer, issuer_pid, original_pid):
         self._stack, self._proc, self._issuer = stack, proc, issuer
@@ -516,8 +595,29 @@ class _ParkedChildSelection:
         self._selection_attempted = False
         self._confirm_attempted = False
         self._spent = False
+        self._exchange_attempted = False
         self._spend_lock = Lock()
         self._nonce = os.urandom(16)
+        self._boot_id = _boot(proc)
+        self._issuer_start = _task_start(issuer, issuer_pid)
+        _require(
+            oci._status_fields(_status(issuer), (b"NSpid",)).get(b"NSpid")
+            == str(issuer_pid).encode("ascii")
+        )
+        self._issuer_thread = current_thread()
+        self._issuer_user = os.stat("ns/user", dir_fd=issuer)
+        self._issuer_pidfd = linux._keep(stack, os.pidfd_open(issuer_pid))
+        self._issuer_stamp = _pidfd_stamp(self._issuer_pidfd)
+        _require(_pidfd_pid(issuer, self._issuer_pidfd) == issuer_pid)
+        self._issuer_wire, self._child_wire = socket.socketpair(
+            socket.AF_UNIX,
+            socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC | socket.SOCK_NONBLOCK,
+        )
+        for endpoint in (self._issuer_wire, self._child_wire):
+            stack.enter_context(endpoint)
+        for endpoint in (self._issuer_wire, self._child_wire):
+            endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            endpoint.setsockopt(socket.SOL_SOCKET, _SO_PASSPIDFD, 1)
         self._record = linux._keep(
             stack,
             os.memfd_create("studio-oci-child", os.MFD_CLOEXEC | _MFD_NOEXEC_SEAL),
@@ -562,6 +662,36 @@ class _ParkedChildSelection:
     def is_issuer(self):
         return os.readlink("self", dir_fd=self._proc) == str(self._issuer_pid)
 
+    def _sender(self, task, pid, start, visible_pid, watch, stamp):
+        _require(
+            _boot(self._proc) == self._boot_id
+            and _task_start(task, pid) == start
+            and _pidfd_stamp(watch) == stamp
+        )
+        _live_pidfd(watch)
+        status = oci._status_fields(_status(task), (b"Uid", b"Gid"))
+        ids = []
+        for field in (b"Uid", b"Gid"):
+            raw = status.get(field, b"").split()
+            _require(
+                len(raw) == 4
+                and all(re.fullmatch(rb"[0-9]{1,10}", value) for value in raw)
+                and int(raw[0]) < 2**32
+            )
+            ids.append(int(raw[0]))
+        return _CREDENTIALS.pack(visible_pid, *ids)
+
+    def _frame(self, phase, pid, start):
+        return _INSTALL_FRAME.pack(
+            phase,
+            self._boot_id,
+            self._nonce,
+            self._issuer_pid,
+            self._issuer_start,
+            pid,
+            start,
+        )
+
     def _check_task(self, task, pid, start):
         identifier = str(pid).encode("ascii")
         _require(
@@ -585,18 +715,44 @@ class _ParkedChildSelection:
         )
         self._check_task(task, pid, start)
 
-    def select(self, pidfd, start, inherited_filters):
-        _require(self.is_issuer() and not self._selection_attempted)
-        _require_single_thread(_status(self._issuer))
+    def _same_user_namespace(self, task):
+        _require(os.path.samestat(os.stat("ns/user", dir_fd=task), self._issuer_user))
+
+    def select(self, pidfd, start, inherited_filters, *, deadline):
+        _require(
+            self.is_issuer()
+            and current_thread() is self._issuer_thread
+            and not self._selection_attempted
+        )
         self._selection_attempted = True
+        self._child_wire.close()
+        _budget(deadline)
+        _require(os.pread(self._record, 1, _CHILD_RECORD.size) == b"\0")
+        _require_single_thread(_status(self._issuer))
         _require(_valid_number(start))
         child_fd = _borrow(self._stack, pidfd)
+        stamp = _pidfd_stamp(child_fd)
         pid = _pidfd_pid(self._issuer, child_fd)
         _require(pid > 1 and pid not in (self._issuer_pid, self._original_pid))
         task = _task_at(self._stack, self._proc, pid)
         self._check_direct(child_fd, task, pid, start)
+        stopped = os.waitid(os.P_PIDFD, child_fd, os.WSTOPPED | os.WNOHANG | os.WNOWAIT)
+        _require(
+            stopped is not None
+            and (stopped.si_pid, stopped.si_code, stopped.si_status)
+            == (pid, os.CLD_STOPPED, signal.SIGSTOP)
+        )
         _check_chain(_status(task), inherited_filters)
-        self._selected = (child_fd, task, pid, start)
+        self._same_user_namespace(self._issuer)
+        self._same_user_namespace(task)
+        self._sender(task, pid, start, pid, child_fd, stamp)
+        self._check_direct(child_fd, task, pid, start)
+        _require(
+            os.waitid(os.P_PIDFD, child_fd, os.WSTOPPED | os.WNOHANG | os.WNOWAIT)
+            == stopped
+        )
+        _budget(deadline)
+        self._selected = (child_fd, task, pid, start, stamp)
         # A single issuer publishes once. On the supported x86-64 ABI the
         # payload stores precede the single-byte ready store. Readers check
         # that byte first and never poll or read a partially published record.
@@ -606,11 +762,13 @@ class _ParkedChildSelection:
         ctypes.memmove(self._address + _CHILD_RECORD.size, _PUBLISHED, 1)
 
     def spend(self, task):
-        _require(not self.is_issuer() and self._published())
+        _require(not self.is_issuer())
+        _require(_boot(self._proc) == self._boot_id and self._published())
         record = os.pread(self._record, _CHILD_RECORD.size, 0)
         _require(len(record) == _CHILD_RECORD.size)
         pid, start = _CHILD_RECORD.unpack(record)
         self._check_task(task, pid, start)
+        self._same_user_namespace(task)
         # A child created with a shared VM, or one for which DONTFORK cannot
         # be positively observed, cannot consume the issuer's selection.
         libc = ctypes.CDLL(None, use_errno=True)
@@ -626,46 +784,97 @@ class _ParkedChildSelection:
         with self._spend_lock:
             _require(not self._spent and self._published())
             self._spent = True
+        self._issuer_wire.close()
         return pid, start
 
     def _published(self):
         return os.pread(self._record, 1, _CHILD_RECORD.size) == _PUBLISHED
 
-    def acknowledge(self, task, pid, start, *, speculation_after):
-        _require(not self.is_issuer() and self._spent and self._published())
+    def exchange_installation(self, task, pid, start, *, speculation_after, deadline):
+        """Return to the exact child only after the issuer's authenticated reply."""
+        _require(not self.is_issuer() and self._spent and not self._exchange_attempted)
+        self._exchange_attempted = True
+        _require(self._published())
         self._check_task(task, pid, start)
+        self._same_user_namespace(task)
         libc = ctypes.CDLL(None, use_errno=True)
         _check_child_cut(libc)
+        status = _status(task)
+        _require(_self_speculation(libc, status) == speculation_after)
+        # The retained procfs is in the issuer's active PID namespace. Its
+        # NSpid hierarchy tells whether the issuer is visible to this receiver.
+        hierarchy = oci._status_fields(status, (b"NSpid",)).get(b"NSpid", b"").split()
+        _require(
+            hierarchy
+            and hierarchy[0] == str(pid).encode("ascii")
+            and hierarchy[-1] == str(os.getpid()).encode("ascii")
+            and all(re.fullmatch(rb"[1-9][0-9]{0,9}", item) for item in hierarchy)
+        )
+        visible = self._issuer_pid if len(hierarchy) == 1 else 0
+        peer = self._issuer, self._issuer_pid, self._issuer_start, visible
+        watch, stamp = self._issuer_pidfd, self._issuer_stamp
+        sender = self._sender(*peer, watch, stamp)
+        _send_install_frame(
+            self._child_wire, self._frame(_INSTALLED, pid, start), watch, deadline
+        )
+        _receive_install_frame(
+            self._child_wire,
+            self._frame(_CONFIRMED, pid, start),
+            watch,
+            stamp,
+            sender,
+            deadline,
+        )
+        _require(self._sender(*peer, watch, stamp) == sender and self._published())
+        self._check_task(task, pid, start)
+        self._same_user_namespace(task)
+        _check_child_cut(libc)
         _require(_self_speculation(libc, _status(task)) == speculation_after)
-        return ParkedOCIInstallAck(pid, start, self._nonce)
 
-    def confirm(self, ack, *, inherited_filters, active_lsms, speculation_after):
+    def confirm(
+        self, *, inherited_filters, active_lsms, speculation_after, recheck, deadline
+    ):
         _require(
             self.is_issuer()
+            and current_thread() is self._issuer_thread
             and not self._confirm_attempted
             and self._selected is not None
         )
-        _require_single_thread(_status(self._issuer))
         self._confirm_attempted = True
-        pidfd, task, pid, start = self._selected
-        _require(
-            type(ack) is ParkedOCIInstallAck
-            and _valid_number(ack.pid)
-            and _valid_number(ack.start_ticks)
-            and type(ack.scope_nonce) is bytes
-            and ack == ParkedOCIInstallAck(pid, start, self._nonce)
-            and self._published()
+        _require_single_thread(_status(self._issuer))
+        self._same_user_namespace(self._issuer)
+        _require(self._published())
+        pidfd, task, pid, start, stamp = self._selected
+        self._check_direct(pidfd, task, pid, start)
+        sender = self._sender(task, pid, start, pid, pidfd, stamp)
+        _receive_install_frame(
+            self._issuer_wire,
+            self._frame(_INSTALLED, pid, start),
+            pidfd,
+            stamp,
+            sender,
+            deadline,
         )
+        recheck(deadline)
         self._check_direct(pidfd, task, pid, start)
         status = _status(task)
         oci.verify_parked_status(status, inherited_filters=inherited_filters)
         _require(_status_speculation(status) == speculation_after)
         _lsm_task(task, active_lsms)
         self._check_direct(pidfd, task, pid, start)
+        _require(
+            self._published()
+            and self._sender(task, pid, start, pid, pidfd, stamp) == sender
+        )
+        _send_install_frame(
+            self._issuer_wire, self._frame(_CONFIRMED, pid, start), pidfd, deadline
+        )
 
     def revoke(self):
         if self.is_issuer():
             ctypes.memmove(self._address + _CHILD_RECORD.size, _WITHDRAWN, 1)
+            self._issuer_wire.close()
+        self._child_wire.close()
 
 
 class _OriginalRuntimeScope:
@@ -682,6 +891,7 @@ class _OriginalRuntimeScope:
         deadline,
     ):
         _budget(deadline)
+        self._deadline = deadline
         self._install_flags = _validate_measurement(measured)
         self._measured = measured
         self._proc = _borrow(stack, proc)
@@ -777,66 +987,92 @@ class _OriginalRuntimeScope:
         _budget(deadline)
 
     def select_child(self, pidfd, start_ticks, *, deadline):
-        """Publish one exact child after the issuer has verified its park."""
+        """Select the sole retained direct child while it is stopped by SIGSTOP."""
         try:
+            _budget(deadline)
+            deadline = min(self._deadline, deadline)
             _require(self._live and self._selection.is_issuer())
             self._check_runtime(self._issuer, deadline)
-            self._selection.select(pidfd, start_ticks, 0)
+            self._selection.select(pidfd, start_ticks, 0, deadline=deadline)
         except (OSError, ValueError, OverflowError, RecursionError):
             raise oci.TerminalOCIError() from None
 
     def install(self, *, deadline):
-        """Establish the child-local cut and acknowledge one selected install."""
+        """Install in the selected child and wait for issuer confirmation.
+
+        A normal return means only this OCI exchange finished. No endpoint,
+        acknowledgment object or authorization is returned to the future carrier.
+        """
         try:
+            _require(not self._selection.is_issuer())
+            _budget(deadline)
+            deadline = min(self._deadline, deadline)
             _budget(deadline)
             _require(self._live)
             with ExitStack() as stack:
                 task = _self_task(stack, self._proc)
                 pid, start = self._selection.spend(task)
-                _establish_child_cut(task)
-                self._check_runtime(task, deadline)
-                _require(self._read_program() == self._program)
-                self._check_runtime(task, deadline)
-                _load_one(
-                    self._program,
-                    self._proc,
-                    0,
-                    flags=self._install_flags,
-                    speculation_before=self._speculation_before,
-                    speculation_after=self._speculation_after,
-                )
-                self._check_runtime(task, deadline)
-                return self._selection.acknowledge(
-                    task, pid, start, speculation_after=self._speculation_after
-                )
+                try:
+                    _establish_child_cut(task)
+                    self._check_runtime(task, deadline)
+                    _require(self._read_program() == self._program)
+                    self._check_runtime(task, deadline)
+                    _load_one(
+                        self._program,
+                        self._proc,
+                        0,
+                        flags=self._install_flags,
+                        speculation_before=self._speculation_before,
+                        speculation_after=self._speculation_after,
+                    )
+                    self._check_runtime(task, deadline)
+                    self._selection.exchange_installation(
+                        task,
+                        pid,
+                        start,
+                        speculation_after=self._speculation_after,
+                        deadline=deadline,
+                    )
+                    self._check_runtime(task, deadline)
+                    _require(self._selection._published())
+                finally:
+                    self._selection._child_wire.close()
         except (OSError, ValueError, OverflowError, RecursionError):
             raise oci.TerminalOCIError() from None
 
-    def confirm_installation(self, ack, *, deadline):
-        """Check an authenticated ack and independently recheck the parked task.
+    def confirm_installation(self, *, deadline):
+        """Authenticate the post-install acknowledgment and reply if readback agrees.
 
-        The caller must receive the ack from the trusted selected child while
-        holding its independent exec gate closed. Linux only exposes exact
-        PR_GET_DUMPABLE to the child itself; the ack witnesses that local
-        readback, and the issuer checks the rest against the retained pidfd.
-        This does not confer exec authority or assert post-exec dumpability.
+        The issuer must hold its independent exec gate closed and keep the scope
+        live while the child receives the reply. A normal issuer return means
+        the reply was sent, with no claim of receipt or post-exec dumpability.
         """
+        _require(
+            self._selection.is_issuer()
+            and current_thread() is self._selection._issuer_thread
+        )
+
+        def recheck(until):
+            _require(self._read_program() == self._program)
+            self._check_runtime(self._issuer, until)
+
         try:
             _budget(deadline)
-            _require(self._live)
-            _require(self._selection.is_issuer())
-            self._check_runtime(self._issuer, deadline)
-            _require(self._read_program() == self._program)
+            deadline = min(self._deadline, deadline)
+            _budget(deadline)
+            _require(self._live and self._selection._issuer_wire.fileno() >= 3)
+            recheck(deadline)
             self._selection.confirm(
-                ack,
                 inherited_filters=0,
                 active_lsms=self._measured.active_lsms,
                 speculation_after=self._speculation_after,
+                recheck=recheck,
+                deadline=deadline,
             )
-            self._check_runtime(self._issuer, deadline)
-            _budget(deadline)
         except (OSError, ValueError, OverflowError, RecursionError):
             raise oci.TerminalOCIError() from None
+        finally:
+            self._selection._issuer_wire.close()
 
 
 @contextmanager
@@ -850,9 +1086,15 @@ def pin_original_oci(
     It measures the exact bundle generation and running native identities,
     and obtains installed bytes and successful flags via a trusted observation.
     The measured object does not establish that provenance itself. The
-    caller holds the parked direct child with its pidfd. The issuer selects
-    once after forking; the selected child installs before waiting for
-    independent issuer confirmation. Neither step grants native exec.
+    caller forks only the trusted child and retains both processes' descriptor
+    custody. The unnamed socket pair is created before that fork; neither end
+    may be passed to another process or exposed to a caller with the privilege
+    to supply another task's SCM credentials. Both peers must share the issuer's
+    user namespace. The issuer selects while the retained direct child is
+    stopped, then the carrier may let that child run its trusted install code
+    while independently withholding native exec. The child calls ``install``
+    and waits while the issuer calls ``confirm_installation``. The issuer keeps
+    this scope live through child receipt. No step grants exec or attachment.
     """
     with ExitStack() as stack:
         try:
