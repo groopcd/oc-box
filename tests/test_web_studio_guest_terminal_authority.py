@@ -344,6 +344,80 @@ class TerminalAuthorityTests(unittest.TestCase):
                     monotonic() + 4,
                 )
 
+    def test_placed_clone_preserves_all_mounts_and_effective_proc_masks(self):
+        old = (
+            b"20 9 0:7 / / rw shared:7 - overlay overlay rw\n"
+            b"21 20 0:8 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+            b"22 21 0:8 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw\n"
+            b"23 20 0:9 / /dev rw,nosuid - tmpfs tmpfs rw\n"
+            b"24 23 0:10 / /dev/pts rw,nosuid,noexec - devpts devpts rw,ptmxmode=0666\n"
+            b"25 21 0:9 /null /proc/kcore rw,nosuid - tmpfs tmpfs rw\n"
+        )
+        new = (
+            b"30 8 0:7 / / rw - overlay overlay rw\n"
+            b"31 30 0:81 / /proc noexec,rw,nosuid,nodev - proc proc rw\n"
+            b"32 31 0:81 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw\n"
+            b"33 30 0:9 / /dev rw,nosuid - tmpfs tmpfs rw\n"
+            b"34 33 0:10 / /dev/pts rw,nosuid,noexec - devpts devpts ptmxmode=0666,rw\n"
+            b"35 31 0:9 /null /proc/kcore rw,nosuid - tmpfs tmpfs rw\n"
+        )
+        fds = {
+            b".": 20,
+            b"proc": 21,
+            b"proc/sys": 22,
+            b"dev": 23,
+            b"dev/pts": 24,
+            b"proc/kcore": 25,
+        }
+
+        def open_path(root, path, flags, *, cross):
+            self.assertTrue(cross)
+            self.assertEqual(flags, os.O_PATH)
+            return fds[path] + (10 if root == 2 else 0)
+
+        mounts = authority.linux._mounts
+        with (
+            patch.object(authority.linux, "_openat2", side_effect=open_path) as lookup,
+            patch.object(authority.linux, "_keep", side_effect=lambda _, fd: fd),
+            patch.object(authority.prepared, "_mount", side_effect=lambda fd: fd),
+            patch.object(
+                authority, "_same", side_effect=lambda a, b: b == a + 10
+            ) as same,
+        ):
+
+            def check(candidate):
+                authority._unchanged_mount_view(
+                    1, 2, mounts(old), mounts(candidate), monotonic() + 3
+                )
+
+            check(new)
+            self.assertEqual(same.call_count, 4)
+            for candidate in (
+                new + b"36 30 0:9 / /alias rw,nosuid - tmpfs tmpfs rw\n",
+                new.replace(b"35 31", b"35 30"),
+                new.replace(b"32 31", b"32 21"),
+                new.replace(b"/null /proc/kcore", b"/other /proc/kcore"),
+                new.replace(b"0:10 / /dev/pts", b"0:11 / /dev/pts"),
+                new.replace(b"ptmxmode=0666,rw", b"ptmxmode=0000,rw"),
+                new.replace(b"ro,nosuid,nodev,noexec", b"rw,nosuid,nodev,noexec"),
+                b"\n".join(
+                    row for row in new.split(b"\n") if b"/proc/kcore" not in row
+                ),
+            ):
+                with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                    check(candidate)
+            same.side_effect = lambda a, b: b == a + 10 and a != 25
+            with self.assertRaises(authority.TerminalAuthorityError):
+                check(new)
+            same.side_effect = lambda a, b: b == a + 10
+            lookup.side_effect = lambda root, path, flags, *, cross: (
+                31
+                if root == 2 and path == b"proc/sys"
+                else open_path(root, path, flags, cross=cross)
+            )
+            with self.assertRaises(authority.TerminalAuthorityError):
+                check(new)
+
     def test_procfs_readback_refuses_ancestor_aliases_and_unexpected_subtrees(self):
         root = b"8 3 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
         masked = b"9 8 0:4 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw\n"

@@ -323,6 +323,7 @@ class _EnginePlacement:
         if self._fit.guest_shares_engine:
             _require(not any(mask & (_ADMIN | _PTRACE) for mask in self._guest_caps))
         self._root = _open(resources, "root", _ROOT, init._directory)
+        self._original_mounts = _mount_table(init._directory)
         self._group_path = _group(init._directory)
         self._cgroup_root = os.dup(cgroup_root)
         resources.callback(os.close, self._cgroup_root)
@@ -371,7 +372,10 @@ class _EnginePlacement:
                         )
                     )
                 root = _open(resources, "root", _ROOT, init._directory)
-                _require(_same_mount(root, self._root))
+                _require(
+                    _same_mount(root, self._root)
+                    and _mount_table(init._directory) == self._original_mounts
+                )
                 _require(_group(init._directory) == self._group_path)
                 _require(
                     _same_mount(
@@ -622,6 +626,71 @@ def _guarded_mounts(originals, placed, mounts):
             )
 
 
+def _unchanged_mount_view(original_root, placed_root, original, placed, deadline):
+    """Check a strict clone plus private procfs, without admitting staged mounts."""
+    original_proc = _proc_mounts(original)
+    placed_proc = _proc_mounts(placed)
+    _require(b"/" in original and original.keys() == placed.keys())
+
+    def by_id(table):
+        result = {}
+        for path in table:
+            _budget(deadline)
+            mount, _, _ = linux._exact_mount(table, path)
+            result[mount] = path
+        return result
+
+    old_paths, new_paths = by_id(original), by_id(placed)
+    for path in original:
+        _budget(deadline)
+        old_id, old_parent, old_row = linux._exact_mount(original, path)
+        new_id, new_parent, new_row = linux._exact_mount(placed, path)
+        if path == b"/":
+            _require(old_parent not in old_paths and new_parent not in new_paths)
+        else:
+            _require(
+                old_parent in old_paths
+                and new_parent in new_paths
+                and old_paths[old_parent] == new_paths[new_parent]
+            )
+        before, after = old_row.split(b" "), new_row.split(b" ")
+        old_split, new_split = before.index(b"-", 6), after.index(b"-", 6)
+        old_fs, new_fs = before[old_split + 1 :], after[new_split + 1 :]
+        _require(
+            before[3] == after[3]
+            and frozenset(before[5].split(b",")) == frozenset(after[5].split(b","))
+            and old_fs[:2] == new_fs[:2]
+            and frozenset(old_fs[2].split(b",")) == frozenset(new_fs[2].split(b","))
+            and [
+                field
+                for field in before[6:old_split]
+                if not field.startswith((b"shared:", b"master:", b"propagate_from:"))
+            ]
+            == after[6:new_split]
+        )
+        if old_fs[0] == b"proc":
+            # The only changed backing here is the fresh PID-rooted procfs
+            # and its exact regenerated read-only subtree bindings.
+            _require(
+                (old_id == original_proc and new_id == placed_proc)
+                or (old_parent == original_proc and new_parent == placed_proc)
+            )
+        else:
+            _require(before[2] == after[2])
+        with ExitStack() as files:
+            old_fd, new_fd = (
+                linux._keep(
+                    files,
+                    linux._openat2(root, path[1:] or b".", os.O_PATH, cross=True),
+                )
+                for root in (original_root, placed_root)
+            )
+            _require(
+                (prepared._mount(old_fd), prepared._mount(new_fd)) == (old_id, new_id)
+                and (old_fs[0] == b"proc" or _same(old_fd, new_fd))
+            )
+
+
 class _SiblingPlacement:
     """Recheck one parked engine child before its native exec is granted."""
 
@@ -683,6 +752,7 @@ class _SiblingPlacement:
             )
         )
         original = _mount_table(engine._init._directory)
+        _require(original == engine._original_mounts)
         candidate = _mount_table(self._task)
         root = _open(resources, "root", _ROOT, self._task)
         old_proc = _private_proc(
@@ -699,6 +769,7 @@ class _SiblingPlacement:
         )
         _require(old_access == new_access)
         _guarded_mounts(originals, placed, candidate)
+        _unchanged_mount_view(engine._root, root, original, candidate, deadline)
         _require_cgroup_members(engine._cgroup, (engine._init._pid, self._pid))
         self._child_current()
         engine.check(deadline=deadline)
@@ -730,11 +801,11 @@ class _SiblingPlacement:
 
 @contextmanager
 def pin_sibling_placement(engine, pid, pidfd, cwd, home, *, deadline):
-    """Check the same parked sibling and original backing before native spawn.
+    """Check the same parked sibling and original backing before staging.
 
-    This does not spawn or signal anything. The caller must independently
-    hold the child and its exec grant, verify startup input sealing, effective
-    restrictions, namespace lifetime and the excluded creator endpoints.
+    This checks an unchanged mount clone with its own procfs, including the
+    original masks. It does not admit later protection mounts, spawn or
+    signal anything, verify startup inputs, or exclude competing creators.
     """
     with ExitStack() as resources:
         try:
