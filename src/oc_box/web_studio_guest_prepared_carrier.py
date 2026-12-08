@@ -800,9 +800,12 @@ class Custody(host.ResidentExecCustody):
                 == prepared_wire.terminal_ack(self._seal, frame)
             )
         checkpoint()
-        # A successful CREATE still needs the original guest's BIND/capture.
-        # Keep the fence even if the foreground is interrupted between stages.
-        self._terminal_uncertain = created is not None
+        # CREATE still needs BIND; a loan-backed BIND also needs publication.
+        # Keep the fence if the foreground is interrupted between stages.
+        self._terminal_uncertain = created is not None or (
+            kind is prepared_wire.TerminalBind
+            and self._pending_terminal_socket_client is not None
+        )
         return created
 
     def hold_terminal_socket_client(self, channel):
@@ -836,6 +839,7 @@ class Custody(host.ResidentExecCustody):
         else:
             from web_manager_resident_terminal import NativeTerminal
 
+        pending_channel = None
         try:
             _require(
                 self._on_owner_thread()
@@ -845,6 +849,7 @@ class Custody(host.ResidentExecCustody):
             )
             self._terminal_prepair(foreground, root)
             self._terminal_create_attempted = True
+            pending_channel = self._pending_terminal_socket_client
             options = {"deadline": deadline, "prepair_root": root}
             pin = _TerminalPin(foreground, root)
             self._terminal_exchange(
@@ -865,14 +870,27 @@ class Custody(host.ResidentExecCustody):
             )
             binding = self._first_terminal = _TerminalBinding(pin, exact)
             self._terminal_exchange(foreground, created, **options)
-            channel = self._pending_terminal_socket_client
-            if channel is not None:
-                channel.check_before_bind()
-                self._terminal_socket_client = channel
+            if pending_channel is not None:
+                _require(
+                    self._pending_terminal_socket_client is pending_channel
+                    and self._terminal_socket_client is None
+                )
+                pending_channel.check_before_bind()
+                self._terminal_socket_client = pending_channel
                 self._pending_terminal_socket_client = None
+                self._terminal_uncertain = False
+                pending_channel = None
             return binding
         except Exception:
             return None
+        finally:
+            if pending_channel is not None:
+                if type(self._first_terminal) is _TerminalBinding:
+                    self._terminal_uncertain = True
+                if self._terminal_socket_client is pending_channel:
+                    self._terminal_socket_client = None
+                self._pending_terminal_socket_client = None
+                pending_channel.close()
 
     def finish_first_terminal(self, binding, pending, *, deadline):
         """Return the exact worker-owned exit receipt after the guest accepts it."""

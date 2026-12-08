@@ -488,7 +488,10 @@ class TerminalWireTests(unittest.TestCase):
                     else:
                         original_exchange = custody._terminal_exchange
                         pending_channel = Mock()
-                        if case == "prepair-complete":
+                        if case in (
+                            "prepair-complete",
+                            "prepair-loan-publication-failed",
+                        ):
                             custody._pending_terminal_socket_client = pending_channel
 
                             def exchange(*args, **kwargs):
@@ -496,6 +499,16 @@ class TerminalWireTests(unittest.TestCase):
                                 return original_exchange(*args, **kwargs)
 
                             custody._terminal_exchange = exchange
+                            if case == "prepair-loan-publication-failed":
+
+                                def reject_publication():
+                                    self.assertTrue(custody._terminal_uncertain)
+                                    self.assertIsNone(custody._terminal_socket_client)
+                                    raise ValueError("synthetic quiet/unspent refusal")
+
+                                pending_channel.check_before_bind.side_effect = (
+                                    reject_publication
+                                )
                         binding = custody.prepare_first_terminal(
                             launch, _ROOT, deadline=deadline()
                         )
@@ -506,6 +519,31 @@ class TerminalWireTests(unittest.TestCase):
                             )
                             self.assertIsNone(custody._pending_terminal_socket_client)
                             pending_channel.check_before_bind.assert_called_once()
+                        if case == "prepair-loan-publication-failed":
+                            self.assertIsNone(binding)
+                            self.assertTrue(custody._terminal_uncertain)
+                            self.assertIs(
+                                type(custody._first_terminal), carrier._TerminalBinding
+                            )
+                            self.assertIsNone(custody._terminal_socket_client)
+                            self.assertIsNone(custody._pending_terminal_socket_client)
+                            pending_channel.check_before_bind.assert_called_once()
+                            pending_channel.close.assert_called_once()
+                            self.assertEqual(len(posts), 1)
+                            proof.capture.assert_called_once()
+                            self.assertIsNone(
+                                custody.prepare_first_terminal(
+                                    launch, _ROOT, deadline=deadline()
+                                )
+                            )
+                            self.assertIsNone(
+                                custody.finish_first_terminal(
+                                    custody._first_terminal, None, deadline=deadline()
+                                )
+                            )
+                            proof.observe_normal_exit.assert_not_called()
+                            self.assertTrue(worker.is_alive())
+                            return
                     self.assertIsNone(
                         custody.prepare_first_terminal(
                             launch, _ROOT, deadline=deadline()
@@ -707,6 +745,7 @@ class TerminalWireTests(unittest.TestCase):
         for case in (
             "prepair-unqualified",
             "prepair-complete",
+            "prepair-loan-publication-failed",
             "prepair-undrained",
             "prepair-loan-fence-failed",
             "prepair-replay",
