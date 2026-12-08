@@ -621,15 +621,22 @@ class _ForegroundLaunch:
                 self.browser = coordinator.drain_review()
             except (KeyboardInterrupt, Exception):
                 uncertain = True
+        custody = getattr(self.owner, "custody", None)
         if (
             first
-            and type(self._terminal_binding) is _TerminalBinding
             and self._terminal_broker is None
+            and (
+                type(self._terminal_binding) is _TerminalBinding
+                or (
+                    type(custody) is Custody
+                    and custody._pending_terminal_socket_client is not None
+                )
+            )
         ):
             # No Terminal attachment could supply the original exit receipt.
             # Close this loan without authorizing native retirement.
             try:
-                if not self.owner.custody.abort_first_terminal(self):
+                if not custody.abort_first_terminal(self):
                     uncertain = True
             except (KeyboardInterrupt, Exception):
                 uncertain = True

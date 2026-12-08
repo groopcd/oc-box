@@ -338,6 +338,33 @@ class ForegroundSettingsTests(unittest.TestCase):
                 self.assertIsNone(launch._workspace_terminal_stop_pending())
                 self.assertEqual(reserve.call_count, int(phase == "reservation"))
 
+    def test_lost_foreground_terminal_closes_the_unpublished_loan(self):
+        resident = object.__new__(foreground.HeldResidentOwner)
+        custody = object.__new__(Custody)
+        object.__setattr__(resident, "custody", custody)
+        custody._first_terminal = custody._terminal_socket_client = None
+        custody._terminal_uncertain = False
+        channel = custody._pending_terminal_socket_client = Mock()
+        launch = foreground._ForegroundLaunch(
+            resident,
+            SimpleNamespace(workspace_id="a" * 32),
+            frozenset({foreground.Capability.SESSIONS}),
+            settings=True,
+            send_only_chat=True,
+            workspace_only=True,
+        )
+        with (
+            patch.object(foreground, "_terminal", side_effect=foreground.LaunchError),
+            patch.object(foreground.owners, "_foreground", return_value=True),
+            patch.object(custody, "_on_owner_thread", return_value=True),
+        ):
+            self.assertIs(foreground._run_foreground(launch, "ses_fixture"), launch)
+        self.assertIs(launch.outcome, foreground.Outcome.REFUSED)
+        self.assertTrue(custody._terminal_uncertain)
+        self.assertIsNone(custody._pending_terminal_socket_client)
+        self.assertIsNone(launch._workspace_terminal_stop_pending())
+        channel.close.assert_called_once()
+
     def test_prepared_terminal_cannot_use_browser_only_shutdown(self):
         launch = foreground._ForegroundLaunch(None, None, frozenset())
         launch._terminal_binding = object()
