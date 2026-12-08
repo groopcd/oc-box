@@ -118,6 +118,41 @@ class StockTerminalPlacementTests(unittest.TestCase):
                         )
                         terminal._mode(alias, stat.S_ISSOCK, 0o600, os.geteuid())
 
+    def test_daemon_listener_must_own_the_pinned_live_path(self):
+        with (
+            TemporaryDirectory(prefix="studio-listener-", dir="/tmp") as scratch,
+            ExitStack() as held,
+        ):
+            path = Path(scratch) / "socket"
+            address = os.fsencode(path)
+            task = terminal.authority._open(held, f"/proc/{os.getpid()}", terminal._DIR)
+            original = held.enter_context(socket.socket(socket.AF_UNIX))
+            original.bind(address)
+            original_path = terminal.authority._open(held, path, terminal._PATH)
+            deadline = monotonic() + 5
+            with self.assertRaises(terminal.TerminalPlacementError):
+                terminal._daemon_listener(task, address, original_path, deadline)
+
+            original.listen()
+            identity = terminal._daemon_listener(task, address, original_path, deadline)
+            self.assertEqual(identity[0], os.fstat(original.fileno()).st_ino)
+            self.assertEqual(
+                terminal._daemon_listener(task, address, original_path, deadline),
+                identity,
+            )
+
+            # The old listener still advertises the same pathname in procfs.
+            # Its filesystem inode is no longer the one a caller resolves.
+            path.unlink()
+            replacement = held.enter_context(socket.socket(socket.AF_UNIX))
+            replacement.bind(address)
+            new_path = terminal.authority._open(held, path, terminal._PATH)
+            with self.assertRaises(terminal.TerminalPlacementError):
+                terminal._daemon_listener(task, address, new_path, deadline)
+            replacement.listen()
+            with self.assertRaises(terminal.TerminalPlacementError):
+                terminal._daemon_listener(task, address, new_path, deadline)
+
     def test_held_registration_and_socket_names_cannot_reselect_a_replacement(self):
         with (
             TemporaryDirectory(prefix="studio-placement-") as scratch,
@@ -141,7 +176,7 @@ class StockTerminalPlacementTests(unittest.TestCase):
             observer = object.__new__(terminal._TerminalPlacement)
             observer._pins, observer._home = held, _HOME
             observer._live = True
-            observer._daemon = observer._observed = None
+            observer._daemon = observer._observed = observer._listener = None
             observer._devices = (terminal.authority._open(held, tmp, terminal._DIR),)
             observer._local = SimpleNamespace(
                 _proc=terminal.authority._open(held, "/proc", terminal._DIR),
@@ -167,10 +202,13 @@ class StockTerminalPlacementTests(unittest.TestCase):
                 )
             )
             payload = {b"cmdline": argv, b"environ": b""}
-            with patch.object(
-                terminal.authority.linux,
-                "_proc_read",
-                side_effect=lambda fd, name, cap: payload[name],
+            with (
+                patch.object(
+                    terminal.authority.linux,
+                    "_proc_read",
+                    side_effect=lambda fd, name, cap: payload[name],
+                ),
+                patch.object(terminal, "_daemon_listener", return_value=(9, (10, 11))),
             ):
                 deadline = monotonic() + 5
                 self.assertIs(

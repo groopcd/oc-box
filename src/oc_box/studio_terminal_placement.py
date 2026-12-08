@@ -5,8 +5,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 import os
 import re
+import socket
 import stat
+import struct
 from threading import current_thread
+from time import monotonic
 
 if __package__:
     from . import studio_terminal_shell_view as shell_view
@@ -30,6 +33,18 @@ _RUN = re.compile(
 _RUNTIME_ROOT = b".local/state/opencode/pty"
 _PTMX = os.makedev(5, 2)
 _TMPFS = 0x01021994
+_MAX_DAEMON_FDS = 512
+_UNIX_TABLE_LIMIT = 64 * 1024
+_NETLINK_SOCK_DIAG = 4
+_SOCK_DIAG_BY_FAMILY = 20
+_NLM_F_REQUEST = 1
+_TCP_LISTEN = 10
+_UDIAG_SHOW_NAME_AND_VFS = 3
+_NETLINK_HEADER = struct.Struct("=IHHII")
+_UNIX_DIAG_REQUEST = struct.Struct("=BBHIIIII")
+_UNIX_DIAG_REPLY = struct.Struct("=BBBBIII")
+_NETLINK_ATTRIBUTE = struct.Struct("=HH")
+_UNIX_DIAG_VFS = struct.Struct("=II")
 
 
 class TerminalPlacementError(ValueError):
@@ -145,6 +160,148 @@ def _daemon_run(raw, home):
     return argv[5]
 
 
+def _listener_inode(task, path, deadline):
+    raw = authority.linux._proc_read(task, b"net/unix", _UNIX_TABLE_LIMIT)
+    lines = raw.splitlines()
+    _require(
+        bool(lines)
+        and lines[0].split()
+        == [
+            b"Num",
+            b"RefCount",
+            b"Protocol",
+            b"Flags",
+            b"Type",
+            b"St",
+            b"Inode",
+            b"Path",
+        ]
+    )
+    found = None
+    for line in lines[1:]:
+        authority._budget(deadline)
+        row = line.split(None, 7)
+        if (
+            len(row) == 8
+            and row[7] == path
+            and row[3:6] == [b"00010000", b"0001", b"01"]
+        ):
+            _require(found is None and re.fullmatch(rb"[1-9][0-9]{0,9}", row[6]))
+            found = int(row[6])
+    _require(found is not None and found < 2**32)
+    return found
+
+
+def _listener_file(fds, inode, deadline):
+    target = f"socket:[{inode}]"
+    found = None
+    with os.scandir(fds) as entries:
+        for count, entry in enumerate(entries, 1):
+            authority._budget(deadline)
+            _require(count <= _MAX_DAEMON_FDS)
+            try:
+                if os.readlink(entry.name, dir_fd=fds) != target:
+                    continue
+                info = os.stat(entry.name, dir_fd=fds)
+            except FileNotFoundError:
+                continue
+            _require(
+                found is None and stat.S_ISSOCK(info.st_mode) and info.st_ino == inode
+            )
+            found = entry.name
+    _require(found is not None)
+    return found
+
+
+def _listener_cookie(inode, path, endpoint, deadline):
+    """Read the kernel's exact listener and VFS binding without taking its FD."""
+    authority._budget(deadline)
+    info = os.fstat(endpoint)
+    major, minor = os.major(info.st_dev), os.minor(info.st_dev)
+    _require(info.st_ino < 2**32 and major < 2**12 and minor < 2**20)
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_SOCK_DIAG) as diag:
+        diag.bind((0, 0))
+        port, _ = diag.getsockname()
+        seq = 1  # A fresh socket and a single exact, non-dump query.
+        request = _UNIX_DIAG_REQUEST.pack(
+            socket.AF_UNIX,
+            0,
+            0,
+            0,
+            inode,
+            _UDIAG_SHOW_NAME_AND_VFS,
+            0xFFFFFFFF,
+            0xFFFFFFFF,
+        )
+        message = (
+            _NETLINK_HEADER.pack(
+                _NETLINK_HEADER.size + len(request),
+                _SOCK_DIAG_BY_FAMILY,
+                _NLM_F_REQUEST,
+                seq,
+                port,
+            )
+            + request
+        )
+        diag.settimeout(deadline - monotonic())
+        _require(diag.sendto(message, (0, 0)) == len(message))
+        diag.settimeout(deadline - monotonic())
+        response, ancillary, flags, sender = diag.recvmsg(512)
+    authority._budget(deadline)
+    offset = _NETLINK_HEADER.size + _UNIX_DIAG_REPLY.size
+    _require(
+        sender == (0, 0)
+        and not (ancillary or flags)
+        and len(response) >= offset
+        and _NETLINK_HEADER.unpack_from(response)
+        == (len(response), _SOCK_DIAG_BY_FAMILY, 0, seq, port)
+    )
+    family, kind, state, padding, selected, low, high = _UNIX_DIAG_REPLY.unpack_from(
+        response, _NETLINK_HEADER.size
+    )
+    _require(
+        (family, kind, state, padding, selected)
+        == (socket.AF_UNIX, socket.SOCK_STREAM, _TCP_LISTEN, 0, inode)
+    )
+    attributes = {}
+    while offset < len(response):
+        _require(len(response) - offset >= _NETLINK_ATTRIBUTE.size)
+        length, name = _NETLINK_ATTRIBUTE.unpack_from(response, offset)
+        next_offset = offset + ((length + 3) & ~3)
+        _require(
+            length >= _NETLINK_ATTRIBUTE.size
+            and next_offset <= len(response)
+            and name not in attributes
+        )
+        attributes[name] = response[offset + _NETLINK_ATTRIBUTE.size : offset + length]
+        offset = next_offset
+    _require(
+        attributes
+        == {
+            0: path + b"\0",  # UNIX_DIAG_NAME
+            1: _UNIX_DIAG_VFS.pack(info.st_ino, (major << 20) | minor),
+            6: b"\0",  # UNIX_DIAG_SHUTDOWN
+        }
+    )
+    return low, high
+
+
+def _daemon_listener(task, path, endpoint, deadline):
+    namespace = os.stat("ns/net", dir_fd=task)
+    _require(os.path.samestat(namespace, os.stat("/proc/self/ns/net")))
+    inode = _listener_inode(task, path, deadline)
+    with ExitStack() as pins:
+        fds = _path(pins, task, b"fd", flags=os.O_RDONLY | os.O_DIRECTORY)
+        file = _listener_file(fds, inode, deadline)
+        cookie = _listener_cookie(inode, path, endpoint, deadline)
+        _require(
+            _listener_file(fds, inode, deadline) == file
+            and _listener_inode(task, path, deadline) == inode
+            and os.path.samestat(namespace, os.stat("ns/net", dir_fd=task))
+        )
+    return inode, cookie
+
+
 class _TerminalPlacement:
     """One original sibling view; no path creation, device open, or socket dial."""
 
@@ -162,7 +319,7 @@ class _TerminalPlacement:
         self._devices = tuple(
             self._duplicate(pins, fd) for fd in (issuer.tmp, issuer.dev, issuer.devpts)
         )
-        self._daemon = self._observed = None
+        self._daemon = self._observed = self._listener = None
         self.check(deadline=deadline)
 
     @staticmethod
@@ -251,18 +408,23 @@ class _TerminalPlacement:
         registration = _path(pins, registry, b"service.json", flags=_PATH)
         info = _mode(registration, stat.S_ISREG, 0o600, uid)
         _require(info.st_nlink == 1 and 0 < info.st_size <= 4096)
-        sockets = _path(pins, self._devices[0], f"opencode-pty-{uid}".encode())
+        socket_dir = f"opencode-pty-{uid}".encode()
+        sockets = _path(pins, self._devices[0], socket_dir)
         _mode(sockets, stat.S_ISDIR, 0o700, uid)
-        endpoint = _path(pins, sockets, _socket_name(self._home, run), flags=_PATH)
+        name = _socket_name(self._home, run)
+        endpoint = _path(pins, sockets, name, flags=_PATH)
         _require(_mode(endpoint, stat.S_ISSOCK, 0o600, uid).st_nlink == 1)
-        return registry, registration, sockets, endpoint
+        listener = _daemon_listener(
+            task, b"/tmp/" + socket_dir + b"/" + name, endpoint, deadline
+        )
+        return (registry, registration, sockets, endpoint), listener
 
     def check_daemon(self, daemon, *, deadline):
-        """Check placement of registration and socket names, not peer identity.
+        """Check the exact daemon's listener and the registration's placement.
 
         Reading the authentication token or connecting to the pathname is
-        outside this verifier. The stock daemon protocol and the existing
-        native peer/process checks remain separate evidence.
+        outside this verifier. It observes the active listener and does not
+        authenticate the daemon protocol or establish creator exclusion.
         """
         try:
             _require(
@@ -272,20 +434,24 @@ class _TerminalPlacement:
             self.check(deadline=deadline)
             self._view.check_selected_daemon(daemon, deadline=deadline)
             with ExitStack() as pins:
-                observed = self._daemon_paths(pins, daemon, deadline)
+                observed, listener = self._daemon_paths(pins, daemon, deadline)
                 daemon.current()
                 self.check(deadline=deadline)
                 with ExitStack() as reread:
-                    current = self._daemon_paths(reread, daemon, deadline)
+                    current, current_listener = self._daemon_paths(
+                        reread, daemon, deadline
+                    )
                     _require(
-                        all(
+                        listener == current_listener
+                        and all(
                             authority._same_mount(a, b)
                             for a, b in zip(observed, current, strict=True)
                         )
                     )
                     if self._observed is not None:
                         _require(
-                            all(
+                            listener == self._listener
+                            and all(
                                 authority._same_mount(a, b)
                                 for a, b in zip(self._observed, current, strict=True)
                             )
@@ -293,7 +459,11 @@ class _TerminalPlacement:
                 daemon.current()
                 if self._observed is None:
                     self._pins.enter_context(pins.pop_all())
-                    self._daemon, self._observed = daemon, observed
+                    self._daemon, self._observed, self._listener = (
+                        daemon,
+                        observed,
+                        listener,
+                    )
             return self
         except (OSError, ValueError, OverflowError):
             self._live = False

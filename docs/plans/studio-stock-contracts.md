@@ -175,6 +175,13 @@ the same table again after the descriptor walk; this still requires
 independent exclusion of mount changes. Later private cache, daemon, and
 devpts placement require separate evidence and are outside this readback.
 
+The daemon pathname observer checks that the pinned socket leaf is the
+listening Unix socket held by the exact stock daemon. It joins the daemon's
+process file descriptor, the kernel's socket identity and filesystem binding,
+and two confined pathname readbacks. A merely bound socket or a replacement
+at the old name refuses. The registration remains a metadata observation
+on the original home mount; neither check isolates it from workspace writers.
+
 The private CREATE connector uses the same authenticated TCP socket for
 its native identity check and request. It sends one fixed stock Bash
 request, with `--noprofile --norc -i` and the sealed Readline configuration;
