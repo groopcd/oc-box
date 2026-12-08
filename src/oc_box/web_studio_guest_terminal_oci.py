@@ -27,6 +27,7 @@ else:
 
 
 _MAX_CONFIG_BYTES = 256 * 1024
+_MAX_THREADS = 256  # Bound one complete native thread census.
 _INSTRUCTION = Struct("<HBBI")  # Linux amd64 struct sock_filter
 _MAX_FILTER_BYTES = 4096 * _INSTRUCTION.size
 _ARCHITECTURES = ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"]
@@ -339,6 +340,50 @@ def verify_parked_status(status, *, inherited_filters):
     _verify_restrictions(status, inherited_filters, parked=True)
 
 
+def _verify_process_threads(
+    process, process_id, proc_mount, names, speculation, deadline
+):
+    """Check task-local restrictions on one complete, stable thread census."""
+    with ExitStack() as files:
+        tasks = prepared._open(files, "task", _TASK_DIRECTORY & ~os.O_PATH, process)
+        _require(prepared._mount(tasks) == proc_mount)
+        group = str(process_id)
+
+        def census():
+            seen = set()
+            with os.scandir(tasks) as entries:
+                for entry in entries:
+                    prepared._budget(deadline)
+                    _require(
+                        len(seen) < _MAX_THREADS
+                        and re.fullmatch(r"[1-9][0-9]{0,9}", entry.name)
+                    )
+                    seen.add(entry.name)
+            _require(group in seen)
+            return seen
+
+        members = census()
+        count = str(len(members)).encode("ascii")
+        for tid in sorted(members, key=int):
+            prepared._budget(deadline)
+            with ExitStack() as threads:
+                thread = prepared._open(threads, tid, _TASK_DIRECTORY, tasks)
+                _require(prepared._mount(thread) == proc_mount)
+                status = _read_status(thread)
+                _require(
+                    _status_fields(status, (b"Pid", b"Tgid", b"Threads"))
+                    == {
+                        b"Pid": tid.encode("ascii"),
+                        b"Tgid": group.encode("ascii"),
+                        b"Threads": count,
+                    }
+                )
+                _verify_restrictions(status, 0, parked=False)
+                _require(_status_speculation(status) == speculation)
+                _lsm_task(thread, names)
+        _require(census() == members)
+
+
 def verify_placed_restrictions(sibling, active_lsms, *children, speculation, deadline):
     """Corroborate a confirmed single-filter install in the local PID view."""
     try:
@@ -357,16 +402,16 @@ def verify_placed_restrictions(sibling, active_lsms, *children, speculation, dea
             _self_speculation(ctypes.CDLL(None, use_errno=True), status) == speculation
         )
         _lsm_task(sibling._task, active_lsms)
+        proc_mount = prepared._mount(sibling._proc)
         with ExitStack() as tasks:
             for child in children:
                 prepared._budget(deadline)
                 fd = os.open(str(child), _TASK_DIRECTORY, dir_fd=sibling._proc)
                 tasks.callback(os.close, fd)
-                _require(prepared._mount(fd) == prepared._mount(sibling._proc))
-                status = _read_status(fd)
-                _verify_restrictions(status, 0, parked=False)
-                _require(_status_speculation(status) == speculation)
-                _lsm_task(fd, active_lsms)
+                _require(prepared._mount(fd) == proc_mount)
+                _verify_process_threads(
+                    fd, child, proc_mount, active_lsms, speculation, deadline
+                )
         _require(sibling.census(*children, deadline=deadline) is sibling)
     except (OSError, ValueError, OverflowError):
         raise TerminalOCIError() from None

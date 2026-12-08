@@ -234,10 +234,14 @@ class ParkedOCIReadbackTests(unittest.TestCase):
         local = object.__new__(oci._LocalSibling)
         label = b"unconfined\n"
         active_lsms = ("capability", "apparmor")
-        child = root / "17"
+        child = root / "17/task/18"
+        child_status = (
+            _STATUS.replace(b"Threads:\t1", b"Threads:\t2") + b"Pid:\t18\nTgid:\t17\n"
+        )
         for directory, status in (
             (root / "1", _STATUS),
-            (child, _STATUS.replace(b"Threads:\t1", b"Threads:\t2")),
+            (root / "17/task/17", child_status.replace(b"Pid:\t18", b"Pid:\t17")),
+            (child, child_status),
         ):
             (directory / "attr/apparmor").mkdir(parents=True)
             (directory / "attr/apparmor/current").write_bytes(label)
@@ -283,18 +287,23 @@ class ParkedOCIReadbackTests(unittest.TestCase):
                 check(("capability", "unknown"))
             pending.write_bytes(b"")
             (child / "status").write_bytes(
-                _STATUS.replace(b"Seccomp_filters:\t1", b"Seccomp_filters:\t2")
+                child_status.replace(b"Seccomp_filters:\t1", b"Seccomp_filters:\t2")
             )
             with self.assertRaises(oci.TerminalOCIError):
                 check()
             for changed in (b"thread mitigated", b"vulnerable"):
                 with self.subTest(changed=changed):
                     (child / "status").write_bytes(
-                        _STATUS.replace(b"thread force mitigated", changed)
+                        child_status.replace(b"thread force mitigated", changed)
                     )
                     with self.assertRaises(oci.TerminalOCIError):
                         check()
-            (child / "status").write_bytes(_STATUS)
+            (child / "status").write_bytes(
+                child_status.replace(b"Tgid:\t17", b"Tgid:\t19")
+            )
+            with self.assertRaises(oci.TerminalOCIError):
+                check()
+            (child / "status").write_bytes(child_status)
             self_speculation.return_value = (5, 3)
             with self.assertRaises(oci.TerminalOCIError):
                 check()
