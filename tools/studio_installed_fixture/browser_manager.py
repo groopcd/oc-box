@@ -233,7 +233,7 @@ class PrimaryManager:
                     panel = visits.open_next(role, deadline=deadline)
                     _require(panel.value[0] == role)
 
-    def join_deferred(self, observed):
+    def join_deferred(self, receipt):
         """Join an authenticated stopped observation; no proposal is sent here."""
         self._check()
         primary_sends = self._case.primary_send_attempts()
@@ -242,7 +242,17 @@ class PrimaryManager:
             and self._live_held.exit_code == self._case.primary.process.returncode == 0
             and not self._live_held.custody_lost
             and self._deferred is None
-            and type(observed) is deferred.DeferredObservations
+        )
+        observed = deferred.consume(
+            receipt,
+            primary_owner_pid=self._live_held._pid,
+            workspace=self._original.workspace_id,
+            container=self._original.container_id,
+            root=self._original.root,
+            deadline=self._deadline,
+        )
+        _require(
+            type(observed) is deferred.DeferredObservations
             and type(observed.document) is grant.DocumentObservation
             and observed.document.absent_routes == grant._NO_ROUTE
             and "session-merge" not in observed.document.operation_capabilities

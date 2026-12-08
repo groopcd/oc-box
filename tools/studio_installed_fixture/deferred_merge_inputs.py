@@ -2,9 +2,12 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+import os
 import re
+from threading import current_thread
 from time import monotonic
 from urllib.parse import quote
+from weakref import WeakKeyDictionary, ref
 
 from oc_box import web_studio_guest_live_history as history
 
@@ -17,6 +20,8 @@ from . import native_send_witness as send
 _require = merge._require
 _ROLES = ("primary", "primary_original_open_code")
 _MAX_BODY = 256 * 1024
+_FINISHED = WeakKeyDictionary()
+_ACTIVE = WeakKeyDictionary()
 _CURSOR = r"(?:[A-Za-z0-9._~-]|%[0-9A-F]{2}){1,1024}"
 _HISTORY_READ = re.compile(
     r"/api/(?:experimental/session/ses[A-Za-z0-9_-]{1,124}/export"
@@ -188,6 +193,41 @@ class DeferredObservations:
     primary_stopped_turns_sha256: str | None = None
 
 
+class DeferredReceipt:
+    """Opaque, process-local authority for one completed deferred witness."""
+
+    __slots__ = ("__weakref__",)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Attestation:
+    owner: tuple
+    binding: tuple
+    deadline: float
+    issuer: object
+    result: object
+    observed: DeferredObservations
+
+
+def consume(receipt, *, primary_owner_pid, workspace, container, root, deadline):
+    """Consume the exact primary witness's one issued readback."""
+    _require(type(receipt) is DeferredReceipt)
+    found = _FINISHED.pop(receipt, None)
+    _require(
+        type(found) is _Attestation
+        and found.owner == (os.getpid(), current_thread())
+        and found.binding == (primary_owner_pid, workspace, container, root)
+        and monotonic() < min(deadline, found.deadline)
+        and found.issuer._joined
+    )
+    found.issuer._owned()
+    _require(
+        found.issuer._admission._stopped_result() is found.result
+        and monotonic() < min(deadline, found.deadline)
+    )
+    return found.observed
+
+
 class DeferredMergeInputs:
     """One installed primary wait callback followed by its own stopped read."""
 
@@ -199,6 +239,7 @@ class DeferredMergeInputs:
             and not (witness._failed or witness._busy)
             and witness._repeat_release is None
             and tuple(witness._receipts) == _ROLES
+            and witness not in _ACTIVE
         )
         self._witness = witness
         self._admission = admission = merge.AdmissionWitness(
@@ -217,6 +258,15 @@ class DeferredMergeInputs:
         self._mirror = mirror
         self._before_mirror = mirror.sample(deadline)
         self._live = self._attempted = self._joined = False
+        self._owner = os.getpid(), current_thread()
+        _ACTIVE[witness] = ref(self)
+
+    def _owned(self):
+        _require(
+            self._owner == (os.getpid(), current_thread())
+            and (active := _ACTIVE.get(self._witness)) is not None
+            and active() is self
+        )
 
     def _readback(self, sql, checked, mirror):
         project, home, native = sql
@@ -235,6 +285,7 @@ class DeferredMergeInputs:
         )
 
     def observe(self, prior):
+        self._owned()
         _require(not self._attempted)
         self._attempted = True
         a = self._admission
@@ -277,6 +328,7 @@ class DeferredMergeInputs:
     def join(self, observation):
         """Capture readable stopped state under the same, released lock."""
         a, witness = self._admission, self._witness
+        self._owned()
         _require(self._live and not self._joined and observation is a._observation)
         self._joined = True
         result = a._stopped_result()
@@ -302,11 +354,29 @@ class DeferredMergeInputs:
                 return observed
 
         snapshots = a.join_stopped(readback=stopped)
-        return DeferredObservations(
+        _require(merge._is_digest(final_mirror) and merge._is_digest(final_turns))
+        self._owned()
+        _require(a._stopped_result() is result and monotonic() < observation._deadline)
+        observed = DeferredObservations(
             self._approved,
             self._store.binding.copy(),
             self._before_mirror,
             final_mirror,
-            snapshots,
+            {key: row.copy() for key, row in snapshots.items()},
             final_turns,
         )
+        receipt = DeferredReceipt()
+        _FINISHED[receipt] = _Attestation(
+            self._owner,
+            (
+                self._owner[0],
+                a._identity.workspace_id,
+                a._identity.container_id,
+                witness._root,
+            ),
+            observation._deadline,
+            self,
+            result,
+            observed,
+        )
+        return receipt

@@ -1,7 +1,9 @@
 """Offline negative admission on the real coordinator and archive adapter."""
 
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from hashlib import sha256
+import os
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
@@ -13,6 +15,7 @@ from oc_box.web_manager_access import Capability
 from oc_box.web_manager_document_reads import ReadScope
 from tools import studio_external_acceptance_contract as contract
 from tools.studio_installed_fixture import deferred_merge_witness as merge
+from tools.studio_installed_fixture import deferred_merge_inputs as inputs
 
 
 def digest(value):
@@ -196,6 +199,96 @@ class DeferredMergeAdmissionTests(unittest.TestCase):
         with self.assertRaises(merge.DeferredMergeUnverified):
             self.attempt.join_stopped(readback=stopped_readback)
         stopped_readback.assert_called_once()
+
+    def test_receipt_issued_only_after_both_real_refusals_and_the_stopped_readback(
+        self,
+    ):
+        # Reuse the real coordinator, refusal paths and stopped join above.
+        # Only the donor boundaries (storage reads, foreign-grant intake and
+        # native receipt object) are offline fixtures here.
+        owner = self.owner
+        identity = owner.identity
+        witness = object.__new__(inputs.send.PreparedSendWitness)
+        witness._failed = witness._busy = False
+        witness._repeat_release = None
+        witness._run, witness._source = self.run, self.run.transport
+        witness._root = self.observation._root
+        witness._lease = SimpleNamespace(identity=identity, owner=owner)
+        witness._profile = self.attempt._selection
+        roles = inputs._ROLES
+        native = tuple(
+            {
+                field: digest(f"{index}:{field}")
+                for field in contract._NATIVE_TURN_FIELDS
+            }
+            for index in range(2)
+        )
+        witness._receipts = {
+            role: (SimpleNamespace(report_fields=lambda row=row: {"native": row}),)
+            for role, row in zip(roles, native, strict=True)
+        }
+        self.mock(inputs.send.PreparedSendWitness, "_require_workspace_release")
+        mirror = object.__new__(inputs.store.MirrorWatch)
+        mirror.require_scope = Mock()
+        mirror.sample = Mock(return_value=self.mirror)
+        mirror.finish = Mock(return_value=self.mirror)
+        catalog = SimpleNamespace(
+            scope=self.scope,
+            stopped_lock=lambda: nullcontext(),
+            sample=Mock(),
+            check=Mock(),
+            binding={
+                "workspace_id": identity.workspace_id,
+                "container_id": identity.container_id,
+            },
+        )
+        document = inputs.grant.DocumentObservation(
+            ("sessions",), (), inputs.grant._NO_ROUTE
+        )
+        with (
+            ExitStack() as files,
+            patch.object(
+                inputs.grant,
+                "OriginalDocument",
+                return_value=Mock(sample=Mock(return_value=document)),
+            ),
+            patch.object(inputs.grant, "take_retired", return_value=self.stale),
+            patch.object(inputs.store, "WorkspaceStore", return_value=catalog),
+            patch.object(inputs, "_native", return_value=object()),
+            patch.object(inputs, "_checked_payload", return_value=object()),
+            patch.object(
+                inputs.DeferredMergeInputs,
+                "_readback",
+                side_effect=lambda *_: replace(self.sample),
+            ),
+        ):
+            issuer = inputs.DeferredMergeInputs(
+                files, witness, mirror, deadline=self.deadline
+            )
+            with self.assertRaises(merge.DeferredMergeUnverified):
+                issuer.join(self.observation)
+            issuer.observe(object())
+            self.assertEqual(self.request.call_count, 2)
+            self.stopped()
+            self.observation._result = replace(
+                self.observation._result,
+                archive_receiver_retirement=merge.installed.ArchiveReceiverRetirement.VERIFIED,
+            )
+            receipt = issuer.join(self.observation)
+            with self.assertRaises(merge.DeferredMergeUnverified):
+                issuer.join(self.observation)
+            binding = dict(
+                primary_owner_pid=os.getpid(),
+                workspace=identity.workspace_id,
+                container=identity.container_id,
+                root=witness._root,
+                deadline=self.deadline,
+            )
+            observed = inputs.consume(receipt, **binding)
+            self.assertEqual(observed.primary_stopped_turns_sha256, self.turns)
+            self.assertEqual(observed.mirror_after_sha256, self.mirror)
+            with self.assertRaises(merge.DeferredMergeUnverified):
+                inputs.consume(receipt, **binding)
 
     def test_changed_stale_readback_prevents_forged_trial_and_retry(self):
         def readback(*, deadline):

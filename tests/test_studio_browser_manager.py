@@ -1,7 +1,6 @@
 """Closed primary-manager joins; no display, VM, or live owner."""
 
 from contextlib import ExitStack, nullcontext
-from dataclasses import replace
 from hashlib import sha256
 import json
 from time import monotonic
@@ -72,6 +71,7 @@ class ManagerEvidenceTests(unittest.TestCase):
         owner = SimpleNamespace(process=SimpleNamespace(returncode=0))
         held = object.__new__(manager.send_coordination.HeldSendChild)
         held._process = owner.process
+        held._pid = 41
         held._exit_code, held._custody_lost = 0, False
         held._live = Mock()
         clicks = object.__new__(manager.foreground_clicks.ForegroundClicks)
@@ -290,7 +290,7 @@ class ManagerEvidenceTests(unittest.TestCase):
                 checks = witness.publish().manager["observation"]["checks"]
                 self.assertTrue(all(state == "NOT_RUN" for state in checks.values()))
 
-    def test_deferred_join_checks_workspace_mirror_and_independent_stopped_turns(self):
+    def test_deferred_join_refuses_constructed_observations_and_unissued_receipts(self):
         witness, _, original = self.fixture()
         sends = self.live(witness, original)
         mirror = _hash("mirror")
@@ -311,26 +311,15 @@ class ManagerEvidenceTests(unittest.TestCase):
                 [send["native"] for send in sends.values()]
             ),
         )
-        for invalid in (
-            replace(observed, mirror_after_sha256=_hash("different mirror")),
-            replace(observed, primary_stopped_turns_sha256=_hash("different history")),
-            replace(
-                observed,
-                scope={**observed.scope, "home_sha256": _hash("different home")},
-            ),
-        ):
+        for invalid in (observed, manager.deferred.DeferredReceipt()):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 witness.join_deferred(invalid)
-        witness.join_deferred(observed)
         result = witness.publish()
-        self.assertTrue(result.deferred["forged_proposal_refused_before_dispatch"])
-        self.assertEqual(
-            result.history["primary_stopped_turns_sha256"],
-            observed.primary_stopped_turns_sha256,
-        )
+        self.assertIsNone(result.deferred)
+        self.assertIsNone(result.history)
         self.assertEqual(
             result.manager["observation"]["checks"]["session-merge-route-not-offered"],
-            "VERIFIED",
+            "NOT_RUN",
         )
 
     def test_unpinned_panel_contract_refuses_before_operator_preparation(self):
