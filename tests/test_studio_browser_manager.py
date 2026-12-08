@@ -3,6 +3,7 @@
 from contextlib import ExitStack, nullcontext
 from hashlib import sha256
 import json
+from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
 import unittest
@@ -13,6 +14,11 @@ from tools import exercise_studio_installed_podman as exercise
 from tools import studio_external_acceptance_contract as contract
 from tools.studio_installed_fixture import browser_case, browser_manager as manager
 from tools.studio_installed_fixture import manager_panel_exercise as panel_donor
+from tools.studio_installed_fixture import (
+    x11_input,
+    xorg_click_scope,
+    xorg_click_supervisor,
+)
 
 
 def _hash(text):
@@ -20,6 +26,70 @@ def _hash(text):
 
 
 class ManagerEvidenceTests(unittest.TestCase):
+    def test_v2_slots_use_distinct_exact_hit_validators_and_trace_tags(self):
+        storage, sessions = (
+            panel_donor.manager_storage_refresh,
+            panel_donor.manager_sessions_actions,
+        )
+        routes = (
+            (
+                manager._STORAGE_REFRESH,
+                x11_input._ViewButton.STORAGE_REFRESH,
+                storage,
+                "hit",
+            ),
+            (
+                manager._STORAGE_MEASURE,
+                x11_input._ViewButton.STORAGE_MEASURE,
+                storage,
+                "hit_measure",
+            ),
+            (
+                manager._SESSIONS_REFRESH,
+                x11_input._ViewButton.SESSIONS_REFRESH,
+                sessions,
+                "hit_refresh",
+            ),
+            (
+                manager._SESSIONS_FAVORITE,
+                x11_input._ViewButton.SESSIONS_FAVORITE,
+                sessions,
+                "hit_favorite",
+            ),
+            (
+                manager._SESSIONS_INSPECT,
+                x11_input._ViewButton.SESSIONS_TREE,
+                sessions,
+                "hit_inspect",
+            ),
+        )
+        tags = set()
+        for role, button, module, validator in routes:
+            self.assertEqual(x11_input._VIEW_ROLES[button], role)
+            self.assertIs(
+                x11_input._PAIRED_PANEL_HITS[button], getattr(module, validator)
+            )
+            tags.add(xorg_click_supervisor._ROLES[role])
+        self.assertEqual(len(tags), len(routes))
+        tab, target = SimpleNamespace(_url="manager", _manager=object()), object()
+        for role, _, module, validator in routes:
+            with (
+                self.subTest(role=role),
+                patch.object(
+                    xorg_click_scope.stock_window,
+                    "_original_session_url",
+                    return_value="exact-original",
+                ),
+                patch.object(module, validator) as hit,
+            ):
+                self.assertIs(
+                    xorg_click_scope._role_hit(tab, target, role, 7, "origin", "root"),
+                    hit.return_value,
+                )
+                hit.assert_called_once_with(
+                    tab._manager, target, 7, original_url="exact-original", enabled=True
+                )
+
     def fixture(self):
         files = self.enterContext(ExitStack())
         profile = contract.WORKSPACE_ONLY_V2_PROFILE
@@ -32,6 +102,7 @@ class ManagerEvidenceTests(unittest.TestCase):
                 "native_sha256": "c" * 64,
                 "browsers": {"brave": {"version": "Brave Browser 1.2.3"}},
                 "exercise_fixtures_sha256": {},
+                "podman_executable_sha256": "e" * 64,
             },
         )
         original = SimpleNamespace(
@@ -198,18 +269,25 @@ class ManagerEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             witness.publish()
 
-    def test_exact_donor_separates_inventory_from_navigation_and_leaves_rows_unset(
+    def test_exact_donor_separates_each_panel_action_and_leaves_rows_unset(
         self,
     ):
         operator_module = manager.operator_coordination
         for plan_type in (
             operator_module.ManagerPrimaryPlan,
             operator_module.StoragePrimaryPlan,
+            operator_module.ManagerPrimaryPlanV2,
         ):
             with self.subTest(plan=plan_type.__name__):
                 witness, _, original = self.fixture()
                 self.live(witness, original)
-                witness._fixture_hashes.update(manager._PANEL_DONORS)
+                fixture_dir = Path(panel_donor.__file__).parent
+                witness._fixture_hashes.update(
+                    {
+                        leaf: sha256((fixture_dir / leaf).read_bytes()).hexdigest()
+                        for leaf in manager._PANEL_DONORS
+                    }
+                )
                 clicks = object.__new__(manager.foreground_clicks.ForegroundClicks)
                 clicks._browser, clicks._tab = witness._live_browser, witness._live_tab
                 clicks._foreground = witness._case.primary
@@ -224,8 +302,24 @@ class ManagerEvidenceTests(unittest.TestCase):
 
                 visits.open_next.side_effect = open_panel
                 visits.refresh_storage.side_effect = lambda **_: events.append(
-                    ("inventory", manager._STORAGE_REFRESH)
+                    ("action", manager._STORAGE_REFRESH)
                 )
+                visits.measure_storage.side_effect = lambda **_: events.append(
+                    ("action", manager._STORAGE_MEASURE)
+                )
+                visits.favorite_session.side_effect = lambda **_: events.append(
+                    ("action", manager._SESSIONS_FAVORITE)
+                )
+                visits.inspect_session_tree.side_effect = lambda **_: events.append(
+                    ("action", manager._SESSIONS_INSPECT)
+                )
+
+                def refresh(source, *, podman_sha256, deadline):
+                    self.assertIs(source, original)
+                    self.assertEqual(podman_sha256, "e" * 64)
+                    events.append(("action", manager._SESSIONS_REFRESH))
+
+                visits.refresh_sessions.side_effect = refresh
                 loader = SimpleNamespace(
                     fixtures={
                         "_installed_studio_fixture." + leaf[:-3]
@@ -237,10 +331,18 @@ class ManagerEvidenceTests(unittest.TestCase):
                 def prepare(self, role, *, deadline):
                     events.append(("prepare", role))
 
+                points = operator_module.ManagerPrimaryPlan._POINTS
+                options = {}
+                if plan_type is operator_module.ManagerPrimaryPlanV2:
+                    options["optional"] = operator_module._MANAGER_OPTIONAL
+                    points += operator_module._MANAGER_OPTIONAL
+                else:
+                    points = plan_type._POINTS
                 reviewed = plan_type(
                     "a" * 64,
                     "b" * 64,
-                    tuple((i, i + 1) for i in range(len(plan_type._POINTS))),
+                    tuple((i, i + 1) for i in range(len(points))),
+                    **options,
                 )
                 panel_plan = witness.panel_plan(loader, reviewed)
                 self.assertIs(type(panel_plan), panel_donor.ManagerPanelPlan)
@@ -252,6 +354,11 @@ class ManagerEvidenceTests(unittest.TestCase):
                 )
                 with (
                     patch.object(operator_module.ExerciseOperator, "prepare", prepare),
+                    patch.object(
+                        operator_module.ExerciseOperator,
+                        "primary_plan",
+                        property(lambda _: reviewed),
+                    ),
                     patch.object(
                         panel_donor,
                         "bind_manager_panels",
@@ -279,8 +386,8 @@ class ManagerEvidenceTests(unittest.TestCase):
                         (
                             ("prepare", role),
                             (
-                                "inventory"
-                                if role == manager._STORAGE_REFRESH
+                                "action"
+                                if role in operator_module._MANAGER_OPTIONAL
                                 else "navigation",
                                 role,
                             ),

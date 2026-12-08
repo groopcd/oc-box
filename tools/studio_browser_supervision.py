@@ -20,7 +20,8 @@ def review(runner, modules, value, object_path):
         type(value) is dict
         and value.keys()
         == {"format", "conmon_sha256", "crun_sha256", "brave_repeat", *runner._BROWSERS}
-        and value["format"] == "oc-box-studio-primary-plan-v1"
+        and value["format"]
+        in ("oc-box-studio-primary-plan-v1", "oc-box-studio-primary-plan-v2")
     )
     plans = {}
     for name in (*runner._BROWSERS, "brave_repeat"):
@@ -32,16 +33,30 @@ def review(runner, modules, value, object_path):
         allowed = (
             (operator.RepeatPlan,)
             if name == "brave_repeat"
-            else operator._PRIMARY_PLANS
+            else operator._FIXED_PRIMARY_PLANS
         )
         matched = tuple(plan for plan in allowed if points.keys() == set(plan._POINTS))
-        runner.require(len(matched) == 1)
-        (plan,) = matched
-        plans[name] = plan(
-            value["conmon_sha256"],
-            value["crun_sha256"],
-            tuple(tuple(points[step]) for step in plan._POINTS),
-        )
+        pins = value["conmon_sha256"], value["crun_sha256"]
+        if matched:
+            (plan,) = matched
+            plans[name] = plan(
+                *pins, tuple(tuple(points[step]) for step in plan._POINTS)
+            )
+        else:
+            base = operator.ManagerPrimaryPlan._POINTS
+            optional = tuple(
+                role for role in operator._MANAGER_OPTIONAL if role in points
+            )
+            runner.require(
+                value["format"] == "oc-box-studio-primary-plan-v2"
+                and name != "brave_repeat"
+                and points.keys() == set((*base, *optional))
+            )
+            plans[name] = operator.ManagerPrimaryPlanV2(
+                *pins,
+                tuple(tuple(points[step]) for step in (*base, *optional)),
+                optional=optional,
+            )
     runner.system_elf(Path("/usr/bin/conmon"), value["conmon_sha256"])
     runner.system_elf(Path("/usr/bin/crun"), value["crun_sha256"])
     _, object_bytes = runner.read_pin(

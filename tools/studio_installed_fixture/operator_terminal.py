@@ -14,9 +14,9 @@ from time import monotonic
 
 from .operator_coordination import (
     _MANAGER_ACTIONS,
+    _MANAGER_OPTIONAL,
     _PRIMARY_ACTIONS,
     _REPEAT_ACTIONS,
-    _STORAGE_REFRESH,
 )
 from .operator_coordination import REPEAT_CHAT_DRAFT, REPEAT_ORIGINAL_DRAFT
 
@@ -42,9 +42,13 @@ _PRIMARY_INSTRUCTIONS = {
     "chat-visible-original": "Leave the second fixture turn visible in Chat.",
     "manager-show-original": "Position the pointer on Original OpenCode in the same tab.",
     "open-sessions": "Position the pointer on the approved Sessions panel control.",
+    "sessions-refresh": "Position the pointer on Refresh sessions.",
+    "sessions-favorite": "Position the pointer on Favorite for the original synthetic Chat root.",
+    "sessions-inspect-tree": "Position the pointer on Inspect tree for the approved archived fixture.",
     "open-logs": "Position the pointer on the approved Logs panel control.",
     "open-storage": "Position the pointer on the approved Storage panel control.",
     "storage-refresh": "Position the pointer on Refresh storage. Leave Measure usage untouched.",
+    "storage-measure": "Position the pointer on Measure usage after the inventory read.",
     "open-terminals": "Position the pointer on the approved Terminals panel control.",
     "close-browser": "Close the exact fixture window from the stock browser UI.",
     "repeat-chat-draft": f"Type only this unsent Chat draft: {REPEAT_CHAT_DRAFT}",
@@ -219,7 +223,7 @@ class _Terminal:
                 step in _PRIMARY_ACTIONS
                 or step in _REPEAT_ACTIONS
                 or step in _MANAGER_ACTIONS
-                or step == _STORAGE_REFRESH
+                or step in _MANAGER_OPTIONAL
             )
         )
         if point is not None:

@@ -168,6 +168,16 @@ between opening Storage and opening Terminals. Its separate trace must hit
 still unknown. That does not satisfy the existing inventory-and-measurement
 row; there is no host metric comparison or **Measure usage** step here.
 
+The optional `oc-box-studio-primary-plan-v2` extends either primary browser’s
+point map with closed action slots. `sessions-refresh` and
+`sessions-favorite` must appear together; `sessions-inspect-tree` may follow
+them. `storage-measure` requires `storage-refresh` and a different point.
+The broker follows that order around the original panel visits and uses one
+distinct trace for each action. Brave repeat retains its original point map.
+These slots do not provide a host metric comparison, mirror observation,
+or deferred receipt. Inspect tree also requires the exact archived
+synthetic tree to have been prepared in the original store.
+
 Brave repeat is a separate owner and stock window on the same stopped
 workspace. The exercise can consume `context.take_studio_repeat()` only
 after the primary's ordinary browser exit, exact owner reap, and stopped

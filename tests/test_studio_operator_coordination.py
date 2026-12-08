@@ -96,9 +96,13 @@ try:
                 plan = client.primary_plan
                 if mode.startswith("pair-storage"):
                     assert type(plan) is operator["StoragePrimaryPlan"]
+                if mode.startswith("pair-manager-v2"):
+                    assert type(plan) is operator["ManagerPrimaryPlanV2"]
                 for step in plan._STEPS:
                     if mode == "pair-storage-skipped" and step == "storage-refresh":
                         continue
+                    if mode == "pair-manager-v2-wrong" and step == "storage-measure":
+                        step = "sessions-inspect-tree"
                     if step in operator["_PAIR_CROPS"]:
                         if step == "crop-original" and mode == "pair-wrong-crop":
                             step = "crop-primary"
@@ -155,6 +159,32 @@ def _scope(exercise, **kwargs):
 
 
 class ClosedRecords(unittest.TestCase):
+    def test_v2_wire_rejects_unknown_flags_role_dependencies_and_duplicate_points(self):
+        cls = operator.ManagerPrimaryPlanV2
+        base = operator.ManagerPrimaryPlan._POINTS
+        roles = operator._MANAGER_OPTIONAL
+        points = tuple((i, i + 1) for i in range(len(base) + len(roles)))
+        plan = cls("a" * 64, "b" * 64, points, optional=roles)
+        wire = plan._pack()
+        self.assertEqual(cls._unpack(wire).actions(), plan.actions())
+        for invalid in (b"Z2" + wire[2:], wire[:2] + b"\xff" + wire[3:], wire[:-2]):
+            with self.assertRaises(operator.OperatorRefused):
+                cls._unpack(invalid)
+        for partial in (
+            ("storage-measure",),
+            ("sessions-favorite",),
+            ("sessions-inspect-tree",),
+        ):
+            with self.assertRaises(operator.OperatorRefused):
+                cls(
+                    "a" * 64,
+                    "b" * 64,
+                    points[: len(base) + len(partial)],
+                    optional=partial,
+                )
+        with self.assertRaises(operator.OperatorRefused):
+            cls("a" * 64, "b" * 64, (*points[:-1], points[-2]), optional=roles)
+
     @unittest.skipUnless(
         os.getuid() == os.getgid() == 0, "repeat sockets require a root creator"
     )
@@ -612,6 +642,57 @@ class KernelChannel(unittest.TestCase):
                         serve()
                     self.assertEqual(observed[-1], "open-storage")
                     self.assertEqual(self.process.wait(timeout=3), 19)
+
+    def test_v2_schedule_rejects_substituting_the_tree_slot_for_measurement(self):
+        roles = operator._MANAGER_OPTIONAL
+        cls = operator.ManagerPrimaryPlanV2
+        plan = cls(
+            "a" * 64,
+            "b" * 64,
+            tuple(
+                (20 + i, 30 + i)
+                for i in range(len(operator.ManagerPrimaryPlan._POINTS) + len(roles))
+            ),
+            optional=roles,
+        )
+        scope = replace(self.scope, slot="primary-pair")
+        for mode in ("pair-manager-v2", "pair-manager-v2-wrong"):
+            with self.subTest(mode=mode):
+                channel, peer = self.launch(mode, scope=scope)
+                observed = []
+
+                def serve():
+                    return channel.serve(
+                        peer,
+                        self.terminal,
+                        primary_plan=plan,
+                        action_ready=observed.append,
+                    )
+
+                if mode == "pair-manager-v2-wrong":
+                    with self.assertRaises(operator.OperatorRefused):
+                        serve()
+                    self.assertEqual(observed[-1], "storage-refresh")
+                    self.assertEqual(observed.count("sessions-inspect-tree"), 1)
+                    self.assertEqual(self.process.wait(timeout=3), 19)
+                else:
+                    self.assertTrue(serve())
+                    self.assertEqual(
+                        observed[-10:],
+                        [
+                            "manager-show-original",
+                            "open-sessions",
+                            "sessions-refresh",
+                            "sessions-favorite",
+                            "sessions-inspect-tree",
+                            "open-logs",
+                            "open-storage",
+                            "storage-refresh",
+                            "storage-measure",
+                            "open-terminals",
+                        ],
+                    )
+                    self.assertEqual(self.process.wait(timeout=3), 0)
 
     def test_primary_lends_only_once_after_retirement_and_exact_scope(self):
         from contextlib import contextmanager

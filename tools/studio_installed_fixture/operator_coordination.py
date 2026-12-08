@@ -68,6 +68,24 @@ _PAIR_STEPS = (
 )
 _MANAGER_NAVIGATION = ("open-sessions", "open-logs", "open-storage", "open-terminals")
 _STORAGE_REFRESH = "storage-refresh"
+_STORAGE_MEASURE = "storage-measure"
+_SESSIONS_REFRESH = "sessions-refresh"
+_SESSIONS_FAVORITE = "sessions-favorite"
+_SESSIONS_INSPECT = "sessions-inspect-tree"
+_MANAGER_OPTIONAL = (
+    _SESSIONS_REFRESH,
+    _SESSIONS_FAVORITE,
+    _SESSIONS_INSPECT,
+    _STORAGE_REFRESH,
+    _STORAGE_MEASURE,
+)
+_MANAGER_PANEL_ORDER = (
+    _MANAGER_NAVIGATION[0],
+    *_MANAGER_OPTIONAL[:3],
+    *_MANAGER_NAVIGATION[1:3],
+    *_MANAGER_OPTIONAL[3:],
+    _MANAGER_NAVIGATION[-1],
+)
 _MANAGER_REOPEN = "manager-show-original"
 _MANAGER_ACTIONS = {
     _MANAGER_REOPEN: "open-original",
@@ -125,7 +143,7 @@ _MAGIC = b"OSO1"
 _READY, _HELLO, _BOUND = b"R", b"H", b"B"
 _INVITE, _SHOWN, _CROP = b"I", b"S", b"C"
 _APPROVED, _LAST, _RETIRED = b"A", b"X", b"T"
-_PLAN, _PREPARE, _PREPARED = b"P", b"D", b"Y"
+_PLAN, _PLAN_V2, _PREPARE, _PREPARED = b"P", b"V", b"D", b"Y"
 _WORKSPACE, _WORKSPACE_BOUND, _REPEAT_REQUEST, _REPEAT_LOAN = b"W", b"K", b"Q", b"L"
 _REPEAT_BINDING = struct.Struct("!16s32s32s")
 _FD_PAIR = struct.Struct("=2i")
@@ -398,6 +416,106 @@ class StoragePrimaryPlan(ManagerPrimaryPlan):
         return _MANAGER_STORAGE_ROLES
 
 
+class ManagerPrimaryPlanV2(ManagerPrimaryPlan):
+    """Closed optional 19f7d7d slots with an explicit wire revision and bitmap."""
+
+    __slots__ = ("_optional",)
+    _MARK = b"M2"
+    _MASK = (1 << len(_MANAGER_OPTIONAL)) - 1
+
+    def __init__(self, conmon_sha256, crun_sha256, points, *, optional):
+        _require(
+            type(optional) is tuple
+            and optional
+            == tuple(role for role in _MANAGER_OPTIONAL if role in optional)
+            and (_SESSIONS_REFRESH in optional) == (_SESSIONS_FAVORITE in optional)
+            and (_SESSIONS_INSPECT not in optional or _SESSIONS_FAVORITE in optional)
+            and (_STORAGE_MEASURE not in optional or _STORAGE_REFRESH in optional)
+            and any(role != _STORAGE_REFRESH for role in optional)
+        )
+        object.__setattr__(self, "_optional", optional)
+        super().__init__(conmon_sha256, crun_sha256, points)
+        for roles in (
+            (_SESSIONS_REFRESH, _SESSIONS_FAVORITE, _SESSIONS_INSPECT),
+            (_STORAGE_REFRESH, _STORAGE_MEASURE),
+        ):
+            selected = tuple(self.point(role) for role in roles if role in optional)
+            _require(len(set(selected)) == len(selected))
+
+    @property
+    def _POINTS(self):
+        return (*ManagerPrimaryPlan._POINTS, *self._optional)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("Reviewed manager plan is immutable.")
+
+    def __delattr__(self, name):
+        raise AttributeError("Reviewed manager plan is immutable.")
+
+    @property
+    def manager_roles(self):
+        return tuple(
+            role
+            for role in _MANAGER_PANEL_ORDER
+            if role in _MANAGER_NAVIGATION or role in self._optional
+        )
+
+    @property
+    def _ACTIONS(self):
+        roles = self.manager_roles
+        return {
+            **_PRIMARY_ACTIONS,
+            _MANAGER_REOPEN: "open-original",
+            **dict(zip(roles, roles, strict=True)),
+        }
+
+    @property
+    def _STEPS(self):
+        return (
+            *_PAIR_STEPS[:-1],
+            _MANAGER_REOPEN,
+            *self.manager_roles,
+            _PAIR_STEPS[-1],
+        )
+
+    def _pack(self):
+        mask = sum(
+            1 << index
+            for index, role in enumerate(_MANAGER_OPTIONAL)
+            if role in self._optional
+        )
+        return struct.pack(
+            f"!2sB32s32s{len(self._POINTS) * 2}H",
+            self._MARK,
+            mask,
+            bytes.fromhex(self.conmon_sha256),
+            bytes.fromhex(self.crun_sha256),
+            *(value for point in self.points for value in point),
+        )
+
+    @classmethod
+    def _unpack(cls, data):
+        _require(
+            len(data) >= 3 and data.startswith(cls._MARK) and not data[2] & ~cls._MASK
+        )
+        optional = tuple(
+            role
+            for index, role in enumerate(_MANAGER_OPTIONAL)
+            if data[2] & (1 << index)
+        )
+        wire = struct.Struct(
+            f"!2sB32s32s{(len(ManagerPrimaryPlan._POINTS) + len(optional)) * 2}H"
+        )
+        _require(len(data) == wire.size)
+        _, _, first, second, *points = wire.unpack(data)
+        return cls(
+            first.hex(),
+            second.hex(),
+            tuple(zip(points[::2], points[1::2], strict=True)),
+            optional=optional,
+        )
+
+
 class RepeatPlan(PrimaryPlan):
     """Brave's repeat schedule and only its three extra visual hits."""
 
@@ -407,7 +525,8 @@ class RepeatPlan(PrimaryPlan):
     _ACTIONS, _STEPS, _CROPS = _REPEAT_ACTIONS, _REPEAT_STEPS, _REPEAT_CROPS
 
 
-_PRIMARY_PLANS = (PrimaryPlan, ManagerPrimaryPlan, StoragePrimaryPlan)
+_FIXED_PRIMARY_PLANS = (PrimaryPlan, ManagerPrimaryPlan, StoragePrimaryPlan)
+_PRIMARY_PLANS = (*_FIXED_PRIMARY_PLANS, ManagerPrimaryPlanV2)
 _WORKFLOWS = {"primary-pair": _PRIMARY_PLANS, "repeat-workflow": (RepeatPlan,)}
 
 
@@ -899,7 +1018,8 @@ class OperatorCase:
             wire.send(_frame(_HELLO, binding))
             _require(receive() == _frame(_BOUND, binding))
             if plan is not None:
-                wire.send(_frame(_PLAN, binding, plan._pack()))
+                opcode = _PLAN_V2 if type(plan) is ManagerPrimaryPlanV2 else _PLAN
+                wire.send(_frame(opcode, binding, plan._pack()))
                 self._prepare(
                     wire,
                     receive,
@@ -1163,15 +1283,23 @@ class ExerciseOperator:
             self._repeat_spent = False
             workflow = _WORKFLOWS.get(scope.slot)
             if workflow is not None:
-                prefix = _frame(_PLAN, self._binding)
                 packet = self._receive(deadline)
+                revised = _frame(_PLAN_V2, self._binding)
+                if packet.startswith(revised):
+                    _require(ManagerPrimaryPlanV2 in workflow)
+                    self._plan = ManagerPrimaryPlanV2._unpack(packet[len(revised) :])
+                    return
+                prefix = _frame(_PLAN, self._binding)
+                _require(packet.startswith(prefix))
+                payload = packet[len(prefix) :]
                 matches = tuple(
                     plan
                     for plan in workflow
-                    if len(packet) == len(prefix) + plan._WIRE.size
+                    if plan is not ManagerPrimaryPlanV2
+                    and len(payload) == plan._WIRE.size
                 )
-                _require(packet.startswith(prefix) and len(matches) == 1)
-                self._plan = matches[0]._unpack(packet[len(prefix) :])
+                _require(len(matches) == 1)
+                self._plan = matches[0]._unpack(payload)
 
     def _owned(self):
         _require(self._pid == os.getpid() and current_thread() is main_thread())

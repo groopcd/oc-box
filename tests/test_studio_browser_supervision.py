@@ -165,6 +165,46 @@ class SupervisorTests(unittest.TestCase):
                     {**plan, "brave": {**plan["brave"], "storage-refresh": [1, 2]}},
                     object_path,
                 )
+            keys = (*operator.ManagerPrimaryPlan._POINTS, *operator._MANAGER_OPTIONAL)
+            reviewed = {
+                role: [index, index + 1] for index, role in enumerate(reversed(keys))
+            }
+            v2_plan = {**plan, "format": "oc-box-studio-primary-plan-v2"}
+            with self.assertRaises(runner.Refused):
+                supervision.review(
+                    runner, modules, {**plan, "firefox": reviewed}, object_path
+                )
+            v2, _ = supervision.review(
+                runner,
+                modules,
+                {**v2_plan, "firefox": reviewed},
+                object_path,
+            )
+            self.assertIs(type(v2["firefox"]), operator.ManagerPrimaryPlanV2)
+            self.assertEqual(v2["firefox"].manager_roles, operator._MANAGER_PANEL_ORDER)
+            self.assertEqual(v2["brave_repeat"], repeat)
+            for missing in ("sessions-refresh", "sessions-favorite", "storage-refresh"):
+                with self.subTest(missing=missing), self.assertRaises(ValueError):
+                    supervision.review(
+                        runner,
+                        modules,
+                        {
+                            **v2_plan,
+                            "firefox": {
+                                role: point
+                                for role, point in reviewed.items()
+                                if role != missing
+                            },
+                        },
+                        object_path,
+                    )
+            with self.assertRaises(runner.Refused):
+                supervision.review(
+                    runner,
+                    modules,
+                    {**v2_plan, "brave_repeat": reviewed},
+                    object_path,
+                )
             with self.assertRaises(runner.Refused):
                 supervision.review(
                     runner, modules, {**plan, "arbitrary": "input"}, object_path

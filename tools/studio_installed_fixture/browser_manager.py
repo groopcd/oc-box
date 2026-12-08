@@ -13,15 +13,31 @@ from . import deferred_merge_inputs as deferred
 from . import deferred_merge_store as store
 from . import foreground_clicks, operator_coordination, send_coordination
 from . import stock_browser, stock_window
+from .operator_coordination import (
+    _SESSIONS_FAVORITE,
+    _SESSIONS_INSPECT,
+    _SESSIONS_REFRESH,
+    _STORAGE_MEASURE,
+    _STORAGE_REFRESH,
+)
 
 
 _CATEGORY = "installed-primary-manager-evidence-unverified"
 _PANEL_ROLES = operator_coordination._MANAGER_NAVIGATION
-_STORAGE_REFRESH = operator_coordination._STORAGE_REFRESH
-# 259af03: reviewed together with its separate inventory hit/trace and view.
+# 19f7d7d and the existing read-only X11 helper relocation in the combined tree.
+# The donor's closed role/point order is independently compared before dispatch.
 _PANEL_DONORS = {
-    "manager_panel_exercise.py": "3d942125c2b50d1acc379187b6bbe838c58ea7113432abdf15991212ad163df3",
-    "manager_storage_refresh.py": "2e8e2f9f0cb594f9918cbf536c08b64b3acdf2546c524afbe598fe59441738a4",
+    "manager_panel_exercise.py": "0bc05a0e7a0c12f0b2c756c060d323ad8c6c07b4fe73dcc3c1323027cfaa382c",
+    "manager_storage_refresh.py": "009d823c201185cac47237bef51db32f1b96302385e79c6a4abb25bbc13d0e7b",
+    "manager_sessions_actions.py": "4254dfd6b0844c8d081705f5a9a4e057aaf9a01a4bdfb48843bf14dd0463e401",
+    "manager_sessions_exercise.py": "d225d19160ca0fb732bc174382ca8caf35a70d4f12ec393efcebb44923f2248b",
+    "manager_session_metadata.py": "3443f4575099e5e3d0a82a7dd12271416ba274389de3207aa349ecec0c0b8d6b",
+    "manager_session_tree.py": "4b81e4aee7cb9f5c2b1614c999b7676534d47fcda24a83e9e58880db9328050a",
+    "session_tree_target.py": "4cfbcd7edbb5aad106c62fc62a1ced2580dce5dadc8211c45866d00ba01bcc13",
+    "foreground_clicks.py": "814ca8856e4437296185dd1d2debbc23e71ff392dc8b6dfa525701e6d680037d",
+    "xorg_click_scope.py": "49f0ff2437cb84caf13966f80d4a8828456721d936b72f0aa10e45b7f52bf23d",
+    "xorg_click_supervisor.py": "ead64238912e388410ca536c77328cd2eafa3941c1617dd02846aa081ed3f97b",
+    "x11_input.py": "8a3abbd7034d3257d855b0aa79019e7526aa211df1852dc3975f561357445ba4",
 }
 _DEFERRED_ROUTES = (
     "session-merge-route-not-offered",
@@ -52,6 +68,8 @@ class PrimaryManager:
     def __init__(self, files, handoff, original, contract, oracle, *, case, deadline):
         self._contract, self._profile = contract, handoff.profile
         self._fixture_hashes = handoff.receipt["exercise_fixtures_sha256"]
+        self._podman_sha256 = handoff.receipt["podman_executable_sha256"]
+        self._panel_schedule = None
         self._validate, rows = contract.workspace_only_oracle(oracle, self._profile)
         _require(
             type(files) is ExitStack
@@ -178,25 +196,37 @@ class PrimaryManager:
             in (
                 operator_coordination.ManagerPrimaryPlan,
                 operator_coordination.StoragePrimaryPlan,
+                operator_coordination.ManagerPrimaryPlanV2,
             )
+            and self._panel_schedule is None
         )
         module = self._panel_module(loader)
         roles = plan.manager_roles
+
+        def point(role):
+            return plan.point(role) if role in roles else None
+
         panel_plan = module.ManagerPanelPlan(
             tuple(plan.point(role) for role in _PANEL_ROLES),
-            storage_refresh_point=plan.point(_STORAGE_REFRESH)
-            if _STORAGE_REFRESH in roles
+            storage_refresh_point=point(_STORAGE_REFRESH),
+            storage_measure_point=point(_STORAGE_MEASURE),
+            sessions_points=tuple(
+                plan.point(role) for role in (_SESSIONS_REFRESH, _SESSIONS_FAVORITE)
+            )
+            if _SESSIONS_REFRESH in roles
             else None,
+            sessions_tree_point=point(_SESSIONS_INSPECT),
         )
         _require(
             panel_plan.actions() == tuple((role, plan.point(role)) for role in roles)
         )
+        self._panel_schedule = plan, panel_plan
         return panel_plan
 
     def visit_initial_panels(
         self, loader, clicks, held, plan, *, prepare, window, deadline
     ):
-        """Use 259af03's visits and optional inventory refresh after admission.
+        """Use 19f7d7d's exact visit and action methods after admission.
 
         `prepare` is the authenticated, scheduled operator's prepare method.
         Initial cards prove visits only; none of the current v2 rows is a visit.
@@ -208,19 +238,23 @@ class PrimaryManager:
         _require(
             self._drawn
             and type(plan) is module.ManagerPanelPlan
+            and self._panel_schedule is not None
+            and plan is self._panel_schedule[1]
             and type(clicks) is foreground_clicks.ForegroundClicks
             and (clicks._browser, clicks._tab, held, window)
             == (self._live_browser, self._live_tab, self._live_held, self._live_window)
             and clicks._foreground is self._case.primary
         )
         actions = plan.actions()
-        roles = _PANEL_ROLES
-        if plan.storage_refresh_point is not None:
-            roles = operator_coordination._MANAGER_STORAGE_ROLES
-        _require(tuple(role for role, _ in actions) == roles)
+        reviewed = self._panel_schedule[0]
+        _require(
+            actions
+            == tuple((role, reviewed.point(role)) for role in reviewed.manager_roles)
+        )
         _require(
             type(prepare.__self__) is operator_coordination.ExerciseOperator
             and prepare.__func__ is operator_coordination.ExerciseOperator.prepare
+            and prepare.__self__.primary_plan is reviewed
         )
         with module.bind_manager_panels(
             clicks, held, plan, window=window, deadline=deadline
@@ -229,6 +263,18 @@ class PrimaryManager:
                 prepare(role, deadline=deadline)
                 if role == _STORAGE_REFRESH:
                     visits.refresh_storage(deadline=deadline)
+                elif role == _STORAGE_MEASURE:
+                    visits.measure_storage(deadline=deadline)
+                elif role == _SESSIONS_REFRESH:
+                    visits.refresh_sessions(
+                        self._original,
+                        podman_sha256=self._podman_sha256,
+                        deadline=deadline,
+                    )
+                elif role == _SESSIONS_FAVORITE:
+                    visits.favorite_session(deadline=deadline)
+                elif role == _SESSIONS_INSPECT:
+                    visits.inspect_session_tree(deadline=deadline)
                 else:
                     panel = visits.open_next(role, deadline=deadline)
                     _require(panel.value[0] == role)
