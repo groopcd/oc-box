@@ -226,3 +226,54 @@ class WarmSDKArchiveTests(TestCase):
                     }
                 )
             )
+
+    def test_omitted_optional_package_cannot_supply_a_structural_parent(self):
+        for parent in ("node_modules/cross-spawn", "node_modules/@example/optional"):
+            for explicit_directory in (False, True):
+                with self.subTest(parent=parent, explicit_directory=explicit_directory):
+                    files = _inventory()
+                    locked = json.loads(files["package-lock.json"])
+                    installed = json.loads(files["node_modules/.package-lock.json"])
+                    if parent in installed["packages"]:
+                        del installed["packages"][parent]
+                        del files[parent + "/package.json"]
+                    else:
+                        locked["packages"][parent] = {
+                            "version": "1.0.0",
+                            "resolved": "https://registry.npmjs.org/@example/optional/-/optional-1.0.0.tgz",
+                            "integrity": "sha512-" + "A" * 86 + "==",
+                        }
+                    locked["packages"][parent]["optional"] = True
+                    original = _NESTED + "/minimatch"
+                    nested = parent + "/node_modules/minimatch"
+                    locked["packages"][nested] = locked["packages"].pop(original)
+                    installed["packages"][nested] = installed["packages"].pop(original)
+                    files[nested + "/package.json"] = files.pop(
+                        original + "/package.json"
+                    )
+                    files["package-lock.json"] = json.dumps(locked)
+                    files["node_modules/.package-lock.json"] = json.dumps(installed)
+                    directory = tarfile.TarInfo(parent)
+                    directory.type = tarfile.DIRTYPE
+                    with self.assertRaises(sdk.ProvisionRefused):
+                        self.verify(
+                            _archive(
+                                files, extra=directory if explicit_directory else None
+                            )
+                        )
+
+    def test_omitted_managed_package_must_be_absent_from_archive(self):
+        files = _inventory()
+        locked = json.loads(files["package-lock.json"])
+        installed = json.loads(files["node_modules/.package-lock.json"])
+        location = "node_modules/cross-spawn"
+        locked["packages"][location]["optional"] = True
+        del installed["packages"][location]
+        del files[location + "/package.json"]
+        files["package-lock.json"] = json.dumps(locked)
+        files["node_modules/.package-lock.json"] = json.dumps(installed)
+        self.verify(_archive(files))
+        directory = tarfile.TarInfo(location)
+        directory.type = tarfile.DIRTYPE
+        with self.assertRaises(sdk.ProvisionRefused):
+            self.verify(_archive(files, extra=directory))
