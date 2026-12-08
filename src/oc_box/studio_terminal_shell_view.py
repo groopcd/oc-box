@@ -15,18 +15,22 @@ if __package__:
     from . import studio_terminal_first_exec as first_exec
     from . import web_studio_guest_prepared_profile as prepared
     from . import web_studio_guest_terminal_authority as authority
+    from . import web_studio_guest_terminal_sibling as terminal_sibling
 else:
     import studio_terminal_first_exec as first_exec
     import web_studio_guest_prepared_profile as prepared
     import web_studio_guest_terminal_authority as authority
+    import web_studio_guest_terminal_sibling as terminal_sibling
 
 
 # Linux x86-64 UAPI. The mount is detached until a separate, qualified
 # carrier places its clones. Neither stage nor clone needs a workspace name.
 _OPEN_TREE, _FSOPEN, _FSCONFIG, _FSMOUNT = 428, 430, 431, 432
+_FSPICK, _FSPICK_FLAGS = 433, 0x09  # FSPICK_CLOEXEC | FSPICK_EMPTY_PATH
 _CLOSE_RANGE, _MOUNT_SETATTR = 436, 442
 _FS_CLOEXEC = 1
 _FSCONFIG_SET_STRING, _FSCONFIG_CMD_CREATE = 1, 6
+_FSCONFIG_SET_FLAG, _FSCONFIG_CMD_RECONFIGURE = 0, 7
 _AT_EMPTY_PATH = 0x1000
 _OPEN_TREE_CLONE = 1
 _RDONLY, _NOSUID, _NODEV = 1, 2, 4
@@ -37,6 +41,14 @@ _PATH_DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _RO_FLAGS = os.ST_RDONLY | os.ST_NOSUID | os.ST_NODEV
 _SHELL_ARGV = (b"/usr/bin/bash", b"--noprofile", b"--norc", b"-i")
 _MAX_EXEC_METADATA = 64 * 1024
+_BUN_CACHE_PATH = "/run/oc-box-studio-bun"
+_OPENTUI_OFFSET = 0xB441A08
+_OPENTUI_NAME = ".bun-{}-380e27725943987b.so"
+_OPENTUI_MEMBER = (
+    8910824,
+    0o400,
+    "28f7363d98d4e9a3238343d2bd5ca17ff31ecb404f28d8452690a9acef7c3f15",
+)
 
 _LIB = "usr/lib/x86_64-linux-gnu/"
 _ELF = (
@@ -124,12 +136,12 @@ def _readonly(fd, *, executable=True):
     _require(not os.get_inheritable(fd))
 
 
-def _detach_tmpfs(resources, call):
+def _detach_tmpfs(resources, call, *, size=b"8m"):
     context = call(_FSOPEN, b"tmpfs", _FS_CLOEXEC)
     try:
         for name, value in (
             (b"mode", b"0700"),
-            (b"size", b"8m"),
+            (b"size", size),
             (b"nr_inodes", b"64"),
         ):
             call(_FSCONFIG, context, _FSCONFIG_SET_STRING, name, value, 0)
@@ -141,16 +153,17 @@ def _detach_tmpfs(resources, call):
         os.close(context)
 
 
-def _copy_elf(root, path, source, reviewed, deadline):
+def _copy_elf(root, path, source, reviewed, deadline, *, member_offset=None):
     size, mode, expected = reviewed
     digest = sha256()
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(path, flags, 0o600, dir_fd=root)
     try:
-        offset = 0
-        while offset < size:
+        offset = 0 if member_offset is None else member_offset
+        copied = 0
+        while copied < size:
             _budget(deadline)
-            data = os.pread(source, min(256 * 1024, size - offset), offset)
+            data = os.pread(source, min(256 * 1024, size - copied), offset + copied)
             _require(data)
             digest.update(data)
             pending = memoryview(data)
@@ -159,16 +172,231 @@ def _copy_elf(root, path, source, reviewed, deadline):
                 count = os.write(fd, pending)
                 _require(count > 0)
                 pending = pending[count:]
-            offset += len(data)
-        _require(not os.pread(source, 1, size) and digest.hexdigest() == expected)
+            copied += len(data)
+        _require(
+            digest.hexdigest() == expected
+            and (member_offset is not None or not os.pread(source, 1, size))
+        )
         os.fchmod(fd, mode)
     finally:
         os.close(fd)
 
 
+def _make_readonly(call, fd):
+    attrs = (ctypes.c_uint64 * 4)(_RDONLY | _NOSUID | _NODEV, 0, 0, 0)
+    call(
+        _MOUNT_SETATTR,
+        fd,
+        b"",
+        _AT_EMPTY_PATH,
+        ctypes.byref(attrs),
+        ctypes.sizeof(attrs),
+    )
+    _readonly(fd)
+
+
+def _make_superblock_readonly(call, fd):
+    # The per-mount readonly bit alone does not exclude writable aliases.
+    # Reconfigure only the fresh, detached tmpfs made by this component.
+    context = call(_FSPICK, fd, b"", _FSPICK_FLAGS)
+    try:
+        call(_FSCONFIG, context, _FSCONFIG_SET_FLAG, b"ro", None, 0)
+        call(_FSCONFIG, context, _FSCONFIG_CMD_RECONFIGURE, None, None, 0)
+    finally:
+        os.close(context)
+    _make_readonly(call, fd)
+
+
 class _PlacedSharedELFs(NamedTuple):
     native: int
     daemon_path: str
+
+
+def _private_bun_mount(mounts):
+    path = os.fsencode(_BUN_CACHE_PATH)
+    mount, _, line = authority.linux._exact_mount(mounts, path)
+    fields = line.split(b" ")
+    separator = fields.index(b"-", 6)
+    _require(
+        fields[3] == b"/"
+        and fields[6:separator] == []
+        and fields[separator + 1] == b"tmpfs"
+        and b"ro" in fields[separator + 3].split(b",")
+        and not any(name.startswith(path + b"/") for name in mounts)
+        and sum(
+            row.split(b" ")[2] == fields[2]
+            for rows in mounts.values()
+            for _, _, row in rows
+        )
+        == 1
+    )
+    return mount
+
+
+class _BunCache:
+    """One verified embedded OpenTUI member, separate from writable scratch."""
+
+    def __init__(self, pins, sources, deadline):
+        _require(type(sources) is first_exec._PinnedSharedELFs)
+        _budget(deadline)
+        native = sources.recheck(deadline=deadline).native
+        self._sources = sources
+        self._name = _OPENTUI_NAME.format(os.geteuid())
+        self._thread = os.getpid(), current_thread()
+        self._live = True
+        call = _kernel()
+        self._fd = _detach_tmpfs(pins, call, size=b"9m")
+        # Native cache hits check UID, length and file type, not bytes.
+        # Copy from this exact signed executable and hash before placement.
+        _copy_elf(
+            self._fd,
+            self._name,
+            native,
+            _OPENTUI_MEMBER,
+            deadline,
+            member_offset=_OPENTUI_OFFSET,
+        )
+        _make_superblock_readonly(call, self._fd)
+        self._member = self._check_contents(self._fd)
+        _require(sources.recheck(deadline=deadline).native == native)
+
+    def _check_contents(self, root):
+        _readonly(root)
+        current = os.fstat(root)
+        _require(
+            current.st_uid == os.geteuid() and stat.S_IMODE(current.st_mode) == 0o700
+        )
+        with ExitStack() as pins:
+            directory = _open(pins, ".", os.O_DIRECTORY | os.O_CLOEXEC, root)
+            with os.scandir(directory) as members:
+                entry = next(members, None)
+                _require(
+                    entry is not None
+                    and entry.name == self._name
+                    and next(members, None) is None
+                )
+            member = _open(
+                pins, self._name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, root
+            )
+            info = os.fstat(member)
+            _require(
+                stat.S_ISREG(info.st_mode)
+                and stat.S_IMODE(info.st_mode) == _OPENTUI_MEMBER[1]
+                and info.st_uid == current.st_uid
+                and info.st_nlink == 1
+                and info.st_size == _OPENTUI_MEMBER[0]
+                and prepared._mount(member) == prepared._mount(root)
+            )
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_uid,
+            info.st_gid,
+            info.st_nlink,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    def _current(self, deadline):
+        _budget(deadline)
+        _require(self._live and self._thread == (os.getpid(), current_thread()))
+        _require(self._check_contents(self._fd) == self._member)
+        self._sources.recheck(deadline=deadline)
+
+    def mount_fd(self, *, deadline):
+        """Borrow the original detached descriptor; it is never duplicated here."""
+        self._current(deadline)
+        return self._fd
+
+    def check_placed(self, view, sibling, *, deadline):
+        """Corroborate the exact name only inside the existing protected view."""
+        try:
+            _require(
+                type(view) is _ShellView
+                and type(sibling) is terminal_sibling._LocalSibling
+                and view._sources is self._sources
+                and sibling._profile is view._profile
+                and sibling.current(deadline=deadline) is sibling
+            )
+            view.check_placed(deadline=deadline)
+            self._current(deadline)
+            with ExitStack() as pins:
+                target = authority.linux._keep(
+                    pins,
+                    authority.linux._openat2(
+                        view._root,
+                        os.fsencode(_BUN_CACHE_PATH[1:]),
+                        _PATH_DIR,
+                        cross=True,
+                    ),
+                )
+                mounts = authority._mount_table(sibling._task)
+                _require(
+                    prepared._mount(target) == _private_bun_mount(mounts)
+                    and os.path.samestat(os.fstat(self._fd), os.fstat(target))
+                    and self._check_contents(target) == self._member
+                )
+            _require(sibling.current(deadline=deadline) is sibling)
+            return self
+        except (OSError, ValueError, OverflowError):
+            self._live = False
+            raise ShellViewError() from None
+
+    def check_loaded(self, pid, sibling, *, deadline):
+        """Require the verified member in the ready native's executable maps.
+
+        This check deliberately makes no claim about unrelated anonymous
+        mappings. Executable-memory admission belongs to the issuer.
+        """
+        self._current(deadline)
+        _require(
+            type(pid) is int
+            and 1 < pid <= 2**31 - 1
+            and type(sibling) is terminal_sibling._LocalSibling
+        )
+        with ExitStack() as held:
+            task = _open(held, str(pid), _PATH_DIR, sibling._proc)
+            maps = _shell_file(held, task, "maps", _MAX_EXEC_METADATA)
+        _require(maps.endswith(b"\n"))
+        path = os.fsencode(f"{_BUN_CACHE_PATH}/{self._name}")
+        device, inode = self._member[:2]
+        target = f"{os.major(device):02x}:{os.minor(device):02x}".encode("ascii")
+        number = str(inode).encode("ascii")
+        executable = False
+        for row in maps.splitlines():
+            fields = row.split(maxsplit=5)
+            _require(len(fields) in (5, 6))
+            if fields[5:] == [path] or fields[3:5] == [target, number]:
+                _require(
+                    fields[5:] == [path]
+                    and fields[3:5] == [target, number]
+                    and not (b"w" in fields[1] and b"x" in fields[1])
+                )
+                executable |= fields[1] == b"r-xp"
+        _require(executable)
+        self._current(deadline)
+
+
+@contextmanager
+def stage_bun_cache(sources, *, deadline):
+    """Stage only a detached mount. No stock environment or launch is admitted.
+
+    Call from the original sibling before native spawn. An independently
+    measured issuer must place it only at the fixed path, keep its superblock
+    private, and prove the process's actual loader inputs.
+    This does not qualify general TMPDIR, native JIT policy or another module.
+    """
+    with ExitStack() as pins:
+        try:
+            cache = _BunCache(pins, sources, deadline)
+        except (OSError, ValueError, OverflowError):
+            raise ShellViewError() from None
+        try:
+            yield cache
+        finally:
+            cache._live = False
 
 
 class _ShellView:
@@ -226,16 +454,7 @@ class _ShellView:
             )
         # There are no writes outstanding, no pathname mounts, and no source
         # file aliases: these bytes were copied from the original sealed FDs.
-        attrs = (ctypes.c_uint64 * 4)(_RDONLY | _NOSUID | _NODEV, 0, 0, 0)
-        self._call(
-            _MOUNT_SETATTR,
-            view,
-            b"",
-            _AT_EMPTY_PATH,
-            ctypes.byref(attrs),
-            ctypes.sizeof(attrs),
-        )
-        _readonly(view)
+        _make_readonly(self._call, view)
         self._check_scope(deadline)
         sources.recheck(deadline=deadline)
 
@@ -445,6 +664,70 @@ class _ShellView:
         self.check_placed(deadline=deadline)
         sources = self._sources.recheck(deadline=deadline)
         return _PlacedSharedELFs(sources.native, "/" + _DAEMON)
+
+    def check_selected_daemon(self, daemon, *, deadline):
+        """Check identity and closure of the already pinned daemon at BIND."""
+        if __package__:
+            from .web_studio_guest_terminal_exit import _Process
+        else:
+            from web_studio_guest_terminal_exit import _Process
+
+        try:
+            selected = self.shared_executables(deadline=deadline)
+            _require(type(daemon) is _Process)
+            daemon.current()
+            with ExitStack() as held:
+                task = _open(held, daemon._path, _PATH_DIR)
+                path = selected.daemon_path[1:]
+                exe = authority.linux._keep(
+                    held,
+                    authority.linux._openat2(
+                        self._root,
+                        os.fsencode(path),
+                        os.O_PATH | os.O_NOFOLLOW,
+                        cross=True,
+                    ),
+                )
+                process_root = _open(held, "root", _PATH_DIR & ~os.O_NOFOLLOW, task)
+                _require(
+                    authority._same_mount(process_root, self._root)
+                    and authority._same_mount(
+                        exe,
+                        _open(held, "exe", os.O_PATH | os.O_CLOEXEC, task),
+                    )
+                    and os.path.samestat(os.fstat(exe), daemon._exe)
+                    and _shell_file(held, task, "cmdline", 4096).split(b"\0", 1)[0]
+                    == os.fsencode(selected.daemon_path)
+                )
+                selected_libs = (
+                    "ld-linux-x86-64.so.2",
+                    "libc.so.6",
+                    "libpthread.so.0",
+                    "libdl.so.2",
+                    "librt.so.1",
+                    "libutil.so.1",
+                )
+                mapped = {
+                    (info.st_dev, info.st_ino)
+                    for info in (
+                        os.fstat(exe),
+                        *(
+                            os.stat(_LIB + lib, dir_fd=self._view)
+                            for lib in selected_libs
+                        ),
+                    )
+                }
+                _require(
+                    len(mapped) == 7
+                    and _executable_mappings(
+                        _shell_file(held, task, "maps", _MAX_EXEC_METADATA)
+                    )
+                    == mapped
+                )
+            daemon.current()
+            self.check_placed(deadline=deadline)
+        except (OSError, ValueError, OverflowError):
+            raise ShellViewError() from None
 
 
 @contextmanager

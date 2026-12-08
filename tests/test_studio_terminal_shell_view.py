@@ -474,6 +474,124 @@ def _placement(root, artifacts):
 
 
 class StudioShellViewTests(unittest.TestCase):
+    def test_bun_cache_mount_requires_one_private_readonly_tmpfs_superblock(self):
+        path = view._BUN_CACHE_PATH.encode()
+        expected = b"41 20 0:82 / " + path + b" ro,nosuid,nodev - tmpfs tmpfs ro\n"
+        parse = view.authority.linux._mounts
+        self.assertEqual(view._private_bun_mount(parse(expected)), 41)
+        alias = b"42 20 0:82 / /tmp/alias rw - tmpfs tmpfs ro\n"
+        child = b"42 41 0:83 / " + path + b"/sub ro - tmpfs tmpfs ro\n"
+        for rows in (
+            expected.replace(b"tmpfs tmpfs ro", b"tmpfs tmpfs rw"),
+            expected.replace(b"nodev - ", b"nodev shared:5 - "),
+            expected.replace(b"0:82 / ", b"0:82 /sub "),
+            expected + alias,
+            expected + child,
+        ):
+            with self.subTest(rows=rows), self.assertRaises(view.ShellViewError):
+                view._private_bun_mount(parse(rows))
+
+    def test_bun_cache_mapping_is_the_exact_inode_without_a_writable_code_mapping(self):
+        cache = object.__new__(view._BunCache)
+        cache._name = ".bun-fixture.so"
+        cache._member = (os.makedev(0, 82), 40)
+        cache._current = lambda deadline: None
+        sibling = object.__new__(view.terminal_sibling._LocalSibling)
+        with ExitStack() as held:
+            root = Path(held.enter_context(tempfile.TemporaryDirectory()))
+            (root / "10").mkdir()
+            sibling._proc = view._open(held, root, view._PATH_DIR)
+            path = f"{view._BUN_CACHE_PATH}/{cache._name}".encode()
+            exact = b"1000-2000 r-xp 00000000 00:52 40 " + path + b"\n"
+            deadline = monotonic() + 5
+            for raw, allowed in (
+                (exact, True),
+                (exact.replace(b" 40 ", b" 41 "), False),
+                (exact.replace(b"r-xp", b"rwxp"), False),
+                (exact.replace(path, b"/other/library.so"), False),
+            ):
+                with (
+                    self.subTest(raw=raw),
+                    patch.object(view, "_shell_file", return_value=raw),
+                ):
+                    if allowed:
+                        cache.check_loaded(10, sibling, deadline=deadline)
+                    else:
+                        with self.assertRaises(view.ShellViewError):
+                            cache.check_loaded(10, sibling, deadline=deadline)
+
+    def test_bun_cache_copies_the_exact_member_of_the_sealed_native_descriptor(self):
+        tool = shutil.which("unshare")
+        if tool is None:
+            self.skipTest("unshare is unavailable")
+        prefix = (
+            tool,
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--propagation",
+            "private",
+        )
+        check = subprocess.run((*prefix, "/bin/true"), capture_output=True, timeout=4)
+        if check.returncode != 0:
+            self.skipTest("disposable user/mount namespaces are unavailable")
+        source = r"""
+from contextlib import ExitStack
+import errno
+from hashlib import sha256
+import os
+from time import monotonic
+from unittest.mock import Mock, patch
+from oc_box import studio_terminal_shell_view as view
+
+good = b"synthetic module"
+offset = 3
+member = (len(good), 0o400, sha256(good).hexdigest())
+scope = object.__new__(view.first_exec._PinnedSharedELFs)
+with ExitStack() as held:
+    fd = os.memfd_create("test-pinned-native", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    held.callback(os.close, fd)
+    assert os.write(fd, b"ELF" + good + b"padding") == offset + len(good) + 7
+    view.first_exec.private_memory.seal(fd)
+    sources = type("SyntheticSources", (), {"native": fd})()
+    with (
+        patch.object(view.first_exec._PinnedSharedELFs, "recheck", Mock(return_value=sources)),
+        patch.object(view, "_OPENTUI_OFFSET", offset),
+        patch.object(view, "_OPENTUI_MEMBER", member),
+    ):
+        deadline = monotonic() + 5
+        with view.stage_bun_cache(scope, deadline=deadline) as cache:
+            root = cache.mount_fd(deadline=deadline)
+            with os.fdopen(os.open(cache._name, os.O_RDONLY | os.O_NOFOLLOW,
+                                  dir_fd=root), "rb") as file:
+                assert file.read() == good
+            try:
+                os.open("foreign", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root)
+            except OSError as error:
+                assert error.errno == errno.EROFS
+            else:
+                raise AssertionError("writable staged cache")
+        try:
+            cache.mount_fd(deadline=deadline)
+        except view.ShellViewError:
+            pass
+        else:
+            raise AssertionError("stale cache pin")
+        with patch.object(view, "_OPENTUI_OFFSET", offset + 1):
+            try:
+                with view.stage_bun_cache(scope, deadline=deadline):
+                    raise AssertionError("wrong embedded member accepted")
+            except view.ShellViewError:
+                pass
+"""
+        result = subprocess.run(
+            (*prefix, sys.executable, "-B", "-c", source),
+            env=_ENV,
+            capture_output=True,
+            timeout=12,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
     def test_first_exec_mappings_reject_anonymous_or_unexpected_kernel_regions(self):
         raw = (
             b"01000-02000 r-xp 00000000 00:2a 41 /usr/bin/bash\n"
