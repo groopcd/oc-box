@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -14,12 +15,13 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from oc_box import studio_approval as protocol
+from oc_box import native_preflight, studio_approval as protocol
 from oc_box import workspace_podman
 from tools.studio_installed_fixture import (
     conversion_case_supervisor as supervisor,
     conversion_decline as donor,
     conversion_deployment as deployment,
+    conversion_deployment_inputs as inputs,
     conversion_case_provision as provision,
     conversion_lifecycle_trace as trace,
     conversion_lifecycle_witness as witness,
@@ -33,10 +35,17 @@ class DeploymentTests(TestCase):
         if os.getuid() != 0:
             self.skipTest("root-owned synthetic descriptors")
         with ExitStack() as files:
-            archive = os.memfd_create("test-approval-sdk", os.MFD_CLOEXEC)
+            archive = os.memfd_create(
+                "test-approval-sdk", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+            )
             files.callback(os.close, archive)
             os.fchmod(archive, 0o400)
             os.write(archive, b"synthetic archive bytes")
+            fcntl.fcntl(
+                archive,
+                fcntl.F_ADD_SEALS,
+                inputs.placement._SEALS,
+            )
             archive_fd = files.enter_context(
                 open(f"/proc/self/fd/{archive}", "rb")
             ).fileno()
@@ -47,7 +56,9 @@ class DeploymentTests(TestCase):
                 namespaces.append(fd)
             boot = b"b" * 16
             wanted = {
-                "format": "studio-conversion-deployment-v1",
+                "format": "studio-conversion-deployment-v2",
+                "case": "conversion-approve",
+                "account": {"name": "studio-firefox", "uid": 1234, "gid": 1235},
                 "boot": boot.hex(),
                 "source": "1" * 40,
                 "runner": "2" * 40,
@@ -72,18 +83,50 @@ class DeploymentTests(TestCase):
                     warm_sdk=sha256(b"synthetic archive bytes").hexdigest(),
                 ),
                 "sdk_policy_sha256": provision.sdk_policy_sha256(),
+                "artifacts": {
+                    "stage_reference": native_preflight.STAGE_IMAGES["x86_64"],
+                    "base_image": "1" * 64,
+                    "preflight_image": "2" * 64,
+                    "native": "3" * 64,
+                },
             }
-            for mutation in (None, "sdk-policy", "sdk-bytes", "expected-digest"):
+            for mutation in (
+                None,
+                "sdk-policy",
+                "sdk-bytes",
+                "expected-digest",
+                "old-format",
+                "case",
+                "account",
+                "stage-reference",
+                "namespace-alias",
+                "unsealed-sdk",
+            ):
                 with self.subTest(mutation=mutation):
                     record = {**wanted, "sha256": dict(wanted["sha256"])}
                     if mutation == "sdk-policy":
                         record["sdk_policy_sha256"] = "0" * 64
                     elif mutation == "sdk-bytes":
                         record["sha256"]["warm_sdk"] = "0" * 64
+                    elif mutation == "old-format":
+                        record["format"] = "studio-conversion-deployment-v1"
+                    elif mutation == "case":
+                        record["case"] = "conversion-decline"
+                    elif mutation == "account":
+                        record["account"] = {
+                            **wanted["account"],
+                            "name": "studio-brave",
+                        }
+                    elif mutation == "stage-reference":
+                        record["artifacts"] = {
+                            **wanted["artifacts"],
+                            "stage_reference": "node:latest",
+                        }
                     descriptor = os.memfd_create(
                         "test-approval-seal", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
                     )
                     files.callback(os.close, descriptor)
+                    os.fchmod(descriptor, 0o400)
                     raw = json.dumps(record).encode()
                     os.write(descriptor, raw)
                     fcntl.fcntl(
@@ -99,8 +142,26 @@ class DeploymentTests(TestCase):
                         if mutation == "expected-digest"
                         else sha256(raw).hexdigest()
                     )
+                    candidate_fds = tuple(namespaces)
+                    if mutation == "namespace-alias":
+                        alias = os.dup(namespaces[-2])
+                        files.callback(os.close, alias)
+                        candidate_fds = (*namespaces[:-1], alias)
+                    candidate_sdk = archive_fd
+                    if mutation == "unsealed-sdk":
+                        unsealed = os.memfd_create(
+                            "unsealed-sdk", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+                        )
+                        files.callback(os.close, unsealed)
+                        os.fchmod(unsealed, 0o400)
+                        os.write(unsealed, b"synthetic archive bytes")
+                        candidate_sdk = files.enter_context(
+                            open(f"/proc/self/fd/{unsealed}", "rb")
+                        ).fileno()
                     with (
                         patch.object(deployment.registry, "_require_guest_root"),
+                        patch.object(protocol, "boot_identity", return_value=boot),
+                        patch.object(inputs.ReviewedInputs, "account_current"),
                         patch.object(deployment.link.Topology, "identities"),
                         patch.object(
                             deployment.passive,
@@ -115,8 +176,8 @@ class DeploymentTests(TestCase):
                             boot=boot,
                             source_commit=wanted["source"],
                             runner_commit=wanted["runner"],
-                            namespace_fds=tuple(namespaces),
-                            sdk_fd=archive_fd,
+                            namespace_fds=candidate_fds,
+                            sdk_fd=candidate_sdk,
                             interpreter_sha256="a" * 64,
                             deadline_ns=monotonic_ns() + 2 * protocol.SECOND,
                         )
@@ -126,10 +187,60 @@ class DeploymentTests(TestCase):
                                     bound.measurements.warm_sdk,
                                     wanted["sha256"]["warm_sdk"],
                                 )
+                                self.assertEqual(
+                                    (bound.inputs.uid, bound.inputs.gid), (1234, 1235)
+                                )
+                                bound.claim(bound.deadline_ns)
+                                with self.assertRaises(protocol.Unverified):
+                                    bound.claim(bound.deadline_ns)
                             self.assertEqual(executable.call_count, 5)
                         else:
-                            with self.assertRaises(protocol.Unverified), use:
+                            with (
+                                self.assertRaises(
+                                    (inputs.InputsRefused, protocol.Unverified)
+                                ),
+                                use,
+                            ):
                                 self.fail("invalid deployment was admitted")
+                            executable.assert_not_called()
+
+    def test_reviewed_artifacts_reject_substitution_and_keep_original_file_pins(self):
+        with TemporaryDirectory() as directory:
+            batch = Path(directory)
+            root = batch / "inputs"
+            root.mkdir(mode=0o700)
+            native = root / "opencode"
+            shutil.copyfile("/usr/bin/true", native)
+            native.chmod(0o500)
+            image = root / "image.archive"
+            preflight = root / "preflight-image.archive"
+            for path, label in (
+                (image, b"base image"),
+                (preflight, b"preflight image"),
+            ):
+                path.write_bytes(label)
+                path.chmod(0o400)
+            digests = tuple(
+                sha256(path.read_bytes()).hexdigest()
+                for path in (image, preflight, native)
+            )
+            reviewed = inputs.ReviewedInputs(os.getuid(), os.getgid(), digests)
+            with ExitStack() as files:
+                pins = reviewed.artifacts_current(
+                    files, batch, monotonic_ns() + protocol.SECOND
+                )
+                self.assertEqual(
+                    [Path(pin.path) for pin in pins], [image, preflight, native]
+                )
+                preflight.rename(root / "other.archive")
+                preflight.write_bytes(b"unreviewed bytes")
+                preflight.chmod(0o400)
+                with self.assertRaises(workspace_podman.InventoryError):
+                    pins[1].recheck()
+            with ExitStack() as files, self.assertRaises(inputs.InputsRefused):
+                reviewed.artifacts_current(
+                    files, batch, monotonic_ns() + protocol.SECOND
+                )
 
     def test_kernel_access_needs_the_current_deployment(self):
         for verifier, expected in (
