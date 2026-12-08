@@ -854,6 +854,7 @@ class Custody(host.ResidentExecCustody):
 
         if not (
             self._on_owner_thread()
+            and not self._terminal_uncertain
             and type(binding) is _TerminalBinding
             and binding is self._first_terminal
         ):
@@ -872,8 +873,27 @@ class Custody(host.ResidentExecCustody):
                 and attempt.terminal is binding.created
                 and attempt.minted_project is not None
             )
+            # Worker-owned exit alone is not counted drain. Freeze the
+            # authenticated loan client only after the original foreground
+            # proves ingress closed and every terminal/relay activity retired.
+            if __package__:
+                from .web_guest_duplex_exec import _bound_socket_client
+            else:
+                from web_guest_duplex_exec import _bound_socket_client
+
+            foreground = binding.pin.foreground
+            identity = binding.created.identity
+            _require(
+                foreground._resident_work_fenced(
+                    deadline=deadline, terminal_pending=pending
+                )
+                is identity
+            )
+            channel = _bound_socket_client(foreground.owner, identity)
+            _require(channel is not None)
+            channel.fence_for_exit()
             self._terminal_exchange(
-                binding.pin.foreground,
+                foreground,
                 prepared_wire.TerminalExit(
                     binding.created.pty_id,
                     binding.created.pty_pid,
@@ -881,9 +901,10 @@ class Custody(host.ResidentExecCustody):
                 deadline=deadline,
                 pending=pending,
             )
+            channel.close()
             self._first_terminal = pending
             return receipt
-        except Exception:
+        except (KeyboardInterrupt, Exception):
             self._terminal_uncertain = True
             return None
 

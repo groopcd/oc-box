@@ -2,6 +2,7 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import select
+import socket
 from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
@@ -36,6 +37,8 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
         lane._created = lane._project = None
         lane._create_attempted = lane._bind_attempted = False
         lane._bound = None
+        lane._loan_server = None
+        lane._loan_drained = False
         lane._shell = Mock(spec=placed.shell_view._ShellView)
         lane._terminal = Mock(
             _daemon=SimpleNamespace(pid=21), _shell=SimpleNamespace(pid=22)
@@ -305,6 +308,171 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
             lane._bun_cache.check_loaded.assert_called_once_with(
                 self.identity.pid, lane._sibling, deadline=self.deadline
             )
+
+
+class PlacedLoanWaitTests(unittest.TestCase):
+    def test_positive_shell_reap_is_only_a_loan_process_observation(self):
+        witness = object.__new__(placed._PlacedFirstTerminal)
+        witness._native = Mock(pid=17)
+        witness._baseline = {1, 17}
+        witness._daemon = Mock(pid=21)
+        witness._shell = Mock(pid=22)
+        witness._census = Mock()
+        witness._capture_graph = Mock()
+        witness._normal_exit = witness._only_daemon = False
+        deadline = monotonic() + 2
+        witness._shell.gone.return_value = False
+        self.assertEqual(witness.loan_processes(deadline=deadline), (21, 22))
+        witness._capture_graph.assert_called_once()
+        witness._shell.gone.return_value = True
+        self.assertEqual(witness.loan_processes(deadline=deadline), (21,))
+        witness._shell.reaped.assert_called_once()
+        witness._census.assert_called_once_with({1, 17, 21}, deadline)
+        self.assertFalse(witness._normal_exit or witness._only_daemon)
+
+    def exercise(self, case):
+        with ExitStack() as held:
+            ends = []
+            for _ in range(2):
+                rfd, wfd = os.pipe()
+                ends.append(
+                    (
+                        held.enter_context(os.fdopen(rfd, "rb", buffering=0)),
+                        held.enter_context(os.fdopen(wfd, "wb", buffering=0)),
+                    )
+                )
+            (source, host_input), (host_output, sink) = ends
+            incoming, outgoing = socket.socketpair(
+                socket.AF_UNIX, socket.SOCK_SEQPACKET
+            )
+            held.enter_context(incoming)
+            held.enter_context(outgoing)
+            host_life, keep_alive = os.pipe()
+            held.callback(os.close, host_life)
+            held.callback(os.close, keep_alive)
+            authority = placed.prepared.GuestAuthority(source, sink)
+            authority._seal = b"s" * placed.wire.SEAL_SIZE
+            authority._identity = object()
+            authority._sequence = 8
+            lane = object.__new__(placed._PlacedPrepared)
+            lane._loan_server = None
+            lane._loan_drained = False
+            lane._bound = placed.wire.TerminalBind("ptyOriginal", 22)
+            lane._created = placed.wire.TerminalBind("ptyOriginal", 22)
+            lane._exited = None
+            witness = object.__new__(placed._PlacedFirstTerminal)
+            witness._identity = authority._identity
+            witness._daemon = SimpleNamespace(pid=21)
+            witness._shell = SimpleNamespace(pid=22)
+            witness.loan_processes = Mock(return_value=(21, 22))
+            witness.observe_normal_exit = Mock()
+            lane._terminal = witness
+            lane._peer = object()
+            lane._shell = Mock(spec=placed.shell_view._ShellView)
+            lane._ready = Mock(return_value=authority._identity)
+            lane._grant = Mock(side_effect=lambda _: setattr(authority, "_sequence", 9))
+            entry = object.__new__(placed._PlacedEntry)
+            entry._placed = lane
+            authority._held = entry
+            lane.owner = SimpleNamespace(
+                authority=authority,
+                entry=entry,
+                _placed=lane,
+                _final_ready=False,
+                _history_witness=None,
+            )
+            server = object.__new__(placed.loan.OwnerSocketServer)
+            server._owner = authority._pid, authority._thread
+            server._wire, server._seal = incoming, authority._seal
+            server._peer, server._fenced, server._serial = lane._peer, False, 0
+            server._pidfd = os.dup(host_life)
+            held.callback(server.close)
+            frame = placed.wire.terminal_frame(
+                placed.wire.TerminalExit("ptyOriginal", 22), authority._seal, 9
+            )
+
+            def one_loan(*, deadline, current):
+                self.assertLess(deadline - monotonic(), 5)
+                self.assertEqual(incoming.recv(1), b"L")
+                if case == "unknown-tree":
+                    witness.loan_processes.side_effect = (
+                        placed.prepared.PreparedProfileError
+                    )
+                if case == "shell-reaped":
+                    witness.loan_processes.return_value = (21,)
+                current(deadline)
+                if case == "interrupted":
+                    authority._interrupted = True
+                    raise KeyboardInterrupt
+                if case == "incomplete-transfer":
+                    raise placed.loan.TerminalLoanError()
+                witness.observe_normal_exit.assert_not_called()
+                server._serial += 1
+                host_input.write(frame)
+
+            server.serve_next = Mock(side_effect=one_loan)
+            if case == "no-bind":
+                lane._bound = None
+            if case == "queued-before-bind":
+                lane._bound = None
+                owner = object.__new__(placed._PlacedSupervisor)
+                owner._placed, owner.authority, owner.entry = lane, authority, entry
+                lane.owner = owner
+            if case == "early-settle":
+                host_input.write(placed.wire.SETTLE + authority._seal)
+            elif case == "queued-at-exit":
+                server._serial = 0
+                host_input.write(frame)
+            elif case == "host-lost":
+                outgoing.close()
+            if case not in ("host-lost", "early-settle"):
+                outgoing.send(b"L")
+
+            with patch.object(placed.history, "_exact_native"):
+                if case in ("live", "shell-reaped"):
+                    lane._requests = Mock()
+                    self.assertIs(lane.wait_for_terminal_exit(server), witness)
+                    extras = (21,) if case == "shell-reaped" else (21, 22)
+                    self.assertEqual(lane._ready.call_args_list[0].args, extras)
+                    witness.observe_normal_exit.assert_called_once()
+                    self.assertTrue(lane._loan_drained)
+                    ack = placed.wire.terminal_ack(authority._seal, frame)
+                    self.assertEqual(host_output.read(len(ack)), ack)
+                else:
+                    with self.assertRaises((ValueError, KeyboardInterrupt)):
+                        if case == "queued-before-bind":
+                            lane.owner.finish_terminal_owner(server)
+                        else:
+                            lane.wait_for_terminal_exit(server)
+                    witness.observe_normal_exit.assert_not_called()
+                    self.assertFalse(lane._loan_drained)
+                    self.assertFalse(select.select([host_output], [], [], 0)[0])
+            if case in (
+                "no-bind",
+                "queued-before-bind",
+                "queued-at-exit",
+                "early-settle",
+                "host-lost",
+            ):
+                server.serve_next.assert_not_called()
+            if case != "no-bind":
+                self.assertEqual(server.fileno(), -1)
+
+    def test_placed_loan_and_exit_use_the_original_wait(self):
+        for case in (
+            "live",
+            "shell-reaped",
+            "no-bind",
+            "queued-before-bind",
+            "early-settle",
+            "queued-at-exit",
+            "unknown-tree",
+            "interrupted",
+            "incomplete-transfer",
+            "host-lost",
+        ):
+            with self.subTest(case=case):
+                self.exercise(case)
 
 
 class LivePreparedFileTests(unittest.TestCase):

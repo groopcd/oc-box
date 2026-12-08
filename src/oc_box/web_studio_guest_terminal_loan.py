@@ -254,7 +254,7 @@ class OwnerSocketClient:
         self._process = os.getpid()
         self._lock = Lock()
         self._serial = 0
-        self._closed = False
+        self._fenced = self._closed = False
 
     def take(self, *, deadline):
         """Return the sole socket only after the owner confirms its copy closed."""
@@ -266,7 +266,7 @@ class OwnerSocketClient:
         _require(remaining > 0 and self._lock.acquire(timeout=remaining))
         attempted = False
         try:
-            _require(not self._closed)
+            _require(not self._closed and not self._fenced)
             until = int(deadline * _SECOND)
             # A waiter that expires without issuing a request has not
             # spent any step or made the shared channel uncertain.
@@ -306,6 +306,20 @@ class OwnerSocketClient:
             if attempted:
                 self._close()
             raise
+        finally:
+            self._lock.release()
+
+    def fence_for_exit(self):
+        """Stop loans after counted host drain; keep custody alive for EXIT."""
+        _require(
+            self._process == os.getpid()
+            and current_thread() is main_thread()
+            and self._lock.acquire(blocking=False)
+        )
+        try:
+            _require(not self._closed and not self._fenced and self._serial > 0)
+            _quiet(self._wire, self._pidfd)
+            self._fenced = True
         finally:
             self._lock.release()
 
@@ -373,12 +387,19 @@ class OwnerSocketServer:
         self._pidfd = watch
         self._owner = os.getpid(), current_thread()
         self._serial = 0
+        self._fenced = False
 
-    def serve_next(self, *, deadline):
+    def serve_next(self, *, deadline, current=None):
         """Process one available request under the retained carrier's budget."""
-        _require(self._owner == (os.getpid(), current_thread()))
         _require(
-            type(deadline) in (int, float) and 0 < deadline - monotonic() <= _WINDOW
+            self._owner == (os.getpid(), current_thread())
+            and not self._fenced
+            and self._pidfd is not None
+        )
+        _require(
+            type(deadline) in (int, float)
+            and 0 < deadline - monotonic() <= _WINDOW
+            and (current is None or callable(current))
         )
         wire, bound = self._wire, int(deadline * _SECOND)
         try:
@@ -394,11 +415,19 @@ class OwnerSocketServer:
             _deadline(cutoff)
             self._serial = serial
             _quiet(wire, self._pidfd)
-            with self._peer.connect(deadline=cutoff / _SECOND) as stream:
+            until_seconds = cutoff / _SECOND
+            if current is not None:
+                current(until_seconds)
+            with self._peer.connect(deadline=until_seconds) as stream:
+                if current is not None:
+                    current(until_seconds)
                 _quiet(wire, self._pidfd)
                 _send(wire, _pack(b"TSL1", seal, serial, nonce, until), cutoff, stream)
             # The connection context has closed its own socket before the
             # host can admit this connection to a counted worker.
+            if current is not None:
+                current(until_seconds)
+            _quiet(wire, self._pidfd)
             _send(wire, _pack(b"TSC1", seal, serial, nonce, until), cutoff)
         except (OSError, ValueError, OverflowError):
             self.close()
@@ -409,6 +438,22 @@ class OwnerSocketServer:
 
     def fileno(self):
         return self._wire.fileno()
+
+    def fence_for_exit(self):
+        """Keep validating the original channel but answer no more requests."""
+        _require(
+            self._owner == (os.getpid(), current_thread())
+            and not self._fenced
+            and self._serial > 0
+        )
+        self.check_exit()
+        self._fenced = True
+
+    def check_exit(self):
+        _require(
+            self._owner == (os.getpid(), current_thread()) and self._pidfd is not None
+        )
+        _quiet(self._wire, self._pidfd)
 
     def close(self):
         if self._pidfd is not None:
