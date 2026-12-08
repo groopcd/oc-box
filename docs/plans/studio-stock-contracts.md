@@ -168,6 +168,13 @@ clones of the same project and private-home mounts. An extra procfs alias
 can expose the sibling's daemon path or descriptors even when PID translation
 and TCP isolation work.
 
+The pre-staging clone readback compares each mount with the original's
+effective target and parent, including procfs masks and read-only protections.
+It refuses new mounts and changes to mount options or backing. It samples
+the same table again after the descriptor walk; this still requires
+independent exclusion of mount changes. Later private cache, daemon, and
+devpts placement require separate evidence and are outside this readback.
+
 The private CREATE connector uses the same authenticated TCP socket for
 its native identity check and request. It sends one fixed stock Bash
 request, with `--noprofile --norc -i` and the sealed Readline configuration;

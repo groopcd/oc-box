@@ -27,6 +27,15 @@ belong to the separate experiments below.
 The installed production input gate still refuses. Separating read-only
 admission should not provide a fallback from a refused Send-capable launch.
 
+The synthetic browser provider used by the acceptance fixture currently starts
+through ordinary Podman exec. Its loopback listener cannot receive a request
+from a placed Terminal owner's private network namespace. The API socket
+loan runs in the other direction, to OpenCode. A fixture provider endpoint
+also needs to exclude the Terminal shell and ordinary workspace peers; a
+fixed synthetic credential and a sibling-local listener do not identify
+the exact native caller. Preserve the per-slot Chat and Original Send
+checks, provider completion, and exact retirement as separate evidence.
+
 ## Separate endpoint experiment
 
 The prepared Studio carrier denies all providers. The unserved
