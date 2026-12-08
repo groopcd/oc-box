@@ -182,9 +182,13 @@ OpenCode, embedded PTY daemon, and Bash. An isolated stock probe selected
 the immutable daemon through `OPENCODE_PTY_BIN` and refused a missing path
 without falling back to the cache. It reached the verified daemon but did
 not create a PTY. OpenCode also mapped an embedded library from writable
-scratch. The placed carrier still has to establish immutable startup and
-daemon selection together. Keep the original managed configuration visible
-in the placed process.
+scratch. A subsequent isolated launch mapped that exact OpenTUI member from
+the sealed cache, with the cache anchored under the original root. It also had
+the stock JavaScriptCore writable-executable JIT pool. Turning off JIT or
+denying writable-executable memory removed the OpenTUI mapping despite
+listener readiness. The placed carrier still has to exclude unreviewed
+startup inputs and retain the original effective execution policy through
+BIND. Keep the original managed configuration visible.
 
 The parked-child OCI verifier requires a trusted binding between the original
 running init, its effective filter and LSM state, and the child that will
