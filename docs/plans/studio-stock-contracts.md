@@ -202,7 +202,13 @@ root. With Podman 5.4.2, a one-invocation runtime-root override is absent
 from conmon's exit callback and later ordinary stop and recovery commands;
 successful `inspect` can still describe a container whose runtime cannot be
 found by those commands. The stock shared root has not been qualified for
-the required creation-time filter proof.
+the required creation-time filter proof. A source-based proof would need
+custody of the relevant shared cache objects from their creation, including
+exclusion of earlier writable aliases held by other workspace processes.
+Stopping the selected workspace does not establish that custody. The
+protected supervisor, native owner, daemon, and shell recheck the two
+effective x86 speculation controls; those readbacks do not identify
+the program loaded by the original init.
 
 The same startup hold must protect path lookup as well as file contents.
 This includes candidate config names that are absent, project and managed
