@@ -660,6 +660,61 @@ class PinnedArchiveServiceTests(_OperationFixture):
                 )
                 self.child.retire.assert_called_once_with()
 
+    def test_pinned_archive_service_supports_audited_250_and_blocks_cross_release_digest(
+        self,
+    ):
+        host_250 = HostBinary(10, (), history_reader._DISCONNECT_READER_250_DIGEST)
+        env_250 = history_reader.fence_environment(self.env, version="2.5.0")
+        with self.assertRaises(writer.WriterRefusal) as mismatch:
+            with writer.pinned_archive_service(
+                host_250,
+                env_250,
+                self.cwd,
+                gate=contextlib.nullcontext,
+                deadline=deadline(),
+                version="2.5.0",
+            ):
+                self.fail("yielded with 2.4.3 /api/info identity")
+        self.assertEqual(mismatch.exception.category, "identity")
+        self.child.retire.assert_called_once_with()
+
+        self.child.reset_mock()
+        self.identity["version"] = "2.5.0"
+        with writer.pinned_archive_service(
+            host_250,
+            env_250,
+            self.cwd,
+            gate=contextlib.nullcontext,
+            deadline=deadline(),
+            version="2.5.0",
+        ) as connection:
+            self.assertEqual(connection["url"], "http://127.0.0.1:1234")
+        self.child.start.assert_called_once()
+        self.child.retire.assert_called_once_with()
+
+        self.child.reset_mock()
+        for host, env, release, category in (
+            (self.host, env_250, "2.5.0", "unsupported"),
+            (host_250, self.env, "2.4.3", "unsupported"),
+            (host_250, env_250, "2.5.1", "unsupported"),
+            (host_250, self.env, "2.5.0", "binding"),
+        ):
+            with (
+                self.subTest(release=release, category=category),
+                self.assertRaises(writer.WriterRefusal) as failure,
+            ):
+                with writer.pinned_archive_service(
+                    host,
+                    env,
+                    self.cwd,
+                    gate=contextlib.nullcontext,
+                    deadline=deadline(),
+                    version=release,
+                ):
+                    self.fail("yielded after refusal")
+            self.assertEqual(failure.exception.category, category)
+        self.child.start.assert_not_called()
+
     def test_refusal_does_not_start_an_alternate_child(self):
         for options, category in (
             ({"host": HostBinary(10, (), writer._STOCK[VERSION])}, "unsupported"),

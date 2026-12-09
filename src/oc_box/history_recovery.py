@@ -92,6 +92,7 @@ COMPATIBILITY_REFUSALS = frozenset(
         "job-kind",
         "legacy-jobs",
         "machine-schema",
+        "inbox-schema",
         "invalid-active-response",
         "invalid-jobs-response",
         "active-response",
@@ -641,6 +642,7 @@ def journal_reason(reason):
         "project-state",
         "push-state",
         "space-state",
+        "workspace-state",
     ):
         return "verification"
     return reason
@@ -649,7 +651,7 @@ def journal_reason(reason):
 def exit_retry_eligible(box, data, failure):
     """Route one archival attempt, never authorize live reads or normal startup.
 
-    Recovery of a 2.4 live read failure requires the exact audited disconnect.
+    Recovery of a 2.4+ live read failure requires an audited disconnect release.
     An outer command timeout cannot establish which operation or cleanup failed.
     """
     if local_cleanup_unverified(failure) or (
@@ -659,7 +661,7 @@ def exit_retry_eligible(box, data, failure):
         return False
     release = data.get("opencode_version")
     profile = history_reader.snapshot_profile(release)
-    if profile == history_reader.SNAPSHOT_24 and (
+    if profile in history_reader.SNAPSHOT_24_PLUS and (
         getattr(failure, "history_compatibility_category", None) is not None
         or getattr(failure, "history_reader_category", None) is not None
         or getattr(failure, "history_contract_refusal", False)
@@ -668,10 +670,10 @@ def exit_retry_eligible(box, data, failure):
         return False
     if isinstance(failure, box.HistoryWaitTimeout):
         return failure.recovery_eligible
-    if profile == history_reader.SNAPSHOT_24:
+    if profile in history_reader.SNAPSHOT_24_PLUS:
         return isinstance(failure, box.HistoryPending) or (
             isinstance(failure, box.BoxError)
-            and release == "2.4.3"
+            and history_reader.audited_disconnect(release) is not None
             and getattr(failure, "history_source_read_failed", False) is True
             and getattr(failure, "history_audited_disconnect", False) is True
         )
@@ -936,10 +938,11 @@ def _recover(
             lock = workspace_service.LIFECYCLE_LOCK.get()
             if lock is None or lock[0] != path:
                 raise RecoveryError("control-state")
+            audited = history_reader.audited_disconnect(data.get("opencode_version"))
             if (
                 already_stopped
                 or guarded is not None
-                or data.get("opencode_version") != "2.4.3"
+                or audited is None
                 or data.get("devices")
                 or any(
                     name.startswith(
@@ -956,7 +959,7 @@ def _recover(
                 )
             except box.BoxError:
                 raise RecoveryError("runtime-executable-unverified") from None
-            if audited_host.digest != history_reader._DISCONNECT_READER_243_DIGEST:
+            if audited_host.digest != audited[0]:
                 raise RecoveryError("runtime-executable-unverified")
             with budget(TRANSITION_BUDGET):
                 # Verify the same implicit route used by the ordinary owner
@@ -1040,7 +1043,7 @@ def _recover(
             if not already_stopped
             and guarded is None
             and history_reader.snapshot_profile(data.get("opencode_version"))
-            == history_reader.SNAPSHOT_24
+            in history_reader.SNAPSHOT_24_PLUS
             else SNAPSHOT_BUDGET
         )
         with (
@@ -1152,6 +1155,7 @@ def _recover(
             "reader-project-state": "project-state",
             "reader-push-state": "push-state",
             "reader-space-state": "space-state",
+            "reader-workspace-state": "workspace-state",
         }.get(category, compatibility_category(compatibility_reason) or "sync-failed")
     if report is not None:
         report.reason = reason

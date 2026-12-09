@@ -3483,14 +3483,15 @@ def run_v2_history(data, action, **settings):
                 and (
                     profile == "2.3"
                     or (
-                        data.get("opencode_version") == "2.4.3"
+                        history_reader.audited_disconnect(data.get("opencode_version"))
+                        is not None
                         and runtime_safeguard.current() is None
                     )
                 )
             )
             error.history_audited_disconnect = (
                 error.history_source_read_failed
-                and profile == history_reader.SNAPSHOT_24
+                and profile in history_reader.SNAPSHOT_24_PLUS
             )
         elif message is not None and message != opencode_v2_io.NOT_READY:
             error.history_contract_refusal = True
@@ -4110,6 +4111,7 @@ def _run_host_archive(path, data, *arguments, **options):
             cwd,
             gate=history_recovery.admit,
             deadline=deadline,
+            version=data["opencode_version"],
         ) as endpoint:
             timeout = deadline - time.monotonic()
             if timeout <= 0:
@@ -4948,6 +4950,7 @@ _HISTORY_FAILURE_DETAILS = {
     "project-state": "an OpenCode project checkout could not be verified",
     "push-state": "the OpenCode store contains durable push state",
     "space-state": "the OpenCode store's space epoch could not be verified",
+    "workspace-state": "the OpenCode store contains idle workspace suspension state",
     "unsupported-version": "this OpenCode version is not supported for post-stop recovery",
     "video-state": "the OpenCode store contains durable video state",
     "machine-state": "the OpenCode store contains paired-machine state",
@@ -6240,7 +6243,8 @@ def launch_client(path, data, args, version, exported, owner=None):
             owner
             and getattr(owner, "_history_source", None) is not None
             and (
-                history_reader.snapshot_profile(version) != history_reader.SNAPSHOT_24
+                history_reader.snapshot_profile(version)
+                not in history_reader.SNAPSHOT_24_PLUS
                 or source_ready
                 or isinstance(exc, HistoryWaitTimeout)
             )

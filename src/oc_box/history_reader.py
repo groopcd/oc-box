@@ -29,12 +29,15 @@ EXPORTS = contextvars.ContextVar("oc_box_history_exports", default=None)
 # are ONLY for unregistered serve --stdio, not managed-service restart continuity.
 # No profile waives live readiness or establishes whole-container acceptance.
 SNAPSHOT_24 = "2.4"
-SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24))
+SNAPSHOT_25 = "2.5"
+SNAPSHOT_24_PLUS = frozenset((SNAPSHOT_24, SNAPSHOT_25))
+SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24, SNAPSHOT_25))
 _SHELL_SUBAGENT = frozenset(("shell", "subagent"))
 SNAPSHOT_JOB_KINDS = {
     "2.2": frozenset(("shell",)),
     "2.3": _SHELL_SUBAGENT,
     SNAPSHOT_24: _SHELL_SUBAGENT,
+    SNAPSHOT_25: _SHELL_SUBAGENT,
 }
 MAX_JOB_ROWS = 10000
 MAX_JOB_RECOVERY_BYTES = 65536
@@ -62,8 +65,10 @@ GUARD_CATEGORIES = frozenset(
         "job-limit",
         "legacy-jobs",
         "video-state",
+        "workspace-state",
         "machine-schema",
         "machine-state",
+        "inbox-schema",
         "blob-state",
         "host-service-state",
         "deadline",
@@ -139,6 +144,8 @@ def snapshot_profile(version):
         return "2.2"
     if re.fullmatch(r"2\.4\.(?:0|[1-9][0-9]*)", version):
         return SNAPSHOT_24
+    if re.fullmatch(r"2\.5\.(?:0|[1-9][0-9]*)", version):
+        return SNAPSHOT_25
     return None
 
 
@@ -204,14 +211,44 @@ def _history_source_24_queue_known(connection):
 _HISTORY_SOURCE_242_MIGRATIONS = (
     "8f8c35cabeb6bf03da9a818c7f0bfbcdb6deff336abb32637bd0393393c082eb"
 )
-# Exact audited Linux x64 stock build and sorted SQL inventory of 2.4.3.
-# Later releases can change startup behavior without changing the 2.4 major profile.
+# Exact audited Linux x64 stock builds and sorted SQL inventories for automatic
+# disconnect recovery. Later releases can change startup behavior without
+# changing the minor profile.
 _DISCONNECT_READER_243_DIGEST = (
     "a96b460eb050b92ae49ab6598d6652790870c8e211c325ad907f89ebd54ea184"
 )
 _DISCONNECT_READER_243_MIGRATIONS = (
     "e332ba68457f4ae457792da15d2bab29b917fcf182411e264f3a4836b1644fd0"
 )
+_DISCONNECT_READER_250_DIGEST = (
+    "ad7ec72fd40aa52e8d0e08061b1084f2eb3416a4eeb505078ec402c6f47e6bb5"
+)
+_DISCONNECT_READER_250_MIGRATIONS = (
+    "6838293d171c27b3ea3b82caa4fb086d022e87a5532a0316187da97b9350feb9"
+)
+_AUDITED_COMMAND_VERSIONS = {
+    "--audited-2.4.3": "2.4.3",
+    "--audited-2.5.0": "2.5.0",
+}
+
+
+def audited_disconnect(version):
+    """Return exact (digest, migration_count, migration_digest, marker) or None."""
+    if version == "2.4.3":
+        return (
+            _DISCONNECT_READER_243_DIGEST,
+            65,
+            _DISCONNECT_READER_243_MIGRATIONS,
+            "--audited-2.4.3",
+        )
+    if version == "2.5.0":
+        return (
+            _DISCONNECT_READER_250_DIGEST,
+            74,
+            _DISCONNECT_READER_250_MIGRATIONS,
+            "--audited-2.5.0",
+        )
+    return None
 
 
 def _history_source_242_refusal(connection, project):
@@ -426,7 +463,7 @@ def _check_scheduler(connection, profile):
         if len(layouts) != 1 or layouts[0][1] != "table":
             raise Refusal("schedule-schema")
         table = layouts[0][0]
-        if profile == SNAPSHOT_24 and table != "automation":
+        if profile in SNAPSHOT_24_PLUS and table != "automation":
             raise Refusal("schedule-schema")
         # 2.3.0's schedule and 2.3.1+'s automation are the two known contracts.
         # Empty old stores may migrate forward; missing/ambiguous/new shapes
@@ -693,11 +730,11 @@ def _check_jobs(connection, deadline):
     budget()
 
 
-def _check_24_state(connection):
+def _check_24_state(connection, *, profile=SNAPSHOT_24):
     """Refuse new startup work outside the native job/automation tables."""
-    # An unregistered server also starts the video poller. It can remove
-    # malformed/expired rows, acquire a leader lease, or contact a provider
-    # for a durable job created outside a session. Never read its values.
+    # An unregistered server also starts the video poller and workspace idle
+    # suspension sweep. They can remove malformed/expired rows, acquire a
+    # leader lease, write workspace/kv rows, or contact a provider.
     if (
         connection.execute(
             "SELECT 1 FROM kv WHERE key = 'video-leader' OR "
@@ -706,6 +743,14 @@ def _check_24_state(connection):
         is not None
     ):
         raise Refusal("video-state")
+    if (
+        connection.execute(
+            "SELECT 1 FROM kv WHERE key >= 'workspace.idle:' "
+            "AND key < 'workspace.idle;' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise Refusal("workspace-state")
     _table_schema(
         connection,
         "machine",
@@ -718,6 +763,30 @@ def _check_24_state(connection):
     )
     if connection.execute("SELECT 1 FROM machine LIMIT 1").fetchone() is not None:
         raise Refusal("machine-state")
+    if profile == SNAPSHOT_25:
+        _table_schema(
+            connection,
+            "session_inbox",
+            {
+                "id": ("TEXT", None, True),
+                "session_id": ("TEXT", True, False),
+                "type": ("TEXT", True, False),
+                "payload": ("TEXT", True, False),
+                "delivery": ("TEXT", True, False),
+                "wake_on_restart": ("INTEGER", True, False),
+                "enqueued_seq": ("INTEGER", True, False),
+                "time_created": ("INTEGER", True, False),
+            },
+            "inbox-schema",
+        )
+        if (
+            connection.execute(
+                "SELECT 1 FROM session_inbox WHERE typeof(wake_on_restart) != 'integer' "
+                "OR wake_on_restart NOT IN (0, 1) LIMIT 1"
+            ).fetchone()
+            is not None
+        ):
+            raise Refusal("inbox-schema")
 
 
 @contextlib.contextmanager
@@ -969,18 +1038,19 @@ def _check_database(
                 raise Refusal("schedule-schema")
             if strict:
                 _check_jobs(connection, deadline)
-            if profile == SNAPSHOT_24:
-                _check_24_state(connection)
+            if profile in SNAPSHOT_24_PLUS:
+                _check_24_state(connection, profile=profile)
             if startup_projects is not None:
-                if version != "2.4.3":
+                audited = audited_disconnect(version)
+                if audited is None:
                     raise Refusal("unsupported-version")
                 if connection.execute("PRAGMA journal_mode").fetchone() != ("wal",):
                     raise Refusal("database-unsafe")
                 reason = _startup_state_refusal(
                     connection,
                     startup_projects,
-                    65,
-                    _DISCONNECT_READER_243_MIGRATIONS,
+                    audited[1],
+                    audited[2],
                     deadline=deadline,
                     peer_controller=startup_peer_controller,
                 )
@@ -1064,8 +1134,13 @@ def fence_environment(env, *, version=None):
             ),
         }
     )
-    if snapshot_profile(version) == SNAPSHOT_24:
-        result["OPENCODE_FLAGS"] = "-machines,-sqlite_fts"
+    profile = snapshot_profile(version)
+    if profile in SNAPSHOT_24_PLUS:
+        result["OPENCODE_FLAGS"] = (
+            "-machines,-sqlite_fts,-full_codemode,-home_memory,-artifacts"
+            if profile == SNAPSHOT_25
+            else "-machines,-sqlite_fts"
+        )
         config = json.loads(result["OPENCODE_CONFIG_CONTENT"])
         config["automations"] = False
         result["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
@@ -1130,7 +1205,7 @@ def assert_host_safe(
             audited_host = getattr(CURRENT.get(), "audited_host", None)
         audited_startup = audited_host is not None
         legacy_auth_input = False
-        if snapshot_profile(release) == SNAPSHOT_24:
+        if snapshot_profile(release) in SNAPSHOT_24_PLUS:
             _check_24_host_service(time.monotonic() + _budget(remaining, 1))
             data_home = result_env.get("XDG_DATA_HOME")
             if not isinstance(data_home, str) or not Path(data_home).is_absolute():
@@ -1150,10 +1225,8 @@ def assert_host_safe(
                 else:
                     legacy_auth_input = True
         if audited_startup:
-            if (
-                release != "2.4.3"
-                or audited_host.digest != _DISCONNECT_READER_243_DIGEST
-            ):
+            audited = audited_disconnect(release)
+            if audited is None or audited_host.digest != audited[0]:
                 raise Refusal("runtime-executable-unverified")
             command = [audited_host.command(box), "debug", "paths", "db"]
         else:
@@ -1244,7 +1317,7 @@ def _remote_environment(home, *, version=None):
 
 
 @contextlib.contextmanager
-def _stock_243_executable(binary, deadline):
+def _stock_executable(binary, deadline, expected_digest):
     """Open the fixed private runtime and execute only its verified ELF."""
     prefix = Path("/opt/oc-box/runtime")
     if binary != str(prefix / "bin/opencode"):
@@ -1295,9 +1368,9 @@ def _stock_243_executable(binary, deadline):
                     raise Refusal("runtime-executable-unverified")
                 remaining -= len(part)
                 digest.update(part)
-            if digest.hexdigest() != _DISCONNECT_READER_243_DIGEST or stamp(
-                os.fstat(fd)
-            ) != stamp(before):
+            if digest.hexdigest() != expected_digest or stamp(os.fstat(fd)) != stamp(
+                before
+            ):
                 raise Refusal("runtime-executable-unverified")
         except (OSError, RuntimeError):
             raise Refusal("runtime-executable-unverified") from None
@@ -1313,6 +1386,10 @@ def _stock_243_executable(binary, deadline):
         yield command
 
 
+def _stock_243_executable(binary, deadline):
+    return _stock_executable(binary, deadline, _DISCONNECT_READER_243_DIGEST)
+
+
 def _remote(argv):
     action, home, *arguments = argv
     password = os.environ.get("OPENCODE_PASSWORD") if action == "command" else None
@@ -1320,6 +1397,7 @@ def _remote(argv):
     os.environ.clear()
     os.environ.update({"PATH": PATH, "LANG": "C.UTF-8"})
     release = None
+    audited_digest = None
     if action == "lease":
         payload = sys.stdin.buffer.readline(MAX_PAYLOAD + 1)
         if len(payload) > MAX_PAYLOAD or not payload.endswith(b"\n"):
@@ -1334,8 +1412,9 @@ def _remote(argv):
         release = settings["version"]
         audited_startup = settings.get("audited_startup") is True
         project = settings.get("project")
+        audited = audited_disconnect(release) if audited_startup else None
         if audited_startup and (
-            release != "2.4.3"
+            audited is None
             or not isinstance(project, str)
             or not os.path.isabs(project)
             or os.path.normpath(project) != project
@@ -1343,7 +1422,9 @@ def _remote(argv):
             or len(project) > 4096
         ):
             raise Refusal("startup-payload")
-        if snapshot_profile(release) == SNAPSHOT_24:
+        if audited is not None:
+            audited_digest = audited[0]
+        if snapshot_profile(release) in SNAPSHOT_24_PLUS:
             _check_24_blobs(Path(home) / ".local/share/opencode", time.monotonic() + 1)
         if audited_startup:
             os.environ["XDG_STATE_HOME"] = home + "/.local/state"
@@ -1353,7 +1434,11 @@ def _remote(argv):
             version=settings["version"],
             **({"startup_projects": (project,)} if audited_startup else {}),
         )
-    elif action != "command":
+    elif action == "command":
+        if arguments[:1] and arguments[0] in _AUDITED_COMMAND_VERSIONS:
+            release = _AUDITED_COMMAND_VERSIONS[arguments[0]]
+            audited_digest = audited_disconnect(release)[0]
+    else:
         raise Refusal("startup-payload")
     with _remote_environment(home, version=release) as (root, env):
         os.chdir(root)
@@ -1364,11 +1449,11 @@ def _remote(argv):
         if action == "command":
             # A normal command has no scope marker; the audited route does
             # not run an unaudited executable for its native idle probes.
-            if arguments[:1] == ["--audited-2.4.3"]:
+            if audited_digest is not None:
                 arguments = arguments[1:]
                 if arguments[:1] == ["/opt/oc-box/runtime/bin/opencode"]:
-                    with _stock_243_executable(
-                        arguments[0], time.monotonic() + 10
+                    with _stock_executable(
+                        arguments[0], time.monotonic() + 10, audited_digest
                     ) as command:
                         return subprocess.call(
                             [command(), *arguments[1:]], env=os.environ
@@ -1379,7 +1464,7 @@ def _remote(argv):
         if snapshot_profile(settings.get("version")) is None:
             raise Refusal("unsupported-version")
         with (
-            _stock_243_executable(arguments[0], time.monotonic() + 10)
+            _stock_executable(arguments[0], time.monotonic() + 10, audited_digest)
             if audited_startup
             else contextlib.nullcontext(lambda: arguments[0])
         ) as command:
@@ -1917,13 +2002,17 @@ class Reader:
             *arguments,
         ]
         if self.audited_startup:
-            if self.box.CONTAINER_OPENCODE != "/opt/oc-box/runtime/bin/opencode":
+            audited = audited_disconnect(self.data.get("opencode_version"))
+            if (
+                audited is None
+                or self.box.CONTAINER_OPENCODE != "/opt/oc-box/runtime/bin/opencode"
+            ):
                 raise Refusal("runtime-executable-unverified")
             # Ordinary npm may install a symlink without the guarded layout;
             # the remote lease hashes and executes the descriptor it opened.
             command[0] = "/usr/bin/python3"
             if action == "command":
-                command.insert(len(command) - len(arguments), "--audited-2.4.3")
+                command.insert(len(command) - len(arguments), audited[3])
         elif self._runtime_digest is not None:
             # Host-only import. The unchanged, isolated guard replaces the
             # native path with its verified descriptor before the Reader can
@@ -2020,6 +2109,12 @@ class Reader:
                 raise Refusal("reader-source")
             bridge_source = (self.box.PACKAGE / "opencode_v2_io.py").read_text()
             if self.audited_startup:
+                audited = audited_disconnect(self.data.get("opencode_version"))
+                if (
+                    audited is None
+                    or getattr(self.audited_host, "digest", None) != audited[0]
+                ):
+                    raise Refusal("runtime-executable-unverified")
                 if __package__:
                     from .web_named_native_profile import named_native_worker_source
                 else:

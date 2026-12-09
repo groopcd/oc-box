@@ -1631,6 +1631,95 @@ class Database24Tests(unittest.TestCase):
         controller.symlink_to(peer, target_is_directory=True)
         self.assert_243_refused("project-state", **verified)
 
+    def test_250_reader_requires_74_migrations_inbox_wake_schema_and_peer_controllers(
+        self,
+    ):
+        self.create_243()
+        migrations_250 = (
+            *SYNTHETIC_MIGRATIONS,
+            SYNTHETIC_MIGRATION_243,
+            *(f"2026120{index}000000_mig_{index}" for index in range(1, 10)),
+        )
+        self.assertEqual(len(migrations_250), 74)
+        digest_250 = hashlib.sha256(
+            "".join(ident + "\n" for ident in migrations_250).encode()
+        ).hexdigest()
+
+        # 65 migrations + 7-column session_inbox must fail closed on 2.5.0.
+        with patch.object(
+            history_reader, "_DISCONNECT_READER_250_MIGRATIONS", digest_250
+        ):
+            with self.assertRaisesRegex(history_reader.Refusal, "inbox-schema"):
+                history_reader._check_database(
+                    self.database,
+                    version="2.5.0",
+                    startup_projects=(str(self.project),),
+                )
+
+        # Upgrade session_inbox to 8 columns, still missing 9 migrations -> migration-state.
+        self.update(
+            "ALTER TABLE session_inbox ADD COLUMN wake_on_restart INTEGER NOT NULL DEFAULT 0"
+        )
+        self.update(
+            "INSERT INTO session_inbox VALUES "
+            "('msg_wake','ses_one','synthetic','{\"text\":\"done\"}','steer',1,10,1)"
+        )
+        with patch.object(
+            history_reader, "_DISCONNECT_READER_250_MIGRATIONS", digest_250
+        ):
+            with self.assertRaisesRegex(history_reader.Refusal, "migration-state"):
+                history_reader._check_database(
+                    self.database,
+                    version="2.5.0",
+                    startup_projects=(str(self.project),),
+                )
+
+        # Add the 9 remaining migrations -> exact 2.5.0 startup state passes.
+        for ident in migrations_250[65:]:
+            self.update("INSERT INTO migration VALUES (?, 1)", (ident,))
+        with patch.object(
+            history_reader, "_DISCONNECT_READER_250_MIGRATIONS", digest_250
+        ):
+            history_reader._check_database(
+                self.database,
+                version="2.5.0",
+                startup_projects=(str(self.project),),
+            )
+            # Peer controller check works identically on 2.5.0.
+            root = self.project.with_name("state-250")
+            peer = self.project.with_name("peer-250")
+            peer.mkdir()
+            with patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(root)}):
+                record, _ = oc_box.create_workspace(peer, "tumbleweed")
+            controller = record.parent / "controller"
+            self.update(
+                "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+                "VALUES ('peer250',?,1,1,'[]')",
+                (str(controller),),
+            )
+            with self.assertRaisesRegex(history_reader.Refusal, "project-state"):
+                history_reader._check_database(
+                    self.database,
+                    version="2.5.0",
+                    startup_projects=(str(self.project),),
+                )
+            history_reader._check_database(
+                self.database,
+                version="2.5.0",
+                startup_projects=(str(self.project),),
+                startup_peer_controller=lambda directory: (
+                    workspace_uninstall.verified_archive_controller(root, directory)
+                ),
+            )
+            # workspace.idle:* refuses even on a fully migrated 2.5.0 DB.
+            self.update("INSERT INTO kv VALUES ('workspace.idle:ws_1','1',1,1)")
+            with self.assertRaisesRegex(history_reader.Refusal, "workspace-state"):
+                history_reader._check_database(
+                    self.database,
+                    version="2.5.0",
+                    startup_projects=(str(self.project),),
+                )
+
     def test_r24_default_guard_never_treats_durable_work_as_quiet(self):
         cases = (
             (

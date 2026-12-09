@@ -619,18 +619,19 @@ def supports(host, version):
 
 
 @contextlib.contextmanager
-def pinned_archive_service(host, env, cwd, *, gate, deadline):
-    """Lease the audited 2.4.3 archive service for one external native CLI action.
+def pinned_archive_service(host, env, cwd, *, gate, deadline, version="2.4.3"):
+    """Lease an audited archive service for one external native CLI action.
 
     The caller owns the verified ordinary archive store, the controller
     directory, and a separately admitted, bounded CLI invocation with explicit
     ``--server``. Cleanup has its own budget.
     """
-    version = "2.4.3"
+    audited = history_reader.audited_disconnect(version)
     operation = "archive service"
     if (
         type(host) is not runtime_safeguard.HostBinary
-        or host.digest != history_reader._DISCONNECT_READER_243_DIGEST
+        or audited is None
+        or host.digest != audited[0]
         or not _can_pin_child()
     ):
         raise WriterRefusal("unsupported", operation=operation)

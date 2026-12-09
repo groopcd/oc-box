@@ -57,7 +57,8 @@ key TEXT PRIMARY KEY, value TEXT NOT NULL,
 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"""
 ENDPOINT = {"url": "http://127.0.0.1:23456", "password": "synthetic_" + "x" * 32}
 STABLE_23_VERSIONS = ("2.3.0", "2.3.1", "2.3.2", "2.3.47", "2.3.9999")
-STABLE_24_VERSIONS = ("2.4.0", "2.4.1", "2.4.2", "2.4.9999")
+STABLE_24_VERSIONS = ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.9999")
+STABLE_25_VERSIONS = ("2.5.0", "2.5.1", "2.5.9999")
 DATA = {
     "id": "synthetic-workspace",
     "container": "a" * 64,
@@ -386,6 +387,7 @@ class JobMetadataGuardTests(unittest.TestCase):
                 "2.2": {"shell"},
                 "2.3": {"shell", "subagent"},
                 "2.4": {"shell", "subagent"},
+                "2.5": {"shell", "subagent"},
             },
         )
         self.store(self.job("image"))
@@ -395,7 +397,7 @@ class JobMetadataGuardTests(unittest.TestCase):
         for version in STABLE_23_VERSIONS:
             with self.subTest(version=version):
                 self.refusal("job-kind", version=version)
-        for version in ("2.2.8", "2.5.0", "2.3.01", "2.3.0+unknown", "2.3.0-dev"):
+        for version in ("2.2.8", "2.6.0", "2.3.01", "2.3.0+unknown", "2.3.0-dev"):
             with self.subTest(version=version):
                 with patch.object(reader.sqlite3, "connect") as native_store:
                     with self.assertRaisesRegex(reader.Refusal, "unsupported-version"):
@@ -1160,6 +1162,7 @@ class EnvironmentTests(unittest.TestCase):
             "2.2.7": "2.2",
             **dict.fromkeys(STABLE_23_VERSIONS, "2.3"),
             **dict.fromkeys(STABLE_24_VERSIONS, "2.4"),
+            **dict.fromkeys(STABLE_25_VERSIONS, "2.5"),
         }
         supported = tuple(profiles)
         for release in supported:
@@ -1169,7 +1172,7 @@ class EnvironmentTests(unittest.TestCase):
                     reader._check_version(output, release)
             for changed in (
                 *(version for version in supported if version != release),
-                "2.5.0",
+                "2.6.0",
                 "2.3.0+unknown",
                 "2.3.0-dev",
             ):
@@ -1184,7 +1187,10 @@ class EnvironmentTests(unittest.TestCase):
             {"version": "2.3.2"},
             "",
             "2.2.8",
-            "2.5.0",
+            "2.6.0",
+            "2.5.01",
+            "2.5.0+unreviewed",
+            "2.5.0-dev",
             "2.4.01",
             "2.4.1+unreviewed",
             "2.4.1-dev",
@@ -1829,7 +1835,9 @@ class ReaderTests(unittest.TestCase):
                     self.box,
                     {**DATA, "opencode_version": "2.4.3"},
                     remaining=self.remaining,
-                    audited_host=object(),
+                    audited_host=SimpleNamespace(
+                        digest=reader._DISCONNECT_READER_243_DIGEST
+                    ),
                 )
                 child = self.child()
 
@@ -2132,7 +2140,8 @@ class ReaderTests(unittest.TestCase):
                 "2.2.5",
                 "2.2.8",
                 "2.2.7+unknown",
-                "2.5.0",
+                "2.6.0",
+                "2.5.0-dev",
                 "2.3.01",
                 "2.3.٢",
                 "2.3.2-dev",
@@ -2437,6 +2446,141 @@ class RemoteHelperTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(header), {"id": 1, "size": 2})
         self.assertEqual(body, b"[]")
+
+    def test_25_profile_fences_workspace_idle_and_validates_inbox_wake_schema(self):
+        with tempfile.TemporaryDirectory(prefix="history-25-") as root:
+            database = Path(root) / "opencode.db"
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.executescript(
+                    AUTOMATION_SCHEMA
+                    + ";\n"
+                    + JOB_SCHEMA
+                    + ";\n"
+                    + KV_SCHEMA
+                    + """;
+                    CREATE TABLE machine (
+                        id TEXT PRIMARY KEY,
+                        time_created INTEGER NOT NULL,
+                        key TEXT
+                    );
+                    CREATE TABLE session_inbox (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        type TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        delivery TEXT NOT NULL,
+                        wake_on_restart INTEGER NOT NULL DEFAULT 0,
+                        enqueued_seq INTEGER NOT NULL,
+                        time_created INTEGER NOT NULL
+                    );
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO session_inbox VALUES "
+                    "('msg_one','ses_one','user','{\"text\":\"a\"}','queue',0,1,10),"
+                    "('msg_two','ses_one','synthetic','{\"text\":\"b\"}','steer',1,2,11)"
+                )
+                connection.commit()
+
+            # Valid 2.5.0 DB with both wake_on_restart 0 and 1 passes ordinary check.
+            reader._check_database(database, version="2.5.0")
+            reader._check_database(database, version="2.5.3")
+
+            # Corrupt wake_on_restart values fail closed with inbox-schema.
+            for bad_value in (2, -1, "yes"):
+                with self.subTest(wake_on_restart=bad_value):
+                    with contextlib.closing(sqlite3.connect(database)) as connection:
+                        connection.execute(
+                            "UPDATE session_inbox SET wake_on_restart = ? WHERE id = 'msg_two'",
+                            (bad_value,),
+                        )
+                        connection.commit()
+                    with self.assertRaisesRegex(reader.Refusal, "inbox-schema"):
+                        reader._check_database(database, version="2.5.0")
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    "UPDATE session_inbox SET wake_on_restart = 1 WHERE id = 'msg_two'"
+                )
+                connection.commit()
+
+            # workspace.idle:* KV rows refuse on both 2.4 and 2.5.
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    "INSERT INTO kv VALUES ('workspace.idle:ws_1', '1', 1, 1)"
+                )
+                connection.commit()
+            for release in ("2.4.3", "2.5.0"):
+                with (
+                    self.subTest(release=release),
+                    self.assertRaisesRegex(reader.Refusal, "workspace-state"),
+                ):
+                    reader._check_database(database, version=release)
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute("DELETE FROM kv")
+                connection.execute("DROP TABLE session_inbox")
+                connection.execute(
+                    """CREATE TABLE session_inbox (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        type TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        delivery TEXT NOT NULL,
+                        enqueued_seq INTEGER NOT NULL,
+                        time_created INTEGER NOT NULL
+                    )"""
+                )
+                connection.commit()
+            # 7-column 2.4 layout refuses under 2.5 profile.
+            with self.assertRaisesRegex(reader.Refusal, "inbox-schema"):
+                reader._check_database(database, version="2.5.0")
+            # 2.4 still accepts it.
+            reader._check_database(database, version="2.4.3")
+
+    def test_25_environment_and_audited_disconnect_contract(self):
+        env_24 = reader.fence_environment({"HOME": "/synthetic"}, version="2.4.3")
+        env_25 = reader.fence_environment({"HOME": "/synthetic"}, version="2.5.0")
+        self.assertEqual(env_24["OPENCODE_FLAGS"], "-machines,-sqlite_fts")
+        self.assertEqual(
+            env_25["OPENCODE_FLAGS"],
+            "-machines,-sqlite_fts,-full_codemode,-home_memory,-artifacts",
+        )
+        self.assertIs(
+            json.loads(env_25["OPENCODE_CONFIG_CONTENT"])["automations"], False
+        )
+        self.assertEqual(
+            reader.audited_disconnect("2.5.0"),
+            (
+                reader._DISCONNECT_READER_250_DIGEST,
+                74,
+                reader._DISCONNECT_READER_250_MIGRATIONS,
+                "--audited-2.5.0",
+            ),
+        )
+        self.assertIsNone(reader.audited_disconnect("2.5.1"))
+        self.assertIsNone(reader.audited_disconnect("2.6.0"))
+
+        box = fake_box()
+        box.container_project = Mock(return_value="/example/project")
+        lease_250 = reader.Reader(
+            box,
+            {**DATA, "opencode_version": "2.5.0"},
+            remaining=lambda: 5,
+            audited_host=SimpleNamespace(digest=reader._DISCONNECT_READER_250_DIGEST),
+        )
+        helper_cmd = lease_250._helper_command(
+            "command", [box.CONTAINER_OPENCODE, "api"]
+        )
+        self.assertIn("--audited-2.5.0", helper_cmd)
+        self.assertNotIn("--audited-2.4.3", helper_cmd)
+
+        wrong_digest = reader.Reader(
+            box,
+            {**DATA, "opencode_version": "2.5.0"},
+            remaining=lambda: 5,
+            audited_host=SimpleNamespace(digest=reader._DISCONNECT_READER_243_DIGEST),
+        )
+        with self.assertRaisesRegex(BoxError, "runtime-executable-unverified"):
+            wrong_digest.__enter__()
 
     def test_public_module_top_level_imports_are_only_stdlib(self):
         tree = ast.parse(Path(reader.__file__).read_text())

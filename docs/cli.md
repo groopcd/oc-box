@@ -1255,7 +1255,7 @@ foreground/background pairs with no foreground activity and at least one job,
 all allowed by that storage profile. Native 2.2.6/2.2.7 keeps this rule: foreground
 activity still refuses its automatic snapshot route.
 
-On supported 2.3.x and 2.4.x, two consecutive complete validated pairs with nonempty
+On supported 2.3.x, 2.4.x and 2.5.x, two consecutive complete validated pairs with nonempty
 foreground activity and only supported shell/subagent jobs can instead request
 post-stop archival, including when there are no jobs. A later empty foreground
 response resets this foreground-interruption hint; malformed responses or
@@ -1266,8 +1266,8 @@ or establishes that work finished.**
 
 Supported 2.3.x can also route positively classified transport or unsettled-history
 failures during live wait/sync through this same one-shot reader when a safe source
-was captured. The 2.4 profile also retains its unsettled-history route. On
-ordinary workspaces with the audited stock Linux x64 OpenCode 2.4.3
+was captured. The 2.4 and 2.5 profiles also retain their unsettled-history route. On
+ordinary workspaces with an audited stock Linux x64 OpenCode 2.4.3 or 2.5.0
 executable, a confirmed live connection loss during inventory or export after
 the quiet check can request the same one-attempt recovery. This does not include
 timeouts during host archive writes or verification. Unclassified failures,
@@ -1283,14 +1283,14 @@ normal owning launch. There is no runtime/configuration/auth refresh, vault unlo
 credential forwarding, controller publication or requested model/tool execution.
 This uses the normal checked archival implementation through the fenced reader;
 it does **not** recursively invoke ordinary `oc-box sync`, prepare the workspace
-again or refresh credentials. The 2.4.3 connection-loss route requires the
+again or refresh credentials. The 2.4.3 and 2.5.0 connection-loss routes require the
 matching verified executable on both sides, fully initialized databases, and
-verified native startup state. Pending migrations, push records, an unsafe or
-missing epoch, an unknown canonical project directory, or a detected host
-service can prevent recovery. On the host, other active oc-box workspaces'
-private `controller` directories are recognized only through their verified
-registrations. These checks are snapshots of native state, not
-exclusive locks against other native host processes. Archive operations use a
+verified native startup state. Pending migrations, push records, idle workspace
+suspension state, an unsafe or missing epoch, an unknown canonical project
+directory, or a detected host service can prevent recovery. On the host, other
+active oc-box workspaces' private `controller` directories are recognized only
+through their verified registrations. These checks are snapshots of native state,
+not exclusive locks against other native host processes. Archive operations use a
 fresh, verified private host server for each native command, including
 independent readback, against the normal host archive database.
 On the supported subagent profiles, job metadata is checked before source
@@ -1299,8 +1299,8 @@ forms, legacy background state and incompatible schemas refuse rather than
 starting managed job recovery. Retained jobs, execution claims and queued input
 are not acknowledged, cleared or replayed.
 The transition budget is 35 seconds. The snapshot budget is 180 seconds, except
-for automatic recovery on ordinary 2.4.x workspaces, which can take up to 600
-seconds for large histories. Each Reader export request, including its
+for automatic recovery on ordinary 2.4.x and 2.5.x workspaces, which can take up
+to 600 seconds for large histories. Each Reader export request, including its
 response transfer, has a separate 180-second cap. Cleanup has its own budget.
 The container is stopped again before exit. An unresolved host archive write
 blocks recovery before it stops or restarts the container for a snapshot.

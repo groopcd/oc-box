@@ -1724,6 +1724,9 @@ for line in sys.stdin:
             "2.4.0",
             "2.4.1",
             "2.4.2",
+            "2.4.3",
+            "2.5.0",
+            "2.5.7",
         ):
             with self.subTest(release=release):
                 self.assertEqual(
@@ -1737,7 +1740,8 @@ for line in sys.stdin:
                 )
         for release in (
             "2.2.8",
-            "2.5.0",
+            "2.6.0",
+            "2.5.0-dev",
             "2.3.01",
             "2.3.٢",
             "2.3.0+unknown",
@@ -1858,8 +1862,14 @@ for line in sys.stdin:
                 "refusal": "custom-podman-options",
             },
             "unsupported-version": {
-                "release": "2.5.0",
+                "release": "2.6.0",
                 "refusal": "unsupported-version",
+            },
+            "next-25-patch-shares-strict-profile": {
+                "release": "2.5.0",
+                "count": 20,
+                "mixed": True,
+                "shells": 6,
             },
             "next-24-patch-shares-strict-profile": {
                 "release": "2.4.2",
@@ -2537,6 +2547,27 @@ class RecoveryExitCoordinatorTests(unittest.TestCase):
                 ):
                     self.assertIn("oc-box sync", errors.getvalue())
                 self.assertNotIn("private-sentinel", errors.getvalue())
+
+    def test_250_disconnect_eligibility_and_workspace_state_reason_mapping(self):
+        disconnect = box.BoxError(box.opencode_v2_io.HISTORY_TRANSPORT)
+        disconnect.history_source_read_failed = True
+        disconnect.history_audited_disconnect = True
+        for release, expected in (
+            ("2.4.3", True),
+            ("2.5.0", True),
+            ("2.5.1", False),
+            ("2.6.0", False),
+        ):
+            with self.subTest(release=release):
+                self.assertIs(
+                    recovery.exit_retry_eligible(
+                        box, {**self.data, "opencode_version": release}, disconnect
+                    ),
+                    expected,
+                )
+        self.assertEqual(recovery.journal_reason("workspace-state"), "verification")
+        self.assertEqual(recovery.compatibility_category("inbox-schema"), "schema")
+        self.assertIn("workspace-state", box._HISTORY_FAILURE_DETAILS)
 
     def test_outer_cleanup_has_its_own_budget_even_after_failed_recovery(self):
         owner = SimpleNamespace(clients=0, child=SimpleNamespace(returncode=0))

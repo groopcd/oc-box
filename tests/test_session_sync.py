@@ -65,12 +65,13 @@ class SessionSyncTests(unittest.TestCase):
         retired = []
 
         @contextlib.contextmanager
-        def lease(host, environment, cwd, *, gate, deadline):
+        def lease(host, environment, cwd, *, gate, deadline, version="2.4.3"):
             self.assertIs(host, pinned)
             self.assertEqual(environment, env)
             self.assertEqual(cwd, self.path.parent / "controller")
             self.assertIs(gate, box.history_recovery.admit)
             self.assertLessEqual(deadline - box.time.monotonic(), 60)
+            self.assertEqual(version, current_release)
             self.assertEqual(active, [])
             endpoint = {
                 "url": f"http://127.0.0.1:{12345 + len(retired)}",
@@ -95,28 +96,35 @@ class SessionSyncTests(unittest.TestCase):
             self.assertIs(options["stdin"], subprocess.DEVNULL)
             return subprocess.CompletedProcess(command, 0, "", "")
 
-        data = {**self.data, "opencode_version": "2.4.3"}
-        token = box.history_reader.CURRENT.set(reader)
-        try:
-            with (
-                patch.object(history_overlap_writer, "pinned_archive_service", lease),
-                patch.object(box, "private_host_env", return_value=env) as preflight,
-                patch.object(box, "run", side_effect=run),
-            ):
-                for arguments in (
-                    ("api", "get", "/api/session?parentID=ses_example&limit=1"),
-                    ("session", "delete", "ses_example"),
-                    ("import", str(self.root / "archive.json")),
-                    ("export", "ses_example"),
-                ):
-                    box._run_host_archive(self.path, data, *arguments)
-                self.assertEqual(preflight.call_count, 4)
-                self.assertEqual(len(retired), 4)
-                self.assertEqual(active, [])
-                with self.assertRaisesRegex(box.BoxError, "requires a bound"):
-                    box.host_command(data, "export", "ses_example")
-        finally:
-            box.history_reader.CURRENT.reset(token)
+        for current_release in ("2.4.3", "2.5.0"):
+            with self.subTest(release=current_release):
+                retired.clear()
+                data = {**self.data, "opencode_version": current_release}
+                token = box.history_reader.CURRENT.set(reader)
+                try:
+                    with (
+                        patch.object(
+                            history_overlap_writer, "pinned_archive_service", lease
+                        ),
+                        patch.object(
+                            box, "private_host_env", return_value=env
+                        ) as preflight,
+                        patch.object(box, "run", side_effect=run),
+                    ):
+                        for arguments in (
+                            ("api", "get", "/api/session?parentID=ses_example&limit=1"),
+                            ("session", "delete", "ses_example"),
+                            ("import", str(self.root / "archive.json")),
+                            ("export", "ses_example"),
+                        ):
+                            box._run_host_archive(self.path, data, *arguments)
+                        self.assertEqual(preflight.call_count, 4)
+                        self.assertEqual(len(retired), 4)
+                        self.assertEqual(active, [])
+                        with self.assertRaisesRegex(box.BoxError, "requires a bound"):
+                            box.host_command(data, "export", "ses_example")
+                finally:
+                    box.history_reader.CURRENT.reset(token)
 
     def test_audited_destination_refusal_precedes_private_archive_replacement(self):
         reader = SimpleNamespace(audited_host=object())
