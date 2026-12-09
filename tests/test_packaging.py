@@ -151,8 +151,10 @@ class PackagingTests(unittest.TestCase):
                     sys.executable,
                     "-B",
                     "-c",
-                    "import oc_box, history_overlap_writer, process_identity, guarded_purge, opencode_v2_io; "
+                    "import oc_box, history_overlap_writer, host_archive_service, live_history_sync, process_identity, guarded_purge, opencode_v2_io; "
                     "assert callable(history_overlap_writer.pinned_archive_service); "
+                    "assert callable(host_archive_service.archive_session_direct); "
+                    "assert callable(live_history_sync.LiveBackgroundSync); "
                     "assert callable(process_identity.observe_process_start); "
                     "assert callable(guarded_purge.purge); "
                     "assert len(opencode_v2_io._purge_transcript_signature('ses_test', [])) == 64",

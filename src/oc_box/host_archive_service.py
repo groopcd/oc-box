@@ -161,6 +161,13 @@ def _fenced_env(env, expected_version, *, operation="archive"):
         ):
             raise DirectArchiveError("binding", operation=operation)
     fenced = history_reader.fence_environment(env, version=expected_version)
+    if "OPENCODE_FLAGS" in fenced:
+        flags = [
+            flag
+            for flag in fenced["OPENCODE_FLAGS"].split(",")
+            if flag and flag != "-sqlite_fts"
+        ]
+        fenced["OPENCODE_FLAGS"] = ",".join(flags) if flags else "-machines"
     fenced.setdefault("PATH", "/usr/bin:/bin")
     fenced.setdefault("LANG", "C.UTF-8")
     return fenced
@@ -513,7 +520,14 @@ class _Exchange:
         self.stream.settimeout(_remaining(self.deadline, operation=self.operation))
         return self.stream.recv(size)
 
-    def receive(self, *, close=False, max_body=_MAX_REPLY, allow_empty_status=()):
+    def receive(
+        self,
+        *,
+        close=False,
+        max_body=_MAX_REPLY,
+        allow_empty_status=(),
+        unsupported_statuses=(),
+    ):
         head = bytearray()
         while b"\r\n\r\n" not in head:
             if len(head) >= _MAX_HEADER:
@@ -537,6 +551,10 @@ class _Exchange:
             if name in headers:
                 raise DirectArchiveError("request", operation=self.operation)
             headers[name] = value
+        if code in unsupported_statuses:
+            with contextlib.suppress(OSError):
+                self.stream.close()
+            return code, headers, None
         if headers.keys() & {
             b"transfer-encoding",
             b"content-encoding",
@@ -585,9 +603,21 @@ class _Exchange:
             raise DirectArchiveError("request", operation=self.operation) from None
         return code, headers, value
 
-    def get(self, path, *, authenticated=True, close=False, max_body=_MAX_REPLY):
+    def get(
+        self,
+        path,
+        *,
+        authenticated=True,
+        close=False,
+        unsupported_statuses=(),
+        max_body=_MAX_REPLY,
+    ):
         self.send(self.header("GET", path, authenticated=authenticated, close=close))
-        return self.receive(close=close, max_body=max_body)
+        return self.receive(
+            close=close,
+            unsupported_statuses=unsupported_statuses,
+            max_body=max_body,
+        )
 
     def delete(self, path, *, close=False):
         self.send(self.header("DELETE", path, authenticated=True, close=close))
@@ -626,7 +656,9 @@ def _verify_ready(exchange, child, expected_version, deadline, *, operation):
     ):
         raise DirectArchiveError("identity", operation=operation)
     while True:
-        code, _, migration = exchange.get(_MIGRATION)
+        code, _, migration = exchange.get(
+            _MIGRATION, unsupported_statuses=(404, 405, 501)
+        )
         if code in (404, 405, 501):
             raise DirectArchiveError("unsupported", operation=operation)
         if code != 200 or type(migration) is not dict:
@@ -756,7 +788,9 @@ def _run_write(
                     mutated = True
                     exchange.send(header)
                 exchange.send(body)
-                code, _, value = exchange.receive(close=True)
+                code, _, value = exchange.receive(
+                    close=True, unsupported_statuses=(404, 405, 501)
+                )
                 if code in (404, 405, 501) and not replace:
                     mutated = False
                     raise DirectArchiveError(

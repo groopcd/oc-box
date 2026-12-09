@@ -381,6 +381,27 @@ class WireTests(unittest.TestCase):
                     self._decode(wire)
                 self.assertEqual(ctx.exception.category, "request")
 
+    def test_chunked_404_surfaces_as_unsupported_when_opted_in(self):
+        wire = (
+            b"HTTP/1.1 404 Not Found\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Connection: close\r\n\r\n0\r\n\r\n"
+        )
+        server, client = socket.socketpair()
+        try:
+            server.sendall(wire)
+            server.shutdown(socket.SHUT_WR)
+            exchange = has._Exchange(
+                client, 1, "pw", time.monotonic() + 5, operation="write"
+            )
+            code, _, body = exchange.receive(
+                close=True, unsupported_statuses=(404, 405, 501)
+            )
+            self.assertEqual((code, body), (404, None))
+        finally:
+            server.close()
+            client.close()
+
 
 class DirectArchiveServiceTests(unittest.TestCase):
     def setUp(self):

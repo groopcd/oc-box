@@ -1103,7 +1103,10 @@ class LauncherWiringTests(unittest.TestCase):
         fake_worker = MagicMock()
         fake_worker.run.side_effect = [
             subprocess.CompletedProcess([], 0, "[]", ""),
-            lhs.LiveWorkerError("transport"),
+            subprocess.CompletedProcess(
+                [], 2, "", opencode_v2_io.MARKER + opencode_v2_io.HISTORY_TRANSPORT
+            ),
+            lhs.LiveWorkerError("protocol"),
         ]
         c_tok = box.workspace_service.CONNECTION.set(connection)
         e_tok = box.workspace_service._LIVE_WORKER_CONNECTION.set(connection)
@@ -1114,17 +1117,134 @@ class LauncherWiringTests(unittest.TestCase):
                     self.assertEqual(inv.stdout, "[]")
                     with self.assertRaises(box.BoxError) as raised:
                         box.run_v2_history(self.data, "export", session="ses_one")
-            self.assertTrue(
-                getattr(raised.exception, "history_source_read_failed", False)
-            )
-            self.assertTrue(
-                getattr(raised.exception, "history_audited_disconnect", False)
-            )
+                    self.assertTrue(
+                        getattr(raised.exception, "history_source_read_failed", False)
+                    )
+                    self.assertTrue(
+                        getattr(raised.exception, "history_audited_disconnect", False)
+                    )
+                    with self.assertRaises(box.BoxError) as proto_err:
+                        box.run_v2_history(self.data, "export", session="ses_two")
+                    self.assertFalse(
+                        getattr(
+                            proto_err.exception, "history_source_read_failed", False
+                        )
+                    )
+                    self.assertFalse(
+                        getattr(
+                            proto_err.exception, "history_audited_disconnect", False
+                        )
+                    )
             fake_worker.start.assert_called_once()
             fake_worker.close.assert_called_once()
         finally:
             box.workspace_service._LIVE_WORKER_CONNECTION.reset(e_tok)
             box.workspace_service.CONNECTION.reset(c_tok)
+
+    def test_check_host_service_with_none_inspects_real_host_state(self):
+        host_state = self.root / "real-host-state"
+        (host_state / "opencode").mkdir(parents=True, mode=0o700)
+        (host_state / "opencode" / "service.json").write_text('{"pid": 1}\n')
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(host_state)}, clear=False):
+            with self.assertRaises(history_reader.Refusal):
+                lhs._check_host_service(None, time.monotonic() + 2.0)
+
+    def test_direct_host_archive_oversize_fallback_and_projection_failure_records_host_session(
+        self,
+    ):
+        archived = {
+            "info": {
+                "id": "ses_archive_big",
+                "location": {"directory": str(self.ws_dir / "controller")},
+                "title": "hello",
+                "time": {"created": 1, "updated": 1},
+            },
+            "messages": [],
+        }
+        state = {"sessions": ["ses_src"], "synced": {}, "host_sessions": {}}
+        with (
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(host_archive_service, "MAX_ARCHIVE_BYTES", 10),
+        ):
+            self.assertFalse(
+                box._archive_host_session_direct(
+                    self.path,
+                    self.data,
+                    archived,
+                    replace=False,
+                    state=state,
+                    ident="ses_src",
+                )
+            )
+            self.assertEqual(state["host_sessions"], {})
+
+        with (
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                return_value={
+                    "info": {
+                        "id": "ses_archive_big",
+                        "location": {"directory": "/wrong/dir"},
+                        "title": "tampered",
+                        "time": {"created": 1, "updated": 2},
+                    },
+                    "messages": [],
+                },
+            ),
+        ):
+            with self.assertRaisesRegex(box.BoxError, "verification failed"):
+                box._archive_host_session_direct(
+                    self.path,
+                    self.data,
+                    archived,
+                    replace=False,
+                    state=state,
+                    ident="ses_src",
+                )
+        persisted = box.session_state(self.path)
+        self.assertEqual(persisted["host_sessions"], {"ses_src": "ses_archive_big"})
+        self.assertNotIn("ses_src", persisted["synced"])
+
+    def test_probe_activity_worker_mid_request_timeout_preserves_recovery_and_clean_close(
+        self,
+    ):
+        srv = _MockLoopbackServer(str(self.project))
+        self.addCleanup(srv.close)
+        srv.jobs = [
+            {
+                "id": "job_shell_1",
+                "sessionID": "ses_shell_1",
+                "kind": "shell",
+                "status": "running",
+            }
+        ]
+
+        def slow_on_third(count):
+            if count >= 3:
+                srv.delay_on_path["/api/experimental/job"] = 0.6
+
+        srv.activity_hook = slow_on_third
+        worker = lhs.LiveExportWorker(
+            srv.endpoint,
+            str(self.project),
+            local=True,
+            action_timeout=5.0,
+            version="2.5.0",
+        )
+        worker.start()
+        with self.assertRaises(box.HistoryWaitTimeout) as ctx:
+            lhs.probe_activity_worker(
+                box,
+                self.data,
+                srv.endpoint,
+                timeout=0.35,
+                interval=0.02,
+                worker_factory=lambda: worker,
+            )
+        self.assertTrue(ctx.exception.recovery_eligible)
+        self.assertFalse(getattr(ctx.exception, "history_source_cleanup_failed", False))
 
     def test_direct_host_archive_fallback_and_mutated_host_sessions_tracking(self):
         archived = {

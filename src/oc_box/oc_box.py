@@ -3448,7 +3448,6 @@ def run_v2_history(data, action, **settings):
                 timeout=180,
             )
         except live_history_sync.LiveWorkerError as exc:
-            profile = history_reader.snapshot_profile(data.get("opencode_version"))
             text = (
                 opencode_v2_io.HISTORY_TRANSPORT
                 if exc.category == "transport"
@@ -3457,14 +3456,10 @@ def run_v2_history(data, action, **settings):
                 else "OpenCode 2.x history worker failed."
             )
             error = BoxError(text)
-            error.history_source_read_failed = True
+            if exc.category in ("timeout", "transport"):
+                error.history_source_read_failed = True
             if exc.history_source_cleanup_failed:
                 error.history_source_cleanup_failed = True
-            if (
-                exc.category in ("transport", "protocol")
-                and profile in history_reader.SNAPSHOT_24_PLUS
-            ):
-                error.history_audited_disconnect = True
             raise error from None
         if result.returncode:
             failed(result, f"podman failed (exit {result.returncode})")
@@ -4177,51 +4172,71 @@ def _archive_host_session_direct(
     cwd = path.parent / "controller"
     archive_id = archived["info"]["id"]
     payload_bytes = json.dumps(archived, separators=(",", ":")).encode("utf-8")
+    if len(payload_bytes) > host_archive_service.MAX_ARCHIVE_BYTES:
+        return False
     version = data.get("opencode_version")
     live_active = workspace_service.live_connection() is not None
     expected_version = version if live_active else None
-    with live_history_sync.host_archive_lock(state_root(), blocking=True):
-        try:
-            readback = host_archive_service.archive_session_direct(
-                executable,
-                env,
-                cwd,
-                archive_id,
-                payload_bytes,
-                replace=replace,
-                expected_version=expected_version,
-                fence_version=version,
-            )
-        except host_archive_service.DirectArchiveError as exc:
-            if (
-                exc.category == "unsupported"
-                and not exc.mutated
-                and not exc.history_destination_cleanup_failed
-            ):
-                return False
-            if exc.mutated and not replace and state is not None and ident is not None:
-                state.setdefault("host_sessions", {})[ident] = archive_id
-                with contextlib.suppress(OSError):
-                    atomic_json(session_file(path), state)
-            if exc.category == "child-sessions":
-                error = BoxError(
-                    "Host archive has linked child sessions; refusing recursive replacement. "
-                    "Container history and host conversations are retained."
+    try:
+        lock_ctx = live_history_sync.host_archive_lock(state_root(), blocking=True)
+        with lock_ctx:
+            try:
+                readback = host_archive_service.archive_session_direct(
+                    executable,
+                    env,
+                    cwd,
+                    archive_id,
+                    payload_bytes,
+                    replace=replace,
+                    expected_version=expected_version,
+                    fence_version=version,
                 )
-            elif exc.category == "conflict":
-                error = BoxError(
-                    "Host archive verification failed; history sync remains pending."
-                )
-            else:
-                error = BoxError(
-                    "Host archive synchronization failed; history sync remains pending."
-                )
-            if exc.history_destination_cleanup_failed:
-                error.history_destination_cleanup_failed = True
-            raise error from None
+            except host_archive_service.DirectArchiveError as exc:
+                if (
+                    exc.category == "unsupported"
+                    and not exc.mutated
+                    and not exc.history_destination_cleanup_failed
+                ):
+                    return False
+                if (
+                    exc.mutated
+                    and not replace
+                    and state is not None
+                    and ident is not None
+                ):
+                    state.setdefault("host_sessions", {})[ident] = archive_id
+                    with contextlib.suppress(OSError):
+                        atomic_json(session_file(path), state)
+                if exc.category == "child-sessions":
+                    error = BoxError(
+                        "Host archive has linked child sessions; refusing recursive replacement. "
+                        "Container history and host conversations are retained."
+                    )
+                elif exc.category == "conflict":
+                    error = BoxError(
+                        "Host archive verification failed; history sync remains pending."
+                    )
+                else:
+                    error = BoxError(
+                        "Host archive synchronization failed; history sync remains pending."
+                    )
+                if exc.history_destination_cleanup_failed:
+                    error.history_destination_cleanup_failed = True
+                raise error from None
+    except OSError:
+        raise BoxError(
+            "Cannot acquire host archive lock; history sync remains pending."
+        ) from None
     if report is not None:
         report.phase = "host archive verification"
-    _verify_host_projection(path, archived, readback)
+    try:
+        _verify_host_projection(path, archived, readback)
+    except BaseException:
+        if not replace and state is not None and ident is not None:
+            state.setdefault("host_sessions", {})[ident] = archive_id
+            with contextlib.suppress(OSError):
+                atomic_json(session_file(path), state)
+        raise
     return True
 
 
@@ -4263,20 +4278,17 @@ def _live_export_pass(data):
         try:
             worker.start()
         except live_history_sync.LiveWorkerError as exc:
-            profile = history_reader.snapshot_profile(data.get("opencode_version"))
             error = BoxError(
                 opencode_v2_io.HISTORY_TRANSPORT
                 if exc.category == "transport"
+                else "OpenCode 2.x history worker timed out."
+                if exc.category == "timeout"
                 else "OpenCode 2.x history worker failed."
             )
-            error.history_source_read_failed = True
+            if exc.category in ("timeout", "transport"):
+                error.history_source_read_failed = True
             if exc.history_source_cleanup_failed:
                 error.history_source_cleanup_failed = True
-            if (
-                exc.category in ("transport", "startup", "protocol")
-                and profile in history_reader.SNAPSHOT_24_PLUS
-            ):
-                error.history_audited_disconnect = True
             raise error from None
         yield
     except BaseException as exc:
@@ -4695,35 +4707,62 @@ def _sync_sessions(path, data, started, source_mode, counts):
                 report=report,
             )
         if not direct_handled:
-            if replace:
-                if guarded_purge is not None:
-                    guarded_purge.attest_delete(ident, archived["info"]["id"])
-                elif opencode_compat.native(archived):
-                    guard_host_archive_children(path, data, archived["info"]["id"])
-                # Mainline import appends new messages but does not update existing
-                # parts or metadata. Replace only this namespaced archive copy.
-                _run_host_archive(
-                    path,
-                    data,
-                    "--pure",
-                    "session",
-                    "delete",
-                    archived["info"]["id"],
-                    check=False,
-                    **({"private": True} if guarded_purge is not None else {}),
-                )
-            _run_host_archive(
-                path,
-                data,
-                "--pure",
-                "import",
-                str(target),
-                **({"private": True} if guarded_purge is not None else {}),
+            serialize_fallback = (
+                opencode_compat.native(archived)
+                and guarded_purge is None
+                and not audited
+                and history_reader.current() is None
+                and history_recovery.FENCE.get() is None
+                and runtime_safeguard.current() is None
+                and run is _DEFAULT_RUN
             )
-            if opencode_compat.native(archived):
-                if report is not None:
-                    report.phase = "host archive verification"
-                verify_host_archive(path, data, archived)
+            if serialize_fallback:
+                if __package__:
+                    from . import live_history_sync
+                else:
+                    import live_history_sync
+                fallback_lock = live_history_sync.host_archive_lock(
+                    state_root(), blocking=True
+                )
+            else:
+                fallback_lock = contextlib.nullcontext()
+            try:
+                with fallback_lock:
+                    if replace:
+                        if guarded_purge is not None:
+                            guarded_purge.attest_delete(ident, archived["info"]["id"])
+                        elif opencode_compat.native(archived):
+                            guard_host_archive_children(
+                                path, data, archived["info"]["id"]
+                            )
+                        # Mainline import appends new messages but does not update existing
+                        # parts or metadata. Replace only this namespaced archive copy.
+                        _run_host_archive(
+                            path,
+                            data,
+                            "--pure",
+                            "session",
+                            "delete",
+                            archived["info"]["id"],
+                            check=False,
+                            **({"private": True} if guarded_purge is not None else {}),
+                        )
+                    _run_host_archive(
+                        path,
+                        data,
+                        "--pure",
+                        "import",
+                        str(target),
+                        **({"private": True} if guarded_purge is not None else {}),
+                    )
+                    if opencode_compat.native(archived):
+                        if report is not None:
+                            report.phase = "host archive verification"
+                        verify_host_archive(path, data, archived)
+            except OSError:
+                raise BoxError(
+                    "Cannot acquire host archive lock; history sync remains pending."
+                ) from None
         if report is not None:
             report.phase = "verified checkpoint write"
         state["synced"][ident] = digest
@@ -5832,6 +5871,7 @@ def launch_client(path, data, args, version, exported, owner=None):
                 state_root=state_root(),
             )
             live_sync.start()
+    live_sync_stop = None
     try:
         if args.command == "web":
             assert owner is not None
@@ -5909,14 +5949,32 @@ def launch_client(path, data, args, version, exported, owner=None):
     finally:
         if live_sync is not None:
             live_sync._stop_event.set()
-        if owner:
-            owner.wait_clients()
-        if live_sync is not None:
-            live_sync.stop(timeout=15.0)
+        try:
+            if owner:
+                owner.wait_clients()
+        finally:
+            if live_sync is not None:
+                live_sync_stop = live_sync.stop(timeout=35.0)
     if owner:
         owner._client_exit_code = code
     source_ready = False
     try:
+        if live_sync is not None and live_sync.is_alive():
+            error = BoxError(
+                "Live background history sync could not be stopped cleanly."
+            )
+            error.history_source_cleanup_failed = True
+            raise error
+        if live_sync is not None and not (
+            live_sync_stop and live_sync_stop.get("clean_stop")
+        ):
+            lifecycle_output.record(
+                "history.pass",
+                level="debug",
+                stage="private-endpoint",
+                reason="cleanup-unverified",
+                outcome="failure",
+            )
         if owner:
             with loading_stage(
                 "Waiting for OpenCode activity to settle", stage="history-wait"

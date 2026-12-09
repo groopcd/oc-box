@@ -1863,6 +1863,8 @@ class EnvironmentTests(unittest.TestCase):
                 con.execute("DROP TABLE message")
                 con.execute("DROP TABLE part")
                 con.execute("DELETE FROM kv WHERE key = 'migration.v1-v2'")
+                with self.assertRaisesRegex(reader.Refusal, "migration-state"):
+                    reader._check_2x_capability_tables(con)
                 self.assertEqual(
                     reader._history_source_2x_refusal(con, str(project_dir)),
                     "migration-state",

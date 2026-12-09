@@ -360,6 +360,16 @@ def _check_2x_capability_tables(connection):
         names.add(name)
     if not names <= (_AUDITED_2X_TABLES | _LEGACY_TABLES):
         raise Refusal("database-schema")
+    if names & _LEGACY_TABLES:
+        marker = connection.execute(
+            "SELECT CASE WHEN typeof(kv.value)='text' "
+            "AND length(CAST(kv.value AS BLOB)) <= 256 "
+            "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
+            "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END "
+            "FROM kv WHERE key COLLATE BINARY='migration.v1-v2'"
+        ).fetchone()
+        if marker != (1,):
+            raise Refusal("migration-state")
     listed = connection.execute("PRAGMA main.table_list").fetchall()
     if len(listed) > 128:
         raise Refusal("database-schema")
@@ -620,7 +630,8 @@ def _startup_state_refusal(
         bool(names & _LEGACY_TABLES)
         if names is not None
         else connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name IN ('session', 'message', 'part', 'session_share', 'todo') LIMIT 1"
         ).fetchone()
         is not None
     )

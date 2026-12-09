@@ -212,12 +212,7 @@ class _KeepAlive:
                 self.close()
                 raise FixedError(ENDPOINT)
             if resp.status >= 400:
-                try:
-                    resp.read()
-                except Exception:
-                    self.close()
-                if resp.will_close:
-                    self.close()
+                self.close()
                 raise _HTTPStatus(resp.status)
             chunks = []
             while not resp.isclosed():
@@ -496,6 +491,10 @@ def main():
                 if worker_deadline is not None:
                     act_deadline = min(act_deadline, worker_deadline)
 
+                def reply_deadline():
+                    grace = time.monotonic() + 2.0
+                    return min(grace, worker_deadline) if worker_deadline is not None else grace
+
                 if action == "sessions":
                     val = _session_inventory(client, directory, act_deadline)
                     body = json.dumps(val, separators=(",", ":")).encode("utf-8")
@@ -514,7 +513,7 @@ def main():
                 else:
                     result, act_err = _activity_probe(client, act_deadline)
                     if act_err is not None:
-                        write_reply({"id": seq, "activity_error": act_err}, end=act_deadline)
+                        write_reply({"id": seq, "activity_error": act_err}, end=reply_deadline())
                         seq += 1
                         continue
                     body = json.dumps(result, separators=(",", ":")).encode("utf-8")
@@ -522,18 +521,21 @@ def main():
 
                 if len(body) > MAX_PAYLOAD:
                     raise FixedError(WORKER)
-                write_reply(header, body, end=act_deadline)
+                write_reply(header, body, end=max(act_deadline, reply_deadline()))
                 del body
+            except _HTTPStatus as err:
+                write_reply({"id": seq, "http_status": err.code}, end=reply_deadline())
+                sys.exit(2)
             except FixedError as err:
                 reason = str(err)
                 reply = {"id": seq, "error": reason}
                 if err.pending_reason is not None:
                     reply["pending_reason"] = err.pending_reason
-                write_reply(reply, end=act_deadline)
+                write_reply(reply, end=reply_deadline())
                 if reason not in PENDING:
                     sys.exit(2)
             except Exception:
-                write_reply({"id": seq, "error": WORKER}, end=act_deadline)
+                write_reply({"id": seq, "error": WORKER}, end=reply_deadline())
                 sys.exit(2)
             seq += 1
     except FixedError:
@@ -731,6 +733,7 @@ class LiveExportWorker:
         self._failed = False
         self._expected_fatal_exit = False
         self._aborted = False
+        self._timed_out = False
 
     def _build_command(self):
         if self._explicit_command is not None:
@@ -779,6 +782,7 @@ class LiveExportWorker:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._failed = True
+                self._timed_out = True
                 raise LiveWorkerError("timeout")
             wait = min(0.05 if self._abort_event is not None else 0.1, remaining)
             if not _writable(fd, timeout=wait):
@@ -818,6 +822,7 @@ class LiveExportWorker:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._failed = True
+                self._timed_out = True
                 raise LiveWorkerError("timeout")
             wait = min(0.05 if self._abort_event is not None else 0.1, remaining)
             if not _readable(fd, timeout=wait):
@@ -941,7 +946,7 @@ class LiveExportWorker:
             self._failed = True
             raise LiveWorkerError("binding")
 
-        deadline = time.monotonic() + eff_timeout
+        deadline = time.monotonic() + eff_timeout + 0.5
         self._write_all(payload, min(deadline, time.monotonic() + 5.0))
         try:
             header = json.loads(
@@ -960,6 +965,17 @@ class LiveExportWorker:
         ):
             self._failed = True
             raise LiveWorkerError("protocol")
+
+        if "http_status" in header:
+            if (
+                set(header) != {"id", "http_status"}
+                or type(header["http_status"]) is not int
+            ):
+                self._failed = True
+                raise LiveWorkerError("protocol")
+            self._failed = True
+            self._expected_fatal_exit = True
+            return subprocess.CompletedProcess([], 1, "", "")
 
         if "error" in header:
             reason = header["error"]
@@ -993,15 +1009,17 @@ class LiveExportWorker:
             )
 
         size = header.get("size")
+        want_wire = action == "export-wire" or (action == "export" and wire)
         if (
             not set(header) <= {"id", "size", "wire"}
             or type(size) is not int
             or not 0 < size <= MAX_PAYLOAD
+            or (want_wire and header.get("wire") is not True)
+            or (not want_wire and "wire" in header)
         ):
             self._failed = True
             raise LiveWorkerError("protocol")
         body = self._read_exact(size, deadline)
-        want_wire = action == "export-wire" or (action == "export" and wire)
         if want_wire:
             result = subprocess.CompletedProcess([], 0, body, "")
             result.quiet_export_envelope = True
@@ -1100,7 +1118,8 @@ class LiveExportWorker:
             )
             with contextlib.suppress(OSError):
                 p.stdin.close()
-            if self._aborted:
+            drain_exit = self._aborted or self._timed_out
+            if drain_exit:
                 drain_deadline = time.monotonic() + _EOF_GRACE
                 stdout_fd = p.stdout.fileno()
                 while True:
@@ -1134,11 +1153,13 @@ class LiveExportWorker:
             else:
                 if self._expected_fatal_exit:
                     ok_status = p.returncode in (0, 2)
-                elif self._aborted:
-                    ok_status = p.returncode == 0
+                elif drain_exit:
+                    ok_status = (
+                        p.returncode in (0, 2) if self._timed_out else p.returncode == 0
+                    )
                 else:
                     ok_status = alive_before and p.returncode == 0
-                if self._aborted:
+                if drain_exit:
                     # Drain any remaining buffered bytes after exit before checking ESRCH.
                     with contextlib.suppress(BlockingIOError, OSError):
                         while os.read(p.stdout.fileno(), 65536):
@@ -1172,7 +1193,12 @@ class LiveExportWorker:
             raise LiveWorkerError("cleanup", history_source_cleanup_failed=True)
 
     def __enter__(self):
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            with contextlib.suppress(LiveWorkerError):
+                self.close()
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -1236,7 +1262,7 @@ def host_archive_lock(state_root, *, blocking=True):
     root = Path(state_root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = root / _LOCK_NAME
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     while True:
         fd = os.open(lock_path, flags, 0o600)
         try:
@@ -1250,8 +1276,14 @@ def host_archive_lock(state_root, *, blocking=True):
             except BlockingIOError:
                 yield False
                 return
-            current = os.stat(lock_path, follow_symlinks=False)
-            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            try:
+                current = os.stat(lock_path, follow_symlinks=False)
+            except FileNotFoundError:
+                current = None
+            if current is None or (current.st_dev, current.st_ino) != (
+                info.st_dev,
+                info.st_ino,
+            ):
                 with contextlib.suppress(OSError):
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 if not blocking:
@@ -1309,12 +1341,30 @@ def _check_service_dir(root, deadline):
 
 
 def _check_host_service(host_env, deadline):
-    env_state = host_env.get("XDG_STATE_HOME") if isinstance(host_env, dict) else None
-    os_state = os.environ.get("XDG_STATE_HOME")
-    if env_state is None or env_state == os_state:
+    """Check the REAL host state directory for an active OpenCode service*.json.
+
+    Production passes ``host_env=None`` (because ``private_host_env`` redirects
+    ``XDG_STATE_HOME`` to an isolated per-workspace directory), so this inspects
+    the real host state dir via ``history_reader._check_24_host_service``.
+    Explicit ``host_env`` overrides (used in tests/smokes) resolve ``XDG_STATE_HOME``
+    or ``HOME/.local/state`` without falling back to the real host home.
+    """
+    if not isinstance(host_env, dict):
         history_reader._check_24_host_service(deadline)
         return
-    _check_service_dir(Path(env_state) / "opencode", deadline)
+    env_state = host_env.get("XDG_STATE_HOME")
+    if isinstance(env_state, str) and env_state:
+        os_state = os.environ.get("XDG_STATE_HOME")
+        if env_state == os_state:
+            history_reader._check_24_host_service(deadline)
+            return
+        _check_service_dir(Path(env_state) / "opencode", deadline)
+        return
+    env_home = host_env.get("HOME")
+    if isinstance(env_home, str) and env_home:
+        _check_service_dir(Path(env_home) / ".local" / "state" / "opencode", deadline)
+        return
+    history_reader._check_24_host_service(deadline)
 
 
 def _archive_digest_and_size(box, archived):
@@ -1443,7 +1493,12 @@ class LiveBackgroundSync:
                 abort_event=self._stop_event,
                 version=self._data.get("opencode_version"),
             )
-        worker.start()
+        try:
+            worker.start()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                worker.close()
+            raise
         self._worker = worker
         return worker
 
@@ -1614,7 +1669,7 @@ class LiveBackgroundSync:
 
                 executable, host_env, cwd = self._resolve_host_target()
                 try:
-                    _check_host_service(host_env, time.monotonic() + 1.0)
+                    _check_host_service(self._host_env, time.monotonic() + 1.0)
                 except history_reader.Refusal:
                     with self._lock:
                         self._deferred_host_service += 1
@@ -1678,7 +1733,16 @@ class LiveBackgroundSync:
                                 self._box.session_file(self._path), latest_state
                             )
                     raise
-                self._box._verify_host_projection(self._path, archived, readback)
+                try:
+                    self._box._verify_host_projection(self._path, archived, readback)
+                except BaseException:
+                    if not replace:
+                        latest_state.setdefault("host_sessions", {})[sid] = archive_id
+                        with contextlib.suppress(OSError):
+                            self._box.atomic_json(
+                                self._box.session_file(self._path), latest_state
+                            )
+                    raise
 
                 latest_state.setdefault("sessions", [])
                 if sid not in latest_state["sessions"]:
@@ -1735,6 +1799,10 @@ class LiveBackgroundSync:
             )
             contextvars.Context().run(self._thread.start)
         return self
+
+    def is_alive(self):
+        with self._lock:
+            return bool(self._thread is not None and self._thread.is_alive())
 
     def metrics(self):
         with self._lock:
@@ -1975,7 +2043,6 @@ def probe_activity_worker(
             recovery_reason = (
                 "invalid-active-response" if value is None else "foreground-active"
             )
-        remaining()
         return value
 
     def validate_jobs(response):
@@ -1989,7 +2056,6 @@ def probe_activity_worker(
                 recovery_reason = "invalid-jobs-response"
             else:
                 recovery_reason = "jobs-empty" if not value else "non-shell-jobs"
-        remaining()
         return value
 
     worker = None
@@ -2076,9 +2142,10 @@ def probe_activity_worker(
                     )
                     active = validate_active(err_info.get("active"))
                     if active is None:
+                        remaining()
                         fail("invalid-active-response")
                     phase = "background-query"
-                    last_query_budget = remaining()
+                    last_query_budget = max(0.0, deadline - time.monotonic())
                     record_query(
                         "background-query",
                         err_info.get("elapsed_s", 0.0),
@@ -2104,12 +2171,14 @@ def probe_activity_worker(
             record_query("foreground-query", reply.get("foreground_s", 0.0), "returned")
             active = validate_active(reply.get("active"))
             if active is None:
+                remaining()
                 fail("invalid-active-response")
 
             phase = "background-query"
-            last_query_budget = remaining()
+            last_query_budget = max(0.0, deadline - time.monotonic())
             record_query("background-query", reply.get("background_s", 0.0), "returned")
             jobs = validate_jobs(reply.get("jobs"))
+            remaining()
             if jobs is None:
                 fail("invalid-jobs-response")
 
