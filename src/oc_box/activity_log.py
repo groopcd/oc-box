@@ -288,22 +288,31 @@ def _private_directory(fd, *, state_root=False):
 
 @contextmanager
 def _open_directory(path, *, create, allow_missing=False):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(path.anchor, flags)
+    leaf_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    ancestor_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parts[1:]
+    fd = os.open(path.anchor, ancestor_flags if parts else leaf_flags)
     try:
-        for component in path.parts[1:]:
-            if create:
+        for index, component in enumerate(parts, 1):
+            flags = leaf_flags if index == len(parts) else ancestor_flags
+            try:
+                child = os.open(component, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    if not allow_missing:
+                        raise
+                    yield None
+                    return
                 try:
                     os.mkdir(component, 0o700, dir_fd=fd)
                 except FileExistsError:
                     pass
-            try:
                 child = os.open(component, flags, dir_fd=fd)
-            except FileNotFoundError:
-                if not allow_missing:
-                    raise
-                yield None
-                return
             os.close(fd)
             fd = child
         yield fd

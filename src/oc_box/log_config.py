@@ -19,6 +19,9 @@ _CONFIG_NAME = "config.json"
 # The updater owns the other writable keys in this same file.
 _CONFIG_LOCK = ".update-settings.lock"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_ANCESTOR_FLAGS = (
+    getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+)
 _FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _MIN_FILE_SIZE = 1024
 _MAX_FILE_SIZE = 4 * 1024 * 1024
@@ -118,13 +121,16 @@ def _check_config_directory(fd, *, leaf=False):
 
 @contextmanager
 def _open_config_directory(path, *, writer=False, create=False):
-    parent = os.open("/", _DIR_FLAGS)
+    parts = path.parts[1:]
+    parent = os.open("/", _ANCESTOR_FLAGS if parts else _DIR_FLAGS)
     try:
         if writer:
             _check_config_directory(parent)
-        for index, component in enumerate(path.parts[1:], 2):
+        for index, component in enumerate(parts, 2):
+            is_leaf = index == len(path.parts)
+            flags = _DIR_FLAGS if is_leaf else _ANCESTOR_FLAGS
             try:
-                child = os.open(component, _DIR_FLAGS, dir_fd=parent)
+                child = os.open(component, flags, dir_fd=parent)
             except FileNotFoundError:
                 if not create:
                     yield None
@@ -134,12 +140,16 @@ def _open_config_directory(path, *, writer=False, create=False):
                 except FileExistsError:
                     pass
                 else:
-                    os.fsync(parent)
-                child = os.open(component, _DIR_FLAGS, dir_fd=parent)
+                    if os.fstat(parent).st_mode & stat.S_IRUSR:
+                        try:
+                            os.fsync(parent)
+                        except OSError:
+                            pass
+                child = os.open(component, flags, dir_fd=parent)
             os.close(parent)
             parent = child
             if writer:
-                _check_config_directory(parent, leaf=index == len(path.parts))
+                _check_config_directory(parent, leaf=is_leaf)
         yield parent
     finally:
         os.close(parent)
