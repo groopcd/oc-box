@@ -648,6 +648,7 @@ class ManagerPrimaryPlanV3(ManagerPrimaryPlanV2):
     def _STEPS(self):
         return (
             "show-panels",
+            "status-refresh",
             "settings-save",
             *_PRIMARY_DRAFT_STEPS,
             *_PAIR_STEPS[1:-1],

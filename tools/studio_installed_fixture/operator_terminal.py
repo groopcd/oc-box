@@ -38,7 +38,8 @@ _LINK = re.compile(
 _PRIMARY_INSTRUCTIONS = {
     "blank": "In the newly launched stock browser, make its single existing tab show about:blank.",
     "show-panels": "Position the pointer on Show approved panels.",
-    "settings-save": "Open Settings, toggle Native image preview, and click Request host save.",
+    "status-refresh": "In Status, click Refresh status to load the live workspace snapshot.",
+    "settings-save": "Open Settings, change Native image preview to Turn on, and click Request host review.",
     "primary-chat-draft": f"Type only this unsent Chat draft: {PRIMARY_CHAT_DRAFT}",
     "primary-open-draft": "Position the pointer on Original OpenCode.",
     "primary-original-draft": f"Type only this unsent Original draft: {PRIMARY_ORIGINAL_DRAFT}",

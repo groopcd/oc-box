@@ -246,7 +246,8 @@ def _observe_v3_status_and_settings(case, owner, tab, operator, *, deadline):
     cid = inspected["Id"]
     _require(inspected["State"]["Status"] == "running")
 
-    # Read live UTC sampled_at from the visible Status card in AX.
+    # Refresh live Status snapshot and read UTC sampled_at from the visible Status card in AX.
+    operator.prepare("status-refresh", deadline=_until(deadline))
     sampled_at = None
     until = _until(deadline, 10)
     while monotonic() < until:
