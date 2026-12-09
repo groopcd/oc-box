@@ -16,7 +16,7 @@ from .x11_delivery import _require
 
 
 _CATEGORY = "xorg-trace-kernel-unverified"
-_OBJECT_SHA256 = "26decab37cab910c6fe61dd180e8087e0fc56555d03bb4a368b040bcbc6d561c"
+_OBJECT_SHA256 = "ba1410a86b7a0beba83e1455ca2d53d34f7ae2f58bc23f4228a205dc88d69e12"
 _LIBRARY = Path("/usr/lib/x86_64-linux-gnu/libbpf.so.1")
 _PERF_ATTR = Struct("=IIQQQQQIIQQ")  # PERF_ATTR_SIZE_VER1, through config2.
 _MAP_INFO = Struct("=IIIIII16s")
@@ -105,9 +105,18 @@ def _map_fds(lib, obj):
         kind, identifier, key, value, count, actual_flags, actual_name = (
             _MAP_INFO.unpack_from(info)
         )
+        flags_ok = actual_flags == flags
+        if not flags_ok and actual_flags == 0 and flags in (1 << 3, 1 << 4):
+            # Linux 7.3+ / libbpf 1.5 enforces BPF_F_RDONLY / BPF_F_WRONLY via
+            # the map FD access mode while reporting map_flags=0 in map_info.
+            accmode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+            flags_ok = (flags == (1 << 3) and accmode == os.O_RDONLY) or (
+                flags == (1 << 4) and accmode == os.O_WRONLY
+            )
         _require(
             identifier > 0
-            and (kind, key, value, count, actual_flags) == (2, 4, size, 1, flags)
+            and (kind, key, value, count) == (2, 4, size, 1)
+            and flags_ok
             and actual_name.rstrip(b"\0") == name,
             _CATEGORY,
         )

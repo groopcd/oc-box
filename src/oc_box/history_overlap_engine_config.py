@@ -205,7 +205,7 @@ class _ConfigWitness:
         home = self.environment["HOME"]
         graph = home + "/.local/share/containers/storage"
         self._roots = (graph, f"/run/user/{uid}/containers", graph + "/volumes")
-        self._storage_file = _VENDOR + "/storage.conf"
+        self._storage_file = None
 
     def _negative(self, path, *, uid=None):
         if uid is None:
@@ -353,7 +353,7 @@ class _ConfigWitness:
 
         for prefix in (_VENDOR, site):
             self._main(prefix + "/containers.conf", _ENGINE_MAIN)
-            if self._main(prefix + "/storage.conf", _STORAGE_MAIN) and prefix == site:
+            if self._main(prefix + "/storage.conf", _STORAGE_MAIN):
                 self._storage_file = prefix + "/storage.conf"
             for suffix, vendor in (
                 ("containers.conf.d", ("00-vendor.conf", _ENGINE_VENDOR)),
@@ -369,6 +369,10 @@ class _ConfigWitness:
                     allow=vendor if prefix == _VENDOR else None,
                     uid_subdir=".rootless." in suffix,
                 )
+        if self._storage_file is None:
+            # On distributions without a vendor/site storage.conf (e.g. Debian
+            # 13 containers-common), Podman reports the absent user default path.
+            self._storage_file = user + "/storage.conf"
         self._subscriptions(site)
 
     def _check_active(self):

@@ -27,8 +27,8 @@ else:
 _LIMIT = 96 * 1024  # Also bound the single interpreter argv payload.
 _PREPARED_ARGV_LIMIT = 127 * 1024  # Leave room below Linux's 128 KiB per argument.
 # Bound canonical source separately from its argv encoding.
-_PREPARED_SOURCE_LIMIT = 256 * 1024
-_PAYLOAD_SHA256 = "8272bc39fa5a9f58d9dc306db134d95fea47dabe2ef2f7de23613cea898fa507"
+_PREPARED_SOURCE_LIMIT = 288 * 1024
+_PAYLOAD_SHA256 = "c2993847c64ff591d2531b1eb3d0153b46dc498548920f2dc0f8adaa948a3e33"
 _RESIDENT_MODULES = (
     "web_studio_guest_native_retirement",
     "web_studio_guest_native_startup",
@@ -432,6 +432,15 @@ def prepare(producer, *, deadline):
             and not producer._attempted
             and not producer._prepared_requested
         )
+        owner_data = getattr(producer._owner, "data", None)
+        version = (
+            owner_data.get("opencode_version", "2.4.1")
+            if isinstance(owner_data, dict)
+            else "2.4.1"
+        )
+        version_env = (
+            () if version == "2.4.1" else (f"OC_BOX_STUDIO_NATIVE_VERSION={version}",)
+        )
         return ResidentCarrierCandidate(
             (
                 "podman",
@@ -443,6 +452,7 @@ def prepare(producer, *, deadline):
                 "/usr/bin/env",
                 "-i",
                 "PATH=/usr/bin:/bin",
+                *version_env,
                 "/usr/bin/python3",
                 "-I",
                 "-S",

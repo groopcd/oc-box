@@ -19,10 +19,11 @@ import time
 import zlib
 
 if __package__:
-    from . import lifecycle_output, studio_approval
+    from . import lifecycle_output, studio_approval, web_studio_compat
 else:
     import lifecycle_output
     import studio_approval
+    import web_studio_compat
 
 
 VERSION = re.compile(r"2\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})")
@@ -1690,7 +1691,7 @@ def _check_studio_approval(
     box, version, *, deadline_ns, review=None, engine=None, still_accepted=None
 ):
     """Use the one accepted review and authenticated fixture channel, or refuse."""
-    if version != "2.4.1":
+    if not web_studio_compat.is_supported_studio_version(version):
         raise Refusal("unsupported-version")
     with contextlib.ExitStack() as files:
         try:

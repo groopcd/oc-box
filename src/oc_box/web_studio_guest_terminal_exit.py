@@ -23,11 +23,11 @@ from time import sleep
 if __package__:
     from . import web_studio_guest_prepared_profile as prepared
     from .web_studio_guest_native_retirement import GuestNativeRetirement
-    from .web_studio_guest_native_startup import NativeIdentity
+    from .web_studio_guest_native_startup import NativeIdentity, is_studio_version
 else:
     import web_studio_guest_prepared_profile as prepared
     from web_studio_guest_native_retirement import GuestNativeRetirement
-    from web_studio_guest_native_startup import NativeIdentity
+    from web_studio_guest_native_startup import NativeIdentity, is_studio_version
 
 
 _DAEMON_SHA256 = "3a781ac5ff8bc189d229149f73a9555c82d4bc8a27c7642240859411cc5f0049"
@@ -176,7 +176,7 @@ class _FirstTerminal:
     def __init__(self, resources, native, native_fd, selected_root, deadline):
         _require(
             type(native) is NativeIdentity
-            and native.version == "2.4.1"
+            and is_studio_version(native.version)
             and type(selected_root) is str
             and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", selected_root) is not None
         )

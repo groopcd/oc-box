@@ -17,6 +17,7 @@ if __package__:
     from . import web_studio_guest_native_retirement as retirement
     from .opencode_v2_io import GUEST_OWNER_VERSION
     from .web_named_native_profile import (
+        is_studio_version,
         named_native_info,
         named_native_json,
         named_native_port,
@@ -26,6 +27,7 @@ else:
     import web_studio_guest_native_retirement as retirement
     from opencode_v2_io import GUEST_OWNER_VERSION
     from web_named_native_profile import (
+        is_studio_version,
         named_native_info,
         named_native_json,
         named_native_port,
@@ -224,9 +226,15 @@ class GuestNativeStartup:
             self._quiet(output, deadline)
             return reply
 
+        expected_version = os.environ.get(
+            "OC_BOX_STUDIO_NATIVE_VERSION", GUEST_OWNER_VERSION
+        )
+        if not is_studio_version(expected_version):
+            raise StartupError()
+
         def exact_info():
             observed = named_native_info(
-                wire._json_reply(exchange(_INFO, auth)), GUEST_OWNER_VERSION, url
+                wire._json_reply(exchange(_INFO, auth)), expected_version, url
             )
             if observed["pid"] != self._pid:
                 raise StartupError()
@@ -243,7 +251,7 @@ class GuestNativeStartup:
                 raise StartupError()
             sleep(min(0.1, retirement._remaining(deadline)))
         exact_info()
-        return NativeIdentity(url, self._pid, GUEST_OWNER_VERSION)
+        return NativeIdentity(url, self._pid, expected_version)
 
     def wait_ready(self, *, deadline):
         if not self._on_owner_thread():

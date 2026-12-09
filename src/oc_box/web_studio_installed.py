@@ -30,6 +30,7 @@ if __package__:
     from . import web_manager_foreground as browser, web_manager_retained as retained
     from . import web_manager_operations as operations
     from . import web_manager_workspace_actions as actions
+    from . import web_studio_compat
     from . import web_studio_guest_durable_fence as fence
     from . import web_studio_guest_host_history as archive
     from . import web_studio_guest_live_history as history
@@ -63,6 +64,7 @@ else:
     import web_manager_operations as operations
     import web_manager_retained as retained
     import web_manager_workspace_actions as actions
+    import web_studio_compat
     import web_studio_guest_durable_fence as fence
     import web_studio_guest_host_history as archive
     import web_studio_guest_live_history as history
@@ -786,7 +788,7 @@ def start_passive(
         and held[0] == path
         and workspace_service._original_lifecycle_context()
         and data.get("ready") is True
-        and data.get("opencode_version") == "2.4.1"
+        and web_studio_compat.is_supported_studio_version(data.get("opencode_version"))
         and not data.get("restore_incomplete")
         and not data.get("podman_args")
         and not data.get("devices")

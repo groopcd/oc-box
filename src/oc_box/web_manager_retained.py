@@ -10,10 +10,15 @@ from threading import current_thread, main_thread
 
 if __package__:
     from . import web_manager_foreground as foreground
-    from . import web_studio_guest_owner as guest, workspace_service as service
+    from . import (
+        web_studio_compat,
+        web_studio_guest_owner as guest,
+        workspace_service as service,
+    )
     from .web_guest_worker_drain import DrainReview
 else:
     import web_manager_foreground as foreground
+    import web_studio_compat
     import web_studio_guest_owner as guest
     import workspace_service as service
     from web_guest_worker_drain import DrainReview
@@ -639,7 +644,9 @@ def prepare(owner, *, capture_stop=False, reviewed_stop=_UNREVIEWED):
             )
         )
         or owner._named_stop_token is not None
-        or owner.data.get("opencode_version") != "2.4.1"
+        or not web_studio_compat.is_supported_studio_version(
+            owner.data.get("opencode_version")
+        )
         or owner.data.get("ready") is not True
         or owner.data.get("podman_args")
         or owner.data.get("devices")

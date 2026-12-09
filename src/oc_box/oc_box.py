@@ -49,6 +49,7 @@ if __package__:
         startup_output,
         sync_config,
         vault,
+        web_studio_compat,
         workspace_control,
         workspace_identity,
         workspace_reset,
@@ -72,6 +73,7 @@ else:
     import startup_output
     import sync_config
     import vault
+    import web_studio_compat
     import workspace_control
     import workspace_identity
     import workspace_reset
@@ -8091,7 +8093,9 @@ def _workspace_command(args, argv, routing, *, owning_start_option):
         or selection is None
         or not selection[1]
         or selection[1].get("ready") is not True
-        or selection[1].get("opencode_version") != "2.4.1"
+        or not web_studio_compat.is_supported_studio_version(
+            selection[1].get("opencode_version")
+        )
     ):
         raise BoxError(
             "Studio conversion supervision requires an eligible owning start."
@@ -8569,7 +8573,7 @@ def _locked_workspace_command(
         not guard
         and args.command == "start"
         and data.get("ready") is True
-        and data.get("opencode_version") == "2.4.1"
+        and web_studio_compat.is_supported_studio_version(data.get("opencode_version"))
     ):
         if __package__:
             from . import studio_init_offer

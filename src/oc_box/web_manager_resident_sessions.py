@@ -17,7 +17,7 @@ if __package__:
         web_studio_guest_binding as bindings,
         web_studio_guest_gateway as gateways,
     )
-    from . import web_native_pair, web_studio_send, workspace_control
+    from . import web_native_pair, web_studio_compat, web_studio_send, workspace_control
     from .web_manager_operations import Operation, Outcome
     from .web_studio_guest_owner import GuestOwnerIdentity
     from .web_studio_guest_resident_producer import HeldResidentOwner
@@ -25,6 +25,7 @@ else:
     import tui_sessions
     import web_guest_duplex_exec as duplex
     import web_history
+    import web_studio_compat
     import web_studio_guest_binding as bindings
     import web_studio_guest_gateway as gateways
     import web_native_pair
@@ -148,7 +149,7 @@ def _source_binding(source):
             and lease.owner is source._owner
             and lease.identity is source._resident_ready
             and lease.identity is lease.owner.identity
-            and lease.identity.version == "2.4.1"
+            and web_studio_compat.is_supported_studio_version(lease.identity.version)
             and coord is not None
             and coord._listening is source._listening
             and coord._listening._scope is lease.identity
@@ -194,7 +195,7 @@ def _held(gateway, binding):
         is binding.identity
         is gateway._resident_ready
         is owner.identity
-        and binding.identity.version == "2.4.1"
+        and web_studio_compat.is_supported_studio_version(binding.identity.version)
         and owner._control_withheld()
     )
 

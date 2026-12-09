@@ -52,6 +52,7 @@ if __package__:
     from . import studio_terminal_first_exec as first_exec
     from . import studio_terminal_placement as placement_mod
     from . import studio_terminal_shell_view as shell_view
+    from . import web_studio_compat as compat
     from . import web_studio_guest_live_history as history
     from . import web_studio_guest_passive_stop as passive
     from . import web_studio_guest_prepared_profile as prepared
@@ -73,6 +74,7 @@ else:
     import studio_terminal_first_exec as first_exec
     import studio_terminal_placement as placement_mod
     import studio_terminal_shell_view as shell_view
+    import web_studio_compat as compat
     import web_studio_guest_live_history as history
     import web_studio_guest_passive_stop as passive
     import web_studio_guest_prepared_profile as prepared
@@ -389,8 +391,10 @@ def _open_container_native(stack, root_fd):
     )
 
 
-def _seal_shared_elfs_from_root(stack, root_fd, *, deadline):
+def _seal_shared_elfs_from_root(stack, root_fd, *, deadline, version=None):
     """Copy and cryptographically seal all 11 reviewed ELFs from engine._root."""
+    import hashlib
+
     inventory = first_exec._REVIEWED + first_exec._SHARED_LIBRARIES
     fds = []
     for rel_path, (size, mode, _digest) in zip(
@@ -415,9 +419,20 @@ def _seal_shared_elfs_from_root(stack, root_fd, *, deadline):
                     deadline=deadline,
                 )
             )
-    native_size, native_mode, _ = first_exec._SHARED_PROGRAMS[0]
+    expected_version = (
+        version
+        if version is not None
+        else os.environ.get("OC_BOX_STUDIO_NATIVE_VERSION", compat.PINNED_241_VERSION)
+    )
+    pinned = compat.is_pinned_241(expected_version)
     with ExitStack() as src_stack:
         native_src = _open_container_native(src_stack, root_fd)
+        if pinned:
+            native_size, native_mode, _ = first_exec._SHARED_PROGRAMS[0]
+        else:
+            st = os.fstat(native_src)
+            _require(0 < st.st_size <= resident._LIMIT, "native_size_invalid")
+            native_size, native_mode = st.st_size, 0o500
         native_fd = _seal_copied_fd(
             stack,
             native_src,
@@ -426,24 +441,51 @@ def _seal_shared_elfs_from_root(stack, root_fd, *, deadline):
             size=native_size,
             deadline=deadline,
         )
-    daemon_size, daemon_mode, _ = first_exec._SHARED_PROGRAMS[1]
-    _require(daemon_size == _DAEMON_SIZE, "daemon_size_mismatch")
+    if pinned:
+        daemon_size, daemon_mode, _ = first_exec._SHARED_PROGRAMS[1]
+        _require(daemon_size == _DAEMON_SIZE, "daemon_size_mismatch")
+        daemon_offset = _DAEMON_OFFSET
+        shared_programs = None
+    else:
+        h = hashlib.sha256()
+        pos = 0
+        while pos < native_size:
+            chunk = os.pread(native_fd, min(1024 * 1024, native_size - pos), pos)
+            _require(chunk, "native_read_failed")
+            h.update(chunk)
+            pos += len(chunk)
+        native_sha = h.hexdigest()
+        try:
+            daemon_offset, daemon_size, daemon_sha = compat.locate_embedded_pty(
+                native_fd, version=expected_version
+            )
+        except ValueError:
+            raise TerminalIssuerError(
+                compat.compat_warning("native-pty-binary", expected_version)
+            ) from None
+        daemon_mode = 0o500
+        shared_programs = (
+            (native_size, native_mode, native_sha),
+            (daemon_size, daemon_mode, daemon_sha),
+        )
     daemon_fd = _seal_copied_fd(
         stack,
         native_fd,
         name="oc-box-studio-pty",
         mode=daemon_mode,
         size=daemon_size,
-        offset=_DAEMON_OFFSET,
+        offset=daemon_offset,
         deadline=deadline,
     )
     fds.extend((native_fd, daemon_fd))
     raw_fds = first_exec.SharedELFFds(*fds)
     # Verify all 11 SHA-256 digests and seals on the issuer before forking; the
     # sibling child re-pins the same sealed descriptors under PID 1.
-    with first_exec.pin_shared_elfs(raw_fds, deadline=deadline):
+    with first_exec.pin_shared_elfs(
+        raw_fds, deadline=deadline, programs=shared_programs
+    ):
         pass
-    return raw_fds
+    return raw_fds, shared_programs
 
 
 def _proc_mount_flags(mounts):
@@ -1086,7 +1128,7 @@ def _child(argv):
         policy = issuer_stack.enter_context(
             terminal_carrier.pin_original_system_policy(engine, deadline=deadline)
         )
-        raw_elf_fds = _seal_shared_elfs_from_root(
+        raw_elf_fds, shared_programs = _seal_shared_elfs_from_root(
             issuer_stack, engine._root, deadline=deadline
         )
         oci_stack = ExitStack()
@@ -1180,7 +1222,9 @@ def _child(argv):
                 with ExitStack() as child_stack:
                     shared_elfs = child_stack.enter_context(
                         first_exec.pin_shared_elfs(
-                            raw_elf_fds, deadline=monotonic() + 20
+                            raw_elf_fds,
+                            deadline=monotonic() + 20,
+                            programs=shared_programs,
                         )
                     )
                     os.chdir(cwd)

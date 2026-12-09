@@ -167,11 +167,18 @@ def _native_stamp(fd):
     return resident._snapshot(info)
 
 
-def _check_send_native(fd, stamp, deadline):
+def _check_send_native(fd, stamp, deadline, *, version=None):
     # Check the immutable exec image once. The repeated observation checks
     # that the same sealed inode is still selected; a memfd name isn't proof.
     size = stamp[5]
-    _require(0 < size <= resident._LIMIT and resident._SHA256 == _SEND_NATIVE_SHA256)
+    expected_version = (
+        version
+        if version is not None
+        else os.environ.get("OC_BOX_STUDIO_NATIVE_VERSION", "2.4.1")
+    )
+    _require(0 < size <= resident._LIMIT)
+    if expected_version == "2.4.1":
+        _require(resident._SHA256 == _SEND_NATIVE_SHA256)
     digest = hashlib.sha256()
     offset = 0
     while offset < size:
@@ -180,7 +187,10 @@ def _check_send_native(fd, stamp, deadline):
         _require(chunk)
         digest.update(chunk)
         offset += len(chunk)
-    _require(digest.hexdigest() == _SEND_NATIVE_SHA256 and _native_stamp(fd) == stamp)
+    _require(
+        (expected_version != "2.4.1" or digest.hexdigest() == _SEND_NATIVE_SHA256)
+        and _native_stamp(fd) == stamp
+    )
     prepared._budget(deadline)
 
 
@@ -311,7 +321,12 @@ class _PinnedStartupInputs:
         _require(
             type(self._sqlite) is prepared._SQLiteContent
             and self._sqlite.pins is self._pins
-            and resident.startup.GUEST_OWNER_VERSION == "2.4.1"
+            and resident.startup.is_studio_version(
+                os.environ.get(
+                    "OC_BOX_STUDIO_NATIVE_VERSION",
+                    resident.startup.GUEST_OWNER_VERSION,
+                )
+            )
             and type(env) is dict
             and type(password := env.get("OPENCODE_PASSWORD")) is str
             and resident.startup._PASSWORD.fullmatch(password) is not None

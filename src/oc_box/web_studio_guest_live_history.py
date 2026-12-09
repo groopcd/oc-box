@@ -13,11 +13,13 @@ if __package__:
     from . import history_reader as history, opencode_v2_io as native
     from . import web_studio_guest_native_startup as startup
     from . import web_studio_guest_prepared_wire as prepared_wire
+    from .web_named_native_profile import is_studio_version
 else:
     import history_reader as history
     import opencode_v2_io as native
     import web_studio_guest_native_startup as startup
     import web_studio_guest_prepared_wire as prepared_wire
+    from web_named_native_profile import is_studio_version
 
 
 _DATABASE = "oc-box-v2.db"
@@ -112,17 +114,33 @@ def _durable_quiet(connection):
     history._check_scheduler(connection, history.SNAPSHOT_24)
     history._check_job_tables(connection)
     history._check_24_state(connection)
-    history._table_schema(
-        connection,
-        "session_inbox",
-        {
-            "id": ("TEXT", None, True),
-            **dict.fromkeys(
-                ("session_id", "type", "payload", "delivery"), ("TEXT", True, False)
-            ),
-            **dict.fromkeys(("enqueued_seq", "time_created"), ("INTEGER", True, False)),
-        },
-        "execution-schema",
+    inbox_rows = connection.execute("PRAGMA table_info(session_inbox)").fetchall()
+    _require(bool(inbox_rows))
+    observed_inbox = {
+        row[1]: (row[2], bool(row[3]), bool(row[5])) for row in inbox_rows
+    }
+    required_inbox = {
+        "id": ("TEXT", None, True),
+        **dict.fromkeys(
+            ("session_id", "type", "payload", "delivery"), ("TEXT", True, False)
+        ),
+        **dict.fromkeys(("enqueued_seq", "time_created"), ("INTEGER", True, False)),
+    }
+    optional_inbox = {"wake_on_restart": ("INTEGER", True, False)}
+    _require(
+        len(observed_inbox) == len(inbox_rows)
+        and required_inbox.keys() <= observed_inbox.keys()
+        and (observed_inbox.keys() - required_inbox.keys()) <= optional_inbox.keys()
+        and all(
+            observed_inbox[k][0] == spec[0]
+            and observed_inbox[k][2] is spec[2]
+            and (spec[1] is None or observed_inbox[k][1] is spec[1])
+            for k, spec in required_inbox.items()
+        )
+        and all(
+            observed_inbox[k] == optional_inbox[k]
+            for k in observed_inbox.keys() - required_inbox.keys()
+        )
     )
     history._table_schema(connection, "session_v2", _SESSION_LAYOUT, "execution-schema")
     for query in (
@@ -327,7 +345,7 @@ def observe_quiet(
         _require(
             type(deadline) in (int, float)
             and type(identity) is startup.NativeIdentity
-            and identity.version == _VERSION
+            and is_studio_version(identity.version)
             and type(identity.pid) is int
             and 0 < identity.pid <= 2**31 - 1
             and (_retain is None or type(_retain) is ExitStack)

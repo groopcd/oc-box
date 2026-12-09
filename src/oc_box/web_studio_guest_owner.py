@@ -80,9 +80,12 @@ def guarded_resident_record(box, path, data):
         and not data.get("restore_incomplete")
         and data.get("ready") is True
         and data.get("distro") != "alpine"
-        and data.get("opencode_version") == record.version == _VERSION
+        and web_named_native_profile.is_studio_version(data.get("opencode_version"))
+        and data.get("opencode_version") == record.version
         and record.ready is True
-        and record.digest == resident._SHA256
+        and (
+            data.get("opencode_version") != "2.4.1" or record.digest == resident._SHA256
+        )
         and box.CONTAINER_OPENCODE == resident.NATIVE
         and migration.replacement_matches(data, {"Id": record.container})
         and receipt["bootstrap"] is False
@@ -99,7 +102,7 @@ def _regular_host():
     )
 
 
-def _ready_frame(raw):
+def _ready_frame(raw, expected_version=_VERSION):
     if not raw.endswith(b"\n") or raw.count(b"\n") != 1 or len(raw) > 4096:
         raise GuestOwnerError()
     value = web_named_native_profile.named_native_json(raw)
@@ -120,7 +123,7 @@ def _ready_frame(raw):
         endpoint["url"] != url
         or type(native) is not dict
         or native.keys() != {"version", "pid", "urls"}
-        or native["version"] != _VERSION
+        or native["version"] != expected_version
         or native["urls"] != [url]
         or type(pid := native["pid"]) is not int
         or not 0 < pid <= 2**31 - 1
@@ -197,13 +200,16 @@ class GuestOwnerProof:
             or not web_named_protocol._match(
                 web_named_protocol._NAME, data.get("container")
             )
-            or data.get("opencode_version") != _VERSION
+            or not web_named_native_profile.is_studio_version(
+                data.get("opencode_version")
+            )
             or data.get("ready") is not True
             or data.get("podman_args")
             or data.get("devices")
         ):
             raise GuestOwnerError()
         self.owner, self.data, self.stop_token = owner, data, stop_token
+        self._version = data["opencode_version"]
         self._foreground = current_thread()
         self._lock_file = held[1]
         self._lock_fd = self._lock_file.fileno()
@@ -314,7 +320,7 @@ class GuestOwnerProof:
             web_named_native_profile.named_native_worker_source(source),
             "guest-proof-lease",
             binary,
-            _VERSION,
+            self._version,
         ]
 
     def claim_gateway(self, identity):
@@ -387,7 +393,7 @@ class GuestOwnerProof:
             or child.poll() is not None
         ):
             raise GuestOwnerError()
-        endpoint, pid = _ready_frame(raw)
+        endpoint, pid = _ready_frame(raw, expected_version=self._version)
         self._check_run()
         if self.owner.child is not child or child.poll() is not None:
             raise GuestOwnerError()
@@ -398,7 +404,7 @@ class GuestOwnerProof:
             *self._run,
             endpoint["url"],
             pid,
-            _VERSION,
+            self._version,
         )
         return endpoint
 

@@ -16,6 +16,7 @@ if __package__:
     from . import web_manager_settings_proposals as settings_proposals
     from . import web_manager_stock_composer as composer
     from . import web_manager_stock_send as stock_send
+    from . import web_studio_compat as compat
     from .web_manager_stock_session import SelectedSession
 else:
     import web_manager_document_reads as document_reads
@@ -26,6 +27,7 @@ else:
     import web_manager_stock_composer as composer
     import web_manager_stock_send as stock_send
     import web_native_pair as native
+    import web_studio_compat as compat
     from web_manager_stock_session import SelectedSession
 
 
@@ -387,6 +389,19 @@ class _Possession:
         self._stock_read_attempts = {}
         self._stock_reads_used = set()
         self._stock_assets = False
+        owner_version = getattr(owner, "version", None)
+        if not compat.is_supported_studio_version(owner_version):
+            owner_data = getattr(owner, "data", None)
+            owner_version = (
+                owner_data.get("opencode_version")
+                if isinstance(owner_data, dict)
+                else None
+            )
+        self._stock_version = (
+            owner_version
+            if compat.is_supported_studio_version(owner_version)
+            else compat.PINNED_241_VERSION
+        )
         self._asset_attempts = {}
         self._assets_used = set()
         self._mount = self._mount_deadline = self._mount_receipt = None
@@ -432,6 +447,7 @@ class _Possession:
             stock_send=self._send_gate is not None,
             stock_composer=self._composer_gate is not None,
             chat=self._chat_enabled,
+            stock_version=self._stock_version,
         )
 
     def _clear(self):
@@ -620,14 +636,25 @@ class _Possession:
                 return self._apply_mount(request)
             if op is ingress.Operation.STOCK_ASSET:
                 entry, path = self._stock_entry, request.stock_path
+                pinned = compat.is_pinned_241(self._stock_version)
                 profile = (
-                    self._selected_session if path in ingress.SESSION_ASSETS else None
+                    self._selected_session
+                    if (
+                        path in ingress.SESSION_ASSETS
+                        or (not pinned and self._session_project is not None)
+                    )
+                    else None
                 )
                 if (
                     not self._stock_assets
                     or entry is None
-                    or ingress._stock_asset_spec(path, profile) is None
-                    or (profile is not None and self._session_project is None)
+                    or ingress._stock_asset_spec(
+                        path, profile, version=self._stock_version
+                    )
+                    is None
+                    or (
+                        pinned and profile is not None and self._session_project is None
+                    )
                     or path in self._assets_used
                     or path in self._asset_attempts
                     or len(self._asset_attempts) >= _ASSET_PARALLEL

@@ -32,6 +32,7 @@ if __package__:
         named_native_info,
         named_native_json,
         named_native_port,
+        is_studio_version,
         named_native_supports,
     )
 elif globals().get("__spec__") is not None:
@@ -42,6 +43,7 @@ elif globals().get("__spec__") is not None:
         named_native_info,
         named_native_json,
         named_native_port,
+        is_studio_version,
         named_native_supports,
     )
 
@@ -2191,8 +2193,8 @@ def _verify_named_owner(request, deadline, version):
         raise FixedError(READINESS) from None
 
 
-def _guest_owner_record(request, deadline):
-    info = _verify_named_owner(request, deadline, GUEST_OWNER_VERSION)
+def _guest_owner_record(request, deadline, version=GUEST_OWNER_VERSION):
+    info = _verify_named_owner(request, deadline, version)
     if (
         info["pid"] != request.child_pid
         or time.monotonic() >= deadline
@@ -2214,7 +2216,7 @@ def main(argv):
         if len(identity) != 1 or not named_native_supports(identity[0]):
             raise FixedError(READINESS)
     elif action == "guest-proof-lease":
-        if identity != [GUEST_OWNER_VERSION]:
+        if len(identity) != 1 or not is_studio_version(identity[0]):
             raise FixedError(READINESS)
     elif identity:
         raise ValueError("Invalid private OpenCode arguments.")
@@ -2284,7 +2286,9 @@ def main(argv):
             if action == "named-lease":
                 _verify_named_owner(request, deadline, identity[0])
             record = (
-                _guest_owner_record(request, deadline) if guest else request.endpoint
+                _guest_owner_record(request, deadline, identity[0])
+                if guest
+                else request.endpoint
             )
             # Control credentials are returned only through the owner's pipe,
             # kept in memory, and never written to the workspace or service.json.

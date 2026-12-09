@@ -157,6 +157,7 @@ _WEB_RUNTIME_FILES = (
     "web_studio_guest_native_host.py",
     "web_studio_guest_native_retirement.py",
     "web_studio_guest_native_startup.py",
+    "web_studio_compat.py",
     "web_studio_guest_owner.py",
     "web_studio_guest_owner_coordinator.py",
     "web_studio_guest_resident_producer.py",

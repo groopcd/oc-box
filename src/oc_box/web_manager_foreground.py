@@ -13,7 +13,11 @@ from time import monotonic, sleep
 if __package__:
     from . import web_manager_native_pair as pairing, web_manager_owner as owners
     from . import web_manager_foreground_settings as settings_driver
-    from . import web_manager_reservations as ports, web_studio_guest_owner as guest
+    from . import (
+        web_manager_reservations as ports,
+        web_studio_compat,
+        web_studio_guest_owner as guest,
+    )
     from .web_guest_worker_drain import (
         DrainReview,
         _NativeTerminalExit,
@@ -35,6 +39,7 @@ else:
     import web_manager_foreground_settings as settings_driver
     import web_manager_owner as owners
     import web_manager_reservations as ports
+    import web_studio_compat
     import web_studio_guest_owner as guest
     from web_guest_worker_drain import (
         DrainReview,
@@ -944,7 +949,10 @@ def launch(proof, *, mode, capabilities, selected_root=None):
     if not proof.owner._retained_studio._may_launch(proof):
         raise LaunchError()
     identity = proof.current(deadline=monotonic() + 3)
-    if type(identity) is not guest.GuestOwnerIdentity or identity.version != "2.4.1":
+    if (
+        type(identity) is not guest.GuestOwnerIdentity
+        or not web_studio_compat.is_supported_studio_version(identity.version)
+    ):
         raise LaunchError()
     held = _ForegroundLaunch(
         proof, identity, capabilities, settings=mode is Mode.REVIEWED_SETTINGS_2_4_1
@@ -979,7 +987,7 @@ def launch_resident(resident, *, mode, capabilities, selected_root):
         scope is None
         or not scope._may_launch_resident(resident)
         or type(identity) is not guest.GuestOwnerIdentity
-        or identity.version != "2.4.1"
+        or not web_studio_compat.is_supported_studio_version(identity.version)
     ):
         raise LaunchError()
     workspace_only = mode is Mode.REVIEWED_WORKSPACE_2_4_1

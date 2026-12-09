@@ -50,6 +50,21 @@ _CODE = re.compile(r"[A-Za-z0-9_-]{22}")
 _VALUE = re.compile(r"[A-Za-z0-9_-]{10}\.[A-Za-z0-9_-]{43}")
 _VALUE_SIZE = 54
 _ATTRIBUTES = {"max-age=2592000", "path=/", "httponly", "samesite=lax"}
+_FIXED_COOKIE_ATTRIBUTES = frozenset(("path=/", "httponly", "samesite=lax"))
+_COOKIE_MAX_AGE = re.compile(r"max-age=([1-9][0-9]{0,8})")
+
+
+def _valid_cookie_attributes(attributes):
+    lowered = {attribute.lower() for attribute in attributes}
+    if (
+        len(attributes) != 4
+        or len(lowered) != 4
+        or not _FIXED_COOKIE_ATTRIBUTES < lowered
+    ):
+        return False
+    (extra,) = lowered - _FIXED_COOKIE_ATTRIBUTES
+    match = _COOKIE_MAX_AGE.fullmatch(extra)
+    return match is not None and 3600 <= int(match.group(1)) <= 34560000
 
 
 class NativePairError(ValueError):
@@ -246,8 +261,7 @@ def _parse_cookie(reply, authority):
         not equals
         or name != _cookie_name(authority)
         or _VALUE.fullmatch(value) is None
-        or len(attributes) != len(_ATTRIBUTES)
-        or {attribute.lower() for attribute in attributes} != _ATTRIBUTES
+        or not _valid_cookie_attributes(attributes)
     ):
         _refuse()
     return value

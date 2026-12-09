@@ -27,7 +27,13 @@ if __package__:
         native_preflight,
         native_runtime_guard,
     )
-    from . import opencode_compat, startup_output, workspace_control, workspace_identity
+    from . import (
+        opencode_compat,
+        startup_output,
+        web_studio_compat,
+        workspace_control,
+        workspace_identity,
+    )
 else:
     import entrypoint_migration
     import guarded_devices
@@ -37,6 +43,7 @@ else:
     import native_runtime_guard
     import opencode_compat
     import startup_output
+    import web_studio_compat
     import workspace_control
     import workspace_identity
 
@@ -1153,7 +1160,9 @@ def admit(
         or rebuild
         or previous is not None
         or entrypoint_migration.durable_registry(data)
-        or data.get("opencode_version") != "2.4.1"
+        or not web_studio_compat.is_supported_studio_version(
+            data.get("opencode_version")
+        )
         or not isinstance(engine_env, dict)
     ):
         raise box.BoxError(entrypoint_migration.REFUSED)
@@ -1337,7 +1346,10 @@ def admit(
         if (
             key is None
             or key < release_key(baseline)
-            or (studio_review is not None and version != "2.4.1")
+            or (
+                studio_review is not None
+                and not web_studio_compat.is_supported_studio_version(version)
+            )
         ):
             raise box.BoxError(
                 f"The guarded workspace will not launch below or outside its admitted OpenCode 2.x runtime ({baseline}). "

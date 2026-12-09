@@ -268,7 +268,7 @@ class ResidentExecCustody:
             and startup._PASSWORD.fullmatch(password) is not None
             and type(native) is dict
             and native.keys() == {"version", "pid", "urls"}
-            and native["version"] == startup.GUEST_OWNER_VERSION
+            and startup.is_studio_version(native["version"])
             and native["urls"] == [url]
             and type(native["pid"]) is int
             and 0 < native["pid"] <= 2**31 - 1

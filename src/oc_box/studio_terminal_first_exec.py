@@ -217,7 +217,7 @@ def pin_bash_elfs(sources: BashELFFds, *, deadline):
 
 
 @contextmanager
-def pin_shared_elfs(sources: SharedELFFds, *, deadline):
+def pin_shared_elfs(sources: SharedELFFds, *, deadline, programs=None):
     """Retain sealed Bash, native and daemon descriptors in the caller's scope.
 
     The caller supplies stable read-only CLOEXEC descriptors. It must
@@ -225,6 +225,24 @@ def pin_shared_elfs(sources: SharedELFFds, *, deadline):
     bytes. This API never copies them to a workspace or invokes them.
     """
     _require(type(sources) is SharedELFFds)
-    inventory = _REVIEWED + _SHARED_LIBRARIES + _SHARED_PROGRAMS
+    if programs is None:
+        selected_programs = _SHARED_PROGRAMS
+    else:
+        _require(
+            type(programs) is tuple
+            and len(programs) == 2
+            and all(
+                type(item) is tuple
+                and len(item) == 3
+                and type(item[0]) is int
+                and item[0] > 0
+                and item[1] == 0o500
+                and type(item[2]) is str
+                and len(item[2]) == 64
+                for item in programs
+            )
+        )
+        selected_programs = programs
+    inventory = _REVIEWED + _SHARED_LIBRARIES + selected_programs
     with _pin_elfs(sources, inventory, _PinnedSharedELFs, deadline) as closure:
         yield closure

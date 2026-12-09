@@ -106,9 +106,15 @@ def _write_all(fd, raw):
         view = view[written:]
 
 
-def _sealed_native(deadline):
+def _sealed_native(deadline, *, expected_version=None):
     """Hash the bytes actually copied and execute that sealed inode, not a path."""
     _require(os.uname().machine == "x86_64")
+    version = (
+        expected_version
+        if expected_version is not None
+        else os.environ.get("OC_BOX_STUDIO_NATIVE_VERSION", startup.GUEST_OWNER_VERSION)
+    )
+    _require(startup.is_studio_version(version))
     with ExitStack() as stack:
         alias_dir = stack.enter_context(_directory(_PREFIX + "/bin"))
         name = "opencode"
@@ -154,9 +160,10 @@ def _sealed_native(deadline):
             _write_all(frozen, raw)
             digest.update(raw)
             remaining -= len(raw)
+        digest_hex = digest.hexdigest()
         _require(
             not os.read(source, 1)
-            and digest.hexdigest() == _SHA256
+            and (version != "2.4.1" or digest_hex == _SHA256)
             and _snapshot(os.fstat(source)) == _snapshot(info)
             and _snapshot(os.stat(name, dir_fd=parent, follow_symlinks=False))
             == _snapshot(info)

@@ -903,7 +903,14 @@ class NamedNativeWorkerTests(unittest.TestCase):
                         request.assert_not_called()
 
     def test_unaudited_or_missing_named_version_refuses_before_service_start(self):
-        for extra in ([], ["2.4.1-dev"], ["2.4.2"], ["v2.4.1"], ["2.3.2", "2.4.1"]):
+        for extra in (
+            [],
+            ["2.4.1-dev"],
+            ["2.4.0"],
+            ["1.19.5"],
+            ["v2.4.1"],
+            ["2.3.2", "2.4.1"],
+        ):
             with (
                 self.subTest(extra=extra),
                 patch.object(worker, "server") as start,

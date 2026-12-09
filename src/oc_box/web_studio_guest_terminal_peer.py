@@ -112,7 +112,7 @@ class _OriginalTerminalPeer:
             and type(identity) is startup.NativeIdentity
             and type(identity.pid) is int
             and identity.pid == child.pid > 1
-            and identity.version == startup.GUEST_OWNER_VERSION
+            and startup.is_studio_version(identity.version)
             and type(executable) is int
             and executable >= 3
             and not os.get_inheritable(executable)

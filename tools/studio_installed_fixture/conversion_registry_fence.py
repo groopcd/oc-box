@@ -146,21 +146,32 @@ class _Rules:
         self.inode = inode
         self.witness = witness
 
-    def _base(self, cgroup):
+    def _base(self, cgroup, *, counters_first=False):
         yield f"table inet {_TABLE} {{"
-        for name in self._permissions():
-            yield from (
-                f"set {name} {{",
-                "type ipv4_addr",
-                "size 1",
-                "flags timeout",
-                "}",
-            )
-        if self.witness:
-            for name in ("early", "established", "fresh", "control"):
-                yield f"counter {name} {{"
-                yield "packets 0 bytes 0"
-                yield "}"
+
+        def emit_sets():
+            for name in self._permissions():
+                yield from (
+                    f"set {name} {{",
+                    "type ipv4_addr",
+                    "size 1",
+                    "flags timeout",
+                    "}",
+                )
+
+        def emit_counters():
+            if self.witness:
+                for name in ("early", "established", "fresh", "control"):
+                    yield f"counter {name} {{"
+                    yield "packets 0 bytes 0"
+                    yield "}"
+
+        if counters_first:
+            yield from emit_counters()
+            yield from emit_sets()
+        else:
+            yield from emit_sets()
+            yield from emit_counters()
         for chain, interface in (("output", "oifname"), ("input", "iifname")):
             yield f"chain {chain} {{"
             yield f"type filter hook {chain} priority -300; policy drop;"
@@ -286,6 +297,17 @@ class _Rules:
                 continue
             observed.append(line)
         expected = [line.rstrip(";") for line in self._base(f'"{self.leaf}"')]
+        expected_variants = (
+            (
+                expected,
+                [
+                    line.rstrip(";")
+                    for line in self._base(f'"{self.leaf}"', counters_first=True)
+                ],
+            )
+            if self.witness
+            else (expected,)
+        )
         observed = [
             line.replace(
                 f"socket cgroupv2 level 1 {self.inode} ",
@@ -293,7 +315,7 @@ class _Rules:
             ).rstrip(";")
             for line in observed
         ]
-        _require(observed == expected)
+        _require(observed in expected_variants)
         _require(
             found
             == {

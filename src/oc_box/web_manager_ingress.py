@@ -19,6 +19,7 @@ if __package__:
     from .web_manager_stock_manifest import ASSETS, SESSION_ASSETS
     from .web_manager_stock_session import SelectedSession
     from . import web_native_pair as native
+    from . import web_studio_compat as compat
 else:
     import web_manager_owner as owners
     import web_manager_page as page
@@ -27,6 +28,7 @@ else:
     import web_manager_stock_send as stock_send
     import web_manager_terminal_browser as terminal_wire
     import web_native_pair as native
+    import web_studio_compat as compat
     from web_manager_reads import ReadKind, ReadQuery
     from web_manager_stock_manifest import ASSETS, SESSION_ASSETS
     from web_manager_stock_session import SelectedSession
@@ -335,6 +337,7 @@ class PhaseSnapshot:
     stock_send: bool = False
     stock_composer: bool = False
     chat: bool = False
+    stock_version: str = compat.PINNED_241_VERSION
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -570,10 +573,16 @@ _SESSION_ASSET_RULES = MappingProxyType(
 )
 
 
-def _stock_asset_spec(path, selected):
-    if path in ASSETS:
-        return ASSETS[path]
-    return SESSION_ASSETS.get(path) if type(selected) is SelectedSession else None
+def _stock_asset_spec(path, selected, *, version=compat.PINNED_241_VERSION):
+    if compat.is_pinned_241(version):
+        if path in ASSETS:
+            return ASSETS[path]
+        return SESSION_ASSETS.get(path) if type(selected) is SelectedSession else None
+    if compat.is_supported_studio_version(
+        version
+    ) and compat.is_canonical_stock_asset_path(path):
+        return (compat.MAX_DYNAMIC_ASSET_BYTES, None)
+    return None
 
 
 def _issued_cookie(site, cookie):
@@ -605,6 +614,7 @@ def _head(
     workspace_only=False,
     terminal_enabled=False,
     deferred_mount=False,
+    stock_version=compat.PINNED_241_VERSION,
 ):
     start, *lines = head.split(b"\r\n")
     if not 1 <= len(lines) <= 32:
@@ -790,6 +800,29 @@ def _head(
         )
         if (preload := _SESSION_ASSET_RULES.get(start)) is not None:
             selected_rules += (preload,)
+    if (
+        site.role is ports.Role.NATIVE
+        and not compat.is_pinned_241(stock_version)
+        and compat.is_supported_studio_version(stock_version)
+        and start.startswith(b"GET ")
+        and start.endswith(b" HTTP/1.1")
+    ):
+        dyn_path = start[4:-9]
+        if compat.is_canonical_stock_asset_path(dyn_path):
+            selected_rules += (
+                (
+                    ports.Role.NATIVE,
+                    b"GET",
+                    dyn_path,
+                    Operation.STOCK_ASSET,
+                    (
+                        Phase.DOCUMENT_READY,
+                        Phase.DOCUMENT_CHALLENGE,
+                        Phase.DOCUMENT_PROVED,
+                    ),
+                    (),
+                ),
+            )
     for role, method, path, operation, phases, names in (
         selected_rules + _RULES + _PAGE_RULES
     ):
@@ -832,7 +865,7 @@ def _head(
                 raise IngressError()
             if (
                 operation is Operation.STOCK_ASSET
-                and path in SESSION_ASSETS
+                and (path in SESSION_ASSETS or not compat.is_pinned_241(stock_version))
                 and fields.keys() & {b"range", b"if-range"}
             ):
                 raise IngressError()
@@ -1056,6 +1089,11 @@ def _exchange(
             and selected_snapshot.chat
             and selected_snapshot.phase is Phase.DOCUMENT_PROVED
         ),
+        stock_version=(
+            selected_snapshot.stock_version
+            if selected_snapshot is not None
+            else compat.PINNED_241_VERSION
+        ),
     )
     if manager_page is None and (
         operation in _PAGE_ASSETS
@@ -1209,8 +1247,9 @@ def _exchange(
         return write(candidate, raw, effect_deadline)
 
     def write_stock_reply(candidate, raw, effect_deadline):
+        version = snapshot.stock_version
         body_limit = (
-            _stock_asset_spec(stock_path, selected)[0]
+            _stock_asset_spec(stock_path, selected, version=version)[0]
             if operation is Operation.STOCK_ASSET
             else STOCK_STARTUP_READS[stock_path]
             if operation is Operation.STOCK_READ
@@ -1222,7 +1261,11 @@ def _exchange(
             if operation is Operation.STOCK_COMPOSER
             else composer.MAX_REPLY
             if operation is Operation.STOCK_CHOICE
-            else (_STOCK_ENTRY_WIRE_SIZE if selected is not None else _STOCK_ENTRY_SIZE)
+            else (
+                (_STOCK_ENTRY_WIRE_SIZE if selected is not None else _STOCK_ENTRY_SIZE)
+                if compat.is_pinned_241(version)
+                else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
+            )
             if operation in (Operation.STOCK_MOUNT, Operation.ORIGINAL_MOUNT)
             else native._MAX_BODY
         )

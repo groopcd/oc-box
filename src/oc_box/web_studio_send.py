@@ -96,7 +96,7 @@ class SendScope:
                 )
             )
             or type(self.version) is not str
-            or self.version != _NATIVE_VERSION
+            or not web_studio_conversation._is_studio_version(self.version)
             or not web_studio_conversation._session_id(self.session_id)
             or type(self.selection_generation) is not int
             or not 0 <= self.selection_generation <= 2**53 - 1
@@ -541,7 +541,12 @@ def _preflight(get, scope):
 
     def target():
         evidence = web_studio_conversation._snapshot(
-            get, scope.endpoint, scope.project, route, scope.session_id
+            get,
+            scope.endpoint,
+            scope.project,
+            route,
+            scope.session_id,
+            expected_version=scope.version,
         )
         session = evidence[-1]
         if "parentID" in session or "archived" in session["time"]:

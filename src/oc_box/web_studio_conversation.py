@@ -20,6 +20,16 @@ import unicodedata
 from urllib.parse import urlencode
 
 NATIVE_VERSION = "2.4.1"
+_CANONICAL_STUDIO_V2 = re.compile(r"2\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
+
+
+def _is_studio_version(version):
+    if type(version) is not str:
+        return False
+    m = _CANONICAL_STUDIO_V2.fullmatch(version)
+    return m is not None and (2, int(m.group(1)), int(m.group(2))) >= (2, 4, 1)
+
+
 PAGE_SIZE = 24
 MAX_PAGES = 3
 MAX_NATIVE_BYTES = 2 * 1024 * 1024
@@ -164,11 +174,12 @@ def _data(reply):
     return reply["data"]
 
 
-def _snapshot(fetch, origin, directory, route, ident):
+def _snapshot(fetch, origin, directory, route, ident, expected_version=NATIVE_VERSION):
     info = fetch("/api/info")
     if (
         not isinstance(info, dict)
-        or info.get("version") != NATIVE_VERSION
+        or not _is_studio_version(expected_version)
+        or info.get("version") != expected_version
         or info.get("urls") != [origin]
         or type(pid := info.get("pid")) is not int
         or not 0 < pid <= 2**53 - 1
@@ -355,7 +366,9 @@ def _project_message(raw, seen, hidden):
     return {"id": ident, "role": kind, "text": text, "truncated": clipped}
 
 
-def _conversation(request, origin, directory, ident, hidden):
+def _conversation(
+    request, origin, directory, ident, hidden, expected_version=NATIVE_VERSION
+):
     if not _session_id(ident) or any(secret in ident for secret in hidden):
         _refuse()
     remaining = MAX_NATIVE_BYTES
@@ -373,7 +386,9 @@ def _conversation(request, origin, directory, ident, hidden):
 
     route = "/api/session/" + ident
     messages = route + "/message"
-    before = _snapshot(fetch, origin, directory, route, ident)
+    before = _snapshot(
+        fetch, origin, directory, route, ident, expected_version=expected_version
+    )
     _require_unmoved(fetch, messages)
     title, _ = _plain(before[-1].get("title", ident), MAX_TITLE_BYTES, hidden)
     rows, seen, cursors = [], set(), set()
@@ -396,7 +411,12 @@ def _conversation(request, origin, directory, ident, hidden):
             _refuse()
         cursors.add(cursor)
     _require_unmoved(fetch, messages)
-    if _snapshot(fetch, origin, directory, route, ident) != before:
+    if (
+        _snapshot(
+            fetch, origin, directory, route, ident, expected_version=expected_version
+        )
+        != before
+    ):
         _refuse()
     return {
         "sessionID": ident,
@@ -449,7 +469,7 @@ def _arm_worker():
     signal.setitimer(signal.ITIMER_REAL, WORKER_TIMEOUT)
 
 
-def _worker_output(url, directory, ident, check):
+def _worker_output(url, directory, ident, expected_version=NATIVE_VERSION, *, check):
     origin, port = _endpoint(url)
     if os.getcwd() != _directory(directory):
         _refuse()
@@ -462,7 +482,14 @@ def _worker_output(url, directory, ident, check):
         check()
         return _request(port, "Basic " + token, path, limit)
 
-    value = _conversation(request, origin, directory, ident, (password, token))
+    value = _conversation(
+        request,
+        origin,
+        directory,
+        ident,
+        (password, token),
+        expected_version=expected_version,
+    )
     output = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(
         "utf-8"
     )
@@ -610,8 +637,8 @@ def _read_conversation(
             or not isinstance(workspace := data.get("id"), str)
             or not workspace
             or connection.get("workspace") != workspace
-            or data.get("opencode_version") != NATIVE_VERSION
-            or connection.get("version") != NATIVE_VERSION
+            or not _is_studio_version(data.get("opencode_version"))
+            or connection.get("version") != data.get("opencode_version")
             or not _session_id(ident)
         ):
             _refuse()
@@ -641,6 +668,11 @@ def _read_conversation(
                 url,
                 directory,
                 ident,
+                *(
+                    ()
+                    if data["opencode_version"] == NATIVE_VERSION
+                    else (data["opencode_version"],)
+                ),
             ],
         )
         value = _display_value(bridge(command, end), ident, hidden)

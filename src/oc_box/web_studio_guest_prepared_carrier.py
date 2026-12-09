@@ -13,6 +13,7 @@ from time import monotonic
 
 if __package__:
     from . import web_named_protocol as runtime
+    from . import web_studio_compat
     from . import web_studio_guest_native_host as host
     from . import web_studio_guest_live_history as history
     from . import web_studio_guest_prepared_profile as profile
@@ -25,6 +26,7 @@ if __package__:
     from .web_guest_worker_drain import _PendingTerminal
 else:
     import web_named_protocol as runtime
+    import web_studio_compat
     import web_studio_guest_native_host as host
     import web_studio_guest_live_history as history
     import web_studio_guest_prepared_profile as profile
@@ -37,9 +39,9 @@ else:
     from web_guest_worker_drain import _PendingTerminal
 
 
-_PAYLOAD_SHA256 = "4b47115a5d81c9ce91be1fd625959b4b568ce9db15bf1c4082a48c72f42a192b"
+_PAYLOAD_SHA256 = "5ca18170187c469840459272e1bd07f50d1ba5a5564e4328fe430988f7f0714e"
 _FIXTURE_PAYLOAD_SHA256 = (
-    "cb58fa3a9808202958be316b7f1d5b93d09fda960937b22897816410e4cf1c1e"
+    "06ce5e2358d2adcf76257c6d966749d4e40546b1ac7390720712c3a73dcbbac6"
 )
 _PACKED_LOADER = """\
 def _prepared_code():
@@ -423,6 +425,15 @@ def build(held, *, deadline):
         fixture=fixture is not None,
     )
     _require(held.current(deadline) is scope)
+    owner_data = getattr(owner, "data", None)
+    version = (
+        owner_data.get("opencode_version", "2.4.1")
+        if isinstance(owner_data, dict)
+        else "2.4.1"
+    )
+    version_env = (
+        () if version == "2.4.1" else (f"OC_BOX_STUDIO_NATIVE_VERSION={version}",)
+    )
     return _Candidate(
         (
             *owner._engine(),
@@ -434,6 +445,7 @@ def build(held, *, deadline):
             "/usr/bin/env",
             "-i",
             "PATH=/usr/bin:/bin",
+            *version_env,
             "/usr/bin/python3",
             "-I",
             "-S",
@@ -1417,7 +1429,9 @@ class Custody(host.ResidentExecCustody):
                     or (
                         type(terminal_pending) is _PendingTerminal
                         and terminal_pending.attempt.terminal.identity is identity
-                        and identity.version == "2.4.1"
+                        and web_studio_compat.is_supported_studio_version(
+                            identity.version
+                        )
                         and (
                             getattr(terminal_pending.attempt, "minted_project", None)
                             is None

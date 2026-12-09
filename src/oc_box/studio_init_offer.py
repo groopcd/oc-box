@@ -109,9 +109,13 @@ def _prepare_review(stack, box, path, data, deadline):
         from web_studio_guest_owner import _regular_host
         from web_studio_guest_resident_producer import _pin_engine
 
+    if __package__:
+        from . import web_studio_compat as compat
+    else:
+        import web_studio_compat as compat
     if (
         not _regular_host()
-        or data.get("opencode_version") != "2.4.1"
+        or not compat.is_supported_studio_version(data.get("opencode_version"))
         or data.get("ready") is not True
         or data.get("distro") == "alpine"
         or data.get("devices")
@@ -252,9 +256,13 @@ def qualified_review(box, path, data, *, deadline):
 @contextmanager
 def owning_review(box, path, data, args):
     """Offer exactly once on an eligible owning start; keep the engine pinned."""
+    if __package__:
+        from . import web_studio_compat as compat
+    else:
+        import web_studio_compat as compat
     if (
         args.command != "start"
-        or data.get("opencode_version") != "2.4.1"
+        or not compat.is_supported_studio_version(data.get("opencode_version"))
         or any(
             getattr(args, flag, None)
             for flag in (
@@ -312,7 +320,9 @@ def owning_review(box, path, data, args):
         except box.BoxError:
             version = None
         refuse_if_revoked()
-        if version != "2.4.1":
+        if not compat.is_supported_studio_version(version) or version != data.get(
+            "opencode_version"
+        ):
             yield None
             return
 

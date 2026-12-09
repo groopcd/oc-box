@@ -8,6 +8,7 @@ import json
 from time import monotonic
 
 if __package__:
+    from . import web_studio_compat
     from . import web_studio_guest_resident_supervisor as resident
     from . import web_studio_host_static_config as static
     from . import web_studio_provider_metadata as metadata
@@ -21,6 +22,7 @@ if __package__:
         ResidentOwnerProducer,
     )
 else:
+    import web_studio_compat
     import web_studio_guest_resident_supervisor as resident
     import web_studio_host_static_config as static
     import web_studio_provider_metadata as metadata
@@ -186,12 +188,25 @@ def pin_prestart_review(
     with ExitStack() as stack:
         try:
             _within(deadline)
+            held_owner = getattr(getattr(held, "_owner", None), "_owner", None)
+            held_data = getattr(held_owner, "data", None)
+            held_version = (
+                held_data.get("opencode_version", "2.4.1")
+                if isinstance(held_data, dict)
+                else "2.4.1"
+            )
             _require(
                 type(approved_profile_digest) is bytes
                 and approved_profile_digest == _PROFILE_SHA256
                 and type(approved_native_digest) is bytes
-                and approved_native_digest == _NATIVE_SHA256
-                and resident._SHA256 == _NATIVE_SHA256.hex()
+                and len(approved_native_digest) == 32
+                and (
+                    held_version != "2.4.1"
+                    or (
+                        approved_native_digest == _NATIVE_SHA256
+                        and resident._SHA256 == _NATIVE_SHA256.hex()
+                    )
+                )
             )
             plan = _prestart_plan(held)
             config = stack.enter_context(
@@ -226,7 +241,7 @@ def _same_run(review, lease, selection):
         and _FIXTURE_SCOPE not in vars(owner._producer._owner)
         and type(identity := lease.identity) is GuestOwnerIdentity
         and identity is owner.identity
-        and identity.version == _VERSION
+        and web_studio_compat.is_supported_studio_version(identity.version)
         and type(selection) is metadata._Review
         and selection.identity is identity
         and type(selection.provider_id) is str

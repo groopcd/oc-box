@@ -5,9 +5,11 @@ from pathlib import Path
 import re
 
 
-# Both exact releases were exercised against the same native wire contract.
-# No series, normalized alias, next patch, or version learned from a reply.
+# Audited 2.3.2 plus any canonical stable 2.x >= 2.4.1 using the same native
+# wire contract. Reject prereleases, V1, < 2.4.1, or malformed strings.
 NAMED_NATIVE_RELEASES = frozenset(("2.3.2", "2.4.1"))
+_CANONICAL_STUDIO_V2 = re.compile(r"2\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
+_STUDIO_MIN_VERSION = (2, 4, 1)
 
 
 class NamedNativeWireError(ValueError):
@@ -15,8 +17,19 @@ class NamedNativeWireError(ValueError):
         super().__init__("Named native workspace identity could not be verified.")
 
 
+def is_studio_version(version):
+    if type(version) is not str:
+        return False
+    match = _CANONICAL_STUDIO_V2.fullmatch(version)
+    if match is None:
+        return False
+    return (2, int(match.group(1)), int(match.group(2))) >= _STUDIO_MIN_VERSION
+
+
 def named_native_supports(version):
-    return type(version) is str and version in NAMED_NATIVE_RELEASES
+    if type(version) is not str:
+        return False
+    return version in NAMED_NATIVE_RELEASES or is_studio_version(version)
 
 
 def named_native_port(endpoint):

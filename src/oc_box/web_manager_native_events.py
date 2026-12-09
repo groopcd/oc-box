@@ -4,10 +4,17 @@ import re
 from time import monotonic
 
 if __package__:
-    from . import web_guest_duplex_worker as wire, web_native_pair as native
+    from . import (
+        web_guest_duplex_worker as wire,
+        web_native_pair as native,
+        web_studio_compat as compat,
+    )
 else:
     import web_guest_duplex_worker as wire
     import web_native_pair as native
+    import web_studio_compat as compat
+
+_valid_connected_data = compat.validate_sse_connected_data
 
 
 _HEAD_END = b"\r\n\r\n"
@@ -89,7 +96,7 @@ class _Chunks:
             or type(value["id"]) is not str
             or _EVENT_ID.fullmatch(value["id"]) is None
             or value["type"] != "server.connected"
-            or value["data"] != {}
+            or not _valid_connected_data(value["data"])
         ):
             native._refuse()
         self.connected = True
