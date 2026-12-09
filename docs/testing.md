@@ -227,9 +227,11 @@ reusable source gate. The launcher scopes dependency overrides for affected
 [glob](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4)
 ([additional advisory](https://github.com/advisories/GHSA-qxr8-q827-836c)),
 [minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249)
-([additional advisories](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)
-and [literal escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4)),
-[cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), and
+([additional advisories](https://github.com/advisories/GHSA-cf2h-pxjq-68xw),
+[literal escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4), and
+[the 11.x advisory](https://github.com/advisories/GHSA-3924-r96c-gp9w)),
+[cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)
+([additional advisory](https://github.com/advisories/GHSA-w3gc-668g-rf8f)), and
 [tar](https://github.com/advisories/GHSA-7c32-79xj-j3jp) versions to
 the selected V2 SDK. Old SDK caches prepared without those fixes are not reused. Deprecation
 warnings are not the advisory check. Updating the managed overrides invalidates
@@ -1593,7 +1595,9 @@ The later routing amendment requests one bounded post-stop Reader attempt
 instead of immediately asking for manual sync after an eligible owning-client
 live failure. It never requests a second unrestricted manual-sync attempt if
 the guarded reader refuses or fails. Keep the 30-second live grace, 60-second
-request cap, 35-second transition and 180-second snapshot budgets unchanged.
+request cap and 35-second transition budget. The nominal snapshot budget
+remains 180 seconds; automatic recovery of ordinary 2.4.x workspaces gets
+up to 600 seconds within the same process and per-request fences.
 
 Prepare focused coverage for the supported 2.3.x foreground-timeout route:
 two consecutive full validated pairs must show nonempty foreground activity
@@ -1605,8 +1609,17 @@ live export. Retain the 2.2.6/2.2.7 foreground refusal and unknown-version,
 contract, image-job and incompatible-metadata refusals.
 
 Positively classified transport and unsettled-history failures during live
-wait/sync may route once only on the known 2.3.x profile with a captured safe
-source. Unmarked `BoxError` validation failures do not enable a retry.
+wait/sync may route once on the known 2.3.x profile with a captured safe
+source. On audited stock 2.4.3, test an actual source connection loss during a checked
+inventory/export after successful quiet sampling. A prior host archive write
+intent must block recovery before its stop/start transition, and a stop request
+before the atomic reservation must win. Unclassified failures, host writes
+and uncertain cleanup do not enable this retry. Check both exact executable
+identities and native stores before opening them. Cover incomplete SQL and V1
+migrations, committed push state, absent or malformed Space epochs, unsafe
+sidecars, and canonical-project refusals separately. Verify a full response
+cannot extend the per-action deadline and that a timed-out start leaves
+cleanup unverified even when a subsequent inspect reports stopped.
 Explicit compatibility and
 Reader refusals or uncertain source cleanup must not retry; `KeyError` and
 `ValueError` must not become broad automatic-retry triggers. Require clean owner

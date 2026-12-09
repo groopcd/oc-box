@@ -2,19 +2,24 @@
 
 import contextlib
 import copy
+import errno
 import hashlib
+from http.client import RemoteDisconnected
 import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 from oc_box import (
+    history_overlap_writer,
     lifecycle_output,
     oc_box as box,
     opencode_v2_io as v2,
@@ -51,6 +56,164 @@ class SessionSyncTests(unittest.TestCase):
 
     def result(self, value):
         return subprocess.CompletedProcess([], 0, json.dumps(value), "")
+
+    def test_audited_history_each_host_action_uses_a_fresh_pinned_service(self):
+        pinned = SimpleNamespace(command=lambda _box: "/proc/123/fd/9")
+        reader = SimpleNamespace(audited_host=pinned, remaining=lambda: 100)
+        env = {"XDG_DATA_HOME": "/example/data"}
+        active = []
+        retired = []
+
+        @contextlib.contextmanager
+        def lease(host, environment, cwd, *, gate, deadline, version="2.4.3"):
+            self.assertIs(host, pinned)
+            self.assertEqual(environment, env)
+            self.assertEqual(cwd, self.path.parent / "controller")
+            self.assertIs(gate, box.history_recovery.admit)
+            self.assertLessEqual(deadline - box.time.monotonic(), 60)
+            self.assertEqual(version, current_release)
+            self.assertEqual(active, [])
+            endpoint = {
+                "url": f"http://127.0.0.1:{12345 + len(retired)}",
+                "password": f"synthetic-token-{len(retired)}",
+            }
+            active.append(endpoint)
+            try:
+                yield endpoint
+            finally:
+                retired.append(active.pop())
+
+        def run(command, **options):
+            self.assertEqual(len(active), 1)
+            self.assertEqual(command[0], "/proc/123/fd/9")
+            self.assertEqual(command[-2:], ["--server", active[0]["url"]])
+            self.assertNotIn("--standalone", command)
+            self.assertNotIn(active[0]["password"], command)
+            self.assertEqual(
+                options["env"], {**env, "OPENCODE_PASSWORD": active[0]["password"]}
+            )
+            self.assertTrue(options["private"])
+            self.assertIs(options["stdin"], subprocess.DEVNULL)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        for current_release in ("2.4.3", "2.5.0"):
+            with self.subTest(release=current_release):
+                retired.clear()
+                data = {**self.data, "opencode_version": current_release}
+                token = box.history_reader.CURRENT.set(reader)
+                try:
+                    with (
+                        patch.object(
+                            history_overlap_writer, "pinned_archive_service", lease
+                        ),
+                        patch.object(
+                            box, "private_host_env", return_value=env
+                        ) as preflight,
+                        patch.object(box, "run", side_effect=run),
+                    ):
+                        for arguments in (
+                            ("api", "get", "/api/session?parentID=ses_example&limit=1"),
+                            ("session", "delete", "ses_example"),
+                            ("import", str(self.root / "archive.json")),
+                            ("export", "ses_example"),
+                        ):
+                            box._run_host_archive(self.path, data, *arguments)
+                        self.assertEqual(preflight.call_count, 4)
+                        self.assertEqual(len(retired), 4)
+                        self.assertEqual(active, [])
+                        with self.assertRaisesRegex(box.BoxError, "requires a bound"):
+                            box.host_command(data, "export", "ses_example")
+                finally:
+                    box.history_reader.CURRENT.reset(token)
+
+    def test_audited_destination_refusal_precedes_private_archive_replacement(self):
+        reader = SimpleNamespace(audited_host=object())
+        token = box.history_reader.CURRENT.set(reader)
+        try:
+            with (
+                patch.object(
+                    box.history_reader,
+                    "export_pass",
+                    return_value=contextlib.nullcontext(),
+                ),
+                patch.object(
+                    box, "refresh_sessions", return_value={"sessions": ["ses_example"]}
+                ),
+                patch.object(
+                    box,
+                    "export_container_session",
+                    return_value={
+                        "info": self.session("ses_example"),
+                        "messages": [],
+                    },
+                ),
+                patch.object(
+                    box,
+                    "private_host_env",
+                    side_effect=box.BoxError("destination refused"),
+                ),
+                self.assertRaisesRegex(box.BoxError, "destination refused"),
+            ):
+                box.sync_sessions(self.path, self.data, announce=False)
+            self.assertEqual(list((self.path.parent / "history").iterdir()), [])
+            self.assertFalse(box.session_file(self.path).exists())
+        finally:
+            box.history_reader.CURRENT.reset(token)
+
+    def test_audited_matching_checkpoint_needs_native_readback(self):
+        ident = "ses_example"
+        data = {**self.data, "opencode_version": "2.4.3"}
+        exported = {"info": self.session(ident), "messages": []}
+        archived = box.archive_session(exported, data)
+        target = self.path.parent / "history" / (archived["info"]["id"] + ".json")
+        digest = box.atomic_json(target, archived, checksum=True)
+        state = {
+            "sessions": [ident],
+            "synced": {ident: digest},
+            "host_sessions": {ident: archived["info"]["id"]},
+        }
+        box.atomic_json(box.session_file(self.path), state)
+        checkpoint = box.session_file(self.path).read_bytes()
+        original = target.read_bytes()
+        reader = SimpleNamespace(audited_host=object())
+        token = box.history_reader.CURRENT.set(reader)
+        try:
+            for missing in (False, True):
+                with self.subTest(missing=missing):
+                    report = box.history_recovery.Report()
+                    outcome = (
+                        self.assertRaisesRegex(box.BoxError, "native archive missing")
+                        if missing
+                        else contextlib.nullcontext()
+                    )
+                    report_token = box.history_recovery.REPORT.set(report)
+                    try:
+                        with (
+                            patch.object(box.history_reader, "export_pass"),
+                            patch.object(box, "refresh_sessions", return_value=state),
+                            patch.object(
+                                box, "export_container_session", return_value=exported
+                            ),
+                            patch.object(box, "_run_host_archive") as native,
+                            patch.object(box, "verify_host_archive") as readback,
+                            outcome,
+                        ):
+                            if missing:
+                                readback.side_effect = box.BoxError(
+                                    "native archive missing"
+                                )
+                            box.sync_sessions(self.path, data, announce=False)
+                        readback.assert_called_once_with(self.path, data, archived)
+                        native.assert_not_called()
+                    finally:
+                        box.history_recovery.REPORT.reset(report_token)
+                    self.assertEqual(report.unchanged_sessions, 0 if missing else 1)
+                    self.assertEqual(
+                        box.session_file(self.path).read_bytes(), checkpoint
+                    )
+                    self.assertEqual(target.read_bytes(), original)
+        finally:
+            box.history_reader.CURRENT.reset(token)
 
     def test_archive_checksum_preserves_json_bytes_and_rejects_an_unsafe_copy(self):
         private = self.root / "archive.json"
@@ -215,7 +378,12 @@ class SessionSyncTests(unittest.TestCase):
         args = SimpleNamespace(
             command="sync", _opencode_release=release, import_session=None
         )
-        for reason in ("project-state", "migration-state", "push-state"):
+        for reason in (
+            "project-state",
+            "migration-state",
+            "push-state",
+            "workspace-state",
+        ):
             for verbose in (False, True):
                 error = workspace_service.HistorySource(box, data).fail(reason)
                 with (
@@ -1144,6 +1312,200 @@ class SessionSyncTests(unittest.TestCase):
         with patch.object(box, "run_v2_history", return_value=result):
             self.assertEqual(box.export_container_session(self.data, ident), payload)
 
+    def test_live_worker_reuses_checked_bytes_on_the_same_request_path(self):
+        ident = "ses_root"
+        message = {**self.user("msg_user"), "text": "línea 🧪"}
+        export = {"info": self.session(ident), "messages": [message]}
+        wire = json.dumps(
+            {"data": export}, ensure_ascii=False, separators=(",", ":")
+        ).encode()
+        endpoint = {"url": "http://127.0.0.1:12345", "password": "synthetic-only"}
+        for checked_wire in (False, True):
+            with self.subTest(checked_wire=checked_wire):
+                settings = {
+                    "endpoint": endpoint,
+                    "session": ident,
+                    "checked_export_wire": checked_wire,
+                }
+                calls = []
+
+                def request(method, route, *, raw=False):
+                    calls.append((method, route, raw))
+                    if route.endswith("/export"):
+                        return v2._read_quiet_wire(wire) if raw else {"data": export}
+                    return {"data": [message], "cursor": {}}
+
+                output = io.BytesIO()
+                with (
+                    io.TextIOWrapper(output, encoding="utf-8") as stdout,
+                    patch.object(
+                        v2, "endpoint_request", return_value=request
+                    ) as connect,
+                    patch.object(sys, "stdin", io.StringIO(json.dumps(settings))),
+                    patch.object(sys, "stdout", stdout),
+                ):
+                    v2.main(["export", "synthetic-opencode"])
+                    self.assertEqual(output.getvalue() == wire, checked_wire)
+                    self.assertEqual(
+                        json.loads(output.getvalue()),
+                        {"data": export} if checked_wire else export,
+                    )
+                connect.assert_called_once_with(endpoint)
+                self.assertEqual(
+                    calls,
+                    [
+                        (
+                            "GET",
+                            f"/api/session/{ident}/message?limit=100&order=asc",
+                            False,
+                        ),
+                        (
+                            "GET",
+                            f"/api/experimental/session/{ident}/export",
+                            checked_wire,
+                        ),
+                    ],
+                )
+        with (
+            patch.object(sys, "stdin", io.StringIO('{"checked_export_wire":true}')),
+            patch.object(v2, "server") as standalone,
+            self.assertRaisesRegex(v2.FixedError, "endpoint"),
+        ):
+            v2.main(["export", "synthetic-opencode"])
+        standalone.assert_not_called()
+
+    def test_live_history_bridge_reports_transport_failure_without_replay(self):
+        self.assertEqual(
+            v2.HISTORY_TRANSPORT,
+            "Private OpenCode 2.x history source connection was interrupted.",
+        )
+        endpoint = {"url": "http://127.0.0.1:12345", "password": "synthetic-only"}
+        inventory = {"directory": "/synthetic", "endpoint": endpoint}
+        inventory_route = "/api/session?directory=%2Fsynthetic&order=asc&limit=100"
+        export = {
+            "session": "ses_root",
+            "endpoint": endpoint,
+            "checked_export_wire": True,
+        }
+        timed_out = Mock()
+        timed_out.read.side_effect = TimeoutError("synthetic response detail")
+        for case, action, settings, responses, routes in (
+            (
+                "connection-refused",
+                "sessions",
+                inventory,
+                [URLError(ConnectionRefusedError(errno.ECONNREFUSED, "synthetic"))],
+                [inventory_route],
+            ),
+            (
+                "disconnected",
+                "sessions",
+                inventory,
+                [RemoteDisconnected("synthetic disconnect detail")],
+                [inventory_route],
+            ),
+            (
+                "export-body-timeout",
+                "export",
+                export,
+                [
+                    io.BytesIO(b'{"data":[],"cursor":{}}'),
+                    contextlib.nullcontext(timed_out),
+                ],
+                [
+                    "/api/session/ses_root/message?limit=100&order=asc",
+                    "/api/experimental/session/ses_root/export",
+                ],
+            ),
+        ):
+            opener = Mock()
+            opener.open.side_effect = responses
+            output = io.BytesIO()
+            with (
+                self.subTest(case=case),
+                io.TextIOWrapper(output, encoding="utf-8") as stdout,
+                patch.object(v2, "build_opener", return_value=opener),
+                patch.object(v2, "server") as standalone,
+                patch.object(sys, "stdin", io.StringIO(json.dumps(settings))),
+                patch.object(sys, "stdout", stdout),
+            ):
+                with self.assertRaises(v2.FixedError) as raised:
+                    v2.main([action, "synthetic-opencode"])
+                self.assertEqual(str(raised.exception), v2.HISTORY_TRANSPORT)
+                self.assertEqual(output.getvalue(), b"")
+                standalone.assert_not_called()
+                requests = [call.args[0] for call in opener.open.call_args_list]
+                self.assertEqual(
+                    [(request.get_method(), request.selector) for request in requests],
+                    [("GET", route) for route in routes],
+                )
+
+    def test_history_bridge_keeps_http_schema_and_nonlive_failures_distinct(self):
+        endpoint = {"url": "http://127.0.0.1:12345", "password": "synthetic-only"}
+        for case, action, supplied, response, error in (
+            (
+                "http-auth",
+                "sessions",
+                endpoint,
+                HTTPError(endpoint["url"], 401, "synthetic auth detail", {}, None),
+                HTTPError,
+            ),
+            (
+                "inventory-schema",
+                "sessions",
+                endpoint,
+                io.BytesIO(b'{"data":[]}'),
+                v2.FixedError,
+            ),
+            (
+                "malformed-json",
+                "sessions",
+                endpoint,
+                io.BytesIO(b'{"data":'),
+                json.JSONDecodeError,
+            ),
+            (
+                "quiet-lease",
+                "quiet-history-sessions",
+                endpoint,
+                RemoteDisconnected("synthetic quiet source detail"),
+                RemoteDisconnected,
+            ),
+            (
+                "standalone",
+                "sessions",
+                None,
+                RemoteDisconnected("synthetic standalone detail"),
+                RemoteDisconnected,
+            ),
+        ):
+            opener = Mock()
+            opener.open.side_effect = [response]
+            settings = {"directory": "/synthetic", "endpoint": supplied}
+            with (
+                self.subTest(case=case),
+                patch.object(v2, "build_opener", return_value=opener),
+                patch.object(
+                    v2,
+                    "server",
+                    side_effect=lambda _binary: contextlib.nullcontext(
+                        v2.endpoint_request(endpoint)
+                    ),
+                ) as standalone,
+                patch.object(sys, "stdin", io.StringIO(json.dumps(settings))),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                with self.assertRaises(error) as raised:
+                    v2.main([action, "synthetic-opencode"])
+                if case == "inventory-schema":
+                    self.assertEqual(str(raised.exception), v2.INVENTORY)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(opener.open.call_count, 1)
+                if supplied is None:
+                    standalone.assert_called_once_with("synthetic-opencode")
+                else:
+                    standalone.assert_not_called()
+
     def test_checked_export_refuses_unsettled_or_changing_history(self):
         messages = [
             {"id": "msg_assistant", "type": "assistant", "time": {"created": 1}},
@@ -1347,6 +1709,37 @@ class SessionSyncTests(unittest.TestCase):
             self.assertEqual(v2.fixed_message(result.stderr), marker)
             self.assertNotIn("Traceback", result.stderr)
 
+    def test_live_source_helper_exit_preserves_fixed_transport_failure(self):
+        with socket.socket() as inactive:
+            inactive.bind(("127.0.0.1", 0))
+            port = inactive.getsockname()[1]
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    Path(v2.__file__).read_text(),
+                    "sessions",
+                    "/nonexistent/opencode",
+                ],
+                input=json.dumps(
+                    {
+                        "directory": "/synthetic",
+                        "endpoint": {
+                            "url": f"http://127.0.0.1:{port}",
+                            "password": "synthetic-only",
+                        },
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, v2.MARKER + v2.HISTORY_TRANSPORT + "\n")
+
     def test_pending_reason_is_closed_and_paired_with_the_latest_fixed_error(self):
         fixed = v2.MARKER + v2.UNSETTLED + "\n"
         detail = v2.PENDING_REASON_MARKER + "assistant-tail\n"
@@ -1390,6 +1783,92 @@ class SessionSyncTests(unittest.TestCase):
         ok = subprocess.CompletedProcess([], 0, "[]", "")
         with patch.object(box, "run", return_value=ok):
             self.assertIs(box.run_v2_history(self.data, "sessions"), ok)
+
+    def test_only_live_ordinary_bridge_transport_failure_enables_reader_retry(self):
+        data = {**self.data, "opencode_version": "2.4.3"}
+        connection = {
+            "workspace": data["id"],
+            "url": "http://127.0.0.1:12345",
+            "password": "synthetic-only",
+        }
+        binding = box._QuietSyncBinding(data["container"], (), {"PATH": "/usr/bin"})
+        binding.start_verified = True
+        quiet_source = Mock()
+        quiet_source.read_command.return_value = ["quiet", "sessions"]
+        marker = v2.MARKER + v2.HISTORY_TRANSPORT
+        for case, live, quiet, code, message, eligible in (
+            ("live", connection, False, 2, marker, True),
+            ("wrong-exit", connection, False, 1, marker, False),
+            ("not-ready", connection, False, 2, v2.MARKER + v2.NOT_READY, False),
+            ("schema", connection, False, 2, v2.MARKER + v2.INVENTORY, False),
+            ("unrecognized", connection, False, 2, marker + " synthetic detail", False),
+            ("standalone", None, False, 2, marker, False),
+            ("quiet", connection, True, 2, marker, False),
+        ):
+            token = box._QUIET_SYNC_BINDING.set(binding if quiet else None)
+            try:
+                result = subprocess.CompletedProcess([], code, "", message + "\n")
+                with (
+                    self.subTest(case=case),
+                    patch.object(
+                        workspace_service, "live_connection", return_value=live
+                    ),
+                    patch.object(
+                        workspace_service,
+                        "quiet_history_source",
+                        return_value=quiet_source if quiet else None,
+                    ),
+                    patch.object(
+                        box, "exec_command", return_value=["ordinary", "sessions"]
+                    ),
+                    patch.object(box, "run", return_value=result) as run,
+                ):
+                    with self.assertRaises(box.BoxError) as raised:
+                        box.run_v2_history(data, "sessions")
+                    self.assertIs(
+                        getattr(raised.exception, "history_source_read_failed", False),
+                        eligible or case == "not-ready",
+                    )
+                    self.assertIs(
+                        getattr(raised.exception, "history_audited_disconnect", False),
+                        eligible,
+                    )
+                    self.assertEqual(
+                        box.history_recovery.exit_retry_eligible(
+                            box, data, raised.exception
+                        ),
+                        eligible,
+                    )
+                    self.assertNotIn("synthetic detail", str(raised.exception))
+                    run.assert_called_once()
+                    self.assertEqual(
+                        run.call_args.args[0],
+                        ["quiet" if quiet else "ordinary", "sessions"],
+                    )
+            finally:
+                box._QUIET_SYNC_BINDING.reset(token)
+
+    def test_24_live_outer_command_timeout_does_not_authorize_reader(self):
+        data = {**self.data, "opencode_version": "2.4.3"}
+        connection = {
+            "workspace": data["id"],
+            "url": "http://127.0.0.1:12345",
+            "password": "synthetic-only",
+        }
+        failure = box.BoxError("The history helper command timed out.")
+        failure.__cause__ = subprocess.TimeoutExpired("synthetic", 180)
+        with (
+            patch.object(workspace_service, "live_connection", return_value=connection),
+            patch.object(box, "exec_command", return_value=["ordinary", "sessions"]),
+            patch.object(box, "run", side_effect=failure) as run,
+            self.assertRaises(box.BoxError) as raised,
+        ):
+            box.run_v2_history(data, "sessions")
+        run.assert_called_once()
+        self.assertIs(raised.exception, failure)
+        self.assertTrue(failure.history_source_read_failed)
+        self.assertFalse(getattr(failure, "history_audited_disconnect", False))
+        self.assertFalse(box.history_recovery.exit_retry_eligible(box, data, failure))
 
     def test_boxed_bridge_contract_refusals_never_authorize_generic_automatic_retry(
         self,

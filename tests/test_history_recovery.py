@@ -13,7 +13,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_box import (
+    activity_log,
     history_recovery as recovery,
+    history_write_intent,
     lifecycle_output,
     oc_box as box,
     resource_monitor,
@@ -350,6 +352,7 @@ class HistoryRecoveryTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()) as output,
                     contextlib.redirect_stderr(io.StringIO()) as errors,
                     patch.object(box, "check_private_output"),
+                    box.workspace_lock(self.path),
                     patch.object(
                         box, "run", side_effect=self.run_stopped_preflight_command
                     ),
@@ -654,6 +657,9 @@ for line in sys.stdin:
     def test_history_wait_reports_only_after_recovery_and_final_stop(self):
         cases = {
             "saved": (0, "Available history synced.", None),
+            "source-disconnect": (0, "Available history synced.", None),
+            "source-disconnect-nonzero": (7, "Available history synced.", None),
+            "source-disconnect-23": (0, "Available history synced.", None),
             "nonzero-client": (7, "Available history synced.", None),
             "unknown-client": (1, "Available history synced.", None),
             "foreground": (1, "Available history synced.", None),
@@ -697,7 +703,13 @@ for line in sys.stdin:
         wait_history = workspace_service.wait_history
         matrix = [(case, False) for case in cases] + [
             (case, True)
-            for case in ("saved", "final-cleanup", "late-active", "late-decode")
+            for case in (
+                "saved",
+                "source-disconnect",
+                "final-cleanup",
+                "late-active",
+                "late-decode",
+            )
         ]
         recovery_success = (
             "oc-box: Checked persisted history snapshots were synchronized after stopping the workspace. "
@@ -708,10 +720,16 @@ for line in sys.stdin:
         for case, verbose in matrix:
             code, message, reason = cases[case]
             late = case.startswith("late-")
+            source_disconnected = case.startswith("source-disconnect")
             with self.subTest(case=case, diagnostic=verbose):
                 self.running = True
                 self.calls.clear()
-                release = "2.3.2" if case == "foreground" else "2.2.7"
+                if case == "source-disconnect-23":
+                    release = "2.3.2"
+                elif source_disconnected:
+                    release = "2.4.3"
+                else:
+                    release = "2.3.2" if case == "foreground" else "2.2.7"
                 self.data["opencode_version"] = release
                 box.atomic_json(self.path, self.data)
                 args = SimpleNamespace(
@@ -726,7 +744,11 @@ for line in sys.stdin:
                     clients=0,
                     child=SimpleNamespace(returncode=0),
                     publish=Mock(),
-                    connection={"url": "http://127.0.0.1:7777"},
+                    connection={
+                        "url": "http://127.0.0.1:7777",
+                        "password": "synthetic-only",
+                        "workspace": self.data["id"],
+                    },
                     wait_clients=Mock(),
                 )
                 clock, requests = [0.0], []
@@ -765,6 +787,8 @@ for line in sys.stdin:
                             else {}
                         }
                     self.assertEqual(target, "/api/experimental/job")
+                    if source_disconnected:
+                        return {"data": []}
                     return {
                         "data": [
                             {
@@ -778,7 +802,35 @@ for line in sys.stdin:
 
                 def run(argv, **kwargs):
                     if argv[0] == "podman":
+                        if argv[1:] == ["info", "--format=json"]:
+                            self.assertTrue(source_disconnected)
+                            self.assertEqual(release, "2.4.3")
+                            self.assertEqual(kwargs["env"], box.maintenance_host_env())
+                            return subprocess.CompletedProcess(
+                                argv,
+                                0,
+                                '{"host":{"serviceIsRemote":false,"security":{"rootless":true}}}',
+                                "",
+                            )
+                        if source_disconnected and release == "2.4.3":
+                            self.assertEqual(argv[1], "--remote=false")
+                            argv = [argv[0], *argv[2:]]
                         return self.run_command(argv, **kwargs)
+                    if argv[0] == "fixture-export":
+                        self.assertTrue(source_disconnected)
+                        self.assertIs(
+                            workspace_service.live_connection(), owner.connection
+                        )
+                        self.assertNotIn("owner closed", self.calls)
+                        self.record("source disconnected")
+                        return subprocess.CompletedProcess(
+                            argv,
+                            2,
+                            "",
+                            box.opencode_v2_io.MARKER
+                            + box.opencode_v2_io.HISTORY_TRANSPORT
+                            + "\n",
+                        )
                     self.assertFalse(workspace_service.live_connection())
                     self.assertIn("reader", self.calls)
                     if "import" in argv:
@@ -794,6 +846,11 @@ for line in sys.stdin:
                         argv, 0, json.dumps(host[argv[-2]]), ""
                     )
 
+                def export(data, ident):
+                    if source_disconnected and workspace_service.live_connection():
+                        return original_export(data, ident)
+                    return {"info": info, "messages": []}
+
                 def inject(event):
                     if (
                         case == "recovery-cleanup"
@@ -802,7 +859,7 @@ for line in sys.stdin:
                     ):
                         raise box.BoxError("private-recovery-cleanup")
 
-                def stop(data):
+                def mark_final_stop(data):
                     self.assertEqual(
                         data["container"],
                         self.data["container"] if late else self.ident,
@@ -812,18 +869,38 @@ for line in sys.stdin:
                     if not verbose:
                         self.assertEqual(stderr.getvalue(), "")
                     self.record("final stop")
+
+                def stop(data):
+                    self.assertFalse(audited)
+                    mark_final_stop(data)
                     if case == "final-cleanup":
                         raise box.BoxError("private-final-cleanup")
                     self.running = False
 
+                def finish_bound_stop(stop, runtime, path, data):
+                    self.assertTrue(audited)
+                    self.assertTrue(stop.stopped)
+                    self.assertEqual(stop.source.engine_env, box.maintenance_host_env())
+                    original_finish(stop, runtime, path, data)
+                    self.assertEqual(self.calls[-1], "inspect-stopped")
+                    mark_final_stop(data)
+
                 def record(event, **details):
                     if event == "history.result":
                         self.assertEqual(self.calls[-1], "final stop")
-                        self.record("history result")
+                    self.record("history result")
 
                 self.inject = inject
                 stdout, stderr = io.StringIO(), io.StringIO()
+                original_export = box.export_container_session
+                original_finish = recovery.FinalStop.finish
+                audited = source_disconnected and release == "2.4.3"
+                host_binary = SimpleNamespace(
+                    digest=recovery.history_reader._DISCONNECT_READER_243_DIGEST
+                )
+                reader_factory = Mock(return_value=self.reader)
                 boundaries = (
+                    box.workspace_lock(self.path),
                     lifecycle_output.invocation(
                         "start", self.root / "state", verbose=verbose
                     ),
@@ -839,11 +916,19 @@ for line in sys.stdin:
                     patch.object(box, "prepare_runtime"),
                     patch.object(box, "check_private_output"),
                     patch.object(
+                        box.runtime_safeguard,
+                        "pinned_host",
+                        side_effect=lambda _box: contextlib.nullcontext(host_binary),
+                    ),
+                    patch.object(recovery.history_reader, "assert_host_safe"),
+                    patch.object(
                         box,
                         "run_native_tui",
-                        return_value={"nonzero-client": 7, "unknown-client": None}.get(
-                            case, 0
-                        ),
+                        return_value={
+                            "nonzero-client": 7,
+                            "source-disconnect-nonzero": 7,
+                            "unknown-client": None,
+                        }.get(case, 0),
                     ),
                     patch.object(workspace_service, "Owner", side_effect=service),
                     patch.object(workspace_service, "client_command", return_value=[]),
@@ -865,17 +950,17 @@ for line in sys.stdin:
                             0, clock[0] + delay
                         ),
                     ),
-                    patch.object(
-                        recovery.history_reader, "Reader", return_value=self.reader
-                    ),
+                    patch.object(recovery.history_reader, "Reader", new=reader_factory),
                     patch.object(box, "list_container_sessions", return_value=[info]),
                     patch.object(
                         box,
                         "export_container_session",
-                        return_value={"info": info, "messages": []},
+                        side_effect=export,
                     ),
+                    patch.object(box, "exec_command", return_value=["fixture-export"]),
                     patch.object(box, "run", side_effect=run),
                     patch.object(box, "stop_container", side_effect=stop),
+                    patch.object(recovery.FinalStop, "finish", new=finish_bound_stop),
                 )
                 with contextlib.ExitStack() as stack:
                     for boundary in boundaries:
@@ -884,7 +969,9 @@ for line in sys.stdin:
                         patch.object(lifecycle_output, "record", side_effect=record)
                     )
                     self.assertEqual(
-                        box.launch_environment(self.path, self.data, args), code
+                        box.launch_environment(self.path, self.data, args),
+                        code,
+                        stderr.getvalue(),
                     )
                 result = [
                     call.kwargs
@@ -893,15 +980,38 @@ for line in sys.stdin:
                 ]
                 self.assertEqual(len(result), 1)
                 self.assertEqual(result[0]["reason"], reason or "interrupted")
-                wait = next(
-                    call.kwargs
-                    for call in journal.call_args_list
-                    if call.args == ("history.wait",)
-                )
-                self.assertEqual(wait["reason"], "timeout")
-                self.assertGreaterEqual(wait["metrics"]["complete_pairs"], 2)
-                self.assertEqual(wait["metrics"]["shell"], 1)
-                self.assertNotIn("private-", repr(journal.call_args_list))
+                if source_disconnected:
+                    self.assertEqual(self.calls.count("source disconnected"), 1)
+                    self.assertLess(
+                        self.calls.index("owner closed"), self.calls.index("reader")
+                    )
+                    self.assertEqual(
+                        requests, ["/api/session/active", "/api/experimental/job"] * 2
+                    )
+                    passes = [
+                        call.kwargs
+                        for call in journal.call_args_list
+                        if call.args == ("history.pass",)
+                    ]
+                    self.assertEqual(
+                        [(item["outcome"], item["reason"]) for item in passes],
+                        [("failure", "transport"), ("success", None)],
+                    )
+                    self.assertEqual(
+                        reader_factory.call_args.kwargs.get("audited_host"),
+                        host_binary if audited else None,
+                    )
+                else:
+                    wait = next(
+                        call.kwargs
+                        for call in journal.call_args_list
+                        if call.args == ("history.wait",)
+                    )
+                    self.assertEqual(wait["reason"], "timeout")
+                    self.assertGreaterEqual(wait["metrics"]["complete_pairs"], 2)
+                    self.assertEqual(wait["metrics"]["shell"], 1)
+                trace = repr(journal.call_args_list).replace("'private-endpoint'", "")
+                self.assertNotIn("private-", trace)
                 self.assertEqual(
                     self.calls.count("start"),
                     int(case != "stop-requested" and not late),
@@ -1148,20 +1258,120 @@ for line in sys.stdin:
         sync.assert_not_called()
         with self.assertRaises(workspace_control.ControlError):
             workspace_control.require_certain(self.path)
+        self.assertIn("cleanup could not be verified", self.output.getvalue())
+        self.assertNotIn("oc-box sync", self.output.getvalue())
         self.assertNotIn("private-sentinel", self.output.getvalue())
+
+    def test_bound_final_stop_never_adopts_ambient_engine_or_accepts_absence(self):
+        engine = {"PATH": "/usr/bin", "XDG_RUNTIME_DIR": "/example/runtime"}
+        final = recovery.FinalStop(
+            source=recovery.replace(self.source, engine_env=engine), stopped=True
+        )
+        args = ["podman", "--remote=false", "container", "inspect", self.ident]
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                self.running = False
+
+                def run(command, **options):
+                    self.assertEqual(command, args)
+                    self.assertIs(options["env"], engine)
+                    rows = [] if missing else self.resource_response(command[2:])
+                    return subprocess.CompletedProcess(command, 0, json.dumps(rows), "")
+
+                outcome = (
+                    self.assertRaisesRegex(recovery.RecoveryError, "invalid-container")
+                    if missing
+                    else contextlib.nullcontext()
+                )
+                with (
+                    recovery.budget(recovery.CLEANUP_BUDGET),
+                    patch.object(box, "run", side_effect=run) as native,
+                    patch.object(box, "stop_container") as ambient_stop,
+                    outcome,
+                ):
+                    final.finish(box, self.path, self.data)
+                ambient_stop.assert_not_called()
+                native.assert_called_once()
 
     def test_missing_transition_fence_prevents_start(self):
         with patch.object(
             workspace_control,
-            "mark_uncertain",
+            "mark_uncertain_if_current",
             side_effect=workspace_control.ControlError("control-state"),
-        ):
+        ) as reserve:
             result, lease, sync = self.recover()
         self.assertFalse(result)
         self.assertFalse(self.running)
+        reserve.assert_called_once_with(self.path, self.source.stop_token)
         self.assertNotIn("start", self.calls)
         lease.assert_not_called()
         sync.assert_not_called()
+
+    def test_stop_published_during_start_reservation_prevents_start(self):
+        reserve = workspace_control.mark_uncertain_if_current
+        stop_token = None
+
+        def publish_stop_before_reservation(path, baseline):
+            nonlocal stop_token
+            stop_token = workspace_control.request_stop(path)
+            return reserve(path, baseline)
+
+        with patch.object(
+            workspace_control,
+            "mark_uncertain_if_current",
+            side_effect=publish_stop_before_reservation,
+        ) as reserve_start:
+            result, lease, sync = self.recover()
+
+        self.assertFalse(result)
+        self.assertFalse(self.running)
+        reserve_start.assert_called_once_with(self.path, self.source.stop_token)
+        self.assertEqual(self.calls.count("stop"), 1)
+        self.assertNotIn("start", self.calls)
+        lease.assert_not_called()
+        sync.assert_not_called()
+        self.assertNotEqual(stop_token, self.source.stop_token)
+        self.assertEqual(workspace_control.capture(self.path), stop_token)
+        self.assertIn("stop-requested", self.output.getvalue())
+
+    def test_unresolved_history_write_refuses_before_any_transition(self):
+        self.data["opencode_version"] = "2.4.1"
+        box.atomic_json(self.path, self.data)
+        self.source = recovery.capture(box, self.data, self.info, self.token)
+        workspace_id = self.data["id"]
+        source_id = "ses_synthetic"
+        journal = history_write_intent.Journal(
+            self.path, workspace_id, profile=box._overlap_journal_profile(self.data)
+        )
+        with journal as held:
+            intent = held.reserve_create(
+                source_id,
+                box.archive_id(workspace_id + "-v2", source_id, "ses"),
+                "b" * 64,
+            )
+        pending = self.path.with_name(history_write_intent.PENDING_NAME)
+        original = pending.read_bytes()
+
+        report = recovery.Report()
+        token = recovery.REPORT.set(report)
+        try:
+            result, lease, sync = self.recover()
+        finally:
+            recovery.REPORT.reset(token)
+
+        self.assertFalse(result)
+        self.assertTrue(self.running)
+        self.assertFalse(report.interrupted)
+        self.assertNotIn("stop", self.calls)
+        self.assertNotIn("start", self.calls)
+        lease.assert_not_called()
+        sync.assert_not_called()
+        self.assertEqual(workspace_control.capture(self.path), self.source.stop_token)
+        self.assertIn(recovery.journal_reason(report.reason), activity_log.REASONS)
+        self.assertEqual(report.reason, "destination-unverified")
+        self.assertEqual(pending.read_bytes(), original)
+        with journal as held:
+            self.assertEqual(held.load(), intent)
 
     def test_pending_export_or_activity_failure_is_not_reported_as_saved(self):
         for phase, pending in (("sync", False), ("idle", False), ("sync", True)):
@@ -1252,7 +1462,12 @@ for line in sys.stdin:
                 self.assertEqual(self.calls.count("start"), 1)
                 self.assertEqual(self.calls.count("stop"), 2)
                 output = self.output.getvalue()
-                self.assertIn("oc-box sync", output)
+                self.assertIn(
+                    "inspect the workspace on the host before any retry"
+                    if cleanup_failure
+                    else "oc-box sync",
+                    output,
+                )
                 self.assertNotIn("snapshots were synchronized", output)
                 self.assertNotIn("private-sentinel", output)
                 self.assertEqual("Check for an oc-box update first" in output, guidance)
@@ -1262,7 +1477,7 @@ for line in sys.stdin:
                     self.assertIn("if it is older than a supported release", output)
                     self.assertIn("do not reset or downgrade state", output)
                 if cleanup_failure:
-                    self.assertIn("cleanup-unverified", output)
+                    self.assertIn("cleanup could not be verified", output)
                 else:
                     self.assertEqual(self.calls[-2:], ["stop", "inspect-stopped"])
 
@@ -1291,17 +1506,88 @@ for line in sys.stdin:
         self.assertFalse(recovery.ADMITTED.get())
 
     def test_snapshot_timeout_has_separate_cleanup_budget(self):
-        def expire(*_args, **_kwargs):
-            recovery.DEADLINE.set(0)
-            recovery.remaining()
+        for failure_kind, cleanup_flag in (
+            ("direct", None),
+            ("wrapped", None),
+            ("reader", None),
+            ("wrapped", "history_source_cleanup_failed"),
+            ("wrapped", "history_destination_cleanup_failed"),
+        ):
+            with self.subTest(failure_kind=failure_kind, cleanup_flag=cleanup_flag):
+                self.running = True
+                self.calls.clear()
+                self.output = io.StringIO()
+                now = [0.0]
 
-        result, _lease, _sync = self.recover(sync=expire)
-        self.assertFalse(result)
+                def expire(*_args, **_kwargs):
+                    if failure_kind == "reader":
+                        # Per-action deadline can expire with pass time remaining.
+                        raise recovery.history_reader._boxed(box, "deadline")
+                    now[0] += recovery.SNAPSHOT_BUDGET + 1
+                    try:
+                        recovery.remaining()
+                    except recovery.RecoveryError as error:
+                        if failure_kind == "direct":
+                            raise
+                        failure = box.BoxError("private-sentinel")
+                        if cleanup_flag is not None:
+                            setattr(failure, cleanup_flag, True)
+                        raise failure from error
+
+                report = recovery.Report()
+                token = recovery.REPORT.set(report)
+                try:
+                    with (
+                        patch.object(
+                            recovery.time, "monotonic", side_effect=lambda: now[0]
+                        ),
+                        patch.object(box, "_sync_sessions", side_effect=expire),
+                    ):
+                        result, lease, sync = self.recover(sync=box.sync_sessions)
+                finally:
+                    recovery.REPORT.reset(token)
+
+                self.assertFalse(result)
+                self.assertFalse(self.running)
+                self.assertEqual(
+                    report.reason,
+                    "cleanup-unverified" if cleanup_flag else "snapshot-timeout",
+                )
+                self.assertEqual(
+                    recovery.journal_reason(report.reason),
+                    "cleanup-unverified" if cleanup_flag else "timeout",
+                )
+                lease.assert_called_once()
+                sync.assert_called_once()
+                self.assertEqual(self.calls.count("start"), 1)
+                self.assertEqual(self.calls.count("stop"), 2)
+                self.assertEqual(self.calls[-2:], ["stop", "inspect-stopped"])
+                self.assertIsNone(recovery.remaining())
+                self.assertNotIn("private-sentinel", self.output.getvalue())
+                self.assertNotIn("Check for an oc-box update", self.output.getvalue())
+                self.assertNotIn("upgrade OpenCode", self.output.getvalue())
+
+    def test_ordinary_24_recovery_can_finish_a_large_serial_copy(self):
+        self.data["opencode_version"] = "2.4.3"
+        box.atomic_json(self.path, self.data)
+        self.source = recovery.capture(box, self.data, self.info, self.token)
+        now = [0.0]
+
+        def copy_history(*_args, **_kwargs):
+            self.assertEqual(recovery.remaining(), 600)
+            now[0] += 273  # More than the former snapshot budget.
+            self.assertEqual(recovery.remaining(), 327)
+
+        with patch.object(recovery.time, "monotonic", side_effect=lambda: now[0]):
+            result, lease, sync = self.recover(sync=copy_history)
+
+        self.assertIs(result, True)
         self.assertFalse(self.running)
+        lease.assert_called_once()
+        sync.assert_called_once()
+        self.assertEqual(self.calls.count("start"), 1)
         self.assertEqual(self.calls[-2:], ["stop", "inspect-stopped"])
         self.assertIsNone(recovery.remaining())
-        self.assertNotIn("Check for an oc-box update", self.output.getvalue())
-        self.assertNotIn("upgrade OpenCode", self.output.getvalue())
 
     def test_cleanup_refusal_cannot_be_reported_as_saved(self):
         stops = 0
@@ -1316,8 +1602,9 @@ for line in sys.stdin:
         self.inject = fail
         result, _lease, _sync = self.recover()
         self.assertFalse(result)
-        self.assertIn("cleanup-unverified", self.output.getvalue())
-        self.assertIn("oc-box sync", self.output.getvalue())
+        self.assertIn("cleanup could not be verified", self.output.getvalue())
+        self.assertIn("inspect the workspace on the host", self.output.getvalue())
+        self.assertNotIn("oc-box sync", self.output.getvalue())
         self.assertNotIn("snapshots were synchronized", self.output.getvalue())
 
     def test_saved_devices_do_not_admit_a_guarded_reader(self):
@@ -1437,6 +1724,11 @@ for line in sys.stdin:
             "2.4.0",
             "2.4.1",
             "2.4.2",
+            "2.4.3",
+            "2.5.0",
+            "2.5.1",
+            "2.5.7",
+            "2.5.9999",
         ):
             with self.subTest(release=release):
                 self.assertEqual(
@@ -1450,7 +1742,13 @@ for line in sys.stdin:
                 )
         for release in (
             "2.2.8",
-            "2.5.0",
+            "2.6.0",
+            "2.5.0-dev",
+            "2.5.0-rc1",
+            "2.5.0+unknown",
+            "2.5.01",
+            "2.5.٢",
+            "3.0.0",
             "2.3.01",
             "2.3.٢",
             "2.3.0+unknown",
@@ -1571,8 +1869,22 @@ for line in sys.stdin:
                 "refusal": "custom-podman-options",
             },
             "unsupported-version": {
-                "release": "2.5.0",
+                "release": "2.6.0",
                 "refusal": "unsupported-version",
+            },
+            "retained-mixed-250": {
+                "release": "2.5.0",
+                "count": 20,
+                "mixed": True,
+                "shells": 6,
+            },
+            "interrupted-foreground-250": {
+                "release": "2.5.0",
+                "foreground": 1,
+                "count": 20,
+                "mixed": True,
+                "shells": 6,
+                "expected": 1,
             },
             "next-24-patch-shares-strict-profile": {
                 "release": "2.4.2",
@@ -2250,6 +2562,27 @@ class RecoveryExitCoordinatorTests(unittest.TestCase):
                 ):
                     self.assertIn("oc-box sync", errors.getvalue())
                 self.assertNotIn("private-sentinel", errors.getvalue())
+
+    def test_250_disconnect_eligibility_and_workspace_state_reason_mapping(self):
+        disconnect = box.BoxError(box.opencode_v2_io.HISTORY_TRANSPORT)
+        disconnect.history_source_read_failed = True
+        disconnect.history_audited_disconnect = True
+        for release, expected in (
+            ("2.4.3", True),
+            ("2.5.0", True),
+            ("2.5.1", False),
+            ("2.6.0", False),
+        ):
+            with self.subTest(release=release):
+                self.assertIs(
+                    recovery.exit_retry_eligible(
+                        box, {**self.data, "opencode_version": release}, disconnect
+                    ),
+                    expected,
+                )
+        self.assertEqual(recovery.journal_reason("workspace-state"), "verification")
+        self.assertEqual(recovery.compatibility_category("inbox-schema"), "schema")
+        self.assertIn("workspace-state", box._HISTORY_FAILURE_DETAILS)
 
     def test_outer_cleanup_has_its_own_budget_even_after_failed_recovery(self):
         owner = SimpleNamespace(clients=0, child=SimpleNamespace(returncode=0))

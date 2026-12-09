@@ -43,8 +43,17 @@ class GuardedSourceBinaryTests(unittest.TestCase):
                 time.monotonic() + 5,
             ) as (pinned, recheck):
                 result = subprocess.run(
-                    [pinned, "-I", "-S", "-B", "-c", "print('pinned')"],
-                    env={"PATH": os.defpath},
+                    [pinned, "-S", "-B", "-c", "print('pinned')"],
+                    # The copied ELF no longer has the interpreter's stdlib
+                    # beside it. Keep the fixture private while supplying its
+                    # original runtime prefixes, including on managed Python.
+                    env={
+                        "PATH": os.defpath,
+                        "PYTHONHOME": os.pathsep.join(
+                            (sys.base_prefix, sys.base_exec_prefix)
+                        ),
+                    },
+                    cwd=name,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=5,
