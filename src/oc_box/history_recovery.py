@@ -86,6 +86,7 @@ SKIP_REFUSALS = CAPTURE_REFUSALS | frozenset(
 COMPATIBILITY_REFUSALS = frozenset(
     (
         "unsupported-version",
+        "database-schema",
         "schedule-schema",
         "job-schema",
         "job-metadata",
@@ -93,6 +94,8 @@ COMPATIBILITY_REFUSALS = frozenset(
         "legacy-jobs",
         "machine-schema",
         "inbox-schema",
+        "space-schema",
+        "blob-schema",
         "invalid-active-response",
         "invalid-jobs-response",
         "active-response",

@@ -1726,7 +1726,9 @@ for line in sys.stdin:
             "2.4.2",
             "2.4.3",
             "2.5.0",
+            "2.5.1",
             "2.5.7",
+            "2.5.9999",
         ):
             with self.subTest(release=release):
                 self.assertEqual(
@@ -1742,6 +1744,11 @@ for line in sys.stdin:
             "2.2.8",
             "2.6.0",
             "2.5.0-dev",
+            "2.5.0-rc1",
+            "2.5.0+unknown",
+            "2.5.01",
+            "2.5.٢",
+            "3.0.0",
             "2.3.01",
             "2.3.٢",
             "2.3.0+unknown",
@@ -1865,11 +1872,19 @@ for line in sys.stdin:
                 "release": "2.6.0",
                 "refusal": "unsupported-version",
             },
-            "next-25-patch-shares-strict-profile": {
+            "retained-mixed-250": {
                 "release": "2.5.0",
                 "count": 20,
                 "mixed": True,
                 "shells": 6,
+            },
+            "interrupted-foreground-250": {
+                "release": "2.5.0",
+                "foreground": 1,
+                "count": 20,
+                "mixed": True,
+                "shells": 6,
+                "expected": 1,
             },
             "next-24-patch-shares-strict-profile": {
                 "release": "2.4.2",

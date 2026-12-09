@@ -1024,6 +1024,11 @@ class GuardedDiscardTests(unittest.TestCase):
 
     def test_history_refuses_unverified_profile_or_layout_before_native_read(self):
         engine, guard, reviewed, generation = self.history_binding()
+        for supported in ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0"):
+            with self.subTest(supported=supported):
+                discard._require_plain_history_runtime(
+                    replace(guard, version=supported)
+                )
         foreign = discard.SimpleNamespace(
             container=guard.container,
             volume=guard.volume,
@@ -1034,14 +1039,20 @@ class GuardedDiscardTests(unittest.TestCase):
         )
         with patch.object(history_recovery, "run_admitted") as child:
             for record, reason in (
-                (replace(guard, version="2.4.2"), "quiet-source"),
+                (replace(guard, version="1.19.5"), "quiet-source"),
+                (replace(guard, version="2.0.0"), "quiet-source"),
+                (replace(guard, version="2.3.2"), "quiet-source"),
+                (replace(guard, version="2.4.2-rc1"), "quiet-source"),
+                (replace(guard, version="2.5.0+local"), "quiet-source"),
+                (replace(guard, version="2.4.01"), "quiet-source"),
+                (replace(guard, version="3.0.0"), "quiet-source"),
                 (foreign, "runtime layout"),
             ):
-                with self.subTest(reason=reason):
+                with self.subTest(version=record.version, reason=reason):
                     with self.assertRaisesRegex(discard.Refused, reason):
                         engine.history_read(
                             box,
-                            self.data,
+                            {**self.data, "opencode_version": record.version},
                             record,
                             reviewed,
                             "sessions",

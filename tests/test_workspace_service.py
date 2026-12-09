@@ -416,7 +416,9 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.0", {"shell", "subagent"}),
             ("2.4.2", {"shell", "subagent"}),
             ("2.5.0", {"shell", "subagent"}),
+            ("2.5.1", {"shell", "subagent"}),
             ("2.6.0", {"shell"}),
+            ("2.5.0-rc1", {"shell"}),
             ("2.3.01", {"shell"}),
             ("2.3.٢", {"shell"}),
             ("2.3.0+unknown", {"shell"}),
@@ -926,6 +928,9 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.1", False, "codemode"),
             ("2.5.0", False, "codemode"),
             ("2.4.1", False, "image"),
+            ("2.5.0", False, "video"),
+            ("2.5.0", False, "codemode"),
+            ("2.5.0", False, "image"),
         ):
             with self.subTest(release=release, replacement=replacement):
                 self.now = 100.0

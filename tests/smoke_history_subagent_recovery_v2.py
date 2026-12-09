@@ -1271,7 +1271,7 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
         )
         no_execution()
         guarded_bytes_verified = (
-            history_reader.snapshot_profile(release) == history_reader.SNAPSHOT_24
+            history_reader.snapshot_profile(release) in history_reader.SNAPSHOT_24_PLUS
             and not foreground
         )
         if guarded_bytes_verified:

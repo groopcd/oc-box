@@ -24,7 +24,12 @@ from test_history_reader import fake_box
 
 IDS = ("ses_quiet_root", "ses_quiet_child", "ses_quiet_second")
 TABLES = (
+    "artifact",
     "automation",
+    "blob_v2",
+    "codemode_repl_blob",
+    "codemode_repl_blob_ref",
+    "codemode_repl_session",
     "job",
     "kv",
     "machine",
@@ -33,6 +38,8 @@ TABLES = (
     "session_inbox",
     "session_message",
     "session_part",
+    "space",
+    "workspace",
     "event",
     "event_sequence",
     "migration",
@@ -69,9 +76,16 @@ def native(binary, home, release):
 def metadata(home):
     uri = source_database(home).as_uri() + "?mode=ro"
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+        existing = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM main.sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
         return [
-            db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall()
+            (table, db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall())
             for table in TABLES
+            if table in existing
         ]
 
 
@@ -165,7 +179,7 @@ def run(binary, release):
             seed(request, IDS[0], project)
             seed(request, IDS[1], project, parent=IDS[0])
             seed(request, IDS[2], project)
-        if release == "2.4.2":
+        if tuple(int(part) for part in release.split(".")) >= (2, 4, 2):
             with (
                 contextlib.closing(sqlite3.connect(source_database(home))) as store,
                 store,
@@ -363,7 +377,8 @@ def run(binary, release):
                 ),
                 (
                     "queue-metadata",
-                    "INSERT INTO session_inbox VALUES ('q','ses_quiet_root','user',"
+                    "INSERT INTO session_inbox (id,session_id,type,payload,delivery,"
+                    "enqueued_seq,time_created) VALUES ('q','ses_quiet_root','user',"
                     "'{}','queue',1,1)",
                 ),
                 ("queued-work", None),
@@ -379,20 +394,30 @@ def run(binary, release):
                     "action,status,time_created,time_updated) VALUES ('a','p','/p','a','{}','UTC',"
                     "'{}','paused',1,1)",
                 ),
+                ("push-state", "INSERT INTO kv VALUES ('push:device:x','{}',1,1)"),
+                (
+                    "workspace-state",
+                    "INSERT INTO kv VALUES ('workspace.idle:synthetic','{}',1,1)",
+                ),
+                (
+                    "workspace-state",
+                    "INSERT INTO workspace VALUES ('ws_synthetic','local',NULL,1,1)",
+                ),
+                (
+                    "project-state",
+                    "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+                    "VALUES ('synthetic-foreign','/oc-box-missing-checkout',1,1,'[]')",
+                ),
+                (
+                    "migration-state",
+                    "UPDATE migration SET id='invalid-migration-id' "
+                    "WHERE id=(SELECT id FROM migration LIMIT 1)",
+                ),
+                (
+                    "database-schema",
+                    "CREATE TABLE future_daemon (id TEXT PRIMARY KEY)",
+                ),
             )
-            if release == "2.4.2":
-                statements += (
-                    ("push-state", "INSERT INTO kv VALUES ('push:device:x','{}',1,1)"),
-                    (
-                        "project-state",
-                        "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
-                        "VALUES ('synthetic-foreign','/oc-box-missing-checkout',1,1,'[]')",
-                    ),
-                    (
-                        "migration-state",
-                        "DELETE FROM migration WHERE id='20261010180456_project_time_archived'",
-                    ),
-                )
             clean_fallbacks = 0
             refusals = 0
             for index, (category, statement) in enumerate(statements):
@@ -522,10 +547,10 @@ def run(binary, release):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opencode", required=True, type=Path)
-    parser.add_argument(
-        "--release", required=True, choices=sorted(bridge.HISTORY_SOURCE_24)
-    )
+    parser.add_argument("--release", required=True)
     args = parser.parse_args()
+    if not bridge.history_source_2x(args.release):
+        parser.error("Release must be a canonical stable OpenCode 2.x (>= 2.4.0).")
     try:
         print(
             json.dumps(run(str(args.opencode.absolute()), args.release), sort_keys=True)

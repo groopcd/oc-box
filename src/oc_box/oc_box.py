@@ -4973,6 +4973,10 @@ _HISTORY_SOURCE_INSPECT_FIRST = (
     "migration-state",
     "push-state",
     "workspace-state",
+    "database-schema",
+    "space-schema",
+    "space-state",
+    "blob-schema",
 )
 
 
@@ -5552,7 +5556,7 @@ def launch_environment(
     quiet_24_candidate = (
         args.command == "sync"
         and not guarded
-        and version in opencode_v2_io.HISTORY_SOURCE_24
+        and opencode_v2_io.history_source_2x(version)
         and data.get("opencode_version") == version
         and data.get("ready") is True
         and not data.get("podman_args")

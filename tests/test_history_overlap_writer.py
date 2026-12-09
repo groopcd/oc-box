@@ -697,7 +697,7 @@ class PinnedArchiveServiceTests(_OperationFixture):
             (self.host, env_250, "2.5.0", "unsupported"),
             (host_250, self.env, "2.4.3", "unsupported"),
             (host_250, env_250, "2.5.1", "unsupported"),
-            (host_250, self.env, "2.5.0", "binding"),
+            (host_250, {**env_250, "OPENCODE_FLAGS": "-machines"}, "2.5.0", "binding"),
         ):
             with (
                 self.subTest(release=release, category=category),

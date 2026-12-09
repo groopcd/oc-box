@@ -125,11 +125,9 @@ def _require_plain_history_runtime(guard):
         "Guarded purge history does not support this runtime layout.",
     )
     _require(
-        guard.ready is True
-        and guard.version in opencode_v2_io.HISTORY_SOURCE_PURGE_RELEASES,
-        "Guarded purge history requires a ready native runtime with verified quiet-source behavior ("
-        + ", ".join(sorted(opencode_v2_io.HISTORY_SOURCE_PURGE_RELEASES))
-        + ").",
+        guard.ready is True and opencode_v2_io.history_source_2x(guard.version),
+        "Guarded purge history requires a ready canonical stable OpenCode 2.x "
+        "(>= 2.4.0) runtime with verified quiet-source capabilities.",
     )
 
 

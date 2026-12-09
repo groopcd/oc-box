@@ -57,6 +57,7 @@ GUARD_CATEGORIES = frozenset(
         "database-missing",
         "database-unsafe",
         "database-invalid",
+        "database-schema",
         "schedule-schema",
         "schedule-present",
         "job-schema",
@@ -65,19 +66,21 @@ GUARD_CATEGORIES = frozenset(
         "job-limit",
         "legacy-jobs",
         "video-state",
+        "push-state",
         "workspace-state",
+        "project-state",
+        "migration-state",
+        "space-schema",
+        "space-state",
         "machine-schema",
         "machine-state",
         "inbox-schema",
+        "blob-schema",
         "blob-state",
         "host-service-state",
         "deadline",
         "system-config",
         "unsupported-version",
-        "push-state",
-        "migration-state",
-        "project-state",
-        "space-state",
         "runtime-executable-unverified",
         "cleanup-failed",
     )
@@ -149,10 +152,29 @@ def snapshot_profile(version):
     return None
 
 
-def _check_version(output, expected):
-    match = re.fullmatch(r"(?:opencode\s+)?v?([12]\.\d+\.\d+)", output.strip())
-    if not match or match[1] != expected or snapshot_profile(expected) is None:
+def _is_history_source_2x(version):
+    if type(version) is not str:
+        return False
+    match = re.fullmatch(r"2\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", version)
+    return match is not None and int(match[1]) >= 4
+
+
+def _check_version(output, expected, *, capability_2x=False):
+    match = re.fullmatch(
+        r"(?:opencode\s+)?v?([12]\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))",
+        output.strip(),
+    )
+    supported = (
+        _is_history_source_2x(expected)
+        if capability_2x
+        else snapshot_profile(expected) is not None
+    )
+    if not match or match[1] != expected or not supported:
         raise Refusal("unsupported-version")
+
+
+def _check_capability_version(output, expected):
+    _check_version(output, expected, capability_2x=True)
 
 
 def _budget(remaining, maximum):
@@ -185,12 +207,21 @@ def _history_source_24_queue_known(connection):
     # Only the audited persisted user/queue envelope can opt out to standalone
     # sync. Refuse orphaned, unknown, oversized, or malformed rows instead.
     # Validate in SQLite without returning or logging any payload.
+    wake = (
+        "OR typeof(i.wake_on_restart) != 'integer' OR i.wake_on_restart NOT IN (0, 1) "
+        if any(
+            row[1] == "wake_on_restart"
+            for row in connection.execute("PRAGMA table_xinfo('session_inbox')")
+        )
+        else ""
+    )
     return (
         connection.execute(
             "SELECT 1 FROM session_inbox AS i LEFT JOIN session_v2 AS s "
             "ON s.id=i.session_id WHERE s.id IS NULL "
             "OR i.type != 'user' OR i.delivery != 'queue' "
-            "OR typeof(i.id) != 'text' OR typeof(i.session_id) != 'text' "
+            + wake
+            + "OR typeof(i.id) != 'text' OR typeof(i.session_id) != 'text' "
             "OR substr(i.id,1,3) != 'msg' OR length(i.id) NOT BETWEEN 4 AND 256 "
             "OR i.id GLOB '*[^A-Za-z0-9_-]*' "
             "OR substr(i.session_id,1,3) != 'ses' "
@@ -207,9 +238,41 @@ def _history_source_24_queue_known(connection):
     )
 
 
-# Sorted, newline-terminated IDs from stock 2.4.2's 64 native SQL migrations.
-_HISTORY_SOURCE_242_MIGRATIONS = (
-    "8f8c35cabeb6bf03da9a818c7f0bfbcdb6deff336abb32637bd0393393c082eb"
+_AUDITED_2X_TABLES = frozenset(
+    (
+        "account",
+        "account_state",
+        "artifact",
+        "automation",
+        "blob",
+        "blob_ref",
+        "blob_v2",
+        "codemode_repl_blob",
+        "codemode_repl_blob_ref",
+        "codemode_repl_session",
+        "control_account",
+        "credential",
+        "event",
+        "event_sequence",
+        "instruction_blob",
+        "instruction_entry",
+        "instruction_state",
+        "job",
+        "kv",
+        "machine",
+        "migration",
+        "permission",
+        "project",
+        "project_directory",
+        "schedule",
+        "session_inbox",
+        "session_message",
+        "session_part",
+        "session_v2",
+        "space",
+        "workspace",
+        "worktree",
+    )
 )
 # Exact audited Linux x64 stock builds and sorted SQL inventories for automatic
 # disconnect recovery. Later releases can change startup behavior without
@@ -251,26 +314,261 @@ def audited_disconnect(version):
     return None
 
 
-def _history_source_242_refusal(connection, project):
+_CODEMODE_REPL_TABLES = frozenset(
+    ("codemode_repl_session", "codemode_repl_blob", "codemode_repl_blob_ref")
+)
+_LEGACY_TABLES = frozenset(("session", "message", "part"))
+_SQLITE_INTERNAL_TABLES = frozenset(
+    (
+        "sqlite_sequence",
+        "sqlite_stat1",
+        "sqlite_stat2",
+        "sqlite_stat3",
+        "sqlite_stat4",
+    )
+)
+_SQLITE_LISTED_INTERNALS = _SQLITE_INTERNAL_TABLES | frozenset(
+    ("sqlite_schema", "sqlite_master")
+)
+_MAX_MIGRATIONS = 1024
+
+
+def _check_2x_capability_tables(connection):
+    """Fail closed on unrecognized tables/objects, push state, space, or blob_v2 drift."""
+    if connection.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE "
+        "typeof(type) != 'text' OR type NOT IN ('table', 'index') "
+        "OR typeof(name) != 'text' LIMIT 1"
+    ).fetchone():
+        raise Refusal("database-schema")
+    tables = connection.execute(
+        "SELECT name, sql FROM main.sqlite_master WHERE type = 'table' LIMIT 129"
+    ).fetchall()
+    if len(tables) > 128:
+        raise Refusal("database-schema")
+    names = set()
+    for name, sql in tables:
+        if type(name) is not str:
+            raise Refusal("database-schema")
+        if name in _SQLITE_INTERNAL_TABLES:
+            continue
+        if (
+            type(sql) is not str
+            or re.match(r"CREATE\s+TABLE\s+", sql, re.IGNORECASE) is None
+        ):
+            raise Refusal("database-schema")
+        names.add(name)
+    if not names <= (_AUDITED_2X_TABLES | _LEGACY_TABLES):
+        raise Refusal("database-schema")
+    listed = connection.execute("PRAGMA main.table_list").fetchall()
+    if len(listed) > 128:
+        raise Refusal("database-schema")
+    listed_names = set()
+    for row in listed:
+        if (
+            len(row) < 3
+            or row[0] != "main"
+            or type(row[1]) is not str
+            or row[2] != "table"
+        ):
+            raise Refusal("database-schema")
+        if row[1] in _SQLITE_LISTED_INTERNALS:
+            continue
+        listed_names.add(row[1])
+    if listed_names != names:
+        raise Refusal("database-schema")
+    # Native 2.x can start push watchers even for an unregistered stdio server.
+    # Refuse persisted settings, devices, bells and sent records without
+    # reading their values or opting out to standalone.
+    if connection.execute(
+        "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'push:' "
+        "AND key COLLATE BINARY < 'push;' LIMIT 1"
+    ).fetchone():
+        raise Refusal("push-state")
+    if "space" in names:
+        _table_schema(
+            connection,
+            "space",
+            {
+                "space": ("TEXT", True, True),
+                "key": ("TEXT", True, True),
+                "value": ("TEXT", False, False),
+                "revision": ("INTEGER", True, False),
+            },
+            "space-schema",
+        )
+        pks = {
+            row[1]: row[5] for row in connection.execute("PRAGMA table_xinfo('space')")
+        }
+        if pks.get("space") != 1 or pks.get("key") != 2:
+            raise Refusal("space-schema")
+        if (
+            connection.execute(
+                "SELECT 1 FROM space WHERE NOT ("
+                "typeof(space) = 'text' AND space COLLATE BINARY = '' "
+                "AND typeof(key) = 'text' AND key COLLATE BINARY = 'epoch' "
+                "AND typeof(value) = 'text' AND length(value) BETWEEN 1 AND 128 "
+                "AND length(CAST(value AS BLOB)) = length(value) "
+                "AND instr(CAST(value AS BLOB), X'00') = 0 "
+                "AND value NOT GLOB '*[^A-Za-z0-9_-]*' "
+                "AND typeof(revision) = 'integer' AND revision >= 0"
+                ") LIMIT 1"
+            ).fetchone()
+            or len(connection.execute("SELECT 1 FROM space LIMIT 2").fetchall()) > 1
+        ):
+            raise Refusal("space-state")
+    if "blob_v2" in names:
+        _table_schema(
+            connection,
+            "blob_v2",
+            {
+                "id": ("TEXT", None, True),
+                "session_id": ("TEXT", False, False),
+                "hash": ("TEXT", True, False),
+                "mime": ("TEXT", True, False),
+                "bytes": ("INTEGER", True, False),
+                "name": ("TEXT", False, False),
+                "width": ("INTEGER", False, False),
+                "height": ("INTEGER", False, False),
+                "duration_ms": ("INTEGER", False, False),
+                "metadata": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "blob-schema",
+        )
+        _table_schema(
+            connection,
+            "migration",
+            {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
+            "migration-state",
+        )
+        cleanup = connection.execute(
+            "SELECT time_completed FROM migration WHERE typeof(id) = 'text' "
+            "AND id COLLATE BINARY = '20261202051500_blob_hash_cleanup' LIMIT 2"
+        ).fetchall()
+        if len(cleanup) != 1 or type(cleanup[0][0]) is not int or cleanup[0][0] <= 0:
+            raise Refusal("migration-state")
+        if (
+            connection.execute(
+                "SELECT 1 FROM blob_v2 LIMIT 1 OFFSET ?",
+                (MAX_BLOB_ENTRIES,),
+            ).fetchone()
+            is not None
+            or connection.execute(
+                "SELECT 1 FROM blob_v2 WHERE NOT ("
+                "typeof(id) = 'text' AND length(id) = 31 "
+                "AND length(CAST(id AS BLOB)) = 31 "
+                "AND instr(CAST(id AS BLOB), X'00') = 0 "
+                "AND substr(id, 1, 5) COLLATE BINARY = 'blob_' "
+                "AND substr(id, 6, 12) NOT GLOB '*[^0-9a-f]*' "
+                "AND substr(id, 18, 14) NOT GLOB '*[^0-9A-Za-z]*' "
+                "AND typeof(hash) = 'text' AND length(hash) = 64 "
+                "AND length(CAST(hash AS BLOB)) = 64 "
+                "AND instr(CAST(hash AS BLOB), X'00') = 0 "
+                "AND hash NOT GLOB '*[^0-9a-f]*' "
+                "AND typeof(bytes) = 'integer' AND bytes >= 0 "
+                "AND typeof(time_created) = 'integer' AND time_created >= 0 "
+                "AND typeof(time_updated) = 'integer' AND time_updated >= 0"
+                ") LIMIT 1"
+            ).fetchone()
+            is not None
+        ):
+            raise Refusal("blob-state")
+    if "artifact" in names:
+        _table_schema(
+            connection,
+            "artifact",
+            {
+                "id": ("TEXT", None, True),
+                "project_id": ("TEXT", True, False),
+                "session_id": ("TEXT", False, False),
+                "directory": ("TEXT", True, False),
+                "provider": ("TEXT", True, False),
+                "title": ("TEXT", True, False),
+                "entry": ("TEXT", True, False),
+                "url": ("TEXT", True, False),
+                "visibility": ("TEXT", False, False),
+                "destination": ("TEXT", False, False),
+                "manifest": ("TEXT", True, False),
+                "receipt": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
+    if names & _CODEMODE_REPL_TABLES:
+        if not _CODEMODE_REPL_TABLES <= names:
+            raise Refusal("database-schema")
+        _table_schema(
+            connection,
+            "codemode_repl_session",
+            {
+                "session_id": ("TEXT", None, True),
+                "visible_seq": ("INTEGER", True, False),
+                "root_blob": ("BLOB", True, False),
+                "bytes": ("INTEGER", True, False),
+                "metadata": ("TEXT", False, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
+        _table_schema(
+            connection,
+            "codemode_repl_blob",
+            {
+                "hash": ("TEXT", None, True),
+                "bytes": ("INTEGER", True, False),
+                "data": ("BLOB", True, False),
+            },
+            "database-schema",
+        )
+        _table_schema(
+            connection,
+            "codemode_repl_blob_ref",
+            {
+                "session_id": ("TEXT", True, True),
+                "hash": ("TEXT", True, True),
+            },
+            "database-schema",
+        )
+        ref_pks = {
+            row[1]: row[5]
+            for row in connection.execute(
+                "PRAGMA table_xinfo('codemode_repl_blob_ref')"
+            )
+        }
+        if ref_pks.get("session_id") != 1 or ref_pks.get("hash") != 2:
+            raise Refusal("database-schema")
+    return names
+
+
+def _history_source_2x_refusal(connection, project):
     """Return a lease-only refusal category using the stdin-supplied guards."""
     return _startup_state_refusal(
-        connection, (project,), 64, _HISTORY_SOURCE_242_MIGRATIONS
+        connection,
+        (project,),
+        capability_tables=True,
     )
 
 
 def _startup_state_refusal(
     connection,
     projects,
-    migration_count,
-    migration_digest,
+    migration_count=None,
+    migration_digest=None,
     *,
     deadline=None,
     peer_controller=None,
+    capability_tables=False,
 ):
-    # Stock 2.4.2 and 2.4.3 start push watchers even for unregistered servers.
-    # Refuse persisted settings, devices, bells and sent records without
-    # reading their values or opting out to standalone.
-    if connection.execute(
+    names = None
+    if capability_tables:
+        try:
+            names = _check_2x_capability_tables(connection)
+        except Refusal as error:
+            return error.category
+    elif connection.execute(
         "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'push:' "
         "AND key COLLATE BINARY < 'push;' LIMIT 1"
     ).fetchone():
@@ -280,33 +578,52 @@ def _startup_state_refusal(
             connection,
             "migration",
             {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
-            "job-schema",
+            "migration-state",
         )
     except Refusal:
         return "migration-state"
-    migrations = connection.execute(
-        "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) <= 80 "
-        "AND (?=0 OR (typeof(time_completed)='integer' AND time_completed>0)) "
-        "THEN CAST(id AS BLOB) END "
-        "FROM migration ORDER BY id COLLATE BINARY LIMIT ?",
-        (deadline is not None, migration_count + 1),
-    ).fetchall()
-    if (
-        len(migrations) != migration_count
-        or any(
+    if migration_count is not None:
+        migrations = connection.execute(
+            "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) <= 80 "
+            "AND (?=0 OR (typeof(time_completed)='integer' AND time_completed>0)) "
+            "THEN CAST(id AS BLOB) END "
+            "FROM migration ORDER BY id COLLATE BINARY LIMIT ?",
+            (deadline is not None, migration_count + 1),
+        ).fetchall()
+        if (
+            len(migrations) != migration_count
+            or any(
+                type(ident) is not bytes
+                or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
+                for (ident,) in migrations
+            )
+            or hashlib.sha256(
+                b"".join(ident + b"\n" for (ident,) in migrations)
+            ).hexdigest()
+            != migration_digest
+        ):
+            return "migration-state"
+    else:
+        migrations = connection.execute(
+            "SELECT CASE WHEN typeof(id)='text' AND typeof(time_completed)='integer' "
+            "AND time_completed > 0 THEN substr(CAST(id AS BLOB),1,81) END "
+            "FROM migration LIMIT ?",
+            (_MAX_MIGRATIONS + 1,),
+        ).fetchall()
+        if not 1 <= len(migrations) <= _MAX_MIGRATIONS or any(
             type(ident) is not bytes
             or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
             for (ident,) in migrations
-        )
-        or hashlib.sha256(
-            b"".join(ident + b"\n" for (ident,) in migrations)
-        ).hexdigest()
-        != migration_digest
-    ):
-        return "migration-state"
-    legacy = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
-    ).fetchone()
+        ):
+            return "migration-state"
+    has_legacy = (
+        bool(names & _LEGACY_TABLES)
+        if names is not None
+        else connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
+        ).fetchone()
+        is not None
+    )
     marker = connection.execute(
         "SELECT CASE WHEN typeof(kv.value)='text' "
         "AND length(CAST(kv.value AS BLOB)) <= 256 "
@@ -314,9 +631,7 @@ def _startup_state_refusal(
         "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END "
         "FROM kv WHERE key COLLATE BINARY='migration.v1-v2'"
     ).fetchone()
-    if (
-        legacy is not None or (deadline is not None and marker is not None)
-    ) and marker != (1,):
+    if (has_legacy or (deadline is not None and marker is not None)) and marker != (1,):
         return "migration-state"
     try:
         _table_schema(
@@ -338,7 +653,7 @@ def _startup_state_refusal(
                 "sandboxes": ("TEXT", True, False),
                 "commands": ("TEXT", False, False),
             },
-            "job-schema",
+            "project-state",
         )
         _table_schema(
             connection,
@@ -349,7 +664,7 @@ def _startup_state_refusal(
                 "strategy": ("TEXT", False, False),
                 "time_created": ("INTEGER", True, False),
             },
-            "job-schema",
+            "project-state",
         )
         if deadline is not None:
             # Sweep decodes every linked-worktree row, but a valid canonical
@@ -743,6 +1058,15 @@ def _check_24_state(connection, *, profile=SNAPSHOT_24):
         is not None
     ):
         raise Refusal("video-state")
+    # Native 2.x can start push watchers even for an unregistered stdio server.
+    if (
+        connection.execute(
+            "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'push:' "
+            "AND key COLLATE BINARY < 'push;' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise Refusal("push-state")
     if (
         connection.execute(
             "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'workspace.idle:' "
@@ -763,30 +1087,52 @@ def _check_24_state(connection, *, profile=SNAPSHOT_24):
     )
     if connection.execute("SELECT 1 FROM machine LIMIT 1").fetchone() is not None:
         raise Refusal("machine-state")
-    if profile == SNAPSHOT_25:
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'workspace' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
         _table_schema(
             connection,
-            "session_inbox",
+            "workspace",
             {
                 "id": ("TEXT", None, True),
-                "session_id": ("TEXT", True, False),
-                "type": ("TEXT", True, False),
-                "payload": ("TEXT", True, False),
-                "delivery": ("TEXT", True, False),
-                "wake_on_restart": ("INTEGER", True, False),
-                "enqueued_seq": ("INTEGER", True, False),
-                "time_created": ("INTEGER", True, False),
+                "provider": ("TEXT", True, False),
+                "binding": ("TEXT", False, False),
+                "created_at": ("INTEGER", True, False),
+                "last_used_at": ("INTEGER", True, False),
             },
-            "inbox-schema",
+            "database-schema",
         )
-        if (
-            connection.execute(
-                "SELECT 1 FROM session_inbox WHERE typeof(wake_on_restart) != 'integer' "
-                "OR wake_on_restart NOT IN (0, 1) LIMIT 1"
-            ).fetchone()
-            is not None
-        ):
-            raise Refusal("inbox-schema")
+        if connection.execute("SELECT 1 FROM workspace LIMIT 1").fetchone() is not None:
+            raise Refusal("workspace-state")
+
+
+def _check_25_inbox(connection):
+    _table_schema(
+        connection,
+        "session_inbox",
+        {
+            "id": ("TEXT", None, True),
+            "session_id": ("TEXT", True, False),
+            "type": ("TEXT", True, False),
+            "payload": ("TEXT", True, False),
+            "delivery": ("TEXT", True, False),
+            "wake_on_restart": ("INTEGER", True, False),
+            "enqueued_seq": ("INTEGER", True, False),
+            "time_created": ("INTEGER", True, False),
+        },
+        "inbox-schema",
+    )
+    if (
+        connection.execute(
+            "SELECT 1 FROM session_inbox WHERE typeof(wake_on_restart) != 'integer' "
+            "OR wake_on_restart NOT IN (0, 1) LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise Refusal("inbox-schema")
 
 
 @contextlib.contextmanager
@@ -872,16 +1218,19 @@ def _check_24_blobs(root, deadline):
                     check_budget()
                     if count > MAX_BLOB_ENTRIES:
                         raise Refusal("blob-state")
-                    if entry.name.startswith("blob_"):
-                        info = entry.stat(follow_symlinks=False)
-                        if (
-                            not stat.S_ISREG(info.st_mode)
-                            or info.st_uid != os.getuid()
-                            or info.st_nlink != 1
-                            or info.st_mode & 0o022
-                            or info.st_mtime <= cutoff
-                        ):
-                            raise Refusal("blob-state")
+                    name = entry.name
+                    legacy = re.fullmatch(r"blob_[A-Za-z0-9_-]+", name) is not None
+                    if not legacy and re.fullmatch(r"[0-9a-f]{64}", name) is None:
+                        raise Refusal("blob-state")
+                    info = entry.stat(follow_symlinks=False)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.getuid()
+                        or info.st_nlink != 1
+                        or info.st_mode & 0o022
+                        or (legacy and info.st_mtime <= cutoff)
+                    ):
+                        raise Refusal("blob-state")
             check_budget()
             if (
                 check(os.stat("blobs", dir_fd=data_fd, follow_symlinks=False))
@@ -948,6 +1297,7 @@ def _check_database(
     require_completed_legacy_auth=False,
     startup_projects=None,
     startup_peer_controller=None,
+    capability_2x=False,
 ):
     """Inspect scheduler and explicitly selected job metadata without mutation.
 
@@ -958,6 +1308,8 @@ def _check_database(
     The default remains scheduler-only for the independent quiet-source guard.
     """
     profile = snapshot_profile(version)
+    if profile is None and capability_2x and _is_history_source_2x(version):
+        profile = SNAPSHOT_24
     if version is not None and profile is None:
         raise Refusal("unsupported-version")
     strict = profile in SUBAGENT_SNAPSHOT_PROFILES
@@ -1028,6 +1380,7 @@ def _check_database(
                 connection.set_progress_handler(
                     lambda: int(time.monotonic() >= deadline), 1000
                 )
+            connection.execute("PRAGMA trusted_schema=OFF")
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
             scheduler = _check_scheduler(connection, profile)
@@ -1040,6 +1393,14 @@ def _check_database(
                 _check_jobs(connection, deadline)
             if profile in SNAPSHOT_24_PLUS:
                 _check_24_state(connection, profile=profile)
+            if capability_2x or profile == SNAPSHOT_25:
+                names = _check_2x_capability_tables(connection)
+                if profile == SNAPSHOT_25 and "blob_v2" not in names:
+                    raise Refusal("blob-schema")
+                if profile == SNAPSHOT_25 and (
+                    "session_inbox" in names or startup_projects is not None
+                ):
+                    _check_25_inbox(connection)
             if startup_projects is not None:
                 audited = audited_disconnect(version)
                 if audited is None:
@@ -1134,15 +1495,14 @@ def fence_environment(env, *, version=None):
             ),
         }
     )
-    profile = snapshot_profile(version)
-    if profile in SNAPSHOT_24_PLUS:
+    if snapshot_profile(version) in SNAPSHOT_24_PLUS or _is_history_source_2x(version):
         result["OPENCODE_FLAGS"] = (
-            "-machines,-sqlite_fts,-full_codemode,-home_memory,-artifacts"
-            if profile == SNAPSHOT_25
-            else "-machines,-sqlite_fts"
+            "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
+            "-artifacts,-console_watches,-home_memory,-project_overlay"
         )
         config = json.loads(result["OPENCODE_CONFIG_CONTENT"])
         config["automations"] = False
+        config["experimental"] = {"all_flags": False}
         result["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
     return result
 
@@ -1167,7 +1527,9 @@ def _check_system_config():
         raise Refusal("system-config") from None
 
 
-def _probe_host_version(box, executable, release, env, remaining):
+def _probe_host_version(
+    box, executable, release, env, remaining, *, capability_2x=False
+):
     version = box.run(
         [executable, "--version"],
         env=env,
@@ -1175,7 +1537,7 @@ def _probe_host_version(box, executable, release, env, remaining):
         private=True,
         timeout=_budget(remaining, 10),
     )
-    _check_version(version.stdout, release)
+    _check_version(version.stdout, release, capability_2x=capability_2x)
 
 
 def assert_host_safe(
@@ -1196,16 +1558,20 @@ def assert_host_safe(
     of an admitted pinned binary may be reused, and only inside one export pass.
     """
     try:
-        if snapshot_profile(data.get("opencode_version")) is None:
+        release = data.get("opencode_version")
+        capability_2x = bool(purge_destination)
+        profile = snapshot_profile(release)
+        if profile is None and capability_2x and _is_history_source_2x(release):
+            profile = SNAPSHOT_24
+        if profile is None or (capability_2x and not _is_history_source_2x(release)):
             raise Refusal("unsupported-version")
         _check_system_config()
-        release = data["opencode_version"]
         result_env = fence_environment(env, version=release)
         if audited_host is None:
             audited_host = getattr(CURRENT.get(), "audited_host", None)
         audited_startup = audited_host is not None
         legacy_auth_input = False
-        if snapshot_profile(release) in SNAPSHOT_24_PLUS:
+        if profile in SNAPSHOT_24_PLUS:
             _check_24_host_service(time.monotonic() + _budget(remaining, 1))
             data_home = result_env.get("XDG_DATA_HOME")
             if not isinstance(data_home, str) or not Path(data_home).is_absolute():
@@ -1233,7 +1599,14 @@ def assert_host_safe(
             command = box.host_command(data, "debug", "paths", "db")
             stream = EXPORTS.get()
             if stream is None:
-                _probe_host_version(box, command[0], release, result_env, remaining)
+                _probe_host_version(
+                    box,
+                    command[0],
+                    release,
+                    result_env,
+                    remaining,
+                    capability_2x=capability_2x,
+                )
             else:
                 stream.check_host_version(
                     path, command[0], release, result_env, remaining, admission
@@ -1276,9 +1649,10 @@ def assert_host_safe(
             candidate,
             allow_missing=not legacy_auth_input and not audited_startup,
             timeout=_budget(remaining, 1),
-            version=data["opencode_version"],
+            version=release,
+            require_completed_legacy_auth=legacy_auth_input,
+            capability_2x=capability_2x,
             **startup,
-            **({"require_completed_legacy_auth": True} if legacy_auth_input else {}),
         )
         return result_env
     except Refusal as error:
