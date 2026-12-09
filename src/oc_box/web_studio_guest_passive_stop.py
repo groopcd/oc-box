@@ -313,12 +313,17 @@ class _Init:
             f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         )
         stack.callback(os.close, self._directory)
+        self._active = True
+        stack.callback(self._invalidate)
         self._poller = select.poll()
         self._poller.register(self._pidfd, select.POLLIN)
         self.current()
 
+    def _invalidate(self):
+        self._active = False
+
     def current(self):
-        _require(not self._poller.poll(0))
+        _require(self._active and not self._poller.poll(0))
         directory = self._directory
         executable = os.stat("exe", dir_fd=directory)
         mounted = os.stat("root/run/podman-init", dir_fd=directory)
@@ -393,8 +398,9 @@ def hold_running_init(
     env,
     deadline,
     approved_init=None,
+    held_init=None,
 ):
-    """Pin the exact passive init without taking any lifecycle action."""
+    """Pin or recheck the exact passive init without a lifecycle action."""
     fence._remaining(deadline)
     _require(
         engine._match(engine._HEX64, container_id)
@@ -421,6 +427,18 @@ def hold_running_init(
         and all(row.get("RW") is True for row in observed["Mounts"])
         and passive_workspace_mounts(box, data, observed) == expected_mounts
     )
+    if held_init is not None:
+        _require(
+            type(held_init) is _Init
+            and type(approved_init) is CatatonitInit
+            and held_init._approved_init is approved_init
+            and type(state.get("Pid")) is int
+            and held_init._pid == state["Pid"]
+            and not os.get_inheritable(held_init._pidfd)
+        )
+        held_init.current()
+        fence._remaining(deadline)
+        return held_init
     init = (
         _Init(stack, state["Pid"])
         if approved_init is None

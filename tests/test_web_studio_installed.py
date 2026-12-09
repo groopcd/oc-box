@@ -15,6 +15,127 @@ from oc_box import web_studio_installed as studio
 
 
 class InstalledStudioTests(unittest.TestCase):
+    def test_passive_boot_preserves_the_first_init_pin_for_prepared_adoption(self):
+        workspace = "a" * 32
+        container = "b" * 64
+        stop = "c" * 64
+        revision = "2026-12-09T00:00:10Z"
+        path = Path("/synthetic/workspace.json")
+        store = (Path("/graph"), Path("/runtime"), (Path("/volumes"),))
+        volume = "/volumes/oc-box-home-" + workspace + "/_data"
+        data = {
+            "id": workspace,
+            "container": "oc-box-" + workspace,
+            "ready": True,
+            "opencode_version": "2.4.1",
+            "project": "/project",
+            "home_volume": "oc-box-home-" + workspace,
+        }
+        box = SimpleNamespace(
+            find_workspace=Mock(return_value=(path, data)),
+            run=Mock(return_value=SimpleNamespace(returncode=0)),
+        )
+        owner = SimpleNamespace(box=box, path=path, data=data, _guest_stop_token=stop)
+        scope = owner._retained_studio = object.__new__(studio.retained._RetainedStudio)
+        environment = {"PATH": "/usr/bin"}
+        prefix = studio._EnginePin(
+            tuple(environment.items()),
+            lambda: (f"/proc/{os.getpid()}/fd/99", "--remote=false"),
+        )
+        helper = studio.passive.CatatonitInit((), "d" * 64)
+        reservation = object.__new__(studio.fence._StartupReservation)
+        reservation.check = Mock()
+        mounts = (data["project"], "/workspace", volume, "/home")
+        before = {
+            "Id": container,
+            "Name": data["container"],
+            "State": {"StartedAt": "before", "FinishedAt": "stopped"},
+            "HostConfig": {"Init": True, "Privileged": False, "NetworkMode": "none"},
+            "Mounts": [{}, {}],
+        }
+        init = object.__new__(studio.passive._Init)
+        closed = Mock()
+
+        def pin(resources, *_args, held_init=None, **_kwargs):
+            if held_init is None:
+                resources.callback(closed)
+            else:
+                self.assertIs(held_init, init)
+                closed.assert_not_called()
+            return init
+
+        with ExitStack() as patches:
+            for module, methods in (
+                (studio.workspace_service, {"_original_lifecycle_context": True}),
+                (
+                    studio.migration,
+                    {
+                        "in_progress": False,
+                        "_stopped": True,
+                        "engine_environment": environment,
+                    },
+                ),
+                (studio.guest, {"guarded_resident_record": None}),
+                (
+                    studio.engine,
+                    {
+                        "_inspect_one": before,
+                        "_prepared_home": object(),
+                        "_running_instance": (container, revision, mounts),
+                    },
+                ),
+                (studio.workspace_podman, {"_pin": object()}),
+                (studio.fence, {"reserve_start": reservation}),
+                (
+                    studio.workspace_control,
+                    {
+                        "admission": nullcontext(),
+                        "mark_uncertain_if_current": True,
+                        "finish_transition": None,
+                    },
+                ),
+                (studio, {"_engine_store": store, "passive_workspace_mounts": mounts}),
+            ):
+                for name, value in methods.items():
+                    patches.enter_context(
+                        patch.object(module, name, return_value=value)
+                    )
+            patches.enter_context(
+                patch.object(studio.workspace_service, "LIFECYCLE_LOCK", Mock())
+            )
+            studio.workspace_service.LIFECYCLE_LOCK.get.return_value = (path, object())
+            patches.enter_context(patch.object(studio._PreparedHomeBinding, "check"))
+            patches.enter_context(patch.object(init, "current"))
+            held = patches.enter_context(
+                patch.object(studio.passive, "hold_running_init", side_effect=pin)
+            )
+            with ExitStack() as resources:
+                generation = scope._passive_generation = studio.start_passive(
+                    box,
+                    path,
+                    data,
+                    stop_token=stop,
+                    prefix=prefix,
+                    environment=environment,
+                    approved_init=helper,
+                    resources=resources,
+                    deadline=monotonic() + 5,
+                )
+                self.assertIs(generation.held_init, init)
+                self.assertIs(held.call_args.args[0], resources)
+                closed.assert_not_called()
+                studio.verify_passive_generation(
+                    owner, generation, helper, deadline=monotonic() + 5
+                )
+                self.assertIs(held.call_args.kwargs["held_init"], init)
+                self.assertEqual(held.call_count, 2)
+                with self.assertRaises(studio.retained.ScopeError):
+                    studio.verify_passive_generation(
+                        owner, replace(generation), helper, deadline=monotonic() + 5
+                    )
+                self.assertEqual(held.call_count, 2)
+            closed.assert_called_once()
+
     def test_observation_scope_requires_the_installed_script_root_and_same_pty(self):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary)

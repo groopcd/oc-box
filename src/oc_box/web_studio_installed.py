@@ -355,6 +355,7 @@ class PassiveGeneration:
     init: passive.CatatonitInit | None = None
     home: _PreparedHomeBinding | None = None
     native_send_review: NativeSendReview | None = None
+    held_init: passive._Init | None = None
 
 
 def _require(ok):
@@ -660,13 +661,17 @@ def _engine_store(box, prefix, env, deadline):
 
 def verify_passive_generation(owner, generation, approved_init, *, deadline):
     """Recheck the original process-local passive start before native adoption."""
+    scope = owner._retained_studio
     _require(
-        type(generation) is PassiveGeneration
+        type(scope) is retained._RetainedStudio
+        and scope._passive_generation is generation
+        and type(generation) is PassiveGeneration
         and generation.path == owner.path
         and generation.workspace == owner.data["id"]
         and generation.stop_token == owner._guest_stop_token
         and generation.init is approved_init
         and type(approved_init) is passive.CatatonitInit
+        and type(generation.held_init) is passive._Init
         and type(generation.reservation) is fence._StartupReservation
         and type(generation.prefix) is _EnginePin
         and type(generation.home) is _PreparedHomeBinding
@@ -703,6 +708,23 @@ def verify_passive_generation(owner, generation, approved_init, *, deadline):
             deadline=deadline,
             engine=prefix,
         )
+    )
+    _require(
+        passive.hold_running_init(
+            None,
+            owner.box,
+            owner.data,
+            container_id=generation.container_id,
+            started_at=generation.started_at,
+            expected_mounts=generation.mounts,
+            prefix=prefix,
+            env=env,
+            deadline=deadline,
+            approved_init=approved_init,
+            held_init=generation.held_init,
+        )
+        is generation.held_init
+        and generation.prefix() == prefix
     )
     generation.reservation.check(deadline=deadline)
 
@@ -885,21 +907,22 @@ def start_passive(
             and mounts == mount_signature
             and started_at != before["State"].get("StartedAt")
         )
-        with ExitStack() as stack:
-            init = passive.hold_running_init(
-                stack,
-                box,
-                data,
-                container_id=target,
-                started_at=started_at,
-                expected_mounts=mounts,
-                prefix=exact_prefix,
-                env=env,
-                deadline=deadline,
-                approved_init=approved_init,
-            )
-            home.check(observe_home(stopped=False))
-            init.current()
+        # Keep the first live init pin with the original installed scope.
+        # A future protected issuer must not reconstruct it from a PID.
+        init = passive.hold_running_init(
+            resources,
+            box,
+            data,
+            container_id=target,
+            started_at=started_at,
+            expected_mounts=mounts,
+            prefix=exact_prefix,
+            env=env,
+            deadline=deadline,
+            approved_init=approved_init,
+        )
+        home.check(observe_home(stopped=False))
+        init.current()
         original()
         _require(
             store() == bound_store
@@ -922,6 +945,7 @@ def start_passive(
         approved_init,
         home,
         native_send_review,
+        held_init=init,
     )
 
 

@@ -226,6 +226,80 @@ class PassiveInitTests(unittest.TestCase):
                 hold()
             pin.assert_not_called()
 
+    def test_held_init_recheck_does_not_reopen_or_adopt_a_replacement_pid(self):
+        approved = passive.CatatonitInit((), "a" * 64)
+        revision = "2026-03-04T05:06:07Z"
+        target = "b" * 64
+        signature = ("/project", "/workspace", "/volume", "/home")
+        with (
+            subprocess.Popen(("/bin/cat",), stdin=subprocess.PIPE) as child,
+            ExitStack() as resources,
+            patch.object(passive._Init, "current", autospec=True) as current,
+        ):
+            try:
+                init = passive._Init(resources, child.pid, approved_init=approved)
+                record = {
+                    "Id": target,
+                    "State": {
+                        "StartedAt": revision,
+                        "Status": "running",
+                        "Running": True,
+                        "Paused": False,
+                        "Restarting": False,
+                        "Pid": child.pid,
+                    },
+                    "HostConfig": {"Privileged": False},
+                    "Mounts": [{"RW": True}, {"RW": True}],
+                }
+
+                def recheck(helper=approved):
+                    return passive.hold_running_init(
+                        None,
+                        object(),
+                        {},
+                        container_id=target,
+                        started_at=revision,
+                        expected_mounts=signature,
+                        prefix=("/pinned/podman",),
+                        env={},
+                        deadline=monotonic() + 5,
+                        approved_init=helper,
+                        held_init=init,
+                    )
+
+                with (
+                    patch.object(passive.engine, "_inspect_one", return_value=record),
+                    patch.object(
+                        passive, "passive_workspace_mounts", return_value=signature
+                    ),
+                    patch.object(
+                        passive.os,
+                        "pidfd_open",
+                        side_effect=AssertionError("reopened init"),
+                    ),
+                ):
+                    current.reset_mock()
+                    self.assertIs(recheck(), init)
+                    current.assert_called_once_with(init)
+                    current.reset_mock()
+                    record["State"]["Pid"] += 1
+                    with self.assertRaises(passive.host.CustodyError):
+                        recheck()
+                    record["State"]["Pid"] = child.pid
+                    with self.assertRaises(passive.host.CustodyError):
+                        recheck(
+                            passive.CatatonitInit(approved.identity, approved.digest)
+                        )
+                    current.assert_not_called()
+            finally:
+                child.stdin.close()
+        # Once the owning resources close, a reused descriptor number is not
+        # an init pin, even if its process and executable could still match.
+        with patch.object(init, "_poller") as poller:
+            with self.assertRaises(passive.host.CustodyError):
+                init.current()
+            poller.poll.assert_not_called()
+
     def test_candidate_gets_one_term_only_after_its_own_mount_checks(self):
         source, target = "a" * 64, "b" * 64
         started = "2026-03-04T05:06:07Z"
