@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 import os
 import re
+import select
 import sqlite3
 import stat
 from time import monotonic
@@ -460,12 +461,53 @@ def _native_store(stack, process, sqlite, mount, deadline):
     _require(observed == expected.keys())
 
 
-def _native_process(stack, init, scope, identity, password, sqlite, deadline):
+def _native_process(
+    stack,
+    init,
+    scope,
+    identity,
+    password,
+    sqlite,
+    deadline,
+    *,
+    protected_candidate=None,
+):
     prepared._budget(deadline)
     init.current()
-    source = init._directory
-    # The first hop is the verified init's kernel magic link; subsequent
-    # lookups use that guest's real procfs and the native guest PID.
+    if protected_candidate is None:
+        source = init._directory
+    else:
+        _require(
+            type(protected_candidate.sibling_pid) is int
+            and protected_candidate.sibling_pid > 1
+            and type(protected_candidate.sibling_pidfd) is int
+            and protected_candidate.sibling_pidfd >= 3
+        )
+        watch = select.poll()
+        watch.register(protected_candidate.sibling_pidfd, select.POLLIN)
+        _require(not watch.poll(0))
+        source = prepared._open(
+            stack,
+            f"/proc/{protected_candidate.sibling_pid}",
+            _GUEST_DIR,
+        )
+        _require(
+            os.path.samestat(
+                os.stat("ns/user", dir_fd=source),
+                os.stat("ns/user", dir_fd=init._directory),
+            )
+            and passive._read_proc(source, "cgroup")
+            == passive._read_proc(init._directory, "cgroup")
+            and all(
+                not os.path.samestat(
+                    os.stat(f"ns/{name}", dir_fd=source),
+                    os.stat(f"ns/{name}", dir_fd=init._directory),
+                )
+                for name in ("mnt", "pid", "net")
+            )
+        )
+    # The first hop is the verified init's (or sibling's) kernel magic link;
+    # subsequent lookups use that guest's real procfs and the native guest PID.
     root = prepared._open(
         stack, "root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, source
     )
@@ -506,13 +548,18 @@ def _native_process(stack, init, scope, identity, password, sqlite, deadline):
     # Compare the complete exec environment, including all normal selectors
     # and deny policy. In particular no proxy, model path, global/config
     # override, provider credential, or ambient service credential is carried.
-    _check_environment(passive._read_proc(native, "environ"), scope, password)
+    _check_environment(
+        passive._read_proc(native, "environ"),
+        scope,
+        password,
+        protected=protected_candidate is not None,
+    )
     init.current()
     prepared._budget(deadline)
     return os.fstat(native), os.fstat(exe), paths
 
 
-def _check_environment(raw, scope, password):
+def _check_environment(raw, scope, password, *, protected=False):
     home = scope.home
     environment = {
         "HOME": home,
@@ -534,6 +581,9 @@ def _check_environment(raw, scope, password):
         "OPENCODE_FILEWATCHER_DISABLE": "1",
         "OPENCODE_CONFIG_CONTENT": json.dumps(_POLICY, separators=(",", ":")),
     }
+    if protected:
+        environment["BUN_TMPDIR"] = startup_inputs.shell_view._BUN_CACHE_PATH
+        environment["OPENCODE_PTY_BIN"] = "/" + startup_inputs.shell_view._DAEMON
     expected = sorted(
         os.fsencode(f"{key}={value}") for key, value in environment.items()
     )
@@ -693,8 +743,16 @@ class _StagedProfile:
                     and store.evidence.database[:3] == scope.evidence.database[:3]
                 )
                 sqlite = store.evidence.sqlite_stamps
+                protected = custody._protected_candidate if custody._protected else None
                 before = _native_process(
-                    pins, init, scope, identity, owner.ready.password, sqlite, deadline
+                    pins,
+                    init,
+                    scope,
+                    identity,
+                    owner.ready.password,
+                    sqlite,
+                    deadline,
+                    protected_candidate=protected,
                 )
                 _no_stored_overrides(store, deadline)
                 with sessions._borrow_paired(
@@ -719,6 +777,7 @@ class _StagedProfile:
                         owner.ready.password,
                         sqlite,
                         deadline,
+                        protected_candidate=protected,
                     )
                     _require(
                         all(

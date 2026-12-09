@@ -628,3 +628,55 @@ class KernelReapCases(unittest.TestCase):
                 hold.reaped(monotonic() + 0.05)
             self.assertEqual(child.wait(timeout=3), 0)
             self.assertEqual(hold.reaped(monotonic() + 1), (child.pid, hold._stamp))
+
+
+class SiblingProviderCases(unittest.TestCase):
+    def test_sibling_command_compiles_for_all_roles_and_verifies_pins(self):
+        for role in ("primary", _ORIGINAL.role, "repeat"):
+            with self.subTest(role=role):
+                command = _SOURCES.sibling_command(
+                    role, sibling_pid=4242, native_guest_pid=2
+                )
+                self.assertEqual(
+                    command[:-1], ("/usr/bin/python3", "-I", "-S", "-B", "-c")
+                )
+                compile(command[-1], "<sibling-provider>", "exec")
+        with self.assertRaises(receipts.ProviderEvidenceRefused):
+            _SOURCES.sibling_command("primary", sibling_pid=1, native_guest_pid=2)
+
+    def test_verify_native_tcp_peer_admits_owner_pid_and_refuses_non_owner_pid(self):
+        import socket as sockmod
+
+        with sockmod.socket(sockmod.AF_INET, sockmod.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            listen_port = srv.getsockname()[1]
+            srv.listen(2)
+            with sockmod.socket(sockmod.AF_INET, sockmod.SOCK_STREAM) as cli:
+                cli.connect(("127.0.0.1", listen_port))
+                peer, addr = srv.accept()
+                with peer:
+                    self.assertTrue(
+                        bootstrap.verify_native_tcp_peer(
+                            os.getpid(), addr[1], listen_port
+                        )
+                    )
+                    # A forked child that does NOT own cli's socket must be refused.
+                    r_fd, w_fd = os.pipe2(os.O_CLOEXEC)
+                    other = os.fork()
+                    if other == 0:
+                        os.close(w_fd)
+                        cli.close()
+                        srv.close()
+                        peer.close()
+                        os.read(r_fd, 1)
+                        os._exit(0)
+                    os.close(r_fd)
+                    try:
+                        with self.assertRaises(receipts.ProviderEvidenceRefused):
+                            bootstrap.verify_native_tcp_peer(
+                                other, addr[1], listen_port
+                            )
+                    finally:
+                        os.write(w_fd, b"x")
+                        os.close(w_fd)
+                        os.waitpid(other, 0)
