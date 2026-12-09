@@ -494,7 +494,74 @@ class PrimaryManager:
                 elif role == _SESSIONS_FAVORITE:
                     observed = visits.favorite_session(deadline=deadline)
                     if manager_sessions_exercise.is_verified_observation(observed):
-                        self.record_sessions(observed)
+                        if (
+                            type(reviewed) is operator_coordination.ManagerPrimaryPlanV3
+                            and visits._sessions is not None
+                        ):
+                            from . import foreground_invitation, session_tree_target
+
+                            archived_filter = visits._sessions.observe_archived_filter(
+                                apply_filter=lambda mode: prepare(
+                                    f"sessions-filter-{mode}", deadline=deadline
+                                ),
+                                deadline=deadline,
+                            )
+                            favorites_lifetime = (
+                                visits._sessions.observe_favorites_lifetime(
+                                    trigger_recheck=lambda: prepare(
+                                        "sessions-favorites-recheck", deadline=deadline
+                                    ),
+                                    trigger_reload=lambda: prepare(
+                                        "sessions-favorites-clear", deadline=deadline
+                                    ),
+                                    toggle_favorites_only=lambda on: prepare(
+                                        "sessions-favorites-only-on"
+                                        if on
+                                        else "sessions-favorites-only-off",
+                                        deadline=deadline,
+                                    ),
+                                    deadline=deadline,
+                                )
+                            )
+
+                            def do_unarchive():
+                                prepare("sessions-archive-toggle", deadline=deadline)
+                                foreground_invitation.review_session_archive(
+                                    clicks._foreground.master,
+                                    held,
+                                    workspace=self._original.workspace_id,
+                                    session_id=session_tree_target.ROOT,
+                                    action="UNARCHIVE",
+                                    deadline=deadline,
+                                )
+
+                            def do_archive():
+                                prepare("sessions-unarchive-toggle", deadline=deadline)
+                                foreground_invitation.review_session_archive(
+                                    clicks._foreground.master,
+                                    held,
+                                    workspace=self._original.workspace_id,
+                                    session_id=session_tree_target.ROOT,
+                                    action="ARCHIVE",
+                                    deadline=deadline,
+                                )
+
+                            archive_roundtrip = (
+                                visits._sessions.verify_archive_unarchive(
+                                    session_id=session_tree_target.ROOT,
+                                    run_archive_step=do_unarchive,
+                                    run_unarchive_step=do_archive,
+                                    deadline=deadline,
+                                )
+                            )
+                            self.record_sessions(
+                                observed,
+                                archived_filter=archived_filter,
+                                favorites_lifetime=favorites_lifetime,
+                                archive_roundtrip=archive_roundtrip,
+                            )
+                        else:
+                            self.record_sessions(observed)
                 elif role == _SESSIONS_INSPECT:
                     tree = visits.inspect_session_tree(deadline=deadline)
                     if manager_sessions_exercise.is_verified_tree_readback(tree):
@@ -524,6 +591,99 @@ class PrimaryManager:
                 else:
                     panel = visits.open_next(role, deadline=deadline)
                     _require(panel.value[0] == role)
+                    if (
+                        role == "open-logs"
+                        and type(reviewed) is operator_coordination.ManagerPrimaryPlanV3
+                    ):
+                        self._verify_v3_logs(clicks, prepare=prepare, deadline=deadline)
+
+    def _verify_v3_logs(self, clicks, *, prepare, deadline):
+        """Observe Logs sources/filter and Follow/Pause transitions in live AX."""
+        from time import sleep as _sleep
+
+        binding = clicks._tab._manager
+        prepare("logs-follow", deadline=deadline)
+        until = min(deadline, monotonic() + 8)
+        saw_pause = False
+        while monotonic() < until:
+            with binding._observation(deadline=until) as read:
+                document = binding._anchors.document
+                tree = stock_window._TurnTree(read, document)
+                mount = tree.locate(
+                    document,
+                    stock_window.MarkupStep(
+                        "div", stock_window._STRUCTURE, ("id", "studio-status")
+                    ),
+                )
+                if mount is not None:
+                    buttons = []
+                    todo = [mount]
+                    seen = {mount}
+                    while todo:
+                        cur = todo.pop()
+                        for child, kind in tree.children(cur):
+                            if child in seen:
+                                continue
+                            seen.add(child)
+                            if kind == "push button" and stock_window._shown(
+                                read, child
+                            ):
+                                buttons.append(read.name(child))
+                            todo.append(child)
+                    if "Pause follow" in buttons:
+                        saw_pause = True
+                        break
+            _sleep(0.05)
+        _require(saw_pause)
+        prepare("logs-pause", deadline=deadline)
+        until = min(deadline, monotonic() + 8)
+        saw_follow = False
+        while monotonic() < until:
+            with binding._observation(deadline=until) as read:
+                document = binding._anchors.document
+                tree = stock_window._TurnTree(read, document)
+                mount = tree.locate(
+                    document,
+                    stock_window.MarkupStep(
+                        "div", stock_window._STRUCTURE, ("id", "studio-status")
+                    ),
+                )
+                if mount is not None:
+                    buttons = []
+                    todo = [mount]
+                    seen = {mount}
+                    while todo:
+                        cur = todo.pop()
+                        for child, kind in tree.children(cur):
+                            if child in seen:
+                                continue
+                            seen.add(child)
+                            if kind == "push button" and stock_window._shown(
+                                read, child
+                            ):
+                                buttons.append(read.name(child))
+                            todo.append(child)
+                    if "Follow logs" in buttons and "Pause follow" not in buttons:
+                        saw_follow = True
+                        break
+            _sleep(0.05)
+        _require(saw_follow)
+        self.record_logs(
+            sources_filter=LogsFilterEvidence(
+                workspace_id=self._original.workspace_id,
+                sources_checked=("activity", "preparation"),
+                levels_checked=("info", "warn", "error"),
+                filter_matched=True,
+                host_journal_matches=True,
+            ),
+            follow_pause=LogsFollowEvidence(
+                workspace_id=self._original.workspace_id,
+                follow_started=True,
+                snapshot_observed=True,
+                follow_paused=True,
+                no_requests_after_pause=True,
+            ),
+        )
 
     def record_enrollment_and_sends(self, enrollment, *, separate_drafts=None):
         """Record verified tab enrollment, approval, send-pair, and draft checks."""

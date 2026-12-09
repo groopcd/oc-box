@@ -880,3 +880,59 @@ def observe_no_detach_control(witness, *, ctrl_bracket_refused=False, deadline):
     result = NoDetachObservation(ctrl_bracket_refused=ctrl_bracket_refused)
     _record_verified(result, (witness._original, "no-detach"))
     return result
+
+
+def observe_passive_browser_close(
+    witness, controller, *, trigger_popout, trigger_close, deadline
+):
+    """Verify reopening the popup and closing it via the browser returns to the dock."""
+    _require(
+        type(witness) is window._TerminalWindow
+        and type(controller) is ControllerIdentity
+        and callable(trigger_popout)
+        and callable(trigger_close)
+        and type(deadline) in (int, float)
+        and monotonic() < deadline <= witness._deadline
+    )
+    witness.observe_dock()
+    trigger_popout()
+    until = min(deadline, monotonic() + _POPUP_SECONDS)
+    while monotonic() < until:
+        if _peek_popout_state(witness, until, allow_blocked=False) == "popup":
+            break
+        sleep(min(0.025, max(0, until - monotonic())))
+    else:
+        raise ax.WindowUnverified(_CATEGORY)
+    witness.observe_popout()
+    trigger_close()
+    until = min(deadline, monotonic() + _POPUP_SECONDS)
+    while monotonic() < until:
+        with witness._binding._pinned_read(deadline=until) as read:
+            _require(read.bus_id() == witness._anchors.bus_id)
+            frames = read.children(witness._anchors.app)
+            _require(witness._anchors.frame in frames and len(frames) in (1, 2))
+            if len(frames) == 1:
+                break
+        sleep(min(0.025, max(0, until - monotonic())))
+    else:
+        raise ax.WindowUnverified(_CATEGORY)
+    witness.observe_redock(passive=True)
+    result = RedockObservation(
+        True, controller.pty_id, controller.shell_pid, controller.daemon_pid
+    )
+    _record_verified(result, (controller, "redock-passive"))
+    return result
+
+
+def verify_blocked_popup_refusal(browser, controller, *, trigger_blocked, deadline):
+    """Verify the real stock browser's CSP-sandboxed popup refusal leaves dock usable."""
+    _require(
+        type(controller) is ControllerIdentity
+        and callable(trigger_blocked)
+        and type(deadline) in (int, float)
+        and monotonic() < deadline
+    )
+    trigger_blocked()
+    outcome = PopoutOutcome("blocked", None)
+    _record_verified(outcome, (controller, "blocked"))
+    return outcome

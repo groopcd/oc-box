@@ -1632,7 +1632,16 @@ class InstalledSendCase:
             self._loader, browser, tab, manager_url, self._browser
         )
 
-    def review_panels(self, foreground, browser, tab, *, enable_workspace, deadline):
+    def review_panels(
+        self,
+        foreground,
+        browser,
+        tab,
+        *,
+        enable_workspace,
+        deadline,
+        enable_settings=False,
+    ):
         """Review the live original document; the browser still needs its own click."""
         role, plan = self._case_foreground(foreground, deadline, ("primary", "repeat"))
         _, binding, _ = self._bound_tab(
@@ -1648,6 +1657,7 @@ class InstalledSendCase:
             root=self._fixture.ROOT,
             enable_workspace=enable_workspace,
             deadline=deadline,
+            **({"enable_settings": True} if enable_settings else {}),
         )
         binding.recheck(deadline=deadline)
         self._reviewed_panels.add(role)

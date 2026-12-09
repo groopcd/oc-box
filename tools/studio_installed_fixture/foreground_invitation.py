@@ -419,6 +419,46 @@ def review_settings_save(master, child, *, workspace, deadline):
         raise InvitationRefused() from None
 
 
+def review_session_archive(master, child, *, workspace, session_id, action, deadline):
+    """Approve one exact Studio Sessions archive/unarchive review on the original PTY."""
+    _require(
+        type(master) is int
+        and master >= 3
+        and type(child) is HeldSendChild
+        and type(workspace) is str
+        and re.fullmatch(r"[a-f0-9]{32}", workspace)
+        and type(session_id) is str
+        and re.fullmatch(r"ses[A-Za-z0-9_-]{1,125}", session_id)
+        and action in ("ARCHIVE", "UNARCHIVE")
+        and getattr(child, "_studio_panels_ready", False)
+        and type(deadline) in (float, int)
+        and 0 < deadline - monotonic() <= 600
+    )
+    marker = f"Studio Sessions review: {action} {session_id}\r\n".encode("ascii")
+    tail = (
+        f"Type {action} SESSION and press Enter to approve this exact change: ".encode(
+            "ascii"
+        )
+    )
+    try:
+        _read(
+            master,
+            child,
+            deadline=deadline,
+            match=lambda body: (
+                True
+                if (start := body.find(marker)) >= 0 and body[start:].endswith(tail)
+                else None
+            ),
+        )
+        slave = _binding(master, child)
+        answer = f"{action} SESSION\n".encode("ascii")
+        _require(os.write(master, answer) == len(answer))
+        _require(_binding(master, child) == slave and monotonic() < deadline)
+    except Exception:
+        raise InvitationRefused() from None
+
+
 def review_terminal_connection(
     master, child, *, workspace, project, root, pty_id, deadline
 ):

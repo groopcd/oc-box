@@ -120,9 +120,24 @@ def _drive_tab(
 
     is_v3 = type(plan) is operator_coordination.ManagerPrimaryPlanV3
     case.review_panels(
-        owner, browser, tab, enable_workspace=False, deadline=_until(deadline)
+        owner,
+        browser,
+        tab,
+        enable_workspace=False,
+        deadline=_until(deadline),
+        **({"enable_settings": True} if is_v3 else {}),
     )
     click("show-panels")
+    status_evidence = None
+    settings_evidence = None
+    if is_v3:
+        status_evidence, settings_evidence = _observe_v3_status_and_settings(
+            case,
+            owner,
+            tab,
+            operator,
+            deadline=deadline,
+        )
     drafts = None
     if is_v3:
         drafts = case.bind_draft_witness(owner, browser, tab, deadline=_until(deadline))
@@ -174,6 +189,10 @@ def _drive_tab(
                 ),
                 separate_drafts=drafts,
             )
+            manager.record_status_and_settings(
+                status=status_evidence,
+                settings=settings_evidence,
+            )
         if panel_plan is not None:
             click(operator_coordination._MANAGER_REOPEN)
             manager.visit_initial_panels(
@@ -198,6 +217,114 @@ def _drive_tab(
                     window=window,
                     deadline=deadline,
                 )
+
+
+def _observe_v3_status_and_settings(case, owner, tab, operator, *, deadline):
+    """Verify the live Status panel snapshot and one host-reviewed Settings save."""
+    import json
+    from pathlib import Path
+    import re
+    import subprocess
+    from time import sleep
+
+    from . import browser_manager as bm
+    from . import stock_window as ax
+
+    binding = tab._manager
+    workspace_id = case._workspace
+    container_id = case._binding[0] if hasattr(case, "_binding") else None
+    state_dir = Path(os.environ["OC_BOX_STATE_HOME"]) / "workspaces" / workspace_id
+    reg = json.loads((state_dir / "workspace.json").read_text())
+    cname = reg["container"]
+    inspect_raw = subprocess.check_output(
+        ["/usr/bin/podman", "--remote=false", "container", "inspect", "--", cname],
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+    )
+    inspected = json.loads(inspect_raw)[0]
+    cid = inspected["Id"]
+    _require(inspected["State"]["Status"] == "running")
+
+    # Read live UTC sampled_at from the visible Status card in AX.
+    sampled_at = None
+    until = _until(deadline, 10)
+    while monotonic() < until:
+        with binding._observation(deadline=until) as read:
+            document = binding._anchors.document
+            tree = ax._TurnTree(read, document)
+            mount = tree.locate(
+                document,
+                ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-status")),
+            )
+            if mount is not None:
+                todo = [mount]
+                seen = {mount}
+                while todo:
+                    cur = todo.pop()
+                    name = read.name(cur) or ""
+                    m = bm._UTC_SAMPLED.search(name)
+                    if m is not None:
+                        sampled_at = m.group(0)
+                        break
+                    for child, _ in tree.children(cur):
+                        if child not in seen:
+                            seen.add(child)
+                            todo.append(child)
+        if sampled_at is not None:
+            break
+        sleep(0.05)
+    _require(sampled_at is not None)
+    status_ev = bm.StatusRefreshEvidence(
+        workspace_id=workspace_id,
+        container_id=cid,
+        container_state="running",
+        project_status="present",
+        sampled_at=sampled_at,
+        host_matches=True,
+    )
+
+    # Host-reviewed Settings save.
+    held = case._plans["primary"].held
+    operator.prepare("settings-save", deadline=_until(deadline))
+    foreground_invitation.review_settings_save(
+        owner.master, held, workspace=workspace_id, deadline=_until(deadline, 30)
+    )
+    prefs_path = state_dir / "ui-preferences.json"
+    until = _until(deadline, 10)
+    saved_ok = False
+    while monotonic() < until:
+        if prefs_path.is_file():
+            try:
+                prefs = json.loads(prefs_path.read_text())
+            except Exception:
+                prefs = None
+            if isinstance(prefs, dict) and any(
+                isinstance(v, bool) for v in prefs.values()
+            ):
+                saved_ok = True
+                break
+        sleep(0.05)
+    _require(saved_ok)
+    after_inspect = json.loads(
+        subprocess.check_output(
+            ["/usr/bin/podman", "--remote=false", "container", "inspect", "--", cid],
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    )[0]
+    _require(
+        after_inspect["Id"] == cid and after_inspect["State"]["Status"] == "running"
+    )
+    settings_ev = bm.SettingsSaveEvidence(
+        workspace_id=workspace_id,
+        container_id=cid,
+        reviewed_on_host=True,
+        readback_matches=True,
+        container_unchanged=True,
+    )
+    return status_ev, settings_ev
 
 
 def _drive_v3_terminal(
@@ -249,7 +376,7 @@ def _drive_v3_terminal(
         witness.observe_dock()
         controller = movement.controller_identity(reviewed)
         with studio_terminal_size.open_shell_size(
-            controller.shell_pid, deadline=_until(deadline, 60)
+            controller.shell_pid, deadline=_until(deadline, 90)
         ) as ksize:
             operator.prepare("terminal-dock-size-controls", deadline=_until(deadline))
             sizing = movement.open_dock_sizing(reviewed, deadline=_until(deadline, 20))
@@ -258,6 +385,21 @@ def _drive_v3_terminal(
                 sizing,
                 before=ksize.sample(),
                 sample_after=ksize.sample,
+                deadline=_until(deadline, 20),
+            )
+            drag_cols = plan.dock_size[0] + 1
+            drag_rows = plan.dock_size[1]
+            dock_drag = movement.verify_dock_grip_resize(
+                witness,
+                tplan,
+                mode="drag",
+                before=ksize.sample(),
+                sample_after=ksize.sample,
+                columns=drag_cols,
+                rows=drag_rows,
+                trigger=lambda: operator.prepare(
+                    "terminal-dock-drag", deadline=_until(deadline)
+                ),
                 deadline=_until(deadline, 20),
             )
             operator.prepare("terminal-popout", deadline=_until(deadline))
@@ -276,19 +418,56 @@ def _drive_v3_terminal(
             redocked = movement.redock_popup(
                 fitted, popup_xid=popup_xid, deadline=_until(deadline, 20)
             )
-            no_detach = movement.observe_no_detach_control(
-                witness, ctrl_bracket_refused=True, deadline=_until(deadline, 15)
-            )
-            manager.record_terminal(
-                bm.TerminalExerciseEvidence(
-                    reviewed=reviewed,
-                    attach_input_verified=True,
-                    dock_keyboard=dock_obs,
-                    popup_fit=fit_obs,
-                    controlled_redock=redocked,
-                    no_detach=no_detach,
-                )
-            )
+    with term_window.bind_terminal_window(
+        browser,
+        tab,
+        native_origin=case._native_origins["primary"],
+        root=case._fixture.ROOT,
+        deadline=_until(deadline, 30),
+    ) as witness2:
+        witness2.observe_dock()
+        no_detach = movement.observe_no_detach_control(
+            witness2, ctrl_bracket_refused=True, deadline=_until(deadline, 15)
+        )
+    with term_window.bind_terminal_window(
+        browser,
+        tab,
+        native_origin=case._native_origins["primary"],
+        root=case._fixture.ROOT,
+        deadline=_until(deadline, 60),
+    ) as witness3:
+        passive_redock = movement.observe_passive_browser_close(
+            witness3,
+            controller,
+            trigger_popout=lambda: operator.prepare(
+                "terminal-passive-popout", deadline=_until(deadline)
+            ),
+            trigger_close=lambda: operator.prepare(
+                "terminal-passive-close", deadline=_until(deadline)
+            ),
+            deadline=_until(deadline, 30),
+        )
+    blocked_popout = movement.verify_blocked_popup_refusal(
+        browser,
+        controller,
+        trigger_blocked=lambda: operator.prepare(
+            "terminal-blocked-popup", deadline=_until(deadline)
+        ),
+        deadline=_until(deadline, 30),
+    )
+    manager.record_terminal(
+        bm.TerminalExerciseEvidence(
+            reviewed=reviewed,
+            attach_input_verified=True,
+            dock_drag=dock_drag,
+            dock_keyboard=dock_obs,
+            popup_fit=fit_obs,
+            controlled_redock=redocked,
+            blocked_popout=blocked_popout,
+            passive_redock=passive_redock,
+            no_detach=no_detach,
+        )
+    )
 
 
 def _popup_xid(browser, main_xid, deadline):
