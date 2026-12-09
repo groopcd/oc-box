@@ -209,16 +209,16 @@ def _checked_stock_reply(
             else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
         )
         if html
-        else manifest_size
+        else (manifest_size if pinned else manifest_size + 4096)
         if asset is not None
         else session_limit
         if session_limit is not None
         else ingress.STOCK_STARTUP_READS.get(startup_path, native._MAX_BODY)
     )
     status, headers, body = native._reply(raw, max_body=limit)
-    chunked = (selected_entry or (html and not pinned)) and headers.get(
-        "transfer-encoding"
-    ) == ["chunked"]
+    chunked = (
+        selected_entry or (not pinned and (html or asset is not None))
+    ) and headers.get("transfer-encoding") == ["chunked"]
     if chunked:
         if "content-length" in headers:
             native._refuse()
@@ -235,7 +235,12 @@ def _checked_stock_reply(
             body = body[len(prefix) : -len(suffix)]
         else:
             decoded = compat.decode_chunked_body(
-                body, max_body=compat.MAX_DYNAMIC_ENTRY_BYTES
+                body,
+                max_body=(
+                    compat.MAX_DYNAMIC_ENTRY_BYTES
+                    if html
+                    else compat.MAX_DYNAMIC_ASSET_BYTES
+                ),
             )
             if decoded is None:
                 native._refuse()
@@ -259,7 +264,7 @@ def _checked_stock_reply(
         else set()
     )
     if chunked:
-        if not pinned_entry:
+        if html and not pinned_entry:
             native._refuse()
         extra_headers.add("transfer-encoding")
     cache = headers.get("cache-control", ["no-store"])
@@ -1183,7 +1188,7 @@ class OriginalPairTransport:
                         ingress._stock_asset_spec(
                             attempt.path,
                             attempt.profile,
-                            version=scope.identity.version,
+                            version=self._owner.identity.version,
                         )
                         is None
                         or attempt.path in state._assets_used
