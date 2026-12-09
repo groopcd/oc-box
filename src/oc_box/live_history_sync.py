@@ -1,0 +1,2138 @@
+"""Fast live-history transport, paced background sync, and loopback activity probe.
+
+This module implements three cohesive stdlib-only components for V2 workspaces:
+
+- ``LiveExportWorker`` (Pillar 1): a pass-local persistent Python worker
+  running inside the container (or locally in offline tests) with an HTTP/1.1
+  keep-alive connection to the private loopback service, supporting framed
+  ``sessions``, ``export``, ``export-wire``, and ``activity`` requests.
+- ``LiveBackgroundSync`` (Pillar 3): an opt-in daemon thread owned by an active
+  V2 owner launch that incrementally syncs settled, non-busy session trees to
+  the host archive via ``host_archive_service.archive_session_direct`` while
+  emitting zero stdout/stderr.
+- ``probe_activity_worker`` (Pillar 4): a drop-in activity waiter matching
+  ``workspace_service.wait_history`` semantics using one lightweight Python
+  loopback worker instead of repeated cold CLI boots.
+"""
+
+import contextlib
+import contextvars
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlparse
+
+if __package__:
+    from . import (
+        history_reader,
+        host_archive_service,
+        lifecycle_output,
+        opencode_compat,
+        opencode_v2_io,
+        runtime_safeguard,
+        workspace_control,
+        workspace_service,
+    )
+else:
+    import history_reader
+    import host_archive_service
+    import lifecycle_output
+    import opencode_compat
+    import opencode_v2_io
+    import runtime_safeguard
+    import workspace_control
+    import workspace_service
+
+
+PROTOCOL = "oc-box.live-history/1"
+MAX_CONTROL = 65536
+MAX_PAYLOAD = opencode_v2_io.HISTORY_WORKER_PAYLOAD
+DEFAULT_WORKER_TIMEOUT = 600.0
+DEFAULT_ACTION_TIMEOUT = 180.0
+DEFAULT_STARTUP_TIMEOUT = 45.0
+_MAX_WORKER_TIMEOUT = 86400.0
+_EOF_GRACE = 5.0
+_KILL_GRACE = 2.0
+_LOCK_NAME = ".host-archive.lock"
+
+_SESSION_ID_RE = re.compile(r"ses[A-Za-z0-9_-]{1,253}")
+
+WORKER_CATEGORIES = frozenset(
+    (
+        "binding",
+        "startup",
+        "protocol",
+        "transport",
+        "pending",
+        "contract",
+        "timeout",
+        "cleanup",
+        "closed",
+        "aborted",
+    )
+)
+
+
+# Compact stdlib-only worker executed via ``python3 -I -S -B -c``.
+# Never receives provider secrets; only the ephemeral loopback endpoint travels
+# over the private stdin pipe, and os.environ is cleared immediately.
+WORKER_SCRIPT = r"""import base64, http.client, json, math, os, re, select, socket, sys, time
+from urllib.parse import quote, urlparse
+
+os.environ.clear()
+os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+
+PROTOCOL = "oc-box.live-history/1"
+MAX_CONTROL = 65536
+MAX_PAYLOAD = 1073741824
+MAX_ACTION = 180.0
+QUIET_WIRE_LIMIT = 16 * 1024 * 1024
+KEEPALIVE_IDLE_MAX = 3.5
+
+ENDPOINT = "Invalid private OpenCode 2.x endpoint."
+NOT_READY = "Private OpenCode 2.x server did not become ready."
+INVENTORY = "Invalid OpenCode 2.x session inventory."
+INVENTORY_ENTRY = "Invalid OpenCode 2.x session inventory entry."
+INVENTORY_INCONSISTENT = "Inconsistent OpenCode 2.x session inventory."
+INVENTORY_CURSOR = "Invalid OpenCode 2.x session inventory cursor."
+HISTORY = "Invalid OpenCode 2.x projected history."
+HISTORY_MESSAGE = "Invalid OpenCode 2.x projected message."
+HISTORY_INCONSISTENT = "Inconsistent OpenCode 2.x projected history."
+HISTORY_CURSOR = "Invalid OpenCode 2.x projected history cursor."
+EXPORT = "Invalid OpenCode 2.x history export."
+ACTIVITY = "Invalid OpenCode 2.x activity response."
+HISTORY_TRANSPORT = "Private OpenCode 2.x history source connection was interrupted."
+UNSETTLED = "OpenCode 2.x history is unsettled; retry sync after completion."
+CHANGED = "OpenCode 2.x history changed or omitted messages; retry sync."
+WORKER = "OpenCode 2.x history worker failed."
+PENDING = frozenset((UNSETTLED, CHANGED))
+INTERRUPTED = "ocBoxInterrupted"
+
+
+class FixedError(ValueError):
+    def __init__(self, message, pending_reason=None):
+        super().__init__(message)
+        self.pending_reason = pending_reason
+
+
+class _HTTPStatus(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def _remaining(deadline, maximum=MAX_ACTION):
+    if deadline is None:
+        return maximum
+    left = deadline - time.monotonic()
+    if not math.isfinite(left) or left <= 0:
+        raise FixedError(NOT_READY)
+    return min(maximum, left)
+
+
+def _read_quiet_wire(body):
+    if not body or len(body) > QUIET_WIRE_LIMIT or not body.startswith(b'{"data":'):
+        return (json.loads(body) if body else None), b""
+    try:
+        text = body.decode("utf-8")
+    except UnicodeError:
+        return json.loads(body), b""
+    dup = False
+
+    def pairs(items):
+        nonlocal dup
+        obj = dict(items)
+        dup |= len(obj) != len(items)
+        return obj
+
+    val = json.loads(text, object_pairs_hook=pairs)
+    if not isinstance(val, dict) or set(val) != {"data"}:
+        return val, b""
+    return val, b"" if dup else body
+
+
+class _KeepAlive:
+    def __init__(self, port, password):
+        self.port = port
+        self.auth = "Basic " + base64.b64encode(("opencode:" + password).encode("utf-8")).decode("ascii")
+        self.conn = None
+        self.last_used = 0.0
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+    def _prepare(self, timeout):
+        if self.conn is not None:
+            sock = self.conn.sock
+            stale = sock is None or (time.monotonic() - self.last_used >= KEEPALIVE_IDLE_MAX)
+            if not stale:
+                try:
+                    stale = bool(select.select([sock], [], [], 0)[0])
+                except OSError:
+                    stale = True
+            if stale:
+                self.close()
+        if self.conn is None:
+            self.conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+            self.conn.connect()
+            try:
+                self.conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+    def get(self, path, deadline, *, raw=False, activity=False):
+        headers = {
+            "Authorization": self.auth,
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+        }
+        try:
+            timeout = _remaining(deadline, 60.0)
+            self._prepare(timeout)
+            self.conn.sock.settimeout(_remaining(deadline, 60.0))
+            self.conn.request("GET", path, headers=headers)
+            self.conn.sock.settimeout(_remaining(deadline, 60.0))
+            resp = self.conn.getresponse()
+            if 300 <= resp.status < 400:
+                self.close()
+                raise FixedError(ENDPOINT)
+            if resp.status >= 400:
+                try:
+                    resp.read()
+                except Exception:
+                    self.close()
+                if resp.will_close:
+                    self.close()
+                raise _HTTPStatus(resp.status)
+            chunks = []
+            while not resp.isclosed():
+                self.conn.sock.settimeout(_remaining(deadline, 60.0))
+                chunk = resp.read(65536)
+                if not chunk:
+                    if resp.length:
+                        raise http.client.IncompleteRead(b"".join(chunks), resp.length)
+                    break
+                chunks.append(chunk)
+            body = b"".join(chunks)
+            self.last_used = time.monotonic()
+            if resp.will_close or (resp.getheader("connection") or "").lower() == "close":
+                self.close()
+        except FixedError:
+            self.close()
+            raise
+        except _HTTPStatus:
+            raise
+        except (TimeoutError, socket.timeout):
+            self.close()
+            if activity:
+                raise
+            raise FixedError(HISTORY_TRANSPORT) from None
+        except (ConnectionError, http.client.HTTPException, OSError):
+            self.close()
+            if activity:
+                raise ConnectionError("transport") from None
+            raise FixedError(HISTORY_TRANSPORT) from None
+        if raw:
+            return _read_quiet_wire(body)
+        return json.loads(body) if body else None
+
+
+def _session_inventory(client, directory, deadline):
+    query = "/api/session?directory=" + quote(directory, safe="") + "&order=asc&limit=100"
+    values, ids, cursors = [], set(), set()
+    cursor = None
+    while True:
+        page = client.get(query + ("&cursor=" + quote(cursor, safe="") if cursor else ""), deadline)
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list) or not isinstance(page.get("cursor"), dict):
+            raise FixedError(INVENTORY)
+        for item in page["data"]:
+            if not isinstance(item, dict):
+                raise FixedError(INVENTORY_ENTRY)
+            ident = item.get("id")
+            if (
+                not isinstance(ident, str)
+                or ident in ids
+                or not isinstance(item.get("location"), dict)
+                or item.get("location", {}).get("directory") != directory
+            ):
+                raise FixedError(INVENTORY_INCONSISTENT)
+            ids.add(ident)
+            values.append(item)
+        cursor = page["cursor"].get("next")
+        if cursor is None:
+            return values
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            raise FixedError(INVENTORY_CURSOR)
+        cursors.add(cursor)
+
+
+def _checked_export(client, ident, deadline, *, want_wire=False):
+    route = "/api/session/" + quote(ident, safe="") + "/message?limit=100"
+    expected, ids, cursors = [], set(), set()
+    omitted, trailing = 0, False
+    cursor = None
+    while True:
+        page = client.get(
+            route + ("&cursor=" + quote(cursor, safe="") if cursor else "&order=asc"),
+            deadline,
+        )
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list) or not isinstance(page.get("cursor"), dict):
+            raise FixedError(HISTORY)
+        for msg in page["data"]:
+            if not isinstance(msg, dict) or not isinstance(msg.get("id"), str):
+                raise FixedError(HISTORY_MESSAGE)
+            if msg["id"] in ids:
+                raise FixedError(HISTORY_INCONSISTENT)
+            kind = msg.get("type")
+            if kind in ("shell", "compaction") and msg.get("status") == "running":
+                raise FixedError(UNSETTLED, "running-shell" if kind == "shell" else "running-compaction")
+            trailing = kind == "assistant" and msg.get("time", {}).get("completed") is None
+            ids.add(msg["id"])
+            if trailing:
+                omitted += 1
+            else:
+                expected.append(msg)
+        cursor = page["cursor"].get("next")
+        if cursor is not None and (not isinstance(cursor, str) or not cursor):
+            raise FixedError(HISTORY_CURSOR)
+        if not page["data"] or cursor is None:
+            break
+        if cursor in cursors:
+            raise FixedError(HISTORY_CURSOR)
+        cursors.add(cursor)
+    if trailing:
+        raise FixedError(UNSETTLED, "assistant-tail")
+    exp_path = "/api/experimental/session/" + quote(ident, safe="") + "/export"
+    wire = b""
+    if want_wire:
+        resp, wire = client.get(exp_path, deadline, raw=True)
+    else:
+        resp = client.get(exp_path, deadline)
+    if not isinstance(resp, dict) or not isinstance(resp.get("data"), dict):
+        raise FixedError(EXPORT)
+    exported = resp["data"]
+    if exported.get("messages") != expected:
+        raise FixedError(CHANGED, "source-changed")
+    if omitted:
+        act = client.get("/api/session/active", deadline)
+        if not isinstance(act, dict) or not isinstance(act.get("data"), dict):
+            raise FixedError(ACTIVITY)
+        if ident in act["data"]:
+            raise FixedError(UNSETTLED, "active-session")
+        exported = {**exported, INTERRUPTED: {"assistant": omitted}}
+        wire = b""
+    if want_wire:
+        if wire:
+            return wire
+        return json.dumps({"data": exported}, separators=(",", ":")).encode("utf-8")
+    return json.dumps(exported, separators=(",", ":")).encode("utf-8")
+
+
+def _activity_probe(client, deadline):
+    t0 = time.monotonic()
+    try:
+        active = client.get("/api/session/active", deadline, activity=True)
+    except (TimeoutError, socket.timeout):
+        return None, {"phase": "foreground", "kind": "timeout", "elapsed_s": max(0.0, time.monotonic() - t0)}
+    except FixedError as exc:
+        kind = "timeout" if str(exc) == NOT_READY else "transport"
+        return None, {"phase": "foreground", "kind": kind, "elapsed_s": max(0.0, time.monotonic() - t0)}
+    except _HTTPStatus:
+        return None, {"phase": "foreground", "kind": "http", "elapsed_s": max(0.0, time.monotonic() - t0)}
+    except ValueError:
+        return None, {"phase": "foreground", "kind": "json", "elapsed_s": max(0.0, time.monotonic() - t0)}
+    except Exception:
+        return None, {"phase": "foreground", "kind": "transport", "elapsed_s": max(0.0, time.monotonic() - t0)}
+    fg_s = max(0.0, time.monotonic() - t0)
+    t1 = time.monotonic()
+    try:
+        jobs = client.get("/api/experimental/job", deadline, activity=True)
+    except (TimeoutError, socket.timeout):
+        return None, {"phase": "background", "kind": "timeout", "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
+    except FixedError as exc:
+        kind = "timeout" if str(exc) == NOT_READY else "transport"
+        return None, {"phase": "background", "kind": kind, "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
+    except _HTTPStatus:
+        return None, {"phase": "background", "kind": "http", "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
+    except ValueError:
+        return None, {"phase": "background", "kind": "json", "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
+    except Exception:
+        return None, {"phase": "background", "kind": "transport", "elapsed_s": max(0.0, time.monotonic() - t1), "foreground_s": fg_s, "active": active}
+    bg_s = max(0.0, time.monotonic() - t1)
+    return {"active": active, "jobs": jobs, "foreground_s": fg_s, "background_s": bg_s}, None
+
+
+def main():
+    incoming, outgoing = sys.stdin.fileno(), sys.stdout.fileno()
+    os.set_blocking(incoming, False)
+    os.set_blocking(outgoing, False)
+    pending, eof = bytearray(), object()
+    worker_deadline = time.monotonic() + 45.0
+    client = None
+
+    def read_control(deadline):
+        while b"\n" not in pending:
+            if len(pending) >= MAX_CONTROL:
+                raise FixedError(WORKER)
+            wait = None if deadline is None else _remaining(deadline, MAX_ACTION)
+            if not select.select([incoming], [], [], wait)[0]:
+                raise FixedError(NOT_READY)
+            try:
+                chunk = os.read(incoming, min(4096, MAX_CONTROL - len(pending)))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                if pending:
+                    raise FixedError(WORKER)
+                return eof
+            pending.extend(chunk)
+        end = pending.index(b"\n")
+        line = bytes(pending[:end])
+        del pending[: end + 1]
+        return json.loads(line.decode("utf-8"))
+
+    def write_reply(header, body=b"", *, end=None):
+        for content in ((json.dumps(header, separators=(",", ":")) + "\n").encode("utf-8"), body):
+            view = memoryview(content)
+            while view:
+                wait = _remaining(end, MAX_ACTION)
+                if not select.select([], [outgoing], [], wait)[1]:
+                    raise FixedError(NOT_READY)
+                try:
+                    written = os.write(outgoing, view[:65536])
+                except BlockingIOError:
+                    continue
+                if written <= 0:
+                    raise FixedError(WORKER)
+                view = view[written:]
+
+    try:
+        init = read_control(worker_deadline)
+        if init is eof:
+            return
+        if not isinstance(init, dict) or set(init) != {"endpoint", "directory", "timeout"}:
+            raise FixedError(WORKER)
+        directory, timeout = init["directory"], init["timeout"]
+        if (
+            not isinstance(directory, str)
+            or not directory.startswith("/")
+            or len(directory) > 4096
+            or any(c in directory for c in "\0\r\n")
+            or (
+                timeout is not None
+                and (
+                    type(timeout) not in (int, float)
+                    or not math.isfinite(timeout)
+                    or not 0 < timeout <= 86400.0
+                )
+            )
+        ):
+            raise FixedError(WORKER)
+        worker_deadline = None if timeout is None else time.monotonic() + timeout
+        ep = init["endpoint"]
+        if not isinstance(ep, dict) or set(ep) != {"url", "password"}:
+            raise FixedError(ENDPOINT)
+        url, password = ep["url"], ep["password"]
+        if not isinstance(url, str) or not isinstance(password, str) or not password:
+            raise FixedError(ENDPOINT)
+        parsed = urlparse(url)
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname != "127.0.0.1"
+            or not parsed.port
+            or parsed.username
+            or parsed.password
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise FixedError(ENDPOINT)
+        client = _KeepAlive(parsed.port, password)
+        del init, ep, password
+        write_reply({"protocol": PROTOCOL}, end=worker_deadline)
+
+        seq = 1
+        while True:
+            act_deadline = worker_deadline
+            try:
+                msg = read_control(worker_deadline)
+                if msg is eof:
+                    return
+                if not isinstance(msg, dict) or type(msg.get("id")) is not int or msg["id"] != seq:
+                    raise FixedError(WORKER)
+                action = msg.get("action")
+                if action not in ("sessions", "export", "export-wire", "activity"):
+                    raise FixedError(WORKER)
+                allowed = {"id", "action", "timeout"}
+                if action in ("export", "export-wire"):
+                    allowed.add("session")
+                if action == "export":
+                    allowed.add("wire")
+                if not set(msg) <= allowed:
+                    raise FixedError(WORKER)
+                req_timeout = msg.get("timeout", MAX_ACTION)
+                if (
+                    type(req_timeout) not in (int, float)
+                    or not math.isfinite(req_timeout)
+                    or not 0 < req_timeout <= MAX_ACTION
+                ):
+                    raise FixedError(WORKER)
+                act_deadline = time.monotonic() + req_timeout
+                if worker_deadline is not None:
+                    act_deadline = min(act_deadline, worker_deadline)
+
+                if action == "sessions":
+                    val = _session_inventory(client, directory, act_deadline)
+                    body = json.dumps(val, separators=(",", ":")).encode("utf-8")
+                    header = {"id": seq, "size": len(body)}
+                elif action in ("export", "export-wire"):
+                    sid = msg.get("session")
+                    if not isinstance(sid, str) or len(sid) > 256 or re.fullmatch(r"ses[A-Za-z0-9_-]+", sid) is None:
+                        raise FixedError(WORKER)
+                    want_wire = action == "export-wire" or msg.get("wire") is True
+                    if "wire" in msg and type(msg["wire"]) is not bool:
+                        raise FixedError(WORKER)
+                    body = _checked_export(client, sid, act_deadline, want_wire=want_wire)
+                    header = {"id": seq, "size": len(body)}
+                    if want_wire:
+                        header["wire"] = True
+                else:
+                    result, act_err = _activity_probe(client, act_deadline)
+                    if act_err is not None:
+                        write_reply({"id": seq, "activity_error": act_err}, end=act_deadline)
+                        seq += 1
+                        continue
+                    body = json.dumps(result, separators=(",", ":")).encode("utf-8")
+                    header = {"id": seq, "size": len(body)}
+
+                if len(body) > MAX_PAYLOAD:
+                    raise FixedError(WORKER)
+                write_reply(header, body, end=act_deadline)
+                del body
+            except FixedError as err:
+                reason = str(err)
+                reply = {"id": seq, "error": reason}
+                if err.pending_reason is not None:
+                    reply["pending_reason"] = err.pending_reason
+                write_reply(reply, end=act_deadline)
+                if reason not in PENDING:
+                    sys.exit(2)
+            except Exception:
+                write_reply({"id": seq, "error": WORKER}, end=act_deadline)
+                sys.exit(2)
+            seq += 1
+    except FixedError:
+        sys.exit(2)
+    except SystemExit:
+        raise
+    except Exception:
+        sys.exit(1)
+    finally:
+        if client is not None:
+            client.close()
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+class LiveWorkerError(RuntimeError):
+    """Fixed-category worker error preserving recovery/disconnect attributes."""
+
+    def __init__(
+        self,
+        category,
+        *,
+        fixed_message=None,
+        returncode=None,
+        history_pending_reason=None,
+        history_source_read_failed=False,
+        history_audited_disconnect=False,
+        history_source_cleanup_failed=False,
+    ):
+        if category not in WORKER_CATEGORIES:
+            raise ValueError(f"Unknown live worker category: {category!r}")
+        self.category = category
+        self.fixed_message = fixed_message
+        self.returncode = returncode
+        self.history_pending_reason = history_pending_reason
+        self.history_source_read_failed = bool(history_source_read_failed)
+        self.history_audited_disconnect = bool(history_audited_disconnect)
+        self.history_source_cleanup_failed = bool(history_source_cleanup_failed)
+        detail = (
+            fixed_message or f"OpenCode 2.x live history worker failed ({category})."
+        )
+        super().__init__(detail)
+
+
+def _readable(*fds, timeout=0.0):
+    poll = select.poll()
+    for fd in fds:
+        poll.register(fd, select.POLLIN)
+    return {fd for fd, _ in poll.poll(max(0, math.ceil(timeout * 1000)))}
+
+
+def _writable(fd, timeout=0.0):
+    poll = select.poll()
+    poll.register(fd, select.POLLOUT)
+    return bool(poll.poll(max(0, math.ceil(timeout * 1000))))
+
+
+def _exact_wait(child, pidfd, deadline):
+    if pidfd is not None:
+        if not _readable(pidfd, timeout=max(0.0, deadline - time.monotonic())):
+            return False
+        event = os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG)
+        if event is None or event.si_pid != child.pid:
+            return False
+        if event.si_code == os.CLD_EXITED:
+            child.returncode = event.si_status
+        elif event.si_code in (os.CLD_KILLED, os.CLD_DUMPED):
+            child.returncode = -event.si_status
+        else:
+            return False
+        return True
+    remaining = max(0.0, deadline - time.monotonic())
+    try:
+        child.wait(timeout=remaining)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def _validate_endpoint(endpoint):
+    if not isinstance(endpoint, dict):
+        raise LiveWorkerError("binding", fixed_message=opencode_v2_io.ENDPOINT)
+    url, password = endpoint.get("url"), endpoint.get("password")
+    if not isinstance(url, str) or not isinstance(password, str) or not password:
+        raise LiveWorkerError("binding", fixed_message=opencode_v2_io.ENDPOINT)
+    parsed = urlparse(url)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or not parsed.port
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise LiveWorkerError("binding", fixed_message=opencode_v2_io.ENDPOINT)
+    return {"url": url, "password": password}
+
+
+def _validate_directory(directory):
+    if (
+        not isinstance(directory, str)
+        or not directory.startswith("/")
+        or len(directory) > 4096
+        or any(ch in directory for ch in "\0\r\n")
+    ):
+        raise LiveWorkerError("binding")
+    return directory
+
+
+def _audited_disconnect_flags(version):
+    profile = history_reader.snapshot_profile(version)
+    source_read_failed = profile == "2.3" or (
+        history_reader.audited_disconnect(version) is not None
+        and runtime_safeguard.current() is None
+    )
+    audited = source_read_failed and profile in history_reader.SNAPSHOT_24_PLUS
+    return source_read_failed, audited
+
+
+class LiveExportWorker:
+    """Pass-local persistent worker speaking framed JSON over stdin/stdout pipes.
+
+    Runs 1 subprocess per pass (instead of N ``podman exec`` boots), using a
+    persistent HTTP/1.1 keep-alive connection to ``127.0.0.1``. Never auto-restarts
+    a failed/closed child and never replays requests.
+    """
+
+    def __init__(
+        self,
+        endpoint,
+        directory,
+        *,
+        box=None,
+        data=None,
+        connection=None,
+        engine_env=None,
+        command=None,
+        command_env=None,
+        local=False,
+        worker_timeout=DEFAULT_WORKER_TIMEOUT,
+        action_timeout=DEFAULT_ACTION_TIMEOUT,
+        startup_timeout=DEFAULT_STARTUP_TIMEOUT,
+        abort_event=None,
+        version=None,
+    ):
+        self._endpoint = _validate_endpoint(endpoint)
+        self._directory = _validate_directory(directory)
+        if worker_timeout is not None and (
+            type(worker_timeout) not in (int, float)
+            or not math.isfinite(worker_timeout)
+            or not 0 < worker_timeout <= _MAX_WORKER_TIMEOUT
+        ):
+            raise LiveWorkerError("binding")
+        if (
+            type(action_timeout) not in (int, float)
+            or not math.isfinite(action_timeout)
+            or not 0 < action_timeout <= DEFAULT_ACTION_TIMEOUT
+        ):
+            raise LiveWorkerError("binding")
+        if (
+            type(startup_timeout) not in (int, float)
+            or not math.isfinite(startup_timeout)
+            or startup_timeout <= 0
+        ):
+            raise LiveWorkerError("binding")
+
+        self._box = box
+        self._data = data
+        self._connection = connection
+        self._engine_env = engine_env
+        self._explicit_command = list(command) if command is not None else None
+        self._explicit_env = dict(command_env) if command_env is not None else None
+        self._local = bool(local)
+        self._worker_timeout = worker_timeout
+        self._action_timeout = float(action_timeout)
+        self._startup_timeout = float(startup_timeout)
+        self._abort_event = abort_event
+        self._version = (
+            version
+            if version is not None
+            else (data.get("opencode_version") if isinstance(data, dict) else None)
+        )
+
+        self._child = None
+        self._pidfd = None
+        self._buffer = bytearray()
+        self._sequence = 0
+        self._started = False
+        self._closed = False
+        self._failed = False
+        self._expected_fatal_exit = False
+        self._aborted = False
+
+    def _build_command(self):
+        if self._explicit_command is not None:
+            env = (
+                self._explicit_env
+                if self._explicit_env is not None
+                else {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+            )
+            return self._explicit_command, env
+        if self._local:
+            return (
+                [sys.executable, "-I", "-S", "-B", "-c", WORKER_SCRIPT],
+                {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            )
+        if self._box is None or self._data is None or self._connection is None:
+            raise LiveWorkerError("binding")
+        cmd = workspace_service.client_command(
+            self._box,
+            self._data,
+            self._connection,
+            ["python3", "-I", "-S", "-B", "-c", WORKER_SCRIPT],
+            **(
+                {"engine_env": self._engine_env} if self._engine_env is not None else {}
+            ),
+        )
+        return list(cmd), cmd.environment
+
+    def _alive(self):
+        if self._child is None:
+            return False
+        if self._pidfd is not None:
+            return not _readable(self._pidfd)
+        return self._child.poll() is None
+
+    def _check_abort(self):
+        if self._abort_event is not None and self._abort_event.is_set():
+            self._failed = True
+            self._aborted = True
+            raise LiveWorkerError("aborted")
+
+    def _write_all(self, payload, deadline):
+        fd = self._child.stdin.fileno()
+        offset = 0
+        while offset < len(payload):
+            self._check_abort()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._failed = True
+                raise LiveWorkerError("timeout")
+            wait = min(0.05 if self._abort_event is not None else 0.1, remaining)
+            if not _writable(fd, timeout=wait):
+                continue
+            try:
+                written = os.write(fd, payload[offset : offset + 65536])
+            except BlockingIOError:
+                continue
+            except OSError:
+                self._failed = True
+                raise LiveWorkerError("protocol") from None
+            if written <= 0:
+                self._failed = True
+                raise LiveWorkerError("protocol")
+            offset += written
+
+    def _read_exact(self, size, deadline, *, line=False):
+        fd = self._child.stdout.fileno()
+        while True:
+            self._check_abort()
+            if line:
+                end = self._buffer.find(b"\n")
+                if end >= 0:
+                    if end >= size:
+                        self._failed = True
+                        raise LiveWorkerError("protocol")
+                    value = bytes(self._buffer[:end])
+                    del self._buffer[: end + 1]
+                    return value
+                if len(self._buffer) >= size:
+                    self._failed = True
+                    raise LiveWorkerError("protocol")
+            elif len(self._buffer) >= size:
+                value = bytes(self._buffer[:size])
+                del self._buffer[:size]
+                return value
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._failed = True
+                raise LiveWorkerError("timeout")
+            wait = min(0.05 if self._abort_event is not None else 0.1, remaining)
+            if not _readable(fd, timeout=wait):
+                continue
+            try:
+                need = (
+                    size - len(self._buffer)
+                    if not line
+                    else min(4096, size - len(self._buffer))
+                )
+                chunk = os.read(fd, min(65536, max(1, need)))
+            except BlockingIOError:
+                continue
+            except OSError:
+                self._failed = True
+                raise LiveWorkerError("protocol") from None
+            if not chunk:
+                self._failed = True
+                raise LiveWorkerError("protocol")
+            self._buffer.extend(chunk)
+
+    def start(self):
+        if self._closed or self._failed:
+            raise LiveWorkerError("closed")
+        if self._started:
+            return
+        self._started = True
+        cmd, env = self._build_command()
+        deadline = time.monotonic() + self._startup_timeout
+        try:
+            self._child = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                start_new_session=True,
+            )
+            if hasattr(os, "pidfd_open") and hasattr(os, "P_PIDFD"):
+                self._pidfd = os.pidfd_open(self._child.pid)
+            os.set_blocking(self._child.stdin.fileno(), False)
+            os.set_blocking(self._child.stdout.fileno(), False)
+        except Exception:
+            self._failed = True
+            raise LiveWorkerError("startup") from None
+
+        init_payload = (
+            json.dumps(
+                {
+                    "endpoint": self._endpoint,
+                    "directory": self._directory,
+                    "timeout": self._worker_timeout,
+                },
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+        if len(init_payload) > MAX_CONTROL:
+            self._failed = True
+            raise LiveWorkerError("binding")
+        self._write_all(init_payload, min(deadline, time.monotonic() + 5.0))
+        try:
+            greeting = json.loads(
+                self._read_exact(4096, deadline, line=True).decode("utf-8")
+            )
+        except LiveWorkerError:
+            raise
+        except Exception:
+            self._failed = True
+            raise LiveWorkerError("startup") from None
+        if greeting != {"protocol": PROTOCOL}:
+            self._failed = True
+            raise LiveWorkerError("startup")
+
+    def run(self, action, *, session=None, wire=False, timeout=None):
+        """Send one framed action and return a ``CompletedProcess``-compatible result.
+
+        Never restarts a failed/closed worker or replays a request.
+        """
+        if self._closed or self._failed:
+            raise LiveWorkerError("closed")
+        if action not in ("sessions", "export", "export-wire", "activity"):
+            raise LiveWorkerError("binding")
+        if action in ("export", "export-wire"):
+            if (
+                not isinstance(session, str)
+                or _SESSION_ID_RE.fullmatch(session) is None
+            ):
+                raise LiveWorkerError("binding")
+        elif session is not None:
+            raise LiveWorkerError("binding")
+        if type(wire) is not bool:
+            raise LiveWorkerError("binding")
+
+        eff_timeout = self._action_timeout if timeout is None else float(timeout)
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+            raise LiveWorkerError("binding")
+        req_timeout = min(eff_timeout, DEFAULT_ACTION_TIMEOUT)
+
+        if not self._started:
+            self.start()
+
+        # Strict liveness & clean-channel check before every request.
+        if (
+            not self._alive()
+            or self._buffer
+            or _readable(self._child.stdout.fileno(), timeout=0.0)
+        ):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+
+        self._sequence += 1
+        packet = {"id": self._sequence, "action": action, "timeout": req_timeout}
+        if session is not None:
+            packet["session"] = session
+        if action == "export" and wire:
+            packet["wire"] = True
+        payload = (json.dumps(packet, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(payload) > MAX_CONTROL:
+            self._failed = True
+            raise LiveWorkerError("binding")
+
+        deadline = time.monotonic() + eff_timeout
+        self._write_all(payload, min(deadline, time.monotonic() + 5.0))
+        try:
+            header = json.loads(
+                self._read_exact(MAX_CONTROL, deadline, line=True).decode("utf-8")
+            )
+        except LiveWorkerError:
+            raise
+        except Exception:
+            self._failed = True
+            raise LiveWorkerError("protocol") from None
+
+        if (
+            not isinstance(header, dict)
+            or type(header.get("id")) is not int
+            or header["id"] != self._sequence
+        ):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+
+        if "error" in header:
+            reason = header["error"]
+            if (
+                not isinstance(reason, str)
+                or reason not in opencode_v2_io.FIXED_MESSAGES
+                or not set(header) <= {"id", "error", "pending_reason"}
+            ):
+                self._failed = True
+                raise LiveWorkerError("protocol")
+            stderr = opencode_v2_io.MARKER + reason
+            detail = header.get("pending_reason")
+            if (
+                reason == opencode_v2_io.UNSETTLED
+                and detail in opencode_v2_io.UNSETTLED_REASONS
+            ):
+                stderr += "\n" + opencode_v2_io.PENDING_REASON_MARKER + detail
+            if reason not in opencode_v2_io.PENDING_MESSAGES:
+                self._failed = True
+                self._expected_fatal_exit = True
+            return subprocess.CompletedProcess([], 2, "", stderr)
+
+        if "activity_error" in header and action == "activity":
+            if set(header) != {"id", "activity_error"} or not isinstance(
+                header["activity_error"], dict
+            ):
+                self._failed = True
+                raise LiveWorkerError("protocol")
+            return subprocess.CompletedProcess(
+                [], 0, json.dumps({"activity_error": header["activity_error"]}), ""
+            )
+
+        size = header.get("size")
+        if (
+            not set(header) <= {"id", "size", "wire"}
+            or type(size) is not int
+            or not 0 < size <= MAX_PAYLOAD
+        ):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+        body = self._read_exact(size, deadline)
+        want_wire = action == "export-wire" or (action == "export" and wire)
+        if want_wire:
+            result = subprocess.CompletedProcess([], 0, body, "")
+            result.quiet_export_envelope = True
+            return result
+        try:
+            text = body.decode("utf-8")
+        except UnicodeError:
+            self._failed = True
+            raise LiveWorkerError("protocol") from None
+        return subprocess.CompletedProcess([], 0, text, "")
+
+    def _raise_for_completed(self, result):
+        reason = opencode_v2_io.fixed_message(result.stderr)
+        if reason in opencode_v2_io.PENDING_MESSAGES:
+            raise LiveWorkerError(
+                "pending",
+                fixed_message=reason,
+                returncode=result.returncode,
+                history_pending_reason=opencode_v2_io.pending_reason(result.stderr),
+            )
+        if reason == opencode_v2_io.HISTORY_TRANSPORT:
+            read_failed, audited = _audited_disconnect_flags(self._version)
+            raise LiveWorkerError(
+                "transport",
+                fixed_message=reason,
+                returncode=result.returncode,
+                history_source_read_failed=True
+                if self._version is None
+                else read_failed,
+                history_audited_disconnect=audited,
+            )
+        if reason == opencode_v2_io.NOT_READY:
+            raise LiveWorkerError(
+                "timeout",
+                fixed_message=reason,
+                returncode=result.returncode,
+                history_source_read_failed=True,
+            )
+        raise LiveWorkerError(
+            "contract" if reason is not None else "protocol",
+            fixed_message=reason,
+            returncode=result.returncode,
+        )
+
+    def sessions(self, *, timeout=None):
+        result = self.run("sessions", timeout=timeout)
+        if result.returncode != 0:
+            self._raise_for_completed(result)
+        data = json.loads(result.stdout)
+        if not isinstance(data, list):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+        return data
+
+    def export(self, session_id, *, wire=False, timeout=None):
+        result = self.run("export", session=session_id, wire=wire, timeout=timeout)
+        if result.returncode != 0:
+            self._raise_for_completed(result)
+        if wire:
+            return result.stdout
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+        return data
+
+    def activity(self, *, timeout=None):
+        result = self.run("activity", timeout=timeout)
+        if result.returncode != 0:
+            self._raise_for_completed(result)
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+        return data
+
+    def close(self):
+        """Close stdin, enforce strict stdout EOF + pidfd reap + ESRCH."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._child is None:
+            return
+        p = self._child
+        pidfd = self._pidfd
+        self._child = None
+        self._pidfd = None
+        clean = False
+        try:
+            alive_before = (
+                (not _readable(pidfd)) if pidfd is not None else (p.poll() is None)
+            )
+            pre_dirty = bool(self._buffer) or (
+                not self._expected_fatal_exit
+                and _readable(p.stdout.fileno(), timeout=0.0)
+            )
+            with contextlib.suppress(OSError):
+                p.stdin.close()
+            if self._aborted:
+                drain_deadline = time.monotonic() + _EOF_GRACE
+                stdout_fd = p.stdout.fileno()
+                while True:
+                    left = drain_deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    fds = (stdout_fd, pidfd) if pidfd is not None else (stdout_fd,)
+                    ready = _readable(*fds, timeout=min(0.05, left))
+                    if stdout_fd in ready:
+                        with contextlib.suppress(BlockingIOError, OSError):
+                            chunk = os.read(stdout_fd, 65536)
+                            if not chunk and (pidfd is None or pidfd in ready):
+                                break
+                    if pidfd is not None and pidfd in ready:
+                        break
+                    if pidfd is None and p.poll() is not None:
+                        break
+                reaped = _exact_wait(
+                    p, pidfd, max(drain_deadline, time.monotonic() + 0.1)
+                )
+            else:
+                reaped = _exact_wait(p, pidfd, time.monotonic() + _EOF_GRACE)
+            if not reaped:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(p.pid, signal.SIGKILL)
+                if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                _exact_wait(p, pidfd, time.monotonic() + _KILL_GRACE)
+                clean = False
+            else:
+                if self._expected_fatal_exit:
+                    ok_status = p.returncode in (0, 2)
+                elif self._aborted:
+                    ok_status = p.returncode == 0
+                else:
+                    ok_status = alive_before and p.returncode == 0
+                if self._aborted:
+                    # Drain any remaining buffered bytes after exit before checking ESRCH.
+                    with contextlib.suppress(BlockingIOError, OSError):
+                        while os.read(p.stdout.fileno(), 65536):
+                            pass
+                    eof_ok = True
+                else:
+                    eof_ok = (
+                        not pre_dirty
+                        and not self._buffer
+                        and bool(_readable(p.stdout.fileno(), timeout=0.0))
+                        and os.read(p.stdout.fileno(), 1) == b""
+                    )
+                if ok_status and eof_ok:
+                    try:
+                        os.killpg(p.pid, 0)
+                    except ProcessLookupError:
+                        clean = True
+                    else:
+                        clean = False
+        except OSError:
+            clean = False
+        finally:
+            with contextlib.suppress(OSError):
+                p.stdin.close()
+            with contextlib.suppress(OSError):
+                p.stdout.close()
+            if pidfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(pidfd)
+        if not clean:
+            raise LiveWorkerError("cleanup", history_source_cleanup_failed=True)
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self.close()
+        except LiveWorkerError as cleanup:
+            if exc is None:
+                raise
+            exc.history_source_cleanup_failed = True
+        return False
+
+
+def busy_session_trees(sessions, active, jobs):
+    """Return every session ID in the connected component of any active/job session."""
+    adjacency = {}
+    for item in sessions or ():
+        if not isinstance(item, dict):
+            continue
+        sid = item.get("id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        adjacency.setdefault(sid, set())
+        parent = item.get("parentID")
+        if isinstance(parent, str) and parent:
+            adjacency.setdefault(parent, set()).add(sid)
+            adjacency[sid].add(parent)
+
+    seeds = set()
+    if isinstance(active, dict):
+        for sid in active:
+            if isinstance(sid, str) and sid:
+                seeds.add(sid)
+    if isinstance(jobs, list):
+        for job in jobs:
+            if not isinstance(job, dict):
+                continue
+            for key in ("sessionID", "childSessionID", "child_session_id"):
+                val = job.get(key)
+                if isinstance(val, str) and val:
+                    seeds.add(val)
+
+    visited = set(seeds)
+    stack = list(seeds)
+    while stack:
+        node = stack.pop()
+        for neighbor in adjacency.get(node, ()):
+            if neighbor not in visited:
+                visited.add(neighbor)
+                stack.append(neighbor)
+    return frozenset(visited)
+
+
+@contextlib.contextmanager
+def try_host_archive_lock(state_root):
+    """Non-blocking exclusive lock on ``<state_root>/.host-archive.lock``.
+
+    Yields ``True`` if acquired, or ``False`` immediately if held by another
+    sync/process. Never follows symlinks or blocks.
+    """
+    root = Path(state_root)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = root / _LOCK_NAME
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError("Unsafe host archive lock file.")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        current = os.stat(lock_path, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _check_service_dir(root, deadline):
+    """Exact parity with ``history_reader._check_24_host_service`` for an explicit root."""
+    category = "host-service-state"
+    with history_reader._native_directory(root, deadline, category) as fd:
+        identity = (
+            None
+            if fd is None
+            else history_reader._native_directory_identity(os.fstat(fd), category)
+        )
+        if fd is not None:
+            with os.scandir(fd) as entries:
+                for count, entry in enumerate(entries, 1):
+                    if time.monotonic() >= deadline:
+                        raise history_reader.Refusal("deadline")
+                    if count > history_reader.MAX_SERVICE_ENTRIES or re.fullmatch(
+                        r"service(?:-[A-Za-z0-9._-]+)?\.json", entry.name
+                    ):
+                        raise history_reader.Refusal(category)
+    with history_reader._native_directory(root, deadline, category) as fd:
+        current = (
+            None
+            if fd is None
+            else history_reader._native_directory_identity(os.fstat(fd), category)
+        )
+        if current != identity:
+            raise history_reader.Refusal(category)
+
+
+def _check_host_service(host_env, deadline):
+    env_state = host_env.get("XDG_STATE_HOME") if isinstance(host_env, dict) else None
+    os_state = os.environ.get("XDG_STATE_HOME")
+    if env_state is None or env_state == os_state:
+        history_reader._check_24_host_service(deadline)
+        return
+    _check_service_dir(Path(env_state) / "opencode", deadline)
+
+
+def _archive_digest_and_size(box, archived):
+    """Compute exact canonical SHA-256 matching ``oc_box._write_history_archive``."""
+    chunker = getattr(box, "_json_byte_chunks", None)
+    digest = hashlib.sha256()
+    size = 0
+    if callable(chunker):
+        for chunk in chunker(archived):
+            digest.update(chunk)
+            size += len(chunk)
+    else:
+        raw = (json.dumps(archived, indent=2) + "\n").encode("utf-8")
+        digest.update(raw)
+        size = len(raw)
+    return digest.hexdigest(), size
+
+
+class LiveBackgroundSync:
+    """Paced on-the-fly background sync daemon owned by an active V2 Owner.
+
+    Runs in daemon thread ``oc-box-live-sync``, emits ZERO stdout/stderr
+    (debug ``lifecycle_output.record`` only), and holds 1 ``LiveExportWorker``.
+    """
+
+    def __init__(
+        self,
+        box,
+        path,
+        data,
+        connection,
+        *,
+        stop_token=None,
+        poll_interval=15.0,
+        cooldown_polls=2,
+        max_sessions_per_cycle=2,
+        executable=None,
+        host_env=None,
+        state_root=None,
+        engine_env=None,
+        worker_factory=None,
+        write_timeout=12.0,
+        expected_version=None,
+    ):
+        self._box = box
+        self._path = Path(path)
+        self._data = dict(data)
+        self._connection = dict(connection)
+        self._stop_token = stop_token
+        self._poll_interval = max(0.01, float(poll_interval))
+        self._cooldown_polls = max(1, int(cooldown_polls))
+        self._max_sessions_per_cycle = max(1, int(max_sessions_per_cycle))
+        self._executable = executable
+        self._host_env = dict(host_env) if host_env is not None else None
+        self._state_root = self._resolve_state_root(state_root)
+        self._engine_env = dict(engine_env) if engine_env is not None else None
+        self._worker_factory = worker_factory
+        self._write_timeout = max(1.0, float(write_timeout))
+        self._expected_version = (
+            expected_version
+            if expected_version is not None
+            else self._data.get("opencode_version")
+        )
+
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = None
+        self._worker = None
+        self._started = False
+        self._stopped = False
+
+        self._seen = {}  # sid -> (updated_ts, consecutive_count)
+        self._clean_watermarks = {}  # sid -> (updated_ts, digest)
+        self._synced_count = 0
+        self._skipped_busy = 0
+        self._deferred_host_service = 0
+        self._errors = 0
+        self._worker_cleanup_clean = True
+
+    def _resolve_state_root(self, state_root):
+        if state_root is not None:
+            return Path(state_root)
+        if self._path.parent.parent.name == "workspaces":
+            return self._path.parents[2]
+        getter = getattr(self._box, "state_root", None)
+        if callable(getter):
+            return Path(getter())
+        return self._path.parent
+
+    def _record_debug(self, *, outcome="success", reason=None, metrics=None):
+        with contextlib.suppress(Exception):
+            lifecycle_output.record(
+                "history.pass",
+                level="debug",
+                stage="private-endpoint",
+                reason=reason,
+                outcome=outcome,
+                metrics=metrics,
+            )
+
+    def _stop_unchanged(self):
+        if self._stop_token is None:
+            return True
+        try:
+            return bool(workspace_control.unchanged(self._path, self._stop_token))
+        except workspace_control.ControlError:
+            return False
+        except Exception:
+            return False
+
+    def _ensure_worker(self):
+        if self._worker is not None:
+            return self._worker
+        if callable(self._worker_factory):
+            worker = self._worker_factory(self._stop_event)
+        else:
+            worker = LiveExportWorker(
+                {key: self._connection[key] for key in ("url", "password")},
+                self._box.container_project(self._data),
+                box=self._box,
+                data=self._data,
+                connection=self._connection,
+                engine_env=self._engine_env,
+                worker_timeout=None,
+                action_timeout=min(30.0, DEFAULT_ACTION_TIMEOUT),
+                abort_event=self._stop_event,
+                version=self._data.get("opencode_version"),
+            )
+        worker.start()
+        self._worker = worker
+        return worker
+
+    def _close_worker(self):
+        worker = self._worker
+        self._worker = None
+        if worker is None:
+            return True
+        try:
+            worker.close()
+            return True
+        except Exception:
+            with self._lock:
+                self._worker_cleanup_clean = False
+                self._errors += 1
+            return False
+
+    def _resolve_host_target(self):
+        executable = (
+            self._executable
+            if self._executable is not None
+            else self._box.host_command(self._data)[0]
+        )
+        host_env = (
+            self._host_env
+            if self._host_env is not None
+            else self._box.private_host_env(self._path, self._data)
+        )
+        cwd = self._path.parent / "controller"
+        cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return executable, host_env, cwd
+
+    def _poll_activity(self, worker):
+        reply = worker.activity(timeout=10.0)
+        if "activity_error" in reply:
+            raise LiveWorkerError("transport")
+        active_env = reply.get("active")
+        jobs_env = reply.get("jobs")
+        if (
+            not isinstance(active_env, dict)
+            or not isinstance(active_env.get("data"), dict)
+            or not isinstance(jobs_env, dict)
+            or not isinstance(jobs_env.get("data"), list)
+        ):
+            raise LiveWorkerError("protocol")
+        return active_env["data"], jobs_env["data"]
+
+    def _cycle(self):
+        if self._stop_event.is_set() or not self._stop_unchanged():
+            self._stop_event.set()
+            return
+
+        worker = self._ensure_worker()
+        active, jobs = self._poll_activity(worker)
+        if active:
+            with self._lock:
+                self._skipped_busy += 1
+            self._record_debug(
+                outcome="success",
+                reason="holder-active",
+                metrics={"foreground": min(len(active), 9999)},
+            )
+            return
+
+        sessions = worker.sessions(timeout=15.0)
+        excluded = busy_session_trees(sessions, active, jobs)
+        present = set()
+        candidates = []
+
+        state = self._box.session_state(self._path)
+        synced_map = state.get("synced", {}) if isinstance(state, dict) else {}
+
+        for item in sessions:
+            if not isinstance(item, dict):
+                continue
+            sid = item.get("id")
+            if not self._box.valid_session_id(sid):
+                continue
+            present.add(sid)
+            updated = item.get("time", {}).get("updated")
+            if sid in excluded or type(updated) not in (int, float):
+                self._seen.pop(sid, None)
+                continue
+            prev = self._seen.get(sid)
+            if prev is not None and prev[0] == updated:
+                count = prev[1] + 1
+            else:
+                count = 1
+            self._seen[sid] = (updated, count)
+            if count < self._cooldown_polls:
+                continue
+            current_digest = synced_map.get(sid)
+            if current_digest is not None and self._clean_watermarks.get(sid) == (
+                updated,
+                current_digest,
+            ):
+                continue
+            candidates.append((updated, sid))
+
+        for stale in list(self._seen):
+            if stale not in present:
+                self._seen.pop(stale, None)
+                self._clean_watermarks.pop(stale, None)
+
+        if not candidates:
+            return
+
+        candidates.sort(key=lambda pair: (-pair[0], pair[1]))
+        archives = self._path.parent / "history"
+        archives.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        for updated, sid in candidates[: self._max_sessions_per_cycle]:
+            if self._stop_event.is_set() or not self._stop_unchanged():
+                self._stop_event.set()
+                return
+
+            active_now, jobs_now = self._poll_activity(worker)
+            if active_now or sid in busy_session_trees(sessions, active_now, jobs_now):
+                with self._lock:
+                    self._skipped_busy += 1
+                self._seen.pop(sid, None)
+                return
+
+            try:
+                exported = worker.export(sid, timeout=30.0)
+            except LiveWorkerError as exc:
+                if exc.category == "pending":
+                    self._seen.pop(sid, None)
+                    continue
+                raise
+
+            self._box.validate_session_export(exported, sid)
+            if opencode_compat.directory(exported) != self._box.container_project(
+                self._data
+            ):
+                continue
+
+            archived = self._box.archive_session(
+                exported, self._data, copy_payload=False
+            )
+            del exported
+            archive_id = archived["info"]["id"]
+            target = archives / (archive_id + ".json")
+
+            digest, size = _archive_digest_and_size(self._box, archived)
+            state_now = self._box.session_state(self._path)
+            checkpoint = state_now.get("synced", {}).get(sid)
+            matcher = getattr(self._box, "_archive_matches_checkpoint", None)
+            file_matches = (
+                bool(matcher(target, digest, size))
+                if callable(matcher)
+                else target.is_file()
+            )
+            if checkpoint == digest and file_matches:
+                self._clean_watermarks[sid] = (updated, digest)
+                continue
+
+            if self._stop_event.is_set() or not self._stop_unchanged():
+                self._stop_event.set()
+                return
+
+            with try_host_archive_lock(self._state_root) as locked:
+                if not locked:
+                    with self._lock:
+                        self._skipped_busy += 1
+                    self._record_debug(outcome="success", reason="holder-active")
+                    return
+
+                executable, host_env, cwd = self._resolve_host_target()
+                try:
+                    _check_host_service(host_env, time.monotonic() + 1.0)
+                except history_reader.Refusal:
+                    with self._lock:
+                        self._deferred_host_service += 1
+                    self._record_debug(outcome="success", reason="host-service-state")
+                    return
+
+                self._box._require_resolved_history_write(self._path, self._data)
+                if not self._stop_unchanged():
+                    self._stop_event.set()
+                    return
+                if self._stop_event.is_set():
+                    return
+
+                # Once past this point, allow this single host write to drain
+                # cooperatively unless external stop intent changes.
+                latest_state = self._box.session_state(self._path)
+                latest_checkpoint = latest_state.get("synced", {}).get(sid)
+                file_matches_now = (
+                    bool(matcher(target, digest, size))
+                    if callable(matcher)
+                    else target.is_file()
+                )
+                if latest_checkpoint == digest and file_matches_now:
+                    self._clean_watermarks[sid] = (updated, digest)
+                    continue
+                replace = sid in latest_state.get("host_sessions", {})
+
+                written_digest = self._box._write_history_archive(
+                    target, archived, latest_checkpoint
+                )
+                payload_bytes = json.dumps(archived, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+
+                @contextlib.contextmanager
+                def write_gate():
+                    if not self._stop_unchanged():
+                        raise host_archive_service.DirectArchiveError("admission")
+                    yield
+
+                readback = host_archive_service.archive_session_direct(
+                    executable,
+                    host_env,
+                    cwd,
+                    archive_id,
+                    payload_bytes,
+                    replace=replace,
+                    expected_version=self._expected_version,
+                    gate=write_gate,
+                    deadline=time.monotonic() + self._write_timeout,
+                )
+                self._box._verify_host_projection(self._path, archived, readback)
+
+                latest_state.setdefault("sessions", [])
+                if sid not in latest_state["sessions"]:
+                    latest_state["sessions"].append(sid)
+                latest_state.setdefault("synced", {})[sid] = written_digest
+                latest_state.setdefault("host_sessions", {})[sid] = archive_id
+                self._box.atomic_json(self._box.session_file(self._path), latest_state)
+
+                self._clean_watermarks[sid] = (updated, written_digest)
+                with self._lock:
+                    self._synced_count += 1
+                self._record_debug(
+                    outcome="success",
+                    metrics={"updated": 1, "sessions": min(len(sessions), 9999)},
+                )
+
+    def _run(self):
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    self._cycle()
+                except LiveWorkerError as exc:
+                    if exc.category == "aborted" or self._stop_event.is_set():
+                        break
+                    with self._lock:
+                        self._errors += 1
+                    self._record_debug(
+                        outcome="failure",
+                        reason="transport"
+                        if exc.category == "transport"
+                        else "sync-failed",
+                    )
+                    self._close_worker()
+                except Exception:
+                    if self._stop_event.is_set():
+                        break
+                    with self._lock:
+                        self._errors += 1
+                    self._record_debug(outcome="failure", reason="sync-failed")
+                    if self._worker is not None and not self._worker._alive():
+                        self._close_worker()
+                if self._stop_event.wait(self._poll_interval):
+                    break
+        finally:
+            self._close_worker()
+
+    def start(self):
+        with self._lock:
+            if self._started:
+                return self
+            self._started = True
+            self._thread = threading.Thread(
+                target=self._run, name="oc-box-live-sync", daemon=True
+            )
+            contextvars.Context().run(self._thread.start)
+        return self
+
+    def metrics(self):
+        with self._lock:
+            alive = self._thread.is_alive() if self._thread is not None else False
+            return {
+                "synced_count": self._synced_count,
+                "skipped_busy": self._skipped_busy,
+                "deferred_host_service": self._deferred_host_service,
+                "errors": self._errors,
+                "clean_stop": (not alive) and self._worker_cleanup_clean,
+            }
+
+    def stop(self, timeout=15.0):
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, float(timeout)))
+        with self._lock:
+            self._stopped = True
+            alive = thread.is_alive() if thread is not None else False
+            clean_stop = (not alive) and self._worker_cleanup_clean
+            return {
+                "synced_count": self._synced_count,
+                "skipped_busy": self._skipped_busy,
+                "deferred_host_service": self._deferred_host_service,
+                "errors": self._errors,
+                "clean_stop": clean_stop,
+            }
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop()
+        return False
+
+
+def probe_activity_worker(
+    box,
+    data,
+    connection,
+    *,
+    timeout=30,
+    interval=0.2,
+    engine_env=None,
+    worker_factory=None,
+):
+    """Run ``wait_history``'s 2 quiet pairs via 1 lightweight loopback worker.
+
+    Preserves the exact validation, timeout diagnostics, recovery-hint, and
+    compatibility-category contract of ``workspace_service.wait_history``
+    without cold native CLI boots.
+    """
+    phase = "foreground-query"
+    observation = "unavailable"
+    kind_observation = "unavailable"
+    last_counts = {}
+    profile = history_reader.snapshot_profile(data.get("opencode_version"))
+    kinds = history_reader.SNAPSHOT_JOB_KINDS.get(profile, frozenset(("shell",)))
+    recognized_kinds = ("shell", "subagent", "image")
+    if profile in history_reader.SNAPSHOT_24_PLUS:
+        recognized_kinds += ("video", "codemode")
+    insufficient = (
+        "insufficient-job-observations"
+        if "subagent" in kinds
+        else "insufficient-shell-observations"
+    )
+    job_pairs = 0
+    foreground_pairs = 0
+    foreground_observed = False
+    compatibility_reason = None
+    recovery_reason = insufficient
+    complete_pairs = 0
+    last_complete = None
+    last_query = "unavailable"
+    last_query_budget = None
+    last_query_outcome = "unavailable"
+    queries = {
+        name: {"count": 0, "total": 0.0, "max": 0.0}
+        for name in ("foreground-query", "background-query")
+    }
+
+    def timing_diagnostic():
+        def count(value):
+            return str(value) if value < 10000 else "9999+"
+
+        def duration(value):
+            if value is None:
+                return "unavailable"
+            return f"{max(0, value):.3f}s" if value < 10000 else "9999+s"
+
+        summary = "; ".join(
+            f"{name}-queries={count(query['count'])}, "
+            f"total={duration(query['total'])}, max={duration(query['max'])}"
+            for name in ("foreground", "background")
+            for query in (queries[name + "-query"],)
+        )
+        age = None if last_complete is None else time.monotonic() - last_complete
+        metrics = {
+            "complete_pairs": min(complete_pairs, 9999),
+            **last_counts,
+        }
+        for name in ("foreground", "background"):
+            query = queries[name + "-query"]
+            metrics[name + "_queries"] = min(query["count"], 9999)
+            for aggregate in ("total", "max"):
+                metrics[name + "_" + aggregate + "_ms"] = int(
+                    max(0, min(query[aggregate], 9999)) * 1000
+                )
+        for name, value in (
+            ("remaining_ms", last_query_budget),
+            ("last_complete_age_ms", age),
+        ):
+            if value is not None:
+                metrics[name] = int(max(0, min(value, 9999)) * 1000)
+        lifecycle_output.record(
+            "history.wait",
+            level="debug",
+            stage=phase,
+            reason="timeout",
+            outcome="failure",
+            metrics=metrics,
+        )
+        return (
+            f"History wait timing: complete-pairs={count(complete_pairs)}; {summary}; "
+            f"last-query={last_query}, remaining-at-start={duration(last_query_budget)}, "
+            f"outcome={last_query_outcome}; last-complete-age={duration(age)}."
+        )
+
+    def record_query(query_name, elapsed, outcome):
+        nonlocal last_query, last_query_outcome
+        elapsed = max(0.0, float(elapsed))
+        last_query = query_name
+        query = queries[query_name]
+        query["count"] += 1
+        query["total"] += elapsed
+        query["max"] = max(query["max"], elapsed)
+        last_query_outcome = outcome
+
+    def fail(category):
+        if category == "activity-timeout":
+            diagnostic = (
+                f"History wait timeout: phase={phase}; "
+                f"last complete job kinds: {kind_observation}; "
+                f"last complete observation: {observation}."
+            )
+            timing = timing_diagnostic()
+            lifecycle_output.fixed_detail("debug", diagnostic)
+            lifecycle_output.fixed_detail("debug", timing)
+            error = box.HistoryWaitTimeout(
+                diagnostic,
+                recovery_eligible=job_pairs >= 2 or foreground_pairs >= 2,
+                recovery_reason=recovery_reason,
+                timing_diagnostic=timing,
+                interrupted_foreground=foreground_observed,
+            )
+            if compatibility_reason is not None:
+                error.history_compatibility_category = compatibility_reason
+            raise error from None
+        error = box.BoxError(f"OpenCode 2.x history wait failed ({category}).")
+        error.interrupted_foreground = foreground_observed
+        error.history_retryable = (
+            category == "activity-api-failed" and compatibility_reason is None
+        )
+        if category in ("invalid-active-response", "invalid-jobs-response"):
+            error.history_compatibility_category = category
+        elif compatibility_reason is not None:
+            error.history_compatibility_category = compatibility_reason
+        lifecycle_output.record(
+            "history.wait",
+            level="debug",
+            stage=phase,
+            reason=(
+                "schema"
+                if getattr(error, "history_compatibility_category", None) is not None
+                else "transport"
+                if category == "activity-api-failed"
+                else "refused"
+            ),
+            outcome="failure",
+        )
+        raise error from None
+
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout < 0
+        or isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or not math.isfinite(interval)
+        or interval <= 0
+    ):
+        fail("invalid-wait-options")
+
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            fail("activity-timeout")
+        return budget
+
+    def active_items(response):
+        value = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(value, dict) or any(
+            not box.valid_session_id(ident)
+            or not isinstance(state, dict)
+            or state.get("type") != "running"
+            for ident, state in value.items()
+        ):
+            return None
+        return value
+
+    def job_items(response):
+        value = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(value, list) or any(
+            not isinstance(job, dict)
+            or not isinstance(job.get("id"), str)
+            or not job["id"]
+            or not box.valid_session_id(job.get("sessionID"))
+            or job.get("kind") not in recognized_kinds
+            or job.get("status") not in ("running", "completed", "error", "cancelled")
+            for job in value
+        ):
+            return None
+        return value
+
+    def validate_active(response):
+        nonlocal foreground_observed, foreground_pairs, job_pairs, recovery_reason
+        value = active_items(response)
+        if value is not None:
+            foreground_observed = bool(value)
+        if value is None or not value:
+            foreground_pairs = 0
+        if value is None or bool(value):
+            job_pairs = 0
+            recovery_reason = (
+                "invalid-active-response" if value is None else "foreground-active"
+            )
+        remaining()
+        return value
+
+    def validate_jobs(response):
+        nonlocal foreground_pairs, job_pairs, recovery_reason
+        value = job_items(response)
+        if value is None or any(job["kind"] not in kinds for job in value):
+            foreground_pairs = 0
+        if value is None or not value or any(job["kind"] not in kinds for job in value):
+            job_pairs = 0
+            if value is None:
+                recovery_reason = "invalid-jobs-response"
+            else:
+                recovery_reason = "jobs-empty" if not value else "non-shell-jobs"
+        remaining()
+        return value
+
+    worker = None
+    if callable(worker_factory):
+        worker = worker_factory()
+    else:
+        worker = LiveExportWorker(
+            {key: connection[key] for key in ("url", "password")},
+            box.container_project(data),
+            box=box,
+            data=data,
+            connection=connection,
+            engine_env=engine_env,
+            worker_timeout=min(max(timeout + 15.0, 30.0), DEFAULT_WORKER_TIMEOUT),
+            action_timeout=min(max(timeout, 1.0), 60.0),
+            startup_timeout=min(max(timeout, 1.0), 45.0),
+            version=data.get("opencode_version"),
+        )
+
+    caught = None
+    try:
+        budget = remaining()
+        phase = "foreground-query"
+        last_query, last_query_budget = phase, budget
+        started_start = time.monotonic()
+        try:
+            worker.start()
+        except (
+            LiveWorkerError,
+            OSError,
+            ValueError,
+            subprocess.SubprocessError,
+        ) as err:
+            timed_out = getattr(err, "category", None) == "timeout"
+            record_query(
+                "foreground-query",
+                time.monotonic() - started_start,
+                "subprocess-timeout" if timed_out else "failed",
+            )
+            if not timed_out:
+                job_pairs = 0
+                foreground_pairs = 0
+                recovery_reason = "activity-api-failed"
+            remaining()
+            fail("activity-api-failed")
+
+        quiet = 0
+        while True:
+            budget = remaining()
+            phase = "foreground-query"
+            last_query, last_query_budget = phase, budget
+            started = time.monotonic()
+            try:
+                reply = worker.activity(timeout=min(60.0, budget))
+            except (
+                LiveWorkerError,
+                OSError,
+                ValueError,
+                subprocess.SubprocessError,
+            ) as err:
+                timed_out = getattr(err, "category", None) == "timeout"
+                record_query(
+                    "foreground-query",
+                    time.monotonic() - started,
+                    "subprocess-timeout" if timed_out else "failed",
+                )
+                if not timed_out:
+                    job_pairs = 0
+                    foreground_pairs = 0
+                    recovery_reason = "activity-api-failed"
+                remaining()
+                fail("activity-api-failed")
+
+            if "activity_error" in reply:
+                err_info = reply["activity_error"]
+                err_phase = err_info.get("phase")
+                err_kind = err_info.get("kind")
+                timed_out = err_kind == "timeout"
+                if err_phase == "background":
+                    record_query(
+                        "foreground-query",
+                        err_info.get("foreground_s", 0.0),
+                        "returned",
+                    )
+                    active = validate_active(err_info.get("active"))
+                    if active is None:
+                        fail("invalid-active-response")
+                    phase = "background-query"
+                    last_query_budget = remaining()
+                    record_query(
+                        "background-query",
+                        err_info.get("elapsed_s", 0.0),
+                        "subprocess-timeout" if timed_out else "failed",
+                    )
+                    if err_kind == "json":
+                        compatibility_reason = "invalid-jobs-response"
+                else:
+                    record_query(
+                        "foreground-query",
+                        err_info.get("elapsed_s", 0.0),
+                        "subprocess-timeout" if timed_out else "failed",
+                    )
+                    if err_kind == "json":
+                        compatibility_reason = "invalid-active-response"
+                if not timed_out:
+                    job_pairs = 0
+                    foreground_pairs = 0
+                    recovery_reason = "activity-api-failed"
+                remaining()
+                fail("activity-api-failed")
+
+            record_query("foreground-query", reply.get("foreground_s", 0.0), "returned")
+            active = validate_active(reply.get("active"))
+            if active is None:
+                fail("invalid-active-response")
+
+            phase = "background-query"
+            last_query_budget = remaining()
+            record_query("background-query", reply.get("background_s", 0.0), "returned")
+            jobs = validate_jobs(reply.get("jobs"))
+            if jobs is None:
+                fail("invalid-jobs-response")
+
+            counts = {"foreground": len(active)}
+            for status in ("running", "completed", "error", "cancelled"):
+                counts["jobs-" + status] = sum(job["status"] == status for job in jobs)
+            observation = ", ".join(
+                f"{name}={value if value < 10000 else '9999+'}"
+                for name, value in counts.items()
+            )
+            kind_counts = {
+                kind: sum(job["kind"] == kind for job in jobs)
+                for kind in recognized_kinds
+            }
+            kind_observation = ", ".join(
+                f"{kind}={count if count < 10000 else '9999+'}"
+                for kind, count in kind_counts.items()
+            )
+            last_counts = {
+                name.replace("-", "_"): min(count, 9999)
+                for name, count in (counts | kind_counts).items()
+            }
+            complete_pairs += 1
+            last_complete = time.monotonic()
+            job_pairs = (
+                job_pairs + 1
+                if not active and jobs and all(job["kind"] in kinds for job in jobs)
+                else 0
+            )
+            foreground_pairs = (
+                foreground_pairs + 1
+                if profile in history_reader.SUBAGENT_SNAPSHOT_PROFILES
+                and active
+                and all(job["kind"] in kinds for job in jobs)
+                else 0
+            )
+            if job_pairs:
+                recovery_reason = insufficient
+            quiet = quiet + 1 if not active and not jobs else 0
+            if quiet == 2:
+                return
+            phase = "poll-delay"
+            time.sleep(min(interval, remaining()))
+    except BaseException as exc:
+        caught = exc
+        raise
+    finally:
+        try:
+            worker.close()
+        except LiveWorkerError:
+            if caught is not None:
+                caught.history_source_cleanup_failed = True
+            else:
+                cleanup_err = box.BoxError("OpenCode 2.x history wait cleanup failed.")
+                cleanup_err.history_source_cleanup_failed = True
+                raise cleanup_err from None
