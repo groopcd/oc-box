@@ -662,21 +662,28 @@ class SiblingProviderCases(unittest.TestCase):
                     )
                     # A forked child that does NOT own cli's socket must be refused.
                     r_fd, w_fd = os.pipe2(os.O_CLOEXEC)
+                    ready_r, ready_w = os.pipe2(os.O_CLOEXEC)
                     other = os.fork()
                     if other == 0:
                         os.close(w_fd)
+                        os.close(ready_r)
                         cli.close()
                         srv.close()
                         peer.close()
+                        os.write(ready_w, b"1")
+                        os.close(ready_w)
                         os.read(r_fd, 1)
                         os._exit(0)
                     os.close(r_fd)
+                    os.close(ready_w)
                     try:
+                        self.assertEqual(os.read(ready_r, 1), b"1")
                         with self.assertRaises(receipts.ProviderEvidenceRefused):
                             bootstrap.verify_native_tcp_peer(
                                 other, addr[1], listen_port
                             )
                     finally:
+                        os.close(ready_r)
                         os.write(w_fd, b"x")
                         os.close(w_fd)
                         os.waitpid(other, 0)

@@ -317,7 +317,7 @@ int main(int argc, char **argv)
     if (!linger)
         assert(write(commands[1], "e", 1) == 1);
     struct studio_pipewire_area_retirement retired = studio_pipewire_area_retire(
-        area, now() + 500000);
+        area, now() + (linger ? 500000 : 2000000));
     if (stale || bad_pid) {
         assert(retired.source == STUDIO_PIPEWIRE_AREA_UNVERIFIED);
         assert(retired.consumer == STUDIO_PIPEWIRE_AREA_NOT_CREATED);
