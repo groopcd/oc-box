@@ -91,7 +91,15 @@ _OPERATOR_SLOT = "studio-operator-fd-v1"
 _APPROVAL_SLOT = "--internal-studio-conversion-approval-fds"
 _APPROVAL_CASE = "conversion-approve"
 _APPROVAL_CERTIFICATE = struct.Struct("!4s32s16sQIIII32sI" + "QQ" * 5)
+_APPROVAL_HANDOFF_FLAG = "--studio-conversion-approval-fd"
+_APPROVAL_HANDOFF_MAGIC = b"SCA2"
+_APPROVAL_HANDOFF_FRAME = struct.Struct("!4s32s16s20s20s32s")
+_APPROVAL_HANDOFF_SEALS = (
+    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+)
+_SO_PASSPIDFD = getattr(socket, "SO_PASSPIDFD", 76)  # Linux amd64 UAPI.
 _SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux amd64 UAPI.
+_SCM_PIDFD = getattr(socket, "SCM_PIDFD", 4)  # Linux amd64 UAPI.
 _EXERCISE_XORG_BROKER = "_installed_studio_fixture.xorg_click_broker"
 _EXERCISE_OPERATOR = "_installed_studio_fixture.operator_coordination"
 _STOCK_HOMES = Path("/var/lib/oc-box-studio-fixture")
@@ -3309,7 +3317,10 @@ def main(argv=None):
         if not all(browser_review):
             parser.error("missing reviewed browser plan and Xorg object")
         return _guest_deployment_entry(argv, args=args)
-    if any(pin is not None for pin in (*guest_pins, *browser_review)):
+    if any(
+        pin is not None
+        for pin in (*guest_pins, *browser_review, args.studio_conversion_approval_fd)
+    ):
         parser.error("guest pins require the ordered guest entry")
     return _main_batch(args, argv)
 
@@ -3347,6 +3358,10 @@ def _batch_parser():
     parser.add_argument("--expect-studio-browser-plan-sha256")
     parser.add_argument("--studio-xorg-object", type=Path)
     parser.add_argument(
+        _APPROVAL_HANDOFF_FLAG,
+        dest="studio_conversion_approval_fd",
+    )
+    parser.add_argument(
         "--ordered-disposable-guest",
         action="store_true",
         help="run the workspace-only v2 batch as the original guest's privileged supervisor",
@@ -3370,36 +3385,301 @@ def _batch_parser():
     return parser
 
 
+def _handoff_argv_binding(argv):
+    return hashlib.sha256(
+        b"oc-box/studio-conversion-authority-v2/handoff\0"
+        + b"\0".join(os.fsencode(word) for word in argv)
+    ).digest()
+
+
+def _handoff_strict_json(raw):
+    def pairs(items):
+        data = {}
+        for key, value in items:
+            require(key not in data)
+            data[key] = value
+        return data
+
+    def bad_constant(_value):
+        raise Refused()
+
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=pairs,
+        parse_constant=bad_constant,
+    )
+
+
+def _handoff_mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as stream:
+        raw = stream.read(4097)
+    matches = re.findall(rb"^mnt_id:\s*([1-9][0-9]{0,19})$", raw, re.MULTILINE)
+    require(len(raw) <= 4096 and len(matches) == 1)
+    return matches[0]
+
+
+def _handoff_boot_bytes(expected_boot_uuid):
+    require(
+        type(expected_boot_uuid) is str
+        and re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", expected_boot_uuid
+        )
+        is not None
+    )
+    expected_raw = expected_boot_uuid.encode("ascii") + b"\n"
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    with ExitStack() as files:
+        proc = os.open("/proc", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        files.callback(os.close, proc)
+        fd = os.open("sys/kernel/random/boot_id", flags, dir_fd=proc)
+        stream = files.enter_context(os.fdopen(fd, "rb"))
+        info = os.fstat(fd)
+        raw = stream.read(65)
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == 0
+            and not info.st_mode & 0o022
+            and info.st_dev == os.fstat(proc).st_dev
+            and _handoff_mount_id(fd) == _handoff_mount_id(proc)
+            and raw == expected_raw
+        )
+    return bytes.fromhex(expected_boot_uuid.replace("-", ""))
+
+
+def _handoff_pid_live(pidfd, pid):
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    with open(f"/proc/self/fdinfo/{pidfd}", "rb") as stream:
+        raw = stream.read(4097)
+    require(
+        len(raw) <= 4096
+        and [row for row in raw.splitlines() if row.startswith(b"Pid:")]
+        == [f"Pid:\t{pid}".encode("ascii")]
+        and not poller.poll(0)
+    )
+
+
+def _handoff_root_status(pid):
+    with open(f"/proc/{pid}/status", "rb") as stream:
+        raw = stream.read(16385)
+    require(len(raw) <= 16384)
+    fields = {}
+    for line in raw.splitlines():
+        name, _, data = line.partition(b":")
+        if name in (b"Uid", b"Gid"):
+            require(name not in fields)
+            fields[name] = tuple(map(int, data.split()))
+    require(
+        fields.keys() == {b"Uid", b"Gid"}
+        and fields[b"Uid"] == (0, 0, 0, 0)
+        and fields[b"Gid"] == (0, 0, 0, 0)
+    )
+
+
+def _receive_conversion_approval_handoff(files, fd_text, *, argv, args):
+    """Receive and authenticate the root authority's descriptor-only handoff."""
+    require(
+        os.getuid() == os.geteuid() == 0
+        and os.getgid() == os.getegid() == 0
+        and type(fd_text) is str
+        and re.fullmatch(r"[1-9][0-9]{0,9}", fd_text) is not None
+        and args is not None
+    )
+    fd = int(fd_text)
+    require(3 <= fd < 2**31 and os.get_inheritable(fd))
+    os.set_inheritable(fd, False)
+    with ExitStack() as local_files, ExitStack() as rights_files:
+        wire = local_files.enter_context(socket.socket(fileno=fd))
+        require(
+            wire.family == socket.AF_UNIX
+            and wire.type == socket.SOCK_SEQPACKET
+            and wire.getsockname() == ""
+            and wire.getpeername() == ""
+            and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+            and wire.getsockopt(socket.SOL_SOCKET, _SO_PASSPIDFD) == 1
+        )
+        parent = os.getppid()
+        require(parent > 1)
+        expected_cred = struct.pack("=iII", parent, 0, 0)
+        require(
+            wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, len(expected_cred))
+            == expected_cred
+        )
+        (peer_pidfd,) = struct.unpack(
+            "=i", wire.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD, 4)
+        )
+        local_files.callback(os.close, peer_pidfd)
+        os.set_inheritable(peer_pidfd, False)
+        _handoff_pid_live(peer_pidfd, parent)
+        _handoff_root_status(parent)
+        wire.setblocking(False)
+        ancillary_size = (
+            socket.CMSG_SPACE(len(expected_cred))
+            + socket.CMSG_SPACE(4)
+            + socket.CMSG_SPACE(7 * 4)
+            + 64
+        )
+        packet, ancillary, flags, _ = wire.recvmsg(
+            _APPROVAL_HANDOFF_FRAME.size + 1,
+            ancillary_size,
+            socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+        )
+        credentials = []
+        pidfds = []
+        rights = []
+        unexpected = False
+        for level, kind, value in ancillary:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                require(len(value) % 4 == 0)
+                for (rfd,) in struct.iter_unpack("=i", value):
+                    rights_files.callback(os.close, rfd)
+                    os.set_inheritable(rfd, False)
+                    rights.append(rfd)
+            elif (level, kind) == (socket.SOL_SOCKET, _SCM_PIDFD):
+                require(len(value) == 4)
+                (pfd,) = struct.unpack("=i", value)
+                local_files.callback(os.close, pfd)
+                os.set_inheritable(pfd, False)
+                pidfds.append(pfd)
+            elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                credentials.append(value)
+            else:
+                unexpected = True
+        require(
+            len(packet) == _APPROVAL_HANDOFF_FRAME.size
+            and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            and not unexpected
+            and credentials == [expected_cred]
+            and len(pidfds) == 1
+            and len(rights) == 7
+        )
+        _handoff_pid_live(pidfds[0], parent)
+        require(os.path.samestat(os.fstat(pidfds[0]), os.fstat(peer_pidfd)))
+        _handoff_root_status(parent)
+        eof_data, eof_anc, eof_flags, _ = wire.recvmsg(
+            1, 256, socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC
+        )
+        for level, kind, value in eof_anc:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                for (extra_fd,) in struct.iter_unpack("=i", value):
+                    local_files.callback(os.close, extra_fd)
+            elif (level, kind) == (socket.SOL_SOCKET, _SCM_PIDFD) and len(value) == 4:
+                (extra_pfd,) = struct.unpack("=i", value)
+                local_files.callback(os.close, extra_pfd)
+        require(
+            eof_data == b""
+            and not eof_anc
+            and not eof_flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            and os.getppid() == parent
+        )
+        _handoff_pid_live(peer_pidfd, parent)
+        magic, digest_bytes, boot_bytes, source_bytes, runner_bytes, argv_hash = (
+            _APPROVAL_HANDOFF_FRAME.unpack(packet)
+        )
+        require(
+            magic == _APPROVAL_HANDOFF_MAGIC
+            and boot_bytes == _handoff_boot_bytes(args.expect_guest_boot_id)
+            and source_bytes.hex() == args.expect_commit
+            and runner_bytes.hex() == args.expect_runner_commit
+            and argv_hash == _handoff_argv_binding(argv)
+        )
+        record_fd, sdk_fd, *namespace_fds = rights
+        require(
+            all(
+                type(item) is int and item >= 3 and not os.get_inheritable(item)
+                for item in rights
+            )
+            and len(set(rights)) == 7
+            and len({(os.fstat(item).st_dev, os.fstat(item).st_ino) for item in rights})
+            == 7
+        )
+        rec_info = os.fstat(record_fd)
+        require(
+            stat.S_ISREG(rec_info.st_mode)
+            and rec_info.st_uid == 0
+            and not rec_info.st_mode & 0o7022
+            and 0 < rec_info.st_size <= 4096
+            and fcntl.fcntl(record_fd, fcntl.F_GET_SEALS) == _APPROVAL_HANDOFF_SEALS
+        )
+        raw = os.pread(record_fd, rec_info.st_size, 0)
+        expected_sha256 = digest_bytes.hex()
+        require(
+            len(raw) == rec_info.st_size
+            and hashlib.sha256(raw).hexdigest() == expected_sha256
+        )
+        record = _handoff_strict_json(raw)
+        require(
+            type(record) is dict
+            and record.get("format") == "studio-conversion-deployment-v2"
+            and record.get("case") == _APPROVAL_CASE
+            and record.get("boot") == boot_bytes.hex()
+            and record.get("source") == args.expect_commit
+            and record.get("runner") == args.expect_runner_commit
+            and record.get("namespaces")
+            == [
+                [os.fstat(item).st_dev, os.fstat(item).st_ino] for item in namespace_fds
+            ]
+        )
+        sdk_info = os.fstat(sdk_fd)
+        require(
+            stat.S_ISREG(sdk_info.st_mode)
+            and sdk_info.st_uid == 0
+            and not sdk_info.st_mode & 0o7022
+            and 0 < sdk_info.st_size <= 256 * _MIB
+            and fcntl.fcntl(sdk_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+            and fcntl.fcntl(sdk_fd, fcntl.F_GET_SEALS) == _APPROVAL_HANDOFF_SEALS
+        )
+        files.enter_context(rights_files.pop_all())
+        return ConversionApprovalInput(
+            record_fd, expected_sha256, tuple(namespace_fds), sdk_fd
+        )
+
+
 def _guest_deployment_entry(argv, *, args=None, stage=None):
     try:
-        if stage is not None:
-            require(len(stage) == 4)
-            fd = int(stage[0])
-            require(fd >= 3 and os.get_inheritable(fd))
-            os.set_inheritable(fd, False)
-            _require_guest(supervisor=False)
-        else:
-            _require_guest(supervisor=True)
-        here = _guest_root_path(Path(__file__).resolve(strict=True))
-        options = _case_options(
-            argv, switches=_CASE_SWITCHES + ("--ordered-disposable-guest",)
-        )
-        checkout = here.parents[1]
-        git = clean_git(
-            checkout, options["--expect-runner-commit"], trusted_guest_checkout=True
-        )
-        source_file(git, checkout, here.relative_to(checkout).as_posix())
-        deployment, _ = companion(
-            _guest_root_path(here.with_name(_GUEST_DEPLOYMENT)),
-            git,
-            checkout,
-        )
-        runner = sys.modules[__name__]
-        if stage is not None:
-            return deployment.stage(
-                runner, _batch_parser().parse_args(argv), argv, fd, *stage[1:]
+        with ExitStack() as approval_files:
+            approval_review = None
+            if stage is not None:
+                require(len(stage) == 4)
+                fd = int(stage[0])
+                require(fd >= 3 and os.get_inheritable(fd))
+                os.set_inheritable(fd, False)
+                _require_guest(supervisor=False)
+            else:
+                _require_guest(supervisor=True)
+            here = _guest_root_path(Path(__file__).resolve(strict=True))
+            options = _case_options(
+                argv, switches=_CASE_SWITCHES + ("--ordered-disposable-guest",)
             )
-        return deployment.supervise(runner, argv, args)
+            if stage is None:
+                handoff_fd = (
+                    None if args is None else args.studio_conversion_approval_fd
+                )
+                require(args is not None or _APPROVAL_HANDOFF_FLAG not in argv)
+                if handoff_fd is not None:
+                    approval_review = _receive_conversion_approval_handoff(
+                        approval_files, handoff_fd, argv=argv, args=args
+                    )
+            else:
+                require(_APPROVAL_HANDOFF_FLAG not in options)
+            checkout = here.parents[1]
+            git = clean_git(
+                checkout, options["--expect-runner-commit"], trusted_guest_checkout=True
+            )
+            source_file(git, checkout, here.relative_to(checkout).as_posix())
+            deployment, _ = companion(
+                _guest_root_path(here.with_name(_GUEST_DEPLOYMENT)),
+                git,
+                checkout,
+            )
+            runner = sys.modules[__name__]
+            if stage is not None:
+                stage_args = _batch_parser().parse_args(argv)
+                require(stage_args.studio_conversion_approval_fd is None)
+                return deployment.stage(runner, stage_args, argv, fd, *stage[1:])
+            return deployment.supervise(
+                runner, argv, args, approval_review=approval_review
+            )
     except (Exception, KeyboardInterrupt):
         if stage is None:
             print(
