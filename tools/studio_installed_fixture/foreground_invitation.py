@@ -414,6 +414,13 @@ def review_settings_save(master, child, *, workspace, deadline):
         slave = _binding(master, child)
         answer = b"SAVE SETTINGS\n"
         _require(os.write(master, answer) == len(answer))
+        done = b"Workspace preferences saved and verified for future clients.\r\n"
+        _read(
+            master,
+            child,
+            deadline=deadline,
+            match=lambda body: True if done in body else None,
+        )
         _require(_binding(master, child) == slave and monotonic() < deadline)
     except Exception:
         raise InvitationRefused() from None
@@ -454,6 +461,13 @@ def review_session_archive(master, child, *, workspace, session_id, action, dead
         slave = _binding(master, child)
         answer = f"{action} SESSION\n".encode("ascii")
         _require(os.write(master, answer) == len(answer))
+        done = b"Verified the requested session archive state.\r\n"
+        _read(
+            master,
+            child,
+            deadline=deadline,
+            match=lambda body: True if done in body else None,
+        )
         _require(_binding(master, child) == slave and monotonic() < deadline)
     except Exception:
         raise InvitationRefused() from None
