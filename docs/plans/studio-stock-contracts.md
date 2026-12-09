@@ -175,6 +175,15 @@ the same table again after the descriptor walk; this still requires
 independent exclusion of mount changes. Later private cache, daemon, and
 devpts placement require separate evidence and are outside this readback.
 
+The separate read-only transition check pins the original root, project,
+and private home before an issuer changes any mount. It requires exactly
+those three original mount objects to become read-only in place, with no
+other mount-table changes, and the same parked sibling mounts to keep their
+writable backing. It requires the retained stop on both sides of the
+readback. A failed or interrupted readback cannot be reused.
+The check does not apply or restore mount flags. The issuer must separately
+exclude alternate writable mounts and already-held aliases through BIND.
+
 The daemon pathname observer checks that the pinned socket leaf is the
 listening Unix socket held by the exact stock daemon. It joins the daemon's
 process file descriptor, the kernel's socket identity and filesystem binding,
@@ -226,6 +235,21 @@ Stopping the selected workspace does not establish that custody. The
 protected supervisor, native owner, daemon, and shell recheck the two
 effective x86 speculation controls; those readbacks do not identify
 the program loaded by the original init.
+
+A separate synthetic Debian 13.8 guest compared an ordinary start and a
+traced start of the same container using stock Podman 5.4.2, crun 1.21-1,
+and kernel `7.3.4+deb13-amd64`. The traced crun re-exec used its verified
+detached read-only bind. The successful install's flags were `4`; the traced
+program, saved filter, and both independent kernel readbacks matched all
+1,165 instructions. Both starts kept the same mount backing and runtime
+routing, then stopped and reaped after TERM alone. The result handoff reached
+EOF, and both disposable QEMU processes exited normally before storage removal.
+The sanitized receipt SHA-256 is
+`511ece8871bbcb6938336d60d99b5ba16459bbe7f9b6ffc73988968e5cc667f0`.
+This focused receipt does not qualify the production issuer: the traced
+syscall-entry bytes were observational, and the load was independently
+checked in the disposable guest. It does not establish writer exclusion,
+Terminal CREATE/BIND, or the installed browser batch.
 
 The same startup hold must protect path lookup as well as file contents.
 This includes candidate config names that are absent, project and managed

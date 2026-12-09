@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -419,6 +420,220 @@ class TerminalAuthorityTests(unittest.TestCase):
             )
             with self.assertRaises(authority.TerminalAuthorityError):
                 check(new)
+
+    def test_original_readonly_readback_keeps_the_writable_sibling_baseline(self):
+        baseline = (
+            b"8 3 0:4 / / rw - overlay overlay rw\n"
+            b"9 8 0:5 /volume /home rw,nodev - ext4 /dev/fixture rw\n"
+            b"10 9 0:5 /project /home/project rw,nodev - ext4 /dev/fixture rw\n"
+            b"11 8 0:6 / /tmp rw,nosuid - tmpfs tmpfs rw\n"
+            b"12 8 0:7 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+        )
+        readonly = baseline.replace(b" rw - overlay", b" ro - overlay").replace(
+            b" rw,nodev - ext4", b" ro,nodev - ext4"
+        )
+        sibling = (
+            b"18 3 0:4 / / rw - overlay overlay rw\n"
+            b"19 18 0:5 /volume /home rw,nodev - ext4 /dev/fixture rw\n"
+            b"20 19 0:5 /project /home/project rw,nodev - ext4 /dev/fixture rw\n"
+            b"21 18 0:6 / /tmp rw,nosuid - tmpfs tmpfs rw\n"
+            b"22 18 0:17 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+        )
+        originals = {b".": 8, b"home": 9, b"home/project": 10, b"tmp": 11, b"proc": 12}
+        mounts = authority.linux._mounts
+        for change in (
+            "exact",
+            "partial",
+            "superblock",
+            "mount-id",
+            "parent",
+            "new-mount",
+            "flags",
+            "sibling-flags",
+            "sibling-backing",
+            "resumed",
+            "expired",
+            "interrupt",
+        ):
+            with self.subTest(change=change), ExitStack() as patches:
+
+                def mock(name, **kwargs):
+                    return patches.enter_context(
+                        patch.object(authority, name, **kwargs)
+                    )
+
+                def table(task):
+                    return mounts(current if task == 40 else placed)
+
+                def open_target(root, path, flags, *, cross):
+                    self.assertTrue(cross)
+                    return originals[path] + (10 if root == 18 else 0)
+
+                def get_access(fd):
+                    return SimpleNamespace(
+                        f_flag=os.ST_RDONLY if fd in readonly_fds else 0
+                    )
+
+                def waitid(_kind, _pidfd, _options):
+                    return SimpleNamespace(
+                        si_pid=42, si_code=os.CLD_STOPPED, si_status=signal.SIGSTOP
+                    )
+
+                def check_engine(expected, *, deadline):
+                    self.assertGreater(deadline, monotonic())
+                    authority._require(expected == mounts(current))
+
+                def budget(_deadline):
+                    if expired:
+                        raise authority.TerminalAuthorityError()
+
+                def child_current():
+                    if interrupted:
+                        raise KeyboardInterrupt
+
+                def child_status(*_):
+                    nonlocal status_reads, expired
+                    status_reads += 1
+                    if change == "expired" and status_reads == 4:
+                        expired = True  # The final parked check finished after cutoff.
+                    return (
+                        b"State:\tS (sleeping)\n"
+                        if running
+                        else b"State:\tT (stopped)\n"
+                    )
+
+                current, placed = baseline, sibling
+                readonly_fds = set()
+                running = expired = interrupted = False
+                status_reads = 0
+                engine = object.__new__(authority._EnginePlacement)
+                engine._fit = authority.UserNamespaceFit(True, True)
+                engine._root = 8
+                engine._original_mounts = original = mounts(baseline)
+                engine._init = SimpleNamespace(_directory=40, _pid=41)
+                engine._namespaces = {"pid": 50}
+                engine._group_path, engine._cgroup_root, engine._cgroup = (
+                    "/fixture",
+                    51,
+                    52,
+                )
+                placement = object.__new__(authority._SiblingPlacement)
+                placement._engine = engine
+                placement._paths = tuple(map(Path, ("/home/project", "/home")))
+                placement._task, placement._pid, placement._pidfd = 43, 42, 44
+                engine._check_mounts = check_engine
+                placement._child_current = child_current
+                placement._live = True
+                namespaces = {
+                    name: i for i, name in enumerate(authority._NAMESPACES, 60)
+                }
+                placement._baseline = (namespaces, (18, 20, 19), 22, mounts(sibling))
+                mock("_mount_table", side_effect=table)
+                mock(
+                    "_open",
+                    side_effect=lambda _, name, *_args: (
+                        18 if name == "root" else namespaces[name[3:]]
+                    ),
+                )
+                mock("_kind")
+                mock("_sibling_namespaces")
+                mock("_group", return_value="/fixture")
+                mock("_group_directory", return_value=52)
+                mock("_private_proc", side_effect=lambda _, root, *_args: root + 4)
+                mock("_excludes_pid")
+                mock("_require_cgroup_members")
+                mock("_budget", side_effect=budget)
+                mock(
+                    "_same",
+                    side_effect=lambda a, b: a == b or (8 <= a <= 11 and b == a + 10),
+                )
+                patches.enter_context(
+                    patch.object(authority.linux, "_openat2", side_effect=open_target)
+                )
+                patches.enter_context(
+                    patch.object(authority.linux, "_keep", side_effect=lambda _, fd: fd)
+                )
+                patches.enter_context(
+                    patch.object(
+                        authority.prepared, "_mount", side_effect=lambda fd: fd
+                    )
+                )
+                patches.enter_context(
+                    patch.object(
+                        authority.passive,
+                        "_read_proc",
+                        side_effect=child_status,
+                    )
+                )
+                patches.enter_context(
+                    patch.object(authority.os, "waitid", side_effect=waitid)
+                )
+                patches.enter_context(
+                    patch.object(authority.os, "fstatvfs", side_effect=get_access)
+                )
+
+                with authority.pin_original_readonly_mounts(
+                    placement, deadline=monotonic() + 5
+                ) as evidence:
+                    current = readonly
+                    readonly_fds.update((8, 9, 10))
+                    if change == "partial":
+                        current = current.replace(
+                            b"/home/project ro,", b"/home/project rw,"
+                        )
+                    elif change == "superblock":
+                        current = current.replace(
+                            b"/dev/fixture rw", b"/dev/fixture ro"
+                        )
+                    elif change == "mount-id":
+                        current = current.replace(b"10 9 0:5", b"13 9 0:5")
+                    elif change == "parent":
+                        current = current.replace(b"10 9 0:5", b"10 8 0:5")
+                    elif change == "new-mount":
+                        current += b"13 9 0:5 / /home/alias rw - ext4 /dev/fixture rw\n"
+                    elif change == "flags":
+                        readonly_fds.remove(9)
+                    elif change == "sibling-flags":
+                        readonly_fds.add(19)
+                    elif change == "sibling-backing":
+                        placed = placed.replace(b"0:5 /volume", b"0:13 /volume")
+                    elif change == "resumed":
+                        running = True
+                    elif change == "interrupt":
+                        interrupted = True
+
+                    if change == "exact":
+                        self.assertIs(
+                            evidence.check(deadline=monotonic() + 5), evidence
+                        )
+                        with self.assertRaises(authority.TerminalAuthorityError):
+                            placement.check(deadline=monotonic() + 5)
+                    else:
+                        error = (
+                            KeyboardInterrupt
+                            if change == "interrupt"
+                            else authority.TerminalAuthorityError
+                        )
+                        with self.assertRaises(error):
+                            evidence.check(deadline=monotonic() + 5)
+                        current = readonly
+                        placed = sibling
+                        readonly_fds = {8, 9, 10}
+                        running = expired = interrupted = False
+                        with self.assertRaises(authority.TerminalAuthorityError):
+                            evidence.check(deadline=monotonic() + 5)
+                    self.assertIs(engine._original_mounts, original)
+                with self.assertRaises(authority.TerminalAuthorityError):
+                    evidence.check(deadline=monotonic() + 5)
+                current = baseline
+                readonly_fds.clear()
+                placement._live = True
+                placement.check(deadline=monotonic() + 5)
+                with self.assertRaises(authority.TerminalAuthorityError):
+                    with authority.pin_original_readonly_mounts(
+                        placement, deadline=monotonic() + 5
+                    ):
+                        self.fail("A second transition was admitted")
 
     def test_procfs_readback_refuses_ancestor_aliases_and_unexpected_subtrees(self):
         root = b"8 3 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"

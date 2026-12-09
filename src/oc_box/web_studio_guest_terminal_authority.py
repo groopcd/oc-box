@@ -346,6 +346,9 @@ class _EnginePlacement:
         self.check(deadline=deadline)
 
     def check(self, *, deadline):
+        return self._check_mounts(self._original_mounts, deadline=deadline)
+
+    def _check_mounts(self, expected, *, deadline):
         try:
             _budget(deadline)
             _require(self._live and self._owner == (os.getpid(), current_thread()))
@@ -374,7 +377,7 @@ class _EnginePlacement:
                 root = _open(resources, "root", _ROOT, init._directory)
                 _require(
                     _same_mount(root, self._root)
-                    and _mount_table(init._directory) == self._original_mounts
+                    and _mount_table(init._directory) == expected
                 )
                 _require(_group(init._directory) == self._group_path)
                 _require(
@@ -716,7 +719,7 @@ class _SiblingPlacement:
         self._watch.register(self._pidfd, select.POLLIN)
         self._task = _open(resources, f"/proc/{pid}", _DIR)
         self._live = True
-        self._baseline = self._readback(resources, deadline)
+        self._baseline = self._readback(resources, engine._original_mounts, deadline)
         self.check(deadline=deadline)
 
     def _child_current(self):
@@ -736,9 +739,24 @@ class _SiblingPlacement:
             is None
         )
 
-    def _readback(self, resources, deadline):
+    def _parked(self):
+        self._child_current()
+        stopped = os.waitid(
+            os.P_PIDFD, self._pidfd, os.WSTOPPED | os.WNOHANG | os.WNOWAIT
+        )
+        _require(
+            stopped is not None
+            and (stopped.si_pid, stopped.si_code, stopped.si_status)
+            == (self._pid, os.CLD_STOPPED, signal.SIGSTOP)
+            and re.findall(
+                rb"^State:\tT(?: |$)", passive._read_proc(self._task, "status"), re.M
+            )
+        )
+        return stopped
+
+    def _readback(self, resources, expected_original, deadline):
         engine = self._engine
-        engine.check(deadline=deadline)
+        engine._check_mounts(expected_original, deadline=deadline)
         self._child_current()
         child = {
             name: _open(resources, "ns/" + name, os.O_RDONLY | os.O_CLOEXEC, self._task)
@@ -755,7 +773,7 @@ class _SiblingPlacement:
             )
         )
         original = _mount_table(engine._init._directory)
-        _require(original == engine._original_mounts)
+        _require(original == expected_original)
         candidate = _mount_table(self._task)
         root = _open(resources, "root", _ROOT, self._task)
         old_proc = _private_proc(
@@ -764,29 +782,33 @@ class _SiblingPlacement:
         new_proc = _private_proc(resources, root, child["pid"], candidate)
         _require(not _same(old_proc, new_proc))
         _excludes_pid(old_proc, self._pid, engine._namespaces["pid"])
-        originals, old_access = _root_mounts(
+        originals, _ = _root_mounts(
             resources, engine._root, original, self._paths, deadline
         )
-        placed, new_access = _root_mounts(
-            resources, root, candidate, self._paths, deadline
-        )
-        _require(old_access == new_access)
+        placed, _ = _root_mounts(resources, root, candidate, self._paths, deadline)
         _guarded_mounts(originals, placed, candidate)
-        _unchanged_mount_view(engine._root, root, original, candidate, deadline)
+        # Compare the sibling with the original pre-staging access policy.
+        # The actual original table was checked against the requested state.
+        _unchanged_mount_view(
+            engine._root, root, engine._original_mounts, candidate, deadline
+        )
         _require_cgroup_members(engine._cgroup, (engine._init._pid, self._pid))
         self._child_current()
-        engine.check(deadline=deadline)
+        engine._check_mounts(expected_original, deadline=deadline)
         _require(_mount_table(self._task) == candidate)
         _require_cgroup_members(engine._cgroup, (engine._init._pid, self._pid))
         self._child_current()
-        return child, placed, new_proc, original, candidate
+        return child, placed, new_proc, candidate
 
     def check(self, *, deadline):
+        return self._check_mounts(self._engine._original_mounts, deadline=deadline)
+
+    def _check_mounts(self, expected_original, *, deadline):
         try:
-            namespaces, mounts, proc, original_table, candidate_table = self._baseline
+            namespaces, mounts, proc, candidate_table = self._baseline
             with ExitStack() as resources:
-                current, roots, current_proc, original, candidate = self._readback(
-                    resources, deadline
+                current, roots, current_proc, candidate = self._readback(
+                    resources, expected_original, deadline
                 )
                 _require(
                     all(_same(fd, current[name]) for name, fd in namespaces.items())
@@ -794,7 +816,6 @@ class _SiblingPlacement:
                         _same_mount(a, b) for a, b in zip(mounts, roots, strict=True)
                     )
                     and _same_mount(proc, current_proc)
-                    and original == original_table
                     and candidate == candidate_table
                 )
         except (OSError, ValueError, OverflowError):
@@ -816,6 +837,111 @@ def pin_sibling_placement(engine, pid, pidfd, cwd, home, *, deadline):
             evidence = _SiblingPlacement(
                 resources, engine, pid, pidfd, cwd, home, deadline
             )
+        except (OSError, ValueError, OverflowError):
+            raise TerminalAuthorityError() from None
+        try:
+            yield evidence
+        finally:
+            evidence._live = False
+
+
+def _readonly_original_table(mounts, paths):
+    """Predict only the in-place read-only flags on the original mount roots."""
+    expected = mounts.copy()
+    for path in (b"/", *(os.fsencode(path) for path in paths)):
+        ident, parent, row = linux._exact_mount(mounts, path)
+        fields = row.split(b" ")
+        access = fields[5].split(b",")
+        superblock = fields[-1].split(b",")
+        _require(
+            access.count(b"rw") == 1
+            and b"ro" not in access
+            and b"rw" in superblock
+            and b"ro" not in superblock
+        )
+        access[access.index(b"rw")] = b"ro"
+        fields[5] = b",".join(access)
+        expected[path] = [(ident, parent, b" ".join(fields))]
+    return expected
+
+
+class _OriginalReadOnlyMounts:
+    """One pre-staging readback; the caller owns any change and its recovery."""
+
+    def __init__(self, resources, placement, deadline):
+        _require(type(placement) is _SiblingPlacement)
+        engine = placement._engine
+        _require(
+            type(engine) is _EnginePlacement
+            and engine._fit.guest_shares_engine
+            and engine._fit.original_mount_owned_by_engine
+        )
+        placement.check(deadline=deadline)
+        stopped = placement._parked()
+        claim = object()
+        _require(
+            engine.__dict__.setdefault("_terminal_mount_transition", claim) is claim
+        )
+        self._placement = placement
+        self._stopped = stopped
+        self._deadline = deadline
+        self._expected = _readonly_original_table(
+            engine._original_mounts, placement._paths
+        )
+        self._originals, _ = _root_mounts(
+            resources, engine._root, engine._original_mounts, placement._paths, deadline
+        )
+        self._placed = placement._baseline[1]
+        self._check_access(readonly=False)
+        placement.check(deadline=deadline)
+        _require(placement._parked() == stopped)
+        _budget(deadline)
+        self._live = True
+
+    def _check_access(self, *, readonly):
+        _require(
+            all(
+                bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY) == readonly
+                for fd in self._originals
+            )
+            and all(not (os.fstatvfs(fd).f_flag & os.ST_RDONLY) for fd in self._placed)
+        )
+
+    def check(self, *, deadline):
+        """Check the observed transition without updating either original baseline."""
+        try:
+            _require(self._live)
+            _budget(deadline)
+            deadline = min(self._deadline, deadline)
+            _budget(deadline)
+            placement = self._placement
+            _require(placement._parked() == self._stopped)
+            placement._check_mounts(self._expected, deadline=deadline)
+            self._check_access(readonly=True)
+            placement._check_mounts(self._expected, deadline=deadline)
+            _require(placement._parked() == self._stopped)
+            _budget(deadline)
+            return self
+        except (OSError, ValueError, OverflowError):
+            self._live = False
+            raise TerminalAuthorityError() from None
+        except BaseException:
+            self._live = False
+            raise
+
+
+@contextmanager
+def pin_original_readonly_mounts(placement, *, deadline):
+    """Prepare a readback before the issuer changes the three original mounts.
+
+    This does not remount, freeze, dispatch or restore anything. It observes
+    exact mount objects and access flags on a parked sibling. The issuer must
+    retain exclusive control over resumption between these checks. Alternate
+    writable paths, earlier open handles and creator exclusion need separate proof.
+    """
+    with ExitStack() as resources:
+        try:
+            evidence = _OriginalReadOnlyMounts(resources, placement, deadline)
         except (OSError, ValueError, OverflowError):
             raise TerminalAuthorityError() from None
         try:
