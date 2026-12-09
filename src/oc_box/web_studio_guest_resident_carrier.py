@@ -115,6 +115,8 @@ _HISTORY_NATIVE = (
 )
 _HISTORY_STORE = (
     "SNAPSHOT_24",
+    "SNAPSHOT_25",
+    "SNAPSHOT_24_PLUS",
     "SUBAGENT_SNAPSHOT_PROFILES",
     "_table_schema",
     "_check_scheduler",
@@ -240,6 +242,48 @@ def _prepared_source_literal(text):
     return '"""' + escaped.replace('"""', r"\"\"\"") + '\\\n"""'
 
 
+def _trusted_package_owner(info):
+    _require(info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022)
+
+
+@contextmanager
+def _trusted_package_dir(parent, name):
+    fd = os.open(name, studio_registry._DIRECTORY, dir_fd=parent)
+    try:
+        _trusted_package_owner(os.fstat(fd))
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_package_file(parent, name, limit):
+    before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    _trusted_package_owner(before)
+    _require(
+        stat.S_ISREG(before.st_mode)
+        and before.st_nlink == 1
+        and 0 < before.st_size <= limit
+    )
+    stamp = studio_registry._stamp(before)
+    fd = os.open(name, studio_registry._READ, dir_fd=parent)
+    try:
+        _require(studio_registry._stamp(os.fstat(fd)) == stamp)
+        raw = bytearray()
+        while len(raw) <= limit:
+            part = os.read(fd, limit + 1 - len(raw))
+            if not part:
+                break
+            raw.extend(part)
+        _require(
+            len(raw) == before.st_size
+            and studio_registry._stamp(os.fstat(fd)) == stamp
+            and studio_registry._entry(parent, name) == stamp
+        )
+        return bytes(raw), stamp
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def _package_directory():
     package = studio_registry._path(Path(__file__).absolute().parent)
@@ -255,8 +299,8 @@ def _package_directory():
             if stat.S_ISLNK(alias.st_mode):
                 # venv's relative lib64 alias is a package location, not a
                 # link to follow. Open the fixed lib tree from the pinned venv.
-                studio_registry._owned(os.fstat(env))
-                _require(alias.st_uid == os.geteuid() and alias.st_nlink == 1)
+                _trusted_package_owner(os.fstat(env))
+                _require(alias.st_uid in (0, os.geteuid()) and alias.st_nlink == 1)
                 alias_stamp = studio_registry._stamp(alias)
 
                 def check_alias():
@@ -270,14 +314,12 @@ def _package_directory():
                 anchors = []
                 directory = env
                 for part in ("lib", *suffix.parts):
-                    child = stack.enter_context(
-                        studio_registry._directory(directory, part)
-                    )
+                    child = stack.enter_context(_trusted_package_dir(directory, part))
                     anchors.append(
                         (directory, part, studio_registry._stamp(os.fstat(child)))
                     )
                     directory = child
-                raw, marker_stamp = studio_registry._read(
+                raw, marker_stamp = _read_package_file(
                     directory, "distribution.json", 4096
                 )
                 marker = json.loads(raw, object_pairs_hook=studio_registry._json_object)
@@ -294,7 +336,7 @@ def _package_directory():
                 )
                 yield directory
                 with studio_registry._absolute_directory(prefix) as current:
-                    studio_registry._owned(os.fstat(current))
+                    _trusted_package_owner(os.fstat(current))
                     _require(
                         studio_registry._inode(os.fstat(current))
                         == studio_registry._inode(os.fstat(env))
@@ -308,7 +350,7 @@ def _package_directory():
                     check_alias()
                 return
         directory = stack.enter_context(studio_registry._absolute_directory(package))
-        studio_registry._owned(os.fstat(directory))
+        _trusted_package_owner(os.fstat(directory))
         yield directory
 
 
@@ -318,7 +360,7 @@ def _source_payload(*, prepared=False, fixture=False):
     with _package_directory() as directory:
 
         def read(name):
-            raw, _ = studio_registry._read(directory, name + ".py", limit)
+            raw, _ = _read_package_file(directory, name + ".py", limit)
             return raw.decode("utf-8")
 
         sources = {
