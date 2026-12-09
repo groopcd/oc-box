@@ -365,7 +365,11 @@ def _plan(box, root, engine, expected, missing_records, locks, *, reviewed=None)
     )
     _require(
         (guard is None and (stop is None or not stop[1]))
-        or (resources.container is None and resources.volume is None),
+        or (
+            resources.container is None
+            and resources.volume is None
+            and resources.slot_volume is None
+        ),
         "A guarded or uncertain workspace still has Podman resources; inspect it separately.",
     )
     _require(
@@ -389,6 +393,11 @@ def _review(plans):
             f"{item.workspace_id}  {json.dumps(item.project)}",
             f"  Stopped container: {resources.container[0] if resources.container else 'absent in this store'}",
             f"  Private home: {resources.volume[0] if resources.volume else 'absent in this store'}",
+            *(
+                (f"  Runtime slots: {resources.slot_volume[0]}",)
+                if resources.slot_volume is not None
+                else ()
+            ),
             "  Archive the active registration and existing recovery files intact.",
         ]
     return "\n".join(
@@ -460,8 +469,12 @@ def _run_plans(box, root, engine, plans, records):
                     check_target,
                     retire,
                 ):
-                    for kind in ("container", "volume"):
-                        target = getattr(current.resources, kind)
+                    for kind, field_name in (
+                        ("container", "container"),
+                        ("volume", "volume"),
+                        ("volume", "slot_volume"),
+                    ):
+                        target = getattr(current.resources, field_name)
                         if target is None:
                             continue
                         _require(
@@ -472,7 +485,7 @@ def _run_plans(box, root, engine, plans, records):
                         engine.remove(kind, target[0])
                         current = replace(
                             current,
-                            resources=replace(current.resources, **{kind: None}),
+                            resources=replace(current.resources, **{field_name: None}),
                         )
                         _require(
                             check() == current,

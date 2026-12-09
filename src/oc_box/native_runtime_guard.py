@@ -19,6 +19,9 @@ import secrets
 import stat
 
 
+LEGACY_LAYOUT = "npm-global"
+SLOT_LAYOUT = "digest-slot"
+_LAYOUTS = frozenset({LEGACY_LAYOUT, SLOT_LAYOUT})
 _NAME = "native-runtime-guard.json"
 _REJECTION_NAME = "native-runtime-rejection.json"
 _REGISTRY = "workspace.json"
@@ -27,10 +30,12 @@ _MAX_REGISTRY = 1024 * 1024
 _WORKSPACE_ID = re.compile(r"[0-9a-f]{32}")
 _HEX_256 = re.compile(r"[0-9a-f]{64}")
 _VOLUME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_SLOT_VOLUME = re.compile(r"oc-box-slots-[0-9a-f]{32}")
 _VERSION = re.compile(r"2\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _FIELDS = ("container", "volume", "version", "digest", "ready")
+_SLOT_FIELDS = (*_FIELDS, "layout", "slot_volume")
 _REJECTION_FIELDS = ("version", "host_digest", "probe_digest", "category")
 _REJECTION_CATEGORIES = frozenset({"build-plugin-failed", "readiness-contract"})
 _MESSAGES = {
@@ -63,6 +68,8 @@ class Record:
     version: str
     digest: str
     ready: bool
+    layout: str = LEGACY_LAYOUT
+    slot_volume: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +84,7 @@ def _match(value, pattern):
     return type(value) is str and pattern.fullmatch(value) is not None
 
 
-def _validate_record(record):
+def _validate_record(record, *, workspace=None):
     if type(record) is not Record or type(record.ready) is not bool:
         raise GuardError("invalid-record")
     for field, pattern in (
@@ -88,6 +95,19 @@ def _validate_record(record):
     ):
         if not _match(field, pattern):
             raise GuardError("invalid-record")
+    if (
+        type(record.layout) is not str
+        or record.layout not in _LAYOUTS
+        or type(record.slot_volume) is not str
+    ):
+        raise GuardError("invalid-record")
+    if record.layout == LEGACY_LAYOUT:
+        if record.slot_volume != "":
+            raise GuardError("invalid-record")
+    elif not _match(record.slot_volume, _SLOT_VOLUME) or (
+        workspace is not None and record.slot_volume != "oc-box-slots-" + workspace
+    ):
+        raise GuardError("invalid-record")
 
 
 def _validate_rejection(record):
@@ -272,11 +292,20 @@ def _load(directory, workspace, kind):
     value = _decode(raw, "invalid-record")
     if (
         not isinstance(value, dict)
-        or set(value) != {"schema", "workspace", *fields}
-        or type(value["schema"]) is not int
-        or value["schema"] != 1
-        or value["workspace"] != workspace
+        or type(value.get("schema")) is not int
+        or value.get("workspace") != workspace
     ):
+        raise GuardError("invalid-record")
+    schema = value["schema"]
+    if kind is Record and schema == 2:
+        if set(value) != {"schema", "workspace", *_SLOT_FIELDS} or (
+            value["layout"] != SLOT_LAYOUT
+        ):
+            raise GuardError("invalid-record")
+        record = Record(*(value[field] for field in _SLOT_FIELDS))
+        _validate_record(record, workspace=workspace)
+        return record, stamp
+    if schema != 1 or set(value) != {"schema", "workspace", *fields}:
         raise GuardError("invalid-record")
     record = kind(*(value[field] for field in fields))
     validate(record)
@@ -307,8 +336,21 @@ def _transition(previous, record):
         if record.ready:
             raise GuardError("invalid-transition")
         return
+    if record.layout != previous.layout:
+        raise GuardError("invalid-transition")
     version = tuple(map(int, record.version.split(".")))
     old_version = tuple(map(int, previous.version.split(".")))
+    if record.layout == SLOT_LAYOUT:
+        if (
+            (record.container, record.volume, record.slot_volume)
+            != (previous.container, previous.volume, previous.slot_volume)
+            or version < old_version
+            or (version == old_version and record.digest != previous.digest)
+            or (version > old_version and not previous.ready)
+            or (record.ready and (previous.ready or version != old_version))
+        ):
+            raise GuardError("invalid-transition")
+        return
     if (
         (record.container, record.volume) != (previous.container, previous.volume)
         or version < old_version
@@ -320,17 +362,19 @@ def _transition(previous, record):
 
 def _write(path, directory, registration, stamp, record):
     name, fields, _ = _SPECS[type(record)]
-    raw = (
-        json.dumps(
-            {
-                "schema": 1,
-                "workspace": path.parent.name,
-                **{field: getattr(record, field) for field in fields},
-            },
-            separators=(",", ":"),
-        ).encode("ascii")
-        + b"\n"
-    )
+    if type(record) is Record and record.layout == SLOT_LAYOUT:
+        payload = {
+            "schema": 2,
+            "workspace": path.parent.name,
+            **{field: getattr(record, field) for field in _SLOT_FIELDS},
+        }
+    else:
+        payload = {
+            "schema": 1,
+            "workspace": path.parent.name,
+            **{field: getattr(record, field) for field in fields},
+        }
+    raw = json.dumps(payload, separators=(",", ":")).encode("ascii") + b"\n"
     temporary = "." + name.removesuffix(".json") + "-" + secrets.token_hex(16) + ".tmp"
     fd = None
     renamed = False
@@ -396,7 +440,12 @@ def _publish(path, previous, record, kind):
     if previous is not None:
         validate(previous)
     with _workspace(path) as (path, directory, registration):
-        current, stamp = _load(directory, path.parent.name, kind)
+        workspace = path.parent.name
+        if kind is Record:
+            _validate_record(record, workspace=workspace)
+            if previous is not None:
+                _validate_record(previous, workspace=workspace)
+        current, stamp = _load(directory, workspace, kind)
         if current != previous:
             raise GuardError("conflict")
         if kind is Record:

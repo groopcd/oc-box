@@ -46,6 +46,7 @@ if __package__:
         plugin_compat,
         private_memory,
         runtime_safeguard,
+        runtime_slot,
         startup_output,
         sync_config,
         vault,
@@ -69,6 +70,7 @@ else:
     import plugin_compat
     import private_memory
     import runtime_safeguard
+    import runtime_slot
     import startup_output
     import sync_config
     import vault
@@ -1894,9 +1896,29 @@ def create_container(path, data, *, environment=None):
     atomic_json(path, data)
 
 
-def container_create_args(data, project, *, conversion=None):
+def container_create_args(
+    data, project, *, conversion=None, runtime_path=None, slot_volume=None
+):
     # Conversion uses only this argument builder: it must neither create a
     # home volume nor publish workspace state on the ordinary create path.
+    if runtime_path is not None:
+        if (
+            type(runtime_path) is not str
+            or not runtime_path.startswith("/")
+            or runtime_path == "/"
+            or "\0" in runtime_path
+            or "\n" in runtime_path
+            or os.path.normpath(runtime_path) != runtime_path
+        ):
+            raise BoxError("Invalid container runtime path.")
+    if slot_volume is not None:
+        try:
+            expected_slot = runtime_slot.slot_volume_name(data.get("id"))
+        except runtime_slot.SlotError:
+            raise BoxError("Invalid workspace ID for runtime slot volume.") from None
+        if slot_volume != expected_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+    protected = runtime_path is not None or slot_volume is not None
     return (
         "create",
         "--name",
@@ -1916,6 +1938,12 @@ def container_create_args(data, project, *, conversion=None):
             )
             if conversion
             else ("--pull=missing",)
+        ),
+        *(("--runtime", runtime_path) if runtime_path is not None else ()),
+        *(
+            ("--security-opt=no-new-privileges", "--ulimit=core=0:0")
+            if protected
+            else ()
         ),
         "--init",
         "--user",
@@ -1942,6 +1970,14 @@ def container_create_args(data, project, *, conversion=None):
         f"{data['home_volume']}:{data['home']}:rw" + (",nocopy" if conversion else ""),
         "--volume",
         f"{project}:{container_project(data)}:rw,z,rprivate,nosuid,nodev",
+        *(
+            (
+                "--volume",
+                f"{slot_volume}:{runtime_slot.SLOT_ROOT}:ro,Z,nocopy,nosuid,nodev",
+            )
+            if slot_volume is not None
+            else ()
+        ),
         *(
             ("--image-volume=ignore", "--unsetenv-all", "--no-healthcheck")
             if conversion or data.get("restored_from")
@@ -2649,7 +2685,15 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
             container_cli(data, command[1:]) if "--version" not in command else command
         )
     if guarded:
-        command = runtime_safeguard.bound_command(command, guarded.record.digest)
+        command = runtime_safeguard.bound_command(
+            command,
+            guarded.record.digest,
+            layout=getattr(
+                guarded.record,
+                "layout",
+                runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+            ),
+        )
         if guarded.launching:
             result.guarded_spawn = True
     if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2:
@@ -3104,6 +3148,19 @@ def ensure_opencode_version(data, version):
     if guarded:
         digest = runtime_safeguard.container_digest(sys.modules[__name__], data)
         install = digest != guarded.record.digest
+        if (
+            install
+            and getattr(
+                guarded.record,
+                "layout",
+                runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+            )
+            == runtime_safeguard.native_runtime_guard.SLOT_LAYOUT
+        ):
+            raise BoxError(
+                "The protected runtime slot did not match the admitted artifact; "
+                "in-container npm installation is forbidden for digest-slot workspaces."
+            )
         if install and not guarded.transition:
             raise BoxError(
                 "The installed OpenCode artifact changed in a guarded workspace; "
@@ -5313,10 +5370,22 @@ def _quiet_sync_mounts(data, info):
 
 
 def _interrupted_repair_hint_stopped(data, initial_info):
+    if runtime_safeguard.current() is not None or (
+        isinstance(data, dict) and data.get("slot_volume")
+    ):
+        return False
     ident = initial_info.get("Id") if isinstance(initial_info, dict) else None
     if not isinstance(ident, str) or re.fullmatch(r"[a-f0-9]{64}", ident) is None:
         return False
     try:
+        if isinstance(data, dict) and isinstance(data.get("id"), str):
+            ws_path = state_root() / "workspaces" / data["id"] / "workspace.json"
+            if (
+                ws_path.exists()
+                and runtime_safeguard.guard_stamp(sys.modules[__name__], ws_path)
+                is not None
+            ):
+                return False
         final = _inspect_sync_container(data, ident)
         return (
             history_recovery.verified_container_state(final, running=False)
@@ -5765,6 +5834,13 @@ def launch_environment(
                     stop_token,
                     refusal=refusals.append,
                     runtime_digest=guarded.record.digest if guarded else None,
+                    runtime_layout=getattr(
+                        guarded.record,
+                        "layout",
+                        runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+                    )
+                    if guarded
+                    else None,
                 )
                 owner._history_source = source
                 owner._history_source_refusal = (

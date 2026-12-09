@@ -24,7 +24,9 @@ if __package__:
     from . import (
         history_reader,
         lifecycle_output,
+        native_runtime_guard,
         opencode_v2_io,
+        runtime_slot,
         startup_output,
         workspace_control,
         workspace_service,
@@ -32,7 +34,9 @@ if __package__:
 else:
     import history_reader
     import lifecycle_output
+    import native_runtime_guard
     import opencode_v2_io
+    import runtime_slot
     import startup_output
     import workspace_control
     import workspace_service
@@ -449,6 +453,7 @@ class Source:
     runtime_digest: str | None = None
     strict_resources: bool = False
     engine_env: dict | None = None
+    runtime_layout: str = native_runtime_guard.LEGACY_LAYOUT
 
 
 @dataclass
@@ -538,11 +543,22 @@ def _signature(box, data, info, *, attach_only=False, migration_source=False):
         isinstance(item, dict) for item in mounts
     ):
         raise RecoveryError("mounts")
-    project = [
-        item
-        for item in mounts
-        if item.get("Destination") == box.container_project(data)
-    ]
+    slot_name = data.get("slot_volume")
+    if slot_name:
+        if migration_source:
+            raise RecoveryError("mounts")
+        try:
+            expected_slot = runtime_slot.slot_volume_name(data["id"])
+        except runtime_slot.SlotError:
+            raise RecoveryError("mounts") from None
+        if slot_name != expected_slot or len(mounts) != 3:
+            raise RecoveryError("mounts")
+    elif len(mounts) != 2:
+        raise RecoveryError("mounts")
+    container_project = box.container_project(data)
+    if container_project == data["home"]:
+        raise RecoveryError("mounts")
+    project = [item for item in mounts if item.get("Destination") == container_project]
     home = [item for item in mounts if item.get("Destination") == data["home"]]
     if (
         len(project) != 1
@@ -555,6 +571,22 @@ def _signature(box, data, info, *, attach_only=False, migration_source=False):
         or not home[0]["Source"].startswith("/")
     ):
         raise RecoveryError("mounts")
+    if slot_name:
+        if runtime_slot.SLOT_ROOT in (container_project, data["home"]):
+            raise RecoveryError("mounts")
+        slot = [
+            item for item in mounts if item.get("Destination") == runtime_slot.SLOT_ROOT
+        ]
+        if len(slot) != 1 or not runtime_slot.is_valid_slot_mount(slot[0], slot_name):
+            raise RecoveryError("mounts")
+        return (
+            project[0]["Source"],
+            project[0]["Destination"],
+            home[0]["Source"],
+            home[0]["Destination"],
+            slot[0]["Source"],
+            runtime_slot.SLOT_ROOT,
+        )
     return (
         project[0]["Source"],
         project[0]["Destination"],
@@ -584,7 +616,16 @@ def legacy_migration_mounts(box, data, info):
     return _signature(box, data, info, migration_source=True)
 
 
-def capture(box, data, info, token, *, refusal=None, runtime_digest=None):
+def capture(
+    box,
+    data,
+    info,
+    token,
+    *,
+    refusal=None,
+    runtime_digest=None,
+    runtime_layout=None,
+):
     """Use startup's existing inspection; never probe or start a healthy owner."""
 
     def reject(reason):
@@ -599,6 +640,21 @@ def capture(box, data, info, token, *, refusal=None, runtime_digest=None):
         or re.fullmatch(r"[a-f0-9]{64}", runtime_digest) is None
     ):
         return reject("runtime-executable-unverified")
+    if runtime_layout is None:
+        runtime_layout = (
+            native_runtime_guard.SLOT_LAYOUT
+            if data.get("slot_volume")
+            else native_runtime_guard.LEGACY_LAYOUT
+        )
+    if runtime_layout not in (
+        native_runtime_guard.LEGACY_LAYOUT,
+        native_runtime_guard.SLOT_LAYOUT,
+    ):
+        return reject("runtime-executable-unverified")
+    if bool(data.get("slot_volume")) != (
+        runtime_layout == native_runtime_guard.SLOT_LAYOUT
+    ):
+        return reject("mounts")
     if history_reader.snapshot_profile(data.get("opencode_version")) is None:
         return reject("unsupported-version")
     if data.get("ready") is not True:
@@ -621,7 +677,9 @@ def capture(box, data, info, token, *, refusal=None, runtime_digest=None):
         return reject(exc.reason)
     except (KeyError, TypeError):
         return reject("invalid-container")
-    return Source(info["Id"], token, signature, runtime_digest)
+    return Source(
+        info["Id"], token, signature, runtime_digest, runtime_layout=runtime_layout
+    )
 
 
 def local_cleanup_unverified(error):
@@ -792,8 +850,10 @@ def _inspect(box, path, data, source, *, running):
         running = not verified_container_state(info, running=False)
     if not verified_container_state(info, running=running):
         raise RecoveryError("unexpected-container-state")
+    expected_mounts = 3 if data.get("slot_volume") else 2
     if source.strict_resources and (
-        len(info["Mounts"]) != 2 or info["HostConfig"].get("Devices") not in (None, [])
+        len(info["Mounts"]) != expected_mounts
+        or info["HostConfig"].get("Devices") not in (None, [])
     ):
         raise RecoveryError("mounts")
     return info
@@ -857,6 +917,11 @@ def stopped_source(box, path, data, version, *, guarded=None):
                 token,
                 refusal=refusals.append,
                 runtime_digest=guarded.record.digest if guarded else None,
+                runtime_layout=getattr(
+                    guarded.record, "layout", native_runtime_guard.LEGACY_LAYOUT
+                )
+                if guarded
+                else None,
             )
             if source is None:
                 raise RecoveryError(refusals[0] if refusals else "source-unavailable")
@@ -866,6 +931,14 @@ def stopped_source(box, path, data, version, *, guarded=None):
                 or version != guarded.record.version
                 or not guarded.record.ready
                 or (source.container_id, source.mount_signature) != guarded.resources
+                or (
+                    getattr(
+                        guarded.record, "layout", native_runtime_guard.LEGACY_LAYOUT
+                    )
+                    == native_runtime_guard.SLOT_LAYOUT
+                    and data.get("slot_volume")
+                    != getattr(guarded.record, "slot_volume", "")
+                )
             ):
                 raise RecoveryError("container-changed")
             source = replace(source, strict_resources=True)
@@ -1017,6 +1090,26 @@ def _recover(
                 )
             ):
                 raise RecoveryError("home-ownership")
+            slot_name = data.get("slot_volume")
+            if slot_name:
+                slot_volumes = json.loads(
+                    _source_command(
+                        box, source, ["volume", "inspect", slot_name]
+                    ).stdout
+                )
+                if (
+                    not isinstance(slot_volumes, list)
+                    or len(slot_volumes) != 1
+                    or len(source.mount_signature) != 6
+                    or not runtime_slot.is_valid_slot_volume_info(
+                        slot_volumes[0],
+                        box,
+                        data["id"],
+                        slot_name,
+                        mountpoint=source.mount_signature[4],
+                    )
+                ):
+                    raise RecoveryError("mounts")
             if not already_stopped and not lifecycle_output.concise():
                 startup_output.line(
                     "oc-box: Stopping the workspace before one persisted-history snapshot retry.",
@@ -1064,6 +1157,11 @@ def _recover(
                 pinned,
                 remaining=remaining,
                 runtime_digest=source.runtime_digest,
+                **(
+                    {"runtime_layout": source.runtime_layout}
+                    if source.runtime_layout != native_runtime_guard.LEGACY_LAYOUT
+                    else {}
+                ),
                 engine_env=engine_env,
                 **({"audited_host": audited_host} if audited_host is not None else {}),
             ) as reader:

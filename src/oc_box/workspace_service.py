@@ -887,6 +887,11 @@ def client_command(
     guarded_digest = (
         guarded.record.digest if guarded else connection.get("_runtime_digest")
     )
+    guarded_layout = (
+        getattr(guarded.record, "layout", "npm-global")
+        if guarded
+        else connection.get("_runtime_layout", "npm-global")
+    )
     image_preview = connection.get("image_preview", False)
     if type(image_preview) is not bool:
         raise box.BoxError("Invalid private workspace image-preview setting.")
@@ -1060,7 +1065,9 @@ def client_command(
     )
     bridge = "import os,sys,json; env=json.loads(sys.argv[1]); env['OPENCODE_PASSWORD']=os.environ['OPENCODE_PASSWORD']; os.execvpe(sys.argv[2],sys.argv[2:],env)"
     if guarded_digest and safeguard:
-        arguments = safeguard.bound_command(arguments, guarded_digest)
+        arguments = safeguard.bound_command(
+            arguments, guarded_digest, layout=guarded_layout
+        )
     interpreter = (
         safeguard.SYSTEM_HELPER
         if guarded_digest and safeguard
@@ -1765,6 +1772,9 @@ class Owner:
             if guarded:
                 self.connection["_runtime_container"] = guarded.record.container
                 self.connection["_runtime_digest"] = guarded.record.digest
+                self.connection["_runtime_layout"] = getattr(
+                    guarded.record, "layout", "npm-global"
+                )
             if __package__:
                 from . import ui_state
             else:

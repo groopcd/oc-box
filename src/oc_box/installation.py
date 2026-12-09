@@ -26,6 +26,7 @@ RUNTIME_FILES = (
     "native_preflight.py",
     "native_runtime_guard.py",
     "runtime_safeguard.py",
+    "runtime_slot.py",
     "entrypoint_migration.py",
     "guarded_discard.py",
     "guarded_purge.py",

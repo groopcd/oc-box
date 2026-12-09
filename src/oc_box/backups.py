@@ -28,6 +28,7 @@ if __package__:
         backup_crypto as crypto,
         credentials,
         entrypoint_migration,
+        runtime_slot,
         workspace_identity,
     )
     from .version_info import get_version_info
@@ -35,6 +36,7 @@ else:
     import backup_crypto as crypto
     import credentials
     import entrypoint_migration
+    import runtime_slot
     import workspace_identity
     from version_info import get_version_info
 
@@ -709,6 +711,43 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
             (data["project"], box.container_project(data)),
             (volume["Mountpoint"], data["home"]),
         }
+        has_slot_volume = False
+        slot_name = (
+            runtime_slot.slot_volume_name(data["id"])
+            if isinstance(data.get("id"), str)
+            and re.fullmatch(r"[0-9a-f]{32}", data["id"])
+            else None
+        )
+        slot_mounts = [
+            mount
+            for mount in info.get("Mounts", [])
+            if slot_name is not None
+            and runtime_slot.is_valid_slot_mount(mount, slot_name)
+        ]
+        if len(slot_mounts) == 1:
+            slot_mount = slot_mounts[0]
+            slot_inspected = json.loads(
+                command(box, "volume", "inspect", slot_name).stdout
+            )
+            if (
+                isinstance(slot_inspected, list)
+                and len(slot_inspected) == 1
+                and runtime_slot.is_valid_slot_volume_info(
+                    slot_inspected[0],
+                    box,
+                    data["id"],
+                    slot_name,
+                    mountpoint=slot_mount["Source"],
+                )
+            ):
+                if output.is_relative_to(Path(slot_mount["Source"]).resolve()):
+                    raise BackupError(
+                        "Backup output cannot be inside the protected runtime-slot volume."
+                    )
+                if include_host:
+                    _exclude_captured_export(args, slot_mount["Source"])
+                approved.add((slot_mount["Source"], runtime_slot.SLOT_ROOT))
+                has_slot_volume = True
         additional = [
             m
             for m in info.get("Mounts", [])
@@ -844,6 +883,13 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
                         "devices and additional Podman settings require explicit reconfiguration",
                         "host project must remain idle; no recursive nested filesystem backup",
                         "no ACL/xattr/SELinux label restore",
+                        *(
+                            (
+                                "protected runtime-slot volume bytes are excluded; re-stage native slots on restore",
+                            )
+                            if has_slot_volume
+                            else ()
+                        ),
                     ],
                 }
                 crypto.encrypt_bytes(

@@ -1862,3 +1862,218 @@ class RuntimeSafeguardTests(unittest.TestCase):
         self.assertEqual(options["env"]["PATH"], "/usr/local/bin:/usr/bin:/bin")
         self.assertIn("--userconfig=" + options["env"]["HOME"] + "/user.npmrc", command)
         self.assertIn("--globalconfig=/dev/null", command)
+
+    def test_slot_layout_inspect_mount_probe_binding_and_no_npm_install(self):
+        ident = self.data["id"]
+        slot_name = "oc-box-slots-" + ident
+        slot_source = str(self.root / "slot-volume")
+        home_source = str(self.root / "home-volume")
+        project = str(self.project)
+        slot_data = {**self.data, "slot_volume": slot_name}
+        box.atomic_json(self.path, slot_data)
+        recovery = guard.history_recovery
+        info = {
+            "Id": CONTAINER,
+            "State": {"Status": "exited", "Running": False, "Paused": False, "Pid": 0},
+            "Mounts": [
+                {"Type": "bind", "Source": project, "Destination": project},
+                {
+                    "Type": "volume",
+                    "Name": VOLUME,
+                    "Source": home_source,
+                    "Destination": slot_data["home"],
+                },
+                {
+                    "Type": "volume",
+                    "Name": slot_name,
+                    "Source": slot_source,
+                    "Destination": "/opt/oc-box/runtime/.oc-box-native-slots",
+                    "RW": False,
+                },
+            ],
+            "Config": {
+                "Labels": {box.LABEL: ident},
+                "Entrypoint": [recovery.PASSIVE_ENTRYPOINT],
+                "Cmd": ["-c", recovery.PASSIVE_COMMAND],
+                "Env": ["PATH=" + recovery.history_reader.PATH],
+            },
+            "HostConfig": {"PidMode": "private"},
+        }
+        home_vol = {
+            "Name": VOLUME,
+            "Mountpoint": home_source,
+            "Driver": "local",
+            "Labels": {box.LABEL: ident},
+        }
+        slot_vol = {
+            "Name": slot_name,
+            "Mountpoint": slot_source,
+            "Driver": "local",
+            "Labels": {box.LABEL: ident, "io.oc-box.role": "runtime-slots"},
+        }
+
+        def fake_podman(*args, **kwargs):
+            if args[-2:] == ("inspect", VOLUME):
+                return subprocess.CompletedProcess(args, 0, json.dumps([home_vol]), "")
+            if args[-2:] == ("inspect", slot_name):
+                return subprocess.CompletedProcess(args, 0, json.dumps([slot_vol]), "")
+            return subprocess.CompletedProcess(args, 0, DIGEST + "\n", "")
+
+        with (
+            patch.object(box, "validate_project", return_value=self.project),
+            patch.object(box, "find_workspace", return_value=(self.path, slot_data)),
+            patch.object(guard.workspace_identity, "same_project", return_value=True),
+            patch.object(box, "inspect_owned", return_value=info),
+            patch.object(box, "podman", side_effect=fake_podman),
+        ):
+            cid, sig = guard._inspect(
+                box,
+                self.path,
+                slot_data,
+                running=False,
+                layout=native_runtime_guard.SLOT_LAYOUT,
+            )
+            self.assertEqual(cid, CONTAINER)
+            self.assertEqual(
+                sig[4:], (slot_source, "/opt/oc-box/runtime/.oc-box-native-slots")
+            )
+
+            # RW slot mount must refuse.
+            bad_info = json.loads(json.dumps(info))
+            bad_info["Mounts"][2]["RW"] = True
+            with (
+                patch.object(box, "inspect_owned", return_value=bad_info),
+                self.assertRaisesRegex(box.BoxError, "container-mounts"),
+            ):
+                guard._inspect(
+                    box,
+                    self.path,
+                    slot_data,
+                    running=False,
+                    layout=native_runtime_guard.SLOT_LAYOUT,
+                )
+
+            # SubPath or IdMappings on slot mount must refuse.
+            for extra in ({"SubPath": "nested"}, {"IdMappings": {"Uids": []}}):
+                bad_info = json.loads(json.dumps(info))
+                bad_info["Mounts"][2].update(extra)
+                with (
+                    patch.object(box, "inspect_owned", return_value=bad_info),
+                    self.assertRaisesRegex(box.BoxError, "container-mounts"),
+                ):
+                    guard._inspect(
+                        box,
+                        self.path,
+                        slot_data,
+                        running=False,
+                        layout=native_runtime_guard.SLOT_LAYOUT,
+                    )
+
+            # Schema-1 must stay strictly 2-mount (3rd mount refused).
+            with (
+                patch.object(
+                    box, "find_workspace", return_value=(self.path, self.data)
+                ),
+                self.assertRaisesRegex(box.BoxError, "container-mounts"),
+            ):
+                guard._inspect(box, self.path, self.data, running=False)
+
+        # bound_command with SLOT_LAYOUT passes --slot; LEGACY_LAYOUT omits it.
+        cmd_slot = guard.bound_command(
+            [guard.PREFIX + "/bin/opencode", "--version"],
+            DIGEST,
+            layout=native_runtime_guard.SLOT_LAYOUT,
+        )
+        self.assertIn("--slot", cmd_slot)
+        cmd_legacy = guard.bound_command(
+            [guard.PREFIX + "/bin/opencode", "--version"], DIGEST
+        )
+        self.assertNotIn("--slot", cmd_legacy)
+
+        # Active SLOT_LAYOUT Admission: Admission.start probes ST_RDONLY, container_digest
+        # passes --slot, and install_container + ensure_opencode_version NEVER run npm install!
+        slot_rec = native_runtime_guard.Record(
+            CONTAINER,
+            VOLUME,
+            OLD,
+            DIGEST,
+            True,
+            native_runtime_guard.SLOT_LAYOUT,
+            slot_name,
+        )
+        token = workspace_control.capture(self.path)
+        scope = guard.Admission(
+            self.path,
+            self.binary,
+            slot_rec,
+            slot_rec,
+            (
+                CONTAINER,
+                (
+                    project,
+                    project,
+                    home_source,
+                    slot_data["home"],
+                    slot_source,
+                    "/opt/oc-box/runtime/.oc-box-native-slots",
+                ),
+            ),
+            token,
+            False,
+        )
+        marker = guard._ACTIVE.set(scope)
+        try:
+            with patch.object(box, "podman", side_effect=fake_podman) as pod:
+                self.assertEqual(guard.container_digest(box, slot_data), DIGEST)
+                self.assertIn("--slot", pod.call_args.args)
+                guard.verify_container(box, slot_data)
+
+            with self.assertRaisesRegex(box.BoxError, "forbidden for digest-slot"):
+                guard.install_container(box, slot_data)
+            with self.assertRaisesRegex(box.BoxError, "forbidden for digest-slot"):
+                guard.container_digest(box, slot_data, materialize=True)
+            with (
+                patch.object(guard, "container_digest", return_value="0" * 64),
+                patch.object(guard, "install_container") as installer,
+                self.assertRaisesRegex(box.BoxError, "forbidden for digest-slot"),
+            ):
+                box.ensure_opencode_version(slot_data, OLD)
+            installer.assert_not_called()
+
+            # Admission.start runs ST_RDONLY probe on SLOT_ROOT for SLOT_LAYOUT.
+            ran = []
+            with (
+                patch.object(scope, "require_live"),
+                patch.object(box, "check_resource_controllers"),
+                patch.object(box, "podman"),
+                patch.object(box, "inspect_owned", return_value=info),
+                patch.object(
+                    box, "run", side_effect=lambda cmd, **kw: ran.append(list(cmd))
+                ),
+            ):
+                scope.start(box, slot_data)
+            self.assertEqual(len(ran), 2)
+            self.assertIn("/opt/oc-box/runtime/.oc-box-native-slots", ran[1])
+            self.assertTrue(any("ST_RDONLY" in part for part in ran[1]))
+        finally:
+            guard._ACTIVE.reset(marker)
+
+        # bind_client propagates _runtime_layout into client_command.
+        pending = replace(slot_rec, ready=False)
+        native_runtime_guard.publish(self.path, None, pending)
+        native_runtime_guard.publish(self.path, pending, slot_rec)
+        connection = {
+            "url": "http://127.0.0.1:4096",
+            "password": "p" * 40,
+            "version": OLD,
+            "workspace": ident,
+        }
+        with patch.object(guard, "_inspect", return_value=(CONTAINER, ())):
+            guard.bind_client(box, self.path, slot_data, connection)
+        self.assertEqual(
+            connection["_runtime_layout"], native_runtime_guard.SLOT_LAYOUT
+        )
+        client_cmd = workspace_service.client_command(
+            box, slot_data, connection, [box.CONTAINER_OPENCODE, "--version"]
+        )
+        self.assertIn("--slot", client_cmd)

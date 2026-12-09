@@ -10,9 +10,10 @@ import sys
 import unicodedata
 
 if __package__:
-    from . import startup_output
+    from . import runtime_slot, startup_output
     from .file_preview_host import InactiveMountSource
 else:
+    import runtime_slot
     import startup_output
     from file_preview_host import InactiveMountSource
 
@@ -68,9 +69,11 @@ def _root(path):
 def verify_roots(box, data, info):
     """Only the registered project bind and named workspace home are trusted."""
     project, home = box.container_project(data), data.get("home")
+    slot_root = runtime_slot.SLOT_ROOT
     if (
         not all(map(_root, (project, home)))
         or project == home
+        or slot_root in (project, home)
         or any(
             path.split("/")[1] in ("dev", "proc", "sys", "run")
             for path in (project, home)
@@ -91,6 +94,13 @@ def verify_roots(box, data, info):
         or not isinstance(mounts, list)
     ):
         return None
+    ident = data.get("id")
+    slot_name = (
+        runtime_slot.slot_volume_name(ident)
+        if isinstance(ident, str) and re.fullmatch(r"[0-9a-f]{32}", ident)
+        else None
+    )
+    allowed = (project, home, slot_root) if slot_name is not None else (project, home)
     by_destination = {}
     for mount in mounts:
         if not isinstance(mount, dict):
@@ -98,7 +108,7 @@ def verify_roots(box, data, info):
         dest = mount.get("Destination")
         # Leave custom data mounts entirely out of this experiment. Kernel
         # mount IDs also guard runtime-generated mounts not in inspect.
-        if dest not in (project, home) or dest in by_destination:
+        if dest not in allowed or dest in by_destination:
             return None
         by_destination[dest] = mount
     bind, volume = by_destination.get(project, {}), by_destination.get(home, {})
@@ -111,6 +121,15 @@ def verify_roots(box, data, info):
         or not _root(volume.get("Source"))
     ):
         return None
+    if slot_root in by_destination:
+        slot = by_destination[slot_root]
+        if (
+            data.get("slot_volume") not in (None, slot_name)
+            or not runtime_slot.is_valid_slot_mount(slot, slot_name)
+            or not _root(slot.get("Source"))
+            or slot["Source"] in (volume["Source"], data.get("project"))
+        ):
+            return None
     return container, (project, home), volume["Source"]
 
 
@@ -179,7 +198,27 @@ def client_binding(box, data, connection, *, engine_env=None):
                 volume = _inspect(
                     box, "volume", data["home_volume"], engine_env=engine_env
                 )
-                if volume is not None:
+                slot_mount = next(
+                    (
+                        mount
+                        for mount in info.get("Mounts", [])
+                        if isinstance(mount, dict)
+                        and mount.get("Destination") == runtime_slot.SLOT_ROOT
+                    ),
+                    None,
+                )
+                slot_ok = True
+                if slot_mount is not None:
+                    slot_name = runtime_slot.slot_volume_name(data["id"])
+                    slot_vol = _inspect(box, "volume", slot_name, engine_env=engine_env)
+                    slot_ok = runtime_slot.is_valid_slot_volume_info(
+                        slot_vol,
+                        box,
+                        data["id"],
+                        slot_name,
+                        mountpoint=slot_mount.get("Source"),
+                    )
+                if volume is not None and slot_ok:
                     identities = _volume_source(box, data, volume, source)
                     if identities is not None:
                         binding = (

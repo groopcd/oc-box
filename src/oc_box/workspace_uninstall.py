@@ -33,7 +33,8 @@ _WORKSPACE_ID = re.compile(r"[a-f0-9]{32}")
 _ENGINE_ID = re.compile(r"[a-f0-9]{64}")
 _RESOURCE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}")
 _WORKSPACE_CONTAINER = re.compile(r"oc-box-[a-f0-9]{32}")
-_WORKSPACE_VOLUME = re.compile(r"oc-box-home-[a-f0-9]{32}")
+_WORKSPACE_VOLUME = re.compile(r"oc-box-(?:home|slots)-[a-f0-9]{32}")
+_SLOT_ROOT = "/opt/oc-box/runtime/.oc-box-native-slots"
 _FSID = re.compile(r"[1-9a-f][0-9a-f]{0,15}")
 _HANDLE = re.compile(r"(?:[a-f0-9]{2}){1,4096}")
 _BROAD_STATE_ROOTS = frozenset(
@@ -166,6 +167,7 @@ class Registration:
     fingerprint: str
     record_stamp: tuple[int, ...]
     directory_stamp: tuple[int, ...]
+    slot_volume: str | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +175,7 @@ class WorkspaceTargets:
     registration: Registration
     container: ContainerInspection | None
     home_volume: VolumeInspection | None
+    slot_volume: VolumeInspection | None = None
 
 
 @dataclass(frozen=True)
@@ -503,6 +506,8 @@ def _read_record(
         or not _project_baseline(data)
     ):
         _fail("invalid-registration", ident)
+    if "slot_volume" in data and data["slot_volume"] != "oc-box-slots-" + ident:
+        _fail("invalid-registration", ident)
     if _overlap(project, state_root):
         _fail("registry-project-overlap", ident)
     registration = Registration(
@@ -515,6 +520,7 @@ def _read_record(
         hashlib.sha256(raw).hexdigest(),
         expected,
         stamp,
+        data.get("slot_volume"),
     )
     return (registration, data) if include_data else registration
 
@@ -768,7 +774,7 @@ def _private_volume(record, item, scope):
         _fail("volume-in-use", record.workspace_id)
 
 
-def _owned_container(record, item, volume, scope):
+def _owned_container(record, item, volume, scope, *, slot_volume=None):
     ident = record.workspace_id
     if item.workspace_label != ident or item.managed_label != "true":
         _fail("container-ownership", ident)
@@ -778,13 +784,24 @@ def _owned_container(record, item, volume, scope):
         _fail("unsupported-container-dependencies", ident)
     if volume is None:
         _fail("missing-container-home", ident)
-    if len(item.mounts) != 2 or {
-        (mount.kind, mount.source, mount.destination, mount.name)
-        for mount in item.mounts
-    } != {
+    expected_mounts = {
         ("bind", record.project, record.container_project, None),
         ("volume", volume.mountpoint.path, record.home, volume.name),
-    }:
+    }
+    volume_mountpoints = {volume.name: volume.mountpoint.path}
+    if len(item.mounts) == 3:
+        if slot_volume is None:
+            _fail("unsupported-container-mounts", ident)
+        expected_mounts.add(
+            ("volume", slot_volume.mountpoint.path, _SLOT_ROOT, slot_volume.name)
+        )
+        volume_mountpoints[slot_volume.name] = slot_volume.mountpoint.path
+    elif len(item.mounts) != 2:
+        _fail("unsupported-container-mounts", ident)
+    if {
+        (mount.kind, mount.source, mount.destination, mount.name)
+        for mount in item.mounts
+    } != expected_mounts:
         _fail("unsupported-container-mounts", ident)
     graph = scope.graph_root
     if not item.writable_paths or any(
@@ -792,6 +809,7 @@ def _owned_container(record, item, volume, scope):
         or path.path == graph.path
         or _storage_overlap(path, scope.volume_root)
         or _storage_overlap(path, volume.mountpoint)
+        or (slot_volume is not None and _storage_overlap(path, slot_volume.mountpoint))
         or path.identity[:2] == graph.identity[:2]
         or not _same_mount(path, graph)
         for path in item.writable_paths
@@ -804,7 +822,7 @@ def _owned_container(record, item, volume, scope):
         for alias in mount.aliases
         for root in (graph, scope.run_root, scope.volume_root)
     ) or any(
-        alias != volume.mountpoint.path
+        alias != volume_mountpoints.get(mount.name)
         for mount in item.mounts
         if mount.kind == "volume"
         for alias in mount.aliases
@@ -820,20 +838,27 @@ def _plan_targets(records, snapshot, containers, volumes):
         ident = record.workspace_id
         if any(_overlap(record.project, path.path) for path in storage_roots):
             _fail("engine-project-overlap", ident)
-        container, home = (
+        slot_name = "oc-box-slots-" + ident
+        if record.slot_volume is not None and record.slot_volume != slot_name:
+            _fail("invalid-registration", ident)
+        container, home, slot = (
             containers.get(record.container_name),
             volumes.get(record.home_volume),
+            volumes.get(slot_name),
         )
         if home is not None:
             _private_volume(record, home, scope)
+        if slot is not None:
+            _private_volume(record, slot, scope)
         if container is not None:
             if container.ident in containers:
                 # The full-ID command selector must not also name a foreign
                 # container, regardless of engine name/ID lookup precedence.
                 _fail("container-id-ambiguous", ident)
-            _owned_container(record, container, home, scope)
+            _owned_container(record, container, home, scope, slot_volume=slot)
         paths = (
             *((home.mountpoint,) if home is not None else ()),
+            *((slot.mountpoint,) if slot is not None else ()),
             *(container.writable_paths if container is not None else ()),
         )
         for other in containers.values():
@@ -843,6 +868,7 @@ def _plan_targets(records, snapshot, containers, volumes):
                 _fail("container-in-use", ident)
             if any(
                 (home is not None and mount.name == home.name)
+                or (slot is not None and mount.name == slot.name)
                 or any(
                     _overlap(source, path.path)
                     for source in (mount.source, *mount.aliases)
@@ -858,14 +884,16 @@ def _plan_targets(records, snapshot, containers, volumes):
         if any(
             _storage_overlap(path, other.mountpoint)
             for other in volumes.values()
-            if other is not home and other.mountpoint is not None
+            if other is not home and other is not slot and other.mountpoint is not None
             for path in paths
         ):
             _fail("workspace-storage-in-use", ident)
-        targets.append(WorkspaceTargets(record, container, home))
+        targets.append(WorkspaceTargets(record, container, home, slot))
 
     container_names = {record.container_name for record in records}
-    volume_names = {record.home_volume for record in records}
+    volume_names = {record.home_volume for record in records} | {
+        "oc-box-slots-" + record.workspace_id for record in records
+    }
     if any(
         name not in container_names
         and (
@@ -968,7 +996,11 @@ def _command_targets(resource):
         return resource.container_id, resource.name
     if (
         resource.kind == "volume"
-        and resource.name == "oc-box-home-" + resource.workspace_id
+        and resource.name
+        in (
+            "oc-box-home-" + resource.workspace_id,
+            "oc-box-slots-" + resource.workspace_id,
+        )
         and resource.container_id is None
     ):
         return (resource.name,)
@@ -994,7 +1026,11 @@ def _execution_steps(plan):
         if not _matches(_WORKSPACE_ID, ident) or ident <= previous:
             _refuse("invalid-review")
         previous = ident
-        container, volume = workspace.container, workspace.home_volume
+        container, volume, slot = (
+            workspace.container,
+            workspace.home_volume,
+            workspace.slot_volume,
+        )
         if container is not None:
             if type(container) is not ContainerInspection:
                 _refuse("invalid-review")
@@ -1008,6 +1044,10 @@ def _execution_steps(plan):
             if type(volume) is not VolumeInspection:
                 _refuse("invalid-review")
             steps.append((index, ResourceRef(ident, "volume", volume.name)))
+        if slot is not None:
+            if type(slot) is not VolumeInspection:
+                _refuse("invalid-review")
+            steps.append((index, ResourceRef(ident, "volume", slot.name)))
     if any(not _command_targets(resource) for _, resource in steps):
         _refuse("invalid-review")
     return tuple(steps)
@@ -1039,13 +1079,18 @@ def _revalidate(expected, engine, retired_ids, check):
         _refuse("plan-changed")
 
 
-def _without_resource(plan, index, kind):
+def _without_resource(plan, index, kind, name=None):
     workspace = plan.workspaces[index]
-    updated = (
-        replace(workspace, container=None)
-        if kind == "container"
-        else replace(workspace, home_volume=None)
-    )
+    if kind == "container":
+        updated = replace(workspace, container=None)
+    elif (
+        name is not None
+        and workspace.slot_volume is not None
+        and name == workspace.slot_volume.name
+    ):
+        updated = replace(workspace, slot_volume=None)
+    else:
+        updated = replace(workspace, home_volume=None)
     return replace(
         plan,
         workspaces=(*plan.workspaces[:index], updated, *plan.workspaces[index + 1 :]),
@@ -1131,7 +1176,9 @@ def execute_workspace_plan(
                         _refuse("absence-unverified")
                     if absent is not True:
                         _refuse("absence-unverified")
-                    expected = _without_resource(expected, index, resource.kind)
+                    expected = _without_resource(
+                        expected, index, resource.kind, resource.name
+                    )
                     if resource.container_id is not None:
                         retired.add(resource.container_id)
                     # Revalidate the whole scope, not only the next volume;

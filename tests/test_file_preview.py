@@ -583,3 +583,33 @@ class PreviewAdmissionTests(unittest.TestCase):
             with self.subTest(state=state):
                 self.assertIn(source, inventory(state))
         self.assertIn(source, inventory(stopped, shared=True))
+
+    def test_verify_roots_allows_ro_slot_mount_without_exposing_it_in_preview_roots(
+        self,
+    ):
+        slot_name = "oc-box-slots-" + self.data["id"]
+        slot_mount = {
+            "Type": "volume",
+            "Name": slot_name,
+            "Source": "/synthetic/slots",
+            "Destination": "/opt/oc-box/runtime/.oc-box-native-slots",
+            "RW": False,
+        }
+        slotted_info = {**self.info, "Mounts": [*self.info["Mounts"], slot_mount]}
+        verified = file_preview.verify_roots(box, self.data, slotted_info)
+        self.assertIsNotNone(verified)
+        cid, roots, home_source = verified
+        self.assertEqual(cid, self.container_id)
+        self.assertEqual(roots, (box.container_project(self.data), self.data["home"]))
+        self.assertNotIn("/opt/oc-box/runtime/.oc-box-native-slots", roots)
+        self.assertEqual(home_source, "/synthetic/volume")
+
+        for bad in (
+            {**slot_mount, "RW": True},
+            {**slot_mount, "Name": "oc-box-slots-" + "f" * 32},
+            {**slot_mount, "SubPath": "sub"},
+            {**slot_mount, "Type": "bind"},
+        ):
+            with self.subTest(bad=bad):
+                bad_info = {**self.info, "Mounts": [*self.info["Mounts"], bad]}
+                self.assertIsNone(file_preview.verify_roots(box, self.data, bad_info))

@@ -2184,3 +2184,72 @@ class GuardedDiscardTests(unittest.TestCase):
         self.assertEqual(json.loads(archive.read_bytes()), invalid)
         self.assertFalse(self.retired.exists())
         self.assert_original_evidence()
+
+    def test_guarded_discard_disposes_slot_workspace_in_strict_order(self):
+        ident = self.data["id"]
+        slot_name = "oc-box-slots-" + ident
+        slot_dir = self.home.parent.parent / slot_name
+        slot_data = slot_dir / "_data"
+        slot_data.mkdir(parents=True, mode=0o700)
+        slot_vol = {
+            "Name": slot_name,
+            "Driver": "local",
+            "Scope": "local",
+            "Anonymous": False,
+            "Options": {},
+            "CreatedAt": CREATED,
+            "Mountpoint": str(slot_data),
+            "MountCount": 0,
+            "Labels": {
+                "io.oc-box.workspace": ident,
+                "io.oc-box.role": "runtime-slots",
+            },
+        }
+        self.data["slot_volume"] = slot_name
+        box.atomic_json(self.path, self.data)
+        self.old["Mounts"].append(
+            {
+                "Type": "volume",
+                "Name": slot_name,
+                "Source": str(slot_data),
+                "Destination": "/opt/oc-box/runtime/.oc-box-native-slots",
+                "RW": False,
+            }
+        )
+        self.engine.volumes[slot_name] = slot_vol
+        self.path.with_name("native-runtime-guard.json").unlink()
+        slot_pending = native_runtime_guard.Record(
+            OLD,
+            self.name,
+            "2.4.1",
+            "d" * 64,
+            False,
+            native_runtime_guard.SLOT_LAYOUT,
+            slot_name,
+        )
+        slot_ready = replace(slot_pending, ready=True)
+        native_runtime_guard.publish(self.path, None, slot_pending)
+        native_runtime_guard.publish(self.path, slot_pending, slot_ready)
+
+        # Plain purge still refuses digest-slot!
+        with self.assertRaisesRegex(
+            discard.Refused, "does not support this runtime layout"
+        ):
+            discard._require_plain_history_runtime(slot_ready)
+
+        # Guarded discard disposes strictly container -> home_volume -> slot_volume.
+        with (
+            patch.object(discard, "Engine", return_value=self.engine),
+            patch.object(
+                discard.uninstall_tty, "confirm_review", return_value=True
+            ) as confirm,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(discard.discard(box, ident), 0)
+        self.assertIn(f"Remove runtime slots: {slot_name}", confirm.call_args.args[0])
+        self.assertEqual(
+            self.engine.removals,
+            [("container", OLD), ("volume", self.name), ("volume", slot_name)],
+        )
+        self.assertFalse(slot_dir.exists())
+        self.assertEqual(native_runtime_guard.load(self.path), slot_ready)

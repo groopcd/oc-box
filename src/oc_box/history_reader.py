@@ -2264,11 +2264,13 @@ class Reader:
         *,
         remaining,
         runtime_digest=None,
+        runtime_layout="npm-global",
         engine_env=None,
         audited_host=None,
     ):
         self.box, self.data, self.remaining = box, dict(data), remaining
         self._runtime_digest = runtime_digest
+        self._runtime_layout = runtime_layout
         self._engine_env = None if engine_env is None else dict(engine_env)
         self.audited_startup = audited_host is not None
         self.audited_host = audited_host
@@ -2398,6 +2400,7 @@ class Reader:
             if (
                 type(self._runtime_digest) is not str
                 or re.fullmatch(r"[a-f0-9]{64}", self._runtime_digest) is None
+                or self._runtime_layout not in ("npm-global", "digest-slot")
                 or self.box.CONTAINER_OPENCODE
                 != runtime_safeguard.PREFIX + "/bin/opencode"
                 or self.box.CONTAINER_OPENCODE not in arguments
@@ -2406,7 +2409,9 @@ class Reader:
             # The command action may itself invoke a second launcher-authored
             # Python bridge. Pin both levels, not just the first interpreter.
             command[-len(arguments) :] = runtime_safeguard.private_python(arguments)
-            command = runtime_safeguard.bound_command(command, self._runtime_digest)
+            command = runtime_safeguard.bound_command(
+                command, self._runtime_digest, layout=self._runtime_layout
+            )
         return self._container_command(command)
 
     def _startup_category(self):

@@ -1539,6 +1539,79 @@ class WorkspaceBackupTests(unittest.TestCase):
             )
         )
 
+    def test_make_backup_approves_owned_ro_slot_mount_excludes_bytes_and_refuses_rw_slot(
+        self,
+    ):
+        slot_name = "oc-box-slots-" + self.data["id"]
+        slot_dir = self.root / "slot-volume"
+        slot_dir.mkdir(mode=0o700)
+        (slot_dir / "secret-slot-bytes").write_bytes(b"do-not-archive-slot")
+        self.volumes[slot_name] = slot_dir
+        self.labels[slot_name] = self.data["id"]
+
+        original_podman = self.podman
+        slot_mount = {
+            "Type": "volume",
+            "Name": slot_name,
+            "Source": str(slot_dir),
+            "Destination": "/opt/oc-box/runtime/.oc-box-native-slots",
+            "RW": False,
+        }
+
+        def podman_with_slot(box_arg, *args, **kwargs):
+            if args[:2] == ("volume", "inspect") and args[2] == slot_name:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    json.dumps(
+                        [
+                            {
+                                "Name": slot_name,
+                                "Driver": "local",
+                                "Scope": "local",
+                                "Anonymous": False,
+                                "Options": {},
+                                "Mountpoint": str(slot_dir),
+                                "Labels": {
+                                    box.LABEL: self.data["id"],
+                                    "io.oc-box.role": "runtime-slots",
+                                },
+                            }
+                        ]
+                    ),
+                    "",
+                )
+            if args[:2] == ("container", "inspect"):
+                info = self.info()
+                info["Mounts"].append(dict(slot_mount))
+                return subprocess.CompletedProcess(args, 0, json.dumps([info]), "")
+            return original_podman(box_arg, *args, **kwargs)
+
+        with patch.object(backups, "command", side_effect=podman_with_slot):
+            self.backup(portable=True)
+        with crypto.opened(self.archive, [self.identity]) as (manifest, _, _):
+            self.assertTrue(
+                any(
+                    "protected runtime-slot volume bytes are excluded" in item
+                    for item in manifest["limitations"]
+                )
+            )
+            self.assertEqual(
+                set(manifest["components"]),
+                {"project.age", "home.age", "registry.age"},
+            )
+
+        # RW slot mount must be refused as an unapproved external mount!
+        self.archive.unlink()
+        slot_mount["RW"] = True
+        with (
+            patch.object(backups, "command", side_effect=podman_with_slot),
+            self.assertRaisesRegex(
+                crypto.BackupError, "additional bind mounts/volumes"
+            ),
+        ):
+            self.backup(portable=True)
+
 
 class ArchivePublicationTests(unittest.TestCase):
     def setUp(self):
