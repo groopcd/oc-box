@@ -24,12 +24,10 @@ if __package__:
     from . import (
         native_runtime_guard,
         workspace_control,
-        workspace_uninstall,
     )
 else:
     import native_runtime_guard
     import workspace_control
-    import workspace_uninstall
 
 
 SLOT_ROOT = "/opt/oc-box/runtime/.oc-box-native-slots"
@@ -288,6 +286,10 @@ def _open_pinned_data(
     slot_name: str,
     expected_data_stamp: tuple,
 ) -> int:
+    if __package__:
+        from . import workspace_uninstall
+    else:
+        import workspace_uninstall
     root = Path(volume_root)
     if not root.is_absolute() or ".." in root.parts or str(root) == "/":
         raise SlotError("storage-unsafe")
