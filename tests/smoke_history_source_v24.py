@@ -25,6 +25,7 @@ from test_history_reader import fake_box
 IDS = ("ses_quiet_root", "ses_quiet_child", "ses_quiet_second")
 TABLES = (
     "automation",
+    "blob_v2",
     "job",
     "kv",
     "machine",
@@ -33,6 +34,7 @@ TABLES = (
     "session_inbox",
     "session_message",
     "session_part",
+    "space",
     "event",
     "event_sequence",
     "migration",
@@ -69,9 +71,16 @@ def native(binary, home, release):
 def metadata(home):
     uri = source_database(home).as_uri() + "?mode=ro"
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+        existing = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM main.sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
         return [
-            db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall()
+            (table, db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall())
             for table in TABLES
+            if table in existing
         ]
 
 
@@ -165,7 +174,7 @@ def run(binary, release):
             seed(request, IDS[0], project)
             seed(request, IDS[1], project, parent=IDS[0])
             seed(request, IDS[2], project)
-        if release >= "2.4.2":
+        if tuple(int(part) for part in release.split(".")) >= (2, 4, 2):
             with (
                 contextlib.closing(sqlite3.connect(source_database(home))) as store,
                 store,

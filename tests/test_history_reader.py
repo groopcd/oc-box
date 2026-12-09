@@ -208,6 +208,7 @@ class SchedulerGuardTests(unittest.TestCase):
             reader._check_database(self.database)
         self.assertEqual(self.database.read_bytes(), before)
         self.assertEqual(list(self.root.iterdir()), [self.database])
+        self.assertIn("PRAGMA trusted_schema=OFF", queries)
         self.assertIn("PRAGMA query_only=ON", queries)
         self.assertTrue(any("SELECT 1" in query for query in queries))
         self.assertFalse(
@@ -736,6 +737,105 @@ class JobMetadataGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(reader.Refusal, "blob-state"):
             reader._check_24_blobs(alternate / "opencode", deadline)
 
+    def test_24_blobs_validates_all_entries_and_content_addressed_hashes(self):
+        self.audited_241_database()
+        root = self.database.parent
+        blobs = root / "blobs"
+        blobs.mkdir(mode=0o700)
+        deadline = time.monotonic() + 4
+        # Stock 2.4.5 content-addressed 64-hex files pass regardless of age.
+        digest = "a" * 64
+        hashed = blobs / digest
+        hashed.write_bytes(b"synthetic-blob")
+        old = time.time() - 30 * 24 * 3600
+        os.utime(hashed, (old, old))
+        reader._check_24_blobs(root, deadline)
+
+        # Hardlink on a valid 64-hex blob must refuse.
+        external = self.root / "linked-target"
+        os.link(hashed, external)
+        with self.assertRaisesRegex(reader.Refusal, "blob-state"):
+            reader._check_24_blobs(root, deadline)
+        external.unlink()
+        reader._check_24_blobs(root, deadline)
+
+        # Group/world-writable 64-hex blob must refuse.
+        for mode in (0o660, 0o602):
+            with self.subTest(mode=oct(mode)):
+                hashed.chmod(mode)
+                with self.assertRaisesRegex(reader.Refusal, "blob-state"):
+                    reader._check_24_blobs(root, deadline)
+        hashed.chmod(0o600)
+
+        # Foreign-owned entry must refuse.
+        real_stat = os.stat(hashed)
+        foreign = os.stat_result(
+            (
+                real_stat.st_mode,
+                real_stat.st_ino,
+                real_stat.st_dev,
+                real_stat.st_nlink,
+                os.getuid() + 1,
+                real_stat.st_gid,
+                real_stat.st_size,
+                real_stat.st_atime,
+                real_stat.st_mtime,
+                real_stat.st_ctime,
+            )
+        )
+        real_scandir = reader.os.scandir
+
+        class _ForeignEntry:
+            def __init__(self, entry):
+                self._entry = entry
+                self.name = entry.name
+
+            def stat(self, *, follow_symlinks=True):
+                return foreign
+
+        @contextlib.contextmanager
+        def _foreign_scandir(fd):
+            with real_scandir(fd) as entries:
+                yield (_ForeignEntry(entry) for entry in entries)
+
+        with (
+            patch.object(reader.os, "scandir", side_effect=_foreign_scandir),
+            self.assertRaisesRegex(reader.Refusal, "blob-state"),
+        ):
+            reader._check_24_blobs(root, deadline)
+        hashed.unlink()
+
+        # Unexpected filenames, uppercase hex, .part leftovers, subdirs, symlinks, FIFOs refuse.
+        for label, setup in (
+            ("unexpected-name", lambda: (blobs / "unexpected.txt").write_bytes(b"x")),
+            (
+                "part-temp-file",
+                lambda: (blobs / "blob_0123456789ab0123456789ABCD.part").write_bytes(
+                    b"x"
+                ),
+            ),
+            ("uppercase-hash", lambda: (blobs / ("A" * 64)).write_bytes(b"x")),
+            ("short-hash", lambda: (blobs / ("a" * 63)).write_bytes(b"x")),
+            ("long-hash", lambda: (blobs / ("a" * 65)).write_bytes(b"x")),
+            ("subdir-any", lambda: (blobs / "subdir").mkdir(mode=0o700)),
+            ("subdir-hash", lambda: (blobs / ("b" * 64)).mkdir(mode=0o700)),
+            (
+                "symlink-hash",
+                lambda: (blobs / ("c" * 64)).symlink_to(self.database),
+            ),
+            ("symlink-any", lambda: (blobs / "link").symlink_to(self.database)),
+            ("fifo-hash", lambda: os.mkfifo(blobs / ("d" * 64), 0o600)),
+        ):
+            with self.subTest(entry=label):
+                setup()
+                with self.assertRaisesRegex(reader.Refusal, "blob-state"):
+                    reader._check_24_blobs(root, deadline)
+                for item in list(blobs.iterdir()):
+                    if item.is_dir() and not item.is_symlink():
+                        item.rmdir()
+                    else:
+                        item.unlink()
+
     def test_unknown_kind_status_invalid_ids_and_timestamp_types_are_fixed_refusals(
         self,
     ):
@@ -1104,6 +1204,11 @@ class EnvironmentTests(unittest.TestCase):
             native.mkdir()
             candidate = native / "opencode.db"
 
+            valid_blob_id = "blob_da4dcdc69ffeOmSJnC3uWTBXgS"
+            valid_blob_hash = (
+                "0e7604836e5da632f91e2a9c868028a5c486ff0aec71386b7b127df37fc70b23"
+            )
+
             def create_db(*extra_sql):
                 candidate.unlink(missing_ok=True)
                 with contextlib.closing(sqlite3.connect(candidate)) as con, con:
@@ -1112,6 +1217,8 @@ class EnvironmentTests(unittest.TestCase):
                         JOB_SCHEMA,
                         KV_SCHEMA,
                         "CREATE TABLE machine (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL, key TEXT)",
+                        "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)",
+                        "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)",
                         "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
                         "revision INTEGER NOT NULL, PRIMARY KEY (space, key))",
                         "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)",
@@ -1119,10 +1226,14 @@ class EnvironmentTests(unittest.TestCase):
                         "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
                         "height INTEGER, duration_ms INTEGER, metadata TEXT, "
                         "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                        f"INSERT INTO blob_v2 VALUES ('{valid_blob_id}', NULL, '{valid_blob_hash}', "
+                        "'text/plain', 20, 'test.txt', NULL, NULL, NULL, NULL, 10, 10)",
+                        "CREATE TABLE account_state (id INTEGER PRIMARY KEY AUTOINCREMENT, active_account_id TEXT)",
+                        "ANALYZE",
                     ):
                         con.execute(schema)
                     for sql in extra_sql:
-                        con.execute(sql)
+                        con.executescript(sql)
 
             create_db()
             for release in ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0"):
@@ -1204,8 +1315,43 @@ class EnvironmentTests(unittest.TestCase):
                     "database-schema",
                 ),
                 (
+                    "sqlite-like-wildcard-X",
+                    "CREATE TABLE sqliteX (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "sqlite-like-wildcard-daemon",
+                    "CREATE TABLE sqlite2_daemon (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "sqlite-like-wildcard-upper",
+                    "CREATE TABLE SQLITE0_work (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "virtual-table-audited-name",
+                    "CREATE VIRTUAL TABLE event USING fts5vocab(nonexistent, instance)",
+                    "database-schema",
+                ),
+                (
+                    "virtual-table-sqliteV",
+                    "CREATE VIRTUAL TABLE sqliteV USING fts5(x)",
+                    "database-schema",
+                ),
+                (
                     "unexpected-space-row",
                     "INSERT INTO space VALUES ('sync', 'cursor', 'v1', 1)",
+                    "space-state",
+                ),
+                (
+                    "space-value-nul",
+                    "UPDATE space SET value = 'abc' || char(0) || 'def'",
+                    "space-state",
+                ),
+                (
+                    "space-value-whitespace",
+                    "UPDATE space SET value = 'abc def'",
                     "space-state",
                 ),
                 (
@@ -1217,6 +1363,51 @@ class EnvironmentTests(unittest.TestCase):
                     "bad-blob-v2-schema",
                     "ALTER TABLE blob_v2 ADD COLUMN extra TEXT",
                     "blob-schema",
+                ),
+                (
+                    "blob-v2-missing-cleanup-migration",
+                    "DELETE FROM migration WHERE id = '20261202051500_blob_hash_cleanup'",
+                    "migration-state",
+                ),
+                (
+                    "blob-v2-zero-cleanup-migration",
+                    "UPDATE migration SET time_completed = 0 WHERE id = '20261202051500_blob_hash_cleanup'",
+                    "migration-state",
+                ),
+                (
+                    "blob-v2-missing-migration-table",
+                    "DROP TABLE migration",
+                    "migration-state",
+                ),
+                (
+                    "blob-v2-traversal-id",
+                    f"UPDATE blob_v2 SET id = '../opencode.db' WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-nul-id",
+                    f"UPDATE blob_v2 SET id = '{valid_blob_id}' || char(0) || 'x' WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-bad-hash",
+                    f"UPDATE blob_v2 SET hash = '{'A' * 64}' WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-negative-bytes",
+                    f"UPDATE blob_v2 SET bytes = -1 WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-negative-created",
+                    f"UPDATE blob_v2 SET time_created = -1 WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-negative-updated",
+                    f"UPDATE blob_v2 SET time_updated = -1 WHERE id = '{valid_blob_id}'",
+                    "blob-state",
                 ),
                 (
                     "push-state",
@@ -1240,6 +1431,110 @@ class EnvironmentTests(unittest.TestCase):
                             lambda: 5,
                             purge_destination=True,
                         )
+
+    def test_2x_capability_tables_rejects_null_master_rows_virtual_shadow_and_limits(
+        self,
+    ):
+        for label, mutation in (
+            ("null-type", "UPDATE sqlite_master SET type = NULL WHERE name = 'extra'"),
+            ("null-name", "UPDATE sqlite_master SET name = NULL WHERE name = 'extra'"),
+            ("int-type", "UPDATE sqlite_master SET type = 123 WHERE name = 'extra'"),
+            ("int-name", "UPDATE sqlite_master SET name = 123 WHERE name = 'extra'"),
+        ):
+            with (
+                self.subTest(corruption=label),
+                contextlib.closing(sqlite3.connect(":memory:")) as con,
+            ):
+                con.execute(KV_SCHEMA)
+                con.execute("CREATE TABLE extra (id INT)")
+                con.execute("PRAGMA writable_schema = ON")
+                con.execute(mutation)
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+
+        # Direct virtual-table checks via both sqlite_master sql and PRAGMA main.table_list.
+        for label, ddl in (
+            (
+                "fts5vocab-audited-name",
+                "CREATE VIRTUAL TABLE event USING fts5vocab(nonexistent, instance)",
+            ),
+            ("fts5-sqliteV", "CREATE VIRTUAL TABLE sqliteV USING fts5(x)"),
+        ):
+            with (
+                self.subTest(virtual=label),
+                contextlib.closing(sqlite3.connect(":memory:")) as con,
+            ):
+                con.execute(KV_SCHEMA)
+                con.execute(ddl)
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+
+        # PRAGMA main.table_list rejects virtual, shadow, excess rows (>128), and mismatches.
+        class _FakeCursor:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+        for label, listed_rows in (
+            (
+                "shadow-entry",
+                [
+                    ("main", "kv", "table", 4, 0, 0),
+                    ("main", "event", "shadow", 2, 0, 0),
+                ],
+            ),
+            ("virtual-entry", [("main", "kv", "virtual", 4, 0, 0)]),
+            ("too-many-listed", [("main", "kv", "table", 4, 0, 0)] * 129),
+            ("mismatched-set", [("main", "sqlite_schema", "table", 5, 0, 0)]),
+        ):
+            with self.subTest(table_list=label):
+
+                class _Conn:
+                    def execute(self, sql, params=()):
+                        if "typeof(type)" in sql:
+                            return _FakeCursor([])
+                        if "SELECT name, sql FROM main.sqlite_master" in sql:
+                            return _FakeCursor(
+                                [("kv", "CREATE TABLE kv (key TEXT PRIMARY KEY)")]
+                            )
+                        if sql == "PRAGMA main.table_list":
+                            return _FakeCursor(listed_rows)
+                        raise AssertionError(sql)
+
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(_Conn())
+
+        # Bounded blob_v2 row cap refuses when rows exceed MAX_BLOB_ENTRIES.
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            con.execute(KV_SCHEMA)
+            con.execute(
+                "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)"
+            )
+            con.execute(
+                "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)"
+            )
+            con.execute(
+                "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+                "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+                "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+            )
+            for idx in range(3):
+                con.execute(
+                    "INSERT INTO blob_v2 VALUES (?, NULL, ?, 'text/plain', 1, NULL, NULL, NULL, NULL, NULL, 1, 1)",
+                    (f"blob_{idx:012x}0123456789ABCD", f"{idx:064x}"),
+                )
+            reader._check_2x_capability_tables(con)
+            with (
+                patch.object(reader, "MAX_BLOB_ENTRIES", 2),
+                self.assertRaisesRegex(reader.Refusal, "blob-state"),
+            ):
+                reader._check_2x_capability_tables(con)
 
     def test_guarded_purge_requires_completed_legacy_auth_migration_evidence(self):
         with contextlib.closing(sqlite3.connect(":memory:")) as connection:

@@ -263,25 +263,64 @@ _AUDITED_2X_TABLES = frozenset(
     )
 )
 _LEGACY_TABLES = frozenset(("session", "message", "part"))
+_SQLITE_INTERNAL_TABLES = frozenset(
+    (
+        "sqlite_sequence",
+        "sqlite_stat1",
+        "sqlite_stat2",
+        "sqlite_stat3",
+        "sqlite_stat4",
+    )
+)
+_SQLITE_LISTED_INTERNALS = _SQLITE_INTERNAL_TABLES | frozenset(
+    ("sqlite_schema", "sqlite_master")
+)
 _MAX_MIGRATIONS = 1024
 
 
 def _check_2x_capability_tables(connection):
     """Fail closed on unrecognized tables/objects, push state, space, or blob_v2 drift."""
     if connection.execute(
-        "SELECT 1 FROM main.sqlite_master WHERE type NOT IN ('table', 'index') LIMIT 1"
+        "SELECT 1 FROM main.sqlite_master WHERE "
+        "typeof(type) != 'text' OR type NOT IN ('table', 'index') "
+        "OR typeof(name) != 'text' LIMIT 1"
     ).fetchone():
         raise Refusal("database-schema")
     tables = connection.execute(
-        "SELECT name FROM main.sqlite_master "
-        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 129"
+        "SELECT name, sql FROM main.sqlite_master WHERE type = 'table' LIMIT 129"
     ).fetchall()
     if len(tables) > 128:
         raise Refusal("database-schema")
-    names = {row[0] for row in tables}
-    if any(type(name) is not str for name in names) or not names <= (
-        _AUDITED_2X_TABLES | _LEGACY_TABLES
-    ):
+    names = set()
+    for name, sql in tables:
+        if type(name) is not str:
+            raise Refusal("database-schema")
+        if name in _SQLITE_INTERNAL_TABLES:
+            continue
+        if (
+            type(sql) is not str
+            or re.match(r"CREATE\s+TABLE\s+", sql, re.IGNORECASE) is None
+        ):
+            raise Refusal("database-schema")
+        names.add(name)
+    if not names <= (_AUDITED_2X_TABLES | _LEGACY_TABLES):
+        raise Refusal("database-schema")
+    listed = connection.execute("PRAGMA main.table_list").fetchall()
+    if len(listed) > 128:
+        raise Refusal("database-schema")
+    listed_names = set()
+    for row in listed:
+        if (
+            len(row) < 3
+            or row[0] != "main"
+            or type(row[1]) is not str
+            or row[2] != "table"
+        ):
+            raise Refusal("database-schema")
+        if row[1] in _SQLITE_LISTED_INTERNALS:
+            continue
+        listed_names.add(row[1])
+    if listed_names != names:
         raise Refusal("database-schema")
     # Native 2.x can start push watchers even for an unregistered stdio server.
     # Refuse persisted settings, devices, bells and sent records without
@@ -313,7 +352,9 @@ def _check_2x_capability_tables(connection):
                 "typeof(space) = 'text' AND space COLLATE BINARY = '' "
                 "AND typeof(key) = 'text' AND key COLLATE BINARY = 'epoch' "
                 "AND typeof(value) = 'text' AND length(value) BETWEEN 1 AND 128 "
-                "AND length(CAST(value AS BLOB)) <= 512 "
+                "AND length(CAST(value AS BLOB)) = length(value) "
+                "AND instr(CAST(value AS BLOB), X'00') = 0 "
+                "AND value NOT GLOB '*[^A-Za-z0-9_-]*' "
                 "AND typeof(revision) = 'integer' AND revision >= 0"
                 ") LIMIT 1"
             ).fetchone()
@@ -340,6 +381,44 @@ def _check_2x_capability_tables(connection):
             },
             "blob-schema",
         )
+        _table_schema(
+            connection,
+            "migration",
+            {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
+            "migration-state",
+        )
+        cleanup = connection.execute(
+            "SELECT time_completed FROM migration WHERE typeof(id) = 'text' "
+            "AND id COLLATE BINARY = '20261202051500_blob_hash_cleanup' LIMIT 2"
+        ).fetchall()
+        if len(cleanup) != 1 or type(cleanup[0][0]) is not int or cleanup[0][0] <= 0:
+            raise Refusal("migration-state")
+        if (
+            connection.execute(
+                "SELECT 1 FROM blob_v2 LIMIT 1 OFFSET ?",
+                (MAX_BLOB_ENTRIES,),
+            ).fetchone()
+            is not None
+            or connection.execute(
+                "SELECT 1 FROM blob_v2 WHERE NOT ("
+                "typeof(id) = 'text' AND length(id) = 31 "
+                "AND length(CAST(id AS BLOB)) = 31 "
+                "AND instr(CAST(id AS BLOB), X'00') = 0 "
+                "AND substr(id, 1, 5) COLLATE BINARY = 'blob_' "
+                "AND substr(id, 6, 12) NOT GLOB '*[^0-9a-f]*' "
+                "AND substr(id, 18, 14) NOT GLOB '*[^0-9A-Za-z]*' "
+                "AND typeof(hash) = 'text' AND length(hash) = 64 "
+                "AND length(CAST(hash AS BLOB)) = 64 "
+                "AND instr(CAST(hash AS BLOB), X'00') = 0 "
+                "AND hash NOT GLOB '*[^0-9a-f]*' "
+                "AND typeof(bytes) = 'integer' AND bytes >= 0 "
+                "AND typeof(time_created) = 'integer' AND time_created >= 0 "
+                "AND typeof(time_updated) = 'integer' AND time_updated >= 0"
+                ") LIMIT 1"
+            ).fetchone()
+            is not None
+        ):
+            raise Refusal("blob-state")
     return names
 
 
@@ -816,16 +895,19 @@ def _check_24_blobs(root, deadline):
                     check_budget()
                     if count > MAX_BLOB_ENTRIES:
                         raise Refusal("blob-state")
-                    if entry.name.startswith("blob_"):
-                        info = entry.stat(follow_symlinks=False)
-                        if (
-                            not stat.S_ISREG(info.st_mode)
-                            or info.st_uid != os.getuid()
-                            or info.st_nlink != 1
-                            or info.st_mode & 0o022
-                            or info.st_mtime <= cutoff
-                        ):
-                            raise Refusal("blob-state")
+                    name = entry.name
+                    legacy = re.fullmatch(r"blob_[A-Za-z0-9_-]+", name) is not None
+                    if not legacy and re.fullmatch(r"[0-9a-f]{64}", name) is None:
+                        raise Refusal("blob-state")
+                    info = entry.stat(follow_symlinks=False)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.getuid()
+                        or info.st_nlink != 1
+                        or info.st_mode & 0o022
+                        or (legacy and info.st_mtime <= cutoff)
+                    ):
+                        raise Refusal("blob-state")
             check_budget()
             if (
                 check(os.stat("blobs", dir_fd=data_fd, follow_symlinks=False))
@@ -950,6 +1032,7 @@ def _check_database(
                 connection.set_progress_handler(
                     lambda: int(time.monotonic() >= deadline), 1000
                 )
+            connection.execute("PRAGMA trusted_schema=OFF")
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
             scheduler = _check_scheduler(connection, profile)

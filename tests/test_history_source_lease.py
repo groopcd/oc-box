@@ -1446,6 +1446,17 @@ class Database24Tests(unittest.TestCase):
             "height INTEGER, duration_ms INTEGER, metadata TEXT, "
             "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
         )
+        valid_blob_id = "blob_da4dcdc69ffeOmSJnC3uWTBXgS"
+        valid_blob_hash = (
+            "0e7604836e5da632f91e2a9c868028a5c486ff0aec71386b7b127df37fc70b23"
+        )
+        cleanup_migration = (
+            "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)"
+        )
+        valid_blob_row = (
+            f"INSERT INTO blob_v2 VALUES ('{valid_blob_id}', NULL, '{valid_blob_hash}', "
+            "'text/plain', 20, 'test.txt', NULL, NULL, NULL, NULL, 10, 10)"
+        )
         # Positive capability checks across 2.4.3 (space), 2.4.5 (+blob_v2), and future 2.5.0.
         self.create()
         self.update(space_schema)
@@ -1457,6 +1468,13 @@ class Database24Tests(unittest.TestCase):
         self.update("UPDATE space SET revision = 7")
         self.assertIsNone(self.check("2.4.3"))
         self.update(blob_v2_schema)
+        self.update(cleanup_migration)
+        self.update(valid_blob_row)
+        # Legitimate SQLite internal tables (sqlite_sequence, sqlite_stat1) still pass.
+        self.update(
+            "CREATE TABLE account_state (id INTEGER PRIMARY KEY AUTOINCREMENT, active_account_id TEXT)"
+        )
+        self.update("ANALYZE")
         for release in ("2.4.5", "2.5.0"):
             with self.subTest(full_245_schema=release):
                 self.assertIsNone(self.check(release))
@@ -1468,11 +1486,41 @@ class Database24Tests(unittest.TestCase):
             )
         self.assertIsNone(self.check("2.5.0"))
 
-        # Fail-closed unknown table and view checks.
+        # Fail-closed unknown table, LIKE-wildcard, virtual table, space, blob_v2, and migration checks.
         for label, sql, category in (
             (
                 "unknown-table",
                 "CREATE TABLE future_daemon (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "sqlite-like-wildcard-X",
+                "CREATE TABLE sqliteX (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "sqlite-like-wildcard-daemon",
+                "CREATE TABLE sqlite2_daemon (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "sqlite-like-wildcard-upper",
+                "CREATE TABLE SQLITE0_work (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "sqlite-like-wildcard-V",
+                "CREATE TABLE sqliteV (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "virtual-table-audited-name",
+                "CREATE VIRTUAL TABLE event USING fts5vocab(nonexistent, instance)",
+                "database-schema",
+            ),
+            (
+                "virtual-table-sqliteV",
+                "CREATE VIRTUAL TABLE sqliteV USING fts5(x)",
                 "database-schema",
             ),
             (
@@ -1503,6 +1551,26 @@ class Database24Tests(unittest.TestCase):
             (
                 "space-oversized-value",
                 f"UPDATE space SET value = '{'x' * 129}'",
+                "space-state",
+            ),
+            (
+                "space-nul-value",
+                "UPDATE space SET value = 'abc' || char(0) || 'def'",
+                "space-state",
+            ),
+            (
+                "space-whitespace-value",
+                "UPDATE space SET value = 'abc def'",
+                "space-state",
+            ),
+            (
+                "space-newline-value",
+                "UPDATE space SET value = 'abc' || char(10) || 'def'",
+                "space-state",
+            ),
+            (
+                "space-non-ascii-value",
+                "UPDATE space SET value = 'abcé'",
                 "space-state",
             ),
             (
@@ -1540,6 +1608,91 @@ class Database24Tests(unittest.TestCase):
                 "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
                 "blob-schema",
             ),
+            (
+                "blob-v2-missing-cleanup-migration",
+                "DELETE FROM migration WHERE id = '20261202051500_blob_hash_cleanup'",
+                "migration-state",
+            ),
+            (
+                "blob-v2-zero-cleanup-migration",
+                "UPDATE migration SET time_completed = 0 WHERE id = '20261202051500_blob_hash_cleanup'",
+                "migration-state",
+            ),
+            (
+                "blob-v2-text-cleanup-migration",
+                "UPDATE migration SET time_completed = 'soon' WHERE id = '20261202051500_blob_hash_cleanup'",
+                "migration-state",
+            ),
+            (
+                "blob-v2-traversal-id",
+                f"UPDATE blob_v2 SET id = '../opencode.db' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-slash-id",
+                f"UPDATE blob_v2 SET id = 'blob_0123456789ab0123456789/BCD' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-dotdot-id",
+                f"UPDATE blob_v2 SET id = 'blob_0123456789ab..23456789ABCD' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-nul-id",
+                f"UPDATE blob_v2 SET id = '{valid_blob_id}' || char(0) || 'x' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-upper-hex-id",
+                f"UPDATE blob_v2 SET id = 'blob_0123456789AB0123456789ABCD' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-null-id",
+                f"UPDATE blob_v2 SET id = NULL WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-upper-hash",
+                f"UPDATE blob_v2 SET hash = '{'A' * 64}' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-short-hash",
+                f"UPDATE blob_v2 SET hash = '{'a' * 63}' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-nul-hash",
+                f"UPDATE blob_v2 SET hash = '{'a' * 64}' || char(0) WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-negative-bytes",
+                f"UPDATE blob_v2 SET bytes = -1 WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-text-bytes",
+                f"UPDATE blob_v2 SET bytes = 'ten' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-negative-created",
+                f"UPDATE blob_v2 SET time_created = -1 WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-negative-updated",
+                f"UPDATE blob_v2 SET time_updated = -1 WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-real-updated",
+                f"UPDATE blob_v2 SET time_updated = 1.5 WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
             ("migration-empty", "DELETE FROM migration", "migration-state"),
             (
                 "migration-bad-id",
@@ -1569,6 +1722,8 @@ class Database24Tests(unittest.TestCase):
                     "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)"
                 )
                 self.update(blob_v2_schema)
+                self.update(cleanup_migration)
+                self.update(valid_blob_row)
                 with contextlib.closing(sqlite3.connect(self.database)) as con, con:
                     con.executescript(sql)
                 before = self.database.read_bytes()
@@ -1815,6 +1970,41 @@ class Database24Tests(unittest.TestCase):
         with self.assertRaisesRegex(bridge.HistorySourceError, "^blob-state$"):
             self.check()
         self.assertTrue(old.is_file())
+        old.unlink()
+        # Valid 2.4.5 64-hex content-addressed blob passes; unknown names/symlinks/subdirs refuse.
+        hashed = blobs / ("f" * 64)
+        hashed.write_bytes(b"ok")
+        self.assertIsNone(self.check("2.4.5"))
+        hashed.unlink()
+        for label, setup in (
+            ("unexpected-file", lambda: (blobs / "stray.bin").write_bytes(b"x")),
+            ("subdir", lambda: (blobs / "nested").mkdir(mode=0o700)),
+            ("symlink", lambda: (blobs / ("e" * 64)).symlink_to(self.database)),
+        ):
+            with self.subTest(blob_entry=label):
+                setup()
+                with self.assertRaisesRegex(bridge.HistorySourceError, "^blob-state$"):
+                    self.check("2.4.5")
+                for item in list(blobs.iterdir()):
+                    if item.is_dir() and not item.is_symlink():
+                        item.rmdir()
+                    else:
+                        item.unlink()
+
+    def test_history_source_database_disables_trusted_schema(self):
+        self.create()
+        connect = sqlite3.connect
+        queries = []
+
+        def observed(*args, **kwargs):
+            result = connect(*args, **kwargs)
+            result.set_trace_callback(queries.append)
+            return result
+
+        with patch.object(bridge.sqlite3, "connect", side_effect=observed):
+            self.assertIsNone(self.check("2.4.5"))
+        self.assertIn("PRAGMA trusted_schema=OFF", queries)
+        self.assertIn("PRAGMA query_only=ON", queries)
 
     def test_committed_queue_in_wal_is_visible_and_cross_phase_binding_is_enforced(
         self,

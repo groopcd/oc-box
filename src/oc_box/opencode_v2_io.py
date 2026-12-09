@@ -1502,6 +1502,7 @@ def history_source_database(
                 connection.set_progress_handler(
                     lambda: int(time.monotonic() >= deadline), 1000
                 )
+            connection.execute("PRAGMA trusted_schema=OFF")
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
 
