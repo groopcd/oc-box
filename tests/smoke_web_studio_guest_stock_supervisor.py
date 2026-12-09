@@ -37,6 +37,9 @@ _GUEST_MOUNTS = """
 root=$1
 shift
 cd /
+if [ -d "$root/etc" ]; then
+    /usr/bin/mount --no-mtab --bind "$root/etc" /etc
+fi
 /usr/bin/mount --no-mtab --bind "$root/opt" /opt
 /usr/bin/mount --no-mtab --bind "$root/tmp" /tmp
 exec "$@"
@@ -58,6 +61,8 @@ def _stage(root, binary):
     source = os.open(binary, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
     target = root / supervisor.NATIVE.removeprefix("/")
     target.parent.mkdir(parents=True)
+    if os.geteuid() != 0:
+        (root / "etc").mkdir(mode=0o755)
     (root / "tmp").mkdir()
     (root / "tmp").chmod(0o1777)
     with os.fdopen(source, "rb") as stream, target.open("xb") as output:
@@ -193,10 +198,12 @@ def _exercise(root):
                     and fence.lookup(path, data["id"]).phase is fence.Phase.ARMED,
                     "The local exec did not match the held original launch.",
                 )
+                user_flags = ("--user", "--map-root-user") if os.geteuid() != 0 else ()
                 register(
                     subprocess.Popen(
                         (
                             "/usr/bin/unshare",
+                            *user_flags,
                             "--mount",
                             "--propagation",
                             "private",
