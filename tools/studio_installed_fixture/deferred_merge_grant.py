@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 import re
+import socket
 from time import monotonic
 from weakref import WeakSet
 
@@ -12,6 +13,7 @@ from oc_box.web_manager_access import Capability
 from oc_box.web_manager_native_pair import OriginalPairTransport
 
 from . import deferred_merge_witness as merge
+from . import foreground_controls as controls
 from . import send_coordination as send
 from . import workspace_release_coordination as relay
 
@@ -321,8 +323,12 @@ class CurrentGrantChannel(relay._ReleaseChild):
             initial = relay._live_repeat(
                 run, self._scope_root(run), self._scope, self._deadline
             )
-            raw = relay._read_one(
-                self._sock, self._parent, self._current, self._deadline
+            raw = controls._read_parent_authenticated_one(
+                self._sock,
+                self._parent,
+                self._current,
+                self._deadline,
+                limit=514,
             )
             stale, started = _decode(raw, self._scope)
             final = relay._repeat_binding(run, self._scope_root(run), self._scope)
@@ -335,6 +341,42 @@ class CurrentGrantChannel(relay._ReleaseChild):
         root = run.transport._selected.session
         _require(relay._digest(root) == self._scope.root_sha256)
         return root
+
+
+def receive_on(result, run):
+    """Consume one parent-delivered ODM1 packet on the primary result socket."""
+    try:
+        _require(
+            type(result) is controls._ChildResult
+            and result._role == "primary"
+            and result._deferred_enabled is True
+            and not result._deferred_grant_spent
+            and not result._spent
+        )
+        result._deferred_grant_spent = True
+        result._owned()
+        result._current()
+        root = run.transport._selected.session
+        _require(relay._digest(root) == result._scope.root_sha256)
+        initial = relay._live_repeat(run, root, result._scope, result._deadline)
+        raw = controls._read_parent_authenticated_one(
+            result._sock,
+            result._parent,
+            result._current,
+            result._deadline,
+            limit=514,
+        )
+        stale, started = _decode(raw, result._scope)
+        final = relay._repeat_binding(run, root, result._scope)
+        _require(relay._same_binding(initial, final))
+        result._deferred_grant_received = True
+        retired = RetiredGrant(stale, result._scope, started)
+        _ISSUED.add(retired)
+        return retired
+    except merge.DeferredMergeUnverified:
+        raise
+    except Exception:
+        raise merge.DeferredMergeUnverified() from None
 
 
 class GrantRelay(relay.WorkspaceReleaseRelay):
@@ -352,7 +394,9 @@ class GrantRelay(relay.WorkspaceReleaseRelay):
                 send._remaining(self._deadline)
                 earlier._peek()
 
-            raw = relay._read_one(self._sock, earlier._pid, current, self._deadline)
+            raw = controls._read_authenticated_one(
+                self._sock, earlier, current, self._deadline, limit=514
+            )
             _decode(raw, self._scope)
             code = earlier.reap(
                 deadline=min(self._deadline, monotonic() + send._MAX_SECONDS)
@@ -377,5 +421,29 @@ class GrantRelay(relay.WorkspaceReleaseRelay):
                     current._live()
 
                 relay._write_one(self._sock, self._packet, held)
+        finally:
+            self.close()
+
+    def deliver_on(self, sock, current):
+        """Deliver the verified collected ODM1 packet onto a bound control socket."""
+        self._owned()
+        _require(self._phase == "collected" and self._loan.fileno() < 0)
+        self._phase = "spent"
+        try:
+            with relay._fixed_errors():
+                _require(
+                    type(current) is send.HeldSendChild
+                    and current._process is not self._primary._process
+                    and current._pid != self._primary._pid
+                    and type(sock) is socket.socket
+                    and sock.fileno() >= 3
+                )
+                _decode(self._packet, self._scope)
+
+                def held():
+                    send._remaining(self._deadline)
+                    current._live()
+
+                relay._write_one(sock, self._packet, held)
         finally:
             self.close()

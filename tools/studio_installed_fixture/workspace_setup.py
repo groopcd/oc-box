@@ -529,10 +529,15 @@ class PreparedSendWorkspace:
         """Recheck retained exact resources, separately from owner exit evidence."""
         self._verify(deadline, initial=False)
 
+    @property
+    def has_archived_tree(self):
+        """True only after manager archived-tree staging completed cleanly."""
+        return self._manager_seed is not None and self._manager_seed.completed()
+
     def require_session_backup_seed(self, *, initial, deadline):
-        """The unarchived backup seed cannot reuse a manager-staged source."""
+        """Allow session-backup seeding on untouched or cleanly manager-staged setups."""
         if self._manager_seed is not None:
-            _require(not self._manager_seed.attempted())
+            _require(not self._manager_seed.failed())
         self._verify(deadline, initial=initial)
 
     def adopt_archive_restore(self, restore_witness, *, deadline):
@@ -686,6 +691,7 @@ def prepare_send_workspace(
                     prepared.pin(str(project), str(home), deadline=_until(deadline, 10))
                 )
                 baseline = prepared._snapshot_sqlite(pins, _until(deadline, 10)).digests
+                expected_stop_token = None
                 extra = None
                 manager_seed_attempted = manager_seed_failed = False
                 active_manager_seed = None
@@ -746,7 +752,14 @@ def prepare_send_workspace(
                         if initial:
                             _require(
                                 row["State"] == stopped
-                                and stop_intent is None
+                                and stop_intent == expected_stop_token
+                                and (
+                                    expected_stop_token is None
+                                    or workspace_control.unchanged(
+                                        path, expected_stop_token
+                                    )
+                                    is True
+                                )
                                 and not os.path.lexists(
                                     path.with_name("sessions-v2.json")
                                 )
@@ -782,6 +795,7 @@ def prepare_send_workspace(
             def manager_seed(original, stage, deadline):
                 nonlocal \
                     baseline, \
+                    expected_stop_token, \
                     manager_seed_attempted, \
                     manager_seed_failed, \
                     active_manager_seed
@@ -804,13 +818,15 @@ def prepare_send_workspace(
                     manager_seed_attempted = manager_seed_failed = True
                     active_manager_seed = stage
                     try:
+                        stop_token = stage.capture_stop()
                         result = stage.run()
                         captured = stage.verify_stopped_metadata()
                         _require(
-                            workspace_control.observe(path) is None
+                            workspace_control.unchanged(path, stop_token) is True
                             and not os.path.lexists(path.with_name("sessions-v2.json"))
                         )
                         baseline = captured
+                        expected_stop_token = stop_token
                         verify(deadline, initial=True, completed_manager_seed=stage)
                         manager_seed_failed = False
                         return result
@@ -827,6 +843,15 @@ def prepare_send_workspace(
 
             manager_seed.enrollment_is_current = enrollment_is_current
             manager_seed.attempted = lambda: manager_seed_attempted
+            manager_seed.completed = lambda: (
+                manager_seed_attempted
+                and not manager_seed_failed
+                and active_manager_seed is None
+            )
+            manager_seed.failed = lambda: (
+                manager_seed_attempted
+                and (manager_seed_failed or active_manager_seed is not None)
+            )
 
             def adopt_restore(original, witness, deadline):
                 nonlocal extra

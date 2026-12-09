@@ -199,6 +199,32 @@ class DeferredReceipt:
     __slots__ = ("__weakref__",)
 
 
+_DEFERRED_FIELDS = frozenset(
+    {
+        "document",
+        "scope",
+        "mirror_before_sha256",
+        "mirror_after_sha256",
+        "snapshots",
+        "primary_stopped_turns_sha256",
+    }
+)
+_DOCUMENT_FIELDS = frozenset(
+    {"read_capabilities", "operation_capabilities", "absent_routes"}
+)
+_SCOPE_FIELDS = frozenset(
+    {"workspace_id", "container_id", "project_sha256", "home_sha256"}
+)
+_SNAPSHOT_NAMES = ("before", "after_stale", "after_forged")
+_SNAPSHOT_FIELDS = frozenset(
+    {"scope_sha256", "workspace_state_sha256", "host_mirror_sha256"}
+)
+_READ_CAPABILITIES = frozenset(value.value for value in grant.Capability)
+_OPERATION_CAPABILITIES = frozenset(value.value for value in merge.operations.Operation)
+_FORBIDDEN_OPERATIONS = frozenset({merge._MERGE.value, "session-merge"})
+_NO_ROUTE_TEXT = tuple(route.decode("ascii") for route in grant._NO_ROUTE)
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _Attestation:
     owner: tuple
@@ -209,22 +235,234 @@ class _Attestation:
     observed: DeferredObservations
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _CrossProcessAttestation:
+    owner: tuple
+    binding: tuple
+    deadline: float
+    held: object
+    scope: object
+    observed: DeferredObservations
+
+
+def _validate_observations(observed, *, scope, sends):
+    _require(
+        type(observed) is DeferredObservations
+        and type(observed.document) is grant.DocumentObservation
+        and type(scope) is grant.relay.ReleaseScope
+        and type(sends) is dict
+        and sends.keys() == set(_ROLES)
+    )
+    read_caps = observed.document.read_capabilities
+    op_caps = observed.document.operation_capabilities
+    _require(
+        type(read_caps) is tuple
+        and list(read_caps) == sorted(set(read_caps))
+        and set(read_caps) <= _READ_CAPABILITIES
+        and grant.Capability.SESSIONS.value in read_caps
+        and type(op_caps) is tuple
+        and list(op_caps) == sorted(set(op_caps))
+        and set(op_caps) <= _OPERATION_CAPABILITIES
+        and _FORBIDDEN_OPERATIONS.isdisjoint(op_caps)
+        and observed.document.absent_routes == grant._NO_ROUTE
+    )
+    binding = observed.scope
+    _require(
+        type(binding) is dict
+        and binding.keys() == _SCOPE_FIELDS
+        and type(binding["workspace_id"]) is str
+        and re.fullmatch(r"[0-9a-f]{32}", binding["workspace_id"]) is not None
+        and grant.relay._digest(binding["workspace_id"]) == scope.workspace_sha256
+        and merge._is_digest(binding["container_id"])
+        and grant.relay._digest(binding["container_id"]) == scope.container_sha256
+        and merge._is_digest(binding["project_sha256"])
+        and merge._is_digest(binding["home_sha256"])
+        and merge._is_digest(observed.mirror_before_sha256)
+        and observed.mirror_after_sha256 == observed.mirror_before_sha256
+    )
+    expected_scope = store._workspace_digest(b"scope", binding)
+    snapshots = observed.snapshots
+    _require(type(snapshots) is dict and snapshots.keys() == set(_SNAPSHOT_NAMES))
+    first = snapshots["before"]
+    for name in _SNAPSHOT_NAMES:
+        row = snapshots[name]
+        _require(
+            type(row) is dict
+            and row.keys() == _SNAPSHOT_FIELDS
+            and all(map(merge._is_digest, row.values()))
+            and row["scope_sha256"] == expected_scope
+            and row["host_mirror_sha256"] == observed.mirror_before_sha256
+            and row == first
+        )
+    expected_turns = store._workspace_digest(
+        b"native-turns", [sends[role]["native"] for role in _ROLES]
+    )
+    _require(observed.primary_stopped_turns_sha256 == expected_turns)
+
+
+def _wire_observations(observed):
+    return {
+        "document": {
+            "read_capabilities": list(observed.document.read_capabilities),
+            "operation_capabilities": list(observed.document.operation_capabilities),
+            "absent_routes": list(_NO_ROUTE_TEXT),
+        },
+        "scope": dict(observed.scope),
+        "mirror_before_sha256": observed.mirror_before_sha256,
+        "mirror_after_sha256": observed.mirror_after_sha256,
+        "snapshots": {key: dict(observed.snapshots[key]) for key in _SNAPSHOT_NAMES},
+        "primary_stopped_turns_sha256": observed.primary_stopped_turns_sha256,
+    }
+
+
+def _export_receipt(receipt, *, scope, sends, deadline):
+    """Consume one genuine local DeferredReceipt and seal its canonical fields."""
+    _require(
+        type(receipt) is DeferredReceipt and type(scope) is grant.relay.ReleaseScope
+    )
+    found = _FINISHED.get(receipt)
+    if type(found) is not _Attestation:
+        _FINISHED.pop(receipt, None)
+        raise merge.DeferredMergeUnverified()
+    owner_pid, workspace, container, root = found.binding
+    if not (
+        owner_pid == os.getpid()
+        and grant.relay._digest(workspace) == scope.workspace_sha256
+        and grant.relay._digest(container) == scope.container_sha256
+        and grant.relay._digest(root) == scope.root_sha256
+    ):
+        _FINISHED.pop(receipt, None)
+        raise merge.DeferredMergeUnverified()
+    observed = consume(
+        receipt,
+        primary_owner_pid=owner_pid,
+        workspace=workspace,
+        container=container,
+        root=root,
+        deadline=deadline,
+    )
+    _validate_observations(observed, scope=scope, sends=sends)
+    return _wire_observations(observed)
+
+
+def _decode_deferred(raw, *, scope, sends):
+    """Validate and reconstruct DeferredObservations from a sealed OSR3 payload."""
+    _require(
+        type(raw) is dict
+        and raw.keys() == _DEFERRED_FIELDS
+        and type(raw["document"]) is dict
+        and raw["document"].keys() == _DOCUMENT_FIELDS
+        and type(raw["scope"]) is dict
+        and raw["scope"].keys() == _SCOPE_FIELDS
+        and type(raw["snapshots"]) is dict
+        and raw["snapshots"].keys() == set(_SNAPSHOT_NAMES)
+    )
+    doc = raw["document"]
+    read_caps, op_caps, routes = (
+        doc["read_capabilities"],
+        doc["operation_capabilities"],
+        doc["absent_routes"],
+    )
+    _require(
+        type(read_caps) is list
+        and type(op_caps) is list
+        and type(routes) is list
+        and all(type(item) is str for item in (*read_caps, *op_caps, *routes))
+        and tuple(routes) == _NO_ROUTE_TEXT
+    )
+    observed = DeferredObservations(
+        grant.DocumentObservation(tuple(read_caps), tuple(op_caps), grant._NO_ROUTE),
+        dict(raw["scope"]),
+        raw["mirror_before_sha256"],
+        raw["mirror_after_sha256"],
+        {
+            key: dict(raw["snapshots"][key])
+            for key in _SNAPSHOT_NAMES
+            if type(raw["snapshots"][key]) is dict
+        },
+        raw["primary_stopped_turns_sha256"],
+    )
+    _validate_observations(observed, scope=scope, sends=sends)
+    _require(_wire_observations(observed) == raw)
+    return observed
+
+
+def _enroll_cross_process(plan, observed, *, deadline):
+    """Enroll one cross-process DeferredReceipt only from an authenticated parent reap."""
+    from .foreground_controls import ParentForegroundControls
+
+    _require(
+        type(plan) is ParentForegroundControls
+        and plan._role == "primary"
+        and plan._deferred_enabled is True
+        and plan._deferred_grant_delivered is True
+        and plan._result_spent is True
+        and not plan._deferred_enrolled
+        and plan._result.fileno() < 0
+        and plan._result_loan.fileno() < 0
+        and type(plan.held) is grant.send.HeldSendChild
+        and type(plan.held.exit_code) is int
+        and plan.held.exit_code == 0
+        and not plan.held.custody_lost
+        and type(plan._scope) is grant.relay.ReleaseScope
+        and type(observed) is DeferredObservations
+        and monotonic() < deadline
+    )
+    plan._owned()
+    plan.held._owned()
+    workspace = observed.scope["workspace_id"]
+    container = observed.scope["container_id"]
+    _require(
+        grant.relay._digest(workspace) == plan._scope.workspace_sha256
+        and grant.relay._digest(container) == plan._scope.container_sha256
+    )
+    plan._deferred_enrolled = True
+    receipt = DeferredReceipt()
+    _FINISHED[receipt] = _CrossProcessAttestation(
+        (os.getpid(), current_thread()),
+        (plan.held._pid, workspace, container, plan._scope.root_sha256),
+        deadline,
+        plan.held,
+        plan._scope,
+        observed,
+    )
+    return receipt
+
+
 def consume(receipt, *, primary_owner_pid, workspace, container, root, deadline):
     """Consume the exact primary witness's one issued readback."""
     _require(type(receipt) is DeferredReceipt)
     found = _FINISHED.pop(receipt, None)
+    if type(found) is _Attestation:
+        _require(
+            found.owner == (os.getpid(), current_thread())
+            and found.binding == (primary_owner_pid, workspace, container, root)
+            and monotonic() < min(deadline, found.deadline)
+            and found.issuer._joined
+        )
+        found.issuer._owned()
+        _require(
+            found.issuer._admission._stopped_result() is found.result
+            and monotonic() < min(deadline, found.deadline)
+        )
+        return found.observed
     _require(
-        type(found) is _Attestation
+        type(found) is _CrossProcessAttestation
         and found.owner == (os.getpid(), current_thread())
-        and found.binding == (primary_owner_pid, workspace, container, root)
+        and found.binding
+        == (primary_owner_pid, workspace, container, grant.relay._digest(root))
+        and type(found.held) is grant.send.HeldSendChild
+        and found.held._pid == primary_owner_pid
+        and type(found.held.exit_code) is int
+        and found.held.exit_code == 0
+        and not found.held.custody_lost
+        and type(found.scope) is grant.relay.ReleaseScope
+        and found.scope.workspace_sha256 == grant.relay._digest(workspace)
+        and found.scope.container_sha256 == grant.relay._digest(container)
+        and found.scope.root_sha256 == grant.relay._digest(root)
         and monotonic() < min(deadline, found.deadline)
-        and found.issuer._joined
     )
-    found.issuer._owned()
-    _require(
-        found.issuer._admission._stopped_result() is found.result
-        and monotonic() < min(deadline, found.deadline)
-    )
+    found.held._owned()
     return found.observed
 
 

@@ -1,6 +1,6 @@
 """Offline tests of the installed fixture's case-to-observation binding."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tools.studio_installed_fixture import foreground_case as case
+from tools.studio_installed_fixture import foreground_controls as controls
 from tools.studio_installed_fixture import prepared_terminal_identity
 
 
@@ -54,23 +55,30 @@ class ConsoleObservationTests(unittest.TestCase):
             patch.object(case.box, "state_root", return_value=root / "state")
         )
 
-    def stage(self, browser="brave", *, terminal_identity=False):
+    def stage(
+        self,
+        browser="brave",
+        *,
+        terminal_identity=False,
+        deferred_merge=False,
+        stack=None,
+    ):
         self.controls.deadline = monotonic() + 5
-        staged = self.enterContext(
-            case.profile.stage_profile(
-                self.project,
-                self.home,
-                workspace_id=_WORKSPACE,
-                image_id=_IMAGE,
-                deadline=self.controls.deadline,
-            )
+        cm = case.profile.stage_profile(
+            self.project,
+            self.home,
+            workspace_id=_WORKSPACE,
+            image_id=_IMAGE,
+            deadline=self.controls.deadline,
         )
+        staged = self.enterContext(cm) if stack is None else stack.enter_context(cm)
         plan, binding = case.claim_stage(
             self.handoff,
             staged,
             browser=browser,
             artifacts=_ARTIFACTS,
             terminal_identity=terminal_identity,
+            deferred_merge=deferred_merge,
         )
         case.verify_stage(staged, binding, deadline=self.controls.deadline)
         with self.assertRaises(case.send.ForegroundSendRefused):
@@ -166,9 +174,207 @@ class ConsoleObservationTests(unittest.TestCase):
             self.arm(plan),
         ):
             self.assertIs(start.call_args.kwargs["terminal_result"], self.result)
+            self.assertNotIn("observe_deferred", start.call_args.kwargs)
             self.result.publish.assert_not_called()
             raise SystemExit(130)
         self.result.publish.assert_not_called()
+
+    def test_deferred_merge_primary_enrolls_mirror_observes_and_publishes_receipt(self):
+        for terminal in (False, True):
+            with self.subTest(terminal=terminal), ExitStack() as sub:
+                self.result.reset_mock()
+                fresh = Path(sub.enter_context(TemporaryDirectory()))
+                self.home = fresh / "home"
+                (self.home / ".config/opencode").mkdir(parents=True)
+                plan = self.stage(
+                    terminal_identity=terminal, deferred_merge=True, stack=sub
+                )
+                self.assertEqual(
+                    plan.startswith(prepared_terminal_identity.CASE_PREFIX), terminal
+                )
+                expected_prefix = (
+                    controls._TERMINAL_CASE_PREFIX if terminal else b""
+                ) + controls._DEFERRED_CASE_PREFIX
+                self.assertTrue(plan.startswith(expected_prefix))
+                events = []
+                mirror = object()
+                prior = object()
+                receipt = object()
+                evidence = object()
+                run, witness = object(), object()
+                observation = SimpleNamespace(_launch=run)
+
+                @contextmanager
+                def watch_mirror(handoff, path, *, deadline):
+                    self.assertIs(handoff, self.handoff)
+                    self.assertEqual(path, self.path)
+                    self.assertEqual(deadline, self.controls.deadline)
+                    events.append("mirror-enter")
+                    try:
+                        yield mirror
+                    finally:
+                        events.append("mirror-exit")
+
+                @contextmanager
+                def watch_workspace(*_, service, deadline):
+                    events.append("workspace-enter")
+                    self.assertIs(service, owner.service)
+                    try:
+                        yield observation
+                    finally:
+                        events.append("workspace-exit")
+
+                owner = Mock()
+                owner.finalize.return_value = evidence
+                self.result.receive_retired_grant.return_value = prior
+                deferred_instance = Mock()
+                deferred_instance.join.return_value = receipt
+
+                from tools.studio_installed_fixture import (
+                    deferred_merge_inputs as merge_inputs,
+                    deferred_merge_store as merge_store,
+                )
+
+                with (
+                    patch.object(
+                        merge_store, "watch_synthetic_mirror", side_effect=watch_mirror
+                    ),
+                    patch.object(
+                        merge_inputs,
+                        "DeferredMergeInputs",
+                        return_value=deferred_instance,
+                    ) as build_deferred,
+                    patch.object(
+                        case.send,
+                        "ForegroundSendService",
+                        return_value=nullcontext(owner),
+                    ) as start,
+                    patch.object(
+                        case.send.installed,
+                        "_observe_installed_workspace",
+                        watch_workspace,
+                    ),
+                    self.assertRaises(SystemExit) as raised,
+                    self.arm(plan),
+                ):
+                    self.assertEqual(
+                        start.call_args.kwargs["terminal_result"],
+                        self.result if terminal else None,
+                    )
+                    callback = start.call_args.kwargs["observe_deferred"]
+                    callback(witness, run, deadline=self.controls.deadline)
+                    with self.assertRaises(case.send.ForegroundSendRefused):
+                        callback(witness, run, deadline=self.controls.deadline)
+                    raise SystemExit(0)
+                self.assertEqual(raised.exception.code, 0)
+                self.assertEqual(
+                    events,
+                    [
+                        "mirror-enter",
+                        "workspace-enter",
+                        "workspace-exit",
+                        "mirror-exit",
+                    ],
+                )
+                self.result.receive_retired_grant.assert_called_once_with(run)
+                build_deferred.assert_called_once()
+                self.assertIs(build_deferred.call_args.args[1], witness)
+                self.assertIs(build_deferred.call_args.args[2], mirror)
+                deferred_instance.observe.assert_called_once_with(prior)
+                deferred_instance.join.assert_called_once_with(observation)
+                self.result.publish.assert_called_once_with(
+                    browser="brave", evidence=evidence, deferred=receipt
+                )
+
+    def test_deferred_primary_refuses_exit_zero_if_live_observer_never_ran(self):
+        plan = self.stage(deferred_merge=True)
+        owner = Mock()
+        owner.finalize.return_value = object()
+        from tools.studio_installed_fixture import deferred_merge_store as merge_store
+
+        with (
+            patch.object(
+                merge_store,
+                "watch_synthetic_mirror",
+                return_value=nullcontext(object()),
+            ),
+            patch.object(
+                case.send, "ForegroundSendService", return_value=nullcontext(owner)
+            ),
+            patch.object(
+                case.send.installed,
+                "_observe_installed_workspace",
+                return_value=nullcontext(object()),
+            ),
+            self.assertRaises(case.send.ForegroundSendRefused),
+            self.arm(plan),
+        ):
+            raise SystemExit(0)
+        self.result.publish.assert_not_called()
+
+    def test_repeat_ignores_primary_only_prefixes_and_invalid_prefixes_refuse(self):
+        plan = self.stage(browser="brave", terminal_identity=True, deferred_merge=True)
+        owner = Mock()
+        owner.finalize.return_value = evidence = object()
+        owner.repeat_proof = repeat = object()
+        self.controls.role = "repeat"
+        from tools.studio_installed_fixture import deferred_merge_store as merge_store
+
+        with (
+            patch.object(merge_store, "watch_synthetic_mirror") as watch_mirror,
+            patch.object(
+                case.send, "ForegroundSendService", return_value=nullcontext(owner)
+            ) as start,
+            patch.object(
+                case.send.installed,
+                "_observe_installed_workspace",
+                return_value=nullcontext(object()),
+            ),
+            self.assertRaises(SystemExit) as raised,
+            self.arm(plan),
+        ):
+            self.assertIsNone(start.call_args.kwargs["terminal_result"])
+            self.assertNotIn("observe_deferred", start.call_args.kwargs)
+            raise SystemExit(0)
+        self.assertEqual(raised.exception.code, 0)
+        watch_mirror.assert_not_called()
+        self.result.publish.assert_called_once_with(
+            browser="brave", evidence=evidence, repeat=repeat
+        )
+
+        # Out-of-order, duplicate, and prefix-only plans must refuse cleanly.
+        self.controls.role = "primary"
+        raw_body = plan.removeprefix(
+            controls._TERMINAL_CASE_PREFIX + controls._DEFERRED_CASE_PREFIX
+        )
+        for bad in (
+            controls._DEFERRED_CASE_PREFIX + controls._TERMINAL_CASE_PREFIX + raw_body,
+            controls._TERMINAL_CASE_PREFIX * 2 + raw_body,
+            controls._DEFERRED_CASE_PREFIX * 2 + raw_body,
+            controls._TERMINAL_CASE_PREFIX,
+            controls._DEFERRED_CASE_PREFIX,
+        ):
+            with (
+                self.subTest(bad=bad[:16]),
+                self.assertRaises(case.send.ForegroundSendRefused),
+                self.arm(bad),
+            ):
+                self.fail("accepted malformed case plan prefix")
+
+        # Real _ChildResult must agree on both feature switches.
+        child_result = object.__new__(controls._ChildResult)
+        child_result._terminal_enabled = False
+        child_result._deferred_enabled = True
+        with self.assertRaises(case.send.ForegroundSendRefused):
+            with case.observe_console(
+                self.handoff,
+                self.controls,
+                plan,
+                workspace=_WORKSPACE,
+                root=case.ROOT,
+                result=child_result,
+            ):
+                self.fail("accepted mismatched _ChildResult feature flags")
 
     def test_nonzero_console_exit_is_preserved_and_false_successes_are_refused(self):
         plan = self.stage()

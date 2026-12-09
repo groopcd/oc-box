@@ -530,6 +530,166 @@ class PreparedTerminalIdentityTests(unittest.TestCase):
                         with self.assertRaises(identity.PreparedIdentityRefused):
                             identity._packet(result, observed, run, monotonic() + 2)
 
+    def test_child_result_refuses_osr1_before_terminal_frame_and_parent_collects_after_ost1(
+        self,
+    ):
+        child_script = """
+import json, os, sys
+from time import monotonic
+from tools.studio_installed_fixture import (
+    foreground_controls as controls,
+    prepared_terminal_identity as identity,
+)
+
+fd = int(sys.argv[1])
+case_plan = bytes.fromhex(sys.argv[2])
+mode = sys.argv[3]
+workspace = "a" * 32
+root = "sesSeed"
+scope = controls.release_scope("a" * 40, "b" * 64, workspace, root, "c" * 64)
+result = controls._ChildResult(fd, scope, "primary", case_plan, deadline=monotonic() + 5)
+evidence = {}
+for label, (user, assistant, provider) in zip(
+    ("primary", "primary_original_open_code"), ("123", "456"), strict=True
+):
+    evidence[label] = {
+        "queue_id_sha256": user * 64,
+        "native": {
+            "root_sha256": scope.root_sha256,
+            "user_id_sha256": user * 64,
+            "assistant_id_sha256": assistant * 64,
+            "prompt_sha256": "a" * 64,
+            "reply_sha256": "b" * 64,
+        },
+        "checks": dict.fromkeys(controls._CHECKS, True),
+        "provider_requests": 1,
+        "provider_receipt_sha256": provider * 64,
+    }
+if mode == "skip-ost1":
+    try:
+        result.publish(browser="firefox", evidence=evidence)
+    except controls.ForegroundResultRefused:
+        sys.exit(0)
+    sys.exit(2)
+ctx = identity._context(
+    scope,
+    result._case_sha256,
+    "firefox",
+    "/fixture/project",
+    sys.argv[4],
+    sys.argv[5],
+)
+packet = identity._FRAME + ctx + identity._reading("ptyFixture", 15, 10)
+assert result._sock.send(packet) == len(packet)
+result._terminal_spent = True
+assert sys.stdin.buffer.read(1) == b"x"
+if mode == "unconsumed-ost1":
+    try:
+        result.publish(browser="firefox", evidence=evidence)
+    except controls.ForegroundResultRefused:
+        sys.exit(1)
+    sys.exit(0)
+result.publish(browser="firefox", evidence=evidence)
+"""
+        for mode in ("valid", "skip-ost1", "unconsumed-ost1"):
+            with (
+                self.subTest(mode=mode),
+                _case() as (_, tab, _, router, _, _, _),
+                stock_terminal_window.bind_terminal_window(
+                    router._browser,
+                    tab,
+                    native_origin=_NATIVE_ORIGIN,
+                    root=_ROOT,
+                    deadline=monotonic() + 8,
+                ) as witness,
+                release.WorkspaceReleaseRelay(
+                    _scope(), deadline=witness._deadline
+                ) as relay,
+            ):
+                plan = controls.ParentForegroundControls(
+                    "primary", relay, browser="firefox", deadline=witness._deadline
+                )
+                try:
+                    plan.reserve("a" * 40, "b" * 64, _WORKSPACE, _ROOT, case_plan=_CASE)
+                    with plan._result_loan as loan:
+                        peer = subprocess.Popen(
+                            [
+                                sys.executable,
+                                "-B",
+                                "-c",
+                                child_script,
+                                str(loan.fileno()),
+                                _CASE.hex(),
+                                mode,
+                                _MANAGER_URL,
+                                _NATIVE_ORIGIN,
+                            ],
+                            pass_fds=(loan.fileno(),),
+                            stdin=subprocess.PIPE,
+                        )
+                    held = plan.held = controls.send.HeldSendChild(peer)
+                    plan._spent = True
+                    for attempt in plan.attempts:
+                        attempt._inherit.close()
+                        attempt._wire.sock.close()
+                        attempt._child = held
+                        attempt._phase = controls.send.SendPhase.RETIRED
+                    broker = router._channel = object.__new__(
+                        xorg_click_broker.ActorActionBroker
+                    )
+                    broker._case = SimpleNamespace(name="firefox")
+                    broker._owner = plan._owner[1], plan._owner[0]
+                    broker._busy = broker._closed = False
+                    router._browser._browser = "firefox"
+                    router._foreground._controls, router._foreground.process = (
+                        plan,
+                        held._process,
+                    )
+                    options = dict(
+                        workspace=_WORKSPACE,
+                        project=_PROJECT,
+                        deadline=monotonic() + 4,
+                    )
+                    with patch.object(HeldSendChild, "_live", _REAL_HELD_LIVE):
+                        if mode == "skip-ost1":
+                            self.assertEqual(held.reap(deadline=monotonic() + 4), 0)
+                            continue
+                        if mode == "valid":
+                            receipt = plan.take_prepared_terminal(
+                                witness, router, **options
+                            )
+                            self.assertEqual(
+                                identity.consume(
+                                    receipt, witness, router, held, **options
+                                ).reading,
+                                (_PTY, *_PIDS),
+                            )
+                            peer.stdin.write(b"x")
+                            peer.stdin.flush()
+                            peer.stdin.close()
+                            evidence = plan._collect_result()
+                            self.assertEqual(
+                                tuple(evidence),
+                                ("primary", "primary_original_open_code"),
+                            )
+                            self.assertEqual(held.exit_code, 0)
+                        else:
+                            # Wait for child to queue OST1, then try collecting without taking it.
+                            self.assertTrue(select.select([plan._result], [], [], 3)[0])
+                            with self.assertRaises(controls.ForegroundResultRefused):
+                                plan._collect_result()
+                            peer.stdin.write(b"x")
+                            peer.stdin.flush()
+                            peer.stdin.close()
+                            self.assertIsNotNone(held.reap(deadline=monotonic() + 4))
+                finally:
+                    plan.close()
+                    if peer.stdin and not peer.stdin.closed:
+                        peer.stdin.close()
+                    if peer.returncode is None:
+                        peer.kill()
+                        peer.wait(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()
