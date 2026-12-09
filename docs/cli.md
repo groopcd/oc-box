@@ -398,6 +398,25 @@ admits a changed version. Guarded `web`,
 workspaces. An existing private owner still serves additional clients without
 starting a preflight or refreshing its credentials.
 
+An optional, disabled-by-default protected runtime-slot layout (`digest-slot`,
+schema 2) is also available when the host explicitly configures a trusted
+`crun-attest-v1` runtime provider under `runtime_attestation` in host
+configuration (pinning the exact runtime executable SHA-256, private socket, and
+key file). Without a configured and verified provider, slot activation fails
+closed on stock `crun` without modifying existing schema-1 `npm-global`
+workspaces. Slot-capable containers run with `--security-opt=no-new-privileges`,
+`--ulimit=core=0:0`, and a dedicated private local volume (`oc-box-slots-<id>`)
+mounted read-only (`:ro,Z,nocopy,nosuid,nodev`) at
+`/opt/oc-box/runtime/.oc-box-native-slots`. Stopped-container upgrades copy the
+verified official host executable into that volume using `openat2` and
+directory-level `renameat2(RENAME_NOREPLACE)`, verify independent readback and
+cleanup, recheck attested currentness, and publish the monotonic schema-2 floor
+under the short retirement gate without starting the container or mounting its
+rootfs. Full backups approve the read-only slot mount while excluding slot
+binary bytes; `purge --discard-guarded` and uninstall dispose the slot volume
+alongside the container and private home. Guarded plain `purge` remains
+restricted to verified schema-1 `npm-global` workspaces.
+
 Guarded startup preserves the selected local Podman environment. A forwarded
 setting may reuse an identical engine value, such as `USER`, but may not
 override engine selectors or replace a different engine value. Those conflicts

@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import sys
 from pathlib import Path
 import secrets
 import selectors
@@ -500,12 +501,18 @@ class RuntimeAttestationTests(unittest.TestCase):
         )
         self.assertIsNone(ra.load_provider(p))
 
-        # TOML config: disabled returns None, enabled returns validated ProviderConfig.
+        # TOML config: disabled returns None, enabled returns validated ProviderConfig
+        # on Python 3.11+ (tomllib); Python 3.10 fails closed with toml-unsupported.
         toml_disabled = self.config_dir / "disabled.toml"
         toml_disabled.write_text(
             "[runtime_attestation]\nenabled = false\n", encoding="utf-8"
         )
         os.chmod(toml_disabled, 0o600)
+        if sys.version_info < (3, 11):
+            with self.assertRaises(ra.AttestationError) as ctx:
+                ra.load_provider(toml_disabled)
+            self.assertEqual(ctx.exception.category, "config-invalid")
+            return
         self.assertIsNone(ra.load_provider(toml_disabled))
 
         toml_enabled = self.config_dir / "enabled.toml"
