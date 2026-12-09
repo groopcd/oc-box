@@ -80,11 +80,9 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.base_image = "b" * 64
         self.snapshot_image = "c" * 64
         self.identity = self.root / "backup-identity.txt"
-        self.identity.write_bytes(crypto.small(["age-keygen"]))
+        private, self.recipient = crypto.generate_identity()
+        self.identity.write_bytes(private)
         self.identity.chmod(0o600)
-        self.recipient = (
-            crypto.small(["age-keygen", "-y", str(self.identity)]).decode().strip()
-        )
         self.archive = self.root / "workspace.ocbox"
         self.real_encrypt_stream = crypto.encrypt_stream
         self.real_decrypt_stream = crypto.decrypt_stream
@@ -1129,7 +1127,8 @@ class WorkspaceBackupTests(unittest.TestCase):
     def test_wrong_identity_or_corrupt_archive_never_creates_workspace_resources(self):
         self.backup(portable=True)
         wrong = self.root / "wrong.txt"
-        wrong.write_bytes(crypto.small(["age-keygen"]))
+        wrong_private, _ = crypto.generate_identity()
+        wrong.write_bytes(wrong_private)
         wrong.chmod(0o600)
         self.operations.clear()
         args = argparse.Namespace(

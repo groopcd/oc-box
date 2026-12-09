@@ -687,7 +687,9 @@ class V2OnlyHostFixtureTests(unittest.TestCase):
                     return_value={"complete-home-tree": "same"},
                 ),
                 patch.object(
-                    fixture.crypto, "small", return_value=b"synthetic-age-material"
+                    fixture.crypto,
+                    "generate_identity",
+                    return_value=(b"synthetic-age-material", "age1" + "a" * 58),
                 ),
                 patch.object(fixture.backups, "make_backup", side_effect=backup),
                 patch.object(fixture.backups, "restore_backup", side_effect=restore),

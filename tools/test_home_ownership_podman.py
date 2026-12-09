@@ -628,8 +628,7 @@ def transport(root, purpose, measured):
     host_seed = {name: item[:4] for name, item in seed.items()}
     require(host_manifest(paths["source"], measured) == host_seed, "seed-host-proof")
     namespace(root, purpose, "destination", "empty", measured)
-    private = crypto.small(["age-keygen"])
-    recipient = crypto.small(["age-keygen", "-y"], data=private).decode().strip()
+    private, recipient = crypto.generate_identity()
     crypto.validate_recipients([recipient])
     ciphertext = root / "home.age"
     crypto.encrypt_stream(archive(root, purpose, "create"), recipient, ciphertext)

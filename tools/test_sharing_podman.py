@@ -2008,12 +2008,21 @@ print(json.dumps(hashlib.sha256(json.dumps(sorted(items)).encode()).hexdigest())
         self.f.verify_owned_resources(self.root, data, stopped=True)
         before = source_manifest(self.root / "share-input-a")
         identity = self.root / "sharing-age-identity.txt"
+        if hasattr(self.f.crypto, "generate_identity"):
+            private, recipient = self.f.crypto.generate_identity()
+        else:
+            try:
+                private = self.f.crypto.small(["age-keygen", "-pq=false"])
+            except self.f.crypto.BackupError as exc:
+                if isinstance(exc.__cause__, (OSError, subprocess.TimeoutExpired)):
+                    raise
+                private = self.f.crypto.small(["age-keygen"])
+            recipient = (
+                self.f.crypto.small(["age-keygen", "-y"], data=private).decode().strip()
+            )
         descriptor = os.open(identity, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(descriptor, "wb") as stream:
-            stream.write(self.f.crypto.small(["age-keygen"]))
-        recipient = (
-            self.f.crypto.small(["age-keygen", "-y", str(identity)]).decode().strip()
-        )
+            stream.write(private)
         self.f.crypto.validate_recipients([recipient])
         archive = self.root / "sharing-full.ocbox"
         require(

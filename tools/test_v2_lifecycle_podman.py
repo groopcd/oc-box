@@ -931,12 +931,10 @@ def run(root, binary, version, distro, report):
                 root, data, stopped=True
             )["Id"]
             identity = root / "age-identity.txt"
+            private, recipient = crypto.generate_identity()
             descriptor = os.open(identity, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(descriptor, "wb") as stream:
-                stream.write(crypto.small(["age-keygen"]))
-            recipient = (
-                crypto.small(["age-keygen", "-y", str(identity)]).decode().strip()
-            )
+                stream.write(private)
             for portable in (False, True):
                 kind = "portable" if portable else "full"
                 output, destination = (

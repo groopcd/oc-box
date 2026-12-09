@@ -1806,6 +1806,82 @@ class EnvironmentTests(unittest.TestCase):
             ):
                 reader._check_2x_capability_tables(con)
 
+    def test_2x_capability_tables_admits_v1_migrated_session_share_and_todo_and_refuses_unknown(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as temporary:
+            project_dir = Path(temporary) / "project"
+            project_dir.mkdir()
+            with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                for statement in (
+                    AUTOMATION_SCHEMA,
+                    JOB_SCHEMA,
+                    KV_SCHEMA,
+                    "CREATE TABLE machine (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL, key TEXT)",
+                    "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)",
+                    "INSERT INTO migration VALUES ('20260127222353_familiar_lady_ursula', 1)",
+                    "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 2)",
+                    "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, "
+                    "name TEXT, icon_url TEXT, icon_url_override TEXT, icon_color TEXT, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, "
+                    "time_initialized INTEGER, time_active INTEGER NOT NULL, time_archived INTEGER, "
+                    "sandboxes TEXT NOT NULL, commands TEXT)",
+                    "CREATE TABLE worktree (project_id TEXT NOT NULL, directory TEXT NOT NULL, "
+                    "strategy TEXT, time_created INTEGER NOT NULL, PRIMARY KEY (project_id, directory))",
+                    "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
+                    "revision INTEGER NOT NULL, PRIMARY KEY (space, key))",
+                    "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)",
+                    "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+                    "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+                    "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                    "CREATE TABLE session_v2 (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session_message (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session_part (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE message (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE part (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session_share (session_id TEXT PRIMARY KEY, id TEXT NOT NULL, "
+                    "secret TEXT NOT NULL, url TEXT NOT NULL, time_created INTEGER NOT NULL, "
+                    "time_updated INTEGER NOT NULL)",
+                    "CREATE TABLE todo (session_id TEXT NOT NULL, content TEXT NOT NULL, "
+                    "status TEXT NOT NULL, priority TEXT NOT NULL, position INTEGER NOT NULL, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, "
+                    "PRIMARY KEY (session_id, position))",
+                    "INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}', 1, 1)",
+                ):
+                    con.execute(statement)
+                names = reader._check_2x_capability_tables(con)
+                self.assertTrue(
+                    {"session", "message", "part", "session_share", "todo"} <= names
+                )
+                self.assertIsNone(
+                    reader._history_source_2x_refusal(con, str(project_dir))
+                )
+                # Removing the completed v1-v2 marker refuses even if only session_share/todo remain.
+                con.execute("DROP TABLE session")
+                con.execute("DROP TABLE message")
+                con.execute("DROP TABLE part")
+                con.execute("DELETE FROM kv WHERE key = 'migration.v1-v2'")
+                self.assertEqual(
+                    reader._history_source_2x_refusal(con, str(project_dir)),
+                    "migration-state",
+                )
+                con.execute(
+                    "INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}', 1, 1)"
+                )
+                self.assertIsNone(
+                    reader._history_source_2x_refusal(con, str(project_dir))
+                )
+                # Unknown tables still fail closed with database-schema.
+                con.execute("CREATE TABLE future_legacy_extra (id TEXT PRIMARY KEY)")
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+                self.assertEqual(
+                    reader._history_source_2x_refusal(con, str(project_dir)),
+                    "database-schema",
+                )
+
     def test_guarded_purge_requires_completed_legacy_auth_migration_evidence(self):
         with contextlib.closing(sqlite3.connect(":memory:")) as connection:
             connection.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")

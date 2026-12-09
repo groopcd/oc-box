@@ -317,7 +317,7 @@ def audited_disconnect(version):
 _CODEMODE_REPL_TABLES = frozenset(
     ("codemode_repl_session", "codemode_repl_blob", "codemode_repl_blob_ref")
 )
-_LEGACY_TABLES = frozenset(("session", "message", "part"))
+_LEGACY_TABLES = frozenset(("session", "message", "part", "session_share", "todo"))
 _SQLITE_INTERNAL_TABLES = frozenset(
     (
         "sqlite_sequence",
@@ -1045,7 +1045,7 @@ def _check_jobs(connection, deadline):
     budget()
 
 
-def _check_24_state(connection, *, profile=SNAPSHOT_24):
+def _check_24_state(connection):
     """Refuse new startup work outside the native job/automation tables."""
     # An unregistered server also starts the video poller and workspace idle
     # suspension sweep. They can remove malformed/expired rows, acquire a
@@ -1392,7 +1392,7 @@ def _check_database(
             if strict:
                 _check_jobs(connection, deadline)
             if profile in SNAPSHOT_24_PLUS:
-                _check_24_state(connection, profile=profile)
+                _check_24_state(connection)
             if capability_2x or profile == SNAPSHOT_25:
                 names = _check_2x_capability_tables(connection)
                 if profile == SNAPSHOT_25 and "blob_v2" not in names:
