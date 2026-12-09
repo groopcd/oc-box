@@ -363,6 +363,9 @@ class SupervisorTests(unittest.TestCase):
             ("open-storage", b"4"),
             ("open-backups", b"5"),
             ("open-terminals", b"6"),
+            ("terminal-dock-resize", b"D"),
+            ("terminal-popout", b"U"),
+            ("terminal-redock", b"L"),
         ):
             with (
                 self.subTest(action_role=action_role),

@@ -6,11 +6,22 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_studio_foreground_clicks as click_tests
-from test_studio_manager_panel_exercise import _case, _line, _panel, _receipt, _WINDOW
+from test_studio_manager_panel_exercise import (
+    _case,
+    _line,
+    _node,
+    _panel,
+    _receipt,
+    _WINDOW,
+)
 from test_studio_stock_terminal_window import (
     _CARD,
+    _DOCK,
     _LINE,
     _NOTICE,
+    _OPEN,
+    _RETURN,
+    _TOOLBAR,
     _layout,
     _show_dock,
     _show_popup,
@@ -19,7 +30,9 @@ from test_studio_stock_window import _NATIVE_ORIGIN, _ORIGINAL, _ORIGINAL_URL, _
 from tools.studio_installed_fixture import (
     foreground_clicks,
     foreground_invitation as invitation,
+    manager_panel_exercise as panel_mod,
     manager_terminal_movement as movement,
+    manager_terminal_resize as resize_mod,
     prepared_terminal_identity as identity,
     stock_terminal_window as window,
     stock_window as ax,
@@ -27,6 +40,7 @@ from tools.studio_installed_fixture import (
     terminal_size_controls as sizing,
     x11_input as actor,
     xorg_click_scope,
+    xorg_click_supervisor as supervisor,
 )
 
 
@@ -46,7 +60,7 @@ _ATTACH_BUTTON = _ref("terminals_control_0")
 
 
 class ManagerTerminalMovementTests(unittest.TestCase):
-    def test_only_attachment_proposal_and_size_disclosure_get_broker_slots(self):
+    def test_reviewed_broker_actions_cover_click_steps_and_layout_popup_fit(self):
         self.assertEqual(
             [(step.value[0], point) for step, point in _PLAN.schedule()],
             [
@@ -58,20 +72,33 @@ class ManagerTerminalMovementTests(unittest.TestCase):
                 ("terminal-redock", (25, 12)),
             ],
         )
-        action = _PLAN.broker_action(movement.TerminalStep.ATTACH)
-        self.assertEqual((action.role, action.point), ("terminal-attach", _PLAN.attach))
-        action = _PLAN.broker_action(movement.TerminalStep.DOCK_SIZE_CONTROLS)
-        self.assertEqual(
-            (action.role, action.point), (sizing.ROLE, _PLAN.dock_size_controls)
+        expected_actions = (
+            (movement.TerminalStep.ATTACH, "terminal-attach", _PLAN.attach),
+            (
+                movement.TerminalStep.DOCK_SIZE_CONTROLS,
+                sizing.ROLE,
+                _PLAN.dock_size_controls,
+            ),
+            (
+                movement.TerminalStep.DOCK_RESIZE,
+                "terminal-dock-resize",
+                _PLAN.dock_resize,
+            ),
+            (movement.TerminalStep.POPOUT, "terminal-popout", _PLAN.popout),
+            (movement.TerminalStep.REDOCK, "terminal-redock", _PLAN.redock),
         )
-        for step, _ in _PLAN.schedule()[2:]:
-            with (
-                self.subTest(step=step),
-                self.assertRaisesRegex(
-                    movement.TerminalMovementUnavailable, "unavailable$"
-                ),
-            ):
-                _PLAN.broker_action(step)
+        tags = set()
+        for step, role, point in expected_actions:
+            with self.subTest(step=step):
+                action = _PLAN.broker_action(step)
+                self.assertEqual((action.role, action.point), (role, point))
+                tags.add(supervisor._ROLES[role])
+        self.assertEqual(len(tags), len(expected_actions))
+        self.assertIsNone(_PLAN.broker_action(movement.TerminalStep.POPUP_FIT))
+        self.assertEqual(
+            [(action.role, action.point) for action in _PLAN.broker_actions()],
+            [(role, point) for _, role, point in expected_actions],
+        )
 
     def test_attach_compares_pinned_window_before_spending_broker_loan(self):
         with click_tests.ForegroundClicksTests().scoped("terminal-attach") as (
@@ -314,6 +341,502 @@ class ManagerTerminalMovementTests(unittest.TestCase):
                     else:
                         with self.assertRaises(ax.WindowUnverified):
                             movement.observe_popup_fit(witness, _PLAN)
+
+    def _add_size_controls(self, tree, *, expanded=False):
+        details = _node(tree, "details", "details", "section", parent=_CARD)
+        summary = _node(
+            tree,
+            "summary",
+            "summary",
+            "toggle button",
+            parent=details,
+            label=sizing.LABEL,
+        )
+        tree.states[summary] = (
+            tree.shown
+            | (1 << ax._ENABLED)
+            | (1 << ax._SENSITIVE)
+            | (1 << sizing._EXPANDABLE)
+        )
+        if expanded:
+            self._expand_size_controls(tree, details, summary)
+        return details, summary
+
+    def _expand_size_controls(self, tree, details, summary):
+        tree.states[summary] |= 1 << sizing._EXPANDED
+        toolbar = _node(
+            tree,
+            "size_bar",
+            "div",
+            "section",
+            parent=details,
+            css_class="workspace-manager-toolbar",
+        )
+        resize = _node(
+            tree,
+            "resize_btn",
+            "button",
+            "push button",
+            parent=toolbar,
+            label="Resize local client",
+            css_class="workspace-action",
+        )
+        tree.states[resize] = tree.shown | (1 << ax._ENABLED) | (1 << ax._SENSITIVE)
+        return resize
+
+    def test_hit_validators_require_exact_dock_resize_popout_and_redock_controls(self):
+        with _layout() as (tree, _, tab, _, _):
+            deadline = monotonic() + 4
+            _show_dock(tree)
+            details, summary = self._add_size_controls(tree, expanded=True)
+            resize = _ref("resize_btn")
+            target = _receipt(_PLAN.dock_resize).target
+            with patch.object(ax._Read, "at_point", return_value=resize) as hit:
+                path = movement.hit_dock_resize(
+                    tab._manager,
+                    target,
+                    deadline,
+                    original_url=_ORIGINAL_URL,
+                    enabled=True,
+                )
+                self.assertEqual(path[-1], resize)
+                hit.return_value = _OPEN
+                with self.assertRaises(ax.WindowUnverified):
+                    movement.hit_dock_resize(
+                        tab._manager,
+                        target,
+                        deadline,
+                        original_url=_ORIGINAL_URL,
+                        enabled=True,
+                    )
+                # Collapsed disclosure refuses even if pointing at resize.
+                hit.return_value = resize
+                tree.states[summary] &= ~(1 << sizing._EXPANDED)
+                with self.assertRaises(ax.WindowUnverified):
+                    movement.hit_dock_resize(
+                        tab._manager,
+                        target,
+                        deadline,
+                        original_url=_ORIGINAL_URL,
+                        enabled=True,
+                    )
+
+            popout_target = _receipt(_PLAN.popout).target
+            with patch.object(ax._Read, "at_point", return_value=_OPEN) as hit:
+                pop_path = movement.hit_popout(
+                    tab._manager,
+                    popout_target,
+                    deadline,
+                    original_url=_ORIGINAL_URL,
+                    enabled=True,
+                )
+                self.assertEqual(pop_path[-1], _OPEN)
+                _show_popup(tree)
+                self.assertEqual(
+                    movement.hit_popout(
+                        tab._manager,
+                        popout_target,
+                        deadline,
+                        original_url=_ORIGINAL_URL,
+                        enabled=False,
+                        previous=pop_path,
+                    ),
+                    pop_path,
+                )
+
+            redock_target = _receipt(_PLAN.redock, window=99).target
+            with patch.object(ax._Read, "at_point", return_value=_RETURN) as hit:
+                rd_path = movement.hit_redock(
+                    tab._manager,
+                    redock_target,
+                    deadline,
+                    original_url=_ORIGINAL_URL,
+                    enabled=True,
+                )
+                self.assertEqual(rd_path[-1], _RETURN)
+                hit.return_value = _OPEN
+                with self.assertRaises(ax.WindowUnverified):
+                    movement.hit_redock(
+                        tab._manager,
+                        redock_target,
+                        deadline,
+                        original_url=_ORIGINAL_URL,
+                        enabled=True,
+                    )
+                hit.return_value = _RETURN
+                _show_dock(tree)
+                self.assertEqual(
+                    movement.hit_redock(
+                        tab._manager,
+                        redock_target,
+                        deadline,
+                        original_url=_ORIGINAL_URL,
+                        enabled=False,
+                        previous=rd_path,
+                    ),
+                    rd_path,
+                )
+
+    def test_full_movement_excursion_with_real_kernel_pty_resize_popout_fit_and_redock(
+        self,
+    ):
+        from oc_box import studio_terminal_size as kernel_size
+        from test_studio_terminal_size import _prepared_scope, _set_geometry, _shell
+
+        with (
+            _shell() as (pid, master),
+            _prepared_scope(pid) as (owner, bound),
+            kernel_size.observe_shell_size(
+                owner, bound, deadline=monotonic() + 5
+            ) as kread,
+            _case() as (tree, tab, _, router, held, _, _),
+        ):
+            deadline = monotonic() + 4
+            held._studio_panels_ready = True
+            router._foreground.master = 3
+            _panel(tree, "Terminals")
+            with (
+                window.bind_terminal_window(
+                    router._browser,
+                    tab,
+                    native_origin=_NATIVE_ORIGIN,
+                    root="sesSeed",
+                    deadline=deadline,
+                ) as witness,
+                patch.object(type(held), "_owned"),
+                patch.object(
+                    foreground_clicks.ForegroundClicks,
+                    "terminal_attachment",
+                    return_value=_receipt(_PLAN.attach),
+                ),
+                patch.object(invitation, "_review_scope"),
+                patch.object(invitation, "review_terminal_connection"),
+                patch.object(
+                    identity,
+                    "consume",
+                    return_value=SimpleNamespace(
+                        witness=witness,
+                        actor=router,
+                        reading=(_PTY, 15, 10),
+                        check=Mock(),
+                    ),
+                ),
+            ):
+                reviewed = movement.propose_and_review(
+                    witness,
+                    router,
+                    held,
+                    _PLAN,
+                    xid=_WINDOW,
+                    workspace=_WORKSPACE,
+                    project=_PROJECT,
+                    prepared=identity.PreparedIdentity(),
+                    deadline=deadline,
+                )
+                _show_dock(tree)
+                _line(tree, "client_notice", panel_mod._LOCAL_CLIENT, card=_CARD)
+                witness.observe_dock()
+                details, summary = self._add_size_controls(tree, expanded=False)
+
+                def click_disclosure(point, *, window, deadline):
+                    self._expand_size_controls(tree, details, summary)
+                    return _receipt(point, window=window)
+
+                with patch.object(
+                    foreground_clicks.ForegroundClicks,
+                    "terminal_size_controls",
+                    side_effect=click_disclosure,
+                ):
+                    dock_sizing = movement.open_dock_sizing(reviewed, deadline=deadline)
+                self.assertIs(type(dock_sizing), movement.DockSizing)
+
+                def click_dock_resize(point, *, window, deadline):
+                    _line(
+                        tree,
+                        "dock_resized",
+                        panel_mod.terminal.local_resize_copy(*_PLAN.dock_size),
+                        card=_CARD,
+                    )
+                    _set_geometry(master, *_PLAN.dock_size)
+                    return _receipt(point, window=window)
+
+                resized, dock_obs = movement.resize_dock(
+                    dock_sizing,
+                    before=kread.sample(),
+                    sample_after=kread.sample,
+                    route=click_dock_resize,
+                    deadline=deadline,
+                )
+                self.assertIs(type(resized), movement.ResizedDock)
+                self.assertTrue(resize_mod.is_verified_resize(dock_obs))
+                self.assertEqual(dock_obs.after, _PLAN.dock_size)
+
+                def click_popout(point, *, window, deadline):
+                    _show_popup(tree)
+                    return _receipt(point, window=window)
+
+                popout_outcome = movement.open_popout(
+                    resized, route=click_popout, deadline=deadline
+                )
+                self.assertEqual(popout_outcome.outcome, "popup")
+                self.assertIs(type(popout_outcome.popup), movement.PoppedOutDock)
+
+                # Simulate layout-triggered popup fit and kernel PTY update.
+                _line(
+                    tree,
+                    "fit_notice",
+                    window.local_resize_copy(*_PLAN.fit_size),
+                    card=_CARD,
+                )
+
+                def sample_fit():
+                    _set_geometry(master, *_PLAN.fit_size)
+                    return kread.sample()
+
+                fitted, fit_obs = movement.verify_popup_fit(
+                    popout_outcome.popup,
+                    before=kread.sample(),
+                    sample_after=sample_fit,
+                    deadline=deadline,
+                )
+                self.assertIs(type(fitted), movement.FittedPopup)
+                self.assertTrue(resize_mod.is_verified_resize(fit_obs))
+                self.assertEqual(fit_obs.after, _PLAN.fit_size)
+
+                def click_redock(point, *, window, deadline):
+                    _show_dock(tree)
+                    return _receipt(point, window=window)
+
+                redocked = movement.redock_popup(
+                    fitted,
+                    popup_xid=99,
+                    passive=False,
+                    route=click_redock,
+                    deadline=deadline,
+                )
+                self.assertIs(type(redocked), movement.RedockObservation)
+                self.assertFalse(redocked.passive)
+                self.assertTrue(movement.is_verified_movement(redocked))
+                self.assertEqual(
+                    movement.controller_identity(redocked),
+                    movement.ControllerIdentity(
+                        _WORKSPACE, _PROJECT, "sesSeed", _PTY, 15, 10
+                    ),
+                )
+                # Single-use token refuses replay.
+                with self.assertRaises(ax.WindowUnverified):
+                    movement.redock_popup(
+                        fitted,
+                        popup_xid=99,
+                        passive=False,
+                        route=click_redock,
+                        deadline=deadline,
+                    )
+
+    def test_blocked_popup_fallback_and_passive_redock_and_no_detach_and_grip_modes(
+        self,
+    ):
+        from oc_box import studio_terminal_size as kernel_size
+        from test_studio_terminal_size import _prepared_scope, _set_geometry, _shell
+
+        # 1) Blocked popup fallback from reviewed dock.
+        with _case() as (tree, tab, _, router, held, _, _):
+            deadline = monotonic() + 4
+            held._studio_panels_ready = True
+            router._foreground.master = 3
+            _panel(tree, "Terminals")
+            with (
+                window.bind_terminal_window(
+                    router._browser,
+                    tab,
+                    native_origin=_NATIVE_ORIGIN,
+                    root="sesSeed",
+                    deadline=deadline,
+                ) as witness,
+                patch.object(type(held), "_owned"),
+                patch.object(
+                    foreground_clicks.ForegroundClicks,
+                    "terminal_attachment",
+                    return_value=_receipt(_PLAN.attach),
+                ),
+                patch.object(invitation, "_review_scope"),
+                patch.object(invitation, "review_terminal_connection"),
+                patch.object(
+                    identity,
+                    "consume",
+                    return_value=SimpleNamespace(
+                        witness=witness,
+                        actor=router,
+                        reading=(_PTY, 15, 10),
+                        check=Mock(),
+                    ),
+                ),
+            ):
+                reviewed = movement.propose_and_review(
+                    witness,
+                    router,
+                    held,
+                    _PLAN,
+                    xid=_WINDOW,
+                    workspace=_WORKSPACE,
+                    project=_PROJECT,
+                    prepared=identity.PreparedIdentity(),
+                    deadline=deadline,
+                )
+                _show_dock(tree)
+                witness.observe_dock()
+
+                def click_blocked(point, *, window, deadline):
+                    tree.children[_CARD].append(_NOTICE)
+                    tree.names[_LINE] = window_blocked
+                    return _receipt(point, window=window)
+
+                window_blocked = window._BLOCKED_NOTICE
+                outcome = movement.open_popout(
+                    reviewed,
+                    allow_blocked=True,
+                    route=click_blocked,
+                    deadline=deadline,
+                )
+                self.assertEqual(outcome, movement.PopoutOutcome("blocked", None))
+                self.assertTrue(movement.is_verified_movement(outcome))
+
+        # 2) Passive browser-close redock.
+        with _case() as (tree, tab, _, router, held, _, _):
+            deadline = monotonic() + 4
+            held._studio_panels_ready = True
+            router._foreground.master = 3
+            _panel(tree, "Terminals")
+            with (
+                window.bind_terminal_window(
+                    router._browser,
+                    tab,
+                    native_origin=_NATIVE_ORIGIN,
+                    root="sesSeed",
+                    deadline=deadline,
+                ) as witness,
+                patch.object(type(held), "_owned"),
+                patch.object(
+                    foreground_clicks.ForegroundClicks,
+                    "terminal_attachment",
+                    return_value=_receipt(_PLAN.attach),
+                ),
+                patch.object(invitation, "_review_scope"),
+                patch.object(invitation, "review_terminal_connection"),
+                patch.object(
+                    identity,
+                    "consume",
+                    return_value=SimpleNamespace(
+                        witness=witness,
+                        actor=router,
+                        reading=(_PTY, 15, 10),
+                        check=Mock(),
+                    ),
+                ),
+            ):
+                reviewed = movement.propose_and_review(
+                    witness,
+                    router,
+                    held,
+                    _PLAN,
+                    xid=_WINDOW,
+                    workspace=_WORKSPACE,
+                    project=_PROJECT,
+                    prepared=identity.PreparedIdentity(),
+                    deadline=deadline,
+                )
+                _show_dock(tree)
+                witness.observe_dock()
+
+                def click_popout(point, *, window, deadline):
+                    _show_popup(tree)
+                    return _receipt(point, window=window)
+
+                popped = movement.open_popout(
+                    reviewed, allow_blocked=True, route=click_popout, deadline=deadline
+                ).popup
+                _show_dock(tree, passive=True)
+                passive = movement.redock_popup(popped, passive=True, deadline=deadline)
+                self.assertTrue(passive.passive)
+                self.assertTrue(movement.is_verified_movement(passive))
+
+        # 3) Grip drag/keyboard resize and single-lifetime no-detach observation.
+        with (
+            _shell() as (pid, master),
+            _prepared_scope(pid) as (owner, bound),
+            kernel_size.observe_shell_size(
+                owner, bound, deadline=monotonic() + 5
+            ) as kread,
+            _layout() as (tree, _, _, _, bind),
+        ):
+            deadline = monotonic() + 4
+            with bind as witness:
+                _show_dock(tree)
+                grip = _node(
+                    tree,
+                    "grip",
+                    "button",
+                    "push button",
+                    parent=_DOCK,
+                    label="Resize terminal",
+                    css_class="workspace-manager-terminal-resize-grip",
+                )
+                tree.states[grip] = (
+                    tree.shown | (1 << ax._ENABLED) | (1 << ax._SENSITIVE)
+                )
+                witness.observe_dock()
+
+                def do_drag():
+                    _line(
+                        tree,
+                        "drag_notice",
+                        window.local_resize_copy(86, 26),
+                        card=_CARD,
+                    )
+                    _set_geometry(master, 86, 26)
+
+                drag_obs = movement.verify_dock_grip_resize(
+                    witness,
+                    _PLAN,
+                    mode="drag",
+                    before=kread.sample(),
+                    sample_after=kread.sample,
+                    columns=86,
+                    rows=26,
+                    trigger=do_drag,
+                    deadline=deadline,
+                )
+                self.assertEqual((drag_obs.mode, drag_obs.after), ("drag", (86, 26)))
+
+                _line(
+                    tree,
+                    "ctrl_bracket",
+                    movement._CTRL_BRACKET_REFUSED,
+                    card=_CARD,
+                )
+                no_detach = movement.observe_no_detach_control(
+                    witness, ctrl_bracket_refused=True, deadline=deadline
+                )
+                self.assertTrue(no_detach.ctrl_bracket_refused)
+                self.assertTrue(movement.is_verified_movement(no_detach))
+                self.assertEqual(
+                    movement.no_detach_original_url(no_detach), _ORIGINAL_URL
+                )
+
+                # Adding a Detach button causes fail-closed refusal.
+                detach_btn = _node(
+                    tree,
+                    "detach_btn",
+                    "button",
+                    "push button",
+                    parent=_TOOLBAR,
+                    label="Detach local client",
+                )
+                tree.states[detach_btn] = tree.shown
+                with self.assertRaises(ax.WindowUnverified):
+                    movement.observe_no_detach_control(
+                        witness, ctrl_bracket_refused=True, deadline=deadline
+                    )
 
 
 if __name__ == "__main__":
