@@ -54,14 +54,11 @@ class InstalledStudioTests(unittest.TestCase):
             "Mounts": [{}, {}],
         }
         init = object.__new__(studio.passive._Init)
+        init._approved_init = helper
         closed = Mock()
 
-        def pin(resources, *_args, held_init=None, **_kwargs):
-            if held_init is None:
-                resources.callback(closed)
-            else:
-                self.assertIs(held_init, init)
-                closed.assert_not_called()
+        def pin(resources, *_args, **_kwargs):
+            resources.callback(closed)
             return init
 
         with ExitStack() as patches:
@@ -105,7 +102,7 @@ class InstalledStudioTests(unittest.TestCase):
             )
             studio.workspace_service.LIFECYCLE_LOCK.get.return_value = (path, object())
             patches.enter_context(patch.object(studio._PreparedHomeBinding, "check"))
-            patches.enter_context(patch.object(init, "current"))
+            current = patches.enter_context(patch.object(init, "current"))
             held = patches.enter_context(
                 patch.object(studio.passive, "hold_running_init", side_effect=pin)
             )
@@ -124,16 +121,56 @@ class InstalledStudioTests(unittest.TestCase):
                 self.assertIs(generation.held_init, init)
                 self.assertIs(held.call_args.args[0], resources)
                 closed.assert_not_called()
+                current.reset_mock()
                 studio.verify_passive_generation(
                     owner, generation, helper, deadline=monotonic() + 5
                 )
-                self.assertIs(held.call_args.kwargs["held_init"], init)
-                self.assertEqual(held.call_count, 2)
+                current.assert_called_once_with()
+                self.assertEqual(held.call_count, 1)
+                current.reset_mock()
                 with self.assertRaises(studio.retained.ScopeError):
                     studio.verify_passive_generation(
                         owner, replace(generation), helper, deadline=monotonic() + 5
                     )
-                self.assertEqual(held.call_count, 2)
+                current.assert_not_called()
+                self.assertEqual(held.call_count, 1)
+
+                from oc_box import web_studio_guest_resident_producer as producer
+
+                scope.owner = owner
+                scope._passive_requested = True
+                scope._resident_requested = False
+                scope._published = None
+                patches.enter_context(
+                    patch.object(
+                        scope, "in_foreground", side_effect=lambda action: action(owner)
+                    )
+                )
+                patches.enter_context(
+                    patch.object(studio.retained, "_fresh", return_value=True)
+                )
+                patches.enter_context(
+                    patch.object(studio.retained.guest, "GuestOwnerProof")
+                )
+                make_producer = patches.enter_context(
+                    patch.object(producer, "ResidentOwnerProducer")
+                )
+                launch = scope.start_prepared_native(
+                    deadline=monotonic() + 5,
+                    approved_init=helper,
+                    generation=generation,
+                )
+                prepare = make_producer.return_value.start_prepared
+                self.assertIs(prepare.call_args.kwargs["boot_init"], init)
+                self.assertIs(prepare.call_args.kwargs["startup"], reservation)
+                self.assertIs(launch, prepare.return_value)
+                with self.assertRaises(studio.retained.ScopeError):
+                    scope.start_prepared_native(
+                        deadline=monotonic() + 5,
+                        approved_init=helper,
+                        generation=generation,
+                    )
+                self.assertEqual(prepare.call_count, 1)
             closed.assert_called_once()
 
     def test_observation_scope_requires_the_installed_script_root_and_same_pty(self):

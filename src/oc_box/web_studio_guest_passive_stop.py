@@ -597,7 +597,7 @@ def prove_staged_init(
             sleep(min(0.05, fence._remaining(until)))
 
 
-def require_graceful_init(held, *, deadline, approved_init=None):
+def require_graceful_init(held, *, deadline, approved_init=None, held_init=None):
     """Verify that this exact original runtime can be admitted to final stop."""
     _require(approved_init is None or type(approved_init) is CatatonitInit)
     owner = held._owner
@@ -615,6 +615,7 @@ def require_graceful_init(held, *, deadline, approved_init=None):
             env=dict(plan.engine_environment),
             deadline=deadline,
             approved_init=approved_init,
+            held_init=held_init,
         )
         _require(held.runtime(deadline) is plan and owner._engine() == prefix)
         init.current()

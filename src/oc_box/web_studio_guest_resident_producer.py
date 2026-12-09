@@ -548,6 +548,7 @@ class ResidentOwnerProducer:
         startup=None,
         boot_mounts=None,
         boot_home=None,
+        boot_init=None,
         native_send_review=None,
         terminal_root=None,
         _provider_review=None,
@@ -560,7 +561,10 @@ class ResidentOwnerProducer:
             self._attempted
             or self._prepared_requested
             or type(require_graceful_stop) is not bool
-            or (approved_init is not None and not require_graceful_stop)
+            or (
+                (approved_init is not None or boot_init is not None)
+                and not require_graceful_stop
+            )
             or (self._proof._engine is not None and not require_graceful_stop)
             or (
                 native_send_review is not None
@@ -585,6 +589,7 @@ class ResidentOwnerProducer:
                     or type(boot_mounts) is not tuple
                     or len(boot_mounts) != 4
                     or type(boot_home) is not _PreparedHomeBinding
+                    or boot_init is None
                 )
             )
             or (
@@ -593,6 +598,7 @@ class ResidentOwnerProducer:
                     startup is not None
                     or boot_mounts is not None
                     or boot_home is not None
+                    or boot_init is not None
                 )
             )
             or not self._foreground()
@@ -660,7 +666,10 @@ class ResidentOwnerProducer:
                     import web_studio_guest_passive_stop as passive
 
                 passive.require_graceful_init(
-                    held, deadline=deadline, approved_init=approved_init
+                    held,
+                    deadline=deadline,
+                    approved_init=approved_init,
+                    held_init=boot_init,
                 )
             if terminal_root is not None:
                 # There is no qualified approved carrier yet. A proved local
@@ -696,6 +705,8 @@ class ResidentOwnerProducer:
             ):
                 held._pins.check(deadline)
                 _require(held.runtime(deadline) is self._plan)
+                if boot_init is not None:
+                    boot_init.current()
                 self._run.check_exec_custody(deadline=deadline)
                 old_handler = signal.signal(signal.SIGINT, defer_interrupt)
                 try:

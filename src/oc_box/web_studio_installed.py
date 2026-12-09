@@ -672,6 +672,7 @@ def verify_passive_generation(owner, generation, approved_init, *, deadline):
         and generation.init is approved_init
         and type(approved_init) is passive.CatatonitInit
         and type(generation.held_init) is passive._Init
+        and generation.held_init._approved_init is approved_init
         and type(generation.reservation) is fence._StartupReservation
         and type(generation.prefix) is _EnginePin
         and type(generation.home) is _PreparedHomeBinding
@@ -709,23 +710,8 @@ def verify_passive_generation(owner, generation, approved_init, *, deadline):
             engine=prefix,
         )
     )
-    _require(
-        passive.hold_running_init(
-            None,
-            owner.box,
-            owner.data,
-            container_id=generation.container_id,
-            started_at=generation.started_at,
-            expected_mounts=generation.mounts,
-            prefix=prefix,
-            env=env,
-            deadline=deadline,
-            approved_init=approved_init,
-            held_init=generation.held_init,
-        )
-        is generation.held_init
-        and generation.prefix() == prefix
-    )
+    generation.held_init.current()
+    _require(generation.prefix() == prefix)
     generation.reservation.check(deadline=deadline)
 
 

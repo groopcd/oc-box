@@ -211,6 +211,7 @@ class _RetainedStudio:
                         "startup": generation.reservation,
                         "boot_mounts": generation.mounts,
                         "boot_home": generation.home,
+                        "boot_init": generation.held_init,
                         **(
                             {"terminal_root": terminal_root}
                             if terminal_root is not None
