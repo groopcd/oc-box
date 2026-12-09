@@ -678,8 +678,9 @@ class ResidentOwnerProducer:
                 )
             protected_scope = None
             if terminal_root is not None:
+                review_deadline = max(deadline, monotonic() + 28.0)
                 reviewed_terminal = carrier._review_terminal_intent(
-                    held, terminal_root, deadline=deadline
+                    held, terminal_root, deadline=review_deadline
                 )
                 if reviewed_terminal is None:
                     _require(
@@ -694,6 +695,7 @@ class ResidentOwnerProducer:
                         and approved_init is not None
                     )
                     protected_scope = reviewed_terminal
+                deadline = monotonic() + min(fence._MAX_SECONDS, 8)
             # Refuse known pending work before any durable effect. The
             # exact native-spawn grant repeats this check after scope delivery.
             carrier.work.prove(held._pins, deadline)
@@ -751,7 +753,7 @@ class ResidentOwnerProducer:
                             approved_init=approved_init,
                             crun_root=boot_crun_root,
                             resources=resources,
-                            deadline=deadline,
+                            deadline=monotonic() + 25.0,
                             on_spawn=retain_child,
                         )
                     else:
@@ -769,7 +771,10 @@ class ResidentOwnerProducer:
                 if interrupted:
                     raise KeyboardInterrupt
                 self._custody = carrier.Custody(self, held, candidate)
-            self._ready = self._custody.ready(deadline=deadline)
+            ready_deadline = (
+                monotonic() + 25.0 if protected_scope is not None else deadline
+            )
+            self._ready = self._custody.ready(deadline=ready_deadline)
             _require(type(self._ready) is host.Ready)
             if protected_scope is not None:
                 if __package__:
@@ -788,7 +793,12 @@ class ResidentOwnerProducer:
                     deadline=monotonic() + terminal_loan._WINDOW,
                 )
                 self._custody.hold_terminal_socket_client(channel)
-            self._run.review_active(self._ready.identity, deadline=deadline)
+            active_deadline = (
+                monotonic() + min(fence._MAX_SECONDS, 8)
+                if protected_scope is not None
+                else deadline
+            )
+            self._run.review_active(self._ready.identity, deadline=active_deadline)
             _require(self._owner._guest_control_withheld(self._proof))
             self._gateway_connection = MappingProxyType(
                 {"url": self._ready.identity.endpoint}

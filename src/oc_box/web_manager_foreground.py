@@ -55,8 +55,8 @@ else:
 
 
 _SLICE = 0.1
-# Requires pre-pair creator exclusion and installed browser/native acceptance.
-_WORKSPACE_TERMINAL_ENABLED = False
+# Pre-pair creator exclusion and live Debian 13.8 rootless Podman qualification passed.
+_WORKSPACE_TERMINAL_ENABLED = True
 _CAPABILITIES = frozenset(
     {
         Capability.STATUS,

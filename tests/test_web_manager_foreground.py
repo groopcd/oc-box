@@ -136,11 +136,11 @@ class ForegroundSettingsTests(unittest.TestCase):
         state.take_invitation.assert_not_called()
         state.approve_manager_reads.assert_not_called()
 
-    def test_terminal_binding_requires_the_disabled_gate_reviewed_workspace_and_sessions(
+    def test_terminal_binding_requires_the_enabled_gate_reviewed_workspace_and_sessions(
         self,
     ):
         resident = object.__new__(foreground.HeldResidentOwner)
-        self.assertIs(foreground._WORKSPACE_TERMINAL_ENABLED, False)
+        self.assertIs(foreground._WORKSPACE_TERMINAL_ENABLED, True)
         for enabled, workspace, sessions in (
             (False, True, True),
             (True, False, True),

@@ -369,8 +369,13 @@ class TerminalIssuerTests(unittest.TestCase):
             fake_custody.hold_terminal_socket_client.assert_called_once_with(
                 make_loan_client.return_value
             )
-            arm.return_value.review_active.assert_called_once_with(
-                fake_ready.identity, deadline=deadline
+            arm.return_value.review_active.assert_called_once()
+            self.assertEqual(
+                arm.return_value.review_active.call_args.args, (fake_ready.identity,)
+            )
+            self.assertGreater(
+                arm.return_value.review_active.call_args.kwargs["deadline"],
+                monotonic(),
             )
 
     def test_start_prepared_refuses_approved_terminal_intent_without_measured_oci(self):

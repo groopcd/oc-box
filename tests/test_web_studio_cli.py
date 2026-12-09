@@ -103,7 +103,7 @@ class StudioCliTests(unittest.TestCase):
                     workspace_control.request_stop(self.path) if existing_stop else None
                 )
                 before = self.snapshot()
-                self.assert_refused(studio.Step.INPUT_UNVERIFIED, *selector)
+                self.assert_refused(studio.Step.SEND_REVIEW_UNVERIFIED, *selector)
                 self.run.assert_called_once_with(
                     box,
                     self.path,
@@ -119,7 +119,7 @@ class StudioCliTests(unittest.TestCase):
     def test_absence_from_current_project_does_not_initialize_stop_control(self):
         before = self.snapshot()
         with patch.object(Path, "cwd", return_value=self.project):
-            self.assert_refused(studio.Step.INPUT_UNVERIFIED)
+            self.assert_refused(studio.Step.SEND_REVIEW_UNVERIFIED)
         self.run.assert_called_once_with(
             box,
             self.path,

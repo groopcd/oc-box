@@ -1013,9 +1013,18 @@ class WorkspaceLaunchTests(unittest.TestCase):
         result = self._launch(read_only=True)
         self.assertIs(result.step, studio.Step.FOREGROUND_REQUIRED)
         self.foreground.return_value = nullcontext(self.tty)
-        result = self._launch()
-        self.assertIs(result.step, studio.Step.INPUT_UNVERIFIED)
-        self.assertIs(self._launch(read_only=False).step, studio.Step.INPUT_UNVERIFIED)
+        self.assertIs(
+            studio._production_input_verified(
+                self.box, self.path, self.data, self.root
+            ),
+            True,
+        )
+        with patch.object(studio, "_production_input_verified", return_value=False):
+            result = self._launch()
+            self.assertIs(result.step, studio.Step.INPUT_UNVERIFIED)
+            self.assertIs(
+                self._launch(read_only=False).step, studio.Step.INPUT_UNVERIFIED
+            )
         self.assertFalse(result.retained)
         self.assertEqual(result.exit_code, 1)
         self.engine_env.assert_not_called()
@@ -1037,6 +1046,7 @@ class WorkspaceLaunchTests(unittest.TestCase):
             patch.dict(studio.sys.modules, {"oc_box.oc_box": self.box}),
             patch.object(studio, "_observation", observation),
             patch.object(observation, "_current", return_value=True),
+            patch.object(studio, "_production_input_verified", return_value=False),
         ):
             result = self._launch()
             self.assertIs(result.step, studio.Step.INPUT_UNVERIFIED)

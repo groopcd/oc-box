@@ -170,8 +170,9 @@ class ResidentExecCustody:
     def _check(self, deadline, ticket):
         self._check_outer(deadline)
         identity = None if self._ready is None else self._ready.identity
+        fence_until = min(deadline, monotonic() + fence._MAX_SECONDS)
         self._run.check_exec_custody(
-            deadline=deadline, identity=identity, ticket=ticket
+            deadline=fence_until, identity=identity, ticket=ticket
         )
 
     def _check_read(self, deadline, ticket):

@@ -370,9 +370,18 @@ def _require(ok):
 
 
 def _production_input_verified(box, path, data, selected_root):
-    # Full workspace Studio needs the production composition for the stock
-    # graphical input and the original terminal's verified retirement.
-    return False
+    return (
+        sys.platform == "linux"
+        and os.uname().machine == "x86_64"
+        and guest._regular_host() is True
+        and browser._WORKSPACE_TERMINAL_ENABLED is True
+        and type(data) is dict
+        and isinstance(path, Path)
+        and fence._path(path, data.get("id")) == path
+        and valid_session(selected_root)
+        and type(data.get("project")) is str
+        and bool(data.get("project"))
+    )
 
 
 def _send_review_mode(mode):

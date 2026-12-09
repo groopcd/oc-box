@@ -596,14 +596,16 @@ class Custody(host.ResidentExecCustody):
         # This is the only grant on which the fixed guest may spawn native.
         # Re-prove the source, then let custody recheck arm and stop intent
         # before the write, all under the same short ordinary admission.
+        fence_until = min(deadline, monotonic() + host.fence._MAX_SECONDS)
         with workspace_control.admission(
-            self._held._owner._path, timeout=min(2.0, host.fence._remaining(deadline))
+            self._held._owner._path,
+            timeout=min(2.0, host.fence._remaining(fence_until)),
         ):
-            self._check(deadline, None)
+            self._check(fence_until, None)
             startup = work.prove(self._held._pins, deadline, capture=True)
             if self._fixture is not None:
                 self._fixture.check(self._held, deadline)
-            self._check(deadline, None)
+            self._check(fence_until, None)
             self._held._pins.check(deadline)
             scope = self._held._scope
             review = scope.native_send_review
@@ -612,7 +614,7 @@ class Custody(host.ResidentExecCustody):
                 and self._frame == prepared_wire.encode(scope)
                 and (review is None or self._fixture is None)
             )
-            self._run.check_exec_custody(deadline=deadline)
+            self._run.check_exec_custody(deadline=fence_until)
             self._write_grant(sequence, phase, deadline)
             self._startup_sqlite = startup
             self._native_send_granted = review
