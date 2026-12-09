@@ -54,10 +54,18 @@ _PASSIVE_MOUNT_PROBE = (
 )
 _SLOT_MOUNT_PROBE = (
     "import os,stat,sys;"
-    "fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW);"
-    "info=os.fstat(fd);"
+    "p=sys.argv[1];"
+    "assert p.startswith('/') and os.path.normpath(p)==p and p!='/';"
+    "f=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW;"
+    "fd=os.open('/',f)\n"
+    "try:\n"
+    " for c in p[1:].split('/'):\n"
+    "  assert c not in ('','.','..');n=os.open(c,f,dir_fd=fd);os.close(fd);fd=n\n"
+    " info=os.fstat(fd);"
     "assert stat.S_ISDIR(info.st_mode) and (os.fstatvfs(fd).f_flag & os.ST_RDONLY);"
-    "os.listdir(fd);os.close(fd)"
+    "os.listdir(fd)\n"
+    "finally:\n"
+    " os.close(fd)\n"
 )
 _HOST_PROBE_PATH = "/usr/local/bin:/usr/bin:/bin"
 _MAX_BINARY = 512 * 1024 * 1024

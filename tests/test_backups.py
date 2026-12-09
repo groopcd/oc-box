@@ -1612,6 +1612,117 @@ class WorkspaceBackupTests(unittest.TestCase):
         ):
             self.backup(portable=True)
 
+    def test_make_backup_rejects_slot_overlap_and_unsafe_slot_before_tmpfile_or_host_capture(
+        self,
+    ):
+        slot_name = "oc-box-slots-" + self.data["id"]
+        slot_dir = self.root / "slot-volume-order"
+        slot_dir.mkdir(mode=0o700)
+        export_in_slot = slot_dir / "native-export.json"
+        export_in_slot.write_bytes(b"[]")
+        export_in_slot.chmod(0o600)
+        self.volumes[slot_name] = slot_dir
+        self.labels[slot_name] = self.data["id"]
+
+        original_podman = self.podman
+        slot_mount = {
+            "Type": "volume",
+            "Name": slot_name,
+            "Source": str(slot_dir),
+            "Destination": "/opt/oc-box/runtime/.oc-box-native-slots",
+            "RW": False,
+        }
+
+        def podman_with_slot(box_arg, *args, **kwargs):
+            if args[:2] == ("volume", "inspect") and args[2] == slot_name:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    json.dumps(
+                        [
+                            {
+                                "Name": slot_name,
+                                "Driver": "local",
+                                "Scope": "local",
+                                "Anonymous": False,
+                                "Options": {},
+                                "Mountpoint": str(slot_dir),
+                                "Labels": {
+                                    box.LABEL: self.data["id"],
+                                    "io.oc-box.role": "runtime-slots",
+                                },
+                            }
+                        ]
+                    ),
+                    "",
+                )
+            if args[:2] == ("container", "inspect"):
+                info = self.info()
+                info["Mounts"].append(dict(slot_mount))
+                return subprocess.CompletedProcess(args, 0, json.dumps([info]), "")
+            return original_podman(box_arg, *args, **kwargs)
+
+        # 1. Output inside slot volume refuses BEFORE _archive_publication & _capture_host.
+        args_out = argparse.Namespace(
+            project=self.project,
+            workspace=None,
+            output=slot_dir / "nested.ocbox",
+            portable=True,
+            recipient=[self.recipient],
+            host=True,
+        )
+        with (
+            patch.object(backups, "command", side_effect=podman_with_slot),
+            patch.object(backups, "_archive_publication") as pub_mock,
+            patch.object(backups, "_capture_host") as cap_mock,
+            self.assertRaisesRegex(crypto.BackupError, "protected runtime-slot volume"),
+        ):
+            backups.make_backup(box, args_out)
+        pub_mock.assert_not_called()
+        cap_mock.assert_not_called()
+
+        # 2. Native auth export inside slot volume refuses BEFORE _archive_publication & _capture_host.
+        args_exp = argparse.Namespace(
+            project=self.project,
+            workspace=None,
+            output=self.archive,
+            portable=True,
+            recipient=[self.recipient],
+            host=True,
+            opencode_auth_export=str(export_in_slot),
+        )
+        with (
+            patch.object(backups, "command", side_effect=podman_with_slot),
+            patch.object(backups, "_archive_publication") as pub_mock,
+            patch.object(backups, "_capture_host") as cap_mock,
+            self.assertRaisesRegex(crypto.BackupError, "outside all archived"),
+        ):
+            backups.make_backup(box, args_exp)
+        pub_mock.assert_not_called()
+        cap_mock.assert_not_called()
+
+        # 3. Unsafe RW slot mount refuses BEFORE _archive_publication & _capture_host.
+        slot_mount["RW"] = True
+        args_rw = argparse.Namespace(
+            project=self.project,
+            workspace=None,
+            output=self.archive,
+            portable=True,
+            recipient=[self.recipient],
+            host=True,
+        )
+        with (
+            patch.object(backups, "command", side_effect=podman_with_slot),
+            patch.object(backups, "_archive_publication") as pub_mock,
+            patch.object(backups, "_capture_host") as cap_mock,
+            self.assertRaisesRegex(
+                crypto.BackupError, "additional bind mounts/volumes"
+            ),
+        ):
+            backups.make_backup(box, args_rw)
+        pub_mock.assert_not_called()
+        cap_mock.assert_not_called()
+
 
 class ArchivePublicationTests(unittest.TestCase):
     def setUp(self):

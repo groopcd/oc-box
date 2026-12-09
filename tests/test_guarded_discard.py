@@ -2253,3 +2253,82 @@ class GuardedDiscardTests(unittest.TestCase):
         )
         self.assertFalse(slot_dir.exists())
         self.assertEqual(native_runtime_guard.load(self.path), slot_ready)
+
+    def test_old_container_and_slot_volume_enforce_mounts_type_and_schema1_two_mount_invariant(
+        self,
+    ):
+        ident = self.data["id"]
+        slot_name = "oc-box-slots-" + ident
+        slot_dir = self.home.parent.parent / slot_name
+        slot_data = slot_dir / "_data"
+        slot_data.mkdir(parents=True, mode=0o700)
+        slot_mount = {
+            "Type": "volume",
+            "Name": slot_name,
+            "Source": str(slot_data),
+            "Destination": "/opt/oc-box/runtime/.oc-box-native-slots",
+            "RW": False,
+        }
+        slot_vol = {
+            "Name": slot_name,
+            "Driver": "local",
+            "Scope": "local",
+            "Anonymous": False,
+            "Options": {},
+            "CreatedAt": CREATED,
+            "Mountpoint": str(slot_data),
+            "MountCount": 0,
+            "Labels": {
+                "io.oc-box.workspace": ident,
+                "io.oc-box.role": "runtime-slots",
+            },
+        }
+
+        # 1. Malformed or null Mounts raises Refused, never TypeError/AttributeError.
+        for bad_mounts in (None, "not-a-list", 42, [None, None]):
+            row = deepcopy(self.old)
+            row["Mounts"] = bad_mounts
+            with self.assertRaises(discard.Refused, msg=repr(bad_mounts)):
+                discard._old_container(self.data, OLD, [row])
+
+        # 2. Schema-1 workspace (no slot_volume, expected_slot_name=None) must strictly
+        # require 2 mounts in _old_container and refuse any slot volume in _slot_volume!
+        row_with_slot = deepcopy(self.old)
+        row_with_slot["Mounts"].append(dict(slot_mount))
+        with self.assertRaises(discard.Refused):
+            discard._old_container(self.data, OLD, [row_with_slot])
+
+        scope = self.engine.scope()
+        for stale_flag in (False, True):
+            for sel in (None, self.old, row_with_slot):
+                with self.assertRaises(discard.Refused):
+                    discard._slot_volume(
+                        self.data,
+                        scope,
+                        slot_vol,
+                        sel,
+                        None,
+                        stale=stale_flag,
+                        expected_slot_name=None,
+                    )
+
+        # Full discard on schema-1 guard refuses unexpected slot volume without removals.
+        self.engine.volumes[slot_name] = slot_vol
+        with self.assertRaises(box.BoxError):
+            self.run_discard()
+        self.assertEqual(self.engine.removals, [])
+
+        # 3. With explicit expected_slot_name == slot_name, 3rd mount and slot volume pass.
+        matched = discard._old_container(
+            self.data, OLD, [row_with_slot], expected_slot_name=slot_name
+        )
+        self.assertEqual(matched["Id"], OLD)
+        binding = discard._slot_volume(
+            self.data,
+            scope,
+            slot_vol,
+            row_with_slot,
+            None,
+            expected_slot_name=slot_name,
+        )
+        self.assertEqual(binding[0], slot_name)

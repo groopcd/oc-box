@@ -1213,7 +1213,7 @@ class Plan:
     slot_volume: tuple | None = None
 
 
-def _old_container(data, container_id, rows):
+def _old_container(data, container_id, rows, *, expected_slot_name=None):
     name = data["container"]
     _require(
         all(
@@ -1253,16 +1253,29 @@ def _old_container(data, container_id, rows):
         and row["HostConfig"]["RestartPolicy"]["Name"] in ("", "no"),
         "The selected container is not verified stopped and standalone. Stop it explicitly before disposal.",
     )
-    mounts = row["Mounts"]
+    mounts = row.get("Mounts")
     slot_name = f"oc-box-slots-{data['id']}"
-    slot_mount_ok = len(mounts) == 2 or (
-        len(mounts) == 3
-        and data.get("slot_volume") in (None, slot_name)
-        and any(runtime_slot.is_valid_slot_mount(mount, slot_name) for mount in mounts)
+    registered_slot = data.get("slot_volume")
+    _require(
+        registered_slot in (None, slot_name)
+        and expected_slot_name in (None, slot_name),
+        "The workspace runtime-slot binding could not be verified.",
     )
+    slot_allowed = expected_slot_name == slot_name or registered_slot == slot_name
     _require(
         isinstance(mounts, list)
-        and slot_mount_ok
+        and all(isinstance(mount, dict) for mount in mounts)
+        and (
+            len(mounts) == 2
+            or (
+                slot_allowed
+                and len(mounts) == 3
+                and any(
+                    runtime_slot.is_valid_slot_mount(mount, slot_name)
+                    for mount in mounts
+                )
+            )
+        )
         and any(
             mount.get("Type") == "bind"
             and mount.get("Source") == data["project"]
@@ -1513,6 +1526,13 @@ def _slot_volume(
     data, scope, slot_vol, selected, known, *, stale=False, expected_slot_name=None
 ):
     slot_name = f"oc-box-slots-{data['id']}"
+    registered_slot = data.get("slot_volume")
+    _require(
+        registered_slot in (None, slot_name)
+        and expected_slot_name in (None, slot_name),
+        "The workspace runtime-slot binding could not be verified.",
+    )
+    slot_allowed = expected_slot_name == slot_name or registered_slot == slot_name
     base = Path(scope[2][0])
     directory = base / slot_name
     if slot_vol is None:
@@ -1521,6 +1541,10 @@ def _slot_volume(
             "The original runtime-slot volume is missing or retains unverified storage.",
         )
         return None
+    _require(
+        slot_allowed,
+        "An unexpected runtime-slot volume exists for a non-slot workspace.",
+    )
     directory, mount = _local_volume(slot_vol, base)
     labels = slot_vol.get("Labels") or {}
     _require(
@@ -1540,11 +1564,9 @@ def _slot_volume(
             for item in (stamp, parent)
         )
         and (
-            stale
-            or selected is not None
+            expected_slot_name == slot_name
+            or registered_slot == slot_name
             or known == binding
-            or expected_slot_name == slot_name
-            or data.get("slot_volume") == slot_name
         ),
         "The original runtime-slot volume filesystem identity could not be verified.",
     )
@@ -1682,7 +1704,9 @@ def _review_resources(
     scope = engine.scope()
     containers, volumes = engine.catalog("container"), engine.catalog("volume")
     rows = engine.inspect("container", containers)
-    selected = _old_container(data, container_id, rows)
+    selected = _old_container(
+        data, container_id, rows, expected_slot_name=expected_slot_name
+    )
     if selected is not None:
         container_id = selected["Id"]
     elif container_id is None and reviewed is not None and reviewed.container:

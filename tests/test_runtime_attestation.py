@@ -939,12 +939,34 @@ class RuntimeAttestationTests(unittest.TestCase):
             allow_never_started=True,
             inspect=self._inspect_stopped(cid_ns),
         )
-        refreshed_ns = ra.recheck_current(self.provider, proof_ns)
+        # Missing fresh inspect on never_started proof must refuse!
+        with self.assertRaises(ra.AttestationError) as ctx:
+            ra.recheck_current(self.provider, proof_ns)
+        self.assertEqual(ctx.exception.category, "never-started-refused")
+        self.assertEqual(ctx.exception.detail, "inspect-missing")
+
+        # Invalid explicit boot_btime must refuse!
+        for bad_btime in (0, -1, True, "1234"):
+            with self.assertRaises(ra.AttestationError, msg=repr(bad_btime)) as ctx:
+                ra.recheck_current(
+                    self.provider,
+                    proof_ns,
+                    inspect=self._inspect_stopped(cid_ns),
+                    boot_btime=bad_btime,  # type: ignore[arg-type]
+                )
+            self.assertEqual(ctx.exception.category, "argument-invalid")
+            self.assertEqual(ctx.exception.detail, "boot-btime")
+
+        refreshed_ns = ra.recheck_current(
+            self.provider, proof_ns, inspect=self._inspect_stopped(cid_ns)
+        )
         self.assertTrue(refreshed_ns.never_started)
 
         self.daemon.simulate_start(state_root=self.state_root, container_id=cid_ns)
         with self.assertRaises(ra.AttestationError) as ctx:
-            ra.recheck_current(self.provider, refreshed_ns)
+            ra.recheck_current(
+                self.provider, refreshed_ns, inspect=self._inspect_stopped(cid_ns)
+            )
         self.assertEqual(ctx.exception.category, "status-refused")
         self.assertEqual(ctx.exception.detail, "running")
 
@@ -1175,6 +1197,163 @@ class RuntimeAttestationTests(unittest.TestCase):
                 self.provider, state_root=self.state_root, container_id="cid-down"
             )
         self.assertIn(ctx.exception.category, ("socket-invalid", "daemon-unavailable"))
+
+    def test_audit_hardening_root_leaf_ascii_cid_never_started_toctou_and_deadline(
+        self,
+    ) -> None:
+        # 1. _open_dir_nofollow must refuse Path("/") for every leaf_check.
+        for check in (
+            "socket_dir",
+            "owned",
+            "runtime_parent",
+            "root_only",
+            "state_root",
+        ):
+            with self.assertRaises(ValueError, msg=check):
+                with ra._open_dir_nofollow(Path("/"), uid=1000, leaf_check=check):
+                    pass
+        with self.assertRaises(ra.AttestationError) as ctx:
+            ra._verify_socket_path(Path("/attest.sock"))
+        self.assertEqual(ctx.exception.category, "socket-invalid")
+        with self.assertRaises(ra.AttestationError) as ctx:
+            ra._load_key(Path("/attest.key"))
+        self.assertEqual(ctx.exception.category, "key-invalid")
+        with self.assertRaises(ra.AttestationError) as ctx:
+            ra.load_provider(Path("/config.json"), allow_user_owned_runtime=True)
+        self.assertEqual(ctx.exception.category, "config-invalid")
+        with self.assertRaises(ra.AttestationError) as ctx:
+            ra.verify_runtime_binary(
+                ra.ProviderConfig(
+                    provider=self.provider.provider,
+                    runtime_path=Path("/crun"),
+                    runtime_sha256=self.provider.runtime_sha256,
+                    socket_path=self.provider.socket_path,
+                    key_file=self.provider.key_file,
+                    allow_user_owned_runtime=True,
+                )
+            )
+        self.assertEqual(ctx.exception.category, "runtime-invalid")
+
+        # 2. _container_id_ok requires strict ASCII starting with [A-Za-z0-9].
+        for bad_cid in (
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "-lead",
+            "_lead",
+            "cid\u00e9",
+            "cid\u0660",
+            "a" * 129,
+            "cid\n",
+        ):
+            self.assertFalse(ra._container_id_ok(bad_cid), msg=repr(bad_cid))
+        self.assertTrue(ra._container_id_ok("a" * 128))
+        self.assertTrue(ra._container_id_ok("Cid_0.1-z"))
+
+        # 3. _verify_never_started_inspect requires Id, Running, non-empty StartedAt.
+        cid = "cid-strict-inspect"
+        missing_id = self._inspect_stopped(cid)
+        del missing_id["Id"]
+        missing_running = self._inspect_stopped(cid)
+        del missing_running["State"]["Running"]
+        missing_started = self._inspect_stopped(cid)
+        del missing_started["State"]["StartedAt"]
+        empty_started = self._inspect_stopped(cid, started_at="")
+        none_started = self._inspect_stopped(cid, started_at=None)
+        for detail, bad in (
+            ("inspect-id", missing_id),
+            ("inspect-running", missing_running),
+            ("started-at-type", missing_started),
+            ("started-at-empty", empty_started),
+            ("started-at-type", none_started),
+        ):
+            with self.assertRaises(ra.AttestationError, msg=detail) as ctx:
+                ra._verify_never_started_inspect(
+                    bad, container_id=cid, boot_btime=self.boot_btime
+                )
+            self.assertEqual(ctx.exception.category, "never-started-refused")
+            self.assertEqual(ctx.exception.detail, detail)
+
+        # 4. _verify_oci_state_dir_absent refuses world-writable state_root.
+        ww_state = self.root / "ww-state"
+        ww_state.mkdir(mode=0o700)
+        os.chmod(ww_state, 0o777)
+        try:
+            with self.assertRaises(ra.AttestationError) as ctx:
+                ra._verify_oci_state_dir_absent(str(ww_state), cid)
+            self.assertEqual(ctx.exception.category, "never-started-refused")
+            self.assertEqual(ctx.exception.detail, "oci-state-check-failed")
+        finally:
+            os.chmod(ww_state, 0o700)
+
+        # 5. verify_runtime_binary catches rename/replace TOCTOU on directory entry.
+        real_pread = os.pread
+        replaced = self.runtime_dir / "crun-replacement"
+        replaced.write_bytes(b"\x7fELFfake-attested-crun-binary-v1")
+        os.chmod(replaced, 0o555)
+        swapped = [False]
+
+        def pread_and_swap(fd, n, offset):
+            chunk = real_pread(fd, n, offset)
+            if not swapped[0]:
+                swapped[0] = True
+                os.replace(replaced, self.runtime_bin)
+            return chunk
+
+        from unittest.mock import patch
+
+        with patch.object(ra.os, "pread", side_effect=pread_and_swap):
+            with self.assertRaises(ra.AttestationError) as ctx:
+                ra.verify_runtime_binary(self.provider)
+        self.assertEqual(ctx.exception.category, "runtime-invalid")
+        self.assertEqual(ctx.exception.detail, "binary-unsafe")
+
+        # 6. _rpc_call enforces total monotonic deadline across trickle recv chunks.
+        slow_dir = self.root / "run" / "slow-attestd"
+        slow_dir.mkdir(mode=0o700, parents=True)
+        slow_sock_path = slow_dir / "attest.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        srv.bind(str(slow_sock_path))
+        os.chmod(slow_sock_path, 0o600)
+        srv.listen(4)
+        stop_srv = threading.Event()
+
+        def trickle() -> None:
+            try:
+                srv.settimeout(1.0)
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(4096)
+                    for _ in range(10):
+                        if stop_srv.is_set():
+                            break
+                        conn.sendall(b"{")
+                        time.sleep(0.06)
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=trickle, daemon=True)
+        t.start()
+        try:
+            slow_provider = ra.ProviderConfig(
+                provider=self.provider.provider,
+                runtime_path=self.provider.runtime_path,
+                runtime_sha256=self.provider.runtime_sha256,
+                socket_path=slow_sock_path,
+                key_file=self.provider.key_file,
+                allow_user_owned_runtime=True,
+            )
+            with patch.object(ra, "_RPC_TIMEOUT_SECONDS", 0.15):
+                with self.assertRaises(ra.AttestationError) as ctx:
+                    ra._rpc_call(slow_provider, {"op": "ping"})
+            self.assertEqual(ctx.exception.category, "daemon-unavailable")
+            self.assertEqual(ctx.exception.detail, "ipc-io")
+        finally:
+            stop_srv.set()
+            t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

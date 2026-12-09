@@ -329,10 +329,12 @@ def open_slot(prefix, digest):
     if not _SHA.fullmatch(digest):
         raise ValueError()
     with prefix_directory(prefix) as base, directory(base, ".oc-box-native-slots") as slots:
+        slots_dev = os.fstat(slots).st_dev
         if not os.fstatvfs(slots).f_flag & os.ST_RDONLY:
             raise ValueError()
         with directory(slots, digest) as target:
-            if not os.fstatvfs(target).f_flag & os.ST_RDONLY:
+            target_dev = os.fstat(target).st_dev
+            if not os.fstatvfs(target).f_flag & os.ST_RDONLY or target_dev != slots_dev:
                 raise ValueError()
             fd = os.open("opencode", _FILE, dir_fd=target)
             try:
@@ -342,11 +344,14 @@ def open_slot(prefix, digest):
                     or info.st_nlink != 1
                     or not info.st_mode & 0o111
                     or info.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022)
+                    or not os.fstatvfs(fd).f_flag & os.ST_RDONLY
+                    or info.st_dev != target_dev
                 ):
                     raise ValueError()
                 proof = native_digest(fd)
                 if (
                     proof != digest
+                    or not os.fstatvfs(fd).f_flag & os.ST_RDONLY
                     or snapshot(os.stat("opencode", dir_fd=target, follow_symlinks=False))
                     != snapshot(os.fstat(fd))
                 ):

@@ -669,6 +669,42 @@ class RuntimeSlotTests(unittest.TestCase):
                     pass
             binary.chmod(0o500)
 
+            # RW file bind-mount over <digest>/opencode (file fd lacks ST_RDONLY) fails!
+            bin_ino = binary.lstat().st_ino
+
+            def rw_file_fstatvfs(fd):
+                st = real_fstatvfs(fd)
+                if os.fstat(fd).st_ino == bin_ino:
+                    return SimpleNamespace(f_flag=st.f_flag & ~os.ST_RDONLY)
+                return SimpleNamespace(f_flag=st.f_flag | os.ST_RDONLY)
+
+            with patch.object(ns["os"], "fstatvfs", side_effect=rw_file_fstatvfs):
+                with self.assertRaises(ValueError):
+                    with ns["open_slot"](str(prefix), digest):
+                        pass
+
+            # Cross-device file bind-mount over <digest>/opencode fails!
+            real_fstat = os.fstat
+
+            def xdev_fstat(fd):
+                info = real_fstat(fd)
+                if info.st_ino == bin_ino:
+                    return SimpleNamespace(
+                        st_dev=info.st_dev + 999,
+                        st_ino=info.st_ino,
+                        st_mode=info.st_mode,
+                        st_nlink=info.st_nlink,
+                        st_size=info.st_size,
+                        st_ctime_ns=info.st_ctime_ns,
+                        st_mtime_ns=info.st_mtime_ns,
+                    )
+                return info
+
+            with patch.object(ns["os"], "fstat", side_effect=xdev_fstat):
+                with self.assertRaises(ValueError):
+                    with ns["open_slot"](str(prefix), digest):
+                        pass
+
         captured = {}
 
         def fake_execvpe(prog, argv, env):
@@ -705,6 +741,7 @@ class RuntimeSlotTests(unittest.TestCase):
 
     def test_container_create_args_legacy_unchanged_and_slot_hardened(self):
         legacy = box.container_create_args(self.data, self.project)
+        self.assertEqual(legacy[0], "create")
         self.assertNotIn("--runtime", legacy)
         self.assertNotIn("--security-opt=no-new-privileges", legacy)
         self.assertNotIn("--ulimit=core=0:0", legacy)
@@ -716,8 +753,8 @@ class RuntimeSlotTests(unittest.TestCase):
             runtime_path="/usr/bin/crun",
             slot_volume=self.slot_name,
         )
-        self.assertIn("--runtime", slotted)
-        self.assertEqual(slotted[slotted.index("--runtime") + 1], "/usr/bin/crun")
+        # --runtime is a global podman option and MUST precede "create".
+        self.assertEqual(slotted[:3], ("--runtime", "/usr/bin/crun", "create"))
         self.assertIn("--security-opt=no-new-privileges", slotted)
         self.assertIn("--ulimit=core=0:0", slotted)
         self.assertEqual(slotted.count("--volume"), 3)
@@ -725,6 +762,13 @@ class RuntimeSlotTests(unittest.TestCase):
             f"{self.slot_name}:{runtime_slot.SLOT_ROOT}:ro,Z,nocopy,nosuid,nodev",
             slotted,
         )
+
+        # slot_volume without runtime_path still begins with "create".
+        slot_only = box.container_create_args(
+            self.data, self.project, slot_volume=self.slot_name
+        )
+        self.assertEqual(slot_only[0], "create")
+        self.assertNotIn("--runtime", slot_only)
 
         with self.assertRaises(box.BoxError):
             box.container_create_args(
@@ -1040,6 +1084,101 @@ class RuntimeSlotTests(unittest.TestCase):
                 ("volume", self.slot_name),
             ],
         )
+
+    def test_max_slots_boundary_refuses_257th_without_wedging_and_allows_idempotent_retry(
+        self,
+    ):
+        _, existing_bin = self.make_binary("opencode-256", b"existing-256th")
+        _, overflow_bin = self.make_binary("opencode-257", b"overflow-257th")
+        # Populate exactly _MAX_SLOTS valid slot directories including existing_bin.
+        existing_dir = self.slot_data / existing_bin.digest
+        existing_dir.mkdir(mode=0o700)
+        existing_file = existing_dir / "opencode"
+        existing_file.write_bytes(_elf_bytes(b"existing-256th"))
+        existing_file.chmod(0o500)
+        for idx in range(runtime_slot._MAX_SLOTS - 1):
+            filler = f"{idx:064x}"
+            if filler in (existing_bin.digest, overflow_bin.digest):
+                filler = f"{idx + 10000:064x}"
+            (self.slot_data / filler).mkdir(mode=0o700)
+        self.assertEqual(len(list(self.slot_data.iterdir())), runtime_slot._MAX_SLOTS)
+
+        # Staging a brand-new 257th digest MUST fail before creating any stage/slot dir!
+        rec_overflow = self.make_guard("2.4.1", overflow_bin.digest, ready=False)
+        with self.assertRaises(runtime_slot.SlotError) as err:
+            runtime_slot.stage_stopped_slot(
+                box,
+                self.path,
+                self.data,
+                overflow_bin,
+                "2.4.1",
+                engine=self.engine,
+                recheck_current=lambda: True,
+                previous_guard=None,
+                new_guard=rec_overflow,
+            )
+        self.assertEqual(err.exception.category, "slot-limit")
+        self.assertEqual(len(list(self.slot_data.iterdir())), runtime_slot._MAX_SLOTS)
+        self.assertFalse((self.slot_data / overflow_bin.digest).exists())
+        self.assertIsNone(nrg.load(self.path))
+
+        # Idempotent retry for a digest already among the _MAX_SLOTS entries still succeeds!
+        rec_existing = self.make_guard("2.4.0", existing_bin.digest, ready=False)
+        result = runtime_slot.stage_stopped_slot(
+            box,
+            self.path,
+            self.data,
+            existing_bin,
+            "2.4.0",
+            engine=self.engine,
+            recheck_current=lambda: True,
+            previous_guard=None,
+            new_guard=rec_existing,
+        )
+        self.assertEqual(result, rec_existing)
+        self.assertEqual(len(list(self.slot_data.iterdir())), runtime_slot._MAX_SLOTS)
+
+    def test_slot_mount_probe_walks_components_with_nofollow(self):
+        real_parent = self.root / "real-parent"
+        real_leaf = real_parent / "slots"
+        real_leaf.mkdir(parents=True, mode=0o700)
+        sym_parent = self.root / "sym-parent"
+        sym_parent.symlink_to(real_parent)
+        # An intermediate symlink must fail closed under _SLOT_MOUNT_PROBE even
+        # if the leaf directory itself is real and ST_RDONLY were set.
+        probe_fail = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                safeguard._SLOT_MOUNT_PROBE,
+                str(sym_parent / "slots"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(probe_fail.returncode, 0)
+        # Also verify component walk passes when ST_RDONLY is present and no symlinks exist.
+        real_fstatvfs = os.fstatvfs
+
+        def rdonly_fstatvfs(fd):
+            st = real_fstatvfs(fd)
+            return SimpleNamespace(f_flag=st.f_flag | os.ST_RDONLY)
+
+        with (
+            patch.object(sys, "argv", ["-c", str(real_leaf)]),
+            patch.object(os, "fstatvfs", side_effect=rdonly_fstatvfs),
+        ):
+            exec(safeguard._SLOT_MOUNT_PROBE, {"__name__": "__main__"})
+        with (
+            patch.object(sys, "argv", ["-c", str(sym_parent / "slots")]),
+            patch.object(os, "fstatvfs", side_effect=rdonly_fstatvfs),
+            self.assertRaises(OSError),
+        ):
+            exec(safeguard._SLOT_MOUNT_PROBE, {"__name__": "__main__"})
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ _MESSAGES = {
     "volume-unverified": "Runtime slot volume could not be verified as local and owned.",
     "storage-unsafe": "Runtime slot storage path or mount namespace could not be verified.",
     "stray-entries": "Runtime slot directory contains unexpected or leftover entries.",
+    "slot-limit": "Runtime slot directory has reached the maximum number of retained slots.",
     "stage-failed": "Runtime slot staging failed before atomic publication.",
     "publish-failed": "Runtime slot atomic publication failed.",
     "readback-failed": "Independent runtime slot readback verification failed.",
@@ -95,7 +96,7 @@ def _openat2(parent_fd: int, path: bytes, flags: int, *, mode: int = 0) -> int:
         ctypes.c_int(parent_fd),
         ctypes.c_char_p(path),
         ctypes.byref(how),
-        ctypes.sizeof(how),
+        ctypes.c_size_t(ctypes.sizeof(how)),
     )
     if fd < 0:
         err = ctypes.get_errno()
@@ -348,12 +349,13 @@ def _scan_data_dir(
     data_fd: int,
     *,
     require_digest: str | None = None,
+    for_digest: str | None = None,
     error_category: str = "stray-entries",
 ) -> None:
     data_info = os.fstat(data_fd)
     uid = os.geteuid()
     scan_fd = _openat2(data_fd, b".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    found_target = False
+    existing: set[str] = set()
     try:
         with os.scandir(scan_fd) as entries:
             for count, entry in enumerate(entries, 1):
@@ -367,16 +369,21 @@ def _scan_data_dir(
                     or bool(info.st_mode & 0o022)
                 ):
                     raise SlotError(error_category)
-                if require_digest is not None and entry.name == require_digest:
-                    found_target = True
+                existing.add(entry.name)
     except SlotError:
         raise
     except OSError:
         raise SlotError(error_category) from None
     finally:
         os.close(scan_fd)
-    if require_digest is not None and not found_target:
+    if require_digest is not None and require_digest not in existing:
         raise SlotError("readback-failed")
+    if (
+        for_digest is not None
+        and len(existing) >= _MAX_SLOTS
+        and for_digest not in existing
+    ):
+        raise SlotError("slot-limit")
 
 
 def verify_slot_host(data_fd: int, digest: str) -> str:
@@ -658,7 +665,7 @@ def stage_stopped_slot(
     stage_name = _STAGE_PREFIX + secrets.token_hex(16)
     stage_created = False
     try:
-        _scan_data_dir(data_fd)
+        _scan_data_dir(data_fd, for_digest=digest)
         try:
             os.mkdir(stage_name, 0o700, dir_fd=data_fd)
             stage_created = True

@@ -37,6 +37,7 @@ _PATH_FLAGS = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
 
 _LOWER_HEX = frozenset("0123456789abcdef")
 _UUID_CHARS = frozenset("0123456789abcdef-")
+_CONTAINER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z", re.ASCII)
 _FIXED_DETAIL = re.compile(r"[a-z0-9:_-]{1,64}\Z")
 _RFC3339 = re.compile(
     r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?"
@@ -45,7 +46,6 @@ _RFC3339 = re.compile(
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ZERO_TIMESTAMPS = frozenset(
     {
-        "",
         "0001-01-01T00:00:00Z",
         "0001-01-01T00:00:00+00:00",
         "0001-01-01T00:00:00-00:00",
@@ -222,11 +222,7 @@ def _path_str_ok(value: object, *, max_len: int = 512) -> bool:
 
 
 def _container_id_ok(value: object) -> bool:
-    return (
-        type(value) is str
-        and 1 <= len(value) <= 128
-        and all(ch.isalnum() or ch in "_.-" for ch in value)
-    )
+    return type(value) is str and _CONTAINER_ID.fullmatch(value) is not None
 
 
 def _bounded_ascii_str(value: object, max_len: int = 64) -> bool:
@@ -298,6 +294,39 @@ def _check_ancestor_dir(
         raise ValueError("ancestor-unsafe")
 
 
+def _check_leaf_dir(fd: int, *, uid: int, leaf_check: str) -> None:
+    if leaf_check == "owned":
+        _check_ancestor_dir(fd, uid=uid, root_only=False, leaf=True)
+    elif leaf_check == "root_only":
+        _check_ancestor_dir(fd, uid=uid, root_only=True, leaf=True)
+    elif leaf_check == "runtime_parent":
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid not in (0, uid)
+            or (info.st_mode & 0o022)
+        ):
+            raise ValueError("runtime-parent-unsafe")
+    elif leaf_check == "socket_dir":
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != uid
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise ValueError("socket-dir-unsafe")
+    elif leaf_check == "state_root":
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid not in (0, uid)
+            or (info.st_mode & stat.S_IWOTH)
+        ):
+            raise ValueError("state-root-unsafe")
+    else:
+        raise ValueError("unknown-leaf-check")
+
+
 @contextmanager
 def _open_dir_nofollow(
     path: Path,
@@ -310,10 +339,12 @@ def _open_dir_nofollow(
     """Walk directory components from '/' with O_NOFOLLOW, verifying every level."""
     if path.anchor != "/" or ".." in path.parts:
         raise ValueError("bad-path")
+    parts = path.parts[1:]
+    if not parts:
+        raise ValueError("root-dir-unsafe")
     parent = os.open("/", _DIR_FLAGS)
     try:
         _check_ancestor_dir(parent, uid=uid, root_only=root_only, leaf=False)
-        parts = path.parts[1:]
         for idx, comp in enumerate(parts):
             is_last = idx == len(parts) - 1
             try:
@@ -325,33 +356,9 @@ def _open_dir_nofollow(
                 raise
             os.close(parent)
             parent = child
-            if is_last:
-                if leaf_check == "owned":
-                    _check_ancestor_dir(parent, uid=uid, root_only=False, leaf=True)
-                elif leaf_check == "root_only":
-                    _check_ancestor_dir(parent, uid=uid, root_only=True, leaf=True)
-                elif leaf_check == "runtime_parent":
-                    info = os.fstat(parent)
-                    if (
-                        not stat.S_ISDIR(info.st_mode)
-                        or info.st_uid not in (0, uid)
-                        or (info.st_mode & 0o022)
-                    ):
-                        raise ValueError("runtime-parent-unsafe")
-                elif leaf_check == "socket_dir":
-                    info = os.fstat(parent)
-                    if (
-                        not stat.S_ISDIR(info.st_mode)
-                        or info.st_uid != uid
-                        or stat.S_IMODE(info.st_mode) != 0o700
-                    ):
-                        raise ValueError("socket-dir-unsafe")
-                elif leaf_check == "none":
-                    pass
-                else:
-                    raise ValueError("unknown-leaf-check")
-            else:
+            if not is_last:
                 _check_ancestor_dir(parent, uid=uid, root_only=root_only, leaf=False)
+        _check_leaf_dir(parent, uid=uid, leaf_check=leaf_check)
         yield parent
     finally:
         os.close(parent)
@@ -496,7 +503,13 @@ def verify_runtime_binary(config: ProviderConfig) -> None:
                     digest.update(chunk)
                 actual = digest.hexdigest()
                 after = os.fstat(fd)
-                if _stamp(after) != _stamp(before):
+                if _stamp(after) != _stamp(before) or _stamp(
+                    os.stat(
+                        config.runtime_path.name,
+                        dir_fd=parent_fd,
+                        follow_symlinks=False,
+                    )
+                ) != _stamp(before):
                     raise ValueError("binary-mutated")
             finally:
                 os.close(fd)
@@ -737,17 +750,26 @@ def _rpc_call(provider: ProviderConfig, payload: dict) -> dict:
         with socket.socket(
             socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC
         ) as conn:
+            deadline = time.monotonic() + _RPC_TIMEOUT_SECONDS
             conn.settimeout(_RPC_TIMEOUT_SECONDS)
             conn.connect(f"/proc/self/fd/{sock_path_fd}")
             cred = conn.getsockopt(
-                socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("3i")
+                socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("iII")
             )
-            _pid, peer_uid, _gid = struct.unpack("3i", cred)
+            _pid, peer_uid, _gid = struct.unpack("iII", cred)
             if peer_uid != uid:
                 raise AttestationError("daemon-unavailable", "peercred")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("rpc-deadline")
+            conn.settimeout(remaining)
             conn.sendall(wire)
             buf = bytearray()
             while len(buf) <= _MAX_RPC_REPLY_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("rpc-deadline")
+                conn.settimeout(remaining)
                 chunk = conn.recv(min(4096, _MAX_RPC_REPLY_BYTES + 1 - len(buf)))
                 if not chunk:
                     break
@@ -876,10 +898,10 @@ def _verify_confinement(
 
 
 def _parse_started_at_prior_boot(started_at: object, *, boot_btime: int) -> None:
-    if started_at is None:
-        return
     if type(started_at) is not str:
         raise AttestationError("never-started-refused", "started-at-type")
+    if not started_at:
+        raise AttestationError("never-started-refused", "started-at-empty")
     if started_at in _ZERO_TIMESTAMPS:
         return
     match = _RFC3339.fullmatch(started_at)
@@ -915,18 +937,16 @@ def _verify_never_started_inspect(
 ) -> None:
     if type(inspect) is not dict:
         raise AttestationError("never-started-refused", "inspect-missing")
-    if "Id" in inspect:
-        if type(inspect["Id"]) is not str or inspect["Id"] != container_id:
-            raise AttestationError("never-started-refused", "inspect-id")
+    if type(inspect.get("Id")) is not str or inspect["Id"] != container_id:
+        raise AttestationError("never-started-refused", "inspect-id")
     state = inspect.get("State")
     if type(state) is not dict:
         raise AttestationError("never-started-refused", "inspect-state")
     status = state.get("Status")
     if type(status) is not str or status not in _STOPPED_INSPECT_STATUSES:
         raise AttestationError("never-started-refused", "inspect-status")
-    if "Running" in state:
-        if type(state["Running"]) is not bool or state["Running"] is not False:
-            raise AttestationError("never-started-refused", "inspect-running")
+    if state.get("Running") is not False:
+        raise AttestationError("never-started-refused", "inspect-running")
     pid = state.get("Pid")
     if type(pid) is not int or pid != 0:
         raise AttestationError("never-started-refused", "inspect-pid")
@@ -945,7 +965,7 @@ def _verify_oci_state_dir_absent(state_root: str, container_id: str) -> None:
             sr_path,
             uid=uid,
             root_only=False,
-            leaf_check="none",
+            leaf_check="state_root",
             missing_ok=True,
         ) as sr_fd:
             if sr_fd is None:
@@ -1666,6 +1686,10 @@ def recheck_current(
     live_boot = read_boot_id() if boot_id is None else boot_id
     if not _boot_id_ok(live_boot) or live_boot != proof.boot_id:
         raise AttestationError("claim-mismatch", "boot_id")
+    if boot_btime is not None and (type(boot_btime) is not int or boot_btime <= 0):
+        raise AttestationError("argument-invalid", "boot-btime")
+    if proof.never_started and inspect is None:
+        raise AttestationError("never-started-refused", "inspect-missing")
 
     current_nonce = secrets.token_hex(16)
     req: dict[str, object] = {
@@ -1700,11 +1724,14 @@ def recheck_current(
                 else "unknown"
             )
             raise AttestationError("status-refused", detail)
-        if inspect is not None:
-            btime = read_boot_btime() if boot_btime is None else boot_btime
-            _verify_never_started_inspect(
-                inspect, container_id=proof.container_id, boot_btime=btime
-            )
+        if inspect is None:
+            raise AttestationError("never-started-refused", "inspect-missing")
+        btime = read_boot_btime() if boot_btime is None else boot_btime
+        if type(btime) is not int or btime <= 0:
+            raise AttestationError("argument-invalid", "boot-btime")
+        _verify_never_started_inspect(
+            inspect, container_id=proof.container_id, boot_btime=btime
+        )
         _verify_oci_state_dir_absent(proof.state_root, proof.container_id)
         curr_b = _decode_hex_bytes(reply.get("currentness_hex"))
         body = _verify_envelope(

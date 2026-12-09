@@ -1920,6 +1920,7 @@ def container_create_args(
             raise BoxError("Runtime slot volume does not match the workspace ID.")
     protected = runtime_path is not None or slot_volume is not None
     return (
+        *(("--runtime", runtime_path) if runtime_path is not None else ()),
         "create",
         "--name",
         data["container"],
@@ -1939,7 +1940,6 @@ def container_create_args(
             if conversion
             else ("--pull=missing",)
         ),
-        *(("--runtime", runtime_path) if runtime_path is not None else ()),
         *(
             ("--security-opt=no-new-privileges", "--ulimit=core=0:0")
             if protected

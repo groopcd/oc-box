@@ -694,24 +694,19 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
         volume = owned_volume(box, data)
         if output.is_relative_to(Path(volume["Mountpoint"]).resolve()):
             raise BackupError("Backup output cannot be inside the private home volume.")
-        # Check filesystem support and keep the exact file and parent pinned
-        # before stopping the source or capturing any data.
-        publication = stack.enter_context(_archive_publication(output, reviewed_parent))
-        expected_parent = _entry_identity(os.fstat(publication[0]))
-        if include_host:
-            _exclude_captured_export(args, volume["Mountpoint"])
-            if interaction is not None:
-                interaction.stage("host-settings")
-            host = _capture_host(args, output)
-        else:
-            host = None
         # External mounts and volumes are never silently captured. A full backup
         # records their requirements but is not claimed to preserve their data.
+        mounts = info.get("Mounts")
+        if not isinstance(mounts, list) or not all(
+            isinstance(mount, dict) for mount in mounts
+        ):
+            raise BackupError("Container mount metadata could not be verified.")
         approved = {
             (data["project"], box.container_project(data)),
             (volume["Mountpoint"], data["home"]),
         }
         has_slot_volume = False
+        slot_source = None
         slot_name = (
             runtime_slot.slot_volume_name(data["id"])
             if isinstance(data.get("id"), str)
@@ -720,7 +715,7 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
         )
         slot_mounts = [
             mount
-            for mount in info.get("Mounts", [])
+            for mount in mounts
             if slot_name is not None
             and runtime_slot.is_valid_slot_mount(mount, slot_name)
         ]
@@ -744,20 +739,19 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
                     raise BackupError(
                         "Backup output cannot be inside the protected runtime-slot volume."
                     )
-                if include_host:
-                    _exclude_captured_export(args, slot_mount["Source"])
+                slot_source = slot_mount["Source"]
                 approved.add((slot_mount["Source"], runtime_slot.SLOT_ROOT))
                 has_slot_volume = True
         additional = [
             m
-            for m in info.get("Mounts", [])
+            for m in mounts
             if (m.get("Source"), m.get("Destination")) not in approved
             and m.get("Type") in ("bind", "volume")
         ]
         project_mount = next(
             (
                 mount
-                for mount in info.get("Mounts", [])
+                for mount in mounts
                 if (mount.get("Source"), mount.get("Destination"))
                 == (data["project"], box.container_project(data))
             ),
@@ -771,6 +765,22 @@ def make_backup(box, args, *, interaction=None, reviewed_workspace=None):
             raise BackupError(
                 "This container has additional bind mounts/volumes. Back up those separately and remove them from a dedicated backup fixture first; implicit capture of outside host data is refused."
             )
+        if include_host:
+            _exclude_captured_export(
+                args,
+                volume["Mountpoint"],
+                *((slot_source,) if slot_source is not None else ()),
+            )
+        # Check filesystem support and keep the exact file and parent pinned
+        # before stopping the source or capturing any data.
+        publication = stack.enter_context(_archive_publication(output, reviewed_parent))
+        expected_parent = _entry_identity(os.fstat(publication[0]))
+        if include_host:
+            if interaction is not None:
+                interaction.stage("host-settings")
+            host = _capture_host(args, output)
+        else:
+            host = None
         if info["State"]["Running"]:
             revalidate_review()
             _check_reviewed_parent(output.parent, expected_parent)
