@@ -116,6 +116,8 @@ RUNTIME_FILES = (
     "workspace_control.py",
     "process_identity.py",
     "history_overlap_writer.py",
+    "host_archive_service.py",
+    "live_history_sync.py",
     "history_reader.py",
     "history_recovery.py",
     "history_write_intent.py",

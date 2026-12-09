@@ -9,12 +9,13 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 from oc_box import (
@@ -1017,6 +1018,187 @@ class ProbeActivityWorkerTests(unittest.TestCase):
                 interval=0.1,
                 worker_factory=self._factory(),
             )
+
+
+class LauncherWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.ws_dir = self.root / "workspaces" / ("a" * 32)
+        self.ws_dir.mkdir(parents=True)
+        (self.ws_dir / "controller").mkdir()
+        self.path = self.ws_dir / "workspace.json"
+        self.data = {
+            "id": "a" * 32,
+            "project": str(self.project),
+            "container": "oc-box-test",
+            "home": "/home/test",
+            "opencode_version": "2.5.0",
+        }
+        box.atomic_json(self.path, self.data)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_host_archive_lock_blocking_and_nonblocking(self):
+        with lhs.host_archive_lock(self.root, blocking=True) as acquired:
+            self.assertTrue(acquired)
+            with lhs.try_host_archive_lock(self.root) as busy:
+                self.assertFalse(busy)
+        with lhs.try_host_archive_lock(self.root) as free:
+            self.assertTrue(free)
+
+    def test_history_worker_command_omits_password_from_argv_and_env(self):
+        connection = {
+            "url": "http://127.0.0.1:42424",
+            "password": "s" * 48,
+            "workspace": self.data["id"],
+        }
+        cmd = box.workspace_service.history_worker_command(
+            box, self.data, connection, "print(1)"
+        )
+        self.assertEqual(cmd[:5], ["podman", "exec", "-i", "--workdir", "/"])
+        self.assertNotIn("OPENCODE_PASSWORD", cmd)
+        self.assertNotIn("OPENCODE_PASSWORD", cmd.environment)
+        self.assertNotIn(connection["password"], " ".join(cmd))
+        self.assertNotIn(connection["password"], repr(cmd.environment))
+
+        with patch.object(
+            box,
+            "exec_command",
+            return_value=box.ContainerCommand(["local-python"], {"A": "1"}),
+        ) as custom_exec:
+            delegated = box.workspace_service.history_worker_command(
+                box, self.data, connection, "print(2)"
+            )
+        self.assertEqual(list(delegated), ["local-python"])
+        custom_exec.assert_called_once()
+
+    def test_wait_history_delegates_to_probe_activity_worker_only_when_eligible(self):
+        connection = {
+            "url": "http://127.0.0.1:42424",
+            "password": "p" * 48,
+            "workspace": self.data["id"],
+        }
+        token = box.workspace_service._LIVE_WORKER_CONNECTION.set(connection)
+        try:
+            with patch.object(lhs, "probe_activity_worker") as probe:
+                box.workspace_service.wait_history(
+                    box, self.data, connection, timeout=5, interval=0.1
+                )
+            probe.assert_called_once_with(
+                box, self.data, connection, timeout=5, interval=0.1
+            )
+        finally:
+            box.workspace_service._LIVE_WORKER_CONNECTION.reset(token)
+
+    def test_live_export_pass_routes_run_v2_history_and_disconnect_flags(self):
+        connection = {
+            "url": "http://127.0.0.1:42424",
+            "password": "p" * 48,
+            "workspace": self.data["id"],
+        }
+        fake_worker = MagicMock()
+        fake_worker.run.side_effect = [
+            subprocess.CompletedProcess([], 0, "[]", ""),
+            lhs.LiveWorkerError("transport"),
+        ]
+        c_tok = box.workspace_service.CONNECTION.set(connection)
+        e_tok = box.workspace_service._LIVE_WORKER_CONNECTION.set(connection)
+        try:
+            with patch.object(lhs, "LiveExportWorker", return_value=fake_worker):
+                with box._live_export_pass(self.data):
+                    inv = box.run_v2_history(self.data, "sessions")
+                    self.assertEqual(inv.stdout, "[]")
+                    with self.assertRaises(box.BoxError) as raised:
+                        box.run_v2_history(self.data, "export", session="ses_one")
+            self.assertTrue(
+                getattr(raised.exception, "history_source_read_failed", False)
+            )
+            self.assertTrue(
+                getattr(raised.exception, "history_audited_disconnect", False)
+            )
+            fake_worker.start.assert_called_once()
+            fake_worker.close.assert_called_once()
+        finally:
+            box.workspace_service._LIVE_WORKER_CONNECTION.reset(e_tok)
+            box.workspace_service.CONNECTION.reset(c_tok)
+
+    def test_direct_host_archive_fallback_and_mutated_host_sessions_tracking(self):
+        archived = {
+            "info": {
+                "id": "ses_archive_one",
+                "location": {"directory": str(self.ws_dir / "controller")},
+                "title": "hello",
+                "time": {"created": 1, "updated": 1},
+            },
+            "messages": [],
+        }
+        state = {"sessions": ["ses_src"], "synced": {}, "host_sessions": {}}
+        with (
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=host_archive_service.DirectArchiveError(
+                    "unsupported", mutated=False
+                ),
+            ),
+        ):
+            self.assertFalse(
+                box._archive_host_session_direct(
+                    self.path,
+                    self.data,
+                    archived,
+                    replace=False,
+                    state=state,
+                    ident="ses_src",
+                )
+            )
+            self.assertEqual(state["host_sessions"], {})
+
+        with (
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=host_archive_service.DirectArchiveError(
+                    "deadline", mutated=True
+                ),
+            ),
+        ):
+            with self.assertRaisesRegex(box.BoxError, "synchronization failed"):
+                box._archive_host_session_direct(
+                    self.path,
+                    self.data,
+                    archived,
+                    replace=False,
+                    state=state,
+                    ident="ses_src",
+                )
+        persisted = box.session_state(self.path)
+        self.assertEqual(persisted["host_sessions"], {"ses_src": "ses_archive_one"})
+        self.assertNotIn("ses_src", persisted["synced"])
+
+        with (
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=host_archive_service.DirectArchiveError("child-sessions"),
+            ),
+        ):
+            with self.assertRaisesRegex(box.BoxError, "linked child sessions"):
+                box._archive_host_session_direct(
+                    self.path,
+                    self.data,
+                    archived,
+                    replace=True,
+                    state=state,
+                    ident="ses_src",
+                )
 
 
 if __name__ == "__main__":

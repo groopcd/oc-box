@@ -49,6 +49,8 @@ _HISTORY_RUNTIME = (
     "workspace_podman.py",
     "process_identity.py",
     "history_overlap_writer.py",
+    "host_archive_service.py",
+    "live_history_sync.py",
     "history_write_intent.py",
 )
 

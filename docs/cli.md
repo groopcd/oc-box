@@ -2736,10 +2736,10 @@ validated password to standard age through a private, echo-disabled terminal;
 no password enters argv, environment variables, or plaintext files. Age still
 provides the cipher/KDF and prompts directly when unlocking existing backups,
 which are not restricted by the current creation minimum.
-For unattended encryption use a native age X25519 public recipient, repeatable:
+For unattended encryption use a classic native age X25519 public recipient (`age1...`; on `age 1.4+` pass `-pq=false` so `age-keygen` emits a classic X25519 key instead of a post-quantum `age1pq1...` recipient), repeatable:
 
 ```sh
-age-keygen -o ~/.config/backup-age-key.txt
+age-keygen -pq=false -o ~/.config/backup-age-key.txt
 age-keygen -y ~/.config/backup-age-key.txt
 oc-box backup --project ~/devel/demo --recipient age1PUBLIC_KEY \
   --output /backup/demo.ocbox

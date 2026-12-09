@@ -85,6 +85,7 @@ class DirectArchiveError(RuntimeError):
         category,
         *,
         history_destination_cleanup_failed=False,
+        mutated=False,
         operation="archive",
     ):
         if category not in CATEGORIES:
@@ -95,6 +96,7 @@ class DirectArchiveError(RuntimeError):
         self.history_destination_cleanup_failed = bool(
             history_destination_cleanup_failed
         )
+        self.mutated = bool(mutated)
         self.operation = operation
         super().__init__(f"Direct host history {operation} refused ({category}).")
 
@@ -625,6 +627,8 @@ def _verify_ready(exchange, child, expected_version, deadline, *, operation):
         raise DirectArchiveError("identity", operation=operation)
     while True:
         code, _, migration = exchange.get(_MIGRATION)
+        if code in (404, 405, 501):
+            raise DirectArchiveError("unsupported", operation=operation)
         if code != 200 or type(migration) is not dict:
             raise DirectArchiveError("startup", operation=operation)
         state = migration.get("data", migration)
@@ -678,6 +682,7 @@ def _run_write(
     operation = "write"
     child = _Child(operation=operation)
     clean = False
+    mutated = False
     error = None
     category = "binding"
     try:
@@ -734,9 +739,12 @@ def _run_write(
                         )
                         child.own_socket(port, peer, deadline)
                         category = "request"
+                        mutated = True
                         del_code, _, _ = exchange.delete(_SESSION.format(target=quoted))
                     if del_code not in (200, 204, 404):
-                        raise DirectArchiveError("request", operation=operation)
+                        raise DirectArchiveError(
+                            "request", mutated=mutated, operation=operation
+                        )
                 category = "admission"
                 with gate():
                     child.check(cwd_str, cwd_fd, expected_exe_sig, is_elf, host_binary)
@@ -745,11 +753,19 @@ def _run_write(
                         "POST", _IMPORT, content_length=len(body), close=True
                     )
                     category = "request"
+                    mutated = True
                     exchange.send(header)
                 exchange.send(body)
                 code, _, value = exchange.receive(close=True)
+                if code in (404, 405, 501) and not replace:
+                    mutated = False
+                    raise DirectArchiveError(
+                        "unsupported", mutated=False, operation=operation
+                    )
                 if code == 409:
-                    raise DirectArchiveError("conflict", operation=operation)
+                    raise DirectArchiveError(
+                        "conflict", mutated=mutated, operation=operation
+                    )
                 if (
                     code != 200
                     or type(value) is not dict
@@ -758,7 +774,9 @@ def _run_write(
                     or data.get("id") != archive_id
                     or data.get("location") != {"directory": cwd_str}
                 ):
-                    raise DirectArchiveError("request", operation=operation)
+                    raise DirectArchiveError(
+                        "request", mutated=mutated, operation=operation
+                    )
                 child.check(cwd_str, cwd_fd, expected_exe_sig, is_elf, host_binary)
                 _remaining(deadline, operation=operation)
         finally:
@@ -768,6 +786,7 @@ def _run_write(
         error = exc
     except DirectArchiveError as exc:
         category = exc.category
+        mutated = mutated or exc.mutated
         error = True
     except (TimeoutError, socket.timeout):
         category = "deadline" if time.monotonic() >= deadline else category
@@ -791,6 +810,7 @@ def _run_write(
         raise DirectArchiveError(
             category if error is not None else "cleanup",
             history_destination_cleanup_failed=not clean,
+            mutated=mutated,
             operation=operation,
         ) from None
 
@@ -908,7 +928,16 @@ def _run_readback(
 
 
 def _validate_common(
-    executable, env, cwd, archive_id, expected_version, gate, deadline, *, operation
+    executable,
+    env,
+    cwd,
+    archive_id,
+    expected_version,
+    fence_version,
+    gate,
+    deadline,
+    *,
+    operation,
 ):
     if not _can_pin_child():
         raise DirectArchiveError("unsupported", operation=operation)
@@ -916,6 +945,10 @@ def _validate_common(
         raise DirectArchiveError("binding", operation=operation)
     if expected_version is not None and (
         type(expected_version) is not str or not expected_version
+    ):
+        raise DirectArchiveError("binding", operation=operation)
+    if fence_version is not None and (
+        type(fence_version) is not str or not fence_version
     ):
         raise DirectArchiveError("binding", operation=operation)
     if deadline is None:
@@ -926,7 +959,11 @@ def _validate_common(
     if not _valid_archive_id(archive_id):
         raise DirectArchiveError("binding", operation=operation)
     cwd_str = _absolute_dir(cwd, operation=operation)
-    fenced = _fenced_env(env, expected_version, operation=operation)
+    fenced = _fenced_env(
+        env,
+        fence_version if fence_version is not None else expected_version,
+        operation=operation,
+    )
     exec_path, exe_sig, is_elf, host_binary = _resolve_executable(
         executable, env, operation=operation
     )
@@ -942,6 +979,7 @@ def archive_session_direct(
     *,
     replace=False,
     expected_version=None,
+    fence_version=None,
     gate=contextlib.nullcontext,
     deadline=None,
 ):
@@ -961,6 +999,7 @@ def archive_session_direct(
             cwd,
             archive_id,
             expected_version,
+            fence_version,
             gate,
             deadline,
             operation="archive",
@@ -981,18 +1020,22 @@ def archive_session_direct(
         gate=gate,
         deadline=deadline,
     )
-    return _run_readback(
-        exec_path,
-        exe_sig,
-        is_elf,
-        host_binary,
-        fenced,
-        cwd_str,
-        archive_id,
-        expected_version=expected_version,
-        gate=gate,
-        deadline=deadline,
-    )
+    try:
+        return _run_readback(
+            exec_path,
+            exe_sig,
+            is_elf,
+            host_binary,
+            fenced,
+            cwd_str,
+            archive_id,
+            expected_version=expected_version,
+            gate=gate,
+            deadline=deadline,
+        )
+    except DirectArchiveError as exc:
+        exc.mutated = True
+        raise
 
 
 def readback_session_direct(
@@ -1002,6 +1045,7 @@ def readback_session_direct(
     archive_id,
     *,
     expected_version=None,
+    fence_version=None,
     gate=contextlib.nullcontext,
     deadline=None,
 ):
@@ -1013,6 +1057,7 @@ def readback_session_direct(
             cwd,
             archive_id,
             expected_version,
+            fence_version,
             gate,
             deadline,
             operation="readback",

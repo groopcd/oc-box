@@ -747,11 +747,11 @@ class LiveExportWorker:
             )
         if self._box is None or self._data is None or self._connection is None:
             raise LiveWorkerError("binding")
-        cmd = workspace_service.client_command(
+        cmd = workspace_service.history_worker_command(
             self._box,
             self._data,
             self._connection,
-            ["python3", "-I", "-S", "-B", "-c", WORKER_SCRIPT],
+            WORKER_SCRIPT,
             **(
                 {"engine_env": self._engine_env} if self._engine_env is not None else {}
             ),
@@ -1226,40 +1226,58 @@ def busy_session_trees(sessions, active, jobs):
 
 
 @contextlib.contextmanager
+def host_archive_lock(state_root, *, blocking=True):
+    """Exclusive flock on ``<state_root>/.host-archive.lock`` without symlink following.
+
+    When ``blocking=False``, yields ``True`` if acquired or ``False`` immediately
+    if held by another process. When ``blocking=True``, retries on unlink/replace
+    races and yields ``True`` once held.
+    """
+    root = Path(state_root)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = root / _LOCK_NAME
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    while True:
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise OSError("Unsafe host archive lock file.")
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            current = os.stat(lock_path, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                if not blocking:
+                    yield False
+                    return
+                continue
+            try:
+                yield True
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            return
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+@contextlib.contextmanager
 def try_host_archive_lock(state_root):
     """Non-blocking exclusive lock on ``<state_root>/.host-archive.lock``.
 
     Yields ``True`` if acquired, or ``False`` immediately if held by another
     sync/process. Never follows symlinks or blocks.
     """
-    root = Path(state_root)
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_path = root / _LOCK_NAME
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(lock_path, flags, 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise OSError("Unsafe host archive lock file.")
-        if stat.S_IMODE(info.st_mode) & 0o077:
-            os.fchmod(fd, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        current = os.stat(lock_path, follow_symlinks=False)
-        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+    with host_archive_lock(state_root, blocking=False) as acquired:
+        yield acquired
 
 
 def _check_service_dir(root, deadline):
@@ -1637,17 +1655,29 @@ class LiveBackgroundSync:
                         raise host_archive_service.DirectArchiveError("admission")
                     yield
 
-                readback = host_archive_service.archive_session_direct(
-                    executable,
-                    host_env,
-                    cwd,
-                    archive_id,
-                    payload_bytes,
-                    replace=replace,
-                    expected_version=self._expected_version,
-                    gate=write_gate,
-                    deadline=time.monotonic() + self._write_timeout,
-                )
+                try:
+                    readback = host_archive_service.archive_session_direct(
+                        executable,
+                        host_env,
+                        cwd,
+                        archive_id,
+                        payload_bytes,
+                        replace=replace,
+                        expected_version=self._expected_version,
+                        gate=write_gate,
+                        deadline=time.monotonic() + self._write_timeout,
+                    )
+                except host_archive_service.DirectArchiveError as exc:
+                    if exc.mutated and not replace:
+                        # Record only our own namespaced archive association
+                        # (never synced[sid]) so Quit guards children and
+                        # replaces cleanly instead of hitting HTTP 409.
+                        latest_state.setdefault("host_sessions", {})[sid] = archive_id
+                        with contextlib.suppress(OSError):
+                            self._box.atomic_json(
+                                self._box.session_file(self._path), latest_state
+                            )
+                    raise
                 self._box._verify_host_projection(self._path, archived, readback)
 
                 latest_state.setdefault("sessions", [])

@@ -39,6 +39,9 @@ else:
     import startup_output
 
 CONNECTION = contextvars.ContextVar("oc_box_v2_connection")
+_LIVE_WORKER_CONNECTION = contextvars.ContextVar(
+    "oc_box_live_worker_connection", default=None
+)
 _DEVICE_LEASE = contextvars.ContextVar("oc_box_device_lease_engine", default=None)
 _QUIET_HISTORY_SOURCE = contextvars.ContextVar(
     "oc_box_quiet_history_source", default=None
@@ -584,6 +587,70 @@ def history_source(box, data, *, stopped_source=False):
             _QUIET_HISTORY_SOURCE.reset(token)
 
 
+def live_worker_eligible(connection):
+    return connection is not None and _LIVE_WORKER_CONNECTION.get() is connection
+
+
+def history_worker_command(box, data, connection, script, *, engine_env=None):
+    """Minimal credential-free exec command for a pass-local live history worker.
+
+    Endpoint credentials travel only via private stdin, never in argv or
+    container environment variables. If ``box.exec_command`` has been replaced
+    (e.g., local native offline smokes without Podman), delegate cleanly to it.
+    """
+    default_exec = getattr(box, "_DEFAULT_EXEC_COMMAND", None)
+    if (
+        default_exec is not None
+        and getattr(box, "exec_command", None) is not default_exec
+    ):
+        return box.exec_command(data, ["python3", "-I", "-S", "-B", "-c", script])
+    safeguard = getattr(box, "runtime_safeguard", None)
+    guarded = safeguard.current() if safeguard else None
+    guarded_container = (
+        guarded.record.container if guarded else connection.get("_runtime_container")
+    )
+    guarded_digest = (
+        guarded.record.digest if guarded else connection.get("_runtime_digest")
+    )
+    active_engine = getattr(guarded, "engine_env", None)
+    if active_engine is None:
+        active_engine = _borrowed_device_engine(data, guarded_container)
+    if engine_env is not None and (
+        not guarded_container
+        or not guarded_digest
+        or (active_engine is not None and engine_env != active_engine)
+    ):
+        raise box.BoxError("Private workspace worker lost its local engine binding.")
+    pinned = active_engine if active_engine is not None else engine_env
+    if data.get("devices") and guarded_container and pinned is None:
+        raise box.BoxError(
+            "Private workspace worker lost its local device engine binding."
+        )
+    env = pinned.copy() if pinned is not None else box.maintenance_host_env()
+    return box.ContainerCommand(
+        [
+            "podman",
+            *(("--remote=false",) if pinned is not None else ()),
+            "exec",
+            "-i",
+            "--workdir",
+            "/",
+            guarded_container or data["container"],
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "LANG=C.UTF-8",
+            "python3",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            script,
+        ],
+        env,
+    )
+
+
 def quiet_history_source():
     return _QUIET_HISTORY_SOURCE.get()
 
@@ -1033,6 +1100,9 @@ def api(box, data, connection, method, target, value=None, *, timeout=60):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
+_DEFAULT_API = api
+
+
 def confirm_guarded_owner(box, data, connection, expected, deadline):
     """A fresh lease frame carries credentials, not the native release."""
     remaining = deadline - time.monotonic()
@@ -1067,6 +1137,21 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
         from . import history_reader
     else:
         import history_reader
+
+    default_run = getattr(box, "_DEFAULT_RUN", None)
+    if (
+        live_worker_eligible(connection)
+        and api is _DEFAULT_API
+        and (default_run is None or getattr(box, "run", None) is default_run)
+    ):
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        live_history_sync.probe_activity_worker(
+            box, data, connection, timeout=timeout, interval=interval
+        )
+        return
 
     phase = "foreground-query"
     observation = "unavailable"
@@ -1416,6 +1501,7 @@ class Owner:
         self._guest_stop_token = guest_stop_token
         self._guest_proof = None
         self._engine_env = None
+        self._live_worker_token = None
 
     def __enter__(self):
         box = self.box
@@ -1633,6 +1719,13 @@ class Owner:
                 else {"available": False}
             )
             self.token = CONNECTION.set(self.connection)
+            if (
+                not named
+                and not guest
+                and not guarded
+                and isinstance(self.child, subprocess.Popen)
+            ):
+                self._live_worker_token = _LIVE_WORKER_CONNECTION.set(self.connection)
             self.listener = socket.socket(socket.AF_UNIX)
             self.listener.bind(str(self.address))
             self.bound = True
@@ -1852,6 +1945,9 @@ class Owner:
                     self.child.wait(timeout=5)
             if self.child.stdout:
                 self.child.stdout.close()
+        if getattr(self, "_live_worker_token", None) is not None:
+            _LIVE_WORKER_CONNECTION.reset(self._live_worker_token)
+            self._live_worker_token = None
         if hasattr(self, "token"):
             CONNECTION.reset(self.token)
         if hasattr(self, "errors"):
