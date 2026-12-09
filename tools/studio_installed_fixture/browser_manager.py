@@ -534,6 +534,7 @@ class PrimaryManager:
                                     action="UNARCHIVE",
                                     deadline=deadline,
                                 )
+                                prepare("sessions-archive-refresh", deadline=deadline)
 
                             def do_archive():
                                 prepare("sessions-unarchive-toggle", deadline=deadline)
@@ -545,6 +546,7 @@ class PrimaryManager:
                                     action="ARCHIVE",
                                     deadline=deadline,
                                 )
+                                prepare("sessions-unarchive-refresh", deadline=deadline)
 
                             archive_roundtrip = (
                                 visits._sessions.verify_archive_unarchive(

@@ -426,6 +426,7 @@ def _drive_v3_terminal(
         deadline=_until(deadline, 30),
     ) as witness2:
         witness2.observe_dock()
+        operator.prepare("terminal-input-and-ctrl-bracket", deadline=_until(deadline))
         no_detach = movement.observe_no_detach_control(
             witness2, ctrl_bracket_refused=True, deadline=_until(deadline, 15)
         )
