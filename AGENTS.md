@@ -3,6 +3,12 @@
 Run development commands from the repository root. Keep public documentation
 portable: use example project paths and synthetic session IDs, not local data.
 
+Keep command and tool output concise to avoid unnecessary context compaction:
+redirect verbose test, build, or scanner logs to files and print only summaries
+and failures; filter process listings to short fields rather than dumping wide
+inline command lines; and prefer targeted reads/greps over reading whole large
+files.
+
 ## Delegation
 
 Use subagents proactively for substantial, independent investigations, bounded
