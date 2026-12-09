@@ -1,5 +1,8 @@
 # oc-box
 
+[![Stable release](https://img.shields.io/github/v/release/groopcd/oc-box?label=stable)](https://github.com/groopcd/oc-box/releases/latest)
+[![Development pre-release](https://img.shields.io/github/v/release/groopcd/oc-box?include_prereleases&sort=date&filter=*.dev0&label=devel)](https://github.com/groopcd/oc-box/releases?q=prerelease%3Atrue)
+
 **Persistent rootless Podman development environments for unmodified OpenCode.**
 
 Give OpenCode its own Linux environment for tools, packages and services while
