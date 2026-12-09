@@ -302,7 +302,7 @@ def _purge_no_native_revert(info):
         raise FixedError(PURGE_REVERT)
 
 
-# Audited on stock 2.4.0/2.4.1/2.4.2 (the latter is not enabled):
+# Audited across the canonical stable 2.x (>= 2.4.0) capability contract:
 # SessionStore orders messages by seq; SessionHistory.withParts prepends
 # assistant parts in ordinal order to the inline tail; SessionTransfer
 # exports only settled messages. Physical timestamps and ordinal numbers

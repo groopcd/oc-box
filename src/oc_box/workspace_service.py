@@ -113,13 +113,13 @@ class HistorySource:
         spawn_admission=None,
     ):
         if __package__:
-            from .opencode_v2_io import HISTORY_SOURCE_24
+            from .opencode_v2_io import history_source_2x
         else:
-            from opencode_v2_io import HISTORY_SOURCE_24
+            from opencode_v2_io import history_source_2x
 
         self.box, self.data = box, dict(data)
         release = self.data.get("opencode_version")
-        self.exact = type(release) is str and release in HISTORY_SOURCE_24
+        self.exact = history_source_2x(release)
         self.stopped_source = stopped_source
         self._scratch_binding = scratch_binding
         self._engine_spawn = engine_spawn
@@ -408,7 +408,7 @@ class HistorySource:
                 "version": self.data["opencode_version"],
                 "home": self.data["home"],
             }
-            if settings["version"] == "2.4.2":
+            if self.exact:
                 settings["project"] = self.box.container_project(self.data)
             if self._scratch_binding is not None:
                 if (
@@ -693,8 +693,7 @@ def history_source(
         live is not None
         or history_reader.current() is not None
         or history_recovery.FENCE.get() is not None
-        or type(version) is not str
-        or version not in opencode_v2_io.HISTORY_SOURCE_SUPPORTED
+        or not opencode_v2_io.history_source_supported(version)
         or (scoped and version not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES)
     ):
         if scoped:
@@ -703,7 +702,7 @@ def history_source(
             )
         yield live
         return
-    if version in opencode_v2_io.HISTORY_SOURCE_24:
+    if opencode_v2_io.history_source_2x(version):
         safeguard = getattr(box, "runtime_safeguard", None)
         if stopped_source is not True or (
             safeguard is not None and safeguard.current() is not None

@@ -53,6 +53,7 @@ GUARD_CATEGORIES = frozenset(
         "database-missing",
         "database-unsafe",
         "database-invalid",
+        "database-schema",
         "schedule-schema",
         "schedule-present",
         "job-schema",
@@ -61,8 +62,14 @@ GUARD_CATEGORIES = frozenset(
         "job-limit",
         "legacy-jobs",
         "video-state",
+        "push-state",
+        "project-state",
+        "migration-state",
+        "space-schema",
+        "space-state",
         "machine-schema",
         "machine-state",
+        "blob-schema",
         "blob-state",
         "host-service-state",
         "deadline",
@@ -137,10 +144,29 @@ def snapshot_profile(version):
     return None
 
 
-def _check_version(output, expected):
-    match = re.fullmatch(r"(?:opencode\s+)?v?([12]\.\d+\.\d+)", output.strip())
-    if not match or match[1] != expected or snapshot_profile(expected) is None:
+def _is_history_source_2x(version):
+    if type(version) is not str:
+        return False
+    match = re.fullmatch(r"2\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", version)
+    return match is not None and int(match[1]) >= 4
+
+
+def _check_version(output, expected, *, capability_2x=False):
+    match = re.fullmatch(
+        r"(?:opencode\s+)?v?([12]\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))",
+        output.strip(),
+    )
+    supported = (
+        _is_history_source_2x(expected)
+        if capability_2x
+        else snapshot_profile(expected) is not None
+    )
+    if not match or match[1] != expected or not supported:
         raise Refusal("unsupported-version")
+
+
+def _check_capability_version(output, expected):
+    _check_version(output, expected, capability_2x=True)
 
 
 def _budget(remaining, maximum):
@@ -173,12 +199,21 @@ def _history_source_24_queue_known(connection):
     # Only the audited persisted user/queue envelope can opt out to standalone
     # sync. Refuse orphaned, unknown, oversized, or malformed rows instead.
     # Validate in SQLite without returning or logging any payload.
+    wake = (
+        "OR typeof(i.wake_on_restart) != 'integer' OR i.wake_on_restart NOT IN (0, 1) "
+        if any(
+            row[1] == "wake_on_restart"
+            for row in connection.execute("PRAGMA table_xinfo('session_inbox')")
+        )
+        else ""
+    )
     return (
         connection.execute(
             "SELECT 1 FROM session_inbox AS i LEFT JOIN session_v2 AS s "
             "ON s.id=i.session_id WHERE s.id IS NULL "
             "OR i.type != 'user' OR i.delivery != 'queue' "
-            "OR typeof(i.id) != 'text' OR typeof(i.session_id) != 'text' "
+            + wake
+            + "OR typeof(i.id) != 'text' OR typeof(i.session_id) != 'text' "
             "OR substr(i.id,1,3) != 'msg' OR length(i.id) NOT BETWEEN 4 AND 256 "
             "OR i.id GLOB '*[^A-Za-z0-9_-]*' "
             "OR substr(i.session_id,1,3) != 'ses' "
@@ -195,51 +230,148 @@ def _history_source_24_queue_known(connection):
     )
 
 
-# Sorted, newline-terminated IDs from stock 2.4.2's 64 native SQL migrations.
-_HISTORY_SOURCE_242_MIGRATIONS = (
-    "8f8c35cabeb6bf03da9a818c7f0bfbcdb6deff336abb32637bd0393393c082eb"
+_AUDITED_2X_TABLES = frozenset(
+    (
+        "account",
+        "account_state",
+        "automation",
+        "blob",
+        "blob_ref",
+        "blob_v2",
+        "control_account",
+        "credential",
+        "event",
+        "event_sequence",
+        "instruction_blob",
+        "instruction_entry",
+        "instruction_state",
+        "job",
+        "kv",
+        "machine",
+        "migration",
+        "permission",
+        "project",
+        "project_directory",
+        "schedule",
+        "session_inbox",
+        "session_message",
+        "session_part",
+        "session_v2",
+        "space",
+        "workspace",
+        "worktree",
+    )
 )
+_LEGACY_TABLES = frozenset(("session", "message", "part"))
+_MAX_MIGRATIONS = 1024
 
 
-def _history_source_242_refusal(connection, project):
-    """Return a lease-only refusal category using the stdin-supplied guards."""
-    # Stock 2.4.2 starts push watchers even for an unregistered stdio server.
+def _check_2x_capability_tables(connection):
+    """Fail closed on unrecognized tables/objects, push state, space, or blob_v2 drift."""
+    if connection.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type NOT IN ('table', 'index') LIMIT 1"
+    ).fetchone():
+        raise Refusal("database-schema")
+    tables = connection.execute(
+        "SELECT name FROM main.sqlite_master "
+        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 129"
+    ).fetchall()
+    if len(tables) > 128:
+        raise Refusal("database-schema")
+    names = {row[0] for row in tables}
+    if any(type(name) is not str for name in names) or not names <= (
+        _AUDITED_2X_TABLES | _LEGACY_TABLES
+    ):
+        raise Refusal("database-schema")
+    # Native 2.x can start push watchers even for an unregistered stdio server.
     # Refuse persisted settings, devices, bells and sent records without
     # reading their values or opting out to standalone.
     if connection.execute(
         "SELECT 1 FROM kv WHERE key >= 'push:' AND key < 'push;' LIMIT 1"
     ).fetchone():
-        return "push-state"
+        raise Refusal("push-state")
+    if "space" in names:
+        _table_schema(
+            connection,
+            "space",
+            {
+                "space": ("TEXT", True, True),
+                "key": ("TEXT", True, True),
+                "value": ("TEXT", False, False),
+                "revision": ("INTEGER", True, False),
+            },
+            "space-schema",
+        )
+        pks = {
+            row[1]: row[5] for row in connection.execute("PRAGMA table_xinfo('space')")
+        }
+        if pks.get("space") != 1 or pks.get("key") != 2:
+            raise Refusal("space-schema")
+        if (
+            connection.execute(
+                "SELECT 1 FROM space WHERE NOT ("
+                "typeof(space) = 'text' AND space COLLATE BINARY = '' "
+                "AND typeof(key) = 'text' AND key COLLATE BINARY = 'epoch' "
+                "AND typeof(value) = 'text' AND length(value) BETWEEN 1 AND 128 "
+                "AND length(CAST(value AS BLOB)) <= 512 "
+                "AND typeof(revision) = 'integer' AND revision >= 0"
+                ") LIMIT 1"
+            ).fetchone()
+            or len(connection.execute("SELECT 1 FROM space LIMIT 2").fetchall()) > 1
+        ):
+            raise Refusal("space-state")
+    if "blob_v2" in names:
+        _table_schema(
+            connection,
+            "blob_v2",
+            {
+                "id": ("TEXT", None, True),
+                "session_id": ("TEXT", False, False),
+                "hash": ("TEXT", True, False),
+                "mime": ("TEXT", True, False),
+                "bytes": ("INTEGER", True, False),
+                "name": ("TEXT", False, False),
+                "width": ("INTEGER", False, False),
+                "height": ("INTEGER", False, False),
+                "duration_ms": ("INTEGER", False, False),
+                "metadata": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "blob-schema",
+        )
+    return names
+
+
+def _history_source_2x_refusal(connection, project):
+    """Return a lease-only refusal category using the stdin-supplied guards."""
+    try:
+        names = _check_2x_capability_tables(connection)
+    except Refusal as error:
+        return error.category
     try:
         _table_schema(
             connection,
             "migration",
             {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
-            "job-schema",
+            "migration-state",
         )
     except Refusal:
         return "migration-state"
     migrations = connection.execute(
-        "SELECT CASE WHEN typeof(id)='text' THEN substr(CAST(id AS BLOB),1,81) END "
-        "FROM migration ORDER BY id COLLATE BINARY LIMIT 65"
+        "SELECT CASE WHEN typeof(id)='text' AND typeof(time_completed)='integer' "
+        "AND time_completed > 0 THEN substr(CAST(id AS BLOB),1,81) END "
+        "FROM migration LIMIT ?",
+        (_MAX_MIGRATIONS + 1,),
     ).fetchall()
-    if (
-        len(migrations) != 64
-        or any(
-            type(ident) is not bytes
-            or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
-            for (ident,) in migrations
-        )
-        or hashlib.sha256(
-            b"".join(ident + b"\n" for (ident,) in migrations)
-        ).hexdigest()
-        != _HISTORY_SOURCE_242_MIGRATIONS
+    if not 1 <= len(migrations) <= _MAX_MIGRATIONS or any(
+        type(ident) is not bytes
+        or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
+        for (ident,) in migrations
     ):
         return "migration-state"
     if (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
-        ).fetchone()
+        names & _LEGACY_TABLES
         and not connection.execute(
             "SELECT 1 FROM kv WHERE key='migration.v1-v2' AND CASE "
             "WHEN typeof(kv.value)='text' AND length(CAST(kv.value AS BLOB)) <= 256 "
@@ -268,7 +400,7 @@ def _history_source_242_refusal(connection, project):
                 "sandboxes": ("TEXT", True, False),
                 "commands": ("TEXT", False, False),
             },
-            "job-schema",
+            "project-state",
         )
         _table_schema(
             connection,
@@ -279,7 +411,7 @@ def _history_source_242_refusal(connection, project):
                 "strategy": ("TEXT", False, False),
                 "time_created": ("INTEGER", True, False),
             },
-            "job-schema",
+            "project-state",
         )
         # Only the existing immutable project bind can witness a canonical
         # checkout. Don't follow paths from SQLite or infer safety from age.
@@ -758,6 +890,7 @@ def _check_database(
     timeout=1,
     version=None,
     require_completed_legacy_auth=False,
+    capability_2x=False,
 ):
     """Inspect scheduler and explicitly selected job metadata without mutation.
 
@@ -767,7 +900,11 @@ def _check_database(
     SQLite mode here: it can hide committed schedule rows in an existing WAL.
     The default remains scheduler-only for the independent quiet-source guard.
     """
-    profile = snapshot_profile(version)
+    profile = (
+        SNAPSHOT_24
+        if capability_2x and _is_history_source_2x(version)
+        else snapshot_profile(version)
+    )
     if version is not None and profile is None:
         raise Refusal("unsupported-version")
     strict = profile in SUBAGENT_SNAPSHOT_PROFILES
@@ -825,6 +962,8 @@ def _check_database(
                 _check_jobs(connection, deadline)
             if profile == SNAPSHOT_24:
                 _check_24_state(connection)
+            if capability_2x:
+                _check_2x_capability_tables(connection)
             if require_completed_legacy_auth:
                 _require_completed_legacy_auth_import(connection)
             after = path.lstat()
@@ -900,7 +1039,7 @@ def fence_environment(env, *, version=None):
             ),
         }
     )
-    if snapshot_profile(version) == SNAPSHOT_24:
+    if snapshot_profile(version) == SNAPSHOT_24 or _is_history_source_2x(version):
         result["OPENCODE_FLAGS"] = "-machines,-sqlite_fts"
         config = json.loads(result["OPENCODE_CONFIG_CONTENT"])
         config["automations"] = False
@@ -928,7 +1067,9 @@ def _check_system_config():
         raise Refusal("system-config") from None
 
 
-def _probe_host_version(box, executable, release, env, remaining):
+def _probe_host_version(
+    box, executable, release, env, remaining, *, capability_2x=False
+):
     version = box.run(
         [executable, "--version"],
         env=env,
@@ -936,7 +1077,7 @@ def _probe_host_version(box, executable, release, env, remaining):
         private=True,
         timeout=_budget(remaining, 10),
     )
-    _check_version(version.stdout, release)
+    _check_version(version.stdout, release, capability_2x=capability_2x)
 
 
 def assert_host_safe(
@@ -949,13 +1090,19 @@ def assert_host_safe(
     of an admitted pinned binary may be reused, and only inside one export pass.
     """
     try:
-        if snapshot_profile(data.get("opencode_version")) is None:
+        release = data.get("opencode_version")
+        capability_2x = bool(purge_destination)
+        profile = (
+            SNAPSHOT_24
+            if capability_2x and _is_history_source_2x(release)
+            else snapshot_profile(release)
+        )
+        if profile is None or (capability_2x and not _is_history_source_2x(release)):
             raise Refusal("unsupported-version")
         _check_system_config()
-        release = data["opencode_version"]
         result_env = fence_environment(env, version=release)
         legacy_auth_input = False
-        if snapshot_profile(release) == SNAPSHOT_24:
+        if profile == SNAPSHOT_24:
             _check_24_host_service(time.monotonic() + _budget(remaining, 1))
             data_home = result_env.get("XDG_DATA_HOME")
             if not isinstance(data_home, str) or not Path(data_home).is_absolute():
@@ -977,7 +1124,14 @@ def assert_host_safe(
         command = box.host_command(data, "debug", "paths", "db")
         stream = EXPORTS.get()
         if stream is None:
-            _probe_host_version(box, command[0], release, result_env, remaining)
+            _probe_host_version(
+                box,
+                command[0],
+                release,
+                result_env,
+                remaining,
+                capability_2x=capability_2x,
+            )
         else:
             stream.check_host_version(
                 path, command[0], release, result_env, remaining, admission
@@ -1003,8 +1157,9 @@ def assert_host_safe(
             candidate,
             allow_missing=not legacy_auth_input,
             timeout=_budget(remaining, 1),
-            version=data["opencode_version"],
-            **({"require_completed_legacy_auth": True} if legacy_auth_input else {}),
+            version=release,
+            require_completed_legacy_auth=legacy_auth_input,
+            capability_2x=capability_2x,
         )
         return result_env
     except Refusal as error:

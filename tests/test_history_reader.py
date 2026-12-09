@@ -1095,6 +1095,152 @@ class EnvironmentTests(unittest.TestCase):
             self.assertTrue(legacy.is_symlink())
             self.assertFalse(candidate.exists())
 
+    def test_guarded_purge_destination_admits_canonical_2x_capabilities_and_fails_closed(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as temporary:
+            data_home = Path(temporary)
+            native = data_home / "opencode"
+            native.mkdir()
+            candidate = native / "opencode.db"
+
+            def create_db(*extra_sql):
+                candidate.unlink(missing_ok=True)
+                with contextlib.closing(sqlite3.connect(candidate)) as con, con:
+                    for schema in (
+                        AUTOMATION_SCHEMA,
+                        JOB_SCHEMA,
+                        KV_SCHEMA,
+                        "CREATE TABLE machine (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL, key TEXT)",
+                        "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
+                        "revision INTEGER NOT NULL, PRIMARY KEY (space, key))",
+                        "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)",
+                        "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+                        "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+                        "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                        "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                    ):
+                        con.execute(schema)
+                    for sql in extra_sql:
+                        con.execute(sql)
+
+            create_db()
+            for release in ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0"):
+                with self.subTest(release=release):
+                    box = fake_box()
+                    box.run.side_effect = [
+                        SimpleNamespace(stdout=f"opencode v{release}\n"),
+                        SimpleNamespace(stdout=str(candidate) + "\n"),
+                    ]
+                    fenced = reader.assert_host_safe(
+                        box,
+                        None,
+                        {**DATA, "opencode_version": release},
+                        {"XDG_DATA_HOME": str(data_home)},
+                        lambda: 5,
+                        purge_destination=True,
+                    )
+                    self.assertEqual(fenced["OPENCODE_FLAGS"], "-machines,-sqlite_fts")
+                    self.assertIs(
+                        json.loads(fenced["OPENCODE_CONFIG_CONTENT"])["automations"],
+                        False,
+                    )
+            # Reader profile remains unchanged: 2.5.0 stays refused without purge_destination.
+            self.assertIsNone(reader.snapshot_profile("2.5.0"))
+            box = fake_box()
+            with self.assertRaisesRegex(BoxError, "unsupported-version"):
+                reader.assert_host_safe(
+                    box,
+                    None,
+                    {**DATA, "opencode_version": "2.5.0"},
+                    {"XDG_DATA_HOME": str(data_home)},
+                    lambda: 5,
+                )
+            box.run.assert_not_called()
+
+            for unsupported in (
+                "1.19.5",
+                "2.0.0",
+                "2.2.6",
+                "2.3.0",
+                "2.3.2",
+                "2.4.5-rc1",
+                "2.5.0+local",
+                "2.4.01",
+                "3.0.0",
+                None,
+            ):
+                with self.subTest(unsupported=unsupported):
+                    box = fake_box()
+                    with self.assertRaisesRegex(BoxError, "unsupported-version"):
+                        reader.assert_host_safe(
+                            box,
+                            None,
+                            {**DATA, "opencode_version": unsupported},
+                            {"XDG_DATA_HOME": str(data_home)},
+                            lambda: 5,
+                            purge_destination=True,
+                        )
+                    box.run.assert_not_called()
+
+            # Version output mismatch fails closed even on 2.5.0.
+            box = fake_box()
+            box.run.side_effect = [SimpleNamespace(stdout="opencode v2.4.5\n")]
+            with self.assertRaisesRegex(BoxError, "unsupported-version"):
+                reader.assert_host_safe(
+                    box,
+                    None,
+                    {**DATA, "opencode_version": "2.5.0"},
+                    {"XDG_DATA_HOME": str(data_home)},
+                    lambda: 5,
+                    purge_destination=True,
+                )
+
+            # Schema/state capability refusals fail closed on the host destination too.
+            for label, sql, category in (
+                (
+                    "unknown-table",
+                    "CREATE TABLE future_daemon (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "unexpected-space-row",
+                    "INSERT INTO space VALUES ('sync', 'cursor', 'v1', 1)",
+                    "space-state",
+                ),
+                (
+                    "bad-space-schema",
+                    "ALTER TABLE space ADD COLUMN extra TEXT",
+                    "space-schema",
+                ),
+                (
+                    "bad-blob-v2-schema",
+                    "ALTER TABLE blob_v2 ADD COLUMN extra TEXT",
+                    "blob-schema",
+                ),
+                (
+                    "push-state",
+                    "INSERT INTO kv VALUES ('push:device:1', '{}', 1, 1)",
+                    "push-state",
+                ),
+            ):
+                with self.subTest(fault=label):
+                    create_db(sql)
+                    box = fake_box()
+                    box.run.side_effect = [
+                        SimpleNamespace(stdout="opencode v2.5.0\n"),
+                        SimpleNamespace(stdout=str(candidate) + "\n"),
+                    ]
+                    with self.assertRaisesRegex(BoxError, category):
+                        reader.assert_host_safe(
+                            box,
+                            None,
+                            {**DATA, "opencode_version": "2.5.0"},
+                            {"XDG_DATA_HOME": str(data_home)},
+                            lambda: 5,
+                            purge_destination=True,
+                        )
+
     def test_guarded_purge_requires_completed_legacy_auth_migration_evidence(self):
         with contextlib.closing(sqlite3.connect(":memory:")) as connection:
             connection.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")

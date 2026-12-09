@@ -4829,7 +4829,15 @@ _HISTORY_PHASES = frozenset(
         "verified checkpoint write",
     )
 )
-_HISTORY_SOURCE_INSPECT_FIRST = ("project-state", "migration-state", "push-state")
+_HISTORY_SOURCE_INSPECT_FIRST = (
+    "project-state",
+    "migration-state",
+    "push-state",
+    "database-schema",
+    "space-schema",
+    "space-state",
+    "blob-schema",
+)
 
 
 def _report_history_result(report, *, recovered, error):
@@ -5405,7 +5413,7 @@ def launch_environment(
     quiet_24_candidate = (
         args.command == "sync"
         and not guarded
-        and version in opencode_v2_io.HISTORY_SOURCE_24
+        and opencode_v2_io.history_source_2x(version)
         and data.get("opencode_version") == version
         and data.get("ready") is True
         and not data.get("podman_args")
