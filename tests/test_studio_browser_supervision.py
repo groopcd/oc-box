@@ -22,8 +22,11 @@ class FixtureManifestTests(unittest.TestCase):
         self,
     ):
         source = Path(runner.__file__).parents[1]
+        safe = ["-c", f"safe.directory={source}"]
         tree = (
-            subprocess.check_output(["git", "write-tree"], cwd=source).decode().strip()
+            subprocess.check_output(["git", *safe, "write-tree"], cwd=source)
+            .decode()
+            .strip()
         )
 
         def git(*argv):
@@ -32,7 +35,7 @@ class FixtureManifestTests(unittest.TestCase):
                 tree + arg[4:] if arg == "HEAD" or arg.startswith("HEAD:") else arg
                 for arg in argv
             ]
-            return subprocess.check_output(["git", *actual], cwd=source)
+            return subprocess.check_output(["git", *safe, *actual], cwd=source)
 
         tracked = git(
             "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", runner._FIXTURES

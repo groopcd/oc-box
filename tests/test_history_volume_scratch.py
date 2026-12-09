@@ -15,7 +15,16 @@ from oc_box import history_reader, history_volume_scratch as scratch
 
 class ScratchTests(unittest.TestCase):
     def setUp(self):
-        private = tempfile.TemporaryDirectory()
+        base = Path(tempfile.gettempdir())
+        if base.stat().st_dev != Path("/").stat().st_dev:
+            home = Path.home()
+            if (
+                home.is_dir()
+                and home.stat().st_dev == Path("/").stat().st_dev
+                and os.access(home, os.W_OK)
+            ):
+                base = home
+        private = tempfile.TemporaryDirectory(dir=base)
         self.addCleanup(private.cleanup)
         self.home = Path(private.name) / "volume"
         self.home.mkdir(mode=0o700)

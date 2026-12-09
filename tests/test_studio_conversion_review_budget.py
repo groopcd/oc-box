@@ -133,6 +133,8 @@ class ReviewBudgetTests(TestCase):
         checkout = Path(runner.__file__).resolve().parents[1]
         argv = (
             "/usr/bin/git",
+            "-c",
+            f"safe.directory={checkout}",
             "--no-replace-objects",
             "-C",
             str(checkout),

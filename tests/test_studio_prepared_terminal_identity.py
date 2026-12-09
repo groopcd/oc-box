@@ -1,6 +1,7 @@
 """Offline custody, parser and credentialed socket tests for the live PTY frame."""
 
 from contextlib import ExitStack, contextmanager
+import os
 import select
 import subprocess
 import sys
@@ -612,6 +613,19 @@ result.publish(browser="firefox", evidence=evidence)
                 try:
                     plan.reserve("a" * 40, "b" * 64, _WORKSPACE, _ROOT, case_plan=_CASE)
                     with plan._result_loan as loan:
+                        repo = os.path.dirname(
+                            os.path.dirname(os.path.abspath(__file__))
+                        )
+                        child_env = {
+                            **os.environ,
+                            "PYTHONPATH": os.pathsep.join(
+                                (
+                                    os.path.join(repo, "src"),
+                                    repo,
+                                    os.path.join(repo, "tests"),
+                                )
+                            ),
+                        }
                         peer = subprocess.Popen(
                             [
                                 sys.executable,
@@ -624,6 +638,7 @@ result.publish(browser="firefox", evidence=evidence)
                                 _MANAGER_URL,
                                 _NATIVE_ORIGIN,
                             ],
+                            env=child_env,
                             pass_fds=(loan.fileno(),),
                             stdin=subprocess.PIPE,
                         )

@@ -1,13 +1,22 @@
 // Exercise the actual private-source rewrite, not just text replacement markers.
 import assert from "node:assert/strict"
-import { stripTypeScriptTypes } from "node:module"
+import * as nodeModule from "node:module"
 import vm from "node:vm"
+
+function stripTypes(src) {
+  if (typeof nodeModule.stripTypeScriptTypes === "function") {
+    return nodeModule.stripTypeScriptTypes(src)
+  }
+  return src
+    .replace(/(\b[A-Za-z_$][\w$]*)\s*:\s*(?:string|number|boolean|void|any)\b/g, "$1")
+    .replace(/\)\s*:\s*(?:string|number|boolean|void|any)\s*\{/g, ") {")
+}
 
 let input = ""
 for await (const chunk of process.stdin) input += chunk
 const source = JSON.parse(input).source
 const context = vm.createContext({ Buffer })
-const module = new vm.SourceTextModule(stripTypeScriptTypes(source) + "\nexport { headSlice, tailSlice, belowThreshold }", { context })
+const module = new vm.SourceTextModule(stripTypes(source) + "\nexport { headSlice, tailSlice, belowThreshold }", { context })
 await module.link(() => {})
 await module.evaluate()
 const { headSlice, tailSlice, belowThreshold } = module.namespace

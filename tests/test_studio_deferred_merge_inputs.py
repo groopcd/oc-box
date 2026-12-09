@@ -663,6 +663,13 @@ class CrossProcessDeferredMergeTests(unittest.TestCase):
                     rel_fd = loans.enter_context(rel_relay.primary_fd())
                     fds.append(rel_fd)
                     rel_arg = str(rel_fd)
+                repo = Path(__file__).resolve().parents[1]
+                child_env = {
+                    **os.environ,
+                    "PYTHONPATH": os.pathsep.join(
+                        (str(repo / "src"), str(repo), str(repo / "tests"))
+                    ),
+                }
                 child = subprocess.Popen(
                     [
                         sys.executable,
@@ -673,6 +680,7 @@ class CrossProcessDeferredMergeTests(unittest.TestCase):
                         str(res_fd),
                         rel_arg,
                     ],
+                    env=child_env,
                     pass_fds=tuple(fds),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,

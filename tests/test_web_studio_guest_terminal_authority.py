@@ -654,6 +654,10 @@ class TerminalAuthorityTests(unittest.TestCase):
                 authority._proc_mounts(mounts(raw))
 
     def test_process_namespace_not_a_pathname_or_numeric_pid(self):
+        try:
+            os.readlink("/proc/1/ns/pid")
+        except PermissionError:
+            self.skipTest("requires readable /proc/1/ns/pid")
         with ExitStack() as resources:
             root = authority._open(resources, "/", authority._DIR)
             process = authority._open(resources, "/proc/self", os.O_DIRECTORY)

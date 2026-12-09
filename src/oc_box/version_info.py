@@ -38,10 +38,17 @@ def get_version_info(root):
     root = source_root(root)
     unknown_version = source_version(0) + "+unknown"
     if (root / ".git").exists():
+        safe = []
+        try:
+            info = root.stat()
+            if info.st_uid == 0 and not info.st_mode & 0o022:
+                safe = ["-c", f"safe.directory={root}"]
+        except OSError:
+            pass
 
         def git(*args):
             return subprocess.run(
-                ["git", "-C", str(root), *args],
+                ["git", *safe, "-C", str(root), *args],
                 capture_output=True,
                 text=True,
                 check=True,

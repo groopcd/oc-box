@@ -135,6 +135,10 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(loader._receive(worker, _CREDS), (b"", None))
 
     def test_inert_task_requires_exact_binary_and_account_after_pidfd_binding(self):
+        try:
+            os.stat("/proc/1/ns/pid")
+        except PermissionError:
+            self.skipTest("requires readable /proc/1/ns/pid")
         executable = Path("/proc/self/exe").readlink()
         with ExitStack() as held, patch.object(loader, "_XORG", executable):
             pid = os.getpid()
