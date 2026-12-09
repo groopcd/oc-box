@@ -215,7 +215,12 @@ class SessionSyncTests(unittest.TestCase):
         args = SimpleNamespace(
             command="sync", _opencode_release=release, import_session=None
         )
-        for reason in ("project-state", "migration-state", "push-state"):
+        for reason in (
+            "project-state",
+            "migration-state",
+            "push-state",
+            "workspace-state",
+        ):
             for verbose in (False, True):
                 error = workspace_service.HistorySource(box, data).fail(reason)
                 with (

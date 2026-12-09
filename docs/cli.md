@@ -825,17 +825,19 @@ container ID and local engine before startup and keeps that binding through
 preparation, every source read and final stop verification. The lease checks the
 exact native process and verifies the closed-world SQLite schema and startup
 capabilities (audited table inventory, virtual/shadow table rejection, migration
-journal structure, `space` epoch and `blob_v2` safety, `blobs/` integrity, and
-absence of persisted push, video, machine, scheduler, job, inbox, or active
-execution state). Every active non-global project's canonical checkout must be
-the existing verified project bind, so native startup cannot sweep an unrelated
-checkout. Positively identified pre-start ineligibility can keep the previous
-ordinary path after clean helper exit; an unverified store, schema/capability
-refusal, native startup or cleanup failure cannot. Runtime-guarded workspaces do
-not use this optimization. This does not bypass ordinary preparation for `sync`
-without `--persisted`. Schema, project, migration, space, blob, or push-state
-refusals require inspection before retrying. The separate in-volume scratch and
-bound-overlap paths remain restricted to verified stock 2.4.0 and 2.4.1.
+journal structure, `space` epoch and `blob_v2` safety, audited `artifact` and
+`codemode_repl_*` schemas, `blobs/` integrity, and absence of persisted push,
+workspace, video, machine, scheduler, job, inbox, or active execution state).
+Every active non-global project's canonical checkout must be the existing
+verified project bind, so native startup cannot sweep an unrelated checkout.
+Positively identified pre-start ineligibility can keep the previous ordinary
+path after clean helper exit; an unverified store, schema/capability refusal,
+native startup or cleanup failure cannot. Runtime-guarded workspaces do not use
+this optimization. This does not bypass ordinary preparation for `sync` without
+`--persisted`. Schema, project, migration, space, blob, push-state, or
+workspace-state refusals require inspection before retrying. The separate
+in-volume scratch and bound-overlap paths remain restricted to verified stock
+2.4.0 and 2.4.1.
 
 This optimization does not apply to existing owners or post-stop recovery
 readers, and does not change their readiness/stop guarantees. Destination
@@ -1199,9 +1201,9 @@ timeout or a duration limit for the entire synchronization. This grace remains
 unchanged. The two paths differ:
 
 * Automatic owner exit waits up to 30 seconds before live export. An eligible
-  timeout, or a qualifying live-sync failure on stable 2.3.x or 2.4.x, can then use
-  one guarded post-stop reader attempt. Checked exports, host imports and native
-  verification take additional time.
+  timeout, or a qualifying live-sync failure on stable 2.3.x, 2.4.x, or 2.5.x,
+  can then use one guarded post-stop reader attempt. Checked exports, host
+  imports and native verification take additional time.
 * Explicit `oc-box sync` has no original owner's live-readiness wait. It uses
   the same checked archival implementation, with ordinary manual-sync
   preparation and cleanup.
@@ -1235,13 +1237,18 @@ post-stop persisted-history snapshot** automatically:
   untested future native behavior. Incompatible schemas and recovery forms refuse.
 * Stable native **2.4.x** selects the same shell/subagent recovery, with additional
   checks before native history processing on either store. It requires the
-  audited empty `automation` layout and refuses paired-machine or durable video
-  state, even if the native job list is empty. It also refuses an unverifiable
-  blob store or any blob close enough to expiry that the native startup sweep
-  could remove it during recovery. Video, image, Code Mode and unknown job
-  kinds remain unsupported for this path. The profile is not a per-patch
-  allowlist, but a later patch must still pass every live, storage and archive
-  check; unknown minor series do not inherit the 2.4 contract.
+  audited empty `automation` layout and refuses paired-machine, durable video,
+  persisted `push:`, or remote `workspace`/`workspace.idle:` state, even if the
+  native job list is empty. It also refuses an unverifiable blob store or any
+  blob close enough to expiry that the native startup sweep could remove it
+  during recovery. Video, image, Code Mode and unknown job kinds remain
+  unsupported for this path. The profile is not a per-patch allowlist, but a
+  later patch must still pass every live, storage and archive check.
+* Stable native **2.5.x** selects the same shell/subagent recovery and 2.4.x
+  startup guards, plus closed-world SQLite table/virtual-table/schema checks
+  (requiring `blob_v2` with completed cleanup migration and validating `space`,
+  `artifact`, and the `codemode_repl_*` tables when present). Unknown minor
+  series (such as `2.6.x` or `3.x`) do not inherit the 2.4 or 2.5 contracts.
 
 Other native integrations retain their independently documented version limits.
 
@@ -1259,7 +1266,7 @@ foreground/background pairs with no foreground activity and at least one job,
 all allowed by that storage profile. Native 2.2.6/2.2.7 keeps this rule: foreground
 activity still refuses its automatic snapshot route.
 
-On supported 2.3.x and 2.4.x, two consecutive complete validated pairs with nonempty
+On supported 2.3.x, 2.4.x, and 2.5.x, two consecutive complete validated pairs with nonempty
 foreground activity and only supported shell/subagent jobs can instead request
 post-stop archival, including when there are no jobs. A later empty foreground
 response resets this foreground-interruption hint; malformed responses or
@@ -1270,7 +1277,7 @@ or establishes that work finished.**
 
 Supported 2.3.x can also route positively classified transport or unsettled-history
 failures during live wait/sync through this same one-shot reader when a safe source
-was captured. The 2.4 profile additionally retries unsettled history or
+was captured. The 2.4/2.5 profiles additionally retry unsettled history or
 positively identified source read failures once the quiet check has passed,
 not timeouts during host archive writes or verification. Unclassified failures
 do not enable a retry. Explicit
@@ -1344,13 +1351,16 @@ primary-key membership and generated-column flags, but do not fingerprint
 defaults, triggers, indexes or foreign keys. They cannot detect every
 schema-preserving behavioral change.
 Source and destination helpers use isolated configuration, execution denials and
-disabled scheduling/warming. On stable 2.4.x they also disable machines and
-background FTS indexing. Flags alone are insufficient: native
-automation rewake and the video/blob startup paths can still act on stored data.
-Other failures retain the normal pending-history/manual-sync behavior.
+disabled scheduling/warming. On stable 2.4.x and 2.5.x they also disable
+machines, background FTS indexing, experimental flag catch-alls
+(`experimental.all_flags`), Code Mode REPL, artifacts, console watches, home
+memory, and project overlays. Flags alone are insufficient: native automation
+rewake and the video/push/workspace/blob startup paths can still act on stored
+data. Other failures retain the normal pending-history/manual-sync behavior.
 The workspace lock does not coordinate independent OpenCode processes on the
-host. The 2.4 profile refuses a host service registration (even a stale marker)
-or an indeterminate registration check before each standalone archive operation.
+host. The 2.4/2.5 profiles refuse a host service registration (even a stale
+marker) or an indeterminate registration check before each standalone archive
+operation.
 It does not read the registration, join or stop a host service. Keep other
 OpenCode processes stopped during recovery; the bounded metadata checks cannot
 exclude an unmanaged process, another state root, or a later concurrent launch.

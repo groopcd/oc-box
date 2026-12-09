@@ -29,12 +29,15 @@ EXPORTS = contextvars.ContextVar("oc_box_history_exports", default=None)
 # are ONLY for unregistered serve --stdio, not managed-service restart continuity.
 # No profile waives live readiness or establishes whole-container acceptance.
 SNAPSHOT_24 = "2.4"
-SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24))
+SNAPSHOT_25 = "2.5"
+SNAPSHOT_24_PLUS = frozenset((SNAPSHOT_24, SNAPSHOT_25))
+SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24, SNAPSHOT_25))
 _SHELL_SUBAGENT = frozenset(("shell", "subagent"))
 SNAPSHOT_JOB_KINDS = {
     "2.2": frozenset(("shell",)),
     "2.3": _SHELL_SUBAGENT,
     SNAPSHOT_24: _SHELL_SUBAGENT,
+    SNAPSHOT_25: _SHELL_SUBAGENT,
 }
 MAX_JOB_ROWS = 10000
 MAX_JOB_RECOVERY_BYTES = 65536
@@ -63,6 +66,7 @@ GUARD_CATEGORIES = frozenset(
         "legacy-jobs",
         "video-state",
         "push-state",
+        "workspace-state",
         "project-state",
         "migration-state",
         "space-schema",
@@ -141,6 +145,8 @@ def snapshot_profile(version):
         return "2.2"
     if re.fullmatch(r"2\.4\.(?:0|[1-9][0-9]*)", version):
         return SNAPSHOT_24
+    if re.fullmatch(r"2\.5\.(?:0|[1-9][0-9]*)", version):
+        return SNAPSHOT_25
     return None
 
 
@@ -234,10 +240,14 @@ _AUDITED_2X_TABLES = frozenset(
     (
         "account",
         "account_state",
+        "artifact",
         "automation",
         "blob",
         "blob_ref",
         "blob_v2",
+        "codemode_repl_blob",
+        "codemode_repl_blob_ref",
+        "codemode_repl_session",
         "control_account",
         "credential",
         "event",
@@ -261,6 +271,9 @@ _AUDITED_2X_TABLES = frozenset(
         "workspace",
         "worktree",
     )
+)
+_CODEMODE_REPL_TABLES = frozenset(
+    ("codemode_repl_session", "codemode_repl_blob", "codemode_repl_blob_ref")
 )
 _LEGACY_TABLES = frozenset(("session", "message", "part"))
 _SQLITE_INTERNAL_TABLES = frozenset(
@@ -419,6 +432,71 @@ def _check_2x_capability_tables(connection):
             is not None
         ):
             raise Refusal("blob-state")
+    if "artifact" in names:
+        _table_schema(
+            connection,
+            "artifact",
+            {
+                "id": ("TEXT", None, True),
+                "project_id": ("TEXT", True, False),
+                "session_id": ("TEXT", False, False),
+                "directory": ("TEXT", True, False),
+                "provider": ("TEXT", True, False),
+                "title": ("TEXT", True, False),
+                "entry": ("TEXT", True, False),
+                "url": ("TEXT", True, False),
+                "visibility": ("TEXT", False, False),
+                "destination": ("TEXT", False, False),
+                "manifest": ("TEXT", True, False),
+                "receipt": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
+    if names & _CODEMODE_REPL_TABLES:
+        if not _CODEMODE_REPL_TABLES <= names:
+            raise Refusal("database-schema")
+        _table_schema(
+            connection,
+            "codemode_repl_session",
+            {
+                "session_id": ("TEXT", None, True),
+                "visible_seq": ("INTEGER", True, False),
+                "root_blob": ("BLOB", True, False),
+                "bytes": ("INTEGER", True, False),
+                "metadata": ("TEXT", False, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
+        _table_schema(
+            connection,
+            "codemode_repl_blob",
+            {
+                "hash": ("TEXT", None, True),
+                "bytes": ("INTEGER", True, False),
+                "data": ("BLOB", True, False),
+            },
+            "database-schema",
+        )
+        _table_schema(
+            connection,
+            "codemode_repl_blob_ref",
+            {
+                "session_id": ("TEXT", True, True),
+                "hash": ("TEXT", True, True),
+            },
+            "database-schema",
+        )
+        ref_pks = {
+            row[1]: row[5]
+            for row in connection.execute(
+                "PRAGMA table_xinfo('codemode_repl_blob_ref')"
+            )
+        }
+        if ref_pks.get("session_id") != 1 or ref_pks.get("hash") != 2:
+            raise Refusal("database-schema")
     return names
 
 
@@ -519,7 +597,7 @@ def _check_scheduler(connection, profile):
         if len(layouts) != 1 or layouts[0][1] != "table":
             raise Refusal("schedule-schema")
         table = layouts[0][0]
-        if profile == SNAPSHOT_24 and table != "automation":
+        if profile in SNAPSHOT_24_PLUS and table != "automation":
             raise Refusal("schedule-schema")
         # 2.3.0's schedule and 2.3.1+'s automation are the two known contracts.
         # Empty old stores may migrate forward; missing/ambiguous/new shapes
@@ -799,6 +877,22 @@ def _check_24_state(connection):
         is not None
     ):
         raise Refusal("video-state")
+    # Native 2.x can start push watchers even for an unregistered stdio server.
+    if (
+        connection.execute(
+            "SELECT 1 FROM kv WHERE key >= 'push:' AND key < 'push;' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise Refusal("push-state")
+    if (
+        connection.execute(
+            "SELECT 1 FROM kv WHERE key >= 'workspace.idle:' "
+            "AND key < 'workspace.idle;' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise Refusal("workspace-state")
     _table_schema(
         connection,
         "machine",
@@ -811,6 +905,26 @@ def _check_24_state(connection):
     )
     if connection.execute("SELECT 1 FROM machine LIMIT 1").fetchone() is not None:
         raise Refusal("machine-state")
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'workspace' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        _table_schema(
+            connection,
+            "workspace",
+            {
+                "id": ("TEXT", None, True),
+                "provider": ("TEXT", True, False),
+                "binding": ("TEXT", False, False),
+                "created_at": ("INTEGER", True, False),
+                "last_used_at": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
+        if connection.execute("SELECT 1 FROM workspace LIMIT 1").fetchone() is not None:
+            raise Refusal("workspace-state")
 
 
 @contextlib.contextmanager
@@ -982,11 +1096,9 @@ def _check_database(
     SQLite mode here: it can hide committed schedule rows in an existing WAL.
     The default remains scheduler-only for the independent quiet-source guard.
     """
-    profile = (
-        SNAPSHOT_24
-        if capability_2x and _is_history_source_2x(version)
-        else snapshot_profile(version)
-    )
+    profile = snapshot_profile(version)
+    if profile is None and capability_2x and _is_history_source_2x(version):
+        profile = SNAPSHOT_24
     if version is not None and profile is None:
         raise Refusal("unsupported-version")
     strict = profile in SUBAGENT_SNAPSHOT_PROFILES
@@ -1043,10 +1155,12 @@ def _check_database(
                 raise Refusal("schedule-schema")
             if strict:
                 _check_jobs(connection, deadline)
-            if profile == SNAPSHOT_24:
+            if profile in SNAPSHOT_24_PLUS:
                 _check_24_state(connection)
-            if capability_2x:
-                _check_2x_capability_tables(connection)
+            if capability_2x or profile == SNAPSHOT_25:
+                names = _check_2x_capability_tables(connection)
+                if profile == SNAPSHOT_25 and "blob_v2" not in names:
+                    raise Refusal("blob-schema")
             if require_completed_legacy_auth:
                 _require_completed_legacy_auth_import(connection)
             after = path.lstat()
@@ -1122,10 +1236,14 @@ def fence_environment(env, *, version=None):
             ),
         }
     )
-    if snapshot_profile(version) == SNAPSHOT_24 or _is_history_source_2x(version):
-        result["OPENCODE_FLAGS"] = "-machines,-sqlite_fts"
+    if snapshot_profile(version) in SNAPSHOT_24_PLUS or _is_history_source_2x(version):
+        result["OPENCODE_FLAGS"] = (
+            "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
+            "-artifacts,-console_watches,-home_memory,-project_overlay"
+        )
         config = json.loads(result["OPENCODE_CONFIG_CONTENT"])
         config["automations"] = False
+        config["experimental"] = {"all_flags": False}
         result["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
     return result
 
@@ -1175,17 +1293,15 @@ def assert_host_safe(
     try:
         release = data.get("opencode_version")
         capability_2x = bool(purge_destination)
-        profile = (
-            SNAPSHOT_24
-            if capability_2x and _is_history_source_2x(release)
-            else snapshot_profile(release)
-        )
+        profile = snapshot_profile(release)
+        if profile is None and capability_2x and _is_history_source_2x(release):
+            profile = SNAPSHOT_24
         if profile is None or (capability_2x and not _is_history_source_2x(release)):
             raise Refusal("unsupported-version")
         _check_system_config()
         result_env = fence_environment(env, version=release)
         legacy_auth_input = False
-        if profile == SNAPSHOT_24:
+        if profile in SNAPSHOT_24_PLUS:
             _check_24_host_service(time.monotonic() + _budget(remaining, 1))
             data_home = result_env.get("XDG_DATA_HOME")
             if not isinstance(data_home, str) or not Path(data_home).is_absolute():
@@ -1296,7 +1412,7 @@ def _remote(argv):
             raise Refusal("unsupported-version")
         _check_system_config()
         release = settings["version"]
-        if snapshot_profile(release) == SNAPSHOT_24:
+        if snapshot_profile(release) in SNAPSHOT_24_PLUS:
             _check_24_blobs(Path(home) / ".local/share/opencode", time.monotonic() + 1)
         _check_database(
             Path(home) / ".local/share/opencode/oc-box-v2.db",

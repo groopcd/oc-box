@@ -596,7 +596,7 @@ def exit_retry_eligible(box, data, failure):
     if local_cleanup_unverified(failure):
         return False
     profile = history_reader.snapshot_profile(data.get("opencode_version"))
-    if profile == history_reader.SNAPSHOT_24 and (
+    if profile in history_reader.SNAPSHOT_24_PLUS and (
         getattr(failure, "history_compatibility_category", None) is not None
         or getattr(failure, "history_reader_category", None) is not None
         or getattr(failure, "history_contract_refusal", False)
@@ -605,7 +605,7 @@ def exit_retry_eligible(box, data, failure):
         return False
     if isinstance(failure, box.HistoryWaitTimeout):
         return failure.recovery_eligible
-    if profile == history_reader.SNAPSHOT_24:
+    if profile in history_reader.SNAPSHOT_24_PLUS:
         return isinstance(failure, box.HistoryPending) or (
             isinstance(failure, box.BoxError)
             and getattr(failure, "history_source_read_failed", False) is True

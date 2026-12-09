@@ -415,7 +415,10 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.2.8", {"shell"}),
             ("2.4.0", {"shell", "subagent"}),
             ("2.4.2", {"shell", "subagent"}),
-            ("2.5.0", {"shell"}),
+            ("2.5.0", {"shell", "subagent"}),
+            ("2.5.1", {"shell", "subagent"}),
+            ("2.6.0", {"shell"}),
+            ("2.5.0-rc1", {"shell"}),
             ("2.3.01", {"shell"}),
             ("2.3.٢", {"shell"}),
             ("2.3.0+unknown", {"shell"}),
@@ -918,10 +921,14 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.1", True, None),
             ("2.4.0", True, None),
             ("2.4.2", True, None),
-            ("2.5.0", False, None),
+            ("2.5.0", True, None),
+            ("2.6.0", False, None),
             ("2.4.1", False, "video"),
             ("2.4.1", False, "codemode"),
             ("2.4.1", False, "image"),
+            ("2.5.0", False, "video"),
+            ("2.5.0", False, "codemode"),
+            ("2.5.0", False, "image"),
         ):
             with self.subTest(release=release, replacement=replacement):
                 self.now = 100.0
@@ -961,7 +968,8 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.0", [self.busy, jobs] * 2, True),
             ("2.4.1", [self.busy, jobs] * 2, True),
             ("2.4.2", [self.busy, jobs] * 2, True),
-            ("2.5.0", [self.busy, jobs] * 2, False),
+            ("2.5.0", [self.busy, jobs] * 2, True),
+            ("2.6.0", [self.busy, jobs] * 2, False),
             ("2.3.2", [self.idle, jobs, self.busy, jobs], False),
             ("2.3.2", [self.busy, jobs, self.idle, jobs], False),
             (
@@ -1842,7 +1850,7 @@ class WorkspaceServiceTests(unittest.TestCase):
             error.history_retryable = True
             setattr(error, attribute, True)
             cases.append((error, False))
-        for release in ("2.2.7", "2.3.2", "2.4.0", "2.4.1", "2.4.2", "2.5.0"):
+        for release in ("2.2.7", "2.3.2", "2.4.0", "2.4.1", "2.4.2", "2.5.0", "2.6.0"):
             for available in (False, True):
                 for stage in ("wait", "sync"):
                     for error, eligible in cases:
@@ -1890,7 +1898,7 @@ class WorkspaceServiceTests(unittest.TestCase):
                             deferred = available and (
                                 (eligible and release == "2.3.2")
                                 or (
-                                    release in ("2.4.0", "2.4.1", "2.4.2")
+                                    release in ("2.4.0", "2.4.1", "2.4.2", "2.5.0")
                                     and stage == "sync"
                                     and (
                                         error is source_read

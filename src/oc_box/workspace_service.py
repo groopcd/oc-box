@@ -1222,7 +1222,7 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
     profile = history_reader.snapshot_profile(data.get("opencode_version"))
     kinds = history_reader.SNAPSHOT_JOB_KINDS.get(profile, frozenset(("shell",)))
     recognized_kinds = ("shell", "subagent", "image")
-    if profile == history_reader.SNAPSHOT_24:
+    if profile in history_reader.SNAPSHOT_24_PLUS:
         # Native recognizes these, but the history reader must not resume them.
         recognized_kinds += ("video", "codemode")
     insufficient = (

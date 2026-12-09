@@ -24,8 +24,12 @@ from test_history_reader import fake_box
 
 IDS = ("ses_quiet_root", "ses_quiet_child", "ses_quiet_second")
 TABLES = (
+    "artifact",
     "automation",
     "blob_v2",
+    "codemode_repl_blob",
+    "codemode_repl_blob_ref",
+    "codemode_repl_session",
     "job",
     "kv",
     "machine",
@@ -35,6 +39,7 @@ TABLES = (
     "session_message",
     "session_part",
     "space",
+    "workspace",
     "event",
     "event_sequence",
     "migration",
@@ -390,6 +395,14 @@ def run(binary, release):
                     "'{}','paused',1,1)",
                 ),
                 ("push-state", "INSERT INTO kv VALUES ('push:device:x','{}',1,1)"),
+                (
+                    "workspace-state",
+                    "INSERT INTO kv VALUES ('workspace.idle:synthetic','{}',1,1)",
+                ),
+                (
+                    "workspace-state",
+                    "INSERT INTO workspace VALUES ('ws_synthetic','local',NULL,1,1)",
+                ),
                 (
                     "project-state",
                     "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "

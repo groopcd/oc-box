@@ -57,6 +57,29 @@ time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"""
 ENDPOINT = {"url": "http://127.0.0.1:23456", "password": "synthetic_" + "x" * 32}
 STABLE_23_VERSIONS = ("2.3.0", "2.3.1", "2.3.2", "2.3.47", "2.3.9999")
 STABLE_24_VERSIONS = ("2.4.0", "2.4.1", "2.4.2", "2.4.9999")
+STABLE_25_VERSIONS = ("2.5.0", "2.5.1", "2.5.9999")
+FENCED_24_PLUS_FLAGS = (
+    "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
+    "-artifacts,-console_watches,-home_memory,-project_overlay"
+)
+WORKSPACE_SCHEMA = """CREATE TABLE workspace (
+id TEXT PRIMARY KEY, provider TEXT NOT NULL, binding TEXT,
+created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL)"""
+ARTIFACT_SCHEMA = """CREATE TABLE artifact (
+id TEXT PRIMARY KEY, project_id TEXT NOT NULL, session_id TEXT,
+directory TEXT NOT NULL, provider TEXT NOT NULL, title TEXT NOT NULL,
+entry TEXT NOT NULL, url TEXT NOT NULL, visibility TEXT, destination TEXT,
+manifest TEXT NOT NULL, receipt TEXT,
+time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"""
+CODEMODE_REPL_SESSION_SCHEMA = """CREATE TABLE codemode_repl_session (
+session_id TEXT PRIMARY KEY, visible_seq INTEGER NOT NULL,
+root_blob BLOB NOT NULL, bytes INTEGER NOT NULL, metadata TEXT,
+time_updated INTEGER NOT NULL)"""
+CODEMODE_REPL_BLOB_SCHEMA = """CREATE TABLE codemode_repl_blob (
+hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL)"""
+CODEMODE_REPL_BLOB_REF_SCHEMA = """CREATE TABLE codemode_repl_blob_ref (
+session_id TEXT NOT NULL, hash TEXT NOT NULL,
+PRIMARY KEY (session_id, hash))"""
 DATA = {
     "id": "synthetic-workspace",
     "container": "a" * 64,
@@ -386,6 +409,7 @@ class JobMetadataGuardTests(unittest.TestCase):
                 "2.2": {"shell"},
                 "2.3": {"shell", "subagent"},
                 "2.4": {"shell", "subagent"},
+                "2.5": {"shell", "subagent"},
             },
         )
         self.store(self.job("image"))
@@ -395,7 +419,17 @@ class JobMetadataGuardTests(unittest.TestCase):
         for version in STABLE_23_VERSIONS:
             with self.subTest(version=version):
                 self.refusal("job-kind", version=version)
-        for version in ("2.2.8", "2.5.0", "2.3.01", "2.3.0+unknown", "2.3.0-dev"):
+        for version in (
+            "2.2.8",
+            "2.6.0",
+            "2.5.0-rc1",
+            "2.5.0+local",
+            "2.5.01",
+            "2.3.01",
+            "2.3.0+unknown",
+            "2.3.0-dev",
+            "3.0.0",
+        ):
             with self.subTest(version=version):
                 with patch.object(reader.sqlite3, "connect") as native_store:
                     with self.assertRaisesRegex(reader.Refusal, "unsupported-version"):
@@ -710,6 +744,207 @@ class JobMetadataGuardTests(unittest.TestCase):
                     writer.commit()
             writer.execute("INSERT INTO kv VALUES ('videoother', '{}', 0, 0)")
         reader._check_database(self.database, version="2.4.1")
+
+    def audited_250_database(self):
+        self.audited_241_database()
+        valid_blob_id = "blob_da4dcdc69ffeOmSJnC3uWTBXgS"
+        valid_blob_hash = (
+            "0e7604836e5da632f91e2a9c868028a5c486ff0aec71386b7b127df37fc70b23"
+        )
+        with self.connect() as connection:
+            for statement in (
+                WORKSPACE_SCHEMA,
+                "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)",
+                "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)",
+                "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
+                "revision INTEGER NOT NULL, PRIMARY KEY (space, key))",
+                "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)",
+                "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+                "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+                "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                f"INSERT INTO blob_v2 VALUES ('{valid_blob_id}', NULL, '{valid_blob_hash}', "
+                "'text/plain', 20, 'test.txt', NULL, NULL, NULL, NULL, 10, 10)",
+                ARTIFACT_SCHEMA,
+                CODEMODE_REPL_SESSION_SCHEMA,
+                CODEMODE_REPL_BLOB_SCHEMA,
+                CODEMODE_REPL_BLOB_REF_SCHEMA,
+            ):
+                connection.execute(statement)
+
+    def test_24_and_25_reader_refuse_push_and_workspace_state(self):
+        for release in ("2.4.1", "2.5.0"):
+            with self.subTest(release=release):
+                self.database.unlink(missing_ok=True)
+                with self.connect() as connection:
+                    for schema in (SCHEDULE_SCHEMA, JOB_SCHEMA, KV_SCHEMA):
+                        connection.execute(schema)
+                if release == "2.5.0":
+                    self.audited_250_database()
+                else:
+                    self.audited_241_database()
+                    with self.connect() as connection:
+                        connection.execute(WORKSPACE_SCHEMA)
+                with self.connect() as connection:
+                    connection.execute("INSERT INTO kv VALUES ('push;ok', '{}', 0, 0)")
+                    connection.execute(
+                        "INSERT INTO kv VALUES ('workspace.idle;ok', '{}', 0, 0)"
+                    )
+                reader._check_database(self.database, version=release)
+                with self.connect() as writer:
+                    writer.execute("PRAGMA journal_mode=WAL")
+                    writer.execute("PRAGMA wal_autocheckpoint=0")
+                    for key, category in (
+                        ("push:device:1", "push-state"),
+                        ("push:sent:abc", "push-state"),
+                        ("workspace.idle:", "workspace-state"),
+                        ("workspace.idle:ws_1", "workspace-state"),
+                    ):
+                        with self.subTest(release=release, key=key):
+                            writer.execute(
+                                "INSERT INTO kv VALUES (?, '{}', 0, 0)", (key,)
+                            )
+                            writer.commit()
+                            self.assert_pre_native_refusal(category, version=release)
+                            writer.execute("DELETE FROM kv WHERE key = ?", (key,))
+                            writer.commit()
+                    writer.execute(
+                        "INSERT INTO workspace VALUES ('ws_1', 'local', NULL, 1, 2)"
+                    )
+                    writer.commit()
+                    self.assert_pre_native_refusal("workspace-state", version=release)
+                    writer.execute("DELETE FROM workspace")
+                    writer.commit()
+                with self.connect() as connection:
+                    connection.execute("ALTER TABLE workspace ADD COLUMN extra TEXT")
+                self.assert_pre_native_refusal("database-schema", version=release)
+
+    def test_25_reader_enforces_closed_world_tables_blob_v2_artifact_and_codemode_repl(
+        self,
+    ):
+        self.audited_250_database()
+        self.store(self.job("subagent"))
+        with self.connect() as connection:
+            connection.execute(
+                "INSERT INTO artifact VALUES ('art_1','proj_1','ses_1','/p','local',"
+                "'title','index.html','http://127.0.0.1','private',NULL,'{}',NULL,1,1)"
+            )
+            connection.execute(
+                "INSERT INTO codemode_repl_session VALUES ('ses_1', 1, X'00', 1, NULL, 1)"
+            )
+            connection.execute(
+                "INSERT INTO codemode_repl_blob VALUES ('" + "a" * 64 + "', 1, X'00')"
+            )
+            connection.execute(
+                "INSERT INTO codemode_repl_blob_ref VALUES ('ses_1', '"
+                + "a" * 64
+                + "')"
+            )
+        for version in STABLE_25_VERSIONS:
+            with self.subTest(version=version):
+                reader._check_database(self.database, version=version)
+        for kind in ("image", "video", "codemode", "unknown"):
+            with self.subTest(kind=kind):
+                self.store(self.job(kind))
+                self.assert_pre_native_refusal("job-kind", version="2.5.0")
+        self.store(self.job("shell"))
+        faults = (
+            ("missing-blob-v2", "DROP TABLE blob_v2", "blob-schema"),
+            (
+                "unknown-table",
+                "CREATE TABLE future_daemon (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "artifact-extra-col",
+                "ALTER TABLE artifact ADD COLUMN extra TEXT",
+                "database-schema",
+            ),
+            (
+                "artifact-missing-col",
+                "DROP TABLE artifact; CREATE TABLE artifact (id TEXT PRIMARY KEY, "
+                "project_id TEXT NOT NULL, session_id TEXT, directory TEXT NOT NULL, "
+                "provider TEXT NOT NULL, title TEXT NOT NULL, entry TEXT NOT NULL, "
+                "url TEXT NOT NULL, visibility TEXT, destination TEXT, "
+                "manifest TEXT NOT NULL, time_created INTEGER NOT NULL, "
+                "time_updated INTEGER NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "artifact-wrong-nullability",
+                "DROP TABLE artifact; CREATE TABLE artifact (id TEXT PRIMARY KEY, "
+                "project_id TEXT NOT NULL, session_id TEXT NOT NULL, directory TEXT NOT NULL, "
+                "provider TEXT NOT NULL, title TEXT NOT NULL, entry TEXT NOT NULL, "
+                "url TEXT NOT NULL, visibility TEXT, destination TEXT, "
+                "manifest TEXT NOT NULL, receipt TEXT, time_created INTEGER NOT NULL, "
+                "time_updated INTEGER NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "repl-partial-missing-ref",
+                "DROP TABLE codemode_repl_blob_ref",
+                "database-schema",
+            ),
+            (
+                "repl-partial-missing-blob",
+                "DROP TABLE codemode_repl_blob",
+                "database-schema",
+            ),
+            (
+                "repl-partial-only-session",
+                "DROP TABLE codemode_repl_blob; DROP TABLE codemode_repl_blob_ref",
+                "database-schema",
+            ),
+            (
+                "repl-partial-only-blob",
+                "DROP TABLE codemode_repl_session; DROP TABLE codemode_repl_blob_ref",
+                "database-schema",
+            ),
+            (
+                "repl-partial-only-ref",
+                "DROP TABLE codemode_repl_session; DROP TABLE codemode_repl_blob",
+                "database-schema",
+            ),
+            (
+                "repl-session-pre-metadata",
+                "DROP TABLE codemode_repl_session; CREATE TABLE codemode_repl_session ("
+                "session_id TEXT PRIMARY KEY, visible_seq INTEGER NOT NULL, "
+                "root_blob BLOB NOT NULL, bytes INTEGER NOT NULL, "
+                "time_updated INTEGER NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "repl-session-mode-key",
+                "DROP TABLE codemode_repl_session; CREATE TABLE codemode_repl_session ("
+                "session_id TEXT PRIMARY KEY, visible_seq INTEGER NOT NULL, "
+                "root_blob BLOB NOT NULL, bytes INTEGER NOT NULL, mode_key TEXT, "
+                "time_updated INTEGER NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "repl-blob-wrong-type",
+                "DROP TABLE codemode_repl_blob; CREATE TABLE codemode_repl_blob ("
+                "hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data TEXT NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "repl-ref-reversed-pk",
+                "DROP TABLE codemode_repl_blob_ref; CREATE TABLE codemode_repl_blob_ref ("
+                "session_id TEXT NOT NULL, hash TEXT NOT NULL, "
+                "PRIMARY KEY (hash, session_id))",
+                "database-schema",
+            ),
+        )
+        for label, sql, category in faults:
+            with self.subTest(fault=label):
+                self.database.unlink(missing_ok=True)
+                with self.connect() as connection:
+                    for schema in (SCHEDULE_SCHEMA, JOB_SCHEMA, KV_SCHEMA):
+                        connection.execute(schema)
+                self.audited_250_database()
+                with self.connect() as connection:
+                    connection.executescript(sql)
+                self.assert_pre_native_refusal(category, version="2.5.0")
 
     def test_241_checks_native_blob_retention_before_both_stores(self):
         self.audited_241_database()
@@ -1236,7 +1471,15 @@ class EnvironmentTests(unittest.TestCase):
                         con.executescript(sql)
 
             create_db()
-            for release in ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0"):
+            for release in (
+                "2.4.0",
+                "2.4.1",
+                "2.4.2",
+                "2.4.3",
+                "2.4.5",
+                "2.5.0",
+                "2.6.0",
+            ):
                 with self.subTest(release=release):
                     box = fake_box()
                     box.run.side_effect = [
@@ -1251,19 +1494,19 @@ class EnvironmentTests(unittest.TestCase):
                         lambda: 5,
                         purge_destination=True,
                     )
-                    self.assertEqual(fenced["OPENCODE_FLAGS"], "-machines,-sqlite_fts")
-                    self.assertIs(
-                        json.loads(fenced["OPENCODE_CONFIG_CONTENT"])["automations"],
-                        False,
-                    )
-            # Reader profile remains unchanged: 2.5.0 stays refused without purge_destination.
-            self.assertIsNone(reader.snapshot_profile("2.5.0"))
+                    self.assertEqual(fenced["OPENCODE_FLAGS"], FENCED_24_PLUS_FLAGS)
+                    parsed = json.loads(fenced["OPENCODE_CONFIG_CONTENT"])
+                    self.assertIs(parsed["automations"], False)
+                    self.assertEqual(parsed["experimental"], {"all_flags": False})
+            # Reader profile admits audited 2.5.x and refuses unknown 2.6.0 without purge_destination.
+            self.assertEqual(reader.snapshot_profile("2.5.0"), reader.SNAPSHOT_25)
+            self.assertIsNone(reader.snapshot_profile("2.6.0"))
             box = fake_box()
             with self.assertRaisesRegex(BoxError, "unsupported-version"):
                 reader.assert_host_safe(
                     box,
                     None,
-                    {**DATA, "opencode_version": "2.5.0"},
+                    {**DATA, "opencode_version": "2.6.0"},
                     {"XDG_DATA_HOME": str(data_home)},
                     lambda: 5,
                 )
@@ -1413,6 +1656,32 @@ class EnvironmentTests(unittest.TestCase):
                     "push-state",
                     "INSERT INTO kv VALUES ('push:device:1', '{}', 1, 1)",
                     "push-state",
+                ),
+                (
+                    "workspace-idle-kv",
+                    "INSERT INTO kv VALUES ('workspace.idle:ws1', '{}', 1, 1)",
+                    "workspace-state",
+                ),
+                (
+                    "workspace-nonempty",
+                    WORKSPACE_SCHEMA
+                    + "; INSERT INTO workspace VALUES ('ws1', 'local', NULL, 1, 1)",
+                    "workspace-state",
+                ),
+                (
+                    "workspace-bad-schema",
+                    "CREATE TABLE workspace (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "artifact-bad-schema",
+                    "CREATE TABLE artifact (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "repl-partial",
+                    CODEMODE_REPL_SESSION_SCHEMA,
+                    "database-schema",
                 ),
             ):
                 with self.subTest(fault=label):
@@ -1600,6 +1869,7 @@ class EnvironmentTests(unittest.TestCase):
             "2.2.7": "2.2",
             **dict.fromkeys(STABLE_23_VERSIONS, "2.3"),
             **dict.fromkeys(STABLE_24_VERSIONS, "2.4"),
+            **dict.fromkeys(STABLE_25_VERSIONS, "2.5"),
         }
         supported = tuple(profiles)
         for release in supported:
@@ -1609,9 +1879,10 @@ class EnvironmentTests(unittest.TestCase):
                     reader._check_version(output, release)
             for changed in (
                 *(version for version in supported if version != release),
-                "2.5.0",
+                "2.6.0",
                 "2.3.0+unknown",
                 "2.3.0-dev",
+                "2.5.0-rc1",
             ):
                 with self.subTest(release=release, changed=changed):
                     with self.assertRaisesRegex(reader.Refusal, "unsupported-version"):
@@ -1624,10 +1895,16 @@ class EnvironmentTests(unittest.TestCase):
             {"version": "2.3.2"},
             "",
             "2.2.8",
-            "2.5.0",
+            "2.6.0",
+            "2.5.01",
+            "2.5.00",
+            "2.5.٢",
+            "2.5.0+local",
+            "2.5.0-rc1",
             "2.4.01",
             "2.4.1+unreviewed",
             "2.4.1-dev",
+            "3.0.0",
             "3.3.0",
             "2.3",
             "2.3.-1",
@@ -1747,11 +2024,20 @@ class EnvironmentTests(unittest.TestCase):
                 for action in ("plugin.use", "provider.use", "tool.use")
             ],
         )
-        current = reader.fence_environment(original, version="2.4.1")
-        current_settings = json.loads(current["OPENCODE_CONFIG_CONTENT"])
-        self.assertEqual(current["OPENCODE_FLAGS"], "-machines,-sqlite_fts")
-        self.assertEqual(current_settings, {**settings, "automations": False})
-        self.assertNotIn("private-sentinel", repr(current))
+        for release in ("2.4.1", "2.5.0", "2.6.0"):
+            with self.subTest(release=release):
+                current = reader.fence_environment(original, version=release)
+                current_settings = json.loads(current["OPENCODE_CONFIG_CONTENT"])
+                self.assertEqual(current["OPENCODE_FLAGS"], FENCED_24_PLUS_FLAGS)
+                self.assertEqual(
+                    current_settings,
+                    {
+                        **settings,
+                        "automations": False,
+                        "experimental": {"all_flags": False},
+                    },
+                )
+                self.assertNotIn("private-sentinel", repr(current))
 
     def test_host_destination_uses_native_path_handler_and_local_guard_only(self):
         box = fake_box()
@@ -2535,7 +2821,9 @@ class ReaderTests(unittest.TestCase):
                 "2.2.5",
                 "2.2.8",
                 "2.2.7+unknown",
-                "2.5.0",
+                "2.6.0",
+                "2.5.0-rc1",
+                "2.5.0+local",
                 "2.3.01",
                 "2.3.٢",
                 "2.3.2-dev",

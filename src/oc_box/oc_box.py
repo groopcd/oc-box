@@ -4833,6 +4833,7 @@ _HISTORY_SOURCE_INSPECT_FIRST = (
     "project-state",
     "migration-state",
     "push-state",
+    "workspace-state",
     "database-schema",
     "space-schema",
     "space-state",
@@ -6067,7 +6068,8 @@ def launch_client(path, data, args, version, exported, owner=None):
             owner
             and getattr(owner, "_history_source", None) is not None
             and (
-                history_reader.snapshot_profile(version) != history_reader.SNAPSHOT_24
+                history_reader.snapshot_profile(version)
+                not in history_reader.SNAPSHOT_24_PLUS
                 or source_ready
                 or isinstance(exc, HistoryWaitTimeout)
             )

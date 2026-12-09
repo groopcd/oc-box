@@ -1401,7 +1401,10 @@ class Database24Tests(unittest.TestCase):
             "INSERT INTO session_inbox VALUES "
             "('msg_x','ses_x','user','{\"text\":\"synthetic\"}','queue',1,1)"
         )
-        self.update("INSERT INTO kv VALUES ('push:sent:synthetic','{}',1,1)")
+        self.update(
+            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+            "VALUES ('foreign','/synthetic/other',1,1,'[]')"
+        )
         before = self.database.read_bytes()
         with contextlib.closing(
             sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)
@@ -1430,7 +1433,7 @@ class Database24Tests(unittest.TestCase):
             ):
                 work(transcript=True, serial=serial_check)
             self.assertEqual(work(), "queued-work")
-            with self.assertRaisesRegex(bridge.HistorySourceError, "^push-state$"):
+            with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
                 work(serial=serial_check)
             self.assertTrue(connection.in_transaction)
         self.assertEqual(self.database.read_bytes(), before)
@@ -1803,13 +1806,29 @@ class Database24Tests(unittest.TestCase):
                 for fault, sql, category in (
                     (
                         "push-state",
-                        "INSERT INTO kv VALUES ('push:device:1', '{}', 1, 1)",
+                        ("INSERT INTO kv VALUES ('push:device:1', '{}', 1, 1)",),
                         "push-state",
                     ),
                     (
+                        "workspace-idle-state",
+                        ("INSERT INTO kv VALUES ('workspace.idle:ws_1', '{}', 1, 1)",),
+                        "workspace-state",
+                    ),
+                    (
+                        "workspace-table-state",
+                        (
+                            "CREATE TABLE workspace (id TEXT PRIMARY KEY, provider TEXT NOT NULL, "
+                            "binding TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL)",
+                            "INSERT INTO workspace VALUES ('ws_1', 'local', NULL, 1, 1)",
+                        ),
+                        "workspace-state",
+                    ),
+                    (
                         "project-state",
-                        "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
-                        "VALUES ('foreign', '/synthetic/other', 1, 1, '[]')",
+                        (
+                            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+                            "VALUES ('foreign', '/synthetic/other', 1, 1, '[]')",
+                        ),
                         "project-state",
                     ),
                 ):
@@ -1822,7 +1841,8 @@ class Database24Tests(unittest.TestCase):
                                 "ALTER TABLE session_v2 ADD COLUMN directory TEXT"
                             )
                             self.update("ALTER TABLE session_v2 ADD COLUMN revert TEXT")
-                        self.update(sql)
+                        for statement in sql:
+                            self.update(statement)
                         capture = Mock()
                         with self.assertRaisesRegex(
                             bridge.HistorySourceError, f"^{category}$"
@@ -1859,6 +1879,187 @@ class Database24Tests(unittest.TestCase):
                 ):
                     self.check("2.4.2", preflight=preflight)
             self.assertEqual(writer.execute("SELECT COUNT(*) FROM kv").fetchone(), (2,))
+
+    def test_250_artifact_codemode_repl_and_workspace_state_guards(self):
+        workspace_ddl = (
+            "CREATE TABLE workspace (id TEXT PRIMARY KEY, provider TEXT NOT NULL, "
+            "binding TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL)"
+        )
+        artifact_ddl = (
+            "CREATE TABLE artifact (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, "
+            "session_id TEXT, directory TEXT NOT NULL, provider TEXT NOT NULL, "
+            "title TEXT NOT NULL, entry TEXT NOT NULL, url TEXT NOT NULL, "
+            "visibility TEXT, destination TEXT, manifest TEXT NOT NULL, receipt TEXT, "
+            "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+        )
+        repl_session_ddl = (
+            "CREATE TABLE codemode_repl_session (session_id TEXT PRIMARY KEY, "
+            "visible_seq INTEGER NOT NULL, root_blob BLOB NOT NULL, "
+            "bytes INTEGER NOT NULL, metadata TEXT, time_updated INTEGER NOT NULL)"
+        )
+        repl_blob_ddl = (
+            "CREATE TABLE codemode_repl_blob (hash TEXT PRIMARY KEY, "
+            "bytes INTEGER NOT NULL, data BLOB NOT NULL)"
+        )
+        repl_ref_ddl = (
+            "CREATE TABLE codemode_repl_blob_ref (session_id TEXT NOT NULL, "
+            "hash TEXT NOT NULL, PRIMARY KEY (session_id, hash))"
+        )
+        self.create()
+        for statement in (
+            workspace_ddl,
+            artifact_ddl,
+            repl_session_ddl,
+            repl_blob_ddl,
+            repl_ref_ddl,
+            "INSERT INTO kv VALUES ('workspace.idle;unrelated', '{}', 1, 1)",
+            "INSERT INTO artifact VALUES ('art_1','proj_1','ses_1','/p','local',"
+            "'title','index.html','http://127.0.0.1','private',NULL,'{}',NULL,1,1)",
+            "INSERT INTO codemode_repl_session VALUES ('ses_1', 1, X'00', 1, NULL, 1)",
+            "INSERT INTO codemode_repl_blob VALUES ('" + "a" * 64 + "', 1, X'00')",
+            "INSERT INTO codemode_repl_blob_ref VALUES ('ses_1', '" + "a" * 64 + "')",
+        ):
+            self.update(statement)
+        self.assertIsNone(self.check("2.5.0", preflight=True))
+        self.assertIsNone(self.check("2.5.0", preflight=False))
+
+        faults = (
+            (
+                "artifact-extra-column",
+                ("ALTER TABLE artifact ADD COLUMN extra TEXT",),
+                "database-schema",
+            ),
+            (
+                "artifact-missing-receipt",
+                (
+                    "DROP TABLE artifact",
+                    "CREATE TABLE artifact (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, "
+                    "session_id TEXT, directory TEXT NOT NULL, provider TEXT NOT NULL, "
+                    "title TEXT NOT NULL, entry TEXT NOT NULL, url TEXT NOT NULL, "
+                    "visibility TEXT, destination TEXT, manifest TEXT NOT NULL, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-missing-ref",
+                ("DROP TABLE codemode_repl_blob_ref",),
+                "database-schema",
+            ),
+            (
+                "repl-missing-blob",
+                ("DROP TABLE codemode_repl_blob",),
+                "database-schema",
+            ),
+            (
+                "repl-missing-session",
+                ("DROP TABLE codemode_repl_session",),
+                "database-schema",
+            ),
+            (
+                "repl-only-session",
+                ("DROP TABLE codemode_repl_blob", "DROP TABLE codemode_repl_blob_ref"),
+                "database-schema",
+            ),
+            (
+                "repl-only-blob",
+                (
+                    "DROP TABLE codemode_repl_session",
+                    "DROP TABLE codemode_repl_blob_ref",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-only-ref",
+                ("DROP TABLE codemode_repl_session", "DROP TABLE codemode_repl_blob"),
+                "database-schema",
+            ),
+            (
+                "repl-pre-metadata-session",
+                (
+                    "DROP TABLE codemode_repl_session",
+                    "CREATE TABLE codemode_repl_session (session_id TEXT PRIMARY KEY, "
+                    "visible_seq INTEGER NOT NULL, root_blob BLOB NOT NULL, "
+                    "bytes INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-mode-key-session",
+                (
+                    "DROP TABLE codemode_repl_session",
+                    "CREATE TABLE codemode_repl_session (session_id TEXT PRIMARY KEY, "
+                    "visible_seq INTEGER NOT NULL, root_blob BLOB NOT NULL, "
+                    "bytes INTEGER NOT NULL, mode_key TEXT, time_updated INTEGER NOT NULL)",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-blob-text-data",
+                (
+                    "DROP TABLE codemode_repl_blob",
+                    "CREATE TABLE codemode_repl_blob (hash TEXT PRIMARY KEY, "
+                    "bytes INTEGER NOT NULL, data TEXT NOT NULL)",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-ref-reversed-pk",
+                (
+                    "DROP TABLE codemode_repl_blob_ref",
+                    "CREATE TABLE codemode_repl_blob_ref (session_id TEXT NOT NULL, "
+                    "hash TEXT NOT NULL, PRIMARY KEY (hash, session_id))",
+                ),
+                "database-schema",
+            ),
+            (
+                "workspace-bad-schema",
+                ("ALTER TABLE workspace ADD COLUMN extra TEXT",),
+                "database-schema",
+            ),
+            (
+                "workspace-nonempty",
+                ("INSERT INTO workspace VALUES ('ws_1', 'local', NULL, 1, 2)",),
+                "workspace-state",
+            ),
+            (
+                "workspace-idle-kv",
+                ("INSERT INTO kv VALUES ('workspace.idle:ws_1', '{}', 1, 1)",),
+                "workspace-state",
+            ),
+        )
+        for label, statements, category in faults:
+            with self.subTest(fault=label):
+                self.create()
+                for base in (
+                    workspace_ddl,
+                    artifact_ddl,
+                    repl_session_ddl,
+                    repl_blob_ddl,
+                    repl_ref_ddl,
+                ):
+                    self.update(base)
+                for stmt in statements:
+                    self.update(stmt)
+                for preflight in (True, False):
+                    with self.assertRaisesRegex(
+                        bridge.HistorySourceError, f"^{category}$"
+                    ):
+                        self.check("2.5.0", preflight=preflight)
+
+        # WAL-committed workspace.idle: row refuses before and after admission.
+        self.create()
+        self.update(workspace_ddl)
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("INSERT INTO kv VALUES ('workspace.idle:wal','{}',1,1)")
+            writer.commit()
+            for preflight in (True, False):
+                with self.assertRaisesRegex(
+                    bridge.HistorySourceError, "^workspace-state$"
+                ):
+                    self.check("2.5.0", preflight=preflight)
 
     def test_242_sweep_must_not_see_an_unbound_canonical_checkout(self):
         self.create()
