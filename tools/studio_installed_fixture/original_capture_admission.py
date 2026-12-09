@@ -312,8 +312,10 @@ class _BuiltWorker:
 
 
 class _Bus:
-    def __init__(self, path, uid):
+    def __init__(self, path, uid, gid=None):
         self.path = path
+        self.uid = uid
+        self.gid = gid
         self.stamp = self._stamp(uid)
 
     def _stamp(self, uid):
@@ -327,6 +329,11 @@ class _Bus:
 
     def read(self, *args, deadline):
         stock_window._safe_system_file(stock_window._BUSCTL)
+        creds = (
+            {"user": self.uid, "group": self.gid}
+            if os.getuid() == 0 and self.uid != 0
+            else {}
+        )
         return stock_window._output(
             [
                 stock_window._BUSCTL,
@@ -337,6 +344,7 @@ class _Bus:
                 *args,
             ],
             min(deadline, monotonic() + 0.65),
+            **creds,
         )
 
     def credentials(self, deadline):
@@ -431,8 +439,8 @@ class _Profile:
             for directory in (self.home, runtime)
         }
         self.login = _Bus(x11._SYSTEM_BUS, 0)
-        self.session_bus = _Bus(runtime / "bus", uid)
-        self.pipewire = _Bus(runtime / "pipewire-0", uid)
+        self.session_bus = _Bus(runtime / "bus", uid, gid)
+        self.pipewire = _Bus(runtime / "pipewire-0", uid, gid)
 
     def read(self, deadline):
         uid, gid = self.uid, self.gid
@@ -448,17 +456,18 @@ class _Profile:
             "Display": f's "{self.display}"',
         }
         for prop, expected in login_fields.items():
-            _require(
-                self.login.read(
-                    "get-property",
-                    x11._LOGIN,
-                    session_path,
-                    x11._LOGIN + ".Session",
-                    prop,
-                    deadline=deadline,
-                )
-                == expected.encode("ascii")
+            actual = self.login.read(
+                "get-property",
+                x11._LOGIN,
+                session_path,
+                x11._LOGIN + ".Session",
+                prop,
+                deadline=deadline,
             )
+            if prop == "Display":
+                _require(actual in (expected.encode("ascii"), b's ""'))
+            else:
+                _require(actual == expected.encode("ascii"))
         listed = self.login.read(
             "get-property",
             x11._LOGIN,
@@ -467,7 +476,39 @@ class _Profile:
             "Sessions",
             deadline=deadline,
         )
-        _require(listed == f'a(so) 1 "{self.session}" "{session_path}"'.encode("ascii"))
+        session_pairs = re.findall(
+            rb'"([A-Za-z0-9_]{1,64})" "(/org/freedesktop/login1/session/[A-Za-z0-9_]{1,98})"',
+            listed,
+        )
+        _require(
+            1 <= len(session_pairs) <= 2
+            and listed
+            == (
+                f"a(so) {len(session_pairs)} "
+                + " ".join(
+                    f'"{sid.decode("ascii")}" "{spath.decode("ascii")}"'
+                    for sid, spath in session_pairs
+                )
+            ).encode("ascii")
+        )
+        matched = [
+            (sid.decode("ascii"), spath.decode("ascii"))
+            for sid, spath in session_pairs
+            if sid.decode("ascii") == self.session
+            and spath.decode("ascii") == session_path
+        ]
+        _require(len(matched) == 1)
+        for sid, spath in session_pairs:
+            if sid.decode("ascii") != self.session:
+                other_class = self.login.read(
+                    "get-property",
+                    x11._LOGIN,
+                    spath.decode("ascii"),
+                    x11._LOGIN + ".Session",
+                    "Class",
+                    deadline=deadline,
+                )
+                _require(other_class == b's "manager"')
         bus = self.session_bus
         caster, display, manager = (
             bus.owner(name, deadline) for name in (_CAST, _DISPLAY_CONFIG, _SD)
@@ -594,8 +635,45 @@ def reviewed_display(*, role, uid, gid, boot, session, deadline):
             deadline=deadline,
         )
         match = re.fullmatch(rb's "(:[0-9]{1,3})"', reply)
-        _require(match is not None and bus._stamp(0) == bus.stamp)
-        display = match[1].decode("ascii")
+        if match is not None:
+            _require(bus._stamp(0) == bus.stamp)
+            display = match[1].decode("ascii")
+            _require(_DISPLAY.fullmatch(display))
+            return display
+        _require(reply == b's ""')
+        # Debian 13.8 rootless gdm-x-session allocates the display via
+        # -displayfd after pam_open_session; bind via exact Xorg peer PID.
+        found = []
+        for entry in sorted(os.scandir(x11._X_SOCKETS), key=lambda e: e.name):
+            if not re.fullmatch(r"X[0-9]{1,3}", entry.name):
+                continue
+            sock_path = Path(entry.path)
+            try:
+                info = sock_path.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid:
+                continue
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wire:
+                wire.settimeout(x11._remaining(deadline))
+                wire.connect(str(sock_path))
+                peer_pid, peer_uid, peer_gid = x11._peer(wire)
+            if (peer_uid, peer_gid) != (uid, gid):
+                continue
+            owner = bus.read(
+                "call",
+                x11._LOGIN,
+                x11._MANAGER,
+                x11._LOGIN + ".Manager",
+                "GetSessionByPID",
+                "u",
+                str(peer_pid),
+                deadline=deadline,
+            )
+            if owner == f'o "{session_path}"'.encode("ascii"):
+                found.append(":" + entry.name[1:])
+        _require(len(found) == 1 and bus._stamp(0) == bus.stamp)
+        display = found[0]
         _require(_DISPLAY.fullmatch(display))
         return display
 

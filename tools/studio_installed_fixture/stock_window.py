@@ -250,7 +250,15 @@ def _socket_path():
     # ambient bus selectors or call org.a11y.Bus.GetAddress (which can start it).
     root = Path("/run/user") / str(os.getuid())
     directory = root / "at-spi"
-    paths = [p for name in ("bus", "bus_0") if os.path.lexists(p := directory / name)]
+    try:
+        names = [
+            entry.name
+            for entry in os.scandir(directory)
+            if re.fullmatch(r"bus(?:_[0-9]{1,3})?", entry.name)
+        ]
+    except OSError:
+        names = []
+    paths = [directory / name for name in sorted(names)]
     _require(
         len(paths) == 1 and paths[0].resolve(strict=True) == paths[0],
         "stock-local-accessibility-bus-unverified",
@@ -272,9 +280,12 @@ def _socket_path():
     return path, _identity(info)
 
 
-def _output(command, deadline):
+def _output(command, deadline, *, user=None, group=None):
     # This helper only owns the busctl reader, never signals the browser or
     # the accessibility service. Don't collect stderr or unbounded stdout.
+    creds = (
+        {"user": user, "group": group, "extra_groups": ()} if user is not None else {}
+    )
     reader = subprocess.Popen(
         command,
         cwd="/",
@@ -282,6 +293,7 @@ def _output(command, deadline):
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        **creds,
     )
     try:
         data = bytearray()

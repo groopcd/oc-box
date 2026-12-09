@@ -451,12 +451,38 @@ class PrimaryManager:
                         is manager_storage_refresh.BrowserStorageMeasurement
                     ):
                         self._storage_measurement = measurement
-                        if host_storage is not None:
+                        effective_host = host_storage
+                        effective_removal = storage_removal
+                        if (
+                            effective_host is None
+                            and type(reviewed)
+                            is operator_coordination.ManagerPrimaryPlanV3
+                        ):
+                            effective_host = (
+                                manager_storage_refresh.sample_host_storage(
+                                    self._original,
+                                    podman_sha256=self._podman_sha256,
+                                    deadline=deadline,
+                                )
+                            )
+                            effective_removal = (
+                                manager_storage_refresh.verify_removal_no_effect(
+                                    visits._terminal,
+                                    clicks,
+                                    held,
+                                    visits._baseline[2],
+                                    original=self._original,
+                                    podman_sha256=self._podman_sha256,
+                                    prior_evidence=effective_host,
+                                    deadline=deadline,
+                                )
+                            )
+                        if effective_host is not None:
                             self.record_storage(
-                                host_storage,
+                                effective_host,
                                 measurement=measurement,
                                 max_drift_bytes=max_storage_drift,
-                                removal_no_effect=storage_removal,
+                                removal_no_effect=effective_removal,
                             )
                 elif role == _SESSIONS_REFRESH:
                     visits.refresh_sessions(
@@ -478,7 +504,23 @@ class PrimaryManager:
                             == self._original.workspace_id
                         )
                         self._session_tree = tree
-                        self._mark("sessions-reviewed-tree-inspection")
+                        if (
+                            type(reviewed) is operator_coordination.ManagerPrimaryPlanV3
+                            and self._sessions_observation is not None
+                            and visits._sessions is not None
+                        ):
+                            delete_no_effect = (
+                                visits._sessions.verify_tree_delete_no_effect(
+                                    deadline=deadline
+                                )
+                            )
+                            self.record_sessions(
+                                self._sessions_observation,
+                                tree_readback=tree,
+                                tree_delete_no_effect=delete_no_effect,
+                            )
+                        else:
+                            self._mark("sessions-reviewed-tree-inspection")
                 else:
                     panel = visits.open_next(role, deadline=deadline)
                     _require(panel.value[0] == role)

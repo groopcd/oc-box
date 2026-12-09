@@ -272,7 +272,7 @@ _VIEWPORT_PYTHON_MEMBER = re.compile(
     r"(?:[a-zA-Z_][a-zA-Z_0-9]*/)+[a-zA-Z_][a-zA-Z_0-9]*\.py"
 )
 _WORKSPACE_ONLY_BROWSERS = {
-    "brave": r"Brave Browser [0-9]+(?:\.[0-9]+){1,4}(?: Chromium: [0-9]+(?:\.[0-9]+){1,4})?",
+    "brave": r"Brave Browser [0-9]+(?:\.[0-9]+){1,4}(?: Chromium: [0-9]+(?:\.[0-9]+){1,4})?(?: unknown)?",
     "firefox": r"Mozilla Firefox [0-9]+(?:\.[0-9]+){1,4}(?:esr)?",
 }
 

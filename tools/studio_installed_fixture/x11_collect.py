@@ -140,7 +140,10 @@ def _login_session(session, display, deadline, *, server_pid=None, seat_uid=None
         return read("get-property", _LOGIN, path, _LOGIN + ".Session", name)
 
     for name, value in properties.items():
-        _require(property_(name) == value, category)
+        if name == "Display":
+            _require(property_(name) in (value, b's ""'), category)
+        else:
+            _require(property_(name) == value, category)
     vt = property_("VTNr")
     _require(
         re.fullmatch(rb"u (?:[1-9]|[1-5][0-9]|6[0-3])", vt)
