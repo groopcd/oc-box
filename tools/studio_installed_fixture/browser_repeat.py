@@ -177,6 +177,7 @@ def run_repeat(
     contract,
     deadline,
     cleanup_deadline,
+    bind_followup=False,
 ):
     """Use separate one-shot controls only after the original normal browser/owner exit."""
     primary._require(
@@ -224,6 +225,15 @@ def run_repeat(
         operator.prepare("blank", deadline=primary._until(deadline))
         primary._verify_stopped(original, deadline)
         owner = case.spawn_repeat()
+        if bind_followup:
+            workspace = coordination.RepeatWorkspace(
+                original.workspace_id,
+                original.container_id,
+                case._relay._scope.root_sha256,
+            )
+            operator.bind_followup_workspace(
+                workspace, deadline=primary._until(deadline)
+            )
         owner.authorize()
         invitation = case.take_invitation(
             owner, create_terminal=False, deadline=primary._until(deadline)

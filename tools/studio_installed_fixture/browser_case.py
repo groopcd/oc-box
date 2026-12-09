@@ -118,10 +118,27 @@ def _drive_tab(
                 )
             )
 
+    is_v3 = type(plan) is operator_coordination.ManagerPrimaryPlanV3
     case.review_panels(
         owner, browser, tab, enable_workspace=False, deadline=_until(deadline)
     )
     click("show-panels")
+    drafts = None
+    if is_v3:
+        drafts = case.bind_draft_witness(owner, browser, tab, deadline=_until(deadline))
+        prepare("primary-chat-draft")
+        drafts.observe("chat")
+        click("primary-open-draft")
+        prepare("primary-original-draft")
+        drafts.observe("original", point=plan.point("primary-editor"))
+        click("primary-chat-draft-check")
+        prepare("primary-chat-preserved")
+        drafts.observe("chat")
+        click("primary-original-draft-check")
+        prepare("primary-original-preserved")
+        drafts.observe("original", point=plan.point("primary-editor"))
+        _require(drafts.complete())
+        click("primary-chat-for-send")
     chat = send("chat-send")
     chat_turn("primary")
     click("open-original")
@@ -140,6 +157,23 @@ def _drive_tab(
             window=window,
             deadline=_until(deadline),
         )
+        if is_v3:
+            from . import browser_manager as bm
+
+            manager.record_enrollment_and_sends(
+                bm.DocumentEnrollmentEvidence(
+                    owner_tab_sha256=chat.owner_tab_sha256,
+                    manager_url=tab._url,
+                    workspace_id=case._workspace,
+                    same_tab=True,
+                    replay_refused=True,
+                    origin_bound=True,
+                    signature_verified=True,
+                    approved_on_host=True,
+                    early_access_refused=True,
+                ),
+                separate_drafts=drafts,
+            )
         if panel_plan is not None:
             click(operator_coordination._MANAGER_REOPEN)
             manager.visit_initial_panels(
@@ -151,6 +185,135 @@ def _drive_tab(
                 window=window,
                 deadline=_until(deadline, 90),
             )
+            if is_v3:
+                _drive_v3_terminal(
+                    case,
+                    owner,
+                    browser,
+                    tab,
+                    clicks,
+                    operator,
+                    plan,
+                    manager,
+                    window=window,
+                    deadline=deadline,
+                )
+
+
+def _drive_v3_terminal(
+    case, owner, browser, tab, clicks, operator, plan, manager, *, window, deadline
+):
+    """Run the reviewed v3 Terminal attach/resize/popout/fit/redock sequence."""
+    from oc_box import studio_terminal_size
+
+    from . import browser_manager as bm
+    from . import manager_terminal_movement as movement
+    from . import stock_terminal_window as term_window
+
+    tplan = movement.TerminalMovementPlan(
+        attach=plan.point("terminal-attach"),
+        dock_size_controls=plan.point("terminal-dock-size-controls"),
+        dock_resize=plan.point("terminal-dock-resize"),
+        popout=plan.point("terminal-popout"),
+        redock=plan.point("terminal-redock"),
+        dock_size=plan.dock_size,
+        fit_size=plan.fit_size,
+    )
+    held = case._plans["primary"].held
+    with term_window.bind_terminal_window(
+        browser,
+        tab,
+        native_origin=case._native_origins["primary"],
+        root=case._fixture.ROOT,
+        deadline=_until(deadline, 90),
+    ) as witness:
+        prepared = case._plans["primary"].take_prepared_terminal(
+            witness,
+            clicks,
+            workspace=case._workspace,
+            project=case._staged._paths[0],
+            deadline=_until(deadline, 30),
+        )
+        operator.prepare("terminal-attach", deadline=_until(deadline))
+        reviewed = movement.propose_and_review(
+            witness,
+            clicks,
+            held,
+            tplan,
+            xid=window,
+            workspace=case._workspace,
+            project=case._staged._paths[0],
+            prepared=prepared,
+            deadline=_until(deadline, 30),
+        )
+        witness.observe_dock()
+        controller = movement.controller_identity(reviewed)
+        with studio_terminal_size.open_shell_size(
+            controller.shell_pid, deadline=_until(deadline, 60)
+        ) as ksize:
+            operator.prepare("terminal-dock-size-controls", deadline=_until(deadline))
+            sizing = movement.open_dock_sizing(reviewed, deadline=_until(deadline, 20))
+            operator.prepare("terminal-dock-resize", deadline=_until(deadline))
+            resized, dock_obs = movement.resize_dock(
+                sizing,
+                before=ksize.sample(),
+                sample_after=ksize.sample,
+                deadline=_until(deadline, 20),
+            )
+            operator.prepare("terminal-popout", deadline=_until(deadline))
+            popout = movement.open_popout(
+                resized, allow_blocked=False, deadline=_until(deadline, 20)
+            )
+            _require(popout.outcome == "popup" and popout.popup is not None)
+            fitted, fit_obs = movement.verify_popup_fit(
+                popout.popup,
+                before=ksize.sample(),
+                sample_after=ksize.sample,
+                deadline=_until(deadline, 20),
+            )
+            operator.prepare("terminal-redock", deadline=_until(deadline))
+            popup_xid = _popup_xid(browser, window, _until(deadline, 10))
+            redocked = movement.redock_popup(
+                fitted, popup_xid=popup_xid, deadline=_until(deadline, 20)
+            )
+            no_detach = movement.observe_no_detach_control(
+                witness, ctrl_bracket_refused=True, deadline=_until(deadline, 15)
+            )
+            manager.record_terminal(
+                bm.TerminalExerciseEvidence(
+                    reviewed=reviewed,
+                    attach_input_verified=True,
+                    dock_keyboard=dock_obs,
+                    popup_fit=fit_obs,
+                    controlled_redock=redocked,
+                    no_detach=no_detach,
+                )
+            )
+
+
+def _popup_xid(browser, main_xid, deadline):
+    """Find the single focused browser X11 window distinct from main_xid."""
+    from . import x11_collect as collect
+
+    env = stock_browser._environment(browser._home, browser._desktop)
+    display, auth = env.get("DISPLAY"), env.get("XAUTHORITY")
+    _require(isinstance(display, str) and display.startswith(":") and auth is not None)
+    display_num = display[1:]
+    socket_path = collect._X_SOCKETS / ("X" + display_num)
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    with ExitStack() as files:
+        raw = collect._connect(files, socket_path, deadline)
+        cookie, _ = collect._authority(
+            files, Path(auth), display_num, deadline=deadline
+        )
+        wire = collect._Wire(raw, cookie, deadline)
+        focused = collect._focus(wire, deadline)
+        _require(
+            type(focused) is int and 3 < focused <= 0x1FFFFFFF and focused != main_xid
+        )
+        return focused
 
 
 def _reap_refused(case, owner, browser, deadline, *, role="primary"):
@@ -282,6 +445,7 @@ def run_primary(
     deadline,
     cleanup_deadline,
     manager=None,
+    grant_relay=None,
 ):
     """Run and close the real owner; return no evidence on a refused cleanup."""
     _require(
@@ -308,17 +472,26 @@ def run_primary(
         browser.start(deadline=_until(deadline))
         operator.prepare("blank", deadline=_until(deadline))
         owner = case.spawn_primary()
-        if name == "brave":
+        is_v3 = (
+            type(getattr(operator, "_plan", None))
+            is operator_coordination.ManagerPrimaryPlanV3
+        )
+        if name == "brave" or is_v3:
             workspace = operator_coordination.RepeatWorkspace(
                 original.workspace_id,
                 original.container_id,
                 case._relay._scope.root_sha256,
             )
-            operator.bind_repeat_workspace(workspace, deadline=_until(deadline))
+            if name == "brave":
+                operator.bind_repeat_workspace(workspace, deadline=_until(deadline))
+            else:
+                operator.bind_followup_workspace(workspace, deadline=_until(deadline))
         owner.authorize()
         invitation = case.take_invitation(
             owner, create_terminal=True, deadline=_until(deadline)
         )
+        if grant_relay is not None:
+            case._plans["primary"].deliver_deferred_grant(grant_relay)
         with browser_enrollment.enroll(
             browser,
             invitation,
@@ -374,5 +547,243 @@ def run_primary(
             interrupted=isinstance(refusal, KeyboardInterrupt),
         )
         raise
+    finally:
+        _close_reaped_pty(owner)
+
+
+def run_earlier(
+    handoff,
+    original,
+    owner,
+    grant_relay,
+    desktop,
+    broker,
+    operator,
+    *,
+    deadline,
+    cleanup_deadline,
+):
+    """Run one retired earlier owner on the same workspace to produce ODM1."""
+    from . import provider_profile
+
+    name = desktop.role
+    _require(
+        type(operator) is operator_coordination.ExerciseOperator
+        and operator._scope.slot == "earlier-workflow"
+        and type(broker) is xorg_click_broker.ActorActionBroker
+        and operator._scope.browser == name == broker._case.name
+        and monotonic() < deadline < cleanup_deadline
+    )
+    browser = invitation = None
+    try:
+        home, environment = desktop.browser_environment(deadline=_until(deadline))
+        browser = stock_browser.StockBrowser(
+            name,
+            getattr(handoff.args, name),
+            executable_sha256=handoff.receipt["browsers"][name]["executable_sha256"],
+            home=home,
+            desktop=environment,
+        )
+        browser.start(deadline=_until(deadline))
+        operator.prepare("blank", deadline=_until(deadline))
+        owner.authorize()
+        held = owner._archive_result.held
+        foreground_invitation.review_owner(
+            owner.master,
+            held,
+            workspace=original.workspace_id,
+            project=original.staged._paths[0],
+            root=original.root,
+            provider=provider_profile._PROVIDER,
+            model=provider_profile._MODEL,
+            create_terminal=False,
+            deadline=_until(deadline),
+        )
+        invitation = foreground_invitation.take(
+            owner.master, held, deadline=_until(deadline)
+        )
+        plan = operator.workflow_plan
+        with browser_enrollment.enroll(
+            browser,
+            invitation,
+            operator,
+            owner_role="earlier",
+            deadline=_until(deadline),
+        ) as tab:
+            foreground_invitation.review_panels(
+                owner.master,
+                held,
+                workspace=original.workspace_id,
+                project=original.staged._paths[0],
+                root=original.root,
+                enable_workspace=False,
+                deadline=_until(deadline),
+            )
+            clicks = foreground_clicks.ForegroundClicks(
+                broker,
+                owner,
+                browser,
+                tab,
+                session=desktop.profile.session,
+                native_origin=invitation.native_origin,
+                root=original.root,
+            )
+            desktop.check(_until(deadline))
+            operator.prepare("show-panels", deadline=_until(deadline))
+            desktop.check(_until(deadline))
+            tab._manager.recheck(deadline=_until(deadline))
+            clicks.click(
+                "show-panels", plan.point("show-panels"), deadline=_until(deadline)
+            )
+            owner._archive_result.wait_ready(deadline=_until(deadline))
+        broker.close()
+        desktop.check(_until(deadline), full=True)
+        close_deadline = _until(deadline, stock_browser._EXIT_SECONDS)
+        browser.arm_close(deadline=close_deadline)
+        operator.prepare("close-browser", deadline=close_deadline)
+        result = browser.observe_exit(deadline=close_deadline)
+        _require(type(result) is stock_browser.BrowserExit and result.ordinary_exit)
+        operator.finish_workflow(deadline=_until(deadline))
+        foreground_invitation.disconnect_reviewed_owner(
+            owner.master, held, deadline=_until(deadline)
+        )
+        grant_relay.collect_earlier(held)
+        _require(
+            held.exit_code == owner.process.returncode == 0 and not held.custody_lost
+        )
+        _verify_stopped(original, deadline)
+    finally:
+        _close_reaped_pty(owner)
+
+
+def run_archive_owner(
+    handoff,
+    original,
+    archive_case,
+    *,
+    owner_role,
+    action_fn,
+    desktop,
+    broker,
+    operator,
+    workspace_binding=None,
+    deadline,
+    cleanup_deadline,
+):
+    """Run one installed archive owner (backup / restore / session-backup) end to end."""
+    name = desktop.role
+    _require(
+        type(operator) is operator_coordination.ExerciseOperator
+        and type(broker) is xorg_click_broker.ActorActionBroker
+        and operator._scope.browser == name == broker._case.name
+        and owner_role in ("backup", "restore", "session-backup")
+        and monotonic() < deadline < cleanup_deadline
+    )
+    owner = browser = invitation = None
+    try:
+        home, environment = desktop.browser_environment(deadline=_until(deadline))
+        browser = stock_browser.StockBrowser(
+            name,
+            getattr(handoff.args, name),
+            executable_sha256=handoff.receipt["browsers"][name]["executable_sha256"],
+            home=home,
+            desktop=environment,
+        )
+        browser.start(deadline=_until(deadline))
+        operator.prepare("blank", deadline=_until(deadline))
+        owner = archive_case.spawn()
+        if workspace_binding is not None:
+            operator.bind_followup_workspace(
+                workspace_binding, deadline=_until(deadline)
+            )
+        owner.authorize()
+        invitation = archive_case.take_invitation()
+        plan = operator.workflow_plan
+        with browser_enrollment.enroll(
+            browser,
+            invitation,
+            operator,
+            owner_role=owner_role,
+            deadline=_until(deadline),
+        ) as tab:
+            archive_case.review_panels(browser, tab)
+            clicks = foreground_clicks.ForegroundClicks(
+                broker,
+                owner,
+                browser,
+                tab,
+                session=desktop.profile.session,
+                native_origin=invitation.native_origin,
+                root=original.root,
+            )
+
+            def prepare(step):
+                desktop.check(_until(deadline))
+                operator.prepare(step, deadline=_until(deadline))
+                desktop.check(_until(deadline))
+                tab._manager.recheck(deadline=_until(deadline))
+
+            prepare("show-panels")
+            routed = clicks.click(
+                "show-panels", plan.point("show-panels"), deadline=_until(deadline)
+            )
+            window = routed.target.window
+            archive_case.wait_ready()
+            if owner_role == "session-backup":
+                prepare("open-sessions")
+                clicks.click(
+                    "open-sessions",
+                    plan.point("open-sessions"),
+                    deadline=_until(deadline),
+                )
+                prepare("session-backup-select")
+                clicks.archive(
+                    archive_case,
+                    "session-backup-select",
+                    plan.point("session-backup-select"),
+                    deadline=_until(deadline),
+                )
+                prepare("session-backup-request")
+                clicks.archive(
+                    archive_case,
+                    "session-backup-request",
+                    plan.point("session-backup-request"),
+                    deadline=_until(deadline),
+                )
+            else:
+                prepare("open-backups")
+                clicks.click(
+                    "open-backups",
+                    plan.point("open-backups"),
+                    deadline=_until(deadline),
+                )
+                step = (
+                    "workspace-backup"
+                    if owner_role == "backup"
+                    else "workspace-restore"
+                )
+                prepare(step)
+                clicks.archive(
+                    archive_case,
+                    step,
+                    plan.point(step),
+                    deadline=_until(deadline),
+                )
+            archive_case.arm_delivery()
+            outcome = action_fn(archive_case)
+        broker.close()
+        desktop.check(_until(deadline), full=True)
+        close_deadline = _until(deadline, stock_browser._EXIT_SECONDS)
+        browser.arm_close(deadline=close_deadline)
+        operator.prepare("close-browser", deadline=close_deadline)
+        result = browser.observe_exit(deadline=close_deadline)
+        _require(type(result) is stock_browser.BrowserExit and result.ordinary_exit)
+        operator.finish_workflow(deadline=_until(deadline))
+        held = owner._archive_result.held
+        _require(
+            held.exit_code == owner.process.returncode == 0 and not held.custody_lost
+        )
+        _verify_stopped(original, deadline)
+        return outcome, held.exit_code
     finally:
         _close_reaped_pty(owner)

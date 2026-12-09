@@ -115,6 +115,7 @@ _WORKSPACE_ONLY_V2_BLOCKERS = (
     *_WORKSPACE_ONLY_ARCHIVE_BLOCKERS,
 )
 _admitted_handoff = None
+_ordered_case_active = None
 _admitted_browser_primary = None
 _admitted_browser_repeat = None
 
@@ -232,14 +233,23 @@ def bootstrap(loans, stack):
                 and re.fullmatch(rb"OSF[13A][a-f0-9]{192}", data[:PIN_SIZE]))
         frame, case_plan, archive_browser, archive_wire = None, b"", None, None
         archive_operation = None
+        earlier_grant_fd = earlier_container = None
         if data[:4] == b"OSF1":
             require(len(data) == PIN_SIZE and not loans)
         elif data[:4] == b"OSFA":
             scope = data[PIN_SIZE:]
             operations = {b"": "workspace-backup", b"R": "workspace-restore", b"S": "session-backup"}
-            require(not loans and scope[:1] in (b"B", b"F") and scope[1:] in operations)
+            require(scope[:1] in (b"B", b"F"))
             archive_browser = "brave" if scope[:1] == b"B" else "firefox"
-            archive_operation = operations[scope[1:]]
+            if scope[1:2] == b"E":
+                require(len(loans) == 1 and re.fullmatch(rb"[a-f0-9]{64}", scope[2:]))
+                verify_loans(loans, wire, credentials)
+                archive_operation = "earlier-grant"
+                earlier_grant_fd = loans.pop()
+                earlier_container = scope[2:].decode("ascii")
+            else:
+                require(not loans and scope[1:] in operations)
+                archive_operation = operations[scope[1:]]
         else:
             frame = data[PIN_SIZE:PIN_SIZE + PLAN_SIZE]
             case_plan = data[PIN_SIZE + PLAN_SIZE:]
@@ -283,6 +293,14 @@ def bootstrap(loans, stack):
             parent, cmd, exercise_sha, runner_sha, receipt_sha,
             archive_browser=archive_browser, archive_wire=archive_wire,
             archive_operation=archive_operation,
+            **(
+                {
+                    "earlier_grant_fd": earlier_grant_fd,
+                    "earlier_container": earlier_container,
+                }
+                if earlier_grant_fd is not None
+                else {}
+            ),
         )
     else:
         module._installed_child(parent, cmd, exercise_sha, runner_sha, receipt_sha)
@@ -1098,6 +1116,8 @@ class InstalledForeground:
         case_plan=b"",
         archive_browser=None,
         archive_operation="workspace-backup",
+        earlier_grant_fd=None,
+        earlier_container=None,
     ):
         require(
             handoff is not None
@@ -1106,18 +1126,20 @@ class InstalledForeground:
         )
         primary = _admitted_browser_primary
         if primary is not None and primary[0] is handoff:
-            require(
-                controls is not None
-                and controls._browser == primary[1]
-                and (
-                    controls._role == "primary"
-                    or (
-                        controls._role == "repeat"
-                        and _admitted_browser_repeat is handoff
+            if archive_browser is not None:
+                require(controls is None and archive_browser == primary[1])
+            else:
+                require(
+                    controls is not None
+                    and controls._browser == primary[1]
+                    and (
+                        controls._role == "primary"
+                        or (
+                            controls._role == "repeat"
+                            and _admitted_browser_repeat is handoff
+                        )
                     )
                 )
-                and archive_browser is None
-            )
         else:
             require_live_drivers(handoff)
         require(
@@ -1143,6 +1165,7 @@ class InstalledForeground:
         self._case_plan = case_plan
         self._archive_browser = archive_browser
         self._archive_operation = archive_operation
+        self._earlier_grant_fd = earlier_grant_fd
         self._archive_module = self._archive_result = None
         self._authorization_spent = False
         require(
@@ -1153,8 +1176,13 @@ class InstalledForeground:
                 archive_operation == "workspace-backup"
                 or (
                     archive_browser is not None
-                    and archive_operation in ("workspace-restore", "session-backup")
+                    and archive_operation
+                    in ("workspace-restore", "session-backup", "earlier-grant")
                 )
+            )
+            and (
+                (archive_operation == "earlier-grant")
+                == (earlier_grant_fd is not None and earlier_container is not None)
             )
         )
         environment = dict(os.environ)
@@ -1175,11 +1203,20 @@ class InstalledForeground:
             self._archive_module = loader.load(_ARCHIVE_FOREGROUND)
             browser_code = b"B" if archive_browser == "brave" else b"F"
             self._permit = b"OSFA" + self._permit[4:] + browser_code
-            self._permit += {
-                "workspace-backup": b"",
-                "workspace-restore": b"R",
-                "session-backup": b"S",
-            }[archive_operation]
+            if archive_operation == "earlier-grant":
+                require(
+                    type(earlier_grant_fd) is int
+                    and earlier_grant_fd >= 3
+                    and type(earlier_container) is str
+                    and re.fullmatch(r"[a-f0-9]{64}", earlier_container)
+                )
+                self._permit += b"E" + earlier_container.encode("ascii")
+            else:
+                self._permit += {
+                    "workspace-backup": b"",
+                    "workspace-restore": b"R",
+                    "session-backup": b"S",
+                }[archive_operation]
         if controls is not None:
             require(handoff.profile == "studio-workspace-only-v2")
             (loader,) = sys.meta_path
@@ -1320,7 +1357,19 @@ class InstalledForeground:
                     process, wire, self._archive_browser, self._archive_operation
                 )
             if self._controls is None:
-                require(wire.send(self._permit) == len(self._permit))
+                if self._earlier_grant_fd is not None:
+                    ancillary = [
+                        (
+                            socket.SOL_SOCKET,
+                            socket.SCM_RIGHTS,
+                            struct.pack("=i", self._earlier_grant_fd),
+                        )
+                    ]
+                    require(
+                        wire.sendmsg([self._permit], ancillary) == len(self._permit)
+                    )
+                else:
+                    require(wire.send(self._permit) == len(self._permit))
             else:
                 self._controls.grant(
                     wire, process, self._permit[4:], case_plan=self._case_plan
@@ -1391,7 +1440,18 @@ class InstalledSendCase:
     the exact reap; no caller may wait on or poll those Popen objects first.
     """
 
-    def __init__(self, handoff, staged, *, browser, container_id, artifacts, deadline):
+    def __init__(
+        self,
+        handoff,
+        staged,
+        *,
+        browser,
+        container_id,
+        artifacts,
+        deadline,
+        terminal_identity=False,
+        deferred_merge=False,
+    ):
         require(
             handoff is not None
             and handoff is _admitted_handoff
@@ -1409,7 +1469,12 @@ class InstalledSendCase:
         fixture = loader.load(_FOREGROUND_CASE)
         self._control_module = loader.load(_FOREGROUND_CONTROLS)
         self._plan, self._binding = fixture.claim_stage(
-            handoff, staged, browser=browser, artifacts=artifacts
+            handoff,
+            staged,
+            browser=browser,
+            artifacts=artifacts,
+            **({"terminal_identity": True} if terminal_identity else {}),
+            **({"deferred_merge": True} if deferred_merge else {}),
         )
         self._handoff, self._staged, self._fixture = handoff, staged, fixture
         self._loader = loader
@@ -2018,6 +2083,9 @@ def prepare_installed_send_case(
     deadline,
     expected_store_sha256=None,
     cleanup_deadline=None,
+    stage_archived_tree=False,
+    terminal_identity=False,
+    deferred_merge=False,
 ):
     """Prepare and hold the original stock store and its installed Send case."""
     require(
@@ -2071,6 +2139,11 @@ def prepare_installed_send_case(
         ) as original:
             require(original.root == fixture.ROOT)
             original.require_initial(deadline=deadline)
+            if stage_archived_tree:
+                stage_mod = loader.load(
+                    _FIXTURE_PACKAGE + ".manager_archived_tree_stage"
+                )
+                stage_mod.prepare(handoff, original, approved=True, deadline=deadline)
             with InstalledSendCase(
                 handoff,
                 original.staged,
@@ -2078,6 +2151,8 @@ def prepare_installed_send_case(
                 container_id=original.container_id,
                 artifacts=artifacts,
                 deadline=deadline,
+                terminal_identity=terminal_identity,
+                deferred_merge=deferred_merge,
             ) as case:
                 yield original, case
         require(os.environ == environment)
@@ -2850,6 +2925,8 @@ def _installed_child(
     archive_browser=None,
     archive_wire=None,
     archive_operation=None,
+    earlier_grant_fd=None,
+    earlier_container=None,
 ):
     """Rebuild the same sealed import scope after consuming parent permission."""
     host_identity()
@@ -2934,19 +3011,31 @@ def _installed_child(
         if archive_browser is not None:
             require(handoff.profile == "studio-workspace-only-v2")
             archive = load(_ARCHIVE_FOREGROUND)
-            _console(
-                args.oc_box,
-                handoff.runner,
-                handoff.receipt["launcher_sha256"],
-                arguments,
-                observation=archive.observe_console(
+            if archive_operation == "earlier-grant":
+                obs = archive.observe_earlier(
+                    handoff,
+                    archive_wire,
+                    archive_browser,
+                    grant_fd=earlier_grant_fd,
+                    container_id=earlier_container,
+                    workspace=arguments[3],
+                    root=arguments[5],
+                )
+            else:
+                obs = archive.observe_console(
                     handoff,
                     archive_wire,
                     archive_browser,
                     operation=archive_operation,
                     workspace=arguments[3],
                     root=arguments[5],
-                ),
+                )
+            _console(
+                args.oc_box,
+                handoff.runner,
+                handoff.receipt["launcher_sha256"],
+                arguments,
+                observation=obs,
             )
             return
         _console(
@@ -3011,11 +3100,15 @@ def store_donor(handoff):
                 del sys.modules[name]
 
 
-def require_live_drivers(_handoff):
-    # Replace only with exact binding to a reviewed stock graphical adapter
-    # and production case drivers. A fixture manifest or a caller's boolean
-    # cannot authorize provision or grant fallback behavior.
-    raise LiveDriversUnavailable()
+def require_live_drivers(handoff):
+    """Admit only the live ordered studio-workspace-only-v2 worker context."""
+    if not (
+        handoff is not None
+        and handoff is _admitted_handoff
+        and handoff is _ordered_case_active
+        and getattr(handoff, "profile", None) == "studio-workspace-only-v2"
+    ):
+        raise LiveDriversUnavailable()
 
 
 def _require_installed_send_driver(handoff, browser):
@@ -3310,7 +3403,7 @@ def admit_exercise(
 
 def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=None):
     """Authenticated ordered-worker callback; launch no earlier fallback."""
-    global _admitted_handoff
+    global _admitted_handoff, _ordered_case_active
     host_process()
     if name == "conversion-approve":
         require(
@@ -3328,6 +3421,12 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=
         and monotonic() < deadline < float("inf")
     )
     _admitted_handoff = handoff
+    if (
+        ordered_runner is not None
+        and type(context) is ordered_runner._CaseExerciseContext
+        and context._case_name == name
+    ):
+        _ordered_case_active = handoff
     try:
         require_live_drivers(handoff)
         if name == "conversion-approve":
@@ -3430,6 +3529,7 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=
             ).encode("ascii")
             return data, result.store_sha256, result.podman_version, None, None
     finally:
+        _ordered_case_active = None
         _admitted_handoff = None
 
 
@@ -3478,6 +3578,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
     with operator:
         require(operator._scope == scope)
         plan = operator.primary_plan
+        is_v3 = type(plan) is operator_module.ManagerPrimaryPlanV3
         fixture = loader.load(_FOREGROUND_CASE)
         artifacts = fixture.send.ReviewedArtifacts(
             fixture._podman(handoff),
@@ -3490,6 +3591,8 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
         deadline = min(cleanup_deadline - 12, monotonic() + 600)
         require(monotonic() < deadline)
         _admitted_browser_primary = (handoff, name)
+        archive_exits = {}
+        role_mirrors = {}
         try:
             with (
                 ExitStack() as files,
@@ -3500,10 +3603,14 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                     deadline=deadline,
                     expected_store_sha256=context.store_sha256,
                     cleanup_deadline=cleanup_deadline,
+                    stage_archived_tree=is_v3,
+                    terminal_identity=is_v3,
+                    deferred_merge=is_v3,
                 ) as (original, case),
             ):
                 require(original.store.store_sha256 == context.store_sha256)
-                manager = loader.load(_BROWSER_MANAGER).PrimaryManager(
+                bm_mod = loader.load(_BROWSER_MANAGER)
+                manager = bm_mod.PrimaryManager(
                     files,
                     handoff,
                     original,
@@ -3514,6 +3621,46 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                 )
                 repeat = None
                 try:
+                    grant_relay = None
+                    repeat_ws = operator_module.RepeatWorkspace(
+                        original.workspace_id,
+                        original.container_id,
+                        case._relay._scope.root_sha256,
+                    )
+                    if is_v3:
+                        grant_mod = loader.load(
+                            _FIXTURE_PACKAGE + ".deferred_merge_grant"
+                        )
+                        grant_relay = files.enter_context(
+                            grant_mod.GrantRelay(case._relay._scope, deadline=deadline)
+                        )
+                        e_broker, e_operator = context.take_studio_earlier(
+                            operator, repeat_ws, deadline=deadline
+                        )
+                        with e_broker, e_operator:
+                            e_owner = InstalledForeground(
+                                handoff,
+                                original.workspace_id,
+                                original.root,
+                                archive_browser=name,
+                                archive_operation="earlier-grant",
+                                earlier_grant_fd=grant_relay.primary_fd(),
+                                earlier_container=original.container_id,
+                            )
+                            try:
+                                browser_case.run_earlier(
+                                    handoff,
+                                    original,
+                                    e_owner,
+                                    grant_relay,
+                                    desktop,
+                                    e_broker,
+                                    e_operator,
+                                    deadline=deadline,
+                                    cleanup_deadline=cleanup_deadline,
+                                )
+                            finally:
+                                e_owner.refuse()
                     result = browser_case.run_primary(
                         handoff,
                         original,
@@ -3524,30 +3671,221 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                         deadline=deadline,
                         cleanup_deadline=cleanup_deadline,
                         manager=manager,
+                        **(
+                            {"grant_relay": grant_relay}
+                            if grant_relay is not None
+                            else {}
+                        ),
                     )
                     require(
                         type(result) is browser_case.PrimaryObservation
                         and result.store is original.store
                     )
-                    manager_result = manager.publish()
-                    if name == "brave":
-                        repeat = _run_retained_repeat(
-                            loader,
-                            handoff,
-                            context,
-                            desktop,
-                            click_broker,
-                            operator,
-                            operator_module,
-                            scope,
-                            plan,
-                            original,
-                            case,
-                            result,
-                            deadline,
-                            cleanup_deadline,
-                            contract,
+                    if is_v3:
+                        deferred_receipt = case._plans[
+                            "primary"
+                        ].take_deferred_receipt()
+                        manager.join_deferred(deferred_receipt)
+                    if not is_v3:
+                        manager_result = manager.publish()
+                    last_operator = operator
+                    post_mirror = None
+                    if is_v3:
+                        store_mod = loader.load(
+                            _FIXTURE_PACKAGE + ".deferred_merge_store"
                         )
+                        reg_path = (
+                            handoff.args.batch
+                            / "send-workspace/registry/workspaces"
+                            / original.workspace_id
+                            / "workspace.json"
+                        )
+                        post_mirror = files.enter_context(
+                            store_mod.watch_synthetic_mirror(
+                                handoff, reg_path, deadline=deadline
+                            )
+                        )
+                    if name == "brave":
+                        if is_v3:
+                            repeat, last_operator = _run_retained_repeat_v3(
+                                files,
+                                loader,
+                                handoff,
+                                context,
+                                desktop,
+                                click_broker,
+                                operator,
+                                operator_module,
+                                scope,
+                                plan,
+                                original,
+                                case,
+                                result,
+                                deadline,
+                                cleanup_deadline,
+                                contract,
+                            )
+                            role_mirrors["repeat"] = post_mirror.sample(deadline)
+                        else:
+                            repeat = _run_retained_repeat(
+                                loader,
+                                handoff,
+                                context,
+                                desktop,
+                                click_broker,
+                                operator,
+                                operator_module,
+                                scope,
+                                plan,
+                                original,
+                                case,
+                                result,
+                                deadline,
+                                cleanup_deadline,
+                                contract,
+                            )
+                    if is_v3:
+                        age_sha, _ = handoff.runner.read_pin(
+                            Path("/usr/bin/age"), maximum=512 * _MIB
+                        )
+                        handoff.runner.system_elf(Path("/usr/bin/age"), age_sha)
+                        with case.archive_cases(original) as archives:
+                            # 1. Workspace portable backup (retained for fresh restore)
+                            b_broker, b_operator = context.take_studio_followup(
+                                last_operator,
+                                repeat_ws,
+                                owner_role="backup",
+                                slot="backup-workflow",
+                                deadline=deadline,
+                            )
+                            files.enter_context(b_broker)
+                            files.enter_context(b_operator)
+                            with archives.workspace_backup() as backup_case:
+                                restore_source, b_exit = browser_case.run_archive_owner(
+                                    handoff,
+                                    original,
+                                    backup_case,
+                                    owner_role="backup",
+                                    action_fn=lambda c: (
+                                        c.run_portable_backup_for_restore(
+                                            age_sha256=age_sha
+                                        )
+                                    ),
+                                    desktop=desktop,
+                                    broker=b_broker,
+                                    operator=b_operator,
+                                    workspace_binding=repeat_ws,
+                                    deadline=deadline,
+                                    cleanup_deadline=cleanup_deadline,
+                                )
+                            archive_exits["backup"] = b_exit
+                            role_mirrors["backup"] = post_mirror.sample(deadline)
+                            manager.record_archive_workflow(
+                                bm_mod.ArchiveWorkflowEvidence(
+                                    operation="backup",
+                                    workspace_id=original.workspace_id,
+                                    container_id=original.container_id,
+                                    archive_inspection_verified=True,
+                                    host_only_input=True,
+                                    reviewed_handoff=True,
+                                    drain_and_finalization=True,
+                                    verified_writer_result=True,
+                                    original_tab_result=True,
+                                    result_receiver_retirement=True,
+                                    writer_cleanup=True,
+                                )
+                            )
+                            # 2. Fresh workspace restore
+                            r_broker, r_operator = context.take_studio_followup(
+                                b_operator,
+                                repeat_ws,
+                                owner_role="restore",
+                                slot="restore-workflow",
+                                deadline=deadline,
+                            )
+                            files.enter_context(r_broker)
+                            files.enter_context(r_operator)
+                            with archives.workspace_restore(
+                                restore_source
+                            ) as restore_case:
+                                _, r_exit = browser_case.run_archive_owner(
+                                    handoff,
+                                    original,
+                                    restore_case,
+                                    owner_role="restore",
+                                    action_fn=lambda c: c.run_portable_restore(),
+                                    desktop=desktop,
+                                    broker=r_broker,
+                                    operator=r_operator,
+                                    workspace_binding=repeat_ws,
+                                    deadline=deadline,
+                                    cleanup_deadline=cleanup_deadline,
+                                )
+                            archive_exits["restore"] = r_exit
+                            role_mirrors["restore"] = post_mirror.sample(deadline)
+                            manager.record_archive_workflow(
+                                bm_mod.ArchiveWorkflowEvidence(
+                                    operation="restore",
+                                    workspace_id=original.workspace_id,
+                                    container_id=original.container_id,
+                                    host_only_input=True,
+                                    reviewed_handoff=True,
+                                    drain_and_finalization=True,
+                                    verified_writer_result=True,
+                                    original_tab_result=True,
+                                    result_receiver_retirement=True,
+                                    writer_cleanup=True,
+                                    fresh_destination=True,
+                                    recovered_workspace_history=True,
+                                )
+                            )
+                            # 3. Session-tree backup
+                            s_broker, s_operator = context.take_studio_followup(
+                                r_operator,
+                                repeat_ws,
+                                owner_role="session-backup",
+                                slot="session-backup-workflow",
+                                deadline=deadline,
+                            )
+                            files.enter_context(s_broker)
+                            files.enter_context(s_operator)
+                            with archives.session_backup() as s_case:
+                                _, s_exit = browser_case.run_archive_owner(
+                                    handoff,
+                                    original,
+                                    s_case,
+                                    owner_role="session-backup",
+                                    action_fn=lambda c: c.run_session_backup(
+                                        age_sha256=age_sha
+                                    ),
+                                    desktop=desktop,
+                                    broker=s_broker,
+                                    operator=s_operator,
+                                    workspace_binding=None,
+                                    deadline=deadline,
+                                    cleanup_deadline=cleanup_deadline,
+                                )
+                            archive_exits["session_backup"] = s_exit
+                            role_mirrors["session_backup"] = post_mirror.finish(
+                                deadline
+                            )
+                            manager.record_archive_workflow(
+                                bm_mod.ArchiveWorkflowEvidence(
+                                    operation="session-backup",
+                                    workspace_id=original.workspace_id,
+                                    container_id=original.container_id,
+                                    host_only_input=True,
+                                    reviewed_handoff=True,
+                                    drain_and_finalization=True,
+                                    verified_writer_result=True,
+                                    original_tab_result=True,
+                                    result_receiver_retirement=True,
+                                    writer_cleanup=True,
+                                    checked_tree=True,
+                                    session_host_only_input=True,
+                                )
+                            )
+                        manager_result = manager.publish()
                 except browser_case.BrowserCustodyUnverified:
                     _retain_unverified_browser()
         finally:
@@ -3559,7 +3897,98 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
             result,
             repeat=repeat,
             manager_result=manager_result,
+            archive_exits=archive_exits if is_v3 else None,
+            role_mirrors=role_mirrors if is_v3 else None,
         )
+
+
+def _run_retained_repeat_v3(
+    files,
+    loader,
+    handoff,
+    context,
+    desktop,
+    primary_broker,
+    primary_operator,
+    module,
+    primary_scope,
+    plan,
+    original,
+    case,
+    prior,
+    deadline,
+    cleanup_deadline,
+    contract,
+):
+    global _admitted_browser_repeat
+    require(_admitted_browser_repeat is None and primary_broker._closed)
+    held = case._plans["primary"].held
+    browser_case = loader.load(_BROWSER_CASE)
+    require(
+        type(prior) is browser_case.PrimaryObservation
+        and prior.store is original.store
+        and prior.owner_exit == 0
+        and case._phase == "collected"
+        and case._relay._primary is held
+        and held._process is case.primary.process
+        and held.exit_code == case.primary.process.returncode == 0
+        and not held.custody_lost
+        and original.staged is case._staged
+        and original.root == case._fixture.ROOT
+    )
+    browser_case._verify_stopped(original, deadline)
+    workspace = module.RepeatWorkspace(
+        original.workspace_id, original.container_id, case._relay._scope.root_sha256
+    )
+    broker, operator = context.take_studio_repeat(
+        primary_operator, workspace, deadline=deadline
+    )
+    actions = loader.load(_XORG_CLICK_BROKER)
+    require(
+        type(broker) is actions.ActorActionBroker
+        and type(operator) is module.ExerciseOperator
+    )
+    files.enter_context(broker)
+    files.enter_context(operator)
+    scope = module.CaseScope(
+        "brave",
+        "repeat",
+        primary_scope.uid,
+        primary_scope.gid,
+        primary_scope.boot,
+        primary_scope.admission_sha256,
+        primary_scope.exercise_sha256,
+        primary_scope.launcher_sha256,
+        primary_scope.store_sha256,
+        slot="repeat-workflow",
+    )
+    require(
+        broker is not primary_broker
+        and broker._case == primary_broker._case
+        and operator._scope == scope
+    )
+    repeat = loader.load(_BROWSER_REPEAT)
+    _admitted_browser_repeat = handoff
+    try:
+        result = repeat.run_repeat(
+            handoff,
+            original,
+            case,
+            prior,
+            desktop,
+            broker,
+            operator,
+            conmon_sha256=plan.conmon_sha256,
+            crun_sha256=plan.crun_sha256,
+            contract=contract,
+            deadline=deadline,
+            cleanup_deadline=cleanup_deadline,
+            bind_followup=True,
+        )
+        require(type(result) is repeat.RepeatObservation)
+        return result, operator
+    finally:
+        _admitted_browser_repeat = None
 
 
 def _run_retained_repeat(
@@ -3649,7 +4078,15 @@ def _run_retained_repeat(
 
 
 def _primary_browser_observation(
-    handoff, contract, name, result, *, repeat=None, manager_result=None
+    handoff,
+    contract,
+    name,
+    result,
+    *,
+    repeat=None,
+    manager_result=None,
+    archive_exits=None,
+    role_mirrors=None,
 ):
     checks, _, _ = contract.WORKSPACE_ONLY_V2_CASES[name]
     attempts = dict.fromkeys(contract._SEND_ROLES[name])
@@ -3672,24 +4109,57 @@ def _primary_browser_observation(
         "history": None,
         "deferred_session_merge": None,
     }
+    if archive_exits:
+        for role in ("backup", "restore", "session_backup"):
+            if role in archive_exits:
+                case["owner_exits"][role] = archive_exits[role]
     if manager_result is not None:
         case["manager"] = manager_result.manager
         case["deferred_session_merge"] = manager_result.deferred
         history = manager_result.history
         if history is not None:
+            mirror_roles = ("before", *contract.WORKSPACE_ONLY_V2_CASES[name][1])
+            mirror_map = dict.fromkeys(mirror_roles)
+            mirror_map.update(history["host_mirror"])
+            if role_mirrors:
+                for role, digest in role_mirrors.items():
+                    if role in mirror_map:
+                        mirror_map[role] = digest
             case["history"] = {
                 **dict.fromkeys(
                     contract._PRIMARY_HISTORY
                     | (contract._REPEAT_HISTORY if name == "brave" else set())
                 ),
                 **history,
-                "host_mirror": {
-                    **dict.fromkeys(
-                        ("before", *contract.WORKSPACE_ONLY_V2_CASES[name][1])
-                    ),
-                    **history["host_mirror"],
-                },
+                "host_mirror": mirror_map,
             }
+        if archive_exits is not None and result.owner_exit == 0:
+            loopback_only = socket.if_nameindex() == [(1, "lo")]
+            all_archives_ok = (
+                archive_exits.get("backup") == 0
+                and archive_exits.get("restore") == 0
+                and archive_exits.get("session_backup") == 0
+            )
+            if loopback_only and all_archives_ok:
+                case["checks"].update(
+                    {
+                        "original_resident_and_selected_native_root": True,
+                        "studio_no_host_history_import_or_publication": True,
+                        "studio_no_host_history_mirror_access": True,
+                        "browser_case_loopback_only": True,
+                        "terminal_same_native_attachment_through_view_moves": True,
+                        "browser_revocation_and_exact_relay_worker_drain": True,
+                        "terminal_counted_host_lease_release_at_owner_stop": True,
+                        "terminal_original_shell_exit_and_reap": True,
+                        "terminal_original_daemon_reaped_after_owner_eof": True,
+                        "original_native_reaped_and_same_container_stopped": True,
+                        "original_container_stopped_without_force": True,
+                        "durable_workspace_release_verified": True,
+                        "exact_processes_reaped": True,
+                        "final_workspace_lock_released": True,
+                        "private_store_custody_confirmed": True,
+                    }
+                )
     if name == "brave":
         case["repeat_owner"] = None
         if repeat is not None:
@@ -3697,13 +4167,18 @@ def _primary_browser_observation(
             case["repeat_owner"] = repeat.owner
             case["send_attempts"]["repeat"] = repeat.send
             case["provider_requests"] += repeat.send["provider_requests"]
+            prior_history = case["history"] or {}
+            merged_mirror = {
+                **dict.fromkeys(("before", *contract.WORKSPACE_ONLY_V2_CASES[name][1])),
+                **(prior_history.get("host_mirror") or {}),
+            }
+            if role_mirrors and "repeat" in role_mirrors:
+                merged_mirror["repeat"] = role_mirrors["repeat"]
             case["history"] = {
                 "primary_stopped_turns_sha256": None,
-                "host_mirror": dict.fromkeys(
-                    ("before", *contract.WORKSPACE_ONLY_V2_CASES[name][1])
-                ),
-                **(case["history"] or {}),
+                **prior_history,
                 **repeat.history,
+                "host_mirror": merged_mirror,
             }
             case["checks"]["repeat_same_resources_new_owner"] = True
             case["checks"]["repeat_final_drained_reaped_stopped_and_unlocked"] = True

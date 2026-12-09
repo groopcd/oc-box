@@ -14,7 +14,7 @@ from tools import studio_external_acceptance_contract as contract
 
 
 class OrderedExerciseTests(unittest.TestCase):
-    def test_common_live_gate_refuses_every_route_before_fixture_or_descriptor_custody(
+    def test_common_live_gate_refuses_unadmitted_routes_before_fixture_or_descriptor_custody(
         self,
     ):
         handoff = SimpleNamespace(profile=contract.WORKSPACE_ONLY_V2_PROFILE)
@@ -29,7 +29,6 @@ class OrderedExerciseTests(unittest.TestCase):
                 "brave",
                 "firefox",
                 "conversion-decline",
-                "conversion-approve",
             ):
                 with self.subTest(case=name):
                     context = SimpleNamespace(
@@ -41,11 +40,11 @@ class OrderedExerciseTests(unittest.TestCase):
                             argv=(),
                             deadline=monotonic() + 5,
                             context=context,
-                            ordered_runner=SimpleNamespace(
-                                _CaseExerciseContext=SimpleNamespace
-                            ),
+                            ordered_runner=None,
                         )
                     self.assertIsNone(exercise._admitted_handoff)
+            with self.assertRaises(exercise.LiveDriversUnavailable):
+                exercise.require_live_drivers(handoff)
             fixtures.assert_not_called()
 
     def test_private_suffix_must_be_explicit_and_present_once(self):

@@ -1,6 +1,7 @@
 """Fixed archive evidence on the authenticated, write-half-closed OSFA socket."""
 
 from contextlib import contextmanager
+import hashlib
 import os
 import socket
 import struct
@@ -15,6 +16,7 @@ _OPERATIONS = {
     "workspace-backup": b"",
     "workspace-restore": b"T",
     "session-backup": b"S",
+    "earlier-grant": b"E",
 }
 _MAX_SECONDS = 600
 
@@ -248,3 +250,67 @@ def observe_console(handoff, wire, browser, *, operation, workspace, root):
                     wire.shutdown(socket.SHUT_WR)
             raise
     raise ArchiveForegroundUnverified()  # The installed console exits through SystemExit.
+
+
+@contextmanager
+def observe_earlier(handoff, wire, browser, *, grant_fd, container_id, workspace, root):
+    """Capture one genuinely retired EarlierGrant and publish its ODM1 packet."""
+    from oc_box import oc_box as box, web_studio_installed as installed
+
+    from . import deferred_merge_grant as merge_grant
+    from . import foreground_controls
+
+    path, data = box.find_workspace(workspace_id=workspace)
+    _require(
+        path == box.state_root() / "workspaces" / workspace / "workspace.json"
+        and data["id"] == workspace
+        and data["ready"] is True
+        and data["opencode_version"] == "2.4.1"
+    )
+    deadline = monotonic() + _MAX_SECONDS
+    scope = foreground_controls.release_scope(
+        handoff.args.expect_commit,
+        handoff.receipt_sha,
+        workspace,
+        root,
+        hashlib.sha256(container_id.encode("ascii")).hexdigest(),
+    )
+    prefix = _PREFIX[browser] + b"E"
+    earlier = None
+
+    def publish_ready(until):
+        _require(
+            os.getppid() == handoff.parent and not os.get_inheritable(wire.fileno())
+        )
+        wire.settimeout(min(1, _remaining(until)))
+        packet = prefix + b"R"
+        _require(wire.send(packet) == len(packet))
+
+    def capture(run, *, deadline):
+        nonlocal earlier
+        with run.state._reads._lock:
+            if not run.state._reads._approval_reported:
+                return False
+        earlier = merge_grant.EarlierGrant(run, deadline=deadline)
+        publish_ready(deadline)
+        return True
+
+    with socket.socket(fileno=grant_fd) as grant_sock:
+        channel = merge_grant.EarlierGrantChannel(
+            grant_sock, scope, parent=handoff.parent, deadline=deadline
+        )
+        with installed._observe_installed_workspace(
+            handoff.args.oc_box, path, root, deadline=deadline, service=capture
+        ) as observation:
+            try:
+                yield
+            except SystemExit as status:
+                if (
+                    type(status.code) is int
+                    and status.code == 0
+                    and earlier is not None
+                ):
+                    channel.publish(earlier, observation)
+                    wire.shutdown(socket.SHUT_WR)
+                raise
+    raise ArchiveForegroundUnverified()

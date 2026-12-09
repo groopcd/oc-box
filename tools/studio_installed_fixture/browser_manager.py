@@ -364,6 +364,7 @@ class PrimaryManager:
                 operator_coordination.ManagerPrimaryPlan,
                 operator_coordination.StoragePrimaryPlan,
                 operator_coordination.ManagerPrimaryPlanV2,
+                operator_coordination.ManagerPrimaryPlanV3,
             )
             and self._panel_schedule is None
         )
