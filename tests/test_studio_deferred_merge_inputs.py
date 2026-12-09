@@ -34,6 +34,10 @@ from test_web_studio_guest_restore_delta import (
 
 
 def deadline():
+    return monotonic() + 8
+
+
+def ipc_deadline():
     return monotonic() + 30
 
 
@@ -580,7 +584,7 @@ class CrossProcessDeferredMergeTests(unittest.TestCase):
                 "with socket.socket(fileno=int(sys.argv[1])) as sock:\n"
                 " sock.send(bytes.fromhex(sys.argv[2])); sock.shutdown(socket.SHUT_WR)\n"
             )
-        relay = grant.GrantRelay(scope, deadline=deadline())
+        relay = grant.GrantRelay(scope, deadline=ipc_deadline())
         with relay.primary_fd() as fd:
             earlier = grant.send.HeldSendChild(
                 subprocess.Popen(
@@ -622,7 +626,7 @@ class CrossProcessDeferredMergeTests(unittest.TestCase):
             grant_relay.collect_earlier(earlier)
             self.assertEqual(earlier.exit_code, 0)
         finally:
-            earlier.reap(deadline=deadline())
+            earlier.reap(deadline=ipc_deadline())
 
         cfg = {
             "commit": commit,
@@ -644,7 +648,7 @@ class CrossProcessDeferredMergeTests(unittest.TestCase):
             "manager_url": f"http://manager.{'a' * 32}.localhost:8080/studio",
             "native_origin": f"http://native.{'a' * 32}.localhost:8081",
         }
-        until = deadline()
+        until = ipc_deadline()
         with (
             ExitStack() as stack,
             grant_relay,
@@ -705,7 +709,7 @@ class CrossProcessDeferredMergeTests(unittest.TestCase):
                 if terminal:
                     # Consume OST1 frame before releasing child to send OSR3.
                     raw = grant.relay._read(
-                        plan._result, held._pid, held._live, deadline()
+                        plan._result, held._pid, held._live, ipc_deadline()
                     )
                     ctx = terminal_id._context(
                         scope,
@@ -723,7 +727,7 @@ class CrossProcessDeferredMergeTests(unittest.TestCase):
                     child.stdin.flush()
                 child.stdin.close()
                 if mode == "unissued-receipt":
-                    self.assertEqual(held.reap(deadline=deadline()), 0)
+                    self.assertEqual(held.reap(deadline=ipc_deadline()), 0)
                     return None
                 if mode == "valid":
                     collected = plan._collect_result()
@@ -735,7 +739,7 @@ class CrossProcessDeferredMergeTests(unittest.TestCase):
                     # Re-enrolling on an already collected plan must refuse.
                     with self.assertRaises(merge.DeferredMergeUnverified):
                         inputs._enroll_cross_process(
-                            plan, object(), deadline=deadline()
+                            plan, object(), deadline=ipc_deadline()
                         )
                     return (
                         receipt,
@@ -756,7 +760,7 @@ class CrossProcessDeferredMergeTests(unittest.TestCase):
                 if held.exit_code is None:
                     if child.poll() is None and mode == "missing-grant":
                         child.kill()
-                    held.reap(deadline=deadline())
+                    held.reap(deadline=ipc_deadline())
                 if child.returncode is None:
                     child.kill()
                     child.wait(timeout=3)
