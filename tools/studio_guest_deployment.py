@@ -52,6 +52,9 @@ _BROWSER_FLAGS = {
     "--expect-studio-browser-plan-sha256",
     "--studio-xorg-object",
 }
+_APPROVAL_FLAGS = {
+    "--studio-conversion-approval-fd",
+}
 _STAGE_SECONDS = 65 * 60
 _COPY_SECONDS = 10 * 60
 _GUEST_STAGE = "--internal-ordered-stage-fd"
@@ -460,7 +463,11 @@ def _preflight_manifest(contract, archive, deadline):
 def _runner_argv(options, work, *, guest=False):
     words = []
     for key, value in options.items():
-        if key in _BROWSER_FLAGS or (key in _GUEST_FLAGS and not guest):
+        if (
+            key in _BROWSER_FLAGS
+            or key in _APPROVAL_FLAGS
+            or (key in _GUEST_FLAGS and not guest)
+        ):
             continue
         words.append(key)
         if value is not True:
@@ -1420,7 +1427,7 @@ def supervise(runner, argv, args, *, approval_review=None):
                 _require(len({plan.launcher_sha256 for plan in plans}) == len(_ORDER))
                 _require(len({plan.admission_sha256 for plan in plans}) == len(_ORDER))
                 phase = "live-ordered-case-workers"
-                if approval_review is None:
+                if type(approval_review) is not runner.ConversionApprovalInput:
                     phase = "guest-conversion-approval-deployment"
                     raise ValueError("conversion-approval-deployment-unavailable")
                 deployment = runner.GuestCaseBatch(
