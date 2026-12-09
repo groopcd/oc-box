@@ -737,16 +737,16 @@ def _check_24_state(connection, *, profile=SNAPSHOT_24):
     # leader lease, write workspace/kv rows, or contact a provider.
     if (
         connection.execute(
-            "SELECT 1 FROM kv WHERE key = 'video-leader' OR "
-            "(key >= 'video:' AND key < 'video;') LIMIT 1"
+            "SELECT 1 FROM kv WHERE key COLLATE BINARY = 'video-leader' OR "
+            "(key COLLATE BINARY >= 'video:' AND key COLLATE BINARY < 'video;') LIMIT 1"
         ).fetchone()
         is not None
     ):
         raise Refusal("video-state")
     if (
         connection.execute(
-            "SELECT 1 FROM kv WHERE key >= 'workspace.idle:' "
-            "AND key < 'workspace.idle;' LIMIT 1"
+            "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'workspace.idle:' "
+            "AND key COLLATE BINARY < 'workspace.idle;' LIMIT 1"
         ).fetchone()
         is not None
     ):

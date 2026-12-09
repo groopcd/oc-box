@@ -4968,7 +4968,12 @@ _HISTORY_PHASES = frozenset(
         "verified checkpoint write",
     )
 )
-_HISTORY_SOURCE_INSPECT_FIRST = ("project-state", "migration-state", "push-state")
+_HISTORY_SOURCE_INSPECT_FIRST = (
+    "project-state",
+    "migration-state",
+    "push-state",
+    "workspace-state",
+)
 
 
 def _report_history_result(report, *, recovered, error):

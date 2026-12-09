@@ -1720,6 +1720,14 @@ class Database24Tests(unittest.TestCase):
                     startup_projects=(str(self.project),),
                 )
 
+    def test_24_quiet_source_guard_preserves_workspace_state_refusal_category(self):
+        self.create()
+        self.update("INSERT INTO kv VALUES ('workspace.idle:ws_1','1',1,1)")
+        with self.assertRaises(bridge.HistorySourceError) as caught:
+            bridge.history_source_database(self.guards, self.database, version="2.4.1")
+        self.assertEqual(caught.exception.category, "workspace-state")
+        self.assertIn("workspace-state", oc_box._HISTORY_SOURCE_INSPECT_FIRST)
+
     def test_r24_default_guard_never_treats_durable_work_as_quiet(self):
         cases = (
             (

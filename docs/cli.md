@@ -1195,9 +1195,9 @@ timeout or a duration limit for the entire synchronization. This grace remains
 unchanged. The two paths differ:
 
 * Automatic owner exit waits up to 30 seconds before live export. An eligible
-  timeout, or a qualifying live-sync failure on stable 2.3.x or 2.4.x, can then use
-  one guarded post-stop reader attempt. Checked exports, host imports and native
-  verification take additional time.
+  timeout, or a qualifying live-sync failure on stable 2.3.x, 2.4.x or 2.5.x,
+  can then use one guarded post-stop reader attempt. Checked exports, host
+  imports and native verification take additional time.
 * Explicit `oc-box sync` has no original owner's live-readiness wait. It uses
   the same checked archival implementation, with ordinary manual-sync
   preparation and cleanup.
@@ -1231,13 +1231,19 @@ post-stop persisted-history snapshot** automatically:
   untested future native behavior. Incompatible schemas and recovery forms refuse.
 * Stable native **2.4.x** selects the same shell/subagent recovery, with additional
   checks before native history processing on either store. It requires the
-  audited empty `automation` layout and refuses paired-machine or durable video
-  state, even if the native job list is empty. It also refuses an unverifiable
-  blob store or any blob close enough to expiry that the native startup sweep
-  could remove it during recovery. Video, image, Code Mode and unknown job
-  kinds remain unsupported for this path. The profile is not a per-patch
-  allowlist, but a later patch must still pass every live, storage and archive
-  check; unknown minor series do not inherit the 2.4 contract.
+  audited empty `automation` layout and refuses paired-machine, durable video
+  or idle workspace suspension state, even if the native job list is empty. It
+  also refuses an unverifiable blob store or any blob close enough to expiry
+  that the native startup sweep could remove it during recovery. Video, image,
+  Code Mode and unknown job kinds remain unsupported for this path. The profile
+  is not a per-patch allowlist, but a later patch must still pass every live,
+  storage and archive check; unknown minor series do not inherit the 2.4
+  contract.
+* Stable native **2.5.x** selects the same shell/subagent recovery and 2.4.x
+  store guards, and additionally verifies the 2.5 `session_inbox` schema
+  (including valid integer `wake_on_restart` flags) without resuming or
+  clearing queued rows on unregistered `serve --stdio`. Unknown minor series do
+  not inherit the 2.5 contract.
 
 Other native integrations retain their independently documented version limits.
 
@@ -1357,12 +1363,15 @@ defaults, triggers, indexes or foreign keys. They cannot detect every
 schema-preserving behavioral change.
 Source and destination helpers use isolated configuration, execution denials and
 disabled scheduling/warming. On stable 2.4.x they also disable machines and
-background FTS indexing. Flags alone are insufficient: native
-automation rewake and the video/blob startup paths can still act on stored data.
-Other failures retain the normal pending-history/manual-sync behavior.
+background FTS indexing; on stable 2.5.x they additionally disable full Code
+Mode sweeps, home memory and artifacts. Flags alone are insufficient: native
+automation rewake and the video/workspace-idle/blob startup paths can still act
+on stored data. Other failures retain the normal pending-history/manual-sync
+behavior.
 The workspace lock does not coordinate independent OpenCode processes on the
-host. The 2.4 profile refuses a host service registration (even a stale marker)
-or an indeterminate registration check before each standalone archive operation.
+host. The 2.4 and 2.5 profiles refuse a host service registration (even a stale
+marker) or an indeterminate registration check before each standalone archive
+operation.
 It does not read the registration, join or stop a host service. Keep other
 OpenCode processes stopped during recovery; the bounded metadata checks cannot
 exclude an unmanaged process, another state root, or a later concurrent launch.

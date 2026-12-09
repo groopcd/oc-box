@@ -2487,7 +2487,7 @@ class RemoteHelperTests(unittest.TestCase):
             reader._check_database(database, version="2.5.3")
 
             # Corrupt wake_on_restart values fail closed with inbox-schema.
-            for bad_value in (2, -1, "yes"):
+            for bad_value in (2, -1, 0.5, "yes", b"\x00"):
                 with self.subTest(wake_on_restart=bad_value):
                     with contextlib.closing(sqlite3.connect(database)) as connection:
                         connection.execute(

@@ -928,6 +928,7 @@ HISTORY_SOURCE_ERRORS = frozenset(
         "execution-present",
         "execution-schema",
         "video-state",
+        "workspace-state",
         "push-state",
         "project-state",
         "migration-state",
