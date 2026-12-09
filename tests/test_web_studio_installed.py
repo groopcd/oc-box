@@ -173,6 +173,150 @@ class InstalledStudioTests(unittest.TestCase):
                 self.assertEqual(prepare.call_count, 1)
             closed.assert_called_once()
 
+    def test_measured_passive_boot_binds_crun_trace_to_the_held_init(self):
+        workspace = "a" * 32
+        container = "b" * 64
+        stop = "c" * 64
+        revision = "2026-12-09T00:00:10Z"
+        path = Path("/synthetic/workspace.json")
+        store = (
+            (Path("/graph"), 1, 1),
+            (Path("/run/user/1000/containers"), 1, 2),
+            (Path("/volumes"), 1, 3),
+        )
+        volume = "/volumes/oc-box-home-" + workspace + "/_data"
+        data = {
+            "id": workspace,
+            "container": "oc-box-" + workspace,
+            "ready": True,
+            "opencode_version": "2.4.1",
+            "project": "/project",
+            "home_volume": "oc-box-home-" + workspace,
+        }
+        box = SimpleNamespace(
+            find_workspace=Mock(return_value=(path, data)),
+            run=Mock(side_effect=AssertionError("ordinary start must not run")),
+        )
+        owner = SimpleNamespace(box=box, path=path, data=data, _guest_stop_token=stop)
+        scope = owner._retained_studio = object.__new__(studio.retained._RetainedStudio)
+        environment = {"PATH": "/usr/bin"}
+        command = (f"/proc/{os.getpid()}/fd/99", "--remote=false")
+        prefix = studio._EnginePin(tuple(sorted(environment.items())), lambda: command)
+        helper = studio.passive.CatatonitInit((), "d" * 64)
+        reservation = object.__new__(studio.fence._StartupReservation)
+        reservation.check = Mock()
+        mounts = ("/project", "/project", volume, "/home")
+        before = {
+            "Id": container,
+            "Name": data["container"],
+            "Mounts": [object(), object()],
+            "State": {
+                "StartedAt": "2026-12-09T00:00:00Z",
+                "FinishedAt": "2026-12-09T00:00:05Z",
+            },
+            "HostConfig": {"Init": True, "Privileged": False, "NetworkMode": "none"},
+        }
+        init = object.__new__(studio.passive._Init)
+        init._approved_init = helper
+        init._pid = 4321
+        observed = studio.oci_load.ObservedCrunSeccompInstall(
+            container_id=container,
+            boot_id=b"e" * 16,
+            task_pid=4321,
+            task_start_ticks=98765,
+            crun_sha256=studio.oci_load._NATIVE_DIGESTS[1],
+            kernel_image_sha256=studio.oci_load._KERNEL_IMAGE_SHA256,
+            filter_sha256="f" * 64,
+            successful=studio.oci_load.CrunSeccompCall(1, 4, 0),
+        )
+        measured = studio.oci_load.MeasuredCrunRuntime(
+            container_id=container,
+            boot_id=b"e" * 16,
+            init_pid=4321,
+            init_start_ticks=98765,
+            bundle="/run/bundle",
+            cgroup="/libpod.scope",
+            profile_sha256="1" * 64,
+            installed_filter=observed,
+            native_digests=studio.oci_load._NATIVE_DIGESTS,
+            active_lsms=("capability",),
+            privileged=False,
+            runtime_overrides=(),
+        )
+        with ExitStack() as patches:
+            for module, methods in (
+                (studio.workspace_service, {"_original_lifecycle_context": True}),
+                (
+                    studio.migration,
+                    {
+                        "in_progress": False,
+                        "_stopped": True,
+                        "engine_environment": environment,
+                    },
+                ),
+                (studio.guest, {"guarded_resident_record": None}),
+                (
+                    studio.engine,
+                    {
+                        "_inspect_one": before,
+                        "_prepared_home": object(),
+                        "_running_instance": (container, revision, mounts),
+                    },
+                ),
+                (studio.workspace_podman, {"_pin": object()}),
+                (studio.fence, {"reserve_start": reservation}),
+                (
+                    studio.workspace_control,
+                    {
+                        "admission": nullcontext(),
+                        "mark_uncertain_if_current": True,
+                        "finish_transition": None,
+                    },
+                ),
+                (studio, {"_engine_store": store, "passive_workspace_mounts": mounts}),
+                (
+                    studio.crun_trace,
+                    {"trace_passive_start": measured, "_start_ticks": 98765},
+                ),
+            ):
+                for name, value in methods.items():
+                    patches.enter_context(
+                        patch.object(module, name, return_value=value)
+                    )
+            patches.enter_context(
+                patch.object(studio.workspace_service, "LIFECYCLE_LOCK", Mock())
+            )
+            studio.workspace_service.LIFECYCLE_LOCK.get.return_value = (path, object())
+            patches.enter_context(patch.object(studio._PreparedHomeBinding, "check"))
+            patches.enter_context(patch.object(init, "current"))
+            patches.enter_context(
+                patch.object(studio.passive, "hold_running_init", return_value=init)
+            )
+            with ExitStack() as resources:
+                generation = scope._passive_generation = studio.start_passive(
+                    box,
+                    path,
+                    data,
+                    stop_token=stop,
+                    prefix=prefix,
+                    environment=environment,
+                    approved_init=helper,
+                    resources=resources,
+                    deadline=monotonic() + 5,
+                    measure_oci=True,
+                )
+                self.assertIs(generation.measured_oci, measured)
+                studio.verify_passive_generation(
+                    owner, generation, helper, deadline=monotonic() + 5
+                )
+                with patch.object(
+                    studio.crun_trace, "_start_ticks", return_value=11111
+                ):
+                    with self.assertRaises(studio.retained.ScopeError):
+                        studio.verify_passive_generation(
+                            owner, generation, helper, deadline=monotonic() + 5
+                        )
+
     def test_observation_scope_requires_the_installed_script_root_and_same_pty(self):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary)
@@ -835,12 +979,15 @@ class WorkspaceLaunchTests(unittest.TestCase):
         approved_init,
         deadline,
         native_send_review=None,
+        measure_oci=False,
     ):
         self.assertIs(scope, self.scope)
         self.assertIs(environment, self.env)
         self.assertIs(approved_init, self.approved)
         self.assertEqual(self.pins, {"engine", "init"})
         self.assertEqual(prefix(), self.command)
+        self.assertIs(type(measure_oci), bool)
+        self.measured_oci_requested = measure_oci
         self.handoff = studio.PassiveGeneration(
             self.path,
             self.data["id"],

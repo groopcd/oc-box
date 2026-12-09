@@ -36,6 +36,8 @@ if __package__:
     from . import web_studio_guest_native_host as native
     from . import web_studio_guest_owner as guest
     from . import web_studio_guest_passive_stop as passive
+    from . import web_studio_guest_crun_trace as crun_trace
+    from . import web_studio_guest_terminal_oci_load as oci_load
     from .web_studio_guest_prepared_carrier import (
         CheckedHistory,
         WorkspaceHistoryReceipt,
@@ -67,6 +69,8 @@ else:
     import web_studio_guest_native_host as native
     import web_studio_guest_owner as guest
     import web_studio_guest_passive_stop as passive
+    import web_studio_guest_crun_trace as crun_trace
+    import web_studio_guest_terminal_oci_load as oci_load
     from web_studio_guest_prepared_carrier import (
         CheckedHistory,
         WorkspaceHistoryReceipt,
@@ -356,6 +360,7 @@ class PassiveGeneration:
     home: _PreparedHomeBinding | None = None
     native_send_review: NativeSendReview | None = None
     held_init: passive._Init | None = None
+    measured_oci: oci_load.MeasuredCrunRuntime | None = None
 
 
 def _require(ok):
@@ -588,6 +593,11 @@ def _run_workspace(
                         if native_send_review is not None
                         else {}
                     ),
+                    **(
+                        {"measure_oci": True}
+                        if mode is browser.Mode.REVIEWED_WORKSPACE_2_4_1
+                        else {}
+                    ),
                 )
                 _require(generation.native_send_review is native_send_review)
             finally:
@@ -680,6 +690,14 @@ def verify_passive_generation(owner, generation, approved_init, *, deadline):
             generation.native_send_review is None
             or type(generation.native_send_review) is NativeSendReview
         )
+        and (
+            generation.measured_oci is None
+            or (
+                type(generation.measured_oci) is oci_load.MeasuredCrunRuntime
+                and generation.measured_oci.container_id == generation.container_id
+                and generation.measured_oci.init_pid == generation.held_init._pid
+            )
+        )
     )
     env = dict(generation.environment)
     prefix = generation.prefix()
@@ -711,8 +729,24 @@ def verify_passive_generation(owner, generation, approved_init, *, deadline):
         )
     )
     generation.held_init.current()
+    if generation.measured_oci is not None:
+        _require(
+            crun_trace._start_ticks(generation.held_init._pid)
+            == generation.measured_oci.init_start_ticks
+        )
     _require(generation.prefix() == prefix)
     generation.reservation.check(deadline=deadline)
+
+
+def _crun_runtime_root(env, bound_store, uid):
+    xdg = env.get("XDG_RUNTIME_DIR")
+    if type(xdg) is str and xdg:
+        base = Path(xdg)
+        _require(base.is_absolute() and base.resolve(strict=True) == base)
+        info = base.lstat()
+        _require(info.st_uid == uid and (info.st_mode & 0o777) == 0o700)
+        return base / "crun"
+    return bound_store[1][0].parent / "crun"
 
 
 def start_passive(
@@ -727,6 +761,7 @@ def start_passive(
     resources,
     deadline,
     native_send_review=None,
+    measure_oci=False,
 ):
     """Start only a positively stopped original, under the retained foreground.
 
@@ -750,6 +785,7 @@ def start_passive(
         and tuple(sorted(dict(environment).items())) == prefix.environment
         and type(approved_init) is passive.CatatonitInit
         and type(resources) is ExitStack
+        and type(measure_oci) is bool
         and (native_send_review is None or type(native_send_review) is NativeSendReview)
         and isinstance(stop_token, str)
         and re.fullmatch(r"[a-f0-9]{64}", stop_token) is not None
@@ -769,11 +805,11 @@ def start_passive(
         and re.fullmatch(rf"/proc/{os.getpid()}/fd/[1-9][0-9]*", exact_prefix[0])
     )
 
-    def store():
-        return _engine_store(box, exact_prefix, env, deadline)
+    def store(until=deadline):
+        return _engine_store(box, exact_prefix, env, until)
 
-    def original():
-        fence._remaining(deadline)
+    def original(until=deadline):
+        fence._remaining(until)
         _require(
             workspace_service.LIFECYCLE_LOCK.get() is held
             and workspace_service._original_lifecycle_context()
@@ -819,13 +855,13 @@ def start_passive(
     home_source = mount_signature[2]
     _require(home_source == str(bound_store[2][0] / data["home_volume"] / "_data"))
 
-    def observe_home(*, stopped):
+    def observe_home(*, stopped, until=deadline):
         return engine._prepared_home(
             box,
             data,
             home_source,
             env=env,
-            deadline=deadline,
+            deadline=until,
             engine=exact_prefix,
             stopped=stopped,
         )
@@ -868,23 +904,37 @@ def start_passive(
         verify_stopped(deadline)
         _require(workspace_control.mark_uncertain_if_current(path, stop_token) is True)
         _require(prefix() == exact_prefix)
-        started = box.run(
-            [*exact_prefix, "start", target],
-            cwd="/",
-            env=env,
-            capture=True,
-            private=True,
-            stdin=subprocess.DEVNULL,
-            timeout=fence._remaining(deadline),
-        )
-        _require(started.returncode == 0)
+        measured_oci = None
+        if measure_oci:
+            crun_root = _crun_runtime_root(env, bound_store, uid)
+            measured_oci = crun_trace.trace_passive_start(
+                box,
+                exact_prefix=exact_prefix,
+                env=env,
+                container_id=target,
+                crun_root=crun_root,
+                deadline=monotonic() + min(30.0, crun_trace._MAX_SECONDS),
+            )
+            post_deadline = monotonic() + fence._MAX_SECONDS
+        else:
+            started = box.run(
+                [*exact_prefix, "start", target],
+                cwd="/",
+                env=env,
+                capture=True,
+                private=True,
+                stdin=subprocess.DEVNULL,
+                timeout=fence._remaining(deadline),
+            )
+            _require(started.returncode == 0)
+            post_deadline = deadline
         container, started_at, mounts = engine._running_instance(
             box,
             data,
             target,
             env=env,
             require_passive=True,
-            deadline=deadline,
+            deadline=post_deadline,
             prepared_mounts=True,
             engine=exact_prefix,
         )
@@ -904,19 +954,25 @@ def start_passive(
             expected_mounts=mounts,
             prefix=exact_prefix,
             env=env,
-            deadline=deadline,
+            deadline=post_deadline,
             approved_init=approved_init,
         )
-        home.check(observe_home(stopped=False))
+        if measured_oci is not None:
+            _require(
+                measured_oci.container_id == target
+                and measured_oci.init_pid == init._pid
+                and measured_oci.init_start_ticks == crun_trace._start_ticks(init._pid)
+            )
+        home.check(observe_home(stopped=False, until=post_deadline))
         init.current()
-        original()
+        original(post_deadline)
         _require(
-            store() == bound_store
+            store(post_deadline) == bound_store
             and guest.guarded_resident_record(box, path, data) == runtime
         )
         # A concurrent stop token is preserved, not repaired or adopted.
         workspace_control.finish_transition(path)
-        reservation.check(deadline=deadline)
+        reservation.check(deadline=post_deadline)
     return PassiveGeneration(
         path,
         ident,
@@ -932,6 +988,7 @@ def start_passive(
         home,
         native_send_review,
         held_init=init,
+        measured_oci=measured_oci,
     )
 
 

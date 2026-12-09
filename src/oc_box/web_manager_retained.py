@@ -232,7 +232,14 @@ class _RetainedStudio:
         return self.in_foreground(start)
 
     def boot_passive(
-        self, *, prefix, environment, approved_init, deadline, native_send_review=None
+        self,
+        *,
+        prefix,
+        environment,
+        approved_init,
+        deadline,
+        native_send_review=None,
+        measure_oci=False,
     ):
         """Retain the exact pre-spawn engine and generation handoff, once."""
         if __package__:
@@ -255,6 +262,7 @@ class _RetainedStudio:
                 resources=self._installed_resources,
                 deadline=deadline,
                 native_send_review=native_send_review,
+                measure_oci=measure_oci,
             )
             return self._passive_generation
 

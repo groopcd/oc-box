@@ -178,6 +178,7 @@ _WEB_RUNTIME_FILES = (
     "web_studio_guest_terminal_loan.py",
     "web_studio_guest_terminal_oci.py",
     "web_studio_guest_terminal_oci_load.py",
+    "web_studio_guest_crun_trace.py",
     "web_studio_guest_terminal_peer.py",
     "web_studio_guest_terminal_sibling.py",
     "studio_terminal_first_exec.py",
