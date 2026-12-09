@@ -8,6 +8,7 @@ actionable warning whenever a native contract check fails.
 
 import base64
 import hashlib
+from html.parser import HTMLParser
 import mmap
 import re
 import struct
@@ -42,8 +43,31 @@ _CANONICAL_ASSET = re.compile(
     rb"[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:js|css|ico|png|woff2?|ttf)"
     rb"|site\.webmanifest)$"
 )
-_INLINE_SCRIPT = re.compile(rb"<script(?:\s[^>]*)?>(.*?)</script>", re.I | re.S)
-_SCRIPT_SRC_ATTR = re.compile(rb"\bsrc\s*=", re.I)
+
+
+class _InlineScriptCollector(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self._capture = False
+        self._chunks = []
+        self.scripts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "script":
+            has_src = any(name.lower() == "src" for name, _ in attrs)
+            self._capture = not has_src
+            self._chunks = []
+
+    def handle_data(self, data):
+        if self._capture:
+            self._chunks.append(data)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "script" and self._capture:
+            self.scripts.append("".join(self._chunks).encode("utf-8"))
+            self._capture = False
+            self._chunks = []
+
 
 # Exact safe directive bounds for stock OpenCode Web UI CSP.
 _ALLOWED_DIRECTIVES = {
@@ -238,15 +262,19 @@ def validate_stock_csp(csp, *, allow_inline_script_hash=False, entry_body=None):
         return False
     if entry_body is not None:
         # Every inline <script> without a src attribute must match the CSP hash.
-        inline_hashes = []
-        for match in _INLINE_SCRIPT.finditer(entry_body):
-            open_tag = match.group(0).split(b">", 1)[0]
-            if _SCRIPT_SRC_ATTR.search(open_tag):
-                continue
-            digest = base64.b64encode(hashlib.sha256(match.group(1)).digest()).decode(
-                "ascii"
-            )
-            inline_hashes.append(digest)
+        try:
+            text = entry_body.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        collector = _InlineScriptCollector()
+        collector.feed(text)
+        collector.close()
+        if collector._capture:
+            return False
+        inline_hashes = [
+            base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")
+            for body in collector.scripts
+        ]
         if inline_hashes and set(inline_hashes) != set(hashes):
             return False
     return True
