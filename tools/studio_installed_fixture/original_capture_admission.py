@@ -67,6 +67,7 @@ _CAST = "org.gnome.Mutter.ScreenCast"
 _DISPLAY_CONFIG = "org.gnome.Mutter.DisplayConfig"
 _SD = "org.freedesktop.systemd1"
 _PW_UNIT = "/org/freedesktop/systemd1/unit/pipewire_2eservice"
+_DBUS_UNIT = "/org/freedesktop/systemd1/unit/dbus_2eservice"
 
 
 def _require(ok):
@@ -554,6 +555,38 @@ class _Profile:
         session_peer, listener = (
             endpoint.credentials(deadline) for endpoint in (bus, self.pipewire)
         )
+        if session_peer == (systemd, uid, gid):
+            for interface, prop, expected in (
+                (_SD + ".Unit", "ActiveState", b's "active"'),
+                (
+                    _SD + ".Unit",
+                    "FragmentPath",
+                    b's "/usr/lib/systemd/user/dbus.service"',
+                ),
+                (_SD + ".Unit", "DropInPaths", b"as 0"),
+                (_SD + ".Service", "ExecMainStatus", b"i 0"),
+            ):
+                _require(
+                    bus.read(
+                        "get-property",
+                        manager,
+                        _DBUS_UNIT,
+                        interface,
+                        prop,
+                        deadline=deadline,
+                    )
+                    == expected
+                )
+            dbus_pid = bus.read(
+                "get-property",
+                manager,
+                _DBUS_UNIT,
+                _SD + ".Service",
+                "MainPID",
+                deadline=deadline,
+            )
+            _require(re.fullmatch(rb"u [1-9][0-9]{0,9}", dbus_pid) is not None)
+            session_peer = (int(dbus_pid[2:]), uid, gid)
         _require(
             listener == (systemd, uid, gid)
             and session_peer[1:] == (uid, gid)

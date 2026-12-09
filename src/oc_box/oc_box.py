@@ -8023,7 +8023,7 @@ def _main_command(args, argv):
 
 
 def _workspace_command(args, argv, routing, *, owning_start_option):
-    supervised = runtime_safeguard.studio_supervised()
+    supervised = runtime_safeguard.studio_supervised() is True
     selection = None
     reset_selection = None
     backend_checked = False
@@ -8586,7 +8586,7 @@ def _locked_workspace_command(
                 "engine_env": studio_engine,
             }
             guard = True
-    if runtime_safeguard.studio_supervised() and not studio_options:
+    if runtime_safeguard.studio_supervised() is True and not studio_options:
         raise BoxError("Studio conversion supervision requires an accepted review.")
     credentials_open = False
 

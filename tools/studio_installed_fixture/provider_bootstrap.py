@@ -289,8 +289,8 @@ def verify_native_tcp_peer(native_pid, peer_port, listen_port):
     local_hex = f"{loopback:08X}:{peer_port:04X}".encode("ascii")
     rem_hex = f"{loopback:08X}:{listen_port:04X}".encode("ascii")
     with open(f"/proc/{native_pid}/net/tcp", "rb") as stream:
-        raw = stream.read(65537)
-    _require(len(raw) <= 65536, _UNVERIFIED)
+        raw = stream.read(1024 * 1024 + 1)
+    _require(len(raw) <= 1024 * 1024, _UNVERIFIED)
     inode = None
     for line in raw.splitlines()[1:]:
         cols = line.split()
