@@ -85,14 +85,22 @@ class TerminalIssuerTests(unittest.TestCase):
         )
         seal = b"\x55" * 16
         raw = issuer._serialize_measured(
-            measured, approved, cwd="/work/project", home="/work/home", seal=seal
+            measured,
+            approved,
+            cwd="/work/project",
+            home="/work/home",
+            seal=seal,
+            crun_root="/run/user/1000/crun",
         )
-        out_m, out_a, cwd, home, out_seal = issuer._deserialize_handoff(raw)
+        out_m, out_a, cwd, home, out_seal, crun_root = issuer._deserialize_handoff(raw)
         self.assertEqual(out_m, measured)
         self.assertEqual(
             (out_a.identity, out_a.digest), (approved.identity, approved.digest)
         )
-        self.assertEqual((cwd, home, out_seal), ("/work/project", "/work/home", seal))
+        self.assertEqual(
+            (cwd, home, out_seal, crun_root),
+            ("/work/project", "/work/home", seal, "/run/user/1000/crun"),
+        )
         tampered = raw.replace(b'"apparmor"', b'"selinux"')
         with self.assertRaises(oci.TerminalOCIError):
             issuer._deserialize_handoff(tampered)

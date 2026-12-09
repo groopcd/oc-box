@@ -152,7 +152,7 @@ class RuntimeEvidenceTests(unittest.TestCase):
             ("cgroup", "relative"),
             ("active_lsms", ()),
             ("active_lsms", ("capability", "capability")),
-            ("active_lsms", ("capability", "landlock")),
+            ("active_lsms", ("capability", "smack")),
             ("active_lsms", ("capability", "selinux")),
         ):
             with self.subTest(field=name, value=value), self.assertRaises(_ERROR):

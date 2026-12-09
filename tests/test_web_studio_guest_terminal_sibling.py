@@ -84,3 +84,40 @@ class TerminalSiblingTests(unittest.TestCase):
                 self.assertIsNone(unrelated.poll())
             finally:
                 unrelated.stdin.close()
+
+    def test_already_reaped_daemon_completes_without_duplicate_wait(self):
+        module = sibling.terminal
+        scope = object.__new__(sibling._LocalSibling)
+        scope._daemon_reap = None
+        original = object.__new__(module._Process)
+        retirement = object.__new__(module.GuestNativeRetirement)
+        original.pid = 2
+        retirement._pid, retirement._code = original.pid, 0
+        with (
+            subprocess.Popen(("/bin/true",)) as daemon,
+            ExitStack() as resources,
+        ):
+            pinned = module._Process(resources, daemon.pid)
+            pinned._stamp = (original.pid, *pinned._stamp[1:])
+            daemon.wait(timeout=5)
+            retirement._input_closed = True
+            with (
+                patch.object(module.GuestNativeRetirement, "input_closed", True),
+                patch.object(module.GuestNativeRetirement, "exit_code", 0),
+                patch.object(sibling._LocalSibling, "current", return_value=scope),
+                patch.object(
+                    sibling._LocalSibling, "census", return_value=scope
+                ) as census,
+                patch.object(module._Process, "reaped") as reaped,
+                patch.object(
+                    os, "waitid", side_effect=AssertionError("waitid after reap")
+                ),
+            ):
+                scope.reap_adopted_daemon(
+                    pinned, original, retirement, deadline=monotonic() + 4
+                )
+                scope.reap_adopted_daemon(
+                    pinned, original, retirement, deadline=monotonic() + 4
+                )
+            self.assertEqual(census.call_count, 2)
+            self.assertEqual(reaped.call_count, 4)

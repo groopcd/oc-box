@@ -117,6 +117,11 @@ class _LocalSibling:
             daemon.reaped()
             self.census(deadline=deadline)
             return
+        if daemon.gone():
+            daemon.reaped()
+            self.census(deadline=deadline)
+            self._daemon_reap = daemon, native, monitor
+            return
         while True:
             self.current(deadline=deadline)
             old = os.waitid(

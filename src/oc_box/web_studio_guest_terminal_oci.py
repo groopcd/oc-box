@@ -36,7 +36,20 @@ _RETURN = 0x06  # Both the BPF_RET class and the BPF_RET | BPF_K opcode.
 _ERRNO_ENOSYS, _ALLOW = 0x00050026, 0x7FFF0000
 _STOCK_RETURNS = frozenset((0, 0x00050001, 0x00050016, _ERRNO_ENOSYS, _ALLOW))
 _CAP_FIELDS = (b"CapInh", b"CapPrm", b"CapEff", b"CapBnd", b"CapAmb")
-_SUPPORTED_LSMS = frozenset(("capability", "lockdown", "yama", "apparmor"))
+_SUPPORTED_LSMS = frozenset(
+    (
+        "capability",
+        "lockdown",
+        "yama",
+        "apparmor",
+        "landlock",
+        "tomoyo",
+        "bpf",
+        "ipe",
+        "ima",
+        "evm",
+    )
+)
 _KERNEL_READ = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
 _PR_GET_DUMPABLE = 3
 _PR_GET_SPECULATION_CTRL = 52
@@ -318,8 +331,12 @@ def _lsm_task(task, names):
         # The reviewed AppArmor getprocattr hook returns EINVAL *from read*
         # when the exec label is unset. Opening the exact proc leaf must still
         # succeed; missing files and other read errors are refusals.
+        # Debian's stock /etc/apparmor.d/crun uses flags=(unconfined), so
+        # container tasks inherit "crun (unconfined)" while host tasks are
+        # "unconfined"; any enforced/complaining profile still refuses.
         _require(
-            _kernel_attr(task, b"attr/apparmor/current", 128) == b"unconfined\n"
+            _kernel_attr(task, b"attr/apparmor/current", 128)
+            in (b"unconfined\n", b"crun (unconfined)\n")
             and _kernel_attr(task, b"attr/apparmor/exec", 128, read_errno=errno.EINVAL)
             is None
         )

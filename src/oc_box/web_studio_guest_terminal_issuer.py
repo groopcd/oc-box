@@ -134,7 +134,7 @@ _SCM_PIDFD = getattr(socket, "SCM_PIDFD", 4)
 _CRED = struct.Struct("=iII")
 _FD_STRUCT = struct.Struct("=i")
 _HANDOFF_LIMIT = 16384
-_HANDOFF_FDS = 8
+_HANDOFF_FDS = 3
 _DEV_NODES = ("null", "zero", "full", "random", "urandom", "tty")
 _SHARED_CONTAINER_PATHS = (
     "usr/bin/bash",
@@ -491,8 +491,49 @@ def _remount_sibling_proc(lib, proc_flags, proc_subtrees, other_masks):
             )
             held.callback(os.close, clone_fd)
             clones.append((path, clone_fd))
+        # Create the fresh PID-1 procfs mount WHILE the inherited /proc is still
+        # visible so Linux's mnt_already_visible() check passes in userns.
+        mount_attrs = 0
+        if proc_flags & _MS_RDONLY:
+            mount_attrs |= _MOUNT_ATTR_RDONLY
+        if proc_flags & _MS_NOSUID:
+            mount_attrs |= _MOUNT_ATTR_NOSUID
+        if proc_flags & _MS_NODEV:
+            mount_attrs |= _MOUNT_ATTR_NODEV
+        if proc_flags & _MS_NOEXEC:
+            mount_attrs |= _MOUNT_ATTR_NOEXEC
+        ctx = _syscall(lib, _SYS_FSOPEN, b"proc", _FS_CLOEXEC)
+        try:
+            _syscall(
+                lib, _SYS_FSCONFIG, ctx, _FSCONFIG_SET_STRING, b"source", b"proc", 0
+            )
+            _syscall(lib, _SYS_FSCONFIG, ctx, _FSCONFIG_CMD_CREATE, None, None, 0)
+            fresh_proc = _syscall(lib, _SYS_FSMOUNT, ctx, _FS_CLOEXEC, mount_attrs)
+            held.callback(os.close, fresh_proc)
+        finally:
+            os.close(ctx)
+        # Match original /proc relatime flag (fsmount omits MNT_RELATIME unless
+        # explicitly selected via mount_setattr with attr_clr=MOUNT_ATTR__ATIME).
+        atime = (ctypes.c_uint64 * 4)(0, 0x70, 0, 0)
+        _syscall(
+            lib,
+            _SYS_MOUNT_SETATTR,
+            fresh_proc,
+            b"",
+            _AT_EMPTY_PATH,
+            ctypes.byref(atime),
+            ctypes.sizeof(atime),
+        )
         _primitive(lib.umount2, b"/proc", _MNT_DETACH)
-        _primitive(lib.mount, b"proc", b"/proc", b"proc", proc_flags, None)
+        _syscall(
+            lib,
+            _SYS_MOVE_MOUNT,
+            fresh_proc,
+            b"",
+            -100,
+            b"/proc",
+            _MOVE_MOUNT_F_EMPTY_PATH,
+        )
         for path in proc_subtrees:
             _primitive(lib.mount, path, path, None, _MS_BIND, None)
             target_fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -638,6 +679,7 @@ def _run_placed_supervisor(
     )
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
+    supervisor.entry.READY_PROTOCOL = prepared_wire.READY
     for fd in (0, 1):
         os.set_inheritable(fd, False)
     auth = prepared.GuestAuthority(
@@ -657,7 +699,10 @@ def _run_placed_supervisor(
         "placed_scope_intent_mismatch",
     )
     owner.native = native_fd
-    owner.errors = errors_fd
+    native_errors = os.memfd_create("oc-box-prepared-errors", os.MFD_CLOEXEC)
+    owner._pins.callback(os.close, native_errors)
+    os.fchmod(native_errors, 0o600)
+    owner.errors = native_errors
     profile = local._profile
     _require(
         profile._paths == (scope.cwd, scope.home)
@@ -717,7 +762,7 @@ def _run_placed_supervisor(
                 pass_fds=(native_fd,),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=errors_fd,
+                stderr=native_errors,
                 bufsize=0,
                 env=env,
                 start_new_session=True,
@@ -749,7 +794,9 @@ def _run_placed_supervisor(
     return owner.finish_terminal_owner(server)
 
 
-def _relay_pipes(host_in, host_out, child_in, child_out, parked, *, deadline=None):
+def _relay_pipes(
+    host_in, host_out, child_in, child_out, parked, *, close_child_in=None
+):
     """Forward exact authority pipe bytes between host and sibling until reap."""
     for fd in (host_in, host_out, child_in, child_out):
         os.set_blocking(fd, False)
@@ -759,11 +806,14 @@ def _relay_pipes(host_in, host_out, child_in, child_out, parked, *, deadline=Non
     child_out_eof = False
     child_in_closed = False
 
-    def close_child_in():
+    def _close_child_in():
         nonlocal child_in_closed
         if not child_in_closed:
             child_in_closed = True
-            os.close(child_in)
+            if close_child_in is not None:
+                close_child_in()
+            else:
+                os.close(child_in)
 
     try:
         while not (child_out_eof and not to_host):
@@ -787,7 +837,7 @@ def _relay_pipes(host_in, host_out, child_in, child_out, parked, *, deadline=Non
                 if data == b"":
                     host_in_eof = True
                     if not to_child:
-                        close_child_in()
+                        _close_child_in()
                 elif data:
                     to_child.extend(data)
 
@@ -800,13 +850,13 @@ def _relay_pipes(host_in, host_out, child_in, child_out, parked, *, deadline=Non
                     sent = os.write(child_in, to_child)
                 except BrokenPipeError:
                     to_child.clear()
-                    close_child_in()
+                    _close_child_in()
                 except BlockingIOError:
                     sent = 0
                 else:
                     del to_child[:sent]
                     if host_in_eof and not to_child:
-                        close_child_in()
+                        _close_child_in()
 
             if events.get(child_out, 0) & (select.POLLIN | select.POLLHUP):
                 try:
@@ -835,7 +885,7 @@ def _relay_pipes(host_in, host_out, child_in, child_out, parked, *, deadline=Non
                 sleep(0.02)
         return parked.reap_after_eof(deadline=monotonic() + 5)
     finally:
-        close_child_in()
+        _close_child_in()
 
 
 def _send_packet(sock, payload, fds=()):
@@ -887,7 +937,7 @@ def _recv_packet(sock, *, max_bytes, expected_fds, deadline):
         return body, tuple(fds), creds[0], pidfds[0]
 
 
-def _serialize_measured(measured, approved_init, *, cwd, home, seal):
+def _serialize_measured(measured, approved_init, *, cwd, home, seal, crun_root=""):
     obs = measured.installed_filter
     return json.dumps(
         {
@@ -923,6 +973,7 @@ def _serialize_measured(measured, approved_init, *, cwd, home, seal):
             "cwd": cwd,
             "home": home,
             "seal": seal.hex(),
+            "crun_root": str(crun_root),
         },
         separators=(",", ":"),
         ensure_ascii=True,
@@ -964,7 +1015,14 @@ def _deserialize_handoff(raw):
     approved = passive.CatatonitInit(
         tuple(doc["approved_init"]["identity"]), doc["approved_init"]["digest"]
     )
-    return measured, approved, doc["cwd"], doc["home"], bytes.fromhex(doc["seal"])
+    return (
+        measured,
+        approved,
+        doc["cwd"],
+        doc["home"],
+        bytes.fromhex(doc["seal"]),
+        doc.get("crun_root", ""),
+    )
 
 
 def _child(argv):
@@ -999,14 +1057,22 @@ def _child(argv):
             init_pidfd,
             host_pidfd,
             sibling_loan_fd,
-            crun_root_fd,
-            proc_fd,
-            sysfs_fd,
-            securityfs_fd,
-            cgroup_root_fd,
         ) = fds
-        measured, approved_init, cwd, home, _seal = _deserialize_handoff(body)
-
+        measured, approved_init, cwd, home, _seal, crun_root_path = (
+            _deserialize_handoff(body)
+        )
+        # Open kernel filesystem roots and crun_root in the issuer's own mount
+        # namespace so mount-ID comparisons against /proc/thread-self/mountinfo match.
+        proc_fd = authority._open(issuer_stack, "/proc", oci_load._PATH_DIR)
+        sysfs_fd = authority._open(issuer_stack, "/sys", oci_load._PATH_DIR)
+        securityfs_fd = authority._open(
+            issuer_stack, "/sys/kernel/security", oci_load._PATH_DIR
+        )
+        cgroup_root_fd = authority._open(
+            issuer_stack, "/sys/fs/cgroup", oci_load._PATH_DIR
+        )
+        _require(oci_load._path(crun_root_path), "invalid_crun_root")
+        crun_root_fd = authority._open(issuer_stack, crun_root_path, oci_load._PATH_DIR)
         engine = issuer_stack.enter_context(
             authority.pin_mapped_engine_placement(
                 measured.init_pid,
@@ -1037,9 +1103,14 @@ def _child(argv):
             )
         )
 
-        # Warm stdlib codecs before chrooting the child into the container root.
+        # Warm stdlib codecs before chrooting the child into the container root
+        # (host Python 3.13 cannot lazily import stdlib modules from the Bookworm root).
         import encodings.ascii  # noqa: F401
+        import encodings.idna  # noqa: F401
+        import encodings.iso8859_1  # noqa: F401
+        import encodings.latin_1  # noqa: F401
         import encodings.utf_8  # noqa: F401
+        import stringprep  # noqa: F401
 
         proc_flags, proc_subtrees, other_masks = _proc_mount_flags(
             engine._original_mounts
@@ -1048,21 +1119,31 @@ def _child(argv):
         out_r, out_w = os.pipe2(os.O_CLOEXEC)
         gate_r, gate_w = os.pipe2(os.O_CLOEXEC)
         park_r, park_w = os.pipe2(os.O_CLOEXEC)
+        park_ack_r, park_ack_w = os.pipe2(os.O_CLOEXEC)
         stderr_memfd = os.memfd_create("oc-box-placed-errors", os.MFD_CLOEXEC)
         os.fchmod(stderr_memfd, 0o600)
-        for fd in (in_w, out_r, gate_w, park_r, stderr_memfd):
+        in_w_open = [True]
+
+        def close_in_w():
+            if in_w_open[0]:
+                in_w_open[0] = False
+                os.close(in_w)
+
+        issuer_stack.callback(close_in_w)
+        for fd in (out_r, gate_w, park_r, park_ack_w, stderr_memfd):
             issuer_stack.callback(os.close, fd)
 
-        # Enter cloned container MNT + fresh NET + fresh PID-for-children,
-        # fork direct child into exact original cgroup, then restore issuer ns.
+        # Temporarily enter the original container's MNT namespace (owned by
+        # engine._user) so clone3 atomically clones it into the direct child
+        # alongside fresh NET and PID namespaces and the exact cgroup,
+        # leaving the parent issuer's NET and PID namespaces untouched.
         _primitive(lib.setns, engine._namespaces["mnt"], _CLONE_NEWNS)
-        _primitive(lib.unshare, _CLONE_NEWNS | _CLONE_NEWNET | _CLONE_NEWPID)
-        _primitive(lib.mount, None, b"/", None, _MS_REC | _MS_PRIVATE, None)
-        _bring_up_loopback()
         os.chdir("/")
 
         clone_args = _CloneArgs()
-        clone_args.flags = _CLONE_INTO_CGROUP
+        clone_args.flags = (
+            _CLONE_INTO_CGROUP | _CLONE_NEWNS | _CLONE_NEWNET | _CLONE_NEWPID
+        )
         clone_args.exit_signal = signal.SIGCHLD
         clone_args.cgroup = engine._cgroup
         child_pid = _syscall(
@@ -1074,19 +1155,26 @@ def _child(argv):
                 os.close(out_r)
                 os.close(gate_w)
                 os.close(park_r)
+                os.close(park_ack_w)
                 ctl.close()
                 os.dup2(in_r, 0)
                 os.dup2(out_w, 1)
                 os.dup2(stderr_memfd, 2)
                 os.close(in_r)
                 os.close(out_w)
+                _primitive(lib.mount, None, b"/", None, _MS_REC | _MS_PRIVATE, None)
+                _bring_up_loopback()
                 _primitive(lib.chroot, b".")
                 os.chdir("/")
                 _remount_sibling_proc(lib, proc_flags, proc_subtrees, other_masks)
                 _require(os.getpid() == 1, "sibling_not_pid1")
                 os.write(park_w, b"P")
                 os.close(park_w)
-                os.kill(os.getpid(), signal.SIGSTOP)
+                # PID 1 ignores self-sent SIGSTOP; block until parent issuer
+                # stops us with SIGSTOP from the ancestor PID namespace and
+                # then wakes us with SIGCONT + 'R'.
+                _require(os.read(park_ack_r, 1) == b"R", "park_resume_failed")
+                os.close(park_ack_r)
 
                 # Resumed by issuer after readonly original mounts + select_child.
                 with ExitStack() as child_stack:
@@ -1146,20 +1234,19 @@ def _child(argv):
             except BaseException:
                 os._exit(125)
 
-        # Parent issuer: immediately restore issuer's MNT, NET, and PID-for-children.
+        # Parent issuer: immediately restore issuer's MNT namespace.
         os.close(in_r)
         os.close(out_w)
         os.close(gate_r)
         os.close(park_w)
-        _primitive(lib.setns, engine._mnt, _CLONE_NEWNS)
-        _primitive(lib.setns, engine._net, _CLONE_NEWNET)
-        _primitive(lib.setns, engine._pid, _CLONE_NEWPID)
-        os.chdir("/")
-        child_pidfd = os.pidfd_open(child_pid)
-        issuer_stack.callback(os.close, child_pidfd)
-
+        os.close(park_ack_r)
+        child_pidfd = None
         child_reaped = False
         try:
+            _primitive(lib.setns, engine._mnt, _CLONE_NEWNS)
+            os.chdir("/")
+            child_pidfd = os.pidfd_open(child_pid)
+            issuer_stack.callback(os.close, child_pidfd)
             _require(
                 bool(
                     select.select([park_r], [], [], max(0.1, deadline - monotonic()))[0]
@@ -1167,6 +1254,7 @@ def _child(argv):
                 and os.read(park_r, 1) == b"P",
                 "sibling_failed_to_park",
             )
+            signal.pidfd_send_signal(child_pidfd, signal.SIGSTOP)
             os.waitid(os.P_PIDFD, child_pidfd, os.WSTOPPED | os.WNOWAIT)
             _check_exclusive_original_cgroup(engine, extra_pids=(child_pid,))
             placement = issuer_stack.enter_context(
@@ -1174,20 +1262,37 @@ def _child(argv):
                     engine, child_pid, child_pidfd, cwd, home, deadline=deadline
                 )
             )
+            in_w_stream = issuer_stack.enter_context(
+                os.fdopen(in_w, "wb", buffering=0, closefd=False)
+            )
+            out_r_stream = issuer_stack.enter_context(
+                os.fdopen(out_r, "rb", buffering=0, closefd=False)
+            )
             parked = issuer_stack.enter_context(
                 terminal_carrier.pin_parked_supervisor(
-                    placement, policy, in_w, out_r, stderr_memfd, deadline=deadline
+                    placement,
+                    policy,
+                    in_w_stream,
+                    out_r_stream,
+                    stderr_memfd,
+                    deadline=deadline,
                 )
             )
             ro_mounts = issuer_stack.enter_context(
                 authority.pin_original_readonly_mounts(placement, deadline=deadline)
             )
-            for orig_fd in ro_mounts._originals:
-                _mount_setattr_ro(lib, orig_fd)
+            _primitive(lib.setns, engine._namespaces["mnt"], _CLONE_NEWNS)
+            try:
+                for orig_fd in ro_mounts._originals:
+                    _mount_setattr_ro(lib, orig_fd)
+            finally:
+                _primitive(lib.setns, engine._mnt, _CLONE_NEWNS)
+                os.chdir("/")
             ro_mounts.check(deadline=deadline)
             oci_scope.select_child(
                 child_pidfd, parked._identity.start_ticks, deadline=deadline
             )
+            _require(os.write(park_ack_w, b"R") == 1, "park_ack_write_failed")
             signal.pidfd_send_signal(child_pidfd, signal.SIGCONT)
             oci_scope.confirm_installation(deadline=deadline)
             # Final recheck: original mounts remain ro and no competing peer entered.
@@ -1208,13 +1313,16 @@ def _child(argv):
             )
             ctl.close()
             _require(os.write(gate_w, b"G") == 1, "exec_gate_write_failed")
-            code = _relay_pipes(0, 1, in_w, out_r, parked)
+            code = _relay_pipes(0, 1, in_w, out_r, parked, close_child_in=close_in_w)
             child_reaped = True
             return 0 if code == 0 else (code if type(code) is int and code > 0 else 1)
         finally:
             if not child_reaped:
                 try:
-                    signal.pidfd_send_signal(child_pidfd, signal.SIGKILL)
+                    if child_pidfd is not None:
+                        signal.pidfd_send_signal(child_pidfd, signal.SIGKILL)
+                    else:
+                        os.kill(child_pid, signal.SIGKILL)
                 except OSError:
                     pass
                 try:
@@ -1280,22 +1388,6 @@ def start_protected_issuer(
         handoff_fds.callback(os.close, init_pidfd)
         host_pidfd = os.pidfd_open(os.getpid())
         handoff_fds.callback(os.close, host_pidfd)
-        crun_root_fd = os.open(
-            str(crun_root), os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
-        )
-        handoff_fds.callback(os.close, crun_root_fd)
-        proc_fd = os.open("/proc", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-        handoff_fds.callback(os.close, proc_fd)
-        sysfs_fd = os.open("/sys", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-        handoff_fds.callback(os.close, sysfs_fd)
-        securityfs_fd = os.open(
-            "/sys/kernel/security", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
-        )
-        handoff_fds.callback(os.close, securityfs_fd)
-        cgroup_root_fd = os.open(
-            "/sys/fs/cgroup", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
-        )
-        handoff_fds.callback(os.close, cgroup_root_fd)
 
         nonce = secrets.token_bytes(32)
         sock_dir = handoff_fds.enter_context(
@@ -1359,6 +1451,7 @@ def start_protected_issuer(
                 cwd=scope.cwd,
                 home=scope.home,
                 seal=scope.seal,
+                crun_root=crun_root,
             )
             _send_packet(
                 peer,
@@ -1367,11 +1460,6 @@ def start_protected_issuer(
                     init_pidfd,
                     host_pidfd,
                     sibling_loan.fileno(),
-                    crun_root_fd,
-                    proc_fd,
-                    sysfs_fd,
-                    securityfs_fd,
-                    cgroup_root_fd,
                 ),
             )
             reply_raw, (sibling_pidfd,), reply_creds, reply_pidfd = _recv_packet(

@@ -216,6 +216,17 @@ class ParkedOCIReadbackTests(unittest.TestCase):
             oci._lsm_task(5, ("capability", "apparmor"))
             open_leaf.assert_called_with(5, b"attr/apparmor/exec", oci._KERNEL_READ)
             adopt.assert_called_with(6, "rb", buffering=0)
+            stream.read.side_effect = (
+                b"crun (unconfined)\n",
+                OSError(errno.EINVAL, "unset"),
+            )
+            oci._lsm_task(5, ("capability", "apparmor"))
+            stream.read.side_effect = (
+                b"crun (enforce)\n",
+                OSError(errno.EINVAL, "unset"),
+            )
+            with self.assertRaises(oci.TerminalOCIError):
+                oci._lsm_task(5, ("capability", "apparmor"))
             stream.read.side_effect = (b"unconfined\n", OSError(errno.EACCES, "denied"))
             with self.assertRaises(PermissionError):
                 oci._lsm_task(5, ("capability", "apparmor"))
