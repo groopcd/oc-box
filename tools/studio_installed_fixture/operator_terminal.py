@@ -13,12 +13,21 @@ from threading import current_thread, main_thread
 from time import monotonic
 
 from .operator_coordination import (
+    PRIMARY_CHAT_DRAFT,
+    PRIMARY_ORIGINAL_DRAFT,
+    REPEAT_CHAT_DRAFT,
+    REPEAT_ORIGINAL_DRAFT,
+    _BACKUP_ACTIONS,
+    _EARLIER_ACTIONS,
     _MANAGER_ACTIONS,
     _MANAGER_OPTIONAL,
     _PRIMARY_ACTIONS,
+    _PRIMARY_DRAFT_ACTIONS,
     _REPEAT_ACTIONS,
+    _RESTORE_ACTIONS,
+    _SESSION_BACKUP_ACTIONS,
+    _TERMINAL_ACTIONS,
 )
-from .operator_coordination import REPEAT_CHAT_DRAFT, REPEAT_ORIGINAL_DRAFT
 
 
 _CATEGORY = "studio-operator-terminal-unverified"
@@ -29,6 +38,14 @@ _LINK = re.compile(
 _PRIMARY_INSTRUCTIONS = {
     "blank": "In the newly launched stock browser, make its single existing tab show about:blank.",
     "show-panels": "Position the pointer on Show approved panels.",
+    "primary-chat-draft": f"Type only this unsent Chat draft: {PRIMARY_CHAT_DRAFT}",
+    "primary-open-draft": "Position the pointer on Original OpenCode.",
+    "primary-original-draft": f"Type only this unsent Original draft: {PRIMARY_ORIGINAL_DRAFT}",
+    "primary-chat-draft-check": "Position the pointer on Chat.",
+    "primary-chat-preserved": "Leave the previously entered Chat draft visible without editing it.",
+    "primary-original-draft-check": "Position the pointer on Original OpenCode.",
+    "primary-original-preserved": "Leave the previously entered Original draft visible without editing it.",
+    "primary-chat-for-send": "Position the pointer on Chat.",
     "chat-send": "Type the reviewed primary fixture line into Chat. Position the pointer on Send.",
     "chat-refresh-primary": "Position the pointer on Refresh transcript.",
     "chat-visible-primary": "Leave the primary fixture turn visible in Chat.",
@@ -50,6 +67,16 @@ _PRIMARY_INSTRUCTIONS = {
     "storage-refresh": "Position the pointer on Refresh storage. Leave Measure usage untouched.",
     "storage-measure": "Position the pointer on Measure usage after the inventory read.",
     "open-terminals": "Position the pointer on the approved Terminals panel control.",
+    "terminal-attach": "Position the pointer on Request terminal attachment.",
+    "terminal-dock-size-controls": "Position the pointer on the dock exact-size disclosure summary.",
+    "terminal-dock-resize": "Position the pointer on Resize local client.",
+    "terminal-popout": "Position the pointer on Open in new window.",
+    "terminal-redock": "Position the pointer on Return to dock and close window in the popup.",
+    "open-backups": "Position the pointer on the approved Backup/Restore panel control.",
+    "workspace-backup": "Position the pointer on Request: Back up workspace.",
+    "workspace-restore": "Position the pointer on Request: Restore workspace.",
+    "session-backup-select": "Position the pointer on Select for backup for the seeded tree.",
+    "session-backup-request": "Position the pointer on Request: Back up sessions.",
     "close-browser": "Close the exact fixture window from the stock browser UI.",
     "repeat-chat-draft": f"Type only this unsent Chat draft: {REPEAT_CHAT_DRAFT}",
     "repeat-open-draft": "Position the pointer on Original OpenCode.",
@@ -160,11 +187,19 @@ class _Terminal:
             (
                 browser == "brave"
                 and owner_role
-                in ("primary", "repeat", "backup", "restore", "session-backup")
+                in (
+                    "earlier",
+                    "primary",
+                    "repeat",
+                    "backup",
+                    "restore",
+                    "session-backup",
+                )
             )
             or (
                 browser == "firefox"
-                and owner_role in ("primary", "backup", "restore", "session-backup")
+                and owner_role
+                in ("earlier", "primary", "backup", "restore", "session-backup")
             )
         )
         key = browser, owner_role
@@ -221,9 +256,15 @@ class _Terminal:
             and (point is not None)
             == (
                 step in _PRIMARY_ACTIONS
+                or step in _PRIMARY_DRAFT_ACTIONS
                 or step in _REPEAT_ACTIONS
                 or step in _MANAGER_ACTIONS
                 or step in _MANAGER_OPTIONAL
+                or step in _TERMINAL_ACTIONS
+                or step in _EARLIER_ACTIONS
+                or step in _BACKUP_ACTIONS
+                or step in _RESTORE_ACTIONS
+                or step in _SESSION_BACKUP_ACTIONS
             )
         )
         if point is not None:

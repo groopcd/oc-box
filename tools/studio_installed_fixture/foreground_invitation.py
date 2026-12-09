@@ -302,12 +302,21 @@ def review_owner(
 
 
 def review_panels(
-    master, child, *, workspace, project, root, enable_workspace, deadline
+    master,
+    child,
+    *,
+    workspace,
+    project,
+    root,
+    enable_workspace,
+    deadline,
+    enable_settings=False,
 ):
     """Approve only the exact read and proposal scopes after manual enrollment."""
     scope = _review_scope(master, child, workspace, project, root, deadline)
     _require(
         type(enable_workspace) is bool
+        and type(enable_settings) is bool
         and getattr(child, "_studio_invitation_taken", False)
         and not getattr(child, "_studio_panels_spent", False)
     )
@@ -340,6 +349,17 @@ def review_panels(
         + b"Each proposed save still requires its own separate approval here.\r\n"
         + b"Type ENABLE SETTINGS and press Enter to allow proposals: "
     )
+    final_wait = (
+        (
+            b"Settings proposals enabled. Return here for each exact save review.\r\n",
+            b"Settings proposals enabled. Return here for each exact save review.\r\n\r\n"
+            b"Read approval recorded. Use Show approved panels in the original manager page.\r\n"
+            b"Press Enter or Ctrl-C to disconnect Studio.\r\n",
+            None,
+        )
+        if enable_settings
+        else (b"Settings was not enabled.\r\n", _PANELS_READY, None)
+    )
     _review_sequence(
         master,
         child,
@@ -350,12 +370,53 @@ def review_panels(
                 operations,
                 b"ENABLE WORKSPACE\n" if enable_workspace else b"\n",
             ),
-            (_SETTINGS_REVIEW, settings, b"\n"),
-            (b"Settings was not enabled.\r\n", _PANELS_READY, None),
+            (
+                _SETTINGS_REVIEW,
+                settings,
+                b"ENABLE SETTINGS\n" if enable_settings else b"\n",
+            ),
+            final_wait,
         ),
         deadline,
     )
     child._studio_panels_ready = True
+
+
+def review_settings_save(master, child, *, workspace, deadline):
+    """Approve one exact Studio Settings save review on the original PTY."""
+    _require(
+        type(master) is int
+        and master >= 3
+        and type(child) is HeldSendChild
+        and type(workspace) is str
+        and re.fullmatch(r"[a-f0-9]{32}", workspace)
+        and getattr(child, "_studio_panels_ready", False)
+        and not getattr(child, "_studio_settings_save_spent", False)
+        and type(deadline) in (float, int)
+        and 0 < deadline - monotonic() <= 600
+    )
+    child._studio_settings_save_spent = True
+    marker = f"Studio Settings save review for workspace {workspace}\r\n".encode(
+        "ascii"
+    )
+    tail = b"Type SAVE SETTINGS and press Enter to approve this exact save; Enter alone declines: "
+    try:
+        _read(
+            master,
+            child,
+            deadline=deadline,
+            match=lambda body: (
+                True
+                if (start := body.find(marker)) >= 0 and body[start:].endswith(tail)
+                else None
+            ),
+        )
+        slave = _binding(master, child)
+        answer = b"SAVE SETTINGS\n"
+        _require(os.write(master, answer) == len(answer))
+        _require(_binding(master, child) == slave and monotonic() < deadline)
+    except Exception:
+        raise InvitationRefused() from None
 
 
 def review_terminal_connection(

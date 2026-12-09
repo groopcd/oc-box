@@ -110,24 +110,42 @@ class ExerciseProcess:
     script: Path
 
 
+_BROKER_DOMAINS = {
+    "primary": b"oc-box/studio/xorg-action-broker/v1\0",
+    "repeat": b"oc-box/studio/xorg-repeat-action-broker/v1\0",
+    "earlier": b"oc-box/studio/xorg-earlier-action-broker/v1\0",
+    "backup": b"oc-box/studio/xorg-backup-action-broker/v1\0",
+    "restore": b"oc-box/studio/xorg-restore-action-broker/v1\0",
+    "session-backup": b"oc-box/studio/xorg-session-backup-action-broker/v1\0",
+}
+_NON_SEND_ROLES = {
+    "earlier": frozenset({"show-panels"}),
+    "backup": frozenset({"show-panels", "open-backups", "workspace-backup"}),
+    "restore": frozenset({"show-panels", "open-backups", "workspace-restore"}),
+    "session-backup": frozenset(
+        {
+            "show-panels",
+            "open-sessions",
+            "session-backup-select",
+            "session-backup-request",
+        }
+    ),
+}
+
+
 def _case_digest(inputs, case, boot, *, owner_role="primary"):
     _require(
         type(inputs) is BatchInputs
         and type(case) is CaseBinding
         and case.name in ("brave", "firefox")
         and type(owner_role) is str
-        and (
-            owner_role == "primary" or (owner_role == "repeat" and case.name == "brave")
-        )
+        and owner_role in _BROKER_DOMAINS
+        and (owner_role != "repeat" or case.name == "brave")
         and type(boot) is bytes
         and _BOOT.fullmatch(boot),
         _CATEGORY,
     )
-    domain = (
-        b"oc-box/studio/xorg-action-broker/v1\0"
-        if owner_role == "primary"
-        else b"oc-box/studio/xorg-repeat-action-broker/v1\0"
-    )
+    domain = _BROKER_DOMAINS[owner_role]
     return sha256(domain + _binding(inputs, case, boot)).digest()
 
 
@@ -507,6 +525,17 @@ class RootActionBroker(_Endpoint):
                         and not {"primary", "primary_original_open_code"}.intersection(
                             roles
                         ),
+                        _CATEGORY,
+                    )
+                elif owner_role in _NON_SEND_ROLES:
+                    roles = tuple(action.role for action in self._actions)
+                    _require(
+                        set(roles) <= _NON_SEND_ROLES[owner_role]
+                        and not {
+                            "primary",
+                            "primary_original_open_code",
+                            "repeat",
+                        }.intersection(roles),
                         _CATEGORY,
                     )
                 _same_case_account(case)

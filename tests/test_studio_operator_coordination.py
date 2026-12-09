@@ -847,6 +847,33 @@ class KernelChannel(unittest.TestCase):
                 self.terminal.invitation.assert_not_called()
                 self.reap(self.process)
 
+    def test_v3_primary_and_archive_plans_round_trip_without_breaking_v2(self):
+        points = tuple(
+            (30 + i * 2, 40 + i * 2)
+            for i in range(len(operator.ManagerPrimaryPlanV3._V3_POINTS))
+        )
+        v3 = operator.ManagerPrimaryPlanV3(
+            "a" * 64, "b" * 64, points, dock_size=(82, 25), fit_size=(92, 29)
+        )
+        unpacked = operator.ManagerPrimaryPlanV3._unpack(v3._pack())
+        self.assertEqual(unpacked.points, v3.points)
+        self.assertEqual(unpacked.dock_size, (82, 25))
+        self.assertEqual(unpacked.fit_size, (92, 29))
+        self.assertEqual(
+            unpacked.point("primary-open-draft"), unpacked.point("open-original")
+        )
+        self.assertEqual(
+            unpacked.point("primary-chat-for-send"), unpacked.point("return-chat")
+        )
+        self.assertEqual(unpacked.terminal_roles, operator._TERMINAL_ACTIONS)
+        for cls in operator._ARCHIVE_PLANS:
+            plan = cls(
+                "a" * 64,
+                "b" * 64,
+                tuple((10 + i, 20 + i) for i in range(len(cls._POINTS))),
+            )
+            self.assertEqual(cls._unpack(plan._pack()).points, plan.points)
+
 
 if __name__ == "__main__":
     unittest.main()

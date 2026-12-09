@@ -13,30 +13,94 @@ import stat
 from time import monotonic, monotonic_ns, sleep
 
 
+def _build_archive_plans(runner, operator, pins, entry):
+    runner.require(
+        type(entry) is dict
+        and entry.keys() == {"earlier", "backup", "restore", "session_backup"}
+    )
+    specs = (
+        ("earlier", operator.EarlierPlan),
+        ("backup", operator.BackupPlan),
+        ("restore", operator.RestorePlan),
+        ("session_backup", operator.SessionBackupPlan),
+    )
+    built = {}
+    for key, cls in specs:
+        points = entry[key]
+        runner.require(
+            type(points) is dict
+            and points.keys() == set(cls._POINTS)
+            and all(type(point) is list for point in points.values())
+        )
+        built[key] = cls(*pins, tuple(tuple(points[step]) for step in cls._POINTS))
+    return built
+
+
 def review(runner, modules, value, object_path):
     """Build the schedule from independently pinned inputs, never actor frames."""
     operator = modules.operator_coordination
+    fmt = value.get("format") if type(value) is dict else None
+    is_v3 = fmt == "oc-box-studio-primary-plan-v3"
+    expected_keys = (
+        {
+            "format",
+            "conmon_sha256",
+            "crun_sha256",
+            "brave_repeat",
+            "brave_archives",
+            "firefox_archives",
+            *runner._BROWSERS,
+        }
+        if is_v3
+        else {
+            "format",
+            "conmon_sha256",
+            "crun_sha256",
+            "brave_repeat",
+            *runner._BROWSERS,
+        }
+    )
     runner.require(
         type(value) is dict
-        and value.keys()
-        == {"format", "conmon_sha256", "crun_sha256", "brave_repeat", *runner._BROWSERS}
-        and value["format"]
-        in ("oc-box-studio-primary-plan-v1", "oc-box-studio-primary-plan-v2")
+        and value.keys() == expected_keys
+        and fmt
+        in (
+            "oc-box-studio-primary-plan-v1",
+            "oc-box-studio-primary-plan-v2",
+            "oc-box-studio-primary-plan-v3",
+        )
     )
+    pins = value["conmon_sha256"], value["crun_sha256"]
     plans = {}
     for name in (*runner._BROWSERS, "brave_repeat"):
         points = value[name]
-        runner.require(
-            type(points) is dict
-            and all(type(point) is list for point in points.values())
-        )
+        runner.require(type(points) is dict)
+        if is_v3 and name != "brave_repeat":
+            dock_size = tuple(points.get("dock_size", [82, 25]))
+            fit_size = tuple(points.get("fit_size", [90, 28]))
+            point_keys = set(operator.ManagerPrimaryPlanV3._V3_POINTS)
+            allowed_keys = point_keys | {"dock_size", "fit_size"}
+            runner.require(
+                point_keys <= points.keys() <= allowed_keys
+                and all(type(points[step]) is list for step in point_keys)
+            )
+            plans[name] = operator.ManagerPrimaryPlanV3(
+                *pins,
+                tuple(
+                    tuple(points[step])
+                    for step in operator.ManagerPrimaryPlanV3._V3_POINTS
+                ),
+                dock_size=dock_size,
+                fit_size=fit_size,
+            )
+            continue
+        runner.require(all(type(point) is list for point in points.values()))
         allowed = (
             (operator.RepeatPlan,)
             if name == "brave_repeat"
             else operator._FIXED_PRIMARY_PLANS
         )
         matched = tuple(plan for plan in allowed if points.keys() == set(plan._POINTS))
-        pins = value["conmon_sha256"], value["crun_sha256"]
         if matched:
             (plan,) = matched
             plans[name] = plan(
@@ -48,7 +112,7 @@ def review(runner, modules, value, object_path):
                 role for role in operator._MANAGER_OPTIONAL if role in points
             )
             runner.require(
-                value["format"] == "oc-box-studio-primary-plan-v2"
+                fmt == "oc-box-studio-primary-plan-v2"
                 and name != "brave_repeat"
                 and points.keys() == set((*base, *optional))
             )
@@ -56,6 +120,11 @@ def review(runner, modules, value, object_path):
                 *pins,
                 tuple(tuple(points[step]) for step in (*base, *optional)),
                 optional=optional,
+            )
+    if is_v3:
+        for name in runner._BROWSERS:
+            plans[name + "_archives"] = _build_archive_plans(
+                runner, operator, pins, value[name + "_archives"]
             )
     runner.system_elf(Path("/usr/bin/conmon"), value["conmon_sha256"])
     runner.system_elf(Path("/usr/bin/crun"), value["crun_sha256"])
@@ -240,10 +309,10 @@ class _RegisteredWorkspace:
         podman = Path("/usr/bin/podman")
         pin = runner.system_elf(podman, self.podman_sha256)
         account = runner.pwd.getpwuid(case.uid)
-        home = runner._STOCK_HOMES / "studio-brave"
+        home = runner._STOCK_HOMES / f"studio-{case.name}"
         runtime = f"/run/user/{case.uid}"
         runner.require(
-            case.name == "brave"
+            case.name in ("brave", "firefox")
             and account.pw_dir == str(home)
             and account.pw_name == home.name
             and account.pw_gid == case.gid
@@ -468,6 +537,7 @@ def primary(
     *,
     plan,
     repeat_plan=None,
+    archive_plans=None,
     contract=None,
     batch=None,
     object_bytes,
@@ -506,8 +576,17 @@ def primary(
         )
     )
 
+    _SLOT_NAMES = {
+        "earlier": "earlier-workflow",
+        "primary": "primary-pair",
+        "repeat": "repeat-workflow",
+        "backup": "backup-workflow",
+        "restore": "restore-workflow",
+        "session-backup": "session-backup-workflow",
+    }
+
     def launch(files, role, reviewed):
-        slot = "primary-pair" if role == "primary" else "repeat-workflow"
+        slot = _SLOT_NAMES[role]
         scope = operator.CaseScope(
             case.name,
             role,
@@ -590,7 +669,18 @@ def primary(
         return action_ready, finish
 
     with ExitStack() as files:
-        review, root, peer, actions = launch(files, "primary", plan)
+        if archive_plans is not None:
+            chain = [
+                ("primary", plan),
+                *([("repeat", repeat_plan)] if repeat_plan is not None else []),
+                ("backup", archive_plans["backup"]),
+                ("restore", archive_plans["restore"]),
+                ("session-backup", archive_plans["session_backup"]),
+            ]
+        else:
+            chain = [("primary", plan)]
+        initial_role, initial_plan = chain[0]
+        review, root, peer, actions = launch(files, initial_role, initial_plan)
         terminal = files.enter_context(
             modules.operator_terminal.open_operator_terminal()
         )
@@ -640,8 +730,8 @@ def primary(
             process = broker.ExerciseProcess(*actor, *parent, argv, script)
             root.attach(process)
             operator_peer = operator.ExercisePeer(*actor, parent[0], argv)
-            action, finish = action_window(files, actor, root, plan, actions)
-            if repeat_plan is None:
+            action, finish = action_window(files, actor, root, initial_plan, actions)
+            if archive_plans is None and repeat_plan is None:
                 runner.require(
                     review.serve(
                         operator_peer, terminal, primary_plan=plan, action_ready=action
@@ -650,8 +740,6 @@ def primary(
                 finish()
                 return
 
-            registered = owner_fd = seat = repeat_channel = repeat_finish = None
-            ready = None
             _, code = runner.read_pin(
                 script, maximum=runner._MIB, expected=inputs.exercise_sha256, read=True
             )
@@ -666,6 +754,168 @@ def primary(
                 and type(item.value) is ast.Constant
                 and type(item.value.value) is str
             )
+            if archive_plans is not None:
+                registered = None
+                prev_seat = None
+                cur_channel, cur_action, cur_finish = review, action, finish
+                with ExitStack() as chain_files:
+                    for idx, (stage_role, stage_plan) in enumerate(chain):
+                        has_next = idx + 1 < len(chain)
+                        owner_fd = None
+                        next_state = {}
+
+                        def remember(workspace, _role=stage_role):
+                            nonlocal registered, owner_fd
+                            if registered is None:
+                                registered = _RegisteredWorkspace(
+                                    runner,
+                                    contract,
+                                    files,
+                                    batch,
+                                    case,
+                                    workspace,
+                                    inputs.podman_executable_sha256,
+                                )
+                            else:
+                                runner.require(registered.workspace == workspace)
+                            owner_fd = _primary_owner(
+                                runner,
+                                modules,
+                                chain_files,
+                                actor,
+                                case,
+                                batch,
+                                bootstrap,
+                                workspace,
+                                min(deadline, monotonic() + 10),
+                            )
+
+                        @contextmanager
+                        def loan(
+                            workspace,
+                            _idx=idx,
+                            _finish=cur_finish,
+                        ):
+                            nonlocal prev_seat
+                            runner.require(
+                                registered is not None
+                                and registered.workspace == workspace
+                                and owner_fd is not None
+                            )
+                            seat = _finish()
+                            prev_seat = seat
+
+                            def current_store():
+                                runner.require(
+                                    runner._stock_case_identity(
+                                        modules.case_worker_coordination, case, boot
+                                    )[1]
+                                    == case.store_sha256
+                                )
+
+                            with _stopped_repeat(
+                                runner,
+                                registered,
+                                seat.browser_pidfd,
+                                owner_fd,
+                                deadline=deadline,
+                                current=current_store,
+                            ):
+                                next_role, next_plan = chain[_idx + 1]
+                                (
+                                    next_channel,
+                                    next_root,
+                                    next_peer,
+                                    next_actions,
+                                ) = launch(chain_files, next_role, next_plan)
+                                next_root.attach(process)
+                                next_action, next_finish = action_window(
+                                    chain_files,
+                                    actor,
+                                    next_root,
+                                    next_plan,
+                                    next_actions,
+                                    previous_seat=seat,
+                                )
+                                next_state["next"] = (
+                                    next_channel,
+                                    next_action,
+                                    next_finish,
+                                )
+                                with (
+                                    next_peer,
+                                    next_channel.loan() as next_operator_fd,
+                                ):
+                                    yield next_peer.fileno(), next_operator_fd
+
+                        serve_kwargs = {"action_ready": cur_action}
+                        if stage_role == "primary":
+                            serve_kwargs["primary_plan"] = stage_plan
+
+                            @contextmanager
+                            def run_earlier(workspace):
+                                nonlocal registered
+                                (
+                                    e_channel,
+                                    e_root,
+                                    e_peer,
+                                    e_actions,
+                                ) = launch(
+                                    chain_files,
+                                    "earlier",
+                                    archive_plans["earlier"],
+                                )
+                                e_root.attach(process)
+                                e_action, e_finish = action_window(
+                                    chain_files,
+                                    actor,
+                                    e_root,
+                                    archive_plans["earlier"],
+                                    e_actions,
+                                )
+                                with e_peer, e_channel.loan() as e_op_fd:
+                                    yield e_peer.fileno(), e_op_fd
+                                runner.require(
+                                    e_channel.serve(
+                                        operator_peer,
+                                        terminal,
+                                        workflow_plan=archive_plans["earlier"],
+                                        action_ready=e_action,
+                                    )
+                                )
+                                e_seat = e_finish()
+                                _require_reaped(runner, e_seat.browser_pidfd)
+                                registered = _RegisteredWorkspace(
+                                    runner,
+                                    contract,
+                                    files,
+                                    batch,
+                                    case,
+                                    workspace,
+                                    inputs.podman_executable_sha256,
+                                )
+                                with registered.stopped_lock():
+                                    registered.verify_stopped(deadline=deadline)
+
+                            serve_kwargs["earlier_handoff"] = run_earlier
+                        elif stage_role == "repeat":
+                            serve_kwargs["repeat_plan"] = stage_plan
+                        else:
+                            serve_kwargs["workflow_plan"] = stage_plan
+                        if has_next:
+                            serve_kwargs["repeat_handoff"] = (remember, loan)
+                        runner.require(
+                            cur_channel.serve(operator_peer, terminal, **serve_kwargs)
+                        )
+                        if has_next:
+                            runner.require("next" in next_state)
+                            cur_channel, cur_action, cur_finish = next_state["next"]
+                        else:
+                            cur_finish()
+                return
+
+            registered = owner_fd = seat = repeat_channel = repeat_finish = None
+            ready = None
             with ExitStack() as repeat_files:
 
                 def remember(workspace):

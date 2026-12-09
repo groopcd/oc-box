@@ -1302,8 +1302,8 @@ class _CaseExerciseContext:
         except (AttributeError, OSError, ValueError, struct.error):
             raise Refused("case-xorg-actor-loan-unverified") from None
 
-    def take_studio_operator(self):
-        """Consume the original supervisor's private primary-pair endpoint."""
+    def take_studio_operator(self, *, owner_role="primary", slot="primary-pair"):
+        """Consume the original supervisor's private initial workflow endpoint."""
         try:
             loan, case, inputs = (
                 self._operator_loan,
@@ -1316,6 +1316,8 @@ class _CaseExerciseContext:
                 and loan is not None
                 and case is not None
                 and inputs is not None
+                and (owner_role, slot)
+                in (("primary", "primary-pair"), ("earlier", "earlier-workflow"))
                 and case.name == self._case_name
                 and case.admission_sha256 == self.admission_sha256
                 and case.launcher_sha256 == self.launcher_sha256
@@ -1324,7 +1326,7 @@ class _CaseExerciseContext:
             )
             scope = module.CaseScope(
                 case.name,
-                "primary",
+                owner_role,
                 case.uid,
                 case.gid,
                 self.boot,
@@ -1332,7 +1334,7 @@ class _CaseExerciseContext:
                 inputs.exercise_sha256,
                 case.launcher_sha256,
                 case.store_sha256,
-                slot="primary-pair",
+                slot=slot,
             )
             channel = module.ExerciseOperator(
                 loan._take(case.name), scope, deadline=self._deadline
@@ -1340,6 +1342,165 @@ class _CaseExerciseContext:
             return self._descriptor_cleanup.enter_context(channel)
         except (AttributeError, OSError, ValueError, struct.error):
             raise Refused("case-studio-operator-loan-unverified") from None
+
+    def take_studio_earlier(self, primary, workspace, *, deadline):
+        """Take pre-primary retired-earlier-owner sockets for ManagerPrimaryPlanV3."""
+        try:
+            module = sys.modules.get(_EXERCISE_OPERATOR)
+            case = self._case_binding
+            require(
+                type(module) is ModuleType
+                and type(primary) is module.ExerciseOperator
+                and case.name == self._case_name
+                and self._case_name in _BROWSERS
+                and primary._scope.slot == "primary-pair"
+                and primary._scope.admission_sha256
+                == case.admission_sha256
+                == self.admission_sha256
+                and primary._scope.store_sha256
+                == self.store_sha256
+                == case.store_sha256
+                and primary._scope.exercise_sha256
+                == self._source_inputs.exercise_sha256
+                and primary._scope.launcher_sha256
+                == case.launcher_sha256
+                == self.launcher_sha256
+                and primary._scope.boot == self.boot
+                and (primary._scope.uid, primary._scope.gid) == (case.uid, case.gid)
+                and primary._supervisor == self._operator_loan._supervisor
+                and self._operator_loan._fd is None
+                and os.getppid() == self.parent_pid
+                and monotonic() < deadline <= self._deadline
+            )
+            owner = primary._supervisor
+            files = self._descriptor_cleanup.enter_context(ExitStack())
+            try:
+                actor_wire, operator_wire = primary.take_earlier_sockets(
+                    workspace, deadline=deadline, into=files
+                )
+                stamp = lambda wire: os.fstat(wire.fileno())
+                require(
+                    not os.path.samestat(stamp(actor_wire), stamp(operator_wire))
+                    and all(
+                        wire.family == socket.AF_UNIX
+                        and wire.type == socket.SOCK_SEQPACKET
+                        and not wire.get_inheritable()
+                        and wire.getsockname() == wire.getpeername() == ""
+                        and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                        == struct.pack("=iII", owner, 0, 0)
+                        for wire in (actor_wire, operator_wire)
+                    )
+                )
+                actor = self._adopt_xorg_actor(
+                    actor_wire,
+                    owner,
+                    files,
+                    owner_role="earlier",
+                    defer_interrupt=module._defer_sigint,
+                )
+                scope = module.CaseScope(
+                    case.name,
+                    "earlier",
+                    case.uid,
+                    case.gid,
+                    self.boot,
+                    self.admission_sha256,
+                    self._source_inputs.exercise_sha256,
+                    self.launcher_sha256,
+                    self.store_sha256,
+                    slot="earlier-workflow",
+                )
+                operator = module.ExerciseOperator.borrow(
+                    operator_wire,
+                    scope,
+                    deadline=deadline,
+                    into=files,
+                )
+                return actor, operator
+            except BaseException:
+                with module._defer_sigint():
+                    files.close()
+                raise
+        except (AttributeError, OSError, ValueError, struct.error):
+            raise Refused("case-studio-repeat-loan-unverified") from None
+
+    def take_studio_followup(self, prior, workspace, *, owner_role, slot, deadline):
+        """Take fresh chained workflow sockets after the prior owner's verified stop."""
+        try:
+            module = sys.modules.get(_EXERCISE_OPERATOR)
+            case = self._case_binding
+            require(
+                type(module) is ModuleType
+                and type(prior) is module.ExerciseOperator
+                and case.name == self._case_name
+                and self._case_name in _BROWSERS
+                and (owner_role != "repeat" or self._case_name == "brave")
+                and prior._scope.admission_sha256
+                == case.admission_sha256
+                == self.admission_sha256
+                and prior._scope.store_sha256 == self.store_sha256 == case.store_sha256
+                and prior._scope.exercise_sha256 == self._source_inputs.exercise_sha256
+                and prior._scope.launcher_sha256
+                == case.launcher_sha256
+                == self.launcher_sha256
+                and prior._scope.boot == self.boot
+                and (prior._scope.uid, prior._scope.gid) == (case.uid, case.gid)
+                and prior._supervisor == self._operator_loan._supervisor
+                and self._operator_loan._fd is None
+                and os.getppid() == self.parent_pid
+                and monotonic() < deadline <= self._deadline
+            )
+            owner = prior._supervisor
+            files = self._descriptor_cleanup.enter_context(ExitStack())
+            try:
+                actor_wire, operator_wire = prior.take_repeat_sockets(
+                    workspace, deadline=deadline, into=files
+                )
+                stamp = lambda wire: os.fstat(wire.fileno())
+                require(
+                    not os.path.samestat(stamp(actor_wire), stamp(operator_wire))
+                    and all(
+                        wire.family == socket.AF_UNIX
+                        and wire.type == socket.SOCK_SEQPACKET
+                        and not wire.get_inheritable()
+                        and wire.getsockname() == wire.getpeername() == ""
+                        and wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                        == struct.pack("=iII", owner, 0, 0)
+                        for wire in (actor_wire, operator_wire)
+                    )
+                )
+                actor = self._adopt_xorg_actor(
+                    actor_wire,
+                    owner,
+                    files,
+                    owner_role=owner_role,
+                    defer_interrupt=module._defer_sigint,
+                )
+                scope = module.CaseScope(
+                    case.name,
+                    owner_role,
+                    case.uid,
+                    case.gid,
+                    self.boot,
+                    self.admission_sha256,
+                    self._source_inputs.exercise_sha256,
+                    self.launcher_sha256,
+                    self.store_sha256,
+                    slot=slot,
+                )
+                operator = module.ExerciseOperator.borrow(
+                    operator_wire,
+                    scope,
+                    deadline=deadline,
+                    into=files,
+                )
+                return actor, operator
+            except BaseException:
+                with module._defer_sigint():
+                    files.close()
+                raise
+        except (AttributeError, OSError, ValueError, struct.error):
+            raise Refused("case-studio-repeat-loan-unverified") from None
 
     def take_studio_repeat(self, primary, workspace, *, deadline):
         """Take fresh Brave repeat sockets after the original owner's verified stop."""
@@ -2412,6 +2573,7 @@ def _run_workspace_only_v2_cases(
                             repeat_plan=plans["brave_repeat"]
                             if case.name == "brave"
                             else None,
+                            archive_plans=plans.get(case.name + "_archives"),
                             contract=contract,
                             batch=batch,
                             object_bytes=object_bytes,

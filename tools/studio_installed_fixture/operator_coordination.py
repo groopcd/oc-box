@@ -37,6 +37,10 @@ _SLOTS = {
     "repeat": "repeat",
     "primary-pair": "primary",
     "repeat-workflow": "repeat",
+    "earlier-workflow": "earlier",
+    "backup-workflow": "backup",
+    "restore-workflow": "restore",
+    "session-backup-workflow": "session-backup",
 }
 _PRIMARY_ACTIONS = {
     "show-panels": "show-panels",
@@ -129,6 +133,58 @@ _REPEAT_STEPS = (
     "repeat-return-chat",
     "close-browser",
 )
+_TERMINAL_ACTIONS = (
+    "terminal-attach",
+    "terminal-dock-size-controls",
+    "terminal-dock-resize",
+    "terminal-popout",
+    "terminal-redock",
+)
+PRIMARY_CHAT_DRAFT = "Synthetic Chat draft 47"
+PRIMARY_ORIGINAL_DRAFT = "Synthetic Original draft 53"
+_PRIMARY_DRAFT_ACTIONS = {
+    "primary-open-draft": "open-original",
+    "primary-chat-draft-check": "return-chat",
+    "primary-original-draft-check": "open-original",
+    "primary-chat-for-send": "return-chat",
+}
+_PRIMARY_DRAFT_STEPS = (
+    "primary-chat-draft",
+    "primary-open-draft",
+    "primary-original-draft",
+    "primary-chat-draft-check",
+    "primary-chat-preserved",
+    "primary-original-draft-check",
+    "primary-original-preserved",
+    "primary-chat-for-send",
+)
+_EARLIER_ACTIONS = {"show-panels": "show-panels"}
+_EARLIER_STEPS = ("show-panels", "close-browser")
+_BACKUP_ACTIONS = {
+    "show-panels": "show-panels",
+    "open-backups": "open-backups",
+    "workspace-backup": "workspace-backup",
+}
+_BACKUP_STEPS = ("show-panels", "open-backups", "workspace-backup", "close-browser")
+_RESTORE_ACTIONS = {
+    "show-panels": "show-panels",
+    "open-backups": "open-backups",
+    "workspace-restore": "workspace-restore",
+}
+_RESTORE_STEPS = ("show-panels", "open-backups", "workspace-restore", "close-browser")
+_SESSION_BACKUP_ACTIONS = {
+    "show-panels": "show-panels",
+    "open-sessions": "open-sessions",
+    "session-backup-select": "session-backup-select",
+    "session-backup-request": "session-backup-request",
+}
+_SESSION_BACKUP_STEPS = (
+    "show-panels",
+    "open-sessions",
+    "session-backup-select",
+    "session-backup-request",
+    "close-browser",
+)
 _BOOT = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n")
 _SHA = re.compile(r"[a-f0-9]{64}")
 _MANAGER = re.compile(
@@ -143,11 +199,12 @@ _MAGIC = b"OSO1"
 _READY, _HELLO, _BOUND = b"R", b"H", b"B"
 _INVITE, _SHOWN, _CROP = b"I", b"S", b"C"
 _APPROVED, _LAST, _RETIRED = b"A", b"X", b"T"
-_PLAN, _PLAN_V2, _PREPARE, _PREPARED = b"P", b"V", b"D", b"Y"
+_PLAN, _PLAN_V2, _PLAN_V3, _PREPARE, _PREPARED = b"P", b"V", b"3", b"D", b"Y"
 _WORKSPACE, _WORKSPACE_BOUND, _REPEAT_REQUEST, _REPEAT_LOAN = b"W", b"K", b"Q", b"L"
+_EARLIER_REQUEST, _EARLIER_LOAN = b"E", b"N"
 _REPEAT_BINDING = struct.Struct("!16s32s32s")
 _FD_PAIR = struct.Struct("=2i")
-_MAX_FRAME = 256
+_MAX_FRAME = 512
 _CASE_SECONDS = 35 * 60
 _INVITATION_SECONDS = 60
 _REVIEW_SECONDS = 60
@@ -516,6 +573,115 @@ class ManagerPrimaryPlanV2(ManagerPrimaryPlan):
         )
 
 
+class ManagerPrimaryPlanV3(ManagerPrimaryPlanV2):
+    """Full v2 acceptance schedule: separate primary drafts, all read panels, and Terminal movement."""
+
+    __slots__ = ("dock_size", "fit_size")
+    _MARK = b"M3"
+    _V3_POINTS = (
+        *ManagerPrimaryPlan._POINTS,
+        *_MANAGER_OPTIONAL,
+        *_TERMINAL_ACTIONS,
+        "primary-editor",
+    )
+    _V3_WIRE = struct.Struct(f"!2s32s32s{len(_V3_POINTS) * 2}H4H")
+    _DRAFT_POINT_ALIAS = {
+        "primary-open-draft": "open-original",
+        "primary-chat-draft-check": "return-chat",
+        "primary-original-draft-check": "open-original",
+        "primary-chat-for-send": "return-chat",
+    }
+
+    def __init__(
+        self,
+        conmon_sha256,
+        crun_sha256,
+        points,
+        *,
+        dock_size=(82, 25),
+        fit_size=(90, 28),
+    ):
+        _require(
+            type(dock_size) is tuple
+            and len(dock_size) == 2
+            and all(type(n) is int and 20 <= n <= 400 for n in dock_size)
+            and dock_size != (80, 24)
+            and type(fit_size) is tuple
+            and len(fit_size) == 2
+            and all(type(n) is int and 20 <= n <= 400 for n in fit_size)
+            and fit_size != dock_size
+        )
+        object.__setattr__(self, "dock_size", dock_size)
+        object.__setattr__(self, "fit_size", fit_size)
+        super().__init__(conmon_sha256, crun_sha256, points, optional=_MANAGER_OPTIONAL)
+
+    @property
+    def _POINTS(self):
+        return self._V3_POINTS
+
+    def point(self, step):
+        target = self._DRAFT_POINT_ALIAS.get(step, step)
+        return self.points[self._V3_POINTS.index(target)]
+
+    @property
+    def terminal_roles(self):
+        return _TERMINAL_ACTIONS
+
+    @property
+    def _ACTIONS(self):
+        return {
+            "show-panels": "show-panels",
+            **_PRIMARY_DRAFT_ACTIONS,
+            "chat-send": "primary",
+            "chat-refresh-primary": "refresh-chat",
+            "open-original": "open-original",
+            "original-send": "primary_original_open_code",
+            "check-original-turn": "check-original-turn",
+            "return-chat": "return-chat",
+            "chat-refresh-original": "refresh-chat",
+            _MANAGER_REOPEN: "open-original",
+            **dict(zip(_MANAGER_PANEL_ORDER, _MANAGER_PANEL_ORDER, strict=True)),
+            **dict(zip(_TERMINAL_ACTIONS, _TERMINAL_ACTIONS, strict=True)),
+        }
+
+    @property
+    def _STEPS(self):
+        return (
+            "show-panels",
+            *_PRIMARY_DRAFT_STEPS,
+            *_PAIR_STEPS[1:-1],
+            _MANAGER_REOPEN,
+            *_MANAGER_PANEL_ORDER,
+            *_TERMINAL_ACTIONS,
+            _PAIR_STEPS[-1],
+        )
+
+    def _pack(self):
+        return self._V3_WIRE.pack(
+            self._MARK,
+            bytes.fromhex(self.conmon_sha256),
+            bytes.fromhex(self.crun_sha256),
+            *(value for point in self.points for value in point),
+            *self.dock_size,
+            *self.fit_size,
+        )
+
+    @classmethod
+    def _unpack(cls, data):
+        _require(len(data) == cls._V3_WIRE.size and data.startswith(cls._MARK))
+        _, first, second, *rest = cls._V3_WIRE.unpack(data)
+        dock_size = (rest[-4], rest[-3])
+        fit_size = (rest[-2], rest[-1])
+        coords = rest[:-4]
+        return cls(
+            first.hex(),
+            second.hex(),
+            tuple(zip(coords[::2], coords[1::2], strict=True)),
+            dock_size=dock_size,
+            fit_size=fit_size,
+        )
+
+
 class RepeatPlan(PrimaryPlan):
     """Brave's repeat schedule and only its three extra visual hits."""
 
@@ -525,9 +691,57 @@ class RepeatPlan(PrimaryPlan):
     _ACTIONS, _STEPS, _CROPS = _REPEAT_ACTIONS, _REPEAT_STEPS, _REPEAT_CROPS
 
 
+class EarlierPlan(PrimaryPlan):
+    """Retired earlier owner schedule supplying one genuine ODM1 scope."""
+
+    __slots__ = ()
+    _POINTS = tuple(_EARLIER_ACTIONS)
+    _WIRE = struct.Struct(f"!32s32s{len(_POINTS) * 2}H")
+    _ACTIONS, _STEPS, _CROPS = _EARLIER_ACTIONS, _EARLIER_STEPS, {}
+
+
+class BackupPlan(PrimaryPlan):
+    """Workspace portable-backup owner schedule."""
+
+    __slots__ = ()
+    _POINTS = tuple(_BACKUP_ACTIONS)
+    _WIRE = struct.Struct(f"!32s32s{len(_POINTS) * 2}H")
+    _ACTIONS, _STEPS, _CROPS = _BACKUP_ACTIONS, _BACKUP_STEPS, {}
+
+
+class RestorePlan(PrimaryPlan):
+    """Workspace fresh-restore owner schedule."""
+
+    __slots__ = ()
+    _POINTS = tuple(_RESTORE_ACTIONS)
+    _WIRE = struct.Struct(f"!32s32s{len(_POINTS) * 2}H")
+    _ACTIONS, _STEPS, _CROPS = _RESTORE_ACTIONS, _RESTORE_STEPS, {}
+
+
+class SessionBackupPlan(PrimaryPlan):
+    """Session-tree backup owner schedule."""
+
+    __slots__ = ()
+    _POINTS = tuple(_SESSION_BACKUP_ACTIONS)
+    _WIRE = struct.Struct(f"!32s32s{len(_POINTS) * 2}H")
+    _ACTIONS, _STEPS, _CROPS = (
+        _SESSION_BACKUP_ACTIONS,
+        _SESSION_BACKUP_STEPS,
+        {},
+    )
+
+
 _FIXED_PRIMARY_PLANS = (PrimaryPlan, ManagerPrimaryPlan, StoragePrimaryPlan)
-_PRIMARY_PLANS = (*_FIXED_PRIMARY_PLANS, ManagerPrimaryPlanV2)
-_WORKFLOWS = {"primary-pair": _PRIMARY_PLANS, "repeat-workflow": (RepeatPlan,)}
+_PRIMARY_PLANS = (*_FIXED_PRIMARY_PLANS, ManagerPrimaryPlanV2, ManagerPrimaryPlanV3)
+_ARCHIVE_PLANS = (EarlierPlan, BackupPlan, RestorePlan, SessionBackupPlan)
+_WORKFLOWS = {
+    "primary-pair": _PRIMARY_PLANS,
+    "repeat-workflow": (RepeatPlan,),
+    "earlier-workflow": (EarlierPlan,),
+    "backup-workflow": (BackupPlan,),
+    "restore-workflow": (RestorePlan,),
+    "session-backup-workflow": (SessionBackupPlan,),
+}
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -954,8 +1168,10 @@ class OperatorCase:
         manager_url=None,
         primary_plan=None,
         repeat_plan=None,
+        workflow_plan=None,
         action_ready=None,
         repeat_handoff=None,
+        earlier_handoff=None,
     ):
         """Serve only the root terminal's ``invitation`` and ``crop`` methods.
 
@@ -979,7 +1195,11 @@ class OperatorCase:
             scope, deadline = self._scope, self._deadline
             _require(type(peer) is ExercisePeer)
             workflow = _WORKFLOWS.get(scope.slot)
-            plan = primary_plan if scope.slot == "primary-pair" else repeat_plan
+            if workflow_plan is not None:
+                _require(primary_plan is None and repeat_plan is None)
+                plan = workflow_plan
+            else:
+                plan = primary_plan if scope.slot == "primary-pair" else repeat_plan
             _require(
                 (primary_plan is None or scope.slot == "primary-pair")
                 and (repeat_plan is None or scope.slot == "repeat-workflow")
@@ -992,11 +1212,14 @@ class OperatorCase:
             _require(
                 repeat_handoff is None
                 or (
-                    scope.browser == "brave"
-                    and scope.slot == "primary-pair"
+                    workflow is not None
                     and type(repeat_handoff) is tuple
                     and len(repeat_handoff) == 2
                     and all(map(callable, repeat_handoff))
+                    and (
+                        scope.browser == "brave"
+                        or type(plan) in (ManagerPrimaryPlanV3, *_ARCHIVE_PLANS)
+                    )
                 )
             )
             if manager_url is not None:
@@ -1018,8 +1241,31 @@ class OperatorCase:
             wire.send(_frame(_HELLO, binding))
             _require(receive() == _frame(_BOUND, binding))
             if plan is not None:
-                opcode = _PLAN_V2 if type(plan) is ManagerPrimaryPlanV2 else _PLAN
+                opcode = (
+                    _PLAN_V3
+                    if type(plan) is ManagerPrimaryPlanV3
+                    else _PLAN_V2
+                    if type(plan) is ManagerPrimaryPlanV2
+                    else _PLAN
+                )
                 wire.send(_frame(opcode, binding, plan._pack()))
+                if earlier_handoff is not None:
+                    _require(
+                        type(plan) is ManagerPrimaryPlanV3 and callable(earlier_handoff)
+                    )
+                    prefix = _frame(_EARLIER_REQUEST, binding)
+                    packet = receive()
+                    _require(packet.startswith(prefix))
+                    earlier_ws = RepeatWorkspace.unpack(packet[len(prefix) :])
+                    wire.quiet()
+                    with earlier_handoff(earlier_ws) as descriptors:
+                        current(deadline)
+                        wire.send(
+                            _frame(_EARLIER_LOAN, binding, earlier_ws.pack()),
+                            descriptors=descriptors,
+                        )
+                    # Wait for the caller-supplied earlier_handoff callback's
+                    # serve step to complete before primary begins blank prep.
                 self._prepare(
                     wire,
                     receive,
@@ -1284,6 +1530,11 @@ class ExerciseOperator:
             workflow = _WORKFLOWS.get(scope.slot)
             if workflow is not None:
                 packet = self._receive(deadline)
+                v3_prefix = _frame(_PLAN_V3, self._binding)
+                if packet.startswith(v3_prefix):
+                    _require(ManagerPrimaryPlanV3 in workflow)
+                    self._plan = ManagerPrimaryPlanV3._unpack(packet[len(v3_prefix) :])
+                    return
                 revised = _frame(_PLAN_V2, self._binding)
                 if packet.startswith(revised):
                     _require(ManagerPrimaryPlanV2 in workflow)
@@ -1295,7 +1546,7 @@ class ExerciseOperator:
                 matches = tuple(
                     plan
                     for plan in workflow
-                    if plan is not ManagerPrimaryPlanV2
+                    if plan not in (ManagerPrimaryPlanV2, ManagerPrimaryPlanV3)
                     and len(payload) == plan._WIRE.size
                 )
                 _require(len(matches) == 1)
@@ -1382,14 +1633,51 @@ class ExerciseOperator:
             self.close()
             raise
 
+    @property
+    def workflow_plan(self):
+        self._current(self._deadline)
+        _require(self._plan is not None)
+        return self._plan
+
+    def take_earlier_sockets(self, workspace, *, deadline, into):
+        """Request the pre-primary retired earlier-owner pair for ManagerPrimaryPlanV3."""
+        self._owned()
+        _require(type(into) is ExitStack)
+        try:
+            with _private_errors():
+                _require(
+                    type(self._plan) is ManagerPrimaryPlanV3
+                    and self._origin is None
+                    and self._index == 0
+                    and type(workspace) is RepeatWorkspace
+                    and monotonic() < deadline <= self._deadline
+                )
+                self._current(deadline)
+                key = workspace.pack()
+                self._wire.send(_frame(_EARLIER_REQUEST, self._binding, key))
+                packet = self._wire.receive(
+                    self._pidfd, deadline, self._current, into=into
+                )
+                _require(type(packet) is tuple)
+                payload, endpoints = packet
+                _require(payload == _frame(_EARLIER_LOAN, self._binding, key))
+                return endpoints
+        except BaseException:
+            self.close()
+            raise
+
     def bind_repeat_workspace(self, workspace, *, deadline):
         """Pin this Brave primary's registered target before its invitation."""
+        _require(self._scope.browser == "brave" and type(self._plan) in _PRIMARY_PLANS)
+        return self.bind_followup_workspace(workspace, deadline=deadline)
+
+    def bind_followup_workspace(self, workspace, *, deadline):
+        """Pin this workflow's registered target before its invitation for chained follow-up."""
         self._owned()
         try:
             with _private_errors():
                 _require(
-                    self._scope.browser == "brave"
-                    and type(self._plan) in _PRIMARY_PLANS
+                    self._plan is not None
                     and self._origin is None
                     and self._index == 1
                     and self._repeat_workspace is None
@@ -1465,6 +1753,9 @@ class ExerciseOperator:
 
     def finish_repeat(self, *, deadline):
         self._finish((RepeatPlan,), deadline)
+
+    def finish_workflow(self, *, deadline):
+        self._finish((*_PRIMARY_PLANS, RepeatPlan, *_ARCHIVE_PLANS), deadline)
 
     def _finish(self, workflow, deadline):
         """Retire the one-use channel; browser and owner reap are separate."""
