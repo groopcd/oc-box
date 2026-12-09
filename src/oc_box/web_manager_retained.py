@@ -213,6 +213,14 @@ class _RetainedStudio:
                         "boot_home": generation.home,
                         "boot_init": generation.held_init,
                         **(
+                            {
+                                "boot_measured": generation.measured_oci,
+                                "boot_crun_root": generation.crun_root,
+                            }
+                            if generation.measured_oci is not None
+                            else {}
+                        ),
+                        **(
                             {"terminal_root": terminal_root}
                             if terminal_root is not None
                             else {}

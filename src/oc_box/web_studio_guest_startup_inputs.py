@@ -530,7 +530,18 @@ class _PlacedStartupInputs(_PinnedStartupInputs):
     """Refusal-only policy for one protected pre-exec payload."""
 
     def __init__(
-        self, stack, ancestors, view, cache, local, env, password, claim, deadline
+        self,
+        stack,
+        ancestors,
+        view,
+        cache,
+        local,
+        env,
+        password,
+        claim,
+        deadline,
+        *,
+        staged_send=True,
     ):
         scope = ancestors._scope
         review, intent = scope.native_send_review, scope.terminal_intent
@@ -548,13 +559,14 @@ class _PlacedStartupInputs(_PinnedStartupInputs):
             and type(actual := env.get("OPENCODE_PASSWORD")) is str
             and resident.startup._PASSWORD.fullmatch(actual) is not None
             and compare_digest(actual, password)
+            and type(staged_send) is bool
         )
         self._view, self._cache, self._sibling = view, cache, local
         self._process = os.getpid(), current_thread()
         self._argv = (resident.NATIVE, *resident.startup._ARGS)
         self._cwd, self._home = scope.cwd, scope.home
         self._claim = claim
-        super().__init__(stack, ancestors, env, deadline, staged_send=True)
+        super().__init__(stack, ancestors, env, deadline, staged_send=staged_send)
 
     def _environment(self):
         return {
@@ -621,7 +633,9 @@ class _PlacedStartupInputs(_PinnedStartupInputs):
 
 
 @contextmanager
-def pin_placed_startup_inputs(owner, view, cache, local, *, env, password, deadline):
+def pin_placed_startup_inputs(
+    owner, view, cache, local, *, env, password, deadline, staged_send=True
+):
     """Corroborate the protected stock selection before the only native exec.
 
     While native exec is still fenced, pass the unstarted placed supervisor
@@ -634,18 +648,22 @@ def pin_placed_startup_inputs(owner, view, cache, local, *, env, password, deadl
     non-mutating recheck and exec without ambient merging. The only additions
     to the prepared environment are the fixed BUN_TMPDIR and OPENCODE_PTY_BIN.
     Observing one selection spends the prepared claim, including on refusal.
-
-    This observes only the staged synthetic Send profile for the exact stock
-    binary and its original committed database selection. It does not admit
-    real providers, native execution, attachment, or replacement of an
-    independent fence with a snapshot. No installed path calls this adapter.
     """
     with ExitStack() as stack:
         try:
             prepared._budget(deadline)
             ancestors, claim = _terminal_ancestors(stack, owner, deadline)
             observation = _PlacedStartupInputs(
-                stack, ancestors, view, cache, local, env, password, claim, deadline
+                stack,
+                ancestors,
+                view,
+                cache,
+                local,
+                env,
+                password,
+                claim,
+                deadline,
+                staged_send=staged_send,
             )
         except _REFUSALS:
             raise StartupInputsRefusal() from None

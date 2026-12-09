@@ -848,6 +848,31 @@ class _ParkedChildSelection:
         self._child_wire.close()
 
 
+class _ConfirmedOCIState:
+    """Single-use process-local proof returned only by a committed install()."""
+
+    __slots__ = ("_lsms", "_speculation", "_pid", "_thread", "_spent")
+
+    def __init__(self, lsms, speculation):
+        self._lsms = lsms
+        self._speculation = speculation
+        self._pid = os.getpid()
+        self._thread = current_thread()
+        self._spent = False
+
+    def __reduce__(self):
+        raise oci.TerminalOCIError()
+
+    def consume(self):
+        _require(
+            not self._spent
+            and os.getpid() == self._pid
+            and current_thread() is self._thread
+        )
+        self._spent = True
+        return self._lsms, self._speculation
+
+
 class _OriginalRuntimeScope:
     def __init__(
         self,
@@ -897,6 +922,7 @@ class _OriginalRuntimeScope:
             stack, self._proc, self._issuer, self._issuer_pid, measured.init_pid
         )
         self._live = True
+        self._confirmed_state = None
         self._check_runtime(self._issuer, deadline)
         self._program = self._read_program()
         self._check_runtime(self._issuer, deadline)
@@ -1007,10 +1033,23 @@ class _OriginalRuntimeScope:
                     )
                     self._check_runtime(task, deadline)
                     self._selection._check_committed(pid, start, deadline)
+                    self._confirmed_state = _ConfirmedOCIState(
+                        self._measured.active_lsms, self._speculation_after
+                    )
                 finally:
                     self._selection._child_wire.close()
         except (OSError, ValueError, OverflowError, RecursionError):
             raise oci.TerminalOCIError() from None
+
+    def take_confirmed_state(self):
+        """Consume the single-use confirmed OCI token inside the installed child."""
+        _require(
+            self._live
+            and not self._selection.is_issuer()
+            and type(self._confirmed_state) is _ConfirmedOCIState
+        )
+        token, self._confirmed_state = self._confirmed_state, None
+        return token
 
     def confirm_installation(self, *, deadline):
         """Authenticate the post-install acknowledgment and reply if readback agrees.

@@ -549,6 +549,8 @@ class ResidentOwnerProducer:
         boot_mounts=None,
         boot_home=None,
         boot_init=None,
+        boot_measured=None,
+        boot_crun_root=None,
         native_send_review=None,
         terminal_root=None,
         _provider_review=None,
@@ -599,8 +601,11 @@ class ResidentOwnerProducer:
                     or boot_mounts is not None
                     or boot_home is not None
                     or boot_init is not None
+                    or boot_measured is not None
+                    or boot_crun_root is not None
                 )
             )
+            or ((boot_measured is None) != (boot_crun_root is None))
             or not self._foreground()
             or not workspace_service._original_lifecycle_context()
             or current_thread() is not main_thread()
@@ -671,19 +676,32 @@ class ResidentOwnerProducer:
                     approved_init=approved_init,
                     held_init=boot_init,
                 )
+            protected_scope = None
             if terminal_root is not None:
-                # There is no qualified approved carrier yet. A proved local
-                # decline can use the unchanged carrier; any other outcome
-                # must refuse before arming or spawning the native owner.
-                carrier._review_terminal_intent(held, terminal_root, deadline=deadline)
-                _require(
-                    getattr(self._owner, "_terminal_review_declined", None)
-                    is held._scope
+                reviewed_terminal = carrier._review_terminal_intent(
+                    held, terminal_root, deadline=deadline
                 )
+                if reviewed_terminal is None:
+                    _require(
+                        getattr(self._owner, "_terminal_review_declined", None)
+                        is held._scope
+                    )
+                else:
+                    _require(
+                        boot_measured is not None
+                        and boot_crun_root is not None
+                        and boot_init is not None
+                        and approved_init is not None
+                    )
+                    protected_scope = reviewed_terminal
             # Refuse known pending work before any durable effect. The
             # exact native-spawn grant repeats this check after scope delivery.
             carrier.work.prove(held._pins, deadline)
-            candidate = carrier.build(held, deadline=deadline)
+            candidate = (
+                None
+                if protected_scope is not None
+                else carrier.build(held, deadline=deadline)
+            )
             self._attempted = True
             self._proof._claim_resident()
             self._claimed = True
@@ -713,15 +731,39 @@ class ResidentOwnerProducer:
                     if interrupted:
                         raise KeyboardInterrupt
                     spawn_unconfirmed = True
-                    self._child = subprocess.Popen(
-                        candidate.argv,
-                        env=dict(candidate.environment),
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        bufsize=0,
-                        cwd="/",
-                    )
+                    if protected_scope is not None:
+                        if __package__:
+                            from . import web_studio_guest_terminal_issuer as issuer
+                        else:
+                            import web_studio_guest_terminal_issuer as issuer
+
+                        held._scope = protected_scope
+
+                        def retain_child(proc):
+                            self._child = proc
+
+                        self._child, candidate = issuer.start_protected_issuer(
+                            engine_prefix=self._engine(),
+                            engine_env=self._plan.engine_environment,
+                            scope=protected_scope,
+                            boot_init=boot_init,
+                            measured_oci=boot_measured,
+                            approved_init=approved_init,
+                            crun_root=boot_crun_root,
+                            resources=resources,
+                            deadline=deadline,
+                            on_spawn=retain_child,
+                        )
+                    else:
+                        self._child = subprocess.Popen(
+                            candidate.argv,
+                            env=dict(candidate.environment),
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            bufsize=0,
+                            cwd="/",
+                        )
                 finally:
                     signal.signal(signal.SIGINT, old_handler)
                 if interrupted:
@@ -729,6 +771,23 @@ class ResidentOwnerProducer:
                 self._custody = carrier.Custody(self, held, candidate)
             self._ready = self._custody.ready(deadline=deadline)
             _require(type(self._ready) is host.Ready)
+            if protected_scope is not None:
+                if __package__:
+                    from . import web_studio_guest_terminal_loan as terminal_loan
+                else:
+                    import web_studio_guest_terminal_loan as terminal_loan
+
+                channel = terminal_loan.OwnerSocketClient(
+                    candidate.host_loan,
+                    pid=candidate.sibling_pid,
+                    pidfd=candidate.sibling_pidfd,
+                    uid=os.getuid(),
+                    gid=os.getgid(),
+                    seal=self._plan.seal,
+                    port=host.named_native_port(self._ready.identity.endpoint),
+                    deadline=monotonic() + terminal_loan._WINDOW,
+                )
+                self._custody.hold_terminal_socket_client(channel)
             self._run.review_active(self._ready.identity, deadline=deadline)
             _require(self._owner._guest_control_withheld(self._proof))
             self._gateway_connection = MappingProxyType(

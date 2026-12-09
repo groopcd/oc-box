@@ -18,16 +18,20 @@ import subprocess
 from time import monotonic
 
 if __package__:
+    from . import studio_terminal_placement as placement_mod
     from . import studio_terminal_shell_view as shell_view
     from . import web_studio_guest_prepared_supervisor as supervisor
     from . import web_studio_guest_terminal_oci as oci
+    from . import web_studio_guest_terminal_oci_load as oci_load
     from . import web_studio_guest_terminal_loan as loan
     from . import web_studio_guest_terminal_peer as peer
     from . import web_studio_guest_terminal_sibling as sibling
 else:
+    import studio_terminal_placement as placement_mod
     import studio_terminal_shell_view as shell_view
     import web_studio_guest_prepared_supervisor as supervisor
     import web_studio_guest_terminal_oci as oci
+    import web_studio_guest_terminal_oci_load as oci_load
     import web_studio_guest_terminal_loan as loan
     import web_studio_guest_terminal_peer as peer
     import web_studio_guest_terminal_sibling as sibling
@@ -285,17 +289,31 @@ class _PlacedFirstTerminal(terminal._FirstTerminal):
 
 
 class _PlacedPrepared:
-    """The one direct child and CREATE/BIND on the original authority pipes.
+    """The one direct child and CREATE/BIND on the original authority pipes."""
 
-    The invoking carrier must already have the protected original issuer's
-    live hold. A matching crun profile, PID census and staged ELF/cache
-    readbacks are insufficient to authorize the spawn grant. Native startup
-    inputs, executable-memory policy and mount alias exclusion still need
-    independent proof.
-    """
+    _terminal_placement = None
 
-    def __init__(self, owner, local, shell, bun_cache, *, deadline):
-        active_lsms, original_speculation = _confirmed_oci_state()
+    def __init__(
+        self,
+        owner,
+        local,
+        shell,
+        bun_cache,
+        *,
+        deadline,
+        confirmed_oci=None,
+        terminal_placement=None,
+    ):
+        if confirmed_oci is None:
+            active_lsms, original_speculation = _confirmed_oci_state()
+        else:
+            if type(confirmed_oci) is not oci_load._ConfirmedOCIState:
+                raise oci.TerminalOCIError()
+            active_lsms, original_speculation = confirmed_oci.consume()
+        _require(
+            terminal_placement is None
+            or type(terminal_placement) is placement_mod._TerminalPlacement
+        )
         _require(
             type(owner) is _PlacedSupervisor
             and owner._placed is None
@@ -328,6 +346,7 @@ class _PlacedPrepared:
         self._sibling, self._active_lsms, self._shell = local, active_lsms, shell
         self._original_speculation = original_speculation
         self._bun_cache = bun_cache
+        self._terminal_placement = terminal_placement
         self._peer = self._listener = self._requests = self._terminal = None
         self._source = None
         self._created = self._project = None
@@ -589,6 +608,10 @@ class _PlacedPrepared:
         )
         self._shell.check_selected_daemon(witness._daemon, deadline=deadline)
         shell_view.check_first_shell(witness._shell, self._shell, deadline=deadline)
+        if self._terminal_placement is not None:
+            self._terminal_placement.check_pty(
+                witness._daemon, witness._shell, deadline=deadline
+            )
         witness._capture_graph(witness._daemon, witness._shell, deadline)
         _require(self._ready(*extras, deadline=deadline) is identity)
 

@@ -361,6 +361,7 @@ class PassiveGeneration:
     native_send_review: NativeSendReview | None = None
     held_init: passive._Init | None = None
     measured_oci: oci_load.MeasuredCrunRuntime | None = None
+    crun_root: Path | None = None
 
 
 def _require(ok):
@@ -905,6 +906,7 @@ def start_passive(
         _require(workspace_control.mark_uncertain_if_current(path, stop_token) is True)
         _require(prefix() == exact_prefix)
         measured_oci = None
+        crun_root = None
         if measure_oci:
             crun_root = _crun_runtime_root(env, bound_store, uid)
             measured_oci = crun_trace.trace_passive_start(
@@ -989,6 +991,7 @@ def start_passive(
         native_send_review,
         held_init=init,
         measured_oci=measured_oci,
+        crun_root=crun_root,
     )
 
 

@@ -463,10 +463,21 @@ class Custody(host.ResidentExecCustody):
     """Prepared scope delivery and native-spawn grant on one held exec."""
 
     _ready_protocol = prepared_wire.READY
+    _protected = False
+    _protected_candidate = None
 
     def __init__(self, owner, held, candidate):
+        if __package__:
+            from .web_studio_guest_terminal_issuer import ProtectedCandidate
+        else:
+            from web_studio_guest_terminal_issuer import ProtectedCandidate
+
         self._preserve_ready_interrupt = owner._startup is not None
-        _require(type(candidate) is _Candidate and held._owner is owner)
+        _require(
+            type(candidate) in (_Candidate, ProtectedCandidate) and held._owner is owner
+        )
+        self._protected = type(candidate) is ProtectedCandidate
+        self._protected_candidate = candidate if self._protected else None
         child = owner._child
         _require(tuple(child.args) == candidate.argv)
         self._held = held
@@ -564,11 +575,24 @@ class Custody(host.ResidentExecCustody):
     def _grant(self, sequence, phase, ticket, deadline):
         if sequence != 2 or ticket is not None:
             return super()._grant(sequence, phase, ticket, deadline)
-        _require(
-            self._delivered
-            and self._sequence == 1
-            and not self._frame.startswith(prepared_wire.TERMINAL_INTENT)
-        )
+        if self._protected:
+            _require(
+                self._delivered
+                and self._sequence == 1
+                and self._frame.startswith(prepared_wire.TERMINAL_INTENT)
+                and self._protected_candidate is not None
+                and self._protected_candidate.sibling_pid > 1
+                and self._protected_candidate.sibling_pidfd >= 3
+            )
+            watch = select.poll()
+            watch.register(self._protected_candidate.sibling_pidfd, select.POLLIN)
+            _require(not watch.poll(0))
+        else:
+            _require(
+                self._delivered
+                and self._sequence == 1
+                and not self._frame.startswith(prepared_wire.TERMINAL_INTENT)
+            )
         # This is the only grant on which the fixed guest may spawn native.
         # Re-prove the source, then let custody recheck arm and stop intent
         # before the write, all under the same short ordinary admission.
