@@ -23,11 +23,24 @@ class FixtureManifestTests(unittest.TestCase):
     ):
         source = Path(runner.__file__).parents[1]
         safe = ["-c", f"safe.directory={source}"]
-        tree = (
-            subprocess.check_output(["git", *safe, "write-tree"], cwd=source)
-            .decode()
-            .strip()
-        )
+        try:
+            tree = (
+                subprocess.check_output(
+                    ["git", *safe, "write-tree"],
+                    cwd=source,
+                    stderr=subprocess.DEVNULL,
+                )
+                .decode()
+                .strip()
+            )
+        except subprocess.CalledProcessError:
+            tree = (
+                subprocess.check_output(
+                    ["git", *safe, "rev-parse", "HEAD^{tree}"], cwd=source
+                )
+                .decode()
+                .strip()
+            )
 
         def git(*argv):
             # Only this offline test substitutes the exact staged tree for HEAD.

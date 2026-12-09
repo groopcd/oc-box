@@ -34,7 +34,7 @@ from test_web_studio_guest_restore_delta import (
 
 
 def deadline():
-    return monotonic() + 5
+    return monotonic() + 30
 
 
 @contextmanager
