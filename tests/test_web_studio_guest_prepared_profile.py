@@ -943,6 +943,75 @@ class PreparedProfileTests(unittest.TestCase):
                 fence.lookup(self.path, self.data["id"]).status, fence.Status.ABSENT
             )
 
+    def test_lost_installed_boot_init_refuses_under_spawn_admission(self):
+        state = object.__new__(producer.ResidentOwnerProducer)
+        state._attempted = state._prepared_requested = False
+        engine = producer._EnginePin((), lambda: ("/pinned/podman", "--remote=false"))
+        state._proof = SimpleNamespace(
+            _engine=engine, _floor=None, _claim_resident=Mock()
+        )
+        state._owner = SimpleNamespace(_guest_control_withheld=Mock(return_value=True))
+        state._path = Path("/synthetic/workspace.json")
+        state._baseline = "c" * 64
+        target = object()
+        state._plan = SimpleNamespace(target=target)
+        state._foreground = Mock(return_value=True)
+        state._open_prepared = Mock()
+        state._child = None
+        held = state._open_prepared.return_value
+        held.runtime.return_value = state._plan
+        init = object.__new__(passive_stop._Init)
+        startup = object.__new__(fence._StartupReservation)
+        home = object.__new__(producer._PreparedHomeBinding)
+        helper = passive_stop.CatatonitInit((), "d" * 64)
+        deadline = monotonic() + 4
+
+        def graceful(candidate, *, deadline, approved_init, held_init):
+            self.assertIs(candidate, held)
+            self.assertIs(approved_init, helper)
+            self.assertIs(held_init, init)
+            init.current()
+
+        with (
+            patch.object(
+                producer.workspace_service,
+                "_original_lifecycle_context",
+                return_value=True,
+            ),
+            patch.object(
+                producer.workspace_control, "admission", return_value=nullcontext()
+            ) as admission,
+            patch.object(passive_stop, "require_graceful_init", side_effect=graceful),
+            patch.object(
+                init,
+                "current",
+                side_effect=[None, prepared_carrier.host.CustodyError()],
+            ),
+            patch.object(prepared_carrier.work, "prove"),
+            patch.object(prepared_carrier, "build"),
+            patch.object(fence, "arm") as arm,
+            patch.object(subprocess, "Popen") as spawn,
+        ):
+            self.assertIsNone(
+                state.start_prepared(
+                    deadline=deadline,
+                    require_graceful_stop=True,
+                    approved_init=helper,
+                    startup=startup,
+                    boot_mounts=("/p", "/project", "/v", "/home"),
+                    boot_home=home,
+                    boot_init=init,
+                )
+            )
+            admission.assert_called_once()
+            self.assertIs(arm.call_args.kwargs["startup"], startup)
+            self.assertIs(state._run, arm.return_value)
+            self.assertEqual(init.current.call_count, 2)
+            arm.return_value.check_exec_custody.assert_not_called()
+            spawn.assert_not_called()
+            self.assertTrue(state._attempted)
+            self.assertIsNone(state.retained_exec)
+
     @contextmanager
     def _resident_fixture(
         self,
