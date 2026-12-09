@@ -88,7 +88,10 @@ class ArchivedTreeStagingTests(unittest.TestCase):
 
     def test_archived_opt_in_patches_only_the_fixed_members_and_preserves_chat(self):
         for archived in (False, True):
-            server = _SyntheticNative()
+            expected_root, expected_child = (
+                (target.ROOT, target.CHILD) if archived else (scope.ROOT, scope.CHILD)
+            )
+            server = _SyntheticNative(allowed_ids=(expected_root, expected_child))
             before = server.get(_ROOT)
             original = SimpleNamespace(
                 root=_ROOT, staged=SimpleNamespace(_paths=(_DIRECTORY, "/fixture/home"))
@@ -125,9 +128,10 @@ class ArchivedTreeStagingTests(unittest.TestCase):
                 )
             self.assertEqual(server.get(_ROOT), before)
             self.assertEqual(
-                tuple(row["info"]["id"] for row in rows), (target.ROOT, target.CHILD)
+                tuple(row["info"]["id"] for row in rows),
+                (expected_root, expected_child),
             )
-            self.assertEqual(rows[1]["info"]["parentID"], target.ROOT)
+            self.assertEqual(rows[1]["info"]["parentID"], expected_root)
             self.assertEqual(
                 [call for call in server.writes if call[0] == "PATCH"],
                 [

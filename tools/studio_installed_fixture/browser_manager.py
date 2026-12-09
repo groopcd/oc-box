@@ -37,7 +37,7 @@ _PANEL_DONORS = {
     "manager_sessions_exercise.py": "bc0ffd1fa82e2fc94fec6a54f4891847ed445863b21c6370b5beb2f12bc731bb",
     "manager_session_metadata.py": "3443f4575099e5e3d0a82a7dd12271416ba274389de3207aa349ecec0c0b8d6b",
     "manager_session_tree.py": "4b81e4aee7cb9f5c2b1614c999b7676534d47fcda24a83e9e58880db9328050a",
-    "session_tree_target.py": "4cfbcd7edbb5aad106c62fc62a1ced2580dce5dadc8211c45866d00ba01bcc13",
+    "session_tree_target.py": "0754daa8bdf6a0d33267ff09fc55490ca107e60bbdf181d693a5562e9d14628e",
     "foreground_clicks.py": "24a5b8fcf5ec1ee991de6eb8d41123fcd0e280cd6448d9b584d3a0fe553230f8",
     "xorg_click_scope.py": "1c12aef0389547b46bfbcc3ca92d088db9df369bc20ab85da84d9c2fde9ac47e",
     "xorg_click_supervisor.py": "761d13372fdf02c44d979951d86e09b2a0f0ebaef09d6586268764801e3276cb",

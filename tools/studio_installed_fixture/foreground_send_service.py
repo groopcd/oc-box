@@ -52,6 +52,7 @@ class ForegroundSendService:
         image_id,
         observe_profile,
         terminal_result=None,
+        observe_deferred=None,
     ):
         _require(
             current_thread() is main_thread()
@@ -81,6 +82,10 @@ class ForegroundSendService:
                     and terminal_result._terminal_enabled is True
                 )
             )
+            and (
+                observe_deferred is None
+                or (role == "primary" and callable(observe_deferred))
+            )
         )
         self._pid, self._parent = os.getpid(), os.getppid()
         self._controls, self._scope, self._root, self._browser = (
@@ -97,6 +102,7 @@ class ForegroundSendService:
         )
         self._role, self._control_deadline = role, controls.deadline
         self._terminal_result = terminal_result
+        self._observe_deferred = observe_deferred
         self._release = controls.release
         self._roles = foreground_controls._ROLES[role][1]
         _require(type(controls.sends) is dict and tuple(controls.sends) == self._roles)
@@ -354,6 +360,9 @@ class ForegroundSendService:
                 prepared_terminal_identity.publish(
                     self._terminal_result, self, run, deadline=until
                 )
+            if self._observe_deferred is not None:
+                _require(self.cleanup_confirmed and monotonic() < until)
+                self._observe_deferred(self._witness, run, deadline=until)
             return True
         except BaseException as error:
             self._failed = True
