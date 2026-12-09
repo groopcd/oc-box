@@ -151,8 +151,9 @@ class PackagingTests(unittest.TestCase):
                     sys.executable,
                     "-B",
                     "-c",
-                    "import oc_box, history_overlap_pass, guarded_purge, opencode_v2_io; "
-                    "assert callable(oc_box._bind_first_history_sync); "
+                    "import oc_box, history_overlap_writer, process_identity, guarded_purge, opencode_v2_io; "
+                    "assert callable(history_overlap_writer.pinned_archive_service); "
+                    "assert callable(process_identity.observe_process_start); "
                     "assert callable(guarded_purge.purge); "
                     "assert len(opencode_v2_io._purge_transcript_signature('ses_test', [])) == 64",
                 ],
@@ -249,23 +250,10 @@ class PackagingTests(unittest.TestCase):
                     "workspace_control.py",
                     "guarded_devices.py",
                     "workspace_podman.py",
-                    "history_overlap_archive.py",
-                    "history_overlap_binding.py",
-                    "history_overlap_domains.py",
-                    "history_overlap_engine.py",
-                    "history_overlap_engine_config.py",
-                    "history_overlap_guest.py",
-                    "history_overlap_host_env.py",
-                    "history_overlap_host_scratch.py",
-                    "history_overlap_io.py",
-                    "history_overlap_order.py",
-                    "history_overlap_pass.py",
-                    "history_overlap_remote.py",
-                    "history_overlap_transaction.py",
+                    "process_identity.py",
                     "history_overlap_writer.py",
                     "history_reader.py",
                     "history_recovery.py",
-                    "history_volume_scratch.py",
                     "history_write_intent.py",
                     "native_tabs.py",
                     "ui_state.py",
@@ -396,7 +384,7 @@ class PackagingTests(unittest.TestCase):
                     "src/oc_box/workspace_control.py",
                     *(
                         "src/oc_box/" + module
-                        for module in check_package._HISTORY_OVERLAP_RUNTIME
+                        for module in check_package._HISTORY_RUNTIME
                     ),
                     "src/oc_box/history_reader.py",
                     "src/oc_box/history_recovery.py",

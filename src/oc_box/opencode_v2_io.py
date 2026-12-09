@@ -875,8 +875,6 @@ def refresh_credentials(binary, entries):
                 )
 
 
-# Ordinary serial admission does not widen the scratch/overlap profile.
-HISTORY_SOURCE_SCRATCH_RELEASES = frozenset(("2.4.0", "2.4.1"))
 PURGE_INVENTORY_SCOPE = "oc-box.private-home-v2/3"
 PURGE_INVENTORY_LIMIT = 10000
 _PURGE_METADATA_ROW_BYTES = 64 * 1024
@@ -928,7 +926,6 @@ HISTORY_SOURCE_ERRORS = frozenset(
         "video-state",
         "workspace-state",
         "push-state",
-        "workspace-state",
         "project-state",
         "migration-state",
         "space-schema",
@@ -945,7 +942,6 @@ HISTORY_SOURCE_ERRORS = frozenset(
         "startup-timeout",
         "lease-timeout",
         "lease-ended",
-        "scratch-unverified",
         "control",
         "cleanup-failed",
     )
@@ -1627,43 +1623,11 @@ def _history_source_payload(deadline):
 
 
 @contextlib.contextmanager
-def _history_source_environment(settings, guards, exact, retirement):
-    binding = settings.get("scratch_binding")
-    release = settings["version"]
-    if binding is None:
-        with guards["_remote_environment"](
-            settings["home"], **({"version": release} if exact else {})
-        ) as (root, env):
-            yield root, env, str(Path(root) / "version-data") if exact else None
-        return
-    binding = {key: value for key, value in binding.items() if key != "stock_digest"}
-    scratch = {"__name__": "oc_box_volume_scratch"}
-    exec(settings["scratch_source"], scratch)
-    try:
-        with scratch["volume_scratch"](
-            binding, verify_retired=lambda: retirement["verified"]
-        ) as owned:
-            root, selectors, probe_data = owned.locations()
-            env = guards["fence_environment"](
-                {**selectors, "PATH": guards["PATH"], "LANG": "C.UTF-8"},
-                version=release,
-            )
-            try:
-                yield root / "work", env, probe_data
-            finally:
-                # The native cwd may use the private scratch while live.
-                # Restore the wrapper cwd before owned cleanup.
-                os.chdir("/")
-    except scratch["ScratchRefusal"] as failure:
-        raise HistorySourceError(
-            "cleanup-failed"
-            if getattr(failure, "history_source_cleanup_failed", False)
-            else "scratch-unverified"
-        ) from None
-    except Exception as failure:
-        if getattr(failure, "history_source_cleanup_failed", False):
-            raise HistorySourceError("cleanup-failed") from None
-        raise
+def _history_source_environment(settings, guards, exact):
+    with guards["_remote_environment"](
+        settings["home"], **({"version": settings["version"]} if exact else {})
+    ) as (root, env):
+        yield root, env, str(Path(root) / "version-data") if exact else None
 
 
 @contextlib.contextmanager
@@ -1794,13 +1758,7 @@ def history_source_lease(binary, *, purge_read=False):
     if (
         not isinstance(settings, dict)
         or (purge_read and set(settings) - {"retained_project"} != purge_fields)
-        or (
-            not purge_read
-            and (
-                set(settings) != fields
-                and set(settings) != fields | {"scratch_binding", "scratch_source"}
-            )
-        )
+        or (not purge_read and set(settings) != fields)
         or not history_source_supported(release)
         or not isinstance(settings["guards"], str)
         or not isinstance(settings["home"], str)
@@ -1823,14 +1781,6 @@ def history_source_lease(binary, *, purge_read=False):
         )
     ):
         raise HistorySourceError("payload")
-    if "scratch_binding" in settings and (
-        release not in HISTORY_SOURCE_SCRATCH_RELEASES
-        or type(settings["scratch_binding"]) is not dict
-        or settings["scratch_binding"].get("version") != release
-        or settings["scratch_binding"].get("home") != settings["home"]
-        or type(settings["scratch_source"]) is not str
-    ):
-        raise HistorySourceError("scratch-unverified")
     descriptor = None if purge_read else require_control_pipe()
     guards = {"__name__": "oc_box_source_guards"}
     exec(settings["guards"], guards)
@@ -1904,21 +1854,14 @@ def history_source_lease(binary, *, purge_read=False):
         return
     # Clear create-time secrets before *any* native command. Reuse only the
     # stdlib guard/environment helpers, not Reader's verified-stop lifetime.
-    retirement = {"verified": True}
-    binding = settings.get("scratch_binding", {})
-    if "stock_digest" in binding and (
-        type(binding["stock_digest"]) is not str
-        or re.fullmatch(r"[a-f0-9]{64}", binding["stock_digest"]) is None
-    ):
-        raise HistorySourceError("identity")
     with (
         _pinned_history_source_binary(
             binary,
-            settings["digest"] if purge_read else binding.get("stock_digest"),
+            settings["digest"] if purge_read else None,
             startup_deadline,
             inherited=purge_read,
         ) as (binary, recheck_binary),
-        _history_source_environment(settings, guards, exact, retirement) as (
+        _history_source_environment(settings, guards, exact) as (
             root,
             env,
             probe_data,
@@ -1937,7 +1880,6 @@ def history_source_lease(binary, *, purge_read=False):
                 raise HistorySourceError("identity")
             executable = _source_stat_identity(info)
         recheck_binary()
-        retirement["verified"] = False
         version = subprocess.run(
             [binary, "--version"],
             # Version attestation itself cannot see the ordinary source store.
@@ -1946,7 +1888,6 @@ def history_source_lease(binary, *, purge_read=False):
             text=True,
             timeout=_deadline_timeout(startup_deadline, 10),
         )
-        retirement["verified"] = True
         try:
             if version.returncode:
                 raise HistorySourceError("unsupported-version")
@@ -1980,7 +1921,6 @@ def history_source_lease(binary, *, purge_read=False):
         exit_info = {}
         _deadline_timeout(startup_deadline)
         recheck_binary()
-        retirement["verified"] = False
         with server(
             binary,
             exit_info=exit_info,
@@ -2022,10 +1962,7 @@ def history_source_lease(binary, *, purge_read=False):
                     )
                 )
             else:
-                ready = {"endpoint": request.endpoint}
-                if "scratch_binding" in settings:
-                    ready["source"] = {"pid": request.child_pid, "cwd": str(root)}
-                write_control_record(descriptor, ready)
+                write_control_record(descriptor, {"endpoint": request.endpoint})
                 lease_deadline = time.monotonic() + 600
                 while request.alive():
                     if time.monotonic() >= lease_deadline:
@@ -2055,7 +1992,6 @@ def history_source_lease(binary, *, purge_read=False):
                 raise HistorySourceError("activity")
         if exit_info != {"code": 0, "forced": False}:
             raise HistorySourceError("cleanup-failed")
-        retirement["verified"] = True
         if exact:
             history_source_database(
                 guards, database, deadline=final_deadline, **database_options
