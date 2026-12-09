@@ -1,12 +1,18 @@
 """Closed manager-only staged archive operations using a synthetic native API."""
 
+from contextlib import nullcontext
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from oc_box import oc_box as box, workspace_control
+
 from tools.studio_installed_fixture import (
+    archive_session_scope as scope,
     archive_session_seed as seed,
     manager_archived_tree_stage as stage,
     manager_session_metadata as metadata,
@@ -18,12 +24,19 @@ from tools.studio_installed_fixture import (
 _DIRECTORY = "/fixture/project"
 _PROJECT = metadata.project_id(_DIRECTORY)
 _ROOT = metadata.profile._ROOT
+_BACKUP_ROOT = "ses_studio_backup_root"
+_BACKUP_CHILD = "ses_studio_backup_child"
+_BACKUP_TITLE = "Synthetic Studio encrypted tree"
 
 
 class _SyntheticNative:
-    def __init__(self, problem=None):
+    def __init__(self, problem=None, *, allowed_ids=None):
         self.problem = problem
+        self.allowed_ids = (
+            {target.ROOT, target.CHILD} if allowed_ids is None else set(allowed_ids)
+        )
         self.rows = {_ROOT: metadata.profile.planned_seed(_DIRECTORY, _PROJECT)}
+        self.message_ids = {row["id"] for row in self.rows[_ROOT]["messages"]}
         self.writes = []
 
     def get(self, ident):
@@ -33,8 +46,11 @@ class _SyntheticNative:
         if method == "POST":
             assert route == "/api/experimental/session/import"
             ident = data["info"]["id"]
-            assert ident in (target.ROOT, target.CHILD)
+            assert ident in self.allowed_ids and ident not in self.rows
             assert "archived" not in data["info"]["time"]
+            for message in data["messages"]:
+                assert message["id"] not in self.message_ids
+                self.message_ids.add(message["id"])
             self.writes.append((method, route, ident))
             self.rows[ident] = deepcopy(data)
             return {"data": {"id": ident}}
@@ -63,6 +79,13 @@ class _SyntheticNative:
 
 
 class ArchivedTreeStagingTests(unittest.TestCase):
+    def test_archived_tree_uses_distinct_ids_from_session_backup(self):
+        self.assertEqual(target.ROOT, "ses_studio_archived_root")
+        self.assertEqual(target.CHILD, "ses_studio_archived_child")
+        self.assertTrue(
+            {target.ROOT, target.CHILD}.isdisjoint({_BACKUP_ROOT, _BACKUP_CHILD, _ROOT})
+        )
+
     def test_archived_opt_in_patches_only_the_fixed_members_and_preserves_chat(self):
         for archived in (False, True):
             server = _SyntheticNative()
@@ -85,7 +108,10 @@ class ArchivedTreeStagingTests(unittest.TestCase):
                     side_effect=lambda get, ident: server.get(ident),
                 ),
                 patch.object(
-                    stage._ArchivedInspection, "before_write", autospec=True
+                    stage._ArchivedInspection,
+                    "admit_write",
+                    autospec=True,
+                    side_effect=lambda *_, **__: nullcontext(),
                 ) as guarded,
             ):
                 rows = seed._seed_tree(
@@ -116,6 +142,175 @@ class ArchivedTreeStagingTests(unittest.TestCase):
                 all(("archived" in row["info"]["time"]) is archived for row in rows)
             )
 
+    def test_archived_tree_and_session_backup_coexist_without_session_or_message_collision(
+        self,
+    ):
+        server = _SyntheticNative(
+            allowed_ids={target.ROOT, target.CHILD, _BACKUP_ROOT, _BACKUP_CHILD}
+        )
+        original = SimpleNamespace(
+            root=_ROOT,
+            staged=SimpleNamespace(_paths=(_DIRECTORY, "/fixture/home")),
+            has_archived_tree=False,
+        )
+        until = monotonic() + 5
+        action = stage._ArchivedInspection(None, original, until)
+        with (
+            patch.object(seed.native, "history_source_quiet"),
+            patch.object(seed.native, "web_session_info", side_effect=lambda row: row),
+            patch.object(
+                seed.native,
+                "checked_export",
+                side_effect=lambda get, ident: server.get(ident),
+            ),
+            patch.object(
+                stage._ArchivedInspection,
+                "admit_write",
+                autospec=True,
+                side_effect=lambda *_, **__: nullcontext(),
+            ),
+        ):
+            archived_rows = seed._seed_tree(
+                server.request,
+                original,
+                _PROJECT,
+                _DIRECTORY,
+                until,
+                archived_inspection=action,
+                verify_native=Mock(),
+            )
+            self.assertEqual(
+                tuple(row["info"]["id"] for row in archived_rows),
+                (target.ROOT, target.CHILD),
+            )
+            original.has_archived_tree = True
+            archived_before = {
+                ident: server.get(ident) for ident in (_ROOT, target.ROOT, target.CHILD)
+            }
+            # Colliding scope IDs must refuse cleanly.
+            with (
+                patch.object(scope, "ROOT", target.ROOT),
+                patch.object(scope, "CHILD", target.CHILD),
+                patch.object(scope, "MEMBERS", (target.ROOT, target.CHILD)),
+                self.assertRaises(seed.SessionTreeUnverified),
+            ):
+                seed._seed_tree(
+                    server.request,
+                    original,
+                    _PROJECT,
+                    _DIRECTORY,
+                    until,
+                    verify_native=Mock(),
+                )
+            # Distinct backup IDs coexist cleanly alongside the archived tree.
+            with (
+                patch.object(scope, "ROOT", _BACKUP_ROOT),
+                patch.object(scope, "CHILD", _BACKUP_CHILD),
+                patch.object(scope, "MEMBERS", (_BACKUP_ROOT, _BACKUP_CHILD)),
+                patch.object(scope, "TITLE", _BACKUP_TITLE),
+            ):
+                backup_rows = seed._seed_tree(
+                    server.request,
+                    original,
+                    _PROJECT,
+                    _DIRECTORY,
+                    until,
+                    verify_native=Mock(),
+                )
+        self.assertEqual(
+            tuple(row["info"]["id"] for row in backup_rows),
+            (_BACKUP_ROOT, _BACKUP_CHILD),
+        )
+        self.assertEqual(
+            set(server.rows),
+            {_ROOT, target.ROOT, target.CHILD, _BACKUP_ROOT, _BACKUP_CHILD},
+        )
+        for ident, prior in archived_before.items():
+            self.assertEqual(server.get(ident), prior)
+
+    def test_admit_write_holds_workspace_lock_and_stop_admission_and_catches_stop_race(
+        self,
+    ):
+        for race in (
+            None,
+            "before-write",
+            "during-write",
+            "running-during-write",
+            "held-admission",
+        ):
+            with self.subTest(race=race), TemporaryDirectory() as tmp:
+                registry = Path(tmp) / "registry"
+                ws = registry / "workspaces" / ("a" * 32)
+                ws.mkdir(parents=True, mode=0o700)
+                path = ws / "workspace.json"
+                path.write_text('{"id":"' + "a" * 32 + '"}\n', encoding="ascii")
+                path.chmod(0o600)
+                stopped = {"ok": True}
+
+                def require_stopped(*, deadline):
+                    if not stopped["ok"]:
+                        raise workspace_setup.WorkspaceSetupRefused("running")
+
+                enrolled = SimpleNamespace(enrollment_is_current=lambda stage_obj: True)
+                original = SimpleNamespace(
+                    path=path,
+                    root=_ROOT,
+                    staged=SimpleNamespace(_unused_case=True),
+                    _manager_seed=enrolled,
+                    require_initial=Mock(),
+                    require_stopped=Mock(side_effect=require_stopped),
+                )
+                until = monotonic() + 5
+                action = stage._ArchivedInspection(object(), original, until)
+                verify_native = Mock()
+                with (
+                    patch.object(workspace_setup, "admit_manager_seed"),
+                    box.workspace_lock(path),
+                ):
+                    action.admit()
+                    token = action.capture_stop()
+                    self.assertTrue(workspace_control.unchanged(path, token))
+                    if race == "before-write":
+                        workspace_control.request_stop(path)
+                        dispatched = False
+                        with self.assertRaises(stage.ArchivedTreeStageUnverified):
+                            with action.admit_write(verify_native):
+                                dispatched = True
+                        self.assertFalse(dispatched)
+                        continue
+                    if race == "held-admission":
+                        with (
+                            workspace_control.admission(path, timeout=0),
+                            patch.object(workspace_control, "DEFAULT_TIMEOUT", 0.05),
+                            self.assertRaises(workspace_control.ControlError),
+                        ):
+                            with action.admit_write(verify_native):
+                                self.fail("entered write while admission held")
+                        continue
+                    if race is None:
+                        with action.admit_write(verify_native):
+                            # Exclusive admission lock must be held across the write.
+                            with self.assertRaises(
+                                workspace_control.ControlError
+                            ) as exc:
+                                with workspace_control.admission(path, timeout=0):
+                                    self.fail("admission lock was not held")
+                            self.assertEqual(exc.exception.category, "control-timeout")
+                        self.assertEqual(verify_native.call_count, 2)
+                        self.assertEqual(original.require_stopped.call_count, 4)
+                    else:
+                        with self.assertRaises(
+                            (
+                                stage.ArchivedTreeStageUnverified,
+                                workspace_setup.WorkspaceSetupRefused,
+                            )
+                        ):
+                            with action.admit_write(verify_native):
+                                if race == "during-write":
+                                    workspace_control.request_stop(path)
+                                elif race == "running-during-write":
+                                    stopped["ok"] = False
+
     def test_false_ack_changed_chat_edge_or_messages_prevent_stage_completion(self):
         for problem in ("false-ack", "chat-changed", "foreign-edge", "message-changed"):
             with self.subTest(problem=problem):
@@ -136,7 +331,11 @@ class ArchivedTreeStagingTests(unittest.TestCase):
                         "checked_export",
                         side_effect=lambda get, ident: server.get(ident),
                     ),
-                    patch.object(stage._ArchivedInspection, "before_write"),
+                    patch.object(
+                        stage._ArchivedInspection,
+                        "admit_write",
+                        side_effect=lambda *_, **__: nullcontext(),
+                    ),
                     self.assertRaises(stage.ArchivedTreeStageUnverified),
                 ):
                     seed._seed_tree(

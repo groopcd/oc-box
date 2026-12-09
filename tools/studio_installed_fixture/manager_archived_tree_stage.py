@@ -1,5 +1,6 @@
 """Explicit, pre-primary staging for the exact synthetic Sessions inspection tree."""
 
+from contextlib import contextmanager
 from time import monotonic
 
 from oc_box import opencode_v2_io as native
@@ -30,16 +31,40 @@ class _ArchivedInspection:
         self.original, self.deadline = original, deadline
         self.spent = False
         self._lock = None
+        self._stop_token = None
 
     def admit(self):
         workspace_setup.admit_manager_seed(self.handoff, self.original)
         lock = workspace_service.LIFECYCLE_LOCK.get()
         _require(
-            self._lock is None and type(lock) is tuple and lock[0] == self.original.path
+            self._lock is None
+            and self._stop_token is None
+            and type(lock) is tuple
+            and lock[0] == self.original.path
         )
         self.original.require_initial(deadline=self.deadline)
+        _require(workspace_control.observe(self.original.path) is None)
         self._lock = lock
         self.current()
+
+    def capture_stop(self):
+        """Initialize the reviewed stop baseline under the held workspace lock."""
+        self.require_enrolled()
+        _require(
+            self._stop_token is None
+            and monotonic() < self.deadline
+            and self.original.staged._unused_case
+            and workspace_control.observe(self.original.path) is None
+        )
+        self.original.require_stopped(deadline=self.deadline)
+        token = workspace_control.capture_reviewed(self.original.path, None)
+        _require(
+            type(token) is str
+            and workspace_control.unchanged(self.original.path, token) is True
+            and monotonic() < self.deadline
+        )
+        self._stop_token = token
+        return token
 
     def require_enrolled(self):
         seed_stage = self.original._manager_seed
@@ -81,27 +106,60 @@ class _ArchivedInspection:
             and self._lock is not None
             and workspace_service.LIFECYCLE_LOCK.get() is self._lock
             and original.staged._unused_case
-            and workspace_control.observe(original.path) is None
         )
+        if self._stop_token is None:
+            _require(workspace_control.observe(original.path) is None)
+        else:
+            _require(
+                workspace_control.unchanged(original.path, self._stop_token) is True
+            )
         original.require_stopped(deadline=self.deadline)
         _require(monotonic() < self.deadline)
 
-    def before_write(self, verify_native):
-        # The outer workspace lock and stopped checks stay active throughout
-        # the seed launch. The native helper uses its own fenced cwd and env.
+    @contextmanager
+    def admit_write(self, verify_native):
+        """Hold workspace lock + stop admission and recheck stopped state & token."""
         self.require_enrolled()
         _require(
-            monotonic() < self.deadline
+            self._stop_token is not None
+            and monotonic() < self.deadline
             and self.original.staged._unused_case
-            and workspace_control.observe(self.original.path) is None
         )
-        verify_native()
-        # The independent stop writer can still publish between this sample
-        # and native dispatch. Never hold its gate across a native request.
-        _require(
-            monotonic() < self.deadline
-            and workspace_control.observe(self.original.path) is None
+        timeout = min(
+            workspace_control.DEFAULT_TIMEOUT,
+            max(0.0, self.deadline - monotonic()),
         )
+        _require(timeout > 0)
+        with workspace_control.admission(self.original.path, timeout=timeout):
+            _require(
+                workspace_service.LIFECYCLE_LOCK.get() is self._lock
+                and self.original.staged._unused_case
+                and workspace_control.unchanged(self.original.path, self._stop_token)
+                is True
+                and monotonic() < self.deadline
+            )
+            self.original.require_stopped(deadline=self.deadline)
+            verify_native()
+            _require(
+                workspace_control.unchanged(self.original.path, self._stop_token)
+                is True
+                and monotonic() < self.deadline
+            )
+            yield
+            _require(
+                workspace_service.LIFECYCLE_LOCK.get() is self._lock
+                and self.original.staged._unused_case
+                and workspace_control.unchanged(self.original.path, self._stop_token)
+                is True
+                and monotonic() < self.deadline
+            )
+            self.original.require_stopped(deadline=self.deadline)
+            verify_native()
+            _require(
+                workspace_control.unchanged(self.original.path, self._stop_token)
+                is True
+                and monotonic() < self.deadline
+            )
 
     def verify_remaining_chat(self, get, inventory, chat, deadline):
         _require(
@@ -148,16 +206,16 @@ class _ArchivedInspection:
                 and get("GET", f"/api/experimental/session/{ident}/terminal")
                 == {"data": []}
             )
-            self.before_write(verify_native)
-            # This is the stock manager's native archive operation, never
-            # an import-time archive timestamp or an SQLite write.
-            request(
-                "PATCH",
-                route,
-                {"archived": True},
-                deadline=min(deadline, monotonic() + 8),
-                max_body=8192,
-            )
+            with self.admit_write(verify_native):
+                # This is the stock manager's native archive operation, never
+                # an import-time archive timestamp or an SQLite write.
+                request(
+                    "PATCH",
+                    route,
+                    {"archived": True},
+                    deadline=min(deadline, monotonic() + 8),
+                    max_body=8192,
+                )
             after = inventory()
             _require(
                 set(after) == expected
@@ -239,6 +297,7 @@ def prepare(handoff, original, *, approved, deadline):
             and type(original) is workspace_setup.PreparedSendWorkspace
             and callable(original._manager_seed)
             and original.root == metadata.profile._ROOT
+            and target.ROOT != target.CHILD
             and original.root not in (target.ROOT, target.CHILD)
             and type(deadline) in (float, int)
             and 0 < deadline - monotonic() <= 90

@@ -381,6 +381,7 @@ class PreparedLifetime(unittest.TestCase):
             "stopped-interrupt",
             "manager-stage",
             "fail-manager-stage",
+            "manager-stop-race",
             "manager-owner-changed",
         ):
             with self.subTest(mode=mode), ExitStack() as stack:
@@ -524,6 +525,7 @@ class PreparedLifetime(unittest.TestCase):
                         if mode in (
                             "manager-stage",
                             "fail-manager-stage",
+                            "manager-stop-race",
                             "manager-owner-changed",
                         ):
                             request = Mock(
@@ -548,39 +550,50 @@ class PreparedLifetime(unittest.TestCase):
                                 self.assertEqual(
                                     environment["OPENCODE_DB"], setup.prepared._DB
                                 )
-                                with self.assertRaises(setup.WorkspaceSetupRefused):
-                                    selected.require_initial(deadline=deadline)
+                                if not selected.has_archived_tree:
+                                    with self.assertRaises(setup.WorkspaceSetupRefused):
+                                        selected.require_initial(deadline=deadline)
                                 yield request
                                 exit_info.update(code=0, forced=False)
 
-                            def manager_write(*args, archived_inspection, **kwargs):
+                            def manager_write(
+                                *args, archived_inspection=None, **kwargs
+                            ):
                                 self.assertIs(args[0], request)
                                 self.assertIs(args[1], selected)
-                                archived_inspection.before_write(
+                                if archived_inspection is None:
+                                    return [{"messages": []}, {"messages": []}]
+                                with archived_inspection.admit_write(
                                     kwargs["verify_native"]
-                                )
-                                foreign = manager._ArchivedInspection(
-                                    handoff, selected, deadline
-                                )
-                                foreign._lock = archived_inspection._lock
-                                with self.assertRaises(
-                                    manager.seed.SessionTreeUnverified
                                 ):
-                                    manager.seed.prepare_archived_inspection(
-                                        handoff,
-                                        selected,
-                                        foreign,
-                                        deadline=deadline,
+                                    foreign = manager._ArchivedInspection(
+                                        handoff, selected, deadline
                                     )
-                                with (
-                                    closing(sqlite3.connect(database)) as connection,
-                                    connection,
-                                ):
-                                    connection.execute(
-                                        "INSERT INTO fixture(id) VALUES ('synthetic')"
-                                    )
-                                if mode == "fail-manager-stage":
-                                    raise manager.ArchivedTreeStageUnverified()
+                                    foreign._lock = archived_inspection._lock
+                                    with self.assertRaises(
+                                        manager.seed.SessionTreeUnverified
+                                    ):
+                                        manager.seed.prepare_archived_inspection(
+                                            handoff,
+                                            selected,
+                                            foreign,
+                                            deadline=deadline,
+                                        )
+                                    with (
+                                        closing(
+                                            sqlite3.connect(database)
+                                        ) as connection,
+                                        connection,
+                                    ):
+                                        connection.execute(
+                                            "INSERT INTO fixture(id) VALUES ('synthetic')"
+                                        )
+                                    if mode == "manager-stop-race":
+                                        setup.workspace_control.request_stop(
+                                            selected.path
+                                        )
+                                    if mode == "fail-manager-stage":
+                                        raise manager.ArchivedTreeStageUnverified()
                                 archived_inspection.spent = True
                                 return [{"messages": []}, {"messages": []}]
 
@@ -685,34 +698,91 @@ class PreparedLifetime(unittest.TestCase):
                                     selected.require_initial(deadline=deadline)
                                 elif mode == "manager-stage":
                                     self.assertEqual(stage_once().chat, selected.root)
+                                    self.assertTrue(selected.has_archived_tree)
+                                    self.assertIsNotNone(
+                                        setup.workspace_control.observe(selected.path)
+                                    )
                                     selected.require_initial(deadline=deadline)
+                                    selected.require_session_backup_seed(
+                                        initial=False, deadline=deadline
+                                    )
                                 else:
                                     with self.assertRaises(
                                         manager.ArchivedTreeStageUnverified
                                     ):
                                         stage_once()
+                                    self.assertFalse(selected.has_archived_tree)
                                     with self.assertRaises(setup.WorkspaceSetupRefused):
                                         selected.require_initial(deadline=deadline)
                                 if mode != "manager-owner-changed":
                                     server.assert_called_once()
                                     write.assert_called_once()
-                                    with self.assertRaises(
-                                        manager.seed.SessionTreeUnverified
-                                    ):
-                                        manager.seed.prepare(
-                                            handoff,
-                                            selected,
-                                            deadline=deadline,
-                                            send_evidence=(object(),),
+                                    if mode == "manager-stage":
+                                        with (
+                                            patch.object(
+                                                manager.seed.scope,
+                                                "ROOT",
+                                                "ses_studio_backup_root",
+                                            ),
+                                            patch.object(
+                                                manager.seed.scope,
+                                                "CHILD",
+                                                "ses_studio_backup_child",
+                                            ),
+                                            patch.object(
+                                                manager.seed.scope,
+                                                "MEMBERS",
+                                                (
+                                                    "ses_studio_backup_root",
+                                                    "ses_studio_backup_child",
+                                                ),
+                                            ),
+                                        ):
+                                            backup_seed = manager.seed.prepare(
+                                                handoff,
+                                                selected,
+                                                deadline=deadline,
+                                                send_evidence=(object(),),
+                                            )
+                                        self.assertEqual(
+                                            backup_seed.members[0][0],
+                                            "ses_studio_backup_root",
                                         )
-                                    server.assert_called_once()
-                                    write.assert_called_once()
+                                        self.assertEqual(server.call_count, 2)
+                                        self.assertEqual(write.call_count, 2)
+                                    else:
+                                        with self.assertRaises(
+                                            manager.seed.SessionTreeUnverified
+                                        ):
+                                            manager.seed.prepare(
+                                                handoff,
+                                                selected,
+                                                deadline=deadline,
+                                                send_evidence=(object(),),
+                                            )
+                                        server.assert_called_once()
+                                        write.assert_called_once()
                                     with self.assertRaises(
                                         manager.ArchivedTreeStageUnverified
                                     ):
                                         stage_once()
-                                    server.assert_called_once()
-                                    write.assert_called_once()
+                                    self.assertEqual(
+                                        server.call_count,
+                                        2 if mode == "manager-stage" else 1,
+                                    )
+                                    self.assertEqual(
+                                        write.call_count,
+                                        2 if mode == "manager-stage" else 1,
+                                    )
+                                    if mode == "manager-stage":
+                                        # A later stop intent invalidates initial admission.
+                                        setup.workspace_control.request_stop(
+                                            selected.path
+                                        )
+                                        with self.assertRaises(
+                                            setup.WorkspaceSetupRefused
+                                        ):
+                                            selected.require_initial(deadline=deadline)
                         with database.open("ab") as stream:
                             stream.write(b"changed")
                         with self.assertRaises(setup.WorkspaceSetupRefused):

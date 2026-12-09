@@ -1,6 +1,6 @@
 """Add one independently checked synthetic tree beside the original Chat root."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from hashlib import sha256
 import os
@@ -18,9 +18,10 @@ from oc_box import (
 )
 from oc_box import web_studio_guest_prepared_profile as prepared
 
-from . import provider_profile as profile
+from . import archive_session_scope as scope
 from . import archive_stopped_history
-from .archive_session_scope import CHILD, MEMBERS, ROOT, TITLE, Seed
+from . import provider_profile as profile
+from . import session_tree_target as target
 
 
 class SessionTreeUnverified(ValueError):
@@ -33,18 +34,40 @@ def _require(ok):
         raise SessionTreeUnverified()
 
 
-def _planned(directory, project):
+def _tree_spec(*, archived):
+    if archived:
+        return (
+            target.ROOT,
+            target.CHILD,
+            (target.ROOT, target.CHILD),
+            target.TITLE,
+            "_archived_tree",
+            "Synthetic archived member",
+        )
+    _require(scope.MEMBERS == (scope.ROOT, scope.CHILD))
+    return (
+        scope.ROOT,
+        scope.CHILD,
+        scope.MEMBERS,
+        scope.TITLE,
+        "_tree",
+        "Synthetic archive member",
+    )
+
+
+def _planned(directory, project, *, archived=False):
+    root, _, members, title, suffix, prompt = _tree_spec(archived=archived)
     plans = []
-    for index, ident in enumerate(MEMBERS):
+    for index, ident in enumerate(members):
         plan = deepcopy(profile.planned_seed(directory, project))
         info = plan["info"]
-        info.update(id=ident, title=TITLE if index == 0 else TITLE + " child")
+        info.update(id=ident, title=title if index == 0 else title + " child")
         if index:
-            info["parentID"] = ROOT
+            info["parentID"] = root
         for message in plan["messages"]:
-            message["id"] += f"_tree_{index}"
+            message["id"] += f"{suffix}_{index}"
             if message["type"] == "user":
-                message["text"] = f"Synthetic archive member {index}"
+                message["text"] = f"{prompt} {index}"
         plans.append(plan)
     return plans
 
@@ -109,6 +132,23 @@ def _seed_tree(
     archived_inspection=None,
     verify_native=None,
 ):
+    archived = archived_inspection is not None
+    tree_root, tree_child, tree_members, _, _, _ = _tree_spec(archived=archived)
+    has_archived = (not archived) and getattr(
+        original, "has_archived_tree", False
+    ) is True
+    if has_archived:
+        _require(
+            {tree_root, tree_child}.isdisjoint(
+                {original.root, target.ROOT, target.CHILD}
+            )
+        )
+        expected_before = {original.root, target.ROOT, target.CHILD}
+    else:
+        _require(original.root not in tree_members and tree_root != tree_child)
+        expected_before = {original.root}
+    max_items = len(expected_before) + len(tree_members)
+
     def get(method, route, **bounds):
         _require(method == "GET")
         return request(
@@ -121,7 +161,11 @@ def _seed_tree(
     def inventory():
         page = get("GET", "/api/session?limit=8&order=asc")
         items, cursor = page["data"], page["cursor"]
-        _require(type(items) is list and 1 <= len(items) <= 3 and type(cursor) is dict)
+        _require(
+            type(items) is list
+            and 1 <= len(items) <= max_items
+            and type(cursor) is dict
+        )
         if following := cursor.get("next"):
             final = get(
                 "GET",
@@ -134,32 +178,51 @@ def _seed_tree(
 
     native.history_source_quiet(get, deadline=deadline, exact=True)
     before = inventory()
-    _require(set(before) == {original.root})
+    _require(set(before) == expected_before)
     chat = native.checked_export(get, original.root)
     verify_send_messages(chat, original.root, send_evidence)
+    before_archived = {}
+    if has_archived:
+        for ident, parent, title in (
+            (target.ROOT, None, target.TITLE),
+            (target.CHILD, target.ROOT, target.TITLE + " child"),
+        ):
+            row = before[ident]
+            _require(
+                row["id"] == ident
+                and row["title"] == title
+                and row.get("parentID") == parent
+                and type(row["time"].get("archived")) is int
+                and 0 < row["time"]["archived"] < 2**53
+            )
+            before_archived[ident] = native.checked_export(get, ident)
     if archived_inspection is not None:
         archived_inspection.verify_chat(chat, project)
         archived_inspection.verify_remaining_chat(get, inventory, chat, deadline)
     selected = []
-    plans = _planned(directory, project)
+    plans = _planned(directory, project, archived=archived)
     for plan in plans:
         wanted = plan["info"]
-        if archived_inspection is not None:
-            archived_inspection.before_write(verify_native)
-        reply = request(
-            "POST",
-            "/api/experimental/session/import",
-            plan,
-            deadline=min(deadline, monotonic() + 8),
-            max_body=128 * 1024,
+        guard = (
+            archived_inspection.admit_write(verify_native)
+            if archived_inspection is not None
+            else nullcontext()
         )
+        with guard:
+            reply = request(
+                "POST",
+                "/api/experimental/session/import",
+                plan,
+                deadline=min(deadline, monotonic() + 8),
+                max_body=128 * 1024,
+            )
         _require(
             type(reply) is dict
             and reply.keys() == {"data"}
             and reply["data"]["id"] == wanted["id"]
         )
     rows = inventory()
-    _require(set(rows) == {original.root, *MEMBERS})
+    _require(set(rows) == expected_before | set(tree_members))
     for plan in plans:
         wanted = plan["info"]
         ident = wanted["id"]
@@ -191,6 +254,12 @@ def _seed_tree(
         and session_backups._json(native.checked_export(get, original.root))
         == session_backups._json(chat)
     )
+    for ident, prior in before_archived.items():
+        _require(
+            rows[ident] == before[ident]
+            and session_backups._json(native.checked_export(get, ident))
+            == session_backups._json(prior)
+        )
     native.history_source_quiet(get, deadline=deadline, exact=True)
     if archived_inspection is not None:
         return archived_inspection.archive(
@@ -263,6 +332,12 @@ def _prepare(
                 original.require_stopped(deadline=deadline)
             else:
                 original.require_initial(deadline=deadline)
+            if getattr(original, "has_archived_tree", False) is True:
+                _require(
+                    {scope.ROOT, scope.CHILD}.isdisjoint(
+                        {original.root, target.ROOT, target.CHILD}
+                    )
+                )
         data = handoff.receipt
         binary, digest = handoff.args.opencode_v2, data["native_sha256"]
         _require(re.fullmatch(r"[a-f0-9]{64}", digest))
@@ -353,24 +428,27 @@ def _prepare(
             archived_inspection.current()
         else:
             original.require_stopped(deadline=deadline)
+        tree_root, tree_child, _, _, _, _ = _tree_spec(
+            archived=archived_inspection is not None
+        )
         payload = {
             "source": {
                 "origin": "workspace",
                 "store": original.workspace_id,
-                "id": ROOT,
+                "id": tree_root,
             },
             "sessions": selected,
         }
         session_backups._review(payload)
         members = (
-            (ROOT, None, ident, directory, None, None),
-            (CHILD, ROOT, ident, directory, None, None),
+            (tree_root, None, ident, directory, None, None),
+            (tree_child, tree_root, ident, directory, None, None),
         )
         messages = tuple(
             sha256(session_backups._json(entry["messages"])).digest()
             for entry in selected
         )
-        return Seed(
+        return scope.Seed(
             original.root,
             ident,
             directory,

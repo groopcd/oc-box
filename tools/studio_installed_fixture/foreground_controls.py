@@ -13,7 +13,9 @@ Send slots retired, one authenticated packet and EOF, and its exact zero reap.
 
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
+import json
 import os
+import select
 import socket
 import struct
 from threading import active_count, current_thread, main_thread
@@ -34,7 +36,14 @@ _SECOND = 10**9
 _MAX_SECONDS = 600
 _RESULT = b"OSR1"
 _REPEAT_RESULT = b"OSR2"
+_DEFERRED_RESULT = b"OSR3"
 _TERMINAL_CASE_PREFIX = b"OST1\0"
+_DEFERRED_CASE_PREFIX = b"OSD1\0"
+_DEFERRED_RESULT_LIMIT = 8192
+# Linux x86_64 UAPI; not all supported Python builds expose these names.
+_SO_PASSPIDFD = getattr(socket, "SO_PASSPIDFD", 76)
+_SCM_PIDFD = getattr(socket, "SCM_PIDFD", 4)
+_FD = struct.Struct("=i")
 _RESULT_FIELDS = {"binding", "browser", "case_sha256", "role", "sends"}
 _REPEAT_PROOF_FIELDS = {
     "repeat_before_send_turns_sha256",
@@ -101,7 +110,175 @@ def _case_browser(role, browser):
     )
 
 
-def _result_record(scope, role, browser, case_sha256, evidence, *, repeat=None):
+def _case_options(case_plan):
+    """Parse canonical primary-only feature prefixes without altering payload bytes."""
+    _require(type(case_plan) is bytes and len(case_plan) <= _CASE_MAX)
+    rest = case_plan
+    terminal = rest.startswith(_TERMINAL_CASE_PREFIX)
+    if terminal:
+        rest = rest[len(_TERMINAL_CASE_PREFIX) :]
+    deferred = rest.startswith(_DEFERRED_CASE_PREFIX)
+    if deferred:
+        rest = rest[len(_DEFERRED_CASE_PREFIX) :]
+    _require(
+        not rest.startswith(_TERMINAL_CASE_PREFIX)
+        and not rest.startswith(_DEFERRED_CASE_PREFIX)
+        and (not (terminal or deferred) or bool(rest))
+    )
+    return terminal, deferred, rest
+
+
+def _pidfd_matches_pid(pidfd, pid):
+    if type(pidfd) is not int or pidfd < 3 or os.get_inheritable(pidfd):
+        return False
+    try:
+        with open(f"/proc/self/fdinfo/{pidfd}", "rb") as stream:
+            raw = stream.read(4097)
+    except OSError:
+        return False
+    if len(raw) > 4096:
+        return False
+    lines = raw.splitlines()
+    return (
+        lines.count(f"Pid:\t{pid}".encode("ascii")) == 1
+        and lines.count(f"NSpid:\t{pid}".encode("ascii")) == 1
+    )
+
+
+def _same_pidfd(pidfd, held):
+    if not _pidfd_matches_pid(pidfd, held._pid) or held._pidfd is None:
+        return False
+    try:
+        expected = os.waitid(
+            os.P_PIDFD, held._pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT
+        )
+        actual = os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if expected is None and actual is not None:
+            expected = os.waitid(
+                os.P_PIDFD, held._pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT
+            )
+        if expected != actual:
+            return False
+        return os.path.samestat(os.fstat(pidfd), os.fstat(held._pidfd))
+    except OSError:
+        return False
+
+
+def _read_authenticated(sock, peer_pid, check_pidfd, current, deadline, *, limit):
+    ancillary_space = socket.CMSG_SPACE(send._CRED.size) + socket.CMSG_SPACE(_FD.size)
+    while True:
+        current()
+        try:
+            data, controls, flags, _ = sock.recvmsg(
+                limit, ancillary_space, socket.MSG_CMSG_CLOEXEC
+            )
+        except BlockingIOError:
+            send._poll(sock, select.POLLIN, min(send._STEP, send._remaining(deadline)))
+            continue
+        descriptors = []
+        pidfds = []
+        creds = []
+        unexpected = False
+        for level, kind, value in controls:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                creds.append(value)
+            elif (level, kind) == (socket.SOL_SOCKET, _SCM_PIDFD):
+                for (fd,) in _FD.iter_unpack(
+                    value[: len(value) // _FD.size * _FD.size]
+                ):
+                    descriptors.append(fd)
+                    pidfds.append(fd)
+                if len(value) != _FD.size:
+                    unexpected = True
+            elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                unexpected = True
+                for (fd,) in _FD.iter_unpack(
+                    value[: len(value) // _FD.size * _FD.size]
+                ):
+                    descriptors.append(fd)
+            else:
+                unexpected = True
+        try:
+            _result_require(
+                not unexpected and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            )
+            if not data and not controls:
+                current()
+                return b""
+            _result_require(
+                bool(data)
+                and creds == [send._credentials(peer_pid)]
+                and len(pidfds) == 1
+                and check_pidfd(pidfds[0])
+            )
+            current()
+            return data
+        finally:
+            for fd in descriptors:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _read_authenticated_one(sock, held, current, deadline, *, limit):
+    """Read one packet + strict EOF authenticated by SO_PASSCRED and SO_PASSPIDFD."""
+    sock.setsockopt(socket.SOL_SOCKET, _SO_PASSPIDFD, 1)
+    check = lambda pidfd: _same_pidfd(pidfd, held)
+    packet = _read_authenticated(sock, held._pid, check, current, deadline, limit=limit)
+    _result_require(
+        bool(packet)
+        and _read_authenticated(sock, held._pid, check, current, deadline, limit=limit)
+        == b""
+    )
+    return packet
+
+
+def _read_parent_authenticated_one(sock, parent_pid, current, deadline, *, limit):
+    """Read one parent packet + strict EOF authenticated by SO_PASSCRED + SO_PASSPIDFD."""
+    sock.setsockopt(socket.SOL_SOCKET, _SO_PASSPIDFD, 1)
+    check = lambda pidfd: (
+        os.getppid() == parent_pid and _pidfd_matches_pid(pidfd, parent_pid)
+    )
+    packet = _read_authenticated(
+        sock, parent_pid, check, current, deadline, limit=limit
+    )
+    _result_require(
+        bool(packet)
+        and _read_authenticated(sock, parent_pid, check, current, deadline, limit=limit)
+        == b""
+    )
+    return packet
+
+
+def _encode_result(prefix, value, *, limit):
+    packet = prefix + json.dumps(
+        value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("ascii")
+    _result_require(len(packet) <= limit)
+    return packet
+
+
+def _decode_result(packet, prefix, keys, scope, *, limit):
+    _result_require(
+        type(packet) is bytes and len(packet) <= limit and packet.startswith(prefix)
+    )
+    try:
+        value = json.loads(packet[len(prefix) :].decode("ascii"))
+    except (ValueError, RecursionError, OverflowError):
+        raise ForegroundResultRefused(_RESULT_REFUSED) from None
+    _result_require(
+        type(value) is dict
+        and value.keys() == keys
+        and value["binding"] == scope._wire()
+        and packet == _encode_result(prefix, value, limit=limit)
+    )
+    return value
+
+
+def _result_record(
+    scope, role, browser, case_sha256, evidence, *, repeat=None, deferred=None
+):
     """Validate the fixed finalized fields independently of other evidence."""
     roles = _ROLES[role][1]
     _result_require(
@@ -136,12 +313,18 @@ def _result_record(scope, role, browser, case_sha256, evidence, *, repeat=None):
     )
     if role == "repeat":
         _result_require(
-            type(repeat) is dict
+            deferred is None
+            and type(repeat) is dict
             and repeat.keys() == _REPEAT_PROOF_FIELDS
             and all(map(release._sha, repeat.values()))
         )
     else:
         _result_require(repeat is None)
+        if deferred is not None:
+            from . import deferred_merge_inputs as merge_inputs
+
+            _result_require(type(deferred) is dict)
+            merge_inputs._decode_deferred(deferred, scope=scope, sends=evidence)
     return {
         "binding": scope._wire(),
         "browser": browser,
@@ -149,6 +332,7 @@ def _result_record(scope, role, browser, case_sha256, evidence, *, repeat=None):
         "role": role,
         "sends": evidence,
         **({"repeat": repeat} if repeat is not None else {}),
+        **({"deferred": deferred} if deferred is not None else {}),
     }
 
 
@@ -172,6 +356,10 @@ class ParentForegroundControls:
         self._reserved = self._spent = self._result_spent = False
         self._terminal_enabled = self._terminal_spent = False
         self._terminal_received = False
+        self._deferred_enabled = False
+        self._deferred_grant_sent = self._deferred_grant_delivered = False
+        self._deferred_enrolled = False
+        self._deferred_receipt = None
         self._scope = self._case_sha256 = None
         self.held = None
         self.repeat_proof = None
@@ -183,7 +371,6 @@ class ParentForegroundControls:
             self._result, self._result_loan = release._socketpair()
             cleanup.enter_context(self._result)
             cleanup.enter_context(self._result_loan)
-            self._result.shutdown(socket.SHUT_WR)
             cleanup.pop_all()
 
     def _owned(self):
@@ -194,20 +381,20 @@ class ParentForegroundControls:
         self._owned()
         _require(not (self._reserved or self._spent))
         scope = self._relay._scope
+        terminal, deferred, _ = _case_options(case_plan)
         _require(
             scope
             == release_scope(commit, admission, workspace, root, scope.container_sha256)
             and self._relay._phase
             == ("new" if self._role == "primary" else "collected")
-            and type(case_plan) is bytes
-            and len(case_plan) <= _CASE_MAX
         )
         _fresh(self._expires)
         self._scope = scope
         self._case_sha256 = sha256(case_plan).hexdigest()
-        self._terminal_enabled = self._role == "primary" and case_plan.startswith(
-            _TERMINAL_CASE_PREFIX
-        )
+        self._terminal_enabled = self._role == "primary" and terminal
+        self._deferred_enabled = self._role == "primary" and deferred
+        if not self._deferred_enabled:
+            self._result.shutdown(socket.SHUT_WR)
         self._reserved = True
 
     def grant(self, wire, process, pins, *, case_plan=b""):
@@ -267,6 +454,44 @@ class ParentForegroundControls:
             self._terminal_received = True
             return receipt
 
+    def deliver_deferred_grant(self, grant_relay):
+        """Deliver one collected earlier ODM1 packet on the primary result socket.
+
+        Call only after the primary child has completed bootstrap and adopted its
+        sockets (e.g., after ``take_invitation`` or once Send slots are active),
+        because sending on an ``SO_PASSCRED`` Unix socket triggers Linux
+        autobind on the parent endpoint.
+        """
+        from . import deferred_merge_grant as grant
+
+        self._owned()
+        _require(
+            self._role == "primary"
+            and self._deferred_enabled
+            and self._spent
+            and not self._deferred_grant_sent
+            and not self._result_spent
+            and self._result_loan.fileno() < 0
+            and type(grant_relay) is grant.GrantRelay
+            and grant_relay._scope == self._scope
+        )
+        self._deferred_grant_sent = True
+        grant_relay.deliver_on(self._result, self.held)
+        self._deferred_grant_delivered = True
+
+    def take_deferred_receipt(self):
+        """Consume the one-use cross-process DeferredReceipt after exact primary reap."""
+        self._owned()
+        receipt, self._deferred_receipt = self._deferred_receipt, None
+        _result_require(
+            self._role == "primary"
+            and self._deferred_enabled
+            and self._result_spent
+            and self._deferred_enrolled
+            and receipt is not None
+        )
+        return receipt
+
     def _collect_result(self):
         """Return fields only after this foreground's strict EOF and exact reap."""
         self._owned()
@@ -278,6 +503,7 @@ class ParentForegroundControls:
                 _result_require(
                     self._spent
                     and (not self._terminal_enabled or self._terminal_received)
+                    and (not self._deferred_enabled or self._deferred_grant_delivered)
                     and self._case_sha256 is not None
                     and self._result_loan.fileno() < 0
                     and type(held) is send.HeldSendChild
@@ -299,16 +525,39 @@ class ParentForegroundControls:
                     send._remaining(deadline)
                     held._peek()  # A still-pinned, unreaped zombie is valid here.
 
-                packet = release._read_one(self._result, held._pid, current, deadline)
+                limit = (
+                    _DEFERRED_RESULT_LIMIT if self._deferred_enabled else release._LIMIT
+                )
+                packet = _read_authenticated_one(
+                    self._result, held, current, deadline, limit=limit
+                )
+                deferred_raw = deferred_observed = None
                 if self._role == "repeat":
-                    record = release._decode(
-                        packet, _REPEAT_RESULT, _RESULT_FIELDS | {"repeat"}, self._scope
+                    record = _decode_result(
+                        packet,
+                        _REPEAT_RESULT,
+                        _RESULT_FIELDS | {"repeat"},
+                        self._scope,
+                        limit=limit,
                     )
                     repeat = record["repeat"]
                     _result_require(type(repeat) is dict)
+                elif self._deferred_enabled:
+                    from . import deferred_merge_inputs as merge_inputs
+
+                    record = _decode_result(
+                        packet,
+                        _DEFERRED_RESULT,
+                        _RESULT_FIELDS | {"deferred"},
+                        self._scope,
+                        limit=limit,
+                    )
+                    repeat = None
+                    deferred_raw = record["deferred"]
+                    _result_require(type(deferred_raw) is dict)
                 else:
-                    record = release._decode(
-                        packet, _RESULT, _RESULT_FIELDS, self._scope
+                    record = _decode_result(
+                        packet, _RESULT, _RESULT_FIELDS, self._scope, limit=limit
                     )
                     repeat = None
                 evidence = record["sends"]
@@ -321,8 +570,13 @@ class ParentForegroundControls:
                         self._case_sha256,
                         evidence,
                         repeat=repeat,
+                        deferred=deferred_raw,
                     )
                 )
+                if deferred_raw is not None:
+                    deferred_observed = merge_inputs._decode_deferred(
+                        deferred_raw, scope=self._scope, sends=evidence
+                    )
 
                 if self._role == "primary" and self._browser == "brave":
                     # Preserve the independent history release and its own
@@ -338,9 +592,15 @@ class ParentForegroundControls:
                     and held.exit_code == 0
                     and not held.custody_lost
                 )
-                self.repeat_proof = repeat
-                return evidence
+            if deferred_observed is not None:
+                self._deferred_receipt = merge_inputs._enroll_cross_process(
+                    self, deferred_observed, deadline=deadline
+                )
+            self.repeat_proof = repeat
+            return evidence
         except Exception:
+            self._deferred_enrolled = True
+            self._deferred_receipt = None
             raise ForegroundResultRefused(_RESULT_REFUSED) from None
 
     def _match_primary_release(self, evidence):
@@ -362,6 +622,9 @@ class ParentForegroundControls:
         """Cancel unretired Send slots; the case owns relay and exact child reap."""
         self._owned()
         self._spent = self._result_spent = True
+        self._terminal_spent = self._deferred_grant_sent = True
+        self._deferred_enrolled = True
+        self._deferred_receipt = None
         self._result.close()
         self._result_loan.close()
         for attempt in self.attempts:
@@ -382,15 +645,42 @@ class _ChildResult(release._ReleaseChild):
 
     def __init__(self, fd, scope, role, case_plan, *, deadline):
         super().__init__(fd, scope, deadline=deadline)
+        terminal, deferred, _ = _case_options(case_plan)
         self._role, self._case_sha256 = role, sha256(case_plan).hexdigest()
-        self._terminal_enabled = role == "primary" and case_plan.startswith(
-            _TERMINAL_CASE_PREFIX
-        )
+        self._terminal_enabled = role == "primary" and terminal
         self._terminal_spent = False
+        self._deferred_enabled = role == "primary" and deferred
+        self._deferred_grant_spent = False
+        self._deferred_grant_received = False
 
-    def publish(self, *, browser, evidence, repeat=None):
+    def receive_retired_grant(self, run):
+        """Consume the parent's one ODM1 packet on this primary control socket."""
+        from . import deferred_merge_grant as grant
+
+        return grant.receive_on(self, run)
+
+    def publish(self, *, browser, evidence, repeat=None, deferred=None):
         try:
             with self._use():
+                _result_require(not self._terminal_enabled or self._terminal_spent)
+                deferred_wire = None
+                if self._deferred_enabled:
+                    from . import deferred_merge_inputs as merge_inputs
+
+                    _result_require(
+                        self._role == "primary"
+                        and repeat is None
+                        and self._deferred_grant_received
+                        and deferred is not None
+                    )
+                    deferred_wire = merge_inputs._export_receipt(
+                        deferred,
+                        scope=self._scope,
+                        sends=evidence,
+                        deadline=self._deadline,
+                    )
+                else:
+                    _result_require(deferred is None)
                 record = _result_record(
                     self._scope,
                     self._role,
@@ -398,12 +688,23 @@ class _ChildResult(release._ReleaseChild):
                     self._case_sha256,
                     evidence,
                     repeat=repeat,
+                    deferred=deferred_wire,
+                )
+                prefix = (
+                    _DEFERRED_RESULT
+                    if deferred_wire is not None
+                    else _RESULT
+                    if repeat is None
+                    else _REPEAT_RESULT
+                )
+                limit = (
+                    _DEFERRED_RESULT_LIMIT
+                    if deferred_wire is not None
+                    else release._LIMIT
                 )
                 release._write_one(
                     self._sock,
-                    release._encode(
-                        _RESULT if repeat is None else _REPEAT_RESULT, record
-                    ),
+                    _encode_result(prefix, record, limit=limit),
                     self._current,
                 )
         except Exception:
