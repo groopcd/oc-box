@@ -38,10 +38,10 @@ _PANEL_DONORS = {
     "manager_session_metadata.py": "3443f4575099e5e3d0a82a7dd12271416ba274389de3207aa349ecec0c0b8d6b",
     "manager_session_tree.py": "4b81e4aee7cb9f5c2b1614c999b7676534d47fcda24a83e9e58880db9328050a",
     "session_tree_target.py": "4cfbcd7edbb5aad106c62fc62a1ced2580dce5dadc8211c45866d00ba01bcc13",
-    "foreground_clicks.py": "814ca8856e4437296185dd1d2debbc23e71ff392dc8b6dfa525701e6d680037d",
-    "xorg_click_scope.py": "49f0ff2437cb84caf13966f80d4a8828456721d936b72f0aa10e45b7f52bf23d",
+    "foreground_clicks.py": "24a5b8fcf5ec1ee991de6eb8d41123fcd0e280cd6448d9b584d3a0fe553230f8",
+    "xorg_click_scope.py": "1c12aef0389547b46bfbcc3ca92d088db9df369bc20ab85da84d9c2fde9ac47e",
     "xorg_click_supervisor.py": "761d13372fdf02c44d979951d86e09b2a0f0ebaef09d6586268764801e3276cb",
-    "x11_input.py": "8a3abbd7034d3257d855b0aa79019e7526aa211df1852dc3975f561357445ba4",
+    "x11_input.py": "690f066710e09d3cee8f7ea54cd2c66c5975f7ddff4abc37af10139f05497cdc",
 }
 _DEFERRED_ROUTES = (
     "session-merge-route-not-offered",

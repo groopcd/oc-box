@@ -307,7 +307,16 @@ def _consume(snapshot, nonce, target, point, device, source, start, end):
 
 @contextmanager
 def collect_output_click(
-    server, control, target, *, xres_opcode, device, source, arm_probe, deadline
+    server,
+    control,
+    target,
+    *,
+    xres_opcode,
+    device,
+    source,
+    arm_probe,
+    deadline,
+    allow_window_transition=False,
 ):
     """Arm one optional XI2 output witness on a separately admitted Xorg seat.
 
@@ -388,10 +397,20 @@ def collect_output_click(
                 and observation._end - observation._start <= _NS,
                 "xorg-trace-dispatch-unverified",
             )
-            _require(
-                _sample_recipient(control, target, xres_opcode, deadline) == point,
-                "xorg-trace-recipient-changed",
-            )
+            if allow_window_transition:
+                try:
+                    _require(
+                        _sample_recipient(control, target, xres_opcode, deadline)
+                        == point,
+                        "xorg-trace-recipient-changed",
+                    )
+                except delivery.DeliveryUnverified:
+                    control.quiet(deadline)
+            else:
+                _require(
+                    _sample_recipient(control, target, xres_opcode, deadline) == point,
+                    "xorg-trace-recipient-changed",
+                )
             _check_devices(control, xi_opcode, device, source, deadline)
         snapshot = take_snapshot()
         server.current()

@@ -20,8 +20,76 @@ from . import archive_session_button, archive_workspace_button, manager_panel_na
 from . import manager_sessions_actions, manager_storage_refresh
 from . import stock_browser, stock_window, x11_collect as x11, x11_delivery as delivery
 from . import terminal_attach_button, terminal_size_controls
-from . import xorg_click_loader, xorg_click_trace
+from . import xorg_click_loader, xorg_click_supervisor, xorg_click_trace
 from .x11_collect import _primary_mapping, _xtest_version
+
+
+def _hit_dock_resize(
+    binding, target, deadline, *, original_url, enabled, previous=None
+):
+    from . import manager_terminal_movement
+
+    return manager_terminal_movement.hit_dock_resize(
+        binding,
+        target,
+        deadline,
+        original_url=original_url,
+        enabled=enabled,
+        previous=previous,
+    )
+
+
+def _hit_popout(binding, target, deadline, *, original_url, enabled, previous=None):
+    from . import manager_terminal_movement
+
+    return manager_terminal_movement.hit_popout(
+        binding,
+        target,
+        deadline,
+        original_url=original_url,
+        enabled=enabled,
+        previous=previous,
+    )
+
+
+def _hit_redock(binding, target, deadline, *, original_url, enabled, previous=None):
+    from . import manager_terminal_movement
+
+    return manager_terminal_movement.hit_redock(
+        binding,
+        target,
+        deadline,
+        original_url=original_url,
+        enabled=enabled,
+        previous=previous,
+    )
+
+
+def _popup_document(binding, deadline):
+    from . import stock_terminal_window as term_window
+
+    anchors = binding._anchors
+    with binding._pinned_read(deadline=deadline) as read:
+        delivery._require(
+            read.bus_id() == anchors.bus_id, "x11-browser-document-unverified"
+        )
+        frames = term_window._frames(
+            read, anchors, binding._child.pid, binding._labels, 2
+        )
+        (popup_frame,) = frames - {anchors.frame}
+        popup = term_window._chrome(
+            read, anchors, popup_frame, stock_window._BLANK_URL, term_window._TITLE
+        )
+        return popup.document
+
+
+def _frame_count(binding, deadline):
+    anchors = binding._anchors
+    with binding._pinned_read(deadline=deadline) as read:
+        delivery._require(
+            read.bus_id() == anchors.bus_id, "x11-browser-document-unverified"
+        )
+        return len(read.children(anchors.app))
 
 
 _ACTIVE = WeakSet()
@@ -75,6 +143,21 @@ class _ViewButton(Enum):
         terminal_size_controls.LABEL,
         "push button",
     )
+    TERMINAL_DOCK_RESIZE = (
+        xorg_click_supervisor._TERMINAL_DOCK_RESIZE_ROLE,
+        "Resize local client",
+        "push button",
+    )
+    TERMINAL_POPOUT = (
+        xorg_click_supervisor._TERMINAL_POPOUT_ROLE,
+        "Open in new window",
+        "push button",
+    )
+    TERMINAL_REDOCK = (
+        xorg_click_supervisor._TERMINAL_REDOCK_ROLE,
+        "Return to dock and close window",
+        "push button",
+    )
     STORAGE_REFRESH = (
         manager_storage_refresh.ROLE,
         manager_storage_refresh.LABEL,
@@ -114,6 +197,9 @@ _VIEW_ROLES = {
     _ViewButton.SESSION_BACKUP_REQUEST: "session-backup-request",
     _ViewButton.TERMINAL_ATTACH: terminal_attach_button.ROLE,
     _ViewButton.TERMINAL_SIZE: terminal_size_controls.ROLE,
+    _ViewButton.TERMINAL_DOCK_RESIZE: xorg_click_supervisor._TERMINAL_DOCK_RESIZE_ROLE,
+    _ViewButton.TERMINAL_POPOUT: xorg_click_supervisor._TERMINAL_POPOUT_ROLE,
+    _ViewButton.TERMINAL_REDOCK: xorg_click_supervisor._TERMINAL_REDOCK_ROLE,
     _ViewButton.STORAGE_REFRESH: manager_storage_refresh.ROLE,
     _ViewButton.STORAGE_MEASURE: manager_storage_refresh.MEASURE_ROLE,
     _ViewButton.SESSIONS_REFRESH: manager_sessions_actions.REFRESH,
@@ -123,6 +209,9 @@ _VIEW_ROLES = {
 _PAIRED_PANEL_HITS = {
     _ViewButton.TERMINAL_ATTACH: terminal_attach_button.hit,
     _ViewButton.TERMINAL_SIZE: terminal_size_controls.hit,
+    _ViewButton.TERMINAL_DOCK_RESIZE: _hit_dock_resize,
+    _ViewButton.TERMINAL_POPOUT: _hit_popout,
+    _ViewButton.TERMINAL_REDOCK: _hit_redock,
     _ViewButton.STORAGE_REFRESH: manager_storage_refresh.hit,
     _ViewButton.STORAGE_MEASURE: manager_storage_refresh.hit_measure,
     _ViewButton.SESSIONS_REFRESH: manager_sessions_actions.hit_refresh,
@@ -597,6 +686,60 @@ def click_terminal_size_controls(
     )
 
 
+def click_terminal_dock_resize(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Apply only the reviewed exact-size Resize local client click."""
+    return _click_paired_panel_control(
+        browser,
+        tab,
+        _ViewButton.TERMINAL_DOCK_RESIZE,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def click_terminal_popout(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Deliver only the docked Open in new window click."""
+    return _click_paired_panel_control(
+        browser,
+        tab,
+        _ViewButton.TERMINAL_POPOUT,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
+def click_terminal_redock(
+    browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
+):
+    """Deliver only the popup's Return to dock and close window click."""
+    return _click_paired_panel_control(
+        browser,
+        tab,
+        _ViewButton.TERMINAL_REDOCK,
+        native_origin=native_origin,
+        root=root,
+        session=session,
+        window=window,
+        point=point,
+        deadline=deadline,
+        xi2_devices=xi2_devices,
+    )
+
+
 def click_storage_refresh(
     browser, tab, *, native_origin, root, session, window, point, deadline, xi2_devices
 ):
@@ -932,6 +1075,9 @@ def _arm_button(
                     _ViewButton.CHECK_ORIGINAL,
                     _ViewButton.TERMINAL_ATTACH,
                     _ViewButton.TERMINAL_SIZE,
+                    _ViewButton.TERMINAL_DOCK_RESIZE,
+                    _ViewButton.TERMINAL_POPOUT,
+                    _ViewButton.TERMINAL_REDOCK,
                     _ViewButton.STORAGE_REFRESH,
                     _ViewButton.STORAGE_MEASURE,
                     _ViewButton.SESSIONS_REFRESH,
@@ -1027,7 +1173,33 @@ def _arm_button(
             def sample(bound, *, expected=None, enabled):
                 same_session(bound)
                 x11._authority_current(authority, bound)
-                rect = x11._browser_point(browser, binding, target, bound)
+                if control is _ViewButton.TERMINAL_REDOCK and not enabled:
+                    path = _PAIRED_PANEL_HITS[control](
+                        binding,
+                        target,
+                        bound,
+                        original_url=original_url,
+                        enabled=False,
+                        previous=None if expected is None else expected[1],
+                    )
+                    if expected is not None and _frame_count(binding, bound) == 1:
+                        delivery._require(
+                            path == expected[1], "x11-xtest-target-changed"
+                        )
+                        _primary_mapping(wire, bound)
+                        server.current()
+                        wire.quiet(bound)
+                        return expected
+                if control is _ViewButton.TERMINAL_REDOCK:
+                    rect = x11._browser_point(
+                        browser,
+                        binding,
+                        target,
+                        bound,
+                        document=_popup_document(binding, bound),
+                    )
+                else:
+                    rect = x11._browser_point(browser, binding, target, bound)
                 if type(control) is stock_window.SendControl:
                     path = _hit(
                         binding,
@@ -1098,7 +1270,12 @@ def _arm_button(
                     _core_window(wire, target, bound)
                 _primary_mapping(wire, bound)
                 x11._covers_document(wire, target, rect, bound)
-                x11._pointer(wire, target, bound)
+                if not (
+                    control is _ViewButton.TERMINAL_POPOUT
+                    and not enabled
+                    and _frame_count(binding, bound) == 2
+                ):
+                    x11._pointer(wire, target, bound)
                 server.current()
                 wire.quiet(bound)
                 return rect, path
@@ -1130,6 +1307,10 @@ def _arm_button(
                     witness = nullcontext()
                     if xi2_devices is not None:
                         device, source = xi2_devices
+                        window_transition = control in (
+                            _ViewButton.TERMINAL_POPOUT,
+                            _ViewButton.TERMINAL_REDOCK,
+                        )
                         witness = xorg_click_trace.collect_output_click(
                             server,
                             wire,
@@ -1141,6 +1322,11 @@ def _arm_button(
                                 xorg_click_loader.arm_probe, action_role=action_role
                             ),
                             deadline=bound,
+                            **(
+                                {"allow_window_transition": True}
+                                if window_transition
+                                else {}
+                            ),
                         )
                     with witness as observed:
                         if observed is not None:

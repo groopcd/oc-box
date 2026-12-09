@@ -595,7 +595,7 @@ def _covers_document(control, target, rect, deadline):
     return x, y, width, height
 
 
-def _browser_point(browser, binding, target, deadline):
+def _browser_point(browser, binding, target, deadline, *, document=None):
     """Check the child's original selected AX document and its screen extent."""
     category = "x11-browser-document-unverified"
     _require(
@@ -606,11 +606,12 @@ def _browser_point(browser, binding, target, deadline):
     )
     binding.recheck(deadline=deadline)
     anchors = binding._anchors
+    target_doc = anchors.document if document is None else document
     with binding._pinned_read(deadline=deadline) as read:
         _require(read.bus_id() == anchors.bus_id, category)
         body = read._query(
             "call",
-            anchors.document,
+            target_doc,
             "org.a11y.atspi.Component",
             "GetExtents",
             b"(iiii)",

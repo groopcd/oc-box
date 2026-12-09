@@ -25,7 +25,16 @@ from . import (
 )
 from . import xorg_click_trace as trace
 from .x11_delivery import DeliveryUnverified, Target, _require, _uint
-from .xorg_click_supervisor import ClickScope, _account, _HOME, _PANEL_ROLE_TAGS, _ROLES
+from .xorg_click_supervisor import (
+    ClickScope,
+    _HOME,
+    _PANEL_ROLE_TAGS,
+    _ROLES,
+    _TERMINAL_DOCK_RESIZE_ROLE,
+    _TERMINAL_POPOUT_ROLE,
+    _TERMINAL_REDOCK_ROLE,
+    _account,
+)
 
 
 _CATEGORY = "xorg-click-placement-unverified"
@@ -37,6 +46,9 @@ _ORIGINAL_ROLES = (
     "check-original-turn",
     terminal_attach_button.ROLE,
     terminal_size_controls.ROLE,
+    _TERMINAL_DOCK_RESIZE_ROLE,
+    _TERMINAL_POPOUT_ROLE,
+    _TERMINAL_REDOCK_ROLE,
     manager_storage_refresh.ROLE,
     manager_storage_refresh.MEASURE_ROLE,
     manager_sessions_actions.REFRESH,
@@ -138,6 +150,21 @@ def _role_hit(tab, target, role, deadline, native_origin, root):
             if role == manager_storage_refresh.ROLE
             else manager_storage_refresh.hit_measure
         )
+        return hit(binding, target, deadline, original_url=original, enabled=True)
+    if role in (
+        _TERMINAL_DOCK_RESIZE_ROLE,
+        _TERMINAL_POPOUT_ROLE,
+        _TERMINAL_REDOCK_ROLE,
+    ):
+        from . import manager_terminal_movement
+
+        original = stock_window._original_session_url(tab._url, native_origin, root)
+        _require(original is not None, _CATEGORY)
+        hit = {
+            _TERMINAL_DOCK_RESIZE_ROLE: manager_terminal_movement.hit_dock_resize,
+            _TERMINAL_POPOUT_ROLE: manager_terminal_movement.hit_popout,
+            _TERMINAL_REDOCK_ROLE: manager_terminal_movement.hit_redock,
+        }[role]
         return hit(binding, target, deadline, original_url=original, enabled=True)
     if role in (terminal_attach_button.ROLE, terminal_size_controls.ROLE):
         original = stock_window._original_session_url(tab._url, native_origin, root)
@@ -245,7 +272,32 @@ def _measure(
         control, xres, window, pid, deadline, expected_mask=control.mask
     )
     target = Target(pid, base, window, control.root, *point)
-    rectangle = collect._browser_point(browser, tab._manager, target, deadline)
+    document = None
+    if role == _TERMINAL_REDOCK_ROLE:
+        from . import stock_terminal_window as term_window
+
+        anchors = tab._manager._anchors
+        with tab._manager._pinned_read(deadline=deadline) as read:
+            _require(read.bus_id() == anchors.bus_id, _CATEGORY)
+            frames = term_window._frames(
+                read, anchors, tab._manager._child.pid, tab._manager._labels, 2
+            )
+            (popup_frame,) = frames - {anchors.frame}
+            popup = term_window._chrome(
+                read,
+                anchors,
+                popup_frame,
+                stock_window._BLANK_URL,
+                term_window._TITLE,
+            )
+            document = popup.document
+    rectangle = (
+        collect._browser_point(browser, tab._manager, target, deadline)
+        if document is None
+        else collect._browser_point(
+            browser, tab._manager, target, deadline, document=document
+        )
+    )
     geometry = collect._covers_document(control, target, rectangle, deadline)
     hit = _role_hit(tab, target, role, deadline, native_origin, root)
     _require(type(hit) is tuple and hit, _CATEGORY)

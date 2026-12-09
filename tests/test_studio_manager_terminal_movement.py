@@ -838,6 +838,84 @@ class ManagerTerminalMovementTests(unittest.TestCase):
                         witness, ctrl_bracket_refused=True, deadline=deadline
                     )
 
+    def test_movement_roles_route_through_xorg_scope_and_foreground_clicks(self):
+        cases = (
+            (
+                "terminal_dock_resize",
+                "terminal-dock-resize",
+                actor.click_terminal_dock_resize,
+                _PLAN.dock_resize,
+                _WINDOW,
+                "hit_dock_resize",
+            ),
+            (
+                "terminal_popout",
+                "terminal-popout",
+                actor.click_terminal_popout,
+                _PLAN.popout,
+                _WINDOW,
+                "hit_popout",
+            ),
+            (
+                "terminal_redock",
+                "terminal-redock",
+                actor.click_terminal_redock,
+                _PLAN.redock,
+                _WINDOW + 1,
+                "hit_redock",
+            ),
+        )
+        for method, role, route_fn, point, xid, hit_name in cases:
+            with self.subTest(role=role):
+                clicks = object.__new__(foreground_clicks.ForegroundClicks)
+                clicks._browser = object()
+                clicks._tab = object()
+                clicks._origin = _NATIVE_ORIGIN
+                clicks._root = "sesSeed"
+                deadline = monotonic() + 4
+                with patch.object(clicks, "_run", return_value="ok") as run:
+                    result = getattr(clicks, method)(
+                        point, window=xid, deadline=deadline
+                    )
+                self.assertEqual(result, "ok")
+                run.assert_called_once_with(
+                    role,
+                    point,
+                    deadline,
+                    route_fn,
+                    scope={"native_origin": _NATIVE_ORIGIN, "root": "sesSeed"},
+                    device_name="xi2_devices",
+                    args=(clicks._browser, clicks._tab),
+                    expected_window=xid,
+                    native_origin=_NATIVE_ORIGIN,
+                    root="sesSeed",
+                )
+                tab = SimpleNamespace(_url=_ORIGINAL_URL, _manager="binding")
+                target = _receipt(point, window=xid).target
+                with (
+                    patch.object(
+                        xorg_click_scope.stock_window,
+                        "_original_session_url",
+                        return_value=_ORIGINAL_URL,
+                    ),
+                    patch.object(
+                        movement, hit_name, return_value=("ok", role)
+                    ) as hit_mock,
+                ):
+                    self.assertEqual(
+                        xorg_click_scope._role_hit(
+                            tab, target, role, deadline, _NATIVE_ORIGIN, "sesSeed"
+                        ),
+                        ("ok", role),
+                    )
+                hit_mock.assert_called_once_with(
+                    "binding",
+                    target,
+                    deadline,
+                    original_url=_ORIGINAL_URL,
+                    enabled=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

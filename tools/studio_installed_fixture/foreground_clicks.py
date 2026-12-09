@@ -11,6 +11,7 @@ from . import (
     x11_input as actor,
     xorg_click_broker as broker,
     xorg_click_scope as measured,
+    xorg_click_supervisor,
 )
 
 
@@ -24,6 +25,9 @@ _ORIGINAL = frozenset(
         "check-original-turn",
         terminal_attach_button.ROLE,
         terminal_size_controls.ROLE,
+        xorg_click_supervisor._TERMINAL_DOCK_RESIZE_ROLE,
+        xorg_click_supervisor._TERMINAL_POPOUT_ROLE,
+        xorg_click_supervisor._TERMINAL_REDOCK_ROLE,
         manager_storage_refresh.ROLE,
         manager_storage_refresh.MEASURE_ROLE,
         manager_sessions_actions.REFRESH,
@@ -116,6 +120,36 @@ class ForegroundClicks:
         return self._paired_panel_control(
             terminal_size_controls.ROLE,
             actor.click_terminal_size_controls,
+            point,
+            window=window,
+            deadline=deadline,
+        )
+
+    def terminal_dock_resize(self, point, *, window, deadline):
+        """Use the dedicated slot for the reviewed dock exact-size resize."""
+        return self._paired_panel_control(
+            xorg_click_supervisor._TERMINAL_DOCK_RESIZE_ROLE,
+            actor.click_terminal_dock_resize,
+            point,
+            window=window,
+            deadline=deadline,
+        )
+
+    def terminal_popout(self, point, *, window, deadline):
+        """Use the dedicated slot for opening the docked Terminal popup."""
+        return self._paired_panel_control(
+            xorg_click_supervisor._TERMINAL_POPOUT_ROLE,
+            actor.click_terminal_popout,
+            point,
+            window=window,
+            deadline=deadline,
+        )
+
+    def terminal_redock(self, point, *, window, deadline):
+        """Use the dedicated slot for returning the popup Terminal to the dock."""
+        return self._paired_panel_control(
+            xorg_click_supervisor._TERMINAL_REDOCK_ROLE,
+            actor.click_terminal_redock,
             point,
             window=window,
             deadline=deadline,
