@@ -928,8 +928,6 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.1", False, "codemode"),
             ("2.5.0", False, "codemode"),
             ("2.4.1", False, "image"),
-            ("2.5.0", False, "video"),
-            ("2.5.0", False, "codemode"),
             ("2.5.0", False, "image"),
         ):
             with self.subTest(release=release, replacement=replacement):

@@ -8,11 +8,11 @@ import stat
 import time
 
 if __package__:
-    from . import file_preview_io as linux, history_overlap_domains
+    from . import file_preview_io as linux, process_identity
     from .resource_monitor_guest import CRITICAL_PERCENT, WARNING_PERCENT
 else:
     import file_preview_io as linux
-    import history_overlap_domains
+    import process_identity
     from resource_monitor_guest import CRITICAL_PERCENT, WARNING_PERCENT
 
 
@@ -97,7 +97,7 @@ def _pin(stack, container, pid, path, parts):
     _require(linux._procfs(proc) and os.readlink(b"self", dir_fd=proc) == self_pid)
     observer = linux._keep(stack, linux._openat2(proc, self_pid, _DIR))
     process = linux._keep(stack, linux._openat2(proc, str(pid).encode("ascii"), _DIR))
-    start = history_overlap_domains._process_start(process, pid)
+    start = process_identity._process_start(process, pid)
     membership = linux._proc_read(process, b"cgroup", 8192)
     delegated = membership == b"0::" + path + b"/container\n"
     _require(
@@ -147,7 +147,7 @@ def _pin(stack, container, pid, path, parts):
         )
     _require(
         linux._proc_read(process, b"cgroup", 8192) == membership
-        and history_overlap_domains._process_start(process, pid) == start
+        and process_identity._process_start(process, pid) == start
     )
     pids_attributed = b"pids_localevents" not in line.rsplit(b" ", 1)[-1].split(b",")
     identity = [

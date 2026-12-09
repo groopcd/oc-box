@@ -15,8 +15,8 @@ import time
 
 if __package__:
     from . import (
-        history_overlap_domains,
         logs_cli,
+        process_identity,
         runtime_safeguard,
         status_report,
         workspace_control,
@@ -25,8 +25,8 @@ if __package__:
         workspace_uninstall as registry,
     )
 else:
-    import history_overlap_domains
     import logs_cli
+    import process_identity
     import runtime_safeguard
     import status_report
     import workspace_control
@@ -481,7 +481,7 @@ def _target(box, path, registration, data, row):
         started,
         pid,
         cgroup,
-        history_overlap_domains.observe_process_start(pid),
+        process_identity.observe_process_start(pid),
         _saved_limits(data),
     )
 
