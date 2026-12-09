@@ -293,10 +293,21 @@ def _directory_info(info):
 
 
 def _open_directory(path):
-    fd = os.open("/", _DIRECTORY_FLAGS)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parts[1:]
+    fd = os.open("/", ancestor if parts else _DIRECTORY_FLAGS)
     try:
-        for component in path.parts[1:]:
-            child = os.open(component, _DIRECTORY_FLAGS, dir_fd=fd)
+        for index, component in enumerate(parts, 1):
+            child = os.open(
+                component,
+                _DIRECTORY_FLAGS if index == len(parts) else ancestor,
+                dir_fd=fd,
+            )
             os.close(fd)
             fd = child
         _directory_info(os.fstat(fd))

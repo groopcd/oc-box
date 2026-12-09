@@ -92,10 +92,18 @@ def _owned(info, *, private=None):
 @contextmanager
 def _absolute_directory(path):
     """Pin each component, including intermediate directories, without links."""
-    fd = os.open("/", _DIRECTORY)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parts[1:]
+    fd = os.open("/", ancestor if parts else _DIRECTORY)
     try:
-        for component in path.parts[1:]:
-            child = os.open(component, _DIRECTORY, dir_fd=fd)
+        for index, component in enumerate(parts, 1):
+            flags = _DIRECTORY if index == len(parts) else ancestor
+            child = os.open(component, flags, dir_fd=fd)
             os.close(fd)
             fd = child
         yield fd

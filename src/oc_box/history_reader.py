@@ -612,15 +612,26 @@ def _native_directory(root, deadline, category):
     root = Path(root)
     if not root.is_absolute() or ".." in root.parts:
         raise Refusal(category)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    leaf_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    ancestor_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = root.parts[1:]
     try:
-        fd = os.open(root.anchor, flags)
+        fd = os.open(root.anchor, ancestor_flags if parts else leaf_flags)
         try:
-            for part in root.parts[1:]:
+            for index, part in enumerate(parts, 1):
                 if time.monotonic() >= deadline:
                     raise Refusal("deadline")
                 try:
-                    child = os.open(part, flags, dir_fd=fd)
+                    child = os.open(
+                        part,
+                        leaf_flags if index == len(parts) else ancestor_flags,
+                        dir_fd=fd,
+                    )
                 except FileNotFoundError:
                     yield None
                     return

@@ -335,12 +335,20 @@ def _parent(path, *, writing=False):
     if ".." in path.parts or path.name in ("", ".", ".."):
         _fail("unsafe-path")
     descriptor = None
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_CLOEXEC
+        | os.O_NOFOLLOW
+    )
+    leaf_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    parts = path.parent.parts[1:]
     try:
-        descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        for component in path.parent.parts[1:]:
+        descriptor = os.open("/", ancestor if parts else leaf_flags)
+        for index, component in enumerate(parts, 1):
             child = os.open(
                 component,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                leaf_flags if index == len(parts) else ancestor,
                 dir_fd=descriptor,
             )
             os.close(descriptor)

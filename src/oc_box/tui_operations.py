@@ -696,12 +696,20 @@ def archive_kind(path, *, expected=None):
 @contextmanager
 def _archive_source(path, expected):
     """Pin all ancestors and the regular input for the untrusted routing hint."""
-    parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_CLOEXEC
+        | os.O_NOFOLLOW
+    )
+    leaf_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    parts = path.parent.parts[1:]
+    parent = os.open("/", ancestor if parts else leaf_flags)
     try:
-        for component in path.parent.parts[1:]:
+        for index, component in enumerate(parts, 1):
             child = os.open(
                 component,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                leaf_flags if index == len(parts) else ancestor,
                 dir_fd=parent,
             )
             os.close(parent)

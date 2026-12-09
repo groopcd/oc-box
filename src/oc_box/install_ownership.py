@@ -175,11 +175,18 @@ def _owner(info, *, private=False):
 def _home(path):
     # The home can itself be on a different filesystem. Below it, never cross
     # an unreviewed mount boundary to inspect or claim artifacts.
-    fd = os.open("/", _DIR)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parts[1:]
+    fd = os.open("/", ancestor if parts else _DIR)
     try:
-        for name in path.parts[1:]:
+        for index, name in enumerate(parts, 1):
             layout._trusted_dir(fd)
-            child = os.open(name, _DIR, dir_fd=fd)
+            child = os.open(name, _DIR if index == len(parts) else ancestor, dir_fd=fd)
             os.close(fd)
             fd = child
         layout._trusted_dir(fd, owned=True)

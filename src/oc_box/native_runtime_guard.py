@@ -201,10 +201,19 @@ def _open_parent(path):
     # Public outer directories such as /home or /tmp are allowed. Do not follow
     # links at any component; the actual registry directory must be owner-writable
     # only (including the legitimate legacy 0755 mode).
-    fd = os.open("/", _DIR_FLAGS)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parent.parts[1:]
+    fd = os.open("/", ancestor if parts else _DIR_FLAGS)
     try:
-        for part in path.parent.parts[1:]:
-            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+        for index, part in enumerate(parts, 1):
+            child = os.open(
+                part, _DIR_FLAGS if index == len(parts) else ancestor, dir_fd=fd
+            )
             os.close(fd)
             fd = child
         info = os.fstat(fd)

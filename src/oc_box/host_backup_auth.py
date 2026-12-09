@@ -277,17 +277,26 @@ def _target(data_home):
 
 
 def _directory(path):
-    fd = os.open("/", _DIR_FLAGS)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parts[1:]
+    fd = os.open("/", ancestor if parts else _DIR_FLAGS)
     uid = os.getuid()
     try:
-        for name in path.parts[1:]:
+        for index, name in enumerate(parts, 1):
             parent = os.fstat(fd)
             if parent.st_uid not in (0, uid) or (
                 parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX
             ):
                 _fail("destination")
             try:
-                child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                child = os.open(
+                    name, _DIR_FLAGS if index == len(parts) else ancestor, dir_fd=fd
+                )
             except FileNotFoundError:
                 return None
             os.close(fd)

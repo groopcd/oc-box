@@ -496,14 +496,20 @@ def _read_record(directory, ident, mount, state_root, *, include_data=False):
 
 
 def _registry(state_root, *, selected=None):
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
     components = Path(state_root).parts[1:]
-    fd = os.open("/", _DIR)
+    fd = os.open("/", ancestor if components else _DIR)
     try:
         chain = [_directory_stamp(fd, owned=False)]
         for index, name in enumerate(components, 1):
             leaf = index == len(components)
             try:
-                child = os.open(name, _DIR, dir_fd=fd)
+                child = os.open(name, _DIR if leaf else ancestor, dir_fd=fd)
             except FileNotFoundError:
                 return tuple(chain), False, ()
             os.close(fd)

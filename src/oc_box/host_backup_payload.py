@@ -122,20 +122,26 @@ def _check_directory(info, *, leaf, private=False):
 def _open_scope_directory(path, anchor, *, private):
     if path.anchor != "/" or ".." in path.parts or anchor not in path.parents:
         raise HostPayloadError(_BAD_ROOTS)
-    fd = os.open("/", _DIR_FLAGS)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parts[1:]
+    fd = os.open("/", ancestor if parts else _DIR_FLAGS)
     try:
         _check_directory(os.fstat(fd), leaf=False)
         anchor_mount = mount_id(fd) if anchor == Path("/") else None
-        for depth, name in enumerate(path.parts[1:], 2):
+        for depth, name in enumerate(parts, 2):
+            is_leaf = depth == len(path.parts)
             try:
-                opened = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                opened = os.open(name, _DIR_FLAGS if is_leaf else ancestor, dir_fd=fd)
             except FileNotFoundError:
                 return None
             os.close(fd)
             fd = opened
-            _check_directory(
-                os.fstat(fd), leaf=depth == len(path.parts), private=private
-            )
+            _check_directory(os.fstat(fd), leaf=is_leaf, private=private)
             if depth == len(anchor.parts):
                 anchor_mount = mount_id(fd)
             elif depth > len(anchor.parts) and mount_id(fd) != anchor_mount:

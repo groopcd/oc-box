@@ -167,10 +167,18 @@ def _file_info(info, *, private, maximum, allow_retired=False):
 
 def _open_directory(path):
     """Pin each absolute component without following a symlink."""
-    fd = os.open("/", _DIRECTORY_FLAGS)
+    ancestor = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parts[1:]
+    fd = os.open("/", ancestor if parts else _DIRECTORY_FLAGS)
     try:
-        for component in path.parts[1:]:
-            child = os.open(component, _DIRECTORY_FLAGS, dir_fd=fd)
+        for index, component in enumerate(parts, 1):
+            flags = _DIRECTORY_FLAGS if index == len(parts) else ancestor
+            child = os.open(component, flags, dir_fd=fd)
             _close(fd)
             fd = child
         _directory_info(os.fstat(fd))

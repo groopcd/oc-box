@@ -146,13 +146,21 @@ def _workspace_directory(path):
     path = Path(path).absolute()
     if path.name != "workspace.json" or ".." in path.parts:
         raise ControlError("invalid-path")
-    fd = os.open(path.anchor, _DIR_FLAGS)
+    ancestor_flags = (
+        getattr(os, "O_PATH", os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    parts = path.parent.parts[1:]
+    fd = os.open(path.anchor, ancestor_flags if parts else _DIR_FLAGS)
     try:
         # Public ancestors such as /tmp and /home need not be owned/private.
         # Open each component without following links; validate the workspace
         # registry parent, accepting its legitimate owned legacy 0755 mode.
-        for component in path.parent.parts[1:]:
-            child = os.open(component, _DIR_FLAGS, dir_fd=fd)
+        for index, component in enumerate(parts, 1):
+            flags = _DIR_FLAGS if index == len(parts) else ancestor_flags
+            child = os.open(component, flags, dir_fd=fd)
             os.close(fd)
             fd = child
         _directory_info(fd, private=False)
