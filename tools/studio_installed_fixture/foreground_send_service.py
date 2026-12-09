@@ -268,7 +268,8 @@ class ForegroundSendService:
     def _phase(self, run, deadline):
         index = len(self._native)
         role, attempt = self._roles[index], self._attempts[index]
-        if self._qualification is None:
+        protected = bool(getattr(run.owner.custody, "_protected", False))
+        if not protected and self._qualification is None:
             qualification = self._qualification = PreservedFDQualification(
                 run,
                 self._artifacts,
@@ -291,7 +292,7 @@ class ForegroundSendService:
             image_id=self._image_id,
             deadline=deadline,
             observe_profile=self._observe_profile,
-            preserved_fd=self._checked,
+            preserved_fd=None if protected else self._checked,
         )
         with opened.open():
             if role == "primary_original_open_code":
