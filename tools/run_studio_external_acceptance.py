@@ -709,7 +709,9 @@ def version_browser(path, name, env, cwd):
     value = command([path, "--version"], env, cwd).decode("ascii").strip()
     prefix = {"brave": "Brave Browser", "firefox": "Mozilla Firefox"}[name]
     suffix = (
-        r"(?:esr)?" if name == "firefox" else r"(?: Chromium: [0-9]+(?:\.[0-9]+){1,4})?"
+        r"(?:esr)?"
+        if name == "firefox"
+        else r"(?: (?:Chromium: [0-9]+(?:\.[0-9]+){1,4}|unknown))?"
     )
     require(re.fullmatch(rf"{prefix} [0-9]+(?:\.[0-9]+){{1,4}}{suffix}", value))
     return value

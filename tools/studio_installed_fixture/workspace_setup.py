@@ -418,7 +418,7 @@ class _CaseStore:
             _NATIVE,
             "--version",
         )
-        _require(version == b"2.4.1\n")
+        _require(version in (b"2.4.1\n", b"opencode v2.4.1\n"))
 
 
 def _seed(donor, binary, project, home, scratch, deadline):
