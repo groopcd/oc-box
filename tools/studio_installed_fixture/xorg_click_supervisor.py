@@ -36,6 +36,9 @@ _DEPLOYMENT = "xorg-trace-deployment-unverified"
 _ACTOR_PLAN = b"XCG2"
 _TERMINAL_ATTACH_ROLE = "terminal-attach"
 _TERMINAL_SIZE_ROLE = "terminal-dock-size-controls"
+_TERMINAL_DOCK_RESIZE_ROLE = "terminal-dock-resize"
+_TERMINAL_POPOUT_ROLE = "terminal-popout"
+_TERMINAL_REDOCK_ROLE = "terminal-redock"
 _STORAGE_REFRESH_ROLE = "storage-refresh"
 _STORAGE_MEASURE_ROLE = "storage-measure"
 _SESSIONS_REFRESH_ROLE = "sessions-refresh"
@@ -64,6 +67,9 @@ _ROLES = {
     "session-backup-request": b"Q",
     _TERMINAL_ATTACH_ROLE: b"A",
     _TERMINAL_SIZE_ROLE: b"Z",
+    _TERMINAL_DOCK_RESIZE_ROLE: b"D",
+    _TERMINAL_POPOUT_ROLE: b"U",
+    _TERMINAL_REDOCK_ROLE: b"L",
     _STORAGE_REFRESH_ROLE: b"G",
     _STORAGE_MEASURE_ROLE: b"M",
     _SESSIONS_REFRESH_ROLE: b"E",

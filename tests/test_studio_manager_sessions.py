@@ -685,5 +685,427 @@ class StockSessionsTreeReviewTests(unittest.TestCase):
                         write.assert_called_once_with(3, b"INSPECT TREE\n")
 
 
+class StockSessionsFilterAndLifetimeTests(unittest.TestCase):
+    def _build_sequence(self, tree, clicks, held, replies, *, rows=_TREE_ROWS):
+        clicks._root = _ROOT
+        replies[_ORIGINAL, "URI"] = _URL
+        held._studio_panels_ready = True
+        controls = object.__new__(foreground_controls.ParentForegroundControls)
+        controls._role, controls.held = "primary", held
+        controls._browser = "brave"
+        controls._owned = Mock()
+        controls._scope = foreground_controls.release_scope(
+            "a" * 40,
+            "a" * 64,
+            _WORKSPACE,
+            _ROOT,
+            foreground_controls.release._digest(_CONTAINER),
+        )
+        clicks._foreground._controls = controls
+        broker = clicks._channel = object.__new__(xorg_click_broker.ActorActionBroker)
+        broker._case = SimpleNamespace(name="brave")
+        broker._closed = broker._busy = False
+        broker._owned = Mock()
+        clicks._foreground.master = 3
+        original = metadata.PreparedSendWorkspace(
+            object(),
+            None,
+            _WORKSPACE,
+            _CONTAINER,
+            _ROOT,
+            SimpleNamespace(_paths=(_DIRECTORY, "/fixture/home")),
+            None,
+            None,
+        )
+        plan = manager.ManagerPanelPlan(
+            _POINTS,
+            sessions_points=_POINTS_SESSIONS,
+            sessions_tree_point=(90, 90),
+        )
+        return original, plan
+
+    def _add_archive_select(self, tree):
+        section = _ref("session_results")
+        label = _node(
+            tree,
+            "archive_filter_label",
+            "label",
+            "label",
+            parent=section,
+            label="Archive status on this page",
+        )
+        select = _node(
+            tree,
+            "archive_filter_select",
+            "select",
+            "combo box",
+            parent=label,
+            label="Archive status on this page",
+        )
+        tree.states[select] = tree.shown | (1 << ax._ENABLED) | (1 << ax._SENSITIVE)
+        return select
+
+    def test_archived_filter_favorites_lifetime_archive_roundtrip_and_delete_no_effect(
+        self,
+    ):
+        with _case() as (tree, _, replies, clicks, held, _, _):
+            original, plan = self._build_sequence(tree, clicks, held, replies)
+            deadline = monotonic() + 5
+            state = {"snapshot": metadata.Snapshot(("start", 42), _TREE_ROWS)}
+
+            def set_visible_rows(indices, *, total=3):
+                for i in range(total):
+                    row = _ref(f"sessions_row_{i}")
+                    tree.states[row] = tree.shown if i in indices else 0
+                tree.names[_ref("session_notice_text_1")] = (
+                    f"{len(indices)} of {total} sessions match on this page."
+                )
+
+            def render_rows(rows, *, favorite_chat=False, inspection=True):
+                tree.children[_RESULT].clear()
+                _catalog(tree, rows, inspection=inspection)
+                self._add_archive_select(tree)
+                if favorite_chat:
+                    chat = next(i for i, r in enumerate(rows) if r.session == _ROOT)
+                    tree.states[_ref(f"favorite_button_{chat}")] |= 1 << ui._PRESSED
+
+            def navigate(role, point, *, deadline):
+                labels = {
+                    "open-sessions": "Sessions",
+                    "open-logs": "Logs",
+                    "open-storage": "Storage",
+                    "open-terminals": "Terminals",
+                }
+                _panel(tree, labels[role])
+                return _receipt(point)
+
+            def refresh(point, *, window, deadline):
+                render_rows(state["snapshot"].rows, favorite_chat=False)
+                return _receipt(point)
+
+            def favorite(point, *, window, deadline):
+                chat = next(
+                    i
+                    for i, r in enumerate(state["snapshot"].rows)
+                    if r.session == _ROOT
+                )
+                tree.states[_ref(f"favorite_button_{chat}")] |= 1 << ui._PRESSED
+                return _receipt(point)
+
+            def inspect_click(point, *, window, deadline):
+                for i in range(3):
+                    tree.states[_ref(f"inspect_button_{i}")] = tree.shown
+                section = _ref("session_results")
+                notice = _node(tree, "tree_notice", "p", "status bar", parent=section)
+                _node(
+                    tree,
+                    "tree_line",
+                    "span",
+                    "static",
+                    parent=notice,
+                    label=ui.TREE_PENDING,
+                )
+                return _receipt(point)
+
+            def review(master, child, snapshot, *, current, **kwargs):
+                self.assertEqual(current(), ui.TREE_PENDING)
+                tree.names[_ref("tree_line")] = ui.TREE_COMPLETE
+
+            with (
+                patch.object(
+                    metadata, "pinned_engine", return_value=nullcontext(object())
+                ),
+                patch.object(
+                    metadata,
+                    "sample",
+                    side_effect=lambda *_, **__: state["snapshot"],
+                ),
+                patch.object(
+                    foreground_clicks.ForegroundClicks, "click", side_effect=navigate
+                ),
+                patch.object(
+                    foreground_clicks.ForegroundClicks,
+                    "sessions_refresh",
+                    side_effect=refresh,
+                ),
+                patch.object(
+                    foreground_clicks.ForegroundClicks,
+                    "sessions_favorite",
+                    side_effect=favorite,
+                ),
+                patch.object(
+                    foreground_clicks.ForegroundClicks,
+                    "sessions_inspect",
+                    side_effect=inspect_click,
+                ),
+                patch.object(manager_session_tree, "review", side_effect=review),
+                manager.bind_manager_panels(
+                    clicks, held, plan, window=_WINDOW, deadline=deadline
+                ) as views,
+            ):
+                views.open_next("open-sessions", deadline=deadline)
+                views.refresh_sessions(
+                    original, podman_sha256="f" * 64, deadline=deadline
+                )
+                observed = views.favorite_session(deadline=deadline)
+                seq = views._sessions
+
+                # 1) Live archived filter verification.
+                def apply_filter(mode):
+                    rows = state["snapshot"].rows
+                    if mode == "archived":
+                        shown = [i for i, r in enumerate(rows) if r.archived]
+                    elif mode == "current":
+                        shown = [i for i, r in enumerate(rows) if not r.archived]
+                    else:
+                        shown = list(range(len(rows)))
+                    set_visible_rows(shown)
+
+                filter_obs = seq.observe_archived_filter(
+                    apply_filter=apply_filter, deadline=deadline
+                )
+                self.assertIs(observed.require_archived_filter(filter_obs), filter_obs)
+                self.assertEqual(
+                    (
+                        filter_obs.total,
+                        filter_obs.archived_shown,
+                        filter_obs.current_shown,
+                    ),
+                    (3, 2, 1),
+                )
+
+                # 2) Live archive/unarchive roundtrip corroborated with SQLite.
+                target_id = session_tree_target.ROOT
+
+                def toggle_target(archived):
+                    updated = tuple(
+                        metadata.SessionRow(
+                            r.session,
+                            r.title,
+                            r.parent,
+                            archived if r.session == target_id else r.archived,
+                        )
+                        for r in state["snapshot"].rows
+                    )
+                    state["snapshot"] = metadata.Snapshot(("start", 42), updated)
+                    render_rows(updated, favorite_chat=True)
+
+                roundtrip = seq.verify_archive_unarchive(
+                    session_id=target_id,
+                    run_archive_step=lambda: toggle_target(False),
+                    run_unarchive_step=lambda: toggle_target(True),
+                    deadline=deadline,
+                )
+                self.assertIs(observed.require_archive_roundtrip(roundtrip), roundtrip)
+                self.assertEqual(
+                    (
+                        roundtrip.initial_archived,
+                        roundtrip.toggled_archived,
+                        roundtrip.restored_archived,
+                    ),
+                    (True, False, True),
+                )
+
+                # 3) Tree inspection + delete no-effect verification.
+                # Re-sync rendered anchors after catalog redraws for inspect_tree.
+                seq._rendered = seq._read(deadline)
+                tree_obs = views.inspect_session_tree(deadline=deadline)
+                self.assertEqual(tree_obs, sessions.SessionTreeReadback(2))
+                self.assertTrue(sessions.is_verified_tree_readback(tree_obs))
+                no_del = seq.verify_tree_delete_no_effect(deadline=deadline)
+                self.assertTrue(sessions.is_verified_delete_no_effect(no_del))
+                self.assertEqual(
+                    (no_del.members, no_del.no_delete_control, no_del.tree_preserved),
+                    (2, True, True),
+                )
+
+                # 4) Favorites lifetime verification (persist on recheck, clear on reload).
+                chat_index = next(
+                    i
+                    for i, r in enumerate(state["snapshot"].rows)
+                    if r.session == _ROOT
+                )
+
+                def toggle_fav_only(on):
+                    set_visible_rows([chat_index] if on else [0, 1, 2])
+
+                def trigger_recheck():
+                    render_rows(state["snapshot"].rows, favorite_chat=True)
+
+                def trigger_reload():
+                    render_rows(state["snapshot"].rows, favorite_chat=False)
+
+                fav_obs = seq.observe_favorites_lifetime(
+                    toggle_favorites_only=toggle_fav_only,
+                    trigger_recheck=trigger_recheck,
+                    trigger_reload=trigger_reload,
+                    deadline=deadline,
+                )
+                self.assertIs(observed.require_favorites_lifetime(fav_obs), fav_obs)
+                self.assertEqual(fav_obs.favorites_only_matched, 1)
+
+                # Combined observation carries all verified sub-checks.
+                full = seq.observation()
+                self.assertIs(full.require_archived_filter(), filter_obs)
+                self.assertIs(full.require_favorites_lifetime(), fav_obs)
+                self.assertIs(full.require_archive_roundtrip(), roundtrip)
+
+                # Hand-constructed observations and evidence always refuse.
+                forged_obs = sessions.SessionsObservation(3, 2, 1)
+                forged_filter = sessions.ArchivedFilterObservation(
+                    3, 2, 1, 3, True, True, True
+                )
+                forged_fav = sessions.FavoritesLifetimeObservation(
+                    _ROOT, True, 1, True, True
+                )
+                forged_rt = sessions.ArchiveRoundtripObservation(
+                    target_id, True, False, True, True, True
+                )
+                with self.assertRaises(sessions.SessionsEvidenceUnavailable):
+                    forged_obs.require_archived_filter(filter_obs)
+                with self.assertRaises(sessions.SessionsEvidenceUnavailable):
+                    observed.require_archived_filter(forged_filter)
+                with self.assertRaises(sessions.SessionsEvidenceUnavailable):
+                    observed.require_favorites_lifetime(forged_fav)
+                with self.assertRaises(sessions.SessionsEvidenceUnavailable):
+                    observed.require_archive_roundtrip(forged_rt)
+
+                # Leave Sessions cleanly via panel visits.
+                seq._rendered = seq._read(deadline)
+                seq._tree_view = None
+                for route in ("open-logs", "open-storage", "open-terminals"):
+                    views.open_next(route, deadline=deadline)
+
+    def test_archived_filter_favorites_and_archive_roundtrip_fail_closed_on_drift(self):
+        for failure in (
+            "leaked-current-in-archived",
+            "favorite-persisted-after-reload",
+            "generation-changed-during-archive",
+            "delete-button-present",
+        ):
+            with (
+                self.subTest(failure=failure),
+                _case() as (tree, _, replies, clicks, held, _, _),
+            ):
+                original, plan = self._build_sequence(tree, clicks, held, replies)
+                deadline = monotonic() + 4
+                state = {"snapshot": metadata.Snapshot(("start", 42), _TREE_ROWS)}
+
+                def navigate(role, point, *, deadline):
+                    _panel(tree, "Sessions")
+                    return _receipt(point)
+
+                def refresh(point, *, window, deadline):
+                    _catalog(tree, state["snapshot"].rows, inspection=True)
+                    self._add_archive_select(tree)
+                    return _receipt(point)
+
+                def favorite(point, *, window, deadline):
+                    chat = next(
+                        i
+                        for i, r in enumerate(state["snapshot"].rows)
+                        if r.session == _ROOT
+                    )
+                    tree.states[_ref(f"favorite_button_{chat}")] |= 1 << ui._PRESSED
+                    return _receipt(point)
+
+                with (
+                    patch.object(
+                        metadata, "pinned_engine", return_value=nullcontext(object())
+                    ),
+                    patch.object(
+                        metadata,
+                        "sample",
+                        side_effect=lambda *_, **__: state["snapshot"],
+                    ),
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "click",
+                        side_effect=navigate,
+                    ),
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "sessions_refresh",
+                        side_effect=refresh,
+                    ),
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "sessions_favorite",
+                        side_effect=favorite,
+                    ),
+                    patch.object(sessions, "_FILTER_SECONDS", 0.1),
+                    patch.object(sessions, "_FAVORITE_SECONDS", 0.1),
+                ):
+                    with self.assertRaises(ax.WindowUnverified):
+                        with manager.bind_manager_panels(
+                            clicks, held, plan, window=_WINDOW, deadline=deadline
+                        ) as views:
+                            views.open_next("open-sessions", deadline=deadline)
+                            views.refresh_sessions(
+                                original, podman_sha256="f" * 64, deadline=deadline
+                            )
+                            views.favorite_session(deadline=deadline)
+                            seq = views._sessions
+                            if failure == "leaked-current-in-archived":
+                                with self.assertRaises(
+                                    sessions.SessionsEvidenceUnavailable
+                                ):
+                                    seq.observe_archived_filter(
+                                        apply_filter=lambda mode: None,
+                                        deadline=deadline,
+                                    )
+                            elif failure == "favorite-persisted-after-reload":
+                                with self.assertRaises(
+                                    sessions.SessionsEvidenceUnavailable
+                                ):
+                                    seq.observe_favorites_lifetime(
+                                        trigger_recheck=lambda: None,
+                                        trigger_reload=lambda: None,
+                                        deadline=deadline,
+                                    )
+                            elif failure == "generation-changed-during-archive":
+
+                                def mutate_generation():
+                                    updated = tuple(
+                                        metadata.SessionRow(
+                                            r.session,
+                                            r.title,
+                                            r.parent,
+                                            False
+                                            if r.session == session_tree_target.ROOT
+                                            else r.archived,
+                                        )
+                                        for r in state["snapshot"].rows
+                                    )
+                                    state["snapshot"] = metadata.Snapshot(
+                                        ("restarted", 99), updated
+                                    )
+
+                                with self.assertRaises(
+                                    sessions.SessionsEvidenceUnavailable
+                                ):
+                                    seq.verify_archive_unarchive(
+                                        session_id=session_tree_target.ROOT,
+                                        run_archive_step=mutate_generation,
+                                        run_unarchive_step=lambda: None,
+                                        deadline=deadline,
+                                    )
+                            elif failure == "delete-button-present":
+                                seq._tree_spent = True
+                                seq._tree_view = seq._rendered
+                                _node(
+                                    tree,
+                                    "rogue_delete",
+                                    "button",
+                                    "push button",
+                                    parent=_ref("sessions_toolbar"),
+                                    label="Delete session",
+                                )
+                                with self.assertRaises(
+                                    sessions.SessionsEvidenceUnavailable
+                                ):
+                                    seq.verify_tree_delete_no_effect(deadline=deadline)
+
+
 if __name__ == "__main__":
     unittest.main()

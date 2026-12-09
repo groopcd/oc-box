@@ -345,65 +345,167 @@ class KernelTerminalSizeTests(unittest.TestCase):
                     with self.assertRaises(sizing.TerminalSizeUnverified):
                         read.sample()
 
-    def test_refused_resize_is_bracketed_by_unchanged_kernel_dimensions(self):
-        with _shell() as (pid, _), _prepared_scope(pid) as (owner, bound):
+    def test_admitted_dock_resize_and_popup_fit_verify_exact_kernel_transitions(self):
+        with _shell() as (pid, master), _prepared_scope(pid) as (owner, bound):
             with sizing.observe_shell_size(
                 owner, bound, deadline=monotonic() + 3
             ) as read:
                 before = read.sample()
-                pending = fixture.refuse_resize(_PLAN, before)
-                refusal = pending.confirm(read.sample())
-                self.assertEqual(refusal.requested, (82, 25))
-                self.assertEqual(refusal.before, (80, 24))
-                self.assertEqual(refusal.after, refusal.before)
+                pending_dock = fixture.begin_resize(_PLAN, before)
+                _set_geometry(master, *_PLAN.dock_size)
+                dock_obs = pending_dock.confirm(read.sample())
+                self.assertTrue(fixture.is_verified_resize(dock_obs))
                 self.assertEqual(
-                    refusal.reason, "stock-terminal-dimension-bound-trace-unavailable"
+                    (
+                        dock_obs.step,
+                        dock_obs.mode,
+                        dock_obs.before,
+                        dock_obs.after,
+                        dock_obs.action.role,
+                        dock_obs.action.point,
+                    ),
+                    (
+                        movement.TerminalStep.DOCK_RESIZE,
+                        "exact-size",
+                        (80, 24),
+                        (82, 25),
+                        "terminal-dock-resize",
+                        _PLAN.dock_resize,
+                    ),
                 )
                 with self.assertRaises(sizing.TerminalSizeUnverified):
-                    pending.confirm(read.sample())
-                with self.assertRaises(sizing.TerminalSizeUnverified):
-                    fixture.refuse_resize(replace(_PLAN, dock_size=(81, 25)), before)
+                    pending_dock.confirm(read.sample())
 
-    def test_dimension_change_or_admitted_action_is_not_the_no_effect_refusal(self):
-        with (
-            _shell() as (pid, master),
-            _prepared_scope(pid) as (owner, bound),
-            sizing.observe_shell_size(owner, bound, deadline=monotonic() + 3) as read,
-        ):
-            pending = fixture.refuse_resize(_PLAN, read.sample())
-            _set_geometry(master, 82, 25)
-            with self.assertRaises(sizing.TerminalSizeUnverified):
-                pending.confirm(read.sample())
-            _set_geometry(master, 80, 24)
-            with patch.object(
-                movement.TerminalMovementPlan, "broker_action", return_value=object()
-            ):
+                pending_fit = fixture.begin_resize(
+                    _PLAN, read.sample(), step=movement.TerminalStep.POPUP_FIT
+                )
+                _set_geometry(master, *_PLAN.fit_size)
+                fit_obs = pending_fit.confirm(read.sample())
+                self.assertTrue(fixture.is_verified_resize(fit_obs))
+                self.assertEqual(
+                    (
+                        fit_obs.step,
+                        fit_obs.mode,
+                        fit_obs.before,
+                        fit_obs.after,
+                        fit_obs.action,
+                    ),
+                    (
+                        movement.TerminalStep.POPUP_FIT,
+                        "popup-fit",
+                        (82, 25),
+                        (95, 28),
+                        None,
+                    ),
+                )
+
+                # Drag and keyboard dock modes accept distinct valid sizes on the same shell.
+                for mode, target in (("drag", (90, 26)), ("keyboard", (91, 26))):
+                    with self.subTest(mode=mode):
+                        pending = fixture.begin_resize(
+                            _PLAN,
+                            read.sample(),
+                            step=movement.TerminalStep.DOCK_RESIZE,
+                            mode=mode,
+                            requested=target,
+                        )
+                        _set_geometry(master, *target)
+                        obs = pending.confirm(read.sample())
+                        self.assertTrue(fixture.is_verified_resize(obs))
+                        self.assertEqual((obs.mode, obs.after), (mode, target))
+
+                # Hand-constructed ResizeObservation is never verified.
+                forged = fixture.ResizeObservation(
+                    movement.TerminalStep.DOCK_RESIZE,
+                    "exact-size",
+                    (82, 25),
+                    (80, 24),
+                    (82, 25),
+                    _PLAN.broker_action(movement.TerminalStep.DOCK_RESIZE),
+                )
+                self.assertFalse(fixture.is_verified_resize(forged))
+
+    def test_begin_resize_fails_closed_on_unchanged_or_wrong_geometry(self):
+        with _shell() as (pid, master), _prepared_scope(pid) as (owner, bound):
+            with sizing.observe_shell_size(
+                owner, bound, deadline=monotonic() + 3
+            ) as read:
+                pending = fixture.begin_resize(_PLAN, read.sample())
+                with self.assertRaises(sizing.TerminalSizeUnverified):
+                    pending.confirm(read.sample())  # Unchanged (80, 24).
+                pending = fixture.begin_resize(_PLAN, read.sample())
+                _set_geometry(master, 83, 25)
+                with self.assertRaises(sizing.TerminalSizeUnverified):
+                    pending.confirm(read.sample())  # Wrong target dimensions.
+                _set_geometry(master, 80, 24)
+                # POPUP_FIT refuses when before size does not match dock_size.
+                with self.assertRaises(sizing.TerminalSizeUnverified):
+                    fixture.begin_resize(
+                        _PLAN, read.sample(), step=movement.TerminalStep.POPUP_FIT
+                    )
+
+    def test_refused_resize_requires_unavailable_broker_action_and_unchanged_kernel(
+        self,
+    ):
+        with _shell() as (pid, master), _prepared_scope(pid) as (owner, bound):
+            with sizing.observe_shell_size(
+                owner, bound, deadline=monotonic() + 3
+            ) as read:
+                # Ordinary admitted plan is NOT a no-effect refusal.
                 with self.assertRaises(sizing.TerminalSizeUnverified):
                     fixture.refuse_resize(_PLAN, read.sample())
-            self.assertEqual(sizing._winsize(master), (80, 24))
+                with patch.object(
+                    movement.TerminalMovementPlan,
+                    "broker_action",
+                    side_effect=movement.TerminalMovementUnavailable(
+                        "stock-terminal-dimension-bound-trace-unavailable"
+                    ),
+                ):
+                    before = read.sample()
+                    pending = fixture.refuse_resize(_PLAN, before)
+                    refusal = pending.confirm(read.sample())
+                    self.assertEqual(refusal.requested, (82, 25))
+                    self.assertEqual(refusal.before, (80, 24))
+                    self.assertEqual(refusal.after, refusal.before)
+                    self.assertEqual(
+                        refusal.reason,
+                        "stock-terminal-dimension-bound-trace-unavailable",
+                    )
+                    with self.assertRaises(sizing.TerminalSizeUnverified):
+                        pending.confirm(read.sample())
+                    with self.assertRaises(sizing.TerminalSizeUnverified):
+                        fixture.refuse_resize(
+                            replace(_PLAN, dock_size=(81, 25)), before
+                        )
+                    pending = fixture.refuse_resize(_PLAN, read.sample())
+                    _set_geometry(master, 82, 25)
+                    with self.assertRaises(sizing.TerminalSizeUnverified):
+                        pending.confirm(read.sample())
 
     def test_precollected_foreign_and_constructed_size_samples_refuse(self):
         with (
-            _shell() as (pid, _),
+            _shell() as (pid, master),
             _prepared_scope(pid) as (owner, bound),
             sizing.observe_shell_size(owner, bound, deadline=monotonic() + 3) as read,
             sizing.observe_shell_size(owner, bound, deadline=monotonic() + 3) as other,
         ):
             before = read.sample()
+            _set_geometry(master, *_PLAN.dock_size)
             already = read.sample()
-            for after in (already, other.sample(), sizing.ShellSize((80, 24))):
+            for after in (already, other.sample(), sizing.ShellSize(_PLAN.dock_size)):
                 with self.subTest(after=type(after)):
-                    pending = fixture.refuse_resize(_PLAN, before)
+                    pending = fixture.begin_resize(_PLAN, before)
                     with self.assertRaises(sizing.TerminalSizeUnverified):
                         pending.confirm(after)
 
     def test_samples_cannot_join_from_another_thread(self):
         with (
-            _shell() as (pid, _),
+            _shell() as (pid, master),
             _prepared_scope(pid) as (owner, bound),
             sizing.observe_shell_size(owner, bound, deadline=monotonic() + 3) as read,
         ):
-            pending = fixture.refuse_resize(_PLAN, read.sample())
+            pending = fixture.begin_resize(_PLAN, read.sample())
+            _set_geometry(master, *_PLAN.dock_size)
             after = read.sample()
             results = []
 
@@ -420,11 +522,12 @@ class KernelTerminalSizeTests(unittest.TestCase):
             self.assertEqual(results, ["refused"])
 
     def test_samples_cannot_join_after_the_kernel_observation_scope_closed(self):
-        with _shell() as (pid, _), _prepared_scope(pid) as (owner, bound):
+        with _shell() as (pid, master), _prepared_scope(pid) as (owner, bound):
             with sizing.observe_shell_size(
                 owner, bound, deadline=monotonic() + 3
             ) as read:
-                pending = fixture.refuse_resize(_PLAN, read.sample())
+                pending = fixture.begin_resize(_PLAN, read.sample())
+                _set_geometry(master, *_PLAN.dock_size)
                 after = read.sample()
             with self.assertRaises(sizing.TerminalSizeUnverified):
                 pending.confirm(after)

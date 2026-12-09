@@ -443,6 +443,392 @@ class StockStorageMeasureTests(unittest.TestCase):
                     else:
                         dispatch.assert_called_once()
 
+    def _host_fixture(
+        self,
+        *,
+        size_rw=0,
+        size_rootfs=None,
+        home_bytes=2000,
+        project_bytes=512,
+        generation_drift=False,
+    ):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from oc_box import history_recovery, oc_box as box, status_report
+        from tools.studio_installed_fixture import (
+            provider_profile,
+            workspace_setup,
+        )
+
+        workspace_id = "b" * 32
+        container_id = "c" * 64
+        image = "f" * 64
+        directory = "/fixture/project"
+        home = "/fixture/volumes/synthetic-home/_data"
+        data = {
+            "id": workspace_id,
+            "container": "fixture-container",
+            "image": image,
+            "project": directory,
+            "ready": True,
+            "opencode_version": "2.4.1",
+            "home_volume": "synthetic-home",
+            "home": "/home/synthetic",
+        }
+        original = workspace_setup.PreparedSendWorkspace(
+            object(),
+            "/fixture/registry/workspace.json",
+            workspace_id,
+            container_id,
+            "sesSeed",
+            SimpleNamespace(
+                _paths=(directory, home),
+                _image=image,
+                _roots=(1, 2),
+                binding=lambda: "held",
+            ),
+            None,
+            None,
+        )
+        base_row = {
+            "Id": container_id,
+            "Name": data["container"],
+            "Image": image,
+            "State": {"StartedAt": "fixture-start", "Pid": 42},
+            "HostConfig": {"NetworkMode": "none"},
+            "Mounts": [{"RW": True}, {"RW": True}],
+        }
+        sized_row = {**base_row}
+        if size_rw is not None:
+            sized_row["SizeRw"] = size_rw
+        if size_rootfs is not None:
+            sized_row["SizeRootFs"] = size_rootfs
+        after_row = {
+            **base_row,
+            "State": {
+                "StartedAt": "restarted" if generation_drift else "fixture-start",
+                "Pid": 43 if generation_drift else 42,
+            },
+        }
+        volume = {
+            "Name": data["home_volume"],
+            "Driver": "local",
+            "Mountpoint": home,
+            "Labels": {box.LABEL: workspace_id},
+            "Options": {},
+        }
+        inspect_calls = iter([sized_row, after_row, after_row])
+        engine = SimpleNamespace(
+            recheck=Mock(),
+            _json=Mock(side_effect=lambda *_: [next(inspect_calls)]),
+            inspect=Mock(side_effect=lambda *_: next(inspect_calls)),
+            inspect_volume=Mock(return_value=volume),
+        )
+
+        def measure_dir(path, *, private=False):
+            return home_bytes if private else project_bytes
+
+        patches = (
+            patch.object(box, "find_workspace", return_value=(original.path, data)),
+            patch.object(
+                status_report,
+                "project_condition",
+                return_value=("present", workspace_id),
+            ),
+            patch.object(
+                history_recovery, "verified_container_state", return_value=True
+            ),
+            patch.object(
+                history_recovery,
+                "passive_workspace_mounts",
+                return_value=(directory, directory, home, data["home"]),
+            ),
+            patch.object(
+                provider_profile, "pin_staged_profile", return_value=nullcontext()
+            ),
+        )
+        return original, engine, measure_dir, patches
+
+    def test_host_evidence_verifies_exact_readings_and_distinguishes_unknown_from_zero(
+        self,
+    ):
+        from contextlib import ExitStack
+
+        cases = (
+            # (label, browser_readings, host_kwargs, max_drift, should_pass)
+            (
+                "exact-match-with-zero-and-unknown",
+                ("0 B", "Unknown", "2000 B", "512 B"),
+                dict(size_rw=0, size_rootfs=None, home_bytes=2000, project_bytes=512),
+                0,
+                True,
+            ),
+            (
+                "unknown-vs-zero-refused",
+                ("Unknown", "Unknown", "2000 B", "512 B"),
+                dict(size_rw=0, size_rootfs=None, home_bytes=2000, project_bytes=512),
+                0,
+                False,
+            ),
+            (
+                "zero-vs-unknown-refused",
+                ("0 B", "0 B", "2000 B", "512 B"),
+                dict(size_rw=0, size_rootfs=None, home_bytes=2000, project_bytes=512),
+                0,
+                False,
+            ),
+            (
+                "all-unknown-refused",
+                ("Unknown", "Unknown", "Unknown", "Unknown"),
+                dict(
+                    size_rw=None, size_rootfs=None, home_bytes=None, project_bytes=None
+                ),
+                0,
+                False,
+            ),
+            (
+                "exact-mismatch-refused",
+                ("0 B", "Unknown", "2000 B", "513 B"),
+                dict(size_rw=0, size_rootfs=None, home_bytes=2000, project_bytes=512),
+                0,
+                False,
+            ),
+            (
+                "nonzero-within-drift-accepted",
+                ("0 B", "Unknown", "2048 B", "512 B"),
+                dict(size_rw=0, size_rootfs=None, home_bytes=2000, project_bytes=512),
+                64,
+                True,
+            ),
+            (
+                "zero-to-nonzero-drift-refused",
+                ("4 B", "Unknown", "2000 B", "512 B"),
+                dict(size_rw=0, size_rootfs=None, home_bytes=2000, project_bytes=512),
+                64,
+                False,
+            ),
+        )
+        for label, readings, host_kwargs, max_drift, should_pass in cases:
+            with (
+                self.subTest(case=label),
+                _case() as (tree, _, _, clicks, held, _, _),
+                ExitStack() as stack,
+            ):
+                original, engine, measure_dir, patches = self._host_fixture(
+                    **host_kwargs
+                )
+                for p in patches:
+                    stack.enter_context(p)
+                deadline = monotonic() + 4
+                plan = manager.ManagerPanelPlan(
+                    _POINTS,
+                    storage_refresh_point=_POINT,
+                    storage_measure_point=_MEASURE_POINT,
+                )
+                labels = {
+                    "open-sessions": "Sessions",
+                    "open-logs": "Logs",
+                    "open-storage": "Storage",
+                    "open-terminals": "Terminals",
+                }
+                with (
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "click",
+                        side_effect=lambda role, pt, **_: (
+                            _panel(tree, labels[role]),
+                            _receipt(pt),
+                        )[1],
+                    ),
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "storage_refresh",
+                        side_effect=lambda pt, **_: (_render(tree), _receipt(pt))[1],
+                    ),
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "storage_measure",
+                        side_effect=lambda pt, **_: (
+                            _render(tree, measurement=readings),
+                            _receipt(pt),
+                        )[1],
+                    ),
+                    manager.bind_manager_panels(
+                        clicks, held, plan, window=_WINDOW, deadline=deadline
+                    ) as views,
+                ):
+                    for role in ("open-sessions", "open-logs", "open-storage"):
+                        views.open_next(role, deadline=deadline)
+                    views.refresh_storage(deadline=deadline)
+                    browser_measurement = views.measure_storage(deadline=deadline)
+                    host_evidence = storage.sample_host_storage(
+                        original,
+                        podman_sha256="a" * 64,
+                        deadline=deadline,
+                        engine=engine,
+                        measure_directory=measure_dir,
+                    )
+                    self.assertTrue(storage.is_verified_host_evidence(host_evidence))
+                    if should_pass:
+                        verified = browser_measurement.require_host_evidence(
+                            host_evidence, max_drift_bytes=max_drift
+                        )
+                        self.assertTrue(
+                            storage.is_verified_storage_measurement(verified)
+                        )
+                        self.assertEqual(verified.workspace_id, original.workspace_id)
+                        self.assertNotIn("2000", repr(verified))
+                        # Hand-constructed browser or host objects always refuse.
+                        forged_browser = storage.BrowserStorageMeasurement(
+                            True, False, True, True
+                        )
+                        with self.assertRaises(storage.StorageHostEvidenceUnavailable):
+                            forged_browser.require_host_evidence(host_evidence)
+                        forged_host = storage.HostStorageEvidence(
+                            original.workspace_id,
+                            original.container_id,
+                            ("fixture-start", 42),
+                            True,
+                            True,
+                            0,
+                            None,
+                            2000,
+                            512,
+                        )
+                        with self.assertRaises(storage.StorageHostEvidenceUnavailable):
+                            browser_measurement.require_host_evidence(forged_host)
+                    else:
+                        with self.assertRaises(storage.StorageHostEvidenceUnavailable):
+                            browser_measurement.require_host_evidence(
+                                host_evidence, max_drift_bytes=max_drift
+                            )
+                    views.open_next("open-terminals", deadline=deadline)
+
+    def test_host_sample_refuses_generation_drift_and_removal_no_effect_checks_controls(
+        self,
+    ):
+        from contextlib import ExitStack
+
+        # 1) Generation drift during host sampling fails closed.
+        with ExitStack() as stack:
+            original, engine, measure_dir, patches = self._host_fixture(
+                generation_drift=True
+            )
+            for p in patches:
+                stack.enter_context(p)
+            with self.assertRaises(storage.StorageHostEvidenceUnavailable):
+                storage.sample_host_storage(
+                    original,
+                    podman_sha256="a" * 64,
+                    deadline=monotonic() + 4,
+                    engine=engine,
+                    measure_directory=measure_dir,
+                )
+
+        # 2) Removal no-effect passes on stock Storage panel and refuses rogue button.
+        for rogue in (False, True):
+            with (
+                self.subTest(rogue=rogue),
+                _case() as (tree, _, _, clicks, held, _, _),
+                ExitStack() as stack,
+            ):
+                original, engine, measure_dir, patches = self._host_fixture()
+                for p in patches:
+                    stack.enter_context(p)
+                deadline = monotonic() + 4
+                plan = manager.ManagerPanelPlan(
+                    _POINTS,
+                    storage_refresh_point=_POINT,
+                    storage_measure_point=_MEASURE_POINT,
+                )
+                labels = {
+                    "open-sessions": "Sessions",
+                    "open-logs": "Logs",
+                    "open-storage": "Storage",
+                    "open-terminals": "Terminals",
+                }
+                with (
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "click",
+                        side_effect=lambda role, pt, **_: (
+                            _panel(tree, labels[role]),
+                            _receipt(pt),
+                        )[1],
+                    ),
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "storage_refresh",
+                        side_effect=lambda pt, **_: (_render(tree), _receipt(pt))[1],
+                    ),
+                    patch.object(
+                        foreground_clicks.ForegroundClicks,
+                        "storage_measure",
+                        side_effect=lambda pt, **_: (
+                            _render(
+                                tree, measurement=("0 B", "Unknown", "2000 B", "512 B")
+                            ),
+                            _receipt(pt),
+                        )[1],
+                    ),
+                    manager.bind_manager_panels(
+                        clicks, held, plan, window=_WINDOW, deadline=deadline
+                    ) as views,
+                ):
+                    for role in ("open-sessions", "open-logs", "open-storage"):
+                        views.open_next(role, deadline=deadline)
+                    views.refresh_storage(deadline=deadline)
+                    views.measure_storage(deadline=deadline)
+                    prior = storage.sample_host_storage(
+                        original,
+                        podman_sha256="a" * 64,
+                        deadline=deadline,
+                        engine=engine,
+                        measure_directory=measure_dir,
+                    )
+                    # Reset inspect iterator for the second host scan inside verify_removal_no_effect.
+                    _, engine2, _, _ = self._host_fixture()
+                    if rogue:
+                        _node(
+                            tree,
+                            "rogue_remove",
+                            "button",
+                            "push button",
+                            parent=_ref("storage_toolbar"),
+                            label="Remove workspace",
+                        )
+                        with self.assertRaises(ax.WindowUnverified):
+                            storage.verify_removal_no_effect(
+                                views._terminal,
+                                clicks,
+                                held,
+                                views._baseline[2],
+                                original=original,
+                                podman_sha256="a" * 64,
+                                prior_evidence=prior,
+                                deadline=deadline,
+                                engine=engine2,
+                                measure_directory=measure_dir,
+                            )
+                    else:
+                        no_rem = storage.verify_removal_no_effect(
+                            views._terminal,
+                            clicks,
+                            held,
+                            views._baseline[2],
+                            original=original,
+                            podman_sha256="a" * 64,
+                            prior_evidence=prior,
+                            deadline=deadline,
+                            engine=engine2,
+                            measure_directory=measure_dir,
+                        )
+                        self.assertTrue(storage.is_verified_removal_no_effect(no_rem))
+                        self.assertTrue(no_rem.no_removal_control)
+                        self.assertTrue(no_rem.resources_preserved)
+                    views.open_next("open-terminals", deadline=deadline)
+
 
 if __name__ == "__main__":
     unittest.main()
