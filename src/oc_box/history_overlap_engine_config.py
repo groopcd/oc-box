@@ -252,6 +252,7 @@ class _ConfigWitness:
                 _require_toml(leaf, allow[1], exact=True)
         if uid_subdir:
             self._dropins(path + "/" + str(self._uid))
+        return pin
 
     def _subscriptions(self, site):
         self._negative(site + "/mounts.conf")
@@ -351,10 +352,13 @@ class _ConfigWitness:
         ):
             self._negative(user + "/" + name, uid=self._uid)
 
+        has_vendor_storage = False
         for prefix in (_VENDOR, site):
             self._main(prefix + "/containers.conf", _ENGINE_MAIN)
             if self._main(prefix + "/storage.conf", _STORAGE_MAIN):
                 self._storage_file = prefix + "/storage.conf"
+                if prefix == _VENDOR:
+                    has_vendor_storage = True
             for suffix, vendor in (
                 ("containers.conf.d", ("00-vendor.conf", _ENGINE_VENDOR)),
                 ("containers.rootless.conf.d", None),
@@ -364,15 +368,25 @@ class _ConfigWitness:
                     ("00-vendor-rootless.conf", _ROOTLESS_VENDOR),
                 ),
             ):
-                self._dropins(
+                pin = self._dropins(
                     prefix + "/" + suffix,
                     allow=vendor if prefix == _VENDOR else None,
                     uid_subdir=".rootless." in suffix,
                 )
+                if (
+                    prefix == _VENDOR
+                    and suffix in ("storage.conf.d", "storage.rootless.conf.d")
+                    and pin is not None
+                ):
+                    has_vendor_storage = True
         if self._storage_file is None:
-            # On distributions without a vendor/site storage.conf (e.g. Debian
+            # On distributions without vendor/site storage config (e.g. Debian
             # 13 containers-common), Podman reports the absent user default path.
-            self._storage_file = user + "/storage.conf"
+            self._storage_file = (
+                _VENDOR + "/storage.conf"
+                if has_vendor_storage
+                else user + "/storage.conf"
+            )
         self._subscriptions(site)
 
     def _check_active(self):
