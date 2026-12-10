@@ -1674,15 +1674,23 @@ class OriginalPairTransport:
         if self._native_turn_target(turn, get) != root:
             native._refuse()
         again, anchor = log(after)
-        if (
-            again != high
-            or len(anchor) != 1
-            or (not rows and anchor[0]["type"] != "session.created")
-        ):
+        if again != high:
             native._refuse()
+        if anchor:
+            if len(anchor) != 1 or (
+                not rows and anchor[0]["type"] != "session.created"
+            ):
+                native._refuse()
+            anchor_digest = studio_send._proof_digest(anchor[0])
+        else:
+            # Stock 2.4.1 runs Bus with persist=false: event_sequence advances
+            # while the event table stays empty. Anchor the verified watermark
+            # and verify settlement against the durable message and session rows.
+            after = high
+            anchor_digest = None
         turn.baseline = (
             after,
-            studio_send._proof_digest(anchor[0]),
+            anchor_digest,
             len(rows),
             studio_send._proof_digest(rows),
         )
@@ -1772,26 +1780,54 @@ class OriginalPairTransport:
     def _verify_native_turn(self, turn, get, log):
         after, anchor, prior_count, prior_digest = turn.baseline
         high, events = log(after)
-        if not events or studio_send._proof_digest(events[0]) != anchor:
-            native._refuse()
-        if turn.replay is not None:
-            count, digest = turn.replay
-            if (
-                len(events) < count
-                or studio_send._proof_digest(events[:count]) != digest
+        model = {"id": turn.review.model_id, "providerID": turn.review.provider_id}
+        if anchor is not None:
+            if not events or studio_send._proof_digest(events[0]) != anchor:
+                native._refuse()
+            if turn.replay is not None:
+                count, digest = turn.replay
+                if (
+                    len(events) < count
+                    or studio_send._proof_digest(events[:count]) != digest
+                ):
+                    native._refuse()
+            turn.replay = (len(events), studio_send._proof_digest(events))
+            settled = studio_send._settled_turn(
+                events[1:], turn.ident, turn.text_digest, turn.delivery, model
+            )
+            if settled is None:
+                return False
+            assistant, idle = settled
+            root = self._native_turn_target(turn, get)
+            rows = self._native_turn_rows(turn, get)
+            suffix = studio_send._new_turn_rows(rows, prior_count, prior_digest)
+        else:
+            if events or high < after:
+                native._refuse()
+            if high == after:
+                return False
+            root = self._native_turn_target(turn, get)
+            rows = self._native_turn_rows(turn, get)
+            if len(rows) - prior_count < 3 or rows[-1].get("type") != "idle":
+                return False
+            active = conversation._data(get("/api/session/active"))
+            if type(active) is not dict or any(
+                not conversation._session_id(ident) or value != {"type": "running"}
+                for ident, value in active.items()
             ):
                 native._refuse()
-        turn.replay = (len(events), studio_send._proof_digest(events))
-        model = {"id": turn.review.model_id, "providerID": turn.review.provider_id}
-        settled = studio_send._settled_turn(
-            events[1:], turn.ident, turn.text_digest, turn.delivery, model
-        )
-        if settled is None:
-            return False
-        assistant, idle = settled
-        root = self._native_turn_target(turn, get)
-        rows = self._native_turn_rows(turn, get)
-        suffix = studio_send._new_turn_rows(rows, prior_count, prior_digest)
+            inbox = conversation._data(
+                get(turn.profile.detail.decode("ascii") + "/inbox")
+            )
+            if type(inbox) is not list:
+                native._refuse()
+            if turn.profile.session in active or inbox != []:
+                return False
+            suffix = studio_send._new_turn_rows(rows, prior_count, prior_digest)
+            assistants = [row["id"] for row in suffix if row["type"] == "assistant"]
+            if len(assistants) != 1:
+                native._refuse()
+            assistant, idle = assistants[0], suffix[-1]["id"]
         if (
             [row["id"] for row in suffix if row["type"] == "user"] != [turn.ident]
             or [row["id"] for row in suffix if row["type"] == "idle"] != [idle]

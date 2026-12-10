@@ -626,10 +626,15 @@ class NativeTurnProofTests(unittest.TestCase):
         self.assertEqual(
             studio._turn_log(self.log(record), ORIGIN, ID, 7), (8, [record])
         )
+        # Stock 2.4.1 runs Bus with persist=false: log.synced carries the
+        # advancing watermark with no persisted event rows.
+        self.assertEqual(studio._turn_log(self.log(high=8), ORIGIN, ID, 7), (8, []))
+        self.assertEqual(studio._turn_log(self.log(high=8), ORIGIN, ID, 8), (8, []))
         for raw, after in (
             (self.log(record), studio._LOG_PROBE),
             (self.log(record), 6),  # An omitted event is not a complete replay.
             (self.log(record, high=9), 7),
+            (self.log(high=6), 7),  # Regressing watermark must refuse.
             (self.log() + b"x", studio._LOG_PROBE),
             (self.log()[:-2], studio._LOG_PROBE),
             (self.log().replace(ID.encode("ascii"), b"ses_foreign"), studio._LOG_PROBE),

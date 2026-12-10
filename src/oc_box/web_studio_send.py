@@ -363,7 +363,10 @@ def _turn_log(raw, origin, root, after):
                 or type(high) is not int
                 or not 0 <= high < _LOG_PROBE
                 or (after == _LOG_PROBE and events)
-                or (after != _LOG_PROBE and high != sequence)
+                or (
+                    after != _LOG_PROBE
+                    and (high != sequence if events else high < max(0, sequence))
+                )
             ):
                 _refuse()
             return high, events
