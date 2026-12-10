@@ -777,7 +777,7 @@ class ResidentOwnerProducer:
                 self._custody = carrier.Custody(self, held, candidate)
             ready_deadline = (
                 max(deadline, monotonic() + 25.0)
-                if protected_scope is not None or deadline - monotonic() >= 5.0
+                if protected_scope is not None or deadline - monotonic() >= 2.0
                 else deadline
             )
             self._ready = self._custody.ready(deadline=ready_deadline)
@@ -801,7 +801,7 @@ class ResidentOwnerProducer:
                 )
             active_deadline = (
                 monotonic() + min(fence._MAX_SECONDS, 8)
-                if protected_scope is not None
+                if ready_deadline > deadline
                 else deadline
             )
             self._run.review_active(self._ready.identity, deadline=active_deadline)
