@@ -251,6 +251,8 @@ class ForegroundSendService:
                 )
             if self._role == "primary":
                 self._stock = witness._stock_binding()
+                if getattr(run, "_settings", False) and self._stock is None:
+                    return False
             return True
         # Do not refresh on the browser's behalf. Only Studio's verified
         # transcript read can clear the first Chat turn for the stock lane.
@@ -331,9 +333,7 @@ class ForegroundSendService:
         _require(not (self._failed or self._ready or self._closed))
         try:
             send._deadline(deadline)
-            if self._until is None:
-                self._until = min(deadline, self._control_deadline)
-            until = min(deadline, self._until)
+            until = min(deadline, self._control_deadline)
             self._check_controls()
             self._live(run, until)
             with run.state._lock:
@@ -345,6 +345,7 @@ class ForegroundSendService:
                 self._prepare_witness(run, until)
             if not self._phase_ready(run):
                 return False
+            self._until = until
             self._phase(run, until)
             self._live(run, until)
             self._check_controls()
