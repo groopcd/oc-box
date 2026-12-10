@@ -601,7 +601,41 @@ class PrimaryManager:
 
     def _verify_v3_logs(self, clicks, *, prepare, deadline):
         """Observe Logs sources/filter and Follow/Pause transitions in live AX."""
+        from collections import deque
         from time import sleep as _sleep
+
+        def _panel_buttons(read, document):
+            bus = document[0]
+            tree = stock_window._TurnTree(read, document)
+            main = tree.locate(document, stock_window._MAIN)
+            mount = (
+                tree.locate(
+                    main,
+                    stock_window.MarkupStep(
+                        "div", stock_window._STRUCTURE, ("id", "studio-status")
+                    ),
+                )
+                if main is not None
+                else None
+            )
+            if mount is None:
+                return []
+            buttons = []
+            todo = deque([mount])
+            seen = {mount}
+            while todo and len(seen) < 256:
+                cur = todo.popleft()
+                for child in read.children(cur):
+                    if child[0] != bus or child in seen:
+                        continue
+                    seen.add(child)
+                    kind = read.role(child)
+                    if kind == "table":
+                        continue
+                    if kind == "push button" and stock_window._shown(read, child):
+                        buttons.append(read.name(child))
+                    todo.append(child)
+            return buttons
 
         binding = clicks._tab._manager
         prepare("logs-follow", deadline=deadline)
@@ -609,32 +643,10 @@ class PrimaryManager:
         saw_pause = False
         while monotonic() < until:
             with binding._observation(deadline=until) as read:
-                document = binding._anchors.document
-                tree = stock_window._TurnTree(read, document)
-                mount = tree.locate(
-                    document,
-                    stock_window.MarkupStep(
-                        "div", stock_window._STRUCTURE, ("id", "studio-status")
-                    ),
-                )
-                if mount is not None:
-                    buttons = []
-                    todo = [mount]
-                    seen = {mount}
-                    while todo:
-                        cur = todo.pop()
-                        for child, kind in tree.children(cur):
-                            if child in seen:
-                                continue
-                            seen.add(child)
-                            if kind == "push button" and stock_window._shown(
-                                read, child
-                            ):
-                                buttons.append(read.name(child))
-                            todo.append(child)
-                    if "Pause follow" in buttons:
-                        saw_pause = True
-                        break
+                buttons = _panel_buttons(read, binding._anchors.document)
+                if "Pause follow" in buttons:
+                    saw_pause = True
+                    break
             _sleep(0.05)
         _require(saw_pause)
         prepare("logs-pause", deadline=deadline)
@@ -642,32 +654,10 @@ class PrimaryManager:
         saw_follow = False
         while monotonic() < until:
             with binding._observation(deadline=until) as read:
-                document = binding._anchors.document
-                tree = stock_window._TurnTree(read, document)
-                mount = tree.locate(
-                    document,
-                    stock_window.MarkupStep(
-                        "div", stock_window._STRUCTURE, ("id", "studio-status")
-                    ),
-                )
-                if mount is not None:
-                    buttons = []
-                    todo = [mount]
-                    seen = {mount}
-                    while todo:
-                        cur = todo.pop()
-                        for child, kind in tree.children(cur):
-                            if child in seen:
-                                continue
-                            seen.add(child)
-                            if kind == "push button" and stock_window._shown(
-                                read, child
-                            ):
-                                buttons.append(read.name(child))
-                            todo.append(child)
-                    if "Follow logs" in buttons and "Pause follow" not in buttons:
-                        saw_follow = True
-                        break
+                buttons = _panel_buttons(read, binding._anchors.document)
+                if "Follow logs" in buttons and "Pause follow" not in buttons:
+                    saw_follow = True
+                    break
             _sleep(0.05)
         _require(saw_follow)
         self.record_logs(

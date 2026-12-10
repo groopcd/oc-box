@@ -247,29 +247,37 @@ def _observe_v3_status_and_settings(case, owner, tab, operator, *, deadline):
     _require(inspected["State"]["Status"] == "running")
 
     # Refresh live Status snapshot and read UTC sampled_at from the visible Status card in AX.
+    from collections import deque
+
     operator.prepare("status-refresh", deadline=_until(deadline))
     sampled_at = None
     until = _until(deadline, 10)
     while monotonic() < until:
         with binding._observation(deadline=until) as read:
             document = binding._anchors.document
+            bus = document[0]
             tree = ax._TurnTree(read, document)
-            mount = tree.locate(
-                document,
-                ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-status")),
+            main = tree.locate(document, ax._MAIN)
+            mount = (
+                tree.locate(
+                    main,
+                    ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-status")),
+                )
+                if main is not None
+                else None
             )
             if mount is not None:
-                todo = [mount]
+                todo = deque([mount])
                 seen = {mount}
-                while todo:
-                    cur = todo.pop()
+                while todo and len(seen) < 384:
+                    cur = todo.popleft()
                     name = read.name(cur) or ""
                     m = bm._UTC_SAMPLED.search(name)
                     if m is not None:
                         sampled_at = m.group(0)
                         break
-                    for child, _ in tree.children(cur):
-                        if child not in seen:
+                    for child in read.children(cur):
+                        if child[0] == bus and child not in seen:
                             seen.add(child)
                             todo.append(child)
         if sampled_at is not None:
