@@ -497,6 +497,8 @@ def _leaf(deadline, *, approval=False):
         try:
             fd = os.open(name, flags, dir_fd=root)
             files.callback(os.close, fd)
+            if approval:
+                os.fchmod(fd, 0o755)
             protocol.require(
                 registry._private_root_owned(os.fstat(fd))
                 and os.fstat(fd).st_gid == 0
