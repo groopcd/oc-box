@@ -740,24 +740,24 @@ class BackupEnvironmentTests(unittest.TestCase):
             self.assertIn("age-keygen -pq=false", str(caught.exception))
 
     def test_load_key_disables_tty_errors_when_identities_are_provided(self):
-        classic_secret = b"AGE-SECRET-KEY-1" + (b"A" * 58) + b"\n"
+        envelope = b"AGE-SECRET-KEY-1" + (b"A" * 58) + b"\n"
         with tempfile.TemporaryDirectory(prefix="oc-box-load-key-tty-") as temporary:
             root = Path(temporary)
             identity = root / "identity.txt"
-            identity.write_bytes(classic_secret)
+            identity.write_text("AGE-SECRET-KEY-1" + ("A" * 58) + "\n")
             identity.chmod(0o600)
             with (
                 patch.object(
                     crypto.secret_prompt, "operation_active", return_value=False
                 ),
-                patch.object(crypto, "small", return_value=classic_secret) as execute,
+                patch.object(crypto, "small", return_value=envelope) as execute,
             ):
                 self.assertEqual(
-                    crypto.load_key(root / "key.age", [identity]), classic_secret
+                    crypto.load_key(root / "key.age", [identity]), envelope
                 )
                 self.assertIs(execute.call_args.kwargs["tty_errors"], False)
 
-                self.assertEqual(crypto.load_key(root / "key.age", []), classic_secret)
+                self.assertEqual(crypto.load_key(root / "key.age", []), envelope)
                 self.assertIs(execute.call_args.kwargs["tty_errors"], True)
 
 
