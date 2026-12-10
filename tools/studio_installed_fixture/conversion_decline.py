@@ -978,8 +978,17 @@ def _observe(handoff, context, disk_mount, deadline):
             session = workspace_setup._seed(
                 donor, binary, project, home, root / "seed", cutoff
             )
-            warm_path = args.image_archive.with_name("warm-sdk-2.4.1.tar")
-            if warm_path.is_file():
+            warm_candidates = [args.image_archive.with_name("warm-sdk-2.4.1.tar")]
+            if isinstance(
+                getattr(context, "runner_options", None), dict
+            ) and context.runner_options.get("--image-archive"):
+                warm_candidates.append(
+                    Path(context.runner_options["--image-archive"]).with_name(
+                        "warm-sdk-2.4.1.tar"
+                    )
+                )
+            warm_path = next((p for p in warm_candidates if p.is_file()), None)
+            if warm_path is not None:
                 from oc_box import sync_config
                 from . import conversion_case_provision as sdk_provision
 
