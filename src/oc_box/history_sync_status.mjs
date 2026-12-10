@@ -173,14 +173,14 @@ export function formatSidebarStatus(status, options = {}) {
   const percent = Number.isInteger(status.percent) && status.percent >= 0 && status.percent <= 100
     ? status.percent
     : 0
-  const ratio = total > 0 ? `${percent}% (${synced}/${total})` : `${percent}%`
+  const counts = total > 0 ? `${synced}/${total}` : null
 
   switch (status.state) {
     case "synced":
       return {
         icon: "●",
         label: "Synced",
-        detail: total > 0 ? `100% (${synced}/${total})` : "100%",
+        detail: counts ?? "",
         tone: "success",
         percent: 100,
       }
@@ -188,29 +188,27 @@ export function formatSidebarStatus(status, options = {}) {
       return {
         icon: "◐",
         label: "Syncing",
-        detail: ratio,
+        detail: counts ?? "",
         tone: "info",
         percent,
       }
     case "paused": {
-      const base = total > 0 ? ratio : null
       return {
         icon: "◌",
         label: "Paused",
-        detail: base ? `${base} · active` : "active",
+        detail: counts ? `${counts} · active` : "active",
         tone: "muted",
-        percent,
+        percent: counts ? percent : null,
       }
     }
     case "deferred": {
       const why = status.reason === "host-service" ? "host service" : "busy"
-      const base = total > 0 ? ratio : null
       return {
         icon: "◌",
         label: "Deferred",
-        detail: base ? `${base} · ${why}` : why,
+        detail: counts ? `${counts} · ${why}` : why,
         tone: "warning",
-        percent,
+        percent: counts ? percent : null,
       }
     }
     case "starting":
@@ -225,9 +223,9 @@ export function formatSidebarStatus(status, options = {}) {
       return {
         icon: "!",
         label: "Retry pending",
-        detail: total > 0 ? ratio : "waiting",
+        detail: counts ?? "waiting",
         tone: "warning",
-        percent,
+        percent: counts ? percent : null,
       }
     default:
       return null

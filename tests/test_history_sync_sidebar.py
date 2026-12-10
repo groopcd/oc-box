@@ -224,7 +224,7 @@ class HistorySyncSidebarTests(unittest.TestCase):
                         {
                             "icon": "◐",
                             "label": "Syncing",
-                            "detail": "78% (11/14)",
+                            "detail": "11/14",
                             "tone": "info",
                             "percent": 78,
                         },

@@ -53,7 +53,7 @@ function HistorySyncSection(props: {
       {(item) => {
         const bar = () => {
           const pct = item().percent
-          return typeof pct === "number" && pct > 0 && pct < 100
+          return typeof pct === "number" && pct >= 0 && pct <= 100
             ? progressBar(pct)
             : ""
         }
@@ -63,7 +63,7 @@ function HistorySyncSection(props: {
               <b>History sync</b>
             </text>
             <text fg={toneColor(props.context.theme, item().tone)} wrapMode="word">
-              {item().icon} {item().label} · {item().detail}
+              {item().icon} {item().label}{item().detail ? ` · ${item().detail}` : ""}
             </text>
             <Show when={bar()}>
               {(text) => (
