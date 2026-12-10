@@ -35,7 +35,7 @@ _TTL = 30
 # The paired application needs time for an independent host review and use of
 # the resulting five-minute grant. This is an absolute cap, not a renewal.
 _PROVED_TTL = _TTL + document_reads._REVIEW_SECONDS + document_reads._GRANT_SECONDS
-_ASSET_PARALLEL = 6
+_ASSET_PARALLEL = 24
 _DOCUMENT_SECONDS = 8
 _MOUNT_SECONDS = 8
 _MOUNT_DOMAIN = b"oc-box/studio-manager/before-mount/v1\0"
@@ -1447,6 +1447,11 @@ class _Possession:
                 with self._lock:
                     if not exact():
                         return
+                    receipt = BeforeMountAssociation(
+                        attempt.response, attempt.pairing, attempt.exchange, deadline
+                    )
+                    published_stock = False
+                    prior_phase = self._snapshot.phase
                     if chat:
                         written = (
                             type(result) is _ChatProof
@@ -1455,16 +1460,30 @@ class _Possession:
                             and exchange._write_mount_reply(request, None, deadline)
                         )
                     elif stock_reply:
-                        written = (
+                        valid = (
                             type(result) is _StockReply
                             and result.attempt is attempt
                             and (
                                 self._selected_session is None
                                 or type(result.session_project) is str
                             )
-                            and exchange._write_stock_reply(
-                                request, result.raw, deadline
+                        )
+                        if valid and self._stock_mount:
+                            # Publish the stock entry and asset snapshot before
+                            # writing the HTML bytes so the browser's immediate
+                            # preload requests do not race stock_assets=False
+                            # during the post-write owner recheck.
+                            self._stock_entry = receipt
+                            self._stock_assets = result.assets_linked is True
+                            self._session_project = result.session_project
+                            self._phase(
+                                prior_phase
+                                if original
+                                else ingress.Phase.DOCUMENT_READY
                             )
+                            published_stock = True
+                        written = valid and exchange._write_stock_reply(
+                            request, result.raw, deadline
                         )
                     else:
                         written = result is attempt and exchange._write_mount_reply(
@@ -1475,25 +1494,24 @@ class _Possession:
                         or not exchange.current_after_phase(request, deadline)
                         or not exact()
                     ):
+                        if published_stock:
+                            self._stock_entry = None
+                            self._stock_assets = False
+                            self._session_project = None
+                            self._phase(prior_phase)
+                            if written:
+                                self._clear()
                         return
-                    receipt = BeforeMountAssociation(
-                        attempt.response, attempt.pairing, attempt.exchange, deadline
-                    )
                     if not original:
                         self._mount_receipt = receipt
                     if chat:
                         self._chat_proof = result
-                    elif self._stock_mount:
-                        self._stock_entry = receipt
-                        self._stock_assets = result.assets_linked is True
-                        self._session_project = result.session_project
                     self._native_return = None
                     self._mount_deadline = None
-                    self._phase(
-                        self._snapshot.phase
-                        if original
-                        else ingress.Phase.DOCUMENT_READY
-                    )
+                    if not published_stock:
+                        self._phase(
+                            prior_phase if original else ingress.Phase.DOCUMENT_READY
+                        )
                 return
             if stock_composer and attempt.choice is not None:
                 # The stock composer awaits the agent change and can begin
