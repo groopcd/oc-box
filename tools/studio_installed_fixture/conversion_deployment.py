@@ -200,7 +200,7 @@ class Store:
                 b"studio-conversion-store-v2\0"
                 + self.boot
                 + json.dumps(
-                    [(pin.path, pin.stamp[:3]) for pin in self.pins],
+                    [(pin.path, pin.stamp[:2]) for pin in self.pins],
                     separators=(",", ":"),
                 ).encode("ascii")
             ).hexdigest()

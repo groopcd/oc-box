@@ -326,7 +326,7 @@ class DeploymentTests(TestCase):
                 b"studio-conversion-store-v2\0"
                 + boot
                 + json.dumps(
-                    [(pin.path, pin.stamp[:3]) for pin in paths], separators=(",", ":")
+                    [(pin.path, pin.stamp[:2]) for pin in paths], separators=(",", ":")
                 ).encode("ascii")
             ).hexdigest()
             identity = supervisor.CaseIdentity(

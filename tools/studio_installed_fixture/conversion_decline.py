@@ -183,8 +183,10 @@ class _OrderedStore:
         # or existing boot marker can be handed to the first native call.
         _require_empty_store(root, os.getuid())
         # Match the supervisor's wire binding: role order, actual VFS
-        # dev/inode/mount IDs, canonical paths, and newline-terminated boot ID.
-        identity = [(pin.path, pin.stamp[:3]) for pin in pins]
+        # dev/inode IDs, canonical paths, and newline-terminated boot ID.
+        # Mount IDs are checked locally above; a private CLONE_NEWNS mount
+        # namespace assigns fresh mnt_ids to the same underlying filesystem.
+        identity = [(pin.path, pin.stamp[:2]) for pin in pins]
         digest = sha256(
             b"studio-conversion-store-v2\0"
             + boot

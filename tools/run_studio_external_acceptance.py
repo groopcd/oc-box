@@ -1808,8 +1808,13 @@ def _case_store_identity(
     identity = coordination._StockIdentity(
         boot, tuple(sorted(stamp[:2] for _, stamp in directories))
     )
+    hashed = (
+        [(path, stamp[:2]) for path, stamp in directories]
+        if domain == b"studio-conversion-store-v2\0"
+        else directories
+    )
     digest = hashlib.sha256(
-        domain + boot + json.dumps(directories, separators=(",", ":")).encode("ascii")
+        domain + boot + json.dumps(hashed, separators=(",", ":")).encode("ascii")
     ).hexdigest()
     _approval_remaining(deadline_ns)
     return identity, digest

@@ -318,7 +318,7 @@ class OrderedStore(unittest.TestCase):
         for part in self.layout:
             path = root / part
             info = path.stat()
-            entries.append((str(path), (info.st_dev, info.st_ino, self.mount_at(path))))
+            entries.append((str(path), (info.st_dev, info.st_ino)))
         return sha256(
             b"studio-conversion-store-v2\0"
             + boot
