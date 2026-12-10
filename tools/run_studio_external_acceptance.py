@@ -2533,6 +2533,13 @@ def _run_workspace_only_v2_cases(
                     )
                 )
                 session = capture_sessions[case.name]
+                command(
+                    ["/usr/bin/loginctl", "activate", session],
+                    _ENV,
+                    "/",
+                    seconds=10,
+                    quiet=True,
+                )
                 display = desktop.reviewed_display(
                     role=case.name,
                     uid=case.uid,

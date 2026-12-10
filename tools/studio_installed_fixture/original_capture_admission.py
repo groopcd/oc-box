@@ -94,9 +94,14 @@ def _read(name, maximum, *, proc=None):
         name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=proc
     )
     try:
-        data = os.read(fd, maximum + 1)
+        data = bytearray()
+        while len(data) <= maximum:
+            part = os.read(fd, maximum + 1 - len(data))
+            if not part:
+                break
+            data.extend(part)
         _require(0 < len(data) <= maximum)
-        return data
+        return bytes(data)
     finally:
         os.close(fd)
 
@@ -777,7 +782,7 @@ def _mapped_mutter(process):
     path, _ = _MUTTER
     info = path.lstat()
     major, minor = os.major(info.st_dev), os.minor(info.st_dev)
-    maps = _read("maps", 256 * 1024, proc=process.proc)
+    maps = _read("maps", 512 * 1024, proc=process.proc)
     count = 0
     for line in maps.splitlines():
         if b"libmutter-16.so" not in line:
