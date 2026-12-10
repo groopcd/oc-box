@@ -241,7 +241,7 @@ def _actor_check(files, actor, case, inputs, boot, python):
     )
     _require(
         type(actor.argv) is tuple
-        and 5 <= len(actor.argv) <= 128
+        and 5 <= len(actor.argv) <= 256
         and all(
             type(arg) is str and "\0" not in arg and len(arg) <= 4096
             for arg in actor.argv
@@ -252,7 +252,7 @@ def _actor_check(files, actor, case, inputs, boot, python):
         _NO_ACTOR,
     )
     command = b"\0".join(map(os.fsencode, actor.argv)) + b"\0"
-    _require(len(command) <= 16 * 1024, _NO_ACTOR)
+    _require(len(command) <= 32 * 1024, _NO_ACTOR)
     script_current = _script_pin(files, actor.script, inputs.exercise_sha256, case.uid)
     actor_pidfd = os.dup(actor.pidfd)
     files.callback(os.close, actor_pidfd)
@@ -268,7 +268,7 @@ def _actor_check(files, actor, case, inputs, boot, python):
         loader._live_pidfd(runner_pidfd, actor.runner_pid)
         supervisor._pid_image(actor_pidfd, actor.pid, case.uid, case.gid, python)
         _require(
-            _read(proc / "cmdline", 16 * 1024) == command
+            _read(proc / "cmdline", 32 * 1024) == command
             and _read(proc / "status", 16 * 1024).splitlines().count(parent) == 1,
             _NO_ACTOR,
         )
