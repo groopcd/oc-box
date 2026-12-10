@@ -585,17 +585,35 @@ def _stock_asset_spec(path, selected, *, version=compat.PINNED_241_VERSION):
     return None
 
 
+_LOCALE_COOKIE = re.compile(r"[A-Za-z0-9_-]{2,16}")
+
+
 def _issued_cookie(site, cookie):
     if cookie is None:
         raise IngressError()
-    cookie_name, sep, token = cookie.decode("ascii").partition("=")
-    if (
-        cookie_name != native._cookie_name(site.authority)
-        or not sep
-        or native._VALUE.fullmatch(token) is None
-    ):
+    expected = native._cookie_name(site.authority)
+    found = None
+    saw_locale = False
+    parts = cookie.decode("ascii").split("; ")
+    if not 1 <= len(parts) <= 2:
         raise IngressError()
-    return f"{cookie_name}={token}"
+    for part in parts:
+        cookie_name, sep, token = part.partition("=")
+        if not sep:
+            raise IngressError()
+        if cookie_name == expected:
+            if found is not None or native._VALUE.fullmatch(token) is None:
+                raise IngressError()
+            found = token
+        elif cookie_name == "oc_locale":
+            if saw_locale or _LOCALE_COOKIE.fullmatch(token) is None:
+                raise IngressError()
+            saw_locale = True
+        else:
+            raise IngressError()
+    if found is None:
+        raise IngressError()
+    return f"{expected}={found}"
 
 
 def _head(
