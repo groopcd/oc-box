@@ -24,7 +24,7 @@ _FRAME = Struct(f"!4s{SEAL_SIZE}sQ16sQ")
 _CRED = Struct("=iII")
 _FD = Struct("=i")
 _SECOND = 1_000_000_000
-_WINDOW = 5
+_WINDOW = 10
 _SO_PASSPIDFD = getattr(socket, "SO_PASSPIDFD", 76)
 _SCM_PIDFD = getattr(socket, "SCM_PIDFD", 4)
 _PIDFS_MAGIC = 0x50494446

@@ -431,7 +431,7 @@ class _PlacedPrepared:
         self._quiet_endpoint = {"url": identity.url, "password": password}
         return identity
 
-    def _ready(self, *extra, deadline):
+    def _ready(self, *extra, deadline, check_placement=True):
         owner = self.owner
         authority = owner.authority
         identity = authority._identity
@@ -444,7 +444,8 @@ class _PlacedPrepared:
             and not authority._events(deadline)
         )
         supervisor._child_alive(owner.child, identity.pid, deadline)
-        self._placement(identity.pid, *extra, deadline=deadline)
+        if check_placement:
+            self._placement(identity.pid, *extra, deadline=deadline)
         resident._no_system_config()
         self._native_selection(identity, deadline)
         _require(type(self._source) is _LivePreparedFiles)
@@ -727,7 +728,8 @@ class _PlacedPrepared:
                 terminal_witness._daemon, deadline=deadline
             )
             _require(
-                self._ready(*extras, deadline=deadline) is terminal_witness._identity
+                self._ready(*extras, deadline=deadline, check_placement=False)
+                is terminal_witness._identity
             )
             _require(
                 server.fileno() == descriptor

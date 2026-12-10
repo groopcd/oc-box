@@ -407,7 +407,7 @@ class PlacedLoanWaitTests(unittest.TestCase):
             )
 
             def one_loan(*, deadline, current):
-                self.assertLess(deadline - monotonic(), 5)
+                self.assertLess(deadline - monotonic(), placed.wire.TERMINAL_SECONDS)
                 self.assertEqual(incoming.recv(1), b"L")
                 if case == "unknown-tree":
                     witness.loan_processes.side_effect = (
