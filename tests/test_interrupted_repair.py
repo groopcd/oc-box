@@ -1281,27 +1281,61 @@ class GuidedRepairTest(unittest.TestCase):
         pinned_env = {"HOME": "/home/tester", "PATH": "/usr/bin:/bin", "X_PINNED": "1"}
         fallback_env = {"HOME": "/home/tester", "PATH": "/usr/bin:/bin"}
 
-        # Confirm _verified_mounts passes with devices + extra bind mounts and rejects missing required mounts.
-        self.assertTrue(repair._verified_mounts(box, base_data, running_info))
+        two_mounts = running_info["Mounts"][:2]
+        device_only_info = {**running_info, "Mounts": two_mounts}
+        podman_args_data = {**base_data, "podman_args": ["--volume=/extra/host:/extra"]}
+
+        # Confirm _verified_mounts enforces exact 2 mounts unless podman_args is saved,
+        # allows extra mounts outside home with podman_args, and rejects missing/duplicate/shadowing mounts.
+        self.assertTrue(repair._verified_mounts(box, base_data, device_only_info))
+        self.assertFalse(repair._verified_mounts(box, base_data, running_info))
+        self.assertTrue(repair._verified_mounts(box, podman_args_data, running_info))
         self.assertFalse(
             repair._verified_mounts(
-                box, base_data, {**running_info, "Mounts": running_info["Mounts"][1:]}
+                box,
+                podman_args_data,
+                {**running_info, "Mounts": running_info["Mounts"][1:]},
             )
         )
         self.assertFalse(
             repair._verified_mounts(
                 box,
-                base_data,
+                podman_args_data,
                 {
                     **running_info,
                     "Mounts": [running_info["Mounts"][0], running_info["Mounts"][2]],
                 },
             )
         )
+        # Reject extra mount shadowing home subpaths or duplicating required destinations.
+        self.assertFalse(
+            repair._verified_mounts(
+                box,
+                podman_args_data,
+                {
+                    **running_info,
+                    "Mounts": [
+                        *two_mounts,
+                        {
+                            "Type": "bind",
+                            "Source": "/other",
+                            "Destination": "/home/demo/.local/share/opencode",
+                        },
+                    ],
+                },
+            )
+        )
+        self.assertFalse(
+            repair._verified_mounts(
+                box,
+                podman_args_data,
+                {**running_info, "Mounts": [*two_mounts, two_mounts[0]]},
+            )
+        )
 
         # Stopped device-mapped container also passes _interrupted_repair_hint_stopped.
         stopped_device = {
-            **running_info,
+            **device_only_info,
             "State": {"Running": False, "Pid": 0, "Status": "exited"},
         }
         with patch.object(box, "_inspect_sync_container", return_value=stopped_device):
@@ -1351,7 +1385,7 @@ class GuidedRepairTest(unittest.TestCase):
                 def fake_inspect(d, *, local_only=False, env=None, **_kwargs):
                     self.assertTrue(local_only)
                     captured_envs.append(dict(env) if env is not None else None)
-                    return running_info
+                    return running_info if data.get("podman_args") else device_only_info
 
                 clean_env = {"PATH": "/usr/bin:/bin", "HOME": "/home/tester"}
                 out = StringIO()

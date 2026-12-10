@@ -243,37 +243,7 @@ _UNSET = object()
 
 
 def _verified_mounts(box, data, info):
-    mounts = info.get("Mounts") if isinstance(info, dict) else None
-    host_project = data.get("project") if isinstance(data, dict) else None
-    home = data.get("home") if isinstance(data, dict) else None
-    home_volume = data.get("home_volume") if isinstance(data, dict) else None
-    if (
-        not isinstance(mounts, list)
-        or not all(isinstance(item, dict) for item in mounts)
-        or not isinstance(host_project, str)
-        or not host_project
-        or not isinstance(home, str)
-        or not home
-        or not isinstance(home_volume, str)
-        or not home_volume
-    ):
-        return False
-    project = box.container_project(data)
-    has_project = any(
-        item.get("Destination") == project
-        and item.get("Source") == host_project
-        and item.get("Type") == "bind"
-        for item in mounts
-    )
-    has_home = any(
-        item.get("Destination") == home
-        and item.get("Type") == "volume"
-        and item.get("Name") == home_volume
-        and isinstance(item.get("Source"), str)
-        and item["Source"].startswith("/")
-        for item in mounts
-    )
-    return has_project and has_home
+    return box._workspace_mounts_verified(data, info)
 
 
 class Owner:

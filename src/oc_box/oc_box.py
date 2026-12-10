@@ -5481,29 +5481,47 @@ def _workspace_mounts_verified(data, info):
         not isinstance(mounts, list)
         or not all(isinstance(item, dict) for item in mounts)
         or not isinstance(host_project, str)
-        or not host_project
+        or not host_project.startswith("/")
         or not isinstance(home, str)
-        or not home
+        or not home.startswith("/")
         or not isinstance(home_volume, str)
         or not home_volume
     ):
         return False
     project = container_project(data)
-    has_project = any(
-        item.get("Destination") == project
-        and item.get("Source") == host_project
-        and item.get("Type") == "bind"
-        for item in mounts
-    )
-    has_home = any(
-        item.get("Destination") == home
-        and item.get("Type") == "volume"
-        and item.get("Name") == home_volume
-        and isinstance(item.get("Source"), str)
-        and item["Source"].startswith("/")
-        for item in mounts
-    )
-    return has_project and has_home
+    if not isinstance(project, str) or not project.startswith("/"):
+        return False
+    norm_project = os.path.normpath(project)
+    norm_home = os.path.normpath(home)
+    if norm_project == norm_home or norm_home == "/":
+        return False
+    if not data.get("podman_args") and len(mounts) != 2:
+        return False
+    project_matches = 0
+    home_matches = 0
+    home_prefix = norm_home + "/"
+    for item in mounts:
+        dest = item.get("Destination")
+        if not isinstance(dest, str) or not dest.startswith("/"):
+            return False
+        norm_dest = os.path.normpath(dest)
+        if norm_dest.startswith(home_prefix):
+            return False
+        if norm_dest == norm_project:
+            if item.get("Source") != host_project or item.get("Type") != "bind":
+                return False
+            project_matches += 1
+        elif norm_dest == norm_home:
+            source = item.get("Source")
+            if (
+                item.get("Type") != "volume"
+                or item.get("Name") != home_volume
+                or not isinstance(source, str)
+                or not source.startswith("/")
+            ):
+                return False
+            home_matches += 1
+    return project_matches == 1 and home_matches == 1
 
 
 def _interrupted_repair_hint_stopped(data, initial_info):
