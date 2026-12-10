@@ -376,6 +376,7 @@ def published_asset_inventory(release):
 
 def check_published_assets(release, identity, digests, *, downloader=download_digest):
     seen = set()
+    is_draft = release.get("draft") is True
     for asset in published_asset_inventory(release):
         name = asset["name"]
         if not name.endswith((".whl", ".tar.gz")):
@@ -390,6 +391,8 @@ def check_published_assets(release, identity, digests, *, downloader=download_di
             refuse("GitHub package asset is not completely uploaded")
         digest = asset.get("digest")
         if digest is None or digest == "":
+            if is_draft:
+                refuse("Draft GitHub package asset requires a sha256 digest")
             actual = downloader(identity["tag"], name, size)
         elif isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             actual = digest.removeprefix("sha256:")
@@ -399,14 +402,24 @@ def check_published_assets(release, identity, digests, *, downloader=download_di
             refuse("GitHub package asset checksum differs from the built archive")
 
 
-def check(root, directory, identity, *, release=None, downloader=download_digest):
+def check(
+    root,
+    directory,
+    identity,
+    *,
+    release=None,
+    downloader=download_digest,
+    allow_draft=False,
+):
     if (
         not isinstance(identity, dict)
         or type(identity.get("publish_validated")) is not bool
     ):
         refuse("Invalid saved release identity")
+    if type(allow_draft) is not bool:
+        refuse("Invalid allow_draft option")
     publishing = identity["publish_validated"]
-    if not publishing and release is not None:
+    if not publishing and (release is not None or allow_draft):
         refuse("Build-only validation cannot consume a release inventory")
 
     def revalidate():
@@ -415,6 +428,7 @@ def check(root, directory, identity, *, release=None, downloader=download_digest
             publish=publishing,
             tag=identity.get("tag") if publishing else None,
             release=release,
+            allow_draft=allow_draft if publishing else False,
         )
         if current != identity:
             refuse("Source identity changed after initial validation")
@@ -463,7 +477,10 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--identity", type=Path, required=True)
     parser.add_argument("--release-json", type=Path)
+    parser.add_argument("--allow-draft", action="store_true")
     args = parser.parse_args(argv)
+    if args.allow_draft and args.release_json is None:
+        parser.error("--allow-draft requires --release-json.")
     try:
         identity = load_json(bounded_file(args.identity, MAX_METADATA))
         release = (
@@ -471,7 +488,13 @@ def main(argv=None):
             if args.release_json is not None
             else None
         )
-        digests = check(args.root, args.distribution_dir, identity, release=release)
+        digests = check(
+            args.root,
+            args.distribution_dir,
+            identity,
+            release=release,
+            allow_draft=args.allow_draft,
+        )
         write_bundle(args.distribution_dir, identity, digests)
     except (
         OSError,

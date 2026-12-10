@@ -148,13 +148,19 @@ def download_archive(opener, path, url, sha256, size):
         raise ValueError("PyPI file bytes differ from their size or checksum metadata")
 
 
-def verify(root, tag, release):
-    identity = check_release.validate(root, publish=True, tag=tag, release=release)
+def verify(root, tag, release, *, allow_draft=False):
+    identity = check_release.validate(
+        root, publish=True, tag=tag, release=release, allow_draft=allow_draft
+    )
     artifacts.published_asset_inventory(release)
     # No proxies, credentials, cookies or redirects for either PyPI origin.
     opener = build_opener(ProxyHandler({}), NoRedirect())
     version = identity["distribution_version"]
     metadata = fetch_metadata(opener, version)
+    if release.get("draft") is True:
+        if metadata is not None:
+            raise ValueError("Draft release version already exists on PyPI")
+        return False
     if metadata is None:
         return False
 
@@ -177,12 +183,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--release-json", type=Path, required=True)
+    parser.add_argument("--allow-draft", action="store_true")
     args = parser.parse_args(argv)
     try:
         release = artifacts.load_json(
             artifacts.bounded_file(args.release_json, artifacts.MAX_RELEASE_JSON)
         )
-        published = verify(Path("."), args.tag, release)
+        published = verify(Path("."), args.tag, release, allow_draft=args.allow_draft)
     except Exception:
         # Never echo release bodies, private paths, URLs or server diagnostics.
         parser.exit(

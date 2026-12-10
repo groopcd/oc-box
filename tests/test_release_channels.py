@@ -60,15 +60,18 @@ class ReleaseChannelTests(unittest.TestCase):
         self.git("add", check_release.SOURCE)
         self.git("commit", "-m", f"Track {channel} source")
 
-    def release(self, *, channel="stable"):
+    def release(self, *, channel="stable", draft=False, release_id=42):
         build = check_release.validate(self.root)
         self.git("tag", build["tag"])
-        return build["tag"], {
+        payload = {
             "tag_name": build["tag"],
-            "draft": False,
+            "draft": draft,
             "prerelease": channel == "devel",
-            "published_at": "2026-11-13T00:00:00Z",
+            "published_at": None if draft else "2026-11-13T00:00:00Z",
         }
+        if draft:
+            payload["id"] = release_id
+        return build["tag"], payload
 
     def test_stable_release_uses_exact_tag_commit_and_master_lineage(self):
         tag, release = self.release()
@@ -415,6 +418,562 @@ class ReleaseChannelTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 1)
         self.assertIn("existing published GitHub release", refused.stderr)
         self.assertNotIn("Traceback", refused.stderr)
+
+    def test_allow_draft_validation_accepts_exact_draft_and_refuses_invalid_or_disallowed_drafts(
+        self,
+    ):
+        for channel, series, branch in (
+            ("stable", "1.8", "master"),
+            ("devel", "1.9", "devel"),
+        ):
+            with self.subTest(channel=channel):
+                if channel == "devel":
+                    self.git("checkout", "-B", "devel")
+                self.set_channel(channel, series=series)
+                self.git("update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+                tag, draft = self.release(channel=channel, draft=True, release_id=77)
+                # Default allow_draft=False still refuses draft releases.
+                with self.assertRaisesRegex(ValueError, "tag/draft state"):
+                    check_release.validate(
+                        self.root, publish=True, tag=tag, release=draft
+                    )
+                result = check_release.validate(
+                    self.root,
+                    publish=True,
+                    tag=tag,
+                    release=draft,
+                    allow_draft=True,
+                )
+                self.assertTrue(result["publish_validated"])
+                self.assertEqual(result["release_channel"], channel)
+                self.assertEqual(result["tag"], tag)
+                # Published releases also remain valid when allow_draft=True.
+                published_release = {
+                    "id": 78,
+                    "tag_name": tag,
+                    "draft": False,
+                    "prerelease": channel == "devel",
+                    "published_at": "2026-11-13T00:00:00Z",
+                }
+                self.assertTrue(
+                    check_release.validate(
+                        self.root,
+                        publish=True,
+                        tag=tag,
+                        release=published_release,
+                        allow_draft=True,
+                    )["publish_validated"]
+                )
+                # Draft refusal matrix: missing/invalid id, published_at set, wrong prerelease/draft/tag.
+                for change in (
+                    {"id": None},
+                    {"id": 0},
+                    {"id": -5},
+                    {"id": True},
+                    {"id": "77"},
+                    {"published_at": "2026-11-13T00:00:00Z"},
+                    {"published_at": ""},
+                    {"prerelease": channel != "devel"},
+                    {"prerelease": None},
+                    {"draft": 1},
+                    {"draft": None},
+                    {"tag_name": "v9.9.9"},
+                ):
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        check_release.validate(
+                            self.root,
+                            publish=True,
+                            tag=tag,
+                            release={**draft, **change},
+                            allow_draft=True,
+                        )
+                # Tag pointing to another commit is still refused.
+                self.git("tag", "--force", tag, "HEAD^")
+                with self.assertRaisesRegex(ValueError, "source commit"):
+                    check_release.validate(
+                        self.root,
+                        publish=True,
+                        tag=tag,
+                        release=draft,
+                        allow_draft=True,
+                    )
+                self.git("tag", "--force", tag, "HEAD")
+        # Build-only refuses allow_draft=True, and non-bool allow_draft refuses.
+        with self.assertRaisesRegex(ValueError, "explicit publication"):
+            check_release.validate(self.root, allow_draft=True)
+        for bad_flag in (1, "true", None):
+            with self.subTest(allow_draft=bad_flag), self.assertRaises(ValueError):
+                check_release.validate(self.root, allow_draft=bad_flag)
+
+    def test_select_release_for_tag_handles_paginated_flat_draft_and_duplicate_cases(
+        self,
+    ):
+        other = {"id": 10, "tag_name": "v1.6.9", "draft": False}
+        published = {"id": 11, "tag_name": "v1.6.0", "draft": False}
+        draft = {"id": 12, "tag_name": "v1.6.0", "draft": True}
+        # Exact single published match in flat or paginated form.
+        for inventory in ([other, published], [[other], [published]]):
+            with self.subTest(inventory=inventory):
+                self.assertEqual(
+                    check_release.select_release_for_tag(inventory, "v1.6.0"),
+                    published,
+                )
+                self.assertEqual(
+                    check_release.select_release_for_tag(
+                        inventory, "v1.6.0", allow_draft=True
+                    ),
+                    published,
+                )
+        # Single draft match requires allow_draft=True.
+        for inventory in ([other, draft], [[other], [draft]]):
+            with self.subTest(draft_inventory=inventory):
+                with self.assertRaisesRegex(ValueError, "tag/draft state"):
+                    check_release.select_release_for_tag(inventory, "v1.6.0")
+                self.assertEqual(
+                    check_release.select_release_for_tag(
+                        inventory, "v1.6.0", allow_draft=True
+                    ),
+                    draft,
+                )
+        # 999 flat records (below 1000 cap) still succeed.
+        self.assertEqual(
+            check_release.select_release_for_tag([other] * 998 + [published], "v1.6.0"),
+            published,
+        )
+        # Zero matches or duplicate matches (including draft+published) fail closed.
+        for bad_inventory in (
+            [],
+            [[]],
+            [other],
+            [[other], []],
+            [published, draft],
+            [[published], [draft]],
+            [draft, {**draft, "id": 13}],
+            [published, {**published, "id": 14}],
+            [{**published, "id": 0}],
+            [{**published, "id": -1}],
+            [{**published, "id": True}],
+            [{**published, "id": "11"}],
+            [{"tag_name": "v1.6.0", "draft": False}],
+            [{**published, "draft": 0}],
+            [{**published, "draft": None}],
+            "not-a-list",
+            {"tag_name": "v1.6.0"},
+            [other, [published]],
+            [[other, "bad"]],
+            [[other]] * 11,
+            [[other] * 101],
+            [[other] * 100] * 10,
+            [other] * 1000,
+        ):
+            for allow_draft in (False, True):
+                with (
+                    self.subTest(
+                        inventory=type(bad_inventory).__name__, allow_draft=allow_draft
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    check_release.select_release_for_tag(
+                        bad_inventory, "v1.6.0", allow_draft=allow_draft
+                    )
+        for bad_tag in ("", None, 123):
+            with self.subTest(tag=bad_tag), self.assertRaises(ValueError):
+                check_release.select_release_for_tag([published], bad_tag)
+
+    def test_cli_select_release_and_allow_draft_flags_fail_closed_without_echoing_body(
+        self,
+    ):
+        tag, draft = self.release(draft=True, release_id=55)
+        secret_body = "SECRET_RELEASE_BODY_MARKER_DO_NOT_ECHO"
+        draft["body"] = secret_body
+        draft_file = self.root.parent / "draft-release.json"
+        draft_file.write_text(json.dumps(draft))
+        releases_file = self.root.parent / "releases.json"
+        releases_file.write_text(json.dumps([[draft]]))
+        tool = APP / "tools/check_release.py"
+        base = [sys.executable, "-B", str(tool), "--root", str(self.root)]
+
+        selected = subprocess.run(
+            [
+                *base,
+                "--select-release",
+                "--allow-draft",
+                "--tag",
+                tag,
+                "--releases-json",
+                str(releases_file),
+            ],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertEqual(json.loads(selected.stdout)["id"], 55)
+
+        validated = subprocess.run(
+            [
+                *base,
+                "--publish",
+                "--allow-draft",
+                "--tag",
+                tag,
+                "--release-json",
+                str(draft_file),
+            ],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(validated.returncode, 0, validated.stderr)
+        self.assertTrue(json.loads(validated.stdout)["publish_validated"])
+
+        # Draft selection without --allow-draft and corrupt/duplicate inventories refuse without leaking body.
+        for payload in (
+            json.dumps([[draft]]),
+            json.dumps([[draft, {**draft, "id": 56}]]),
+            '{"broken": "' + secret_body,
+        ):
+            releases_file.write_text(payload)
+            refused = subprocess.run(
+                [
+                    *base,
+                    "--select-release",
+                    "--tag",
+                    tag,
+                    "--releases-json",
+                    str(releases_file),
+                ],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("Release validation refused:", refused.stderr)
+            self.assertNotIn(secret_body, refused.stderr)
+            self.assertNotIn("Traceback", refused.stderr)
+
+        # Illegal CLI flag combinations refuse cleanly.
+        for bad_args in (
+            ["--allow-draft"],
+            ["--check-draft-publishable"],
+            [
+                "--publish",
+                "--check-draft-publishable",
+                "--tag",
+                tag,
+                "--release-json",
+                str(draft_file),
+                "--releases-json",
+                str(releases_file),
+            ],
+            [
+                "--publish",
+                "--allow-draft",
+                "--check-draft-publishable",
+                "--tag",
+                tag,
+                "--release-json",
+                str(draft_file),
+            ],
+            [
+                "--publish",
+                "--allow-draft",
+                "--require-listed",
+                "--tag",
+                tag,
+                "--release-json",
+                str(draft_file),
+            ],
+            [
+                "--publish",
+                "--allow-draft",
+                "--check-draft-publishable",
+                "--require-listed",
+                "--tag",
+                tag,
+                "--release-json",
+                str(draft_file),
+                "--releases-json",
+                str(releases_file),
+            ],
+            [
+                "--select-release",
+                "--check-draft-publishable",
+                "--tag",
+                tag,
+                "--releases-json",
+                str(releases_file),
+            ],
+            [
+                "--select-release",
+                "--publish",
+                "--tag",
+                tag,
+                "--releases-json",
+                str(releases_file),
+            ],
+            [
+                "--select-release",
+                "--require-listed",
+                "--tag",
+                tag,
+                "--releases-json",
+                str(releases_file),
+            ],
+            [
+                "--select-release",
+                "--tag",
+                tag,
+                "--releases-json",
+                str(releases_file),
+                "--release-json",
+                str(draft_file),
+            ],
+            ["--select-release", "--tag", tag],
+            ["--select-release", "--releases-json", str(releases_file)],
+        ):
+            with self.subTest(bad_args=bad_args):
+                result = subprocess.run(
+                    [*base, *bad_args],
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 2)
+
+    def test_check_draft_publishable_enforces_channel_head_and_pagination_bounds(self):
+        devel_id = {
+            "release_channel": "devel",
+            "tag": "v1.9.761.dev0",
+            "distribution_version": "1.9.761.dev0",
+        }
+        matching_draft = {
+            "id": 91,
+            "tag_name": "v1.9.761.dev0",
+            "draft": True,
+            "prerelease": True,
+        }
+        older_devel = {
+            "id": 80,
+            "tag_name": "v1.9.725.dev0",
+            "draft": False,
+            "prerelease": True,
+        }
+        same_devel = {
+            "id": 81,
+            "tag_name": "v1.9.761.dev0",
+            "draft": False,
+            "prerelease": True,
+        }
+        newer_devel = {
+            "id": 82,
+            "tag_name": "v1.9.800.dev0",
+            "draft": False,
+            "prerelease": True,
+        }
+        higher_stable = {
+            "id": 83,
+            "tag_name": "v2.0.0",
+            "draft": False,
+            "prerelease": False,
+        }
+        # Empty repo, first channel release, older same-channel + higher other-channel,
+        # and 999 records when the draft itself is already counted all succeed.
+        filler = {
+            "id": 1,
+            "tag_name": "v1.9.1.dev0",
+            "draft": False,
+            "prerelease": True,
+        }
+        for good in (
+            [[]],
+            [[higher_stable]],
+            [[older_devel, higher_stable]],
+            [[matching_draft, older_devel, higher_stable]],
+            [[filler] * 100] * 9 + [[filler] * 98 + [matching_draft]],
+        ):
+            with self.subTest(good_pages=len(good)):
+                check_release.check_draft_publishable(devel_id, releases=good)
+
+        # Equal or newer same-channel release (including on a later page) withholds publication.
+        for non_advancing in (
+            [[newer_devel]],
+            [[matching_draft, newer_devel]],
+            [[older_devel], [newer_devel]],
+        ):
+            with (
+                self.subTest(non_advancing=non_advancing),
+                self.assertRaisesRegex(
+                    ValueError, "Draft release does not advance the public channel"
+                ),
+            ):
+                check_release.check_draft_publishable(devel_id, releases=non_advancing)
+
+        # Non-draft same-tag record, duplicate draft, malformed shape, or pagination overflow refuse.
+        for bad in (
+            [],
+            "not-a-list",
+            [older_devel],
+            [[same_devel]],
+            [[matching_draft, {**matching_draft, "id": 92}]],
+            [[matching_draft, "bad"]],
+            [[filler] * 101],
+            [[filler] * 100] * 10,
+            [[filler] * 100] * 9 + [[filler] * 99],
+            [[filler]] * 11,
+        ):
+            with self.subTest(bad=type(bad).__name__), self.assertRaises(ValueError):
+                check_release.check_draft_publishable(devel_id, releases=bad)
+
+        # CLI --check-draft-publishable succeeds for advancing draft and refuses non-advancing or non-draft.
+        self.git("checkout", "-B", "devel")
+        self.set_channel("devel", series="1.9")
+        self.git("update-ref", "refs/remotes/origin/devel", "HEAD")
+        tag, draft = self.release(channel="devel", draft=True, release_id=95)
+        draft_file = self.root.parent / "cli-draft.json"
+        draft_file.write_text(json.dumps(draft))
+        releases_file = self.root.parent / "cli-prepublish.json"
+        tool = APP / "tools/check_release.py"
+        base = [
+            sys.executable,
+            "-B",
+            str(tool),
+            "--root",
+            str(self.root),
+            "--publish",
+            "--allow-draft",
+            "--tag",
+            tag,
+            "--release-json",
+            str(draft_file),
+            "--check-draft-publishable",
+            "--releases-json",
+            str(releases_file),
+        ]
+        releases_file.write_text(json.dumps([[draft]]))
+        ok = subprocess.run(
+            base, env=self.env, capture_output=True, text=True, timeout=10
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue(json.loads(ok.stdout)["publish_validated"])
+
+        releases_file.write_text(
+            json.dumps(
+                [
+                    [
+                        draft,
+                        {
+                            "id": 96,
+                            "tag_name": "v1.9.999.dev0",
+                            "draft": False,
+                            "prerelease": True,
+                        },
+                    ]
+                ]
+            )
+        )
+        refused = subprocess.run(
+            base, env=self.env, capture_output=True, text=True, timeout=10
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("does not advance the public channel", refused.stderr)
+
+        # Non-draft --release-json refuses under --check-draft-publishable.
+        published_file = self.root.parent / "cli-published.json"
+        published_file.write_text(
+            json.dumps(
+                {**draft, "draft": False, "published_at": "2026-11-13T00:00:00Z"}
+            )
+        )
+        releases_file.write_text(json.dumps([[]]))
+        non_draft = subprocess.run(
+            [
+                *base[: base.index("--release-json") + 1],
+                str(published_file),
+                *base[base.index("--check-draft-publishable") :],
+            ],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(non_draft.returncode, 1)
+        self.assertIn("Expected a draft GitHub release", non_draft.stderr)
+
+    def test_bounded_json_rejects_symlinks_special_files_oversize_duplicates_and_constants(
+        self,
+    ):
+        work = self.root.parent / "bounded-json"
+        work.mkdir()
+        valid = work / "valid.json"
+        valid.write_text('{"ok": true}')
+        self.assertEqual(check_release.bounded_json(valid, 64), {"ok": True})
+
+        link = work / "link.json"
+        link.symlink_to(valid)
+        fifo = work / "pipe.json"
+        os.mkfifo(fifo)
+        for non_regular in (link, work, fifo):
+            with (
+                self.subTest(path=non_regular.name),
+                self.assertRaisesRegex(ValueError, "bounded regular"),
+            ):
+                check_release.bounded_json(non_regular, 64)
+
+        oversize = work / "big.json"
+        oversize.write_text('{"x": "' + ("a" * 100) + '"}')
+        with self.assertRaisesRegex(ValueError, "bounded regular"):
+            check_release.bounded_json(oversize, 32)
+
+        for name, payload, pattern in (
+            ("dup.json", '{"draft": false, "draft": true}', "Duplicate JSON"),
+            ("nan.json", '{"x": NaN}', "Invalid JSON metadata constant"),
+            ("inf.json", '{"x": Infinity}', "Invalid JSON metadata constant"),
+            ("ninf.json", '{"x": -Infinity}', "Invalid JSON metadata constant"),
+        ):
+            target = work / name
+            target.write_text(payload)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, pattern):
+                check_release.bounded_json(target, 128)
+
+        # CLI --release-json and --releases-json use bounded_json and fail closed.
+        tag, release = self.release()
+        real_release = work / "real-release.json"
+        real_release.write_text(json.dumps(release))
+        link_release = work / "link-release.json"
+        link_release.symlink_to(real_release)
+        dup_release = work / "dup-release.json"
+        dup_release.write_text(
+            '{"tag_name":"v1.6.0","draft":false,"draft":true,"prerelease":false,"published_at":"2026-11-13T00:00:00Z"}'
+        )
+        tool = APP / "tools/check_release.py"
+        for bad_file in (link_release, dup_release):
+            with self.subTest(cli_release=bad_file.name):
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(tool),
+                        "--root",
+                        str(self.root),
+                        "--publish",
+                        "--tag",
+                        tag,
+                        "--release-json",
+                        str(bad_file),
+                    ],
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("Release validation refused:", res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
 
     def test_workflows_gate_publication_and_enable_devel_checks(self):
         workflow = (APP / ".github/workflows/publish.yml").read_text()

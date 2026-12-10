@@ -5,6 +5,7 @@ by these jobs and execute their actual preflight/argv scripts with synthetic
 inputs; no GitHub or Buffer credentials, services or mutations are involved.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -77,6 +78,7 @@ class AnnouncementWorkflowTests(unittest.TestCase):
             "inputs.release_tag": "",
             "inputs.skip_linkedin": False,
             "vars.LINKEDIN_ANNOUNCEMENTS": "true",
+            "needs.candidate.outputs.release_skip_linkedin": "false",
             "needs.publish.result": "success",
             "needs.build.outputs.publish_validated": "true",
             "secrets.BUFFER_API_KEY": "synthetic-only",
@@ -107,12 +109,20 @@ class AnnouncementWorkflowTests(unittest.TestCase):
 
     def test_per_publication_skip_matrix_preserves_default_channel_routing(self):
         routes = (
-            ("release-default", "github.event.release.tag_name", None, "", True),
+            (
+                "release-default",
+                "github.event.release.tag_name",
+                None,
+                "",
+                "false",
+                True,
+            ),
             (
                 "release-body",
                 "github.event.release.tag_name",
                 "## Highlights",
                 "",
+                "false",
                 True,
             ),
             (
@@ -120,6 +130,7 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                 "github.event.release.tag_name",
                 "## Highlights\n\n<!-- linkedin:skip -->\n",
                 "",
+                "true",
                 False,
             ),
             (
@@ -127,6 +138,7 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                 "github.event.release.tag_name",
                 "## Highlights\n\n<!-- oc-box: skip-linkedin -->\n",
                 "",
+                "true",
                 False,
             ),
             (
@@ -134,19 +146,29 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                 "github.event.release.tag_name",
                 "<!-- linkedin-image:readme-tui -->",
                 "",
+                "false",
                 True,
             ),
-            ("dispatch-default", "inputs.release_tag", None, False, True),
-            ("dispatch-skip", "inputs.release_tag", None, True, False),
+            ("dispatch-default", "inputs.release_tag", None, False, "false", True),
+            ("dispatch-skip", "inputs.release_tag", None, True, "false", False),
+            (
+                "dispatch-release-body-skip",
+                "inputs.release_tag",
+                None,
+                False,
+                "true",
+                False,
+            ),
         )
         for tag in ("v1.6.99", "v1.7.250.dev0"):
             for enabled in ("true", "false", ""):
-                for route, source, body, skip, allowed in routes:
+                for route, source, body, skip, release_skip, allowed in routes:
                     context = self.context(
                         **{
                             source: tag,
                             "github.event.release.body": body,
                             "inputs.skip_linkedin": skip,
+                            "needs.candidate.outputs.release_skip_linkedin": release_skip,
                             "vars.LINKEDIN_ANNOUNCEMENTS": enabled,
                         }
                     )
@@ -155,6 +177,229 @@ class AnnouncementWorkflowTests(unittest.TestCase):
                             bool(evaluate(condition(self.hook), context)),
                             allowed and (tag.endswith(".dev0") or enabled == "true"),
                         )
+
+    def test_github_release_and_publish_job_routing_matrix(self):
+        gh_release_cond = condition(job(self.publisher, "github_release"))
+        publish_cond = condition(job(self.publisher, "publish"))
+
+        def route_context(**changes):
+            return {
+                "success()": True,
+                "always()": True,
+                "cancelled()": False,
+                "github.event_name": "workflow_dispatch",
+                "inputs.publish": True,
+                "needs.candidate.result": "success",
+                "needs.source.result": "success",
+                "needs.distros.result": "success",
+                "needs.codeql.result": "success",
+                "needs.build.result": "success",
+                "needs.github_release.result": "success",
+                "needs.candidate.outputs.release_draft": "true",
+                "needs.build.outputs.publish_validated": "true",
+                **changes,
+            }
+
+        # Draft workflow_dispatch runs github_release, then publish only on github_release success.
+        self.assertTrue(evaluate(gh_release_cond, route_context()))
+        self.assertTrue(evaluate(publish_cond, route_context()))
+        for bad_gh in ("failure", "skipped", "cancelled"):
+            with self.subTest(draft_github_release=bad_gh):
+                self.assertFalse(
+                    evaluate(
+                        publish_cond,
+                        route_context(**{"needs.github_release.result": bad_gh}),
+                    )
+                )
+
+        # Already-published workflow_dispatch skips github_release and still runs publish.
+        pub_dispatch = route_context(
+            **{
+                "needs.candidate.outputs.release_draft": "false",
+                "needs.github_release.result": "skipped",
+            }
+        )
+        self.assertFalse(evaluate(gh_release_cond, pub_dispatch))
+        self.assertTrue(evaluate(publish_cond, pub_dispatch))
+
+        # release event skips github_release and still runs publish.
+        rel_event = route_context(
+            **{
+                "github.event_name": "release",
+                "inputs.publish": False,
+                "needs.candidate.outputs.release_draft": "false",
+                "needs.github_release.result": "skipped",
+            }
+        )
+        self.assertFalse(evaluate(gh_release_cond, rel_event))
+        self.assertTrue(evaluate(publish_cond, rel_event))
+
+        # Preflight (workflow_dispatch with publish=false) runs neither github_release nor publish.
+        preflight = route_context(
+            **{
+                "inputs.publish": False,
+                "needs.candidate.outputs.release_draft": "",
+                "needs.github_release.result": "skipped",
+                "needs.build.outputs.publish_validated": "",
+            }
+        )
+        self.assertFalse(evaluate(gh_release_cond, preflight))
+        self.assertFalse(evaluate(publish_cond, preflight))
+
+        # Cancelled workflow or any failed/skipped upstream gate blocks publish.
+        self.assertFalse(evaluate(publish_cond, route_context(**{"cancelled()": True})))
+        for upstream in (
+            "needs.candidate.result",
+            "needs.source.result",
+            "needs.distros.result",
+            "needs.codeql.result",
+            "needs.build.result",
+        ):
+            for bad in ("failure", "skipped", "cancelled"):
+                with self.subTest(upstream=upstream, state=bad):
+                    self.assertFalse(
+                        evaluate(publish_cond, route_context(**{upstream: bad}))
+                    )
+        self.assertFalse(
+            evaluate(
+                publish_cond,
+                route_context(**{"needs.build.outputs.publish_validated": ""}),
+            )
+        )
+
+    def test_candidate_release_metadata_extractor_detects_skip_markers_case_insensitively(
+        self,
+    ):
+        candidate_job = job(self.publisher, "candidate")
+        script = textwrap.dedent(
+            candidate_job.split("PUBLISHED=\"$published\" python - <<'PY'\n", 1)[
+                1
+            ].split("\n          PY", 1)[0]
+        )
+        draft_base = {
+            "tag_name": "v1.9.100.dev0",
+            "prerelease": True,
+            "published_at": None,
+            "url": "https://api.github.com/private/release",
+            "upload_url": "https://uploads.github.com/private",
+            "assets": [
+                {
+                    "name": "SHA256SUMS",
+                    "state": "uploaded",
+                    "size": 128,
+                    "digest": "sha256:" + "a" * 64,
+                    "browser_download_url": "https://private.invalid/asset",
+                    "uploader": {"login": "private"},
+                }
+            ],
+        }
+        cases = (
+            (
+                {**draft_base, "id": 10, "draft": True, "body": None},
+                True,
+                "true",
+                "false",
+            ),
+            ({"id": 11, "draft": False, "body": "## Notes"}, True, "false", "false"),
+            (
+                {
+                    **draft_base,
+                    "id": 12,
+                    "draft": True,
+                    "body": "Notes\n<!-- LINKEDIN:SKIP -->",
+                },
+                True,
+                "true",
+                "true",
+            ),
+            (
+                {"id": 13, "draft": False, "body": "<!-- Oc-Box: Skip-LinkedIn -->"},
+                True,
+                "false",
+                "true",
+            ),
+            ({**draft_base, "id": 0, "draft": True, "body": ""}, False, "", ""),
+            ({**draft_base, "id": True, "draft": True, "body": ""}, False, "", ""),
+            ({**draft_base, "id": 14, "draft": "true", "body": ""}, False, "", ""),
+            ({"id": 15, "draft": False, "body": 123}, False, "", ""),
+            ({**draft_base, "id": 16, "draft": True, "tag_name": None}, False, "", ""),
+            (
+                {**draft_base, "id": 17, "draft": True, "prerelease": "true"},
+                False,
+                "",
+                "",
+            ),
+            ({**draft_base, "id": 18, "draft": True, "assets": None}, False, "", ""),
+            (
+                {**draft_base, "id": 19, "draft": True, "assets": [{"name": 42}]},
+                False,
+                "",
+                "",
+            ),
+        )
+        for index, (payload, ok, draft, skip) in enumerate(cases):
+            with (
+                self.subTest(case=index, payload=payload),
+                tempfile.TemporaryDirectory() as work,
+            ):
+                root = Path(work)
+                (root / "oc-box-existing-release.json").write_text(json.dumps(payload))
+                output = root / "output"
+                result = subprocess.run(
+                    [sys.executable, "-c", script],
+                    env={
+                        "PATH": os.defpath,
+                        "RUNNER_TEMP": work,
+                        "GITHUB_OUTPUT": str(output),
+                        "PUBLISHED": "false",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                meta_path = root / "draft-release-meta/release.json"
+                if ok:
+                    self.assertEqual(
+                        output.read_text(),
+                        f"already_published=false\n"
+                        f"release_id={payload['id']}\n"
+                        f"release_draft={draft}\n"
+                        f"release_skip_linkedin={skip}\n",
+                    )
+                    if draft == "true":
+                        self.assertTrue(meta_path.is_file())
+                        meta = json.loads(meta_path.read_text())
+                        self.assertEqual(
+                            set(meta),
+                            {
+                                "id",
+                                "tag_name",
+                                "draft",
+                                "prerelease",
+                                "published_at",
+                                "assets",
+                            },
+                        )
+                        self.assertNotIn("body", meta)
+                        self.assertNotIn("url", meta)
+                        self.assertNotIn("upload_url", meta)
+                        self.assertEqual(
+                            meta["assets"],
+                            [
+                                {
+                                    "name": "SHA256SUMS",
+                                    "state": "uploaded",
+                                    "size": 128,
+                                    "digest": "sha256:" + "a" * 64,
+                                }
+                            ],
+                        )
+                    else:
+                        self.assertFalse(meta_path.exists())
+                else:
+                    self.assertFalse(output.exists())
+                    self.assertFalse(meta_path.exists())
 
     def test_stable_auto_posting_retains_enable_and_publish_success_gates(self):
         for source in ("github.event.release.tag_name", "inputs.release_tag"):

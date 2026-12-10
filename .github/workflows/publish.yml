@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: Existing published release tag (required when publishing)
+        description: Existing draft or published release tag (required when publishing)
         type: string
         default: ''
       skip_linkedin:
@@ -37,9 +37,15 @@ jobs:
     if: github.repository == 'groopcd/oc-box'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # GitHub's REST API hides draft releases from tokens with only contents: read.
+    permissions:
+      contents: write
     outputs:
       commit: ${{ steps.resolve.outputs.commit }}
       already_published: ${{ steps.publication_status.outputs.already_published }}
+      release_id: ${{ steps.publication_status.outputs.release_id }}
+      release_draft: ${{ steps.publication_status.outputs.release_draft }}
+      release_skip_linkedin: ${{ steps.publication_status.outputs.release_skip_linkedin }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -75,14 +81,27 @@ jobs:
         name: Verify any existing PyPI publication
         if: github.event_name == 'release' || inputs.publish
         env:
+          EVENT: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.dev0)?$ ]]
-          gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
-            > "$RUNNER_TEMP/oc-box-existing-release.json"
-          published=$(python tools/check_published_release.py --tag "$RELEASE_TAG" \
-            --release-json "$RUNNER_TEMP/oc-box-existing-release.json")
+          if [[ "$EVENT" == release ]]; then
+            gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
+              > "$RUNNER_TEMP/oc-box-existing-release.json"
+            published=$(python tools/check_published_release.py --tag "$RELEASE_TAG" \
+              --release-json "$RUNNER_TEMP/oc-box-existing-release.json")
+          elif [[ "$EVENT" == workflow_dispatch ]]; then
+            gh api --hostname github.com --paginate --slurp "repos/groopcd/oc-box/releases?per_page=100" \
+              > "$RUNNER_TEMP/oc-box-all-releases.json"
+            python tools/check_release.py --select-release --allow-draft --tag "$RELEASE_TAG" \
+              --releases-json "$RUNNER_TEMP/oc-box-all-releases.json" \
+              > "$RUNNER_TEMP/oc-box-existing-release.json"
+            published=$(python tools/check_published_release.py --allow-draft --tag "$RELEASE_TAG" \
+              --release-json "$RUNNER_TEMP/oc-box-existing-release.json")
+          else
+            exit 1
+          fi
           case "$published" in
             true)
               printf 'Verified existing PyPI distributions for `%s`; no rebuild or upload was needed.\n' \
@@ -91,7 +110,84 @@ jobs:
             false) ;;
             *) exit 1 ;;
           esac
-          printf 'already_published=%s\n' "$published" >> "$GITHUB_OUTPUT"
+          PUBLISHED="$published" python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          release = json.loads(
+              (runner_temp / "oc-box-existing-release.json").read_text()
+          )
+          release_id = release.get("id")
+          draft = release.get("draft")
+          body = release.get("body")
+          if type(release_id) is not int or release_id <= 0 or type(draft) is not bool:
+              raise SystemExit("Invalid GitHub release metadata")
+          if body is not None and not isinstance(body, str):
+              raise SystemExit("Invalid GitHub release body")
+          if draft is True and os.environ["PUBLISHED"] != "true":
+              tag_name = release.get("tag_name")
+              prerelease = release.get("prerelease")
+              assets = release.get("assets")
+              if (
+                  not isinstance(tag_name, str)
+                  or type(prerelease) is not bool
+                  or not isinstance(assets, list)
+                  or len(assets) > 8192
+              ):
+                  raise SystemExit("Invalid draft GitHub release metadata")
+              sanitized_assets = []
+              for asset in assets:
+                  if not isinstance(asset, dict) or not isinstance(
+                      asset.get("name"), str
+                  ):
+                      raise SystemExit("Invalid draft GitHub release asset metadata")
+                  sanitized_assets.append(
+                      {
+                          "name": asset["name"],
+                          "state": asset.get("state"),
+                          "size": asset.get("size"),
+                          "digest": asset.get("digest"),
+                      }
+                  )
+              meta_dir = runner_temp / "draft-release-meta"
+              meta_dir.mkdir(parents=True, exist_ok=True)
+              (meta_dir / "release.json").write_text(
+                  json.dumps(
+                      {
+                          "id": release_id,
+                          "tag_name": tag_name,
+                          "draft": True,
+                          "prerelease": prerelease,
+                          "published_at": release.get("published_at"),
+                          "assets": sanitized_assets,
+                      },
+                      sort_keys=True,
+                  )
+                  + "\n",
+                  encoding="utf-8",
+              )
+          lowered = (body or "").casefold()
+          skip_linkedin = (
+              "<!-- linkedin:skip -->" in lowered
+              or "<!-- oc-box: skip-linkedin -->" in lowered
+          )
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"already_published={os.environ['PUBLISHED']}\n")
+              output.write(f"release_id={release_id}\n")
+              output.write(f"release_draft={'true' if draft else 'false'}\n")
+              output.write(
+                  f"release_skip_linkedin={'true' if skip_linkedin else 'false'}\n"
+              )
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.publication_status.outputs.release_draft == 'true' && steps.publication_status.outputs.already_published != 'true'
+        with:
+          name: draft-release-metadata
+          path: ${{ runner.temp }}/draft-release-meta/release.json
+          if-no-files-found: error
+          retention-days: 1
 
   source:
     needs: candidate
@@ -144,11 +240,18 @@ jobs:
         run: |
           bash tools/audit_release_python.sh "$RUNNER_TEMP/oc-box-build" "$CANDIDATE" --gate \
             | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.candidate.outputs.release_draft == 'true'
+        with:
+          name: draft-release-metadata
+          path: ${{ runner.temp }}/draft-release-meta
       - name: Validate source and release version
         id: release
         env:
           PUBLISH_REQUESTED: ${{ github.event_name == 'release' || inputs.publish }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          RELEASE_ID: ${{ needs.candidate.outputs.release_id }}
+          RELEASE_DRAFT: ${{ needs.candidate.outputs.release_draft }}
           GH_TOKEN: ${{ github.token }}
         run: |
           python tools/build_docs.py --check
@@ -160,19 +263,32 @@ jobs:
                   py_compile.compile(str(source_file('.', name)), doraise=True)
           PY
           if [[ "$PUBLISH_REQUESTED" == true ]]; then
-            test -n "$RELEASE_TAG"
-            gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
-              > "$RUNNER_TEMP/oc-box-release.json"
-            python tools/check_release.py --publish --tag "$RELEASE_TAG" \
-              --release-json "$RUNNER_TEMP/oc-box-release.json" \
-              > "$RUNNER_TEMP/oc-box-validated-identity.json"
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.dev0)?$ ]]
+            if [[ "$RELEASE_DRAFT" == true ]]; then
+              [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+              python tools/check_release.py --publish --allow-draft --tag "$RELEASE_TAG" \
+                --release-json "$RUNNER_TEMP/draft-release-meta/release.json" \
+                > "$RUNNER_TEMP/oc-box-validated-identity.json"
+            else
+              gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
+                > "$RUNNER_TEMP/oc-box-release.json"
+              python tools/check_release.py --publish --tag "$RELEASE_TAG" \
+                --release-json "$RUNNER_TEMP/oc-box-release.json" \
+                > "$RUNNER_TEMP/oc-box-validated-identity.json"
+            fi
           else
             python tools/check_release.py > "$RUNNER_TEMP/oc-box-validated-identity.json"
           fi
       - name: Run source regression tests
         run: '"$RUNNER_TEMP/oc-box-build/bin/python" -B -m unittest discover -s tests -v'
       - name: Build wheel and source distribution
+        env:
+          CANDIDATE: ${{ needs.candidate.outputs.commit }}
         run: |
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$CANDIDATE")
+          [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]
+          export SOURCE_DATE_EPOCH
           "$RUNNER_TEMP/oc-box-build/bin/python" -m build --no-isolation
           "$RUNNER_TEMP/oc-box-build/bin/python" -m twine check dist/*
       - name: Verify isolated package installation and resources
@@ -182,14 +298,25 @@ jobs:
         env:
           PUBLISH_REQUESTED: ${{ github.event_name == 'release' || inputs.publish }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          RELEASE_ID: ${{ needs.candidate.outputs.release_id }}
+          RELEASE_DRAFT: ${{ needs.candidate.outputs.release_draft }}
           GH_TOKEN: ${{ github.token }}
         run: |
           args=(dist --identity "$RUNNER_TEMP/oc-box-validated-identity.json")
           if [[ "$PUBLISH_REQUESTED" == true ]]; then
-            gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
-              > "$RUNNER_TEMP/oc-box-release-final.json"
-            published=$(python tools/check_published_release.py --tag "$RELEASE_TAG" \
-              --release-json "$RUNNER_TEMP/oc-box-release-final.json")
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.dev0)?$ ]]
+            if [[ "$RELEASE_DRAFT" == true ]]; then
+              [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+              release_json="$RUNNER_TEMP/draft-release-meta/release.json"
+              published=$(python tools/check_published_release.py --allow-draft --tag "$RELEASE_TAG" \
+                --release-json "$release_json")
+            else
+              release_json="$RUNNER_TEMP/oc-box-release-final.json"
+              gh api --hostname github.com "repos/groopcd/oc-box/releases/tags/$RELEASE_TAG" \
+                > "$release_json"
+              published=$(python tools/check_published_release.py --tag "$RELEASE_TAG" \
+                --release-json "$release_json")
+            fi
             case "$published" in
               true)
                 printf 'Verified existing PyPI distributions for `%s`; upload skipped.\n' \
@@ -200,15 +327,20 @@ jobs:
               false) ;;
               *) exit 1 ;;
             esac
-            args+=(--release-json "$RUNNER_TEMP/oc-box-release-final.json")
+            args+=(--release-json "$release_json")
+            if [[ "$RELEASE_DRAFT" == true ]]; then
+              args+=(--allow-draft)
+            fi
           fi
           python tools/check_release_artifacts.py "${args[@]}"
           if [[ "$PUBLISH_REQUESTED" == true ]]; then
-            gh api --hostname github.com --paginate --slurp "repos/groopcd/oc-box/releases?per_page=100" \
-              > "$RUNNER_TEMP/oc-box-releases-final.json"
-            python tools/check_release.py --publish --tag "$RELEASE_TAG" \
-              --release-json "$RUNNER_TEMP/oc-box-release-final.json" \
-              --require-listed --releases-json "$RUNNER_TEMP/oc-box-releases-final.json" > /dev/null
+            if [[ "$RELEASE_DRAFT" != true ]]; then
+              gh api --hostname github.com --paginate --slurp "repos/groopcd/oc-box/releases?per_page=100" \
+                > "$RUNNER_TEMP/oc-box-releases-final.json"
+              python tools/check_release.py --publish --tag "$RELEASE_TAG" \
+                --release-json "$release_json" \
+                --require-listed --releases-json "$RUNNER_TEMP/oc-box-releases-final.json" > /dev/null
+            fi
             echo 'publish_validated=true' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -223,12 +355,278 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
+  github_release:
+    needs: [candidate, source, distros, codeql, build]
     if: >-
       success() &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish &&
+      needs.candidate.outputs.release_draft == 'true' &&
+      needs.build.outputs.publish_validated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: python-distributions
+          path: ${{ runner.temp }}/release-artifacts
+      - name: Verify release bundle and live public tag before publishing GitHub release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          RELEASE_ID: ${{ needs.candidate.outputs.release_id }}
+          VERIFIED_CANDIDATE: ${{ needs.candidate.outputs.commit }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.dev0)?$ ]]
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$VERIFIED_CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$VERIFIED_CANDIDATE"
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          bundle = Path(os.environ["RUNNER_TEMP"]) / "release-artifacts"
+          entries = list(bundle.iterdir())
+          assert len(entries) == 4
+          assert all(path.is_file() and not path.is_symlink() for path in entries)
+          entry_names = {path.name for path in entries}
+          assert {"validated-identity.json", "SHA256SUMS"}.issubset(entry_names)
+          identity = json.loads((bundle / "validated-identity.json").read_text())
+          version = identity["distribution_version"]
+          assert isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+(?:\.dev0)?", version)
+          assert identity["publish_validated"] is True and identity["dirty"] is False
+          assert identity["commit"] == os.environ["VERIFIED_CANDIDATE"]
+          assert identity["tag"] == os.environ["RELEASE_TAG"] == "v" + version
+          packages = {f"oc_box-{version}-py3-none-any.whl", f"oc_box-{version}.tar.gz"}
+          expected = packages | {"validated-identity.json"}
+          assert entry_names == expected | {"SHA256SUMS"}
+          lines = (bundle / "SHA256SUMS").read_text().splitlines()
+          assert len(lines) == len(expected)
+          observed = set()
+          for line in lines:
+              digest, name = line.split("  ")
+              assert name in expected and name not in observed
+              assert re.fullmatch(r"[0-9a-f]{64}", digest)
+              assert hashlib.sha256((bundle / name).read_bytes()).hexdigest() == digest
+              observed.add(name)
+          assert observed == expected
+          PY
+          ref="refs/tags/$RELEASE_TAG"
+          observed=$(timeout 30 git -c credential.helper= ls-remote --exit-code \
+            https://github.com/groopcd/oc-box.git "$ref" "$ref^{}")
+          peeled=$(awk -F '\t' -v ref="$ref" '
+            $2 == ref { tip=$1; count++ }
+            $2 == ref "^{}" { commit=$1; peeled_count++ }
+            END {
+              if (count != 1 || peeled_count > 1 || NR != count + peeled_count) exit 1
+              print (peeled_count == 1 ? commit : tip)
+            }
+          ' <<< "$observed")
+          test "$peeled" = "$VERIFIED_CANDIDATE"
+      - name: Attach validated assets and publish the GitHub release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          RELEASE_ID: ${{ needs.candidate.outputs.release_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.dev0)?$ ]]
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api --hostname github.com "repos/groopcd/oc-box/releases/$RELEASE_ID" \
+            > "$RUNNER_TEMP/oc-box-draft-release.json"
+          published=$(python tools/check_published_release.py --allow-draft --tag "$RELEASE_TAG" \
+            --release-json "$RUNNER_TEMP/oc-box-draft-release.json")
+          test "$published" = false
+          gh api --hostname github.com --paginate --slurp "repos/groopcd/oc-box/releases?per_page=100" \
+            > "$RUNNER_TEMP/oc-box-prepublish-releases.json"
+          python tools/check_release.py --publish --allow-draft --tag "$RELEASE_TAG" \
+            --release-json "$RUNNER_TEMP/oc-box-draft-release.json" \
+            --check-draft-publishable --releases-json "$RUNNER_TEMP/oc-box-prepublish-releases.json" \
+            > "$RUNNER_TEMP/oc-box-draft-identity.json"
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          from urllib.parse import quote
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          bundle = runner_temp / "release-artifacts"
+          entries = list(bundle.iterdir())
+          assert len(entries) == 4
+          assert all(path.is_file() and not path.is_symlink() for path in entries)
+          assert {"validated-identity.json", "SHA256SUMS"}.issubset(
+              {path.name for path in entries}
+          )
+          release_id = int(os.environ["RELEASE_ID"])
+          release_tag = os.environ["RELEASE_TAG"]
+          bundle_identity = json.loads((bundle / "validated-identity.json").read_text())
+          draft_identity = json.loads((runner_temp / "oc-box-draft-identity.json").read_text())
+          assert draft_identity == bundle_identity
+          release = json.loads((runner_temp / "oc-box-draft-release.json").read_text())
+          assert release.get("id") == release_id
+          assert release.get("draft") is True
+          assert release.get("tag_name") == release_tag
+          assert release.get("prerelease") is release_tag.endswith(".dev0")
+
+          version = bundle_identity["distribution_version"]
+          upload_order = (
+              f"oc_box-{version}-py3-none-any.whl",
+              f"oc_box-{version}.tar.gz",
+              "validated-identity.json",
+              "SHA256SUMS",
+          )
+          content_types = {
+              f"oc_box-{version}-py3-none-any.whl": "application/octet-stream",
+              f"oc_box-{version}.tar.gz": "application/gzip",
+              "validated-identity.json": "application/json",
+              "SHA256SUMS": "text/plain",
+          }
+          expected_packages = {
+              f"oc_box-{version}-py3-none-any.whl",
+              f"oc_box-{version}.tar.gz",
+          }
+          local_files = {}
+          for name in upload_order:
+              path = bundle / name
+              data = path.read_bytes()
+              local_files[name] = (
+                  path,
+                  len(data),
+                  "sha256:" + hashlib.sha256(data).hexdigest(),
+              )
+
+          assets = release.get("assets")
+          assert isinstance(assets, list) and len(assets) <= 8192
+          existing = {}
+          for asset in assets:
+              assert isinstance(asset, dict) and isinstance(asset.get("name"), str)
+              name = asset["name"]
+              assert name not in existing
+              existing[name] = asset
+              if name.endswith((".whl", ".tar.gz")):
+                  assert name in expected_packages
+
+          for name in upload_order:
+              if name in existing:
+                  _, size, expected_digest = local_files[name]
+                  asset = existing[name]
+                  assert asset.get("state") == "uploaded"
+                  assert type(asset.get("size")) is int and asset["size"] == size
+                  assert asset.get("digest") == expected_digest
+
+          for name in upload_order:
+              if name in existing:
+                  continue
+              path, size, expected_digest = local_files[name]
+              uploaded = json.loads(
+                  subprocess.check_output(
+                      [
+                          "gh",
+                          "api",
+                          "--hostname",
+                          "github.com",
+                          "-X",
+                          "POST",
+                          f"https://uploads.github.com/repos/groopcd/oc-box/releases/{release_id}/assets?name={quote(name, safe='')}",
+                          "-H",
+                          f"Content-Type: {content_types[name]}",
+                          "--input",
+                          str(path),
+                      ],
+                      text=True,
+                  )
+              )
+              assert uploaded.get("name") == name
+              assert uploaded.get("state") == "uploaded"
+              assert type(uploaded.get("size")) is int and uploaded["size"] == size
+              assert uploaded.get("digest") == expected_digest
+          PY
+          gh api --hostname github.com -X PATCH "repos/groopcd/oc-box/releases/$RELEASE_ID" \
+            -F draft=false > "$RUNNER_TEMP/oc-box-published-release.json"
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          bundle = runner_temp / "release-artifacts"
+          release_id = int(os.environ["RELEASE_ID"])
+          release_tag = os.environ["RELEASE_TAG"]
+          identity = json.loads((bundle / "validated-identity.json").read_text())
+          version = identity["distribution_version"]
+          expected_names = (
+              f"oc_box-{version}-py3-none-any.whl",
+              f"oc_box-{version}.tar.gz",
+              "validated-identity.json",
+              "SHA256SUMS",
+          )
+          published = json.loads((runner_temp / "oc-box-published-release.json").read_text())
+          assert published.get("id") == release_id
+          assert published.get("draft") is False
+          assert published.get("tag_name") == release_tag
+          assert published.get("prerelease") is release_tag.endswith(".dev0")
+          assets = published.get("assets")
+          assert isinstance(assets, list) and len(assets) <= 8192
+          by_name = {}
+          for asset in assets:
+              assert isinstance(asset, dict) and isinstance(asset.get("name"), str)
+              name = asset["name"]
+              assert name not in by_name
+              by_name[name] = asset
+          for name in expected_names:
+              assert name in by_name
+              data = (bundle / name).read_bytes()
+              asset = by_name[name]
+              assert asset.get("state") == "uploaded"
+              assert type(asset.get("size")) is int and asset["size"] == len(data)
+              assert asset.get("digest") == "sha256:" + hashlib.sha256(data).hexdigest()
+          PY
+          listed=false
+          sleeps=(2 3 5 5)
+          for attempt in 1 2 3 4 5; do
+            gh api --hostname github.com --paginate --slurp "repos/groopcd/oc-box/releases?per_page=100" \
+              > "$RUNNER_TEMP/oc-box-published-releases.json"
+            if python tools/check_release.py --publish --tag "$RELEASE_TAG" \
+              --release-json "$RUNNER_TEMP/oc-box-published-release.json" \
+              --require-listed --releases-json "$RUNNER_TEMP/oc-box-published-releases.json" > /dev/null; then
+              listed=true
+              break
+            fi
+            if [[ "$attempt" -lt 5 ]]; then sleep "${sleeps[$((attempt - 1))]}"; fi
+          done
+          test "$listed" = true
+          printf 'Published GitHub release `%s` with verified assets.\n' \
+            "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.source.result == 'success' &&
+      needs.distros.result == 'success' &&
+      needs.codeql.result == 'success' &&
+      needs.build.result == 'success' &&
+      (needs.github_release.result == 'success' ||
+       (needs.github_release.result == 'skipped' &&
+        needs.candidate.outputs.release_draft != 'true')) &&
       (github.event_name == 'release' || inputs.publish) &&
       needs.build.outputs.publish_validated == 'true'
-    needs: [candidate, source, distros, codeql, build]
+    needs: [candidate, source, distros, codeql, build, github_release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -243,6 +641,7 @@ jobs:
           path: release-artifacts
       - name: Verify transferred identity and checksums; select only distributions
         env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
           VERIFIED_CANDIDATE: ${{ needs.candidate.outputs.commit }}
         run: |
           python - <<'PY'
@@ -253,13 +652,20 @@ jobs:
           import re
           import shutil
           bundle = Path("release-artifacts")
+          entries = list(bundle.iterdir())
+          assert len(entries) == 4
+          assert all(path.is_file() and not path.is_symlink() for path in entries)
+          entry_names = {path.name for path in entries}
+          assert {"validated-identity.json", "SHA256SUMS"}.issubset(entry_names)
           identity = json.loads((bundle / "validated-identity.json").read_text())
           version = identity["distribution_version"]
           assert isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+(?:\.dev0)?", version)
           assert identity["publish_validated"] is True and identity["dirty"] is False
           assert identity["commit"] == os.environ["VERIFIED_CANDIDATE"]
+          assert identity["tag"] == os.environ["RELEASE_TAG"] == "v" + version
           packages = {f"oc_box-{version}-py3-none-any.whl", f"oc_box-{version}.tar.gz"}
           expected = packages | {"validated-identity.json"}
+          assert entry_names == expected | {"SHA256SUMS"}
           lines = (bundle / "SHA256SUMS").read_text().splitlines()
           assert len(lines) == len(expected)
           observed = set()
@@ -270,7 +676,6 @@ jobs:
               assert hashlib.sha256((bundle / name).read_bytes()).hexdigest() == digest
               observed.add(name)
           assert observed == expected
-          assert {path.name for path in bundle.iterdir()} == expected | {"SHA256SUMS"}
           destination = Path("dist")
           destination.mkdir()
           for name in sorted(packages):
@@ -301,9 +706,10 @@ jobs:
           packages-dir: dist/
 
   linkedin:
-    needs: [build, publish]
+    needs: [candidate, build, publish]
     if: >-
       !inputs.skip_linkedin &&
+      needs.candidate.outputs.release_skip_linkedin != 'true' &&
       !contains(github.event.release.body || '', '<!-- linkedin:skip -->') &&
       !contains(github.event.release.body || '', '<!-- oc-box: skip-linkedin -->') &&
       (endsWith(github.event.release.tag_name || inputs.release_tag, '.dev0') ||
