@@ -859,6 +859,8 @@ class _Read:
             if parent[0] == ref[0] and self.role(parent) in (
                 "push button",
                 "toggle button",
+                "entry",
+                "text",
             ):
                 return parent
         return hit
@@ -1202,14 +1204,34 @@ _ORIGINAL_DOCK = MarkupStep(
     ),
 )
 # dropzone-B3eq3GUn.js du -> toolbar -> uu -> td (normal only) and nd (Send).
+_ORIGINAL_FORM_BASE = (
+    "group/composer relative w-full overflow-clip rounded-xl bg-v2-background-bg-base"
+)
+_ORIGINAL_FORM_CLASSES = frozenset(
+    (
+        _ORIGINAL_FORM_BASE,
+        _ORIGINAL_FORM_BASE + " shadow-[var(--v2-elevation-raised)]",
+        _ORIGINAL_FORM_BASE + " flex flex-col",
+        _ORIGINAL_FORM_BASE + " shadow-[var(--v2-elevation-raised)] flex flex-col",
+    )
+)
 _ORIGINAL_FORM = MarkupStep(
     "form",
     _STRUCTURE | {"form"},
-    (
-        "class",
-        "group/composer relative w-full overflow-clip rounded-xl bg-v2-background-bg-base",
-    ),
+    ("class", _ORIGINAL_FORM_CLASSES),
 )
+
+
+def _step_matches(step, markup):
+    if step.id_or_class is None:
+        return True
+    key, expected = step.id_or_class
+    actual = markup.get(key)
+    if type(expected) is frozenset:
+        return actual in expected
+    return actual == expected
+
+
 _ORIGINAL_TOOLBAR = MarkupStep(
     "div", _STRUCTURE, ("class", "flex h-11 shrink-0 items-center px-2")
 )
@@ -1337,10 +1359,7 @@ class _TurnTree:
         for node, role in self.children(parent):
             if role in step.roles:
                 markup = self.read.markup(node)
-                if markup.get("tag") == step.tag and (
-                    step.id_or_class is None
-                    or markup.get(step.id_or_class[0]) == step.id_or_class[1]
-                ):
+                if markup.get("tag") == step.tag and _step_matches(step, markup):
                     matches.append(node)
         _require(len(matches) <= 1, "stock-transcript-scope-unverified")
         return matches[0] if matches else None
@@ -1512,7 +1531,7 @@ def _original_send_path(read, outer, url, point):
             _ORIGINAL_SEND_UNVERIFIED,
         )
         for marker in (_ORIGINAL_DOCK, _ORIGINAL_FORM):
-            if markup.get("class") == marker.id_or_class[1]:
+            if markup.get("tag") == marker.tag and _step_matches(marker, markup):
                 _require(
                     tree.locate(path[i - 1], marker) == node, _ORIGINAL_SEND_UNVERIFIED
                 )
@@ -1533,12 +1552,35 @@ def _original_send_path(read, outer, url, point):
         _ORIGINAL_SEND_UNVERIFIED,
     )
     controls = tree.children(actions)
-    _require(len(controls) == 2, "stock-original-send-normal-mode-unverified")
-    # td's alternate-delivery button is only inserted when V() === normal.
-    # It can be absent while idle. The same Send label/class in shell mode
-    # cannot qualify without this positive sibling.
-    normal = _original_button(tree, *controls[0], _ORIGINAL_ALTERNATE)
-    send = _original_button(tree, *controls[1], _ORIGINAL_SEND)
+    _require(len(controls) in (1, 2), "stock-original-send-normal-mode-unverified")
+    if len(controls) == 2:
+        # Busy normal mode: td inserts the alternate-delivery button before Send.
+        # Shell mode's Exit-shell sibling has a different class and is rejected.
+        normal = _original_button(tree, *controls[0], _ORIGINAL_ALTERNATE)
+        send = _original_button(tree, *controls[1], _ORIGINAL_SEND)
+    else:
+        # Idle normal mode: td renders nothing, leaving only Send in actions.
+        # Positively prove normal mode via the left toolbar's "Add images and
+        # files" button, which dropzone marks aria-hidden/inert in shell mode.
+        send = _original_button(tree, *controls[0], _ORIGINAL_SEND)
+        normal = None
+        if len(toolbar_children) >= 2:
+            todo = [toolbar_children[0][0]]
+            seen = {toolbar_children[0][0]}
+            while todo and len(seen) < 24:
+                cur = todo.pop()
+                if (
+                    read.role(cur) == "push button"
+                    and read.name(cur) == "Add images and files"
+                    and _has(read.state(cur), _SHOWING, _VISIBLE, _ENABLED, _SENSITIVE)
+                ):
+                    normal = (cur,)
+                    break
+                for child, _ in tree.children(cur):
+                    if child not in seen:
+                        seen.add(child)
+                        todo.append(child)
+        _require(normal is not None, "stock-original-send-normal-mode-unverified")
     _require(
         send == path[form_index + 3 :] and read.name(target) == "Send",
         _ORIGINAL_SEND_UNVERIFIED,

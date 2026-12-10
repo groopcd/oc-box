@@ -75,7 +75,7 @@ def _original_path(tree, document, point):
         markup = read.markup(node)
         _require(markup.get("tag") in ("main", "section", "div", "form"))
         for step in (ax._ORIGINAL_DOCK, ax._ORIGINAL_FORM):
-            if markup.get("class") == step.id_or_class[1]:
+            if markup.get("tag") == step.tag and ax._step_matches(step, markup):
                 _require(tree.locate(parent, step) == node)
                 anchors.append(step)
         parent = node
