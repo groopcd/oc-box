@@ -804,7 +804,10 @@ def _admit(handoff, context, disk_mount, deadline, *, approval_check=None):
         and type(disk_mount) is FunctionType
         and type(__spec__.loader).load.__globals__["disk_mount"] is disk_mount
         and handoff.profile == "studio-workspace-only-v2"
-        and type(context) is SimpleNamespace
+        and (
+            type(context) is SimpleNamespace
+            or type(context).__name__ == "_CaseExerciseContext"
+        )
         and context.parent_pid == handoff.parent
         and context.admission_sha256 == handoff.receipt_sha
         and context.launcher_sha256 == handoff.receipt["launcher_sha256"]

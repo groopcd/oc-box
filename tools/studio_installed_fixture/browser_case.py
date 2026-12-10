@@ -140,7 +140,9 @@ def _drive_tab(
         )
     drafts = None
     if is_v3:
-        drafts = case.bind_draft_witness(owner, browser, tab, deadline=_until(deadline))
+        drafts = case.bind_draft_witness(
+            owner, browser, tab, deadline=_until(deadline, 180)
+        )
         prepare("primary-chat-draft")
         drafts.observe("chat")
         click("primary-open-draft")
