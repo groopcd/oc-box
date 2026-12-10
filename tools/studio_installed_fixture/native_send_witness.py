@@ -766,7 +766,15 @@ class PreparedSendWitness:
                 else None
             )
             _require(attempt.origin != _ORIGINAL or stock is not None)
-            bound = min(deadline, now + 2 * sessions._PROBE_SECONDS)
+            bound = min(
+                deadline,
+                now
+                + (
+                    sessions._SEND_OBSERVER_SECONDS
+                    if self._run._workspace_only
+                    else 2 * sessions._PROBE_SECONDS
+                ),
+            )
 
             def live():
                 return (

@@ -38,6 +38,7 @@ else:
 
 _REVIEW_SECONDS = 45
 _PROBE_SECONDS = 5
+_SEND_OBSERVER_SECONDS = 90
 _ROW_LIMIT = 16 * 1024
 _ARCHIVE_OPS = (Operation.SESSION_ARCHIVE, Operation.SESSION_UNARCHIVE)
 _ARCHIVE_WARNING = (
@@ -528,7 +529,11 @@ def _borrow_paired(
     ):
         raise _TargetError()
     coord, owner = source._coordinator, lease.owner
-    deadline = min(deadline, monotonic() + _PROBE_SECONDS)
+    deadline = min(
+        deadline,
+        monotonic()
+        + (_SEND_OBSERVER_SECONDS if observe_reviewed_send else _PROBE_SECONDS),
+    )
     counted = _Counted()
 
     def running():
