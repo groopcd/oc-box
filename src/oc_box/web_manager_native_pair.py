@@ -1145,7 +1145,8 @@ class OriginalPairTransport:
                             version=self._owner.identity.version,
                         )
                         is None
-                        or attempt.path in state._assets_used
+                        or state._assets_used.get(attempt.path, 0)
+                        >= possession._ASSET_USES
                     ):
                         native._refuse()
                     digest = self._asset_cookie_digest
@@ -1192,7 +1193,9 @@ class OriginalPairTransport:
             if not matches:
                 native._refuse()
             if asset_read:
-                state._assets_used.add(attempt.path)
+                state._assets_used[attempt.path] = (
+                    state._assets_used.get(attempt.path, 0) + 1
+                )
             elif session_read:
                 state._session_reads_used[attempt.path] = (
                     state._session_reads_used.get(attempt.path, 0) + 1
@@ -1242,9 +1245,19 @@ class OriginalPairTransport:
                 accept=_ASSET_MIME[path.rsplit(b".", 1)[1]][0],
                 inspect=False,
             )
-            _checked_stock_reply(
-                raw, site, html=False, asset=path, selected=attempt.profile, version=ver
-            )
+            try:
+                _checked_stock_reply(
+                    raw,
+                    site,
+                    html=False,
+                    asset=path,
+                    selected=attempt.profile,
+                    version=ver,
+                )
+            except Exception:
+                with state._lock:
+                    state._assets_used[path] = possession._ASSET_USES
+                raise
             return checked_output(raw)
 
         def read_fetch(path, *, max_body=native._MAX_BODY, accept=None):

@@ -21,7 +21,7 @@ else:
 
 _LOOPBACK = "127.0.0.1"
 _ACTIVATION_SECONDS = 5.0
-_BACKLOG = 1  # Unserved: at most a small kernel backlog, with no acceptor.
+_BACKLOG = 32  # Bound kernel backlog while admitting parallel browser asset bursts.
 
 
 class Role(Enum):

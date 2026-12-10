@@ -36,6 +36,7 @@ _TTL = 30
 # the resulting five-minute grant. This is an absolute cap, not a renewal.
 _PROVED_TTL = _TTL + document_reads._REVIEW_SECONDS + document_reads._GRANT_SECONDS
 _ASSET_PARALLEL = 24
+_ASSET_USES = 4
 _DOCUMENT_SECONDS = 8
 _MOUNT_SECONDS = 8
 _MOUNT_DOMAIN = b"oc-box/studio-manager/before-mount/v1\0"
@@ -403,7 +404,7 @@ class _Possession:
             else compat.PINNED_241_VERSION
         )
         self._asset_attempts = {}
-        self._assets_used = set()
+        self._assets_used = {}
         self._mount = self._mount_deadline = self._mount_receipt = None
         self._mount_offered = False
         self._native_used = False
@@ -648,7 +649,7 @@ class _Possession:
                         path, profile, version=self._stock_version
                     )
                     is None
-                    or path in self._assets_used
+                    or self._assets_used.get(path, 0) >= _ASSET_USES
                     or path in self._asset_attempts
                     or len(self._asset_attempts) >= _ASSET_PARALLEL
                     or not self._pairing_current()
