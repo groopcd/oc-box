@@ -4153,6 +4153,12 @@ def _main_batch(args, argv, *, preparation=None):
         )
         python, launcher = (environment / "bin" / name for name in ("python", "oc-box"))
         pip_install(python, [copies["wheel"]], env, batch)
+        # pip 25+ explicitly chmods console scripts (0755) ignoring umask 0077;
+        # keep the private guest installation strictly owner-only.
+        for item in environment.rglob("*"):
+            info = item.lstat()
+            if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o7077:
+                item.chmod(stat.S_IMODE(info.st_mode) & ~0o7077)
         if workspace_v2:
             site = installed_package_root(python, env, batch, viewport=True).parent
             install_viewport_dependencies(site, dependency_payloads)
