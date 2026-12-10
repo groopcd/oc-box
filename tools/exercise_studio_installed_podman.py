@@ -2156,7 +2156,12 @@ def prepare_installed_send_case(
                 stage_mod = loader.load(
                     _FIXTURE_PACKAGE + ".manager_archived_tree_stage"
                 )
-                stage_mod.prepare(handoff, original, approved=True, deadline=deadline)
+                stage_mod.prepare(
+                    handoff,
+                    original,
+                    approved=True,
+                    deadline=min(deadline, monotonic() + 85),
+                )
             with InstalledSendCase(
                 handoff,
                 original.staged,
