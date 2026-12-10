@@ -15,24 +15,200 @@ from oc_box import interrupted_repair as repair, oc_box as box
 from oc_box import interrupted_repair_observer as observer
 
 
-def candidate():
+_SCHEMA_242 = {
+    "session_v2": {
+        "TEXT": (
+            "id project_id workspace_id parent_id fork_session_id fork_boundary slug "
+            "directory path title version share_url summary_diffs metadata revert "
+            "permission agent model idle_outcome"
+        ),
+        "INTEGER": (
+            "summary_additions summary_deletions summary_files tokens_input tokens_output "
+            "tokens_reasoning tokens_cache_read tokens_cache_write time_created time_updated "
+            "time_compacting time_archived time_suspended resume_attempts time_idle time_viewed time_busy"
+        ),
+        "REAL": "cost",
+    },
+    "session_message": {
+        "TEXT": "id session_id type data",
+        "INTEGER": "seq time_created time_updated",
+    },
+    "session_inbox": {
+        "TEXT": "id session_id type payload delivery",
+        "INTEGER": "enqueued_seq time_created",
+    },
+    "job": {
+        "TEXT": "notification_id id session_id child_session_id kind title status output error recovery",
+        "INTEGER": "time_created time_updated",
+    },
+}
+
+
+def _create_schema(db, schema):
+    for table, by_type in schema.items():
+        primary = "notification_id" if table == "job" else "id"
+        columns = [
+            f"{name} {kind}" + (" PRIMARY KEY" if name == primary else "")
+            for kind, names in by_type.items()
+            for name in names.split()
+        ]
+        db.execute(f"CREATE TABLE {table} ({', '.join(columns)})")
+
+
+def candidate(
+    *,
+    session="ses_child",
+    parent="ses_parent",
+    agent="general",
+    message="msg_original",
+    job="msg_job",
+    created_at=1_700_000_000_000,
+):
     return {
         **dict.fromkeys(repair.FLAGS, False),
         **dict.fromkeys(repair.COUNTS, 0),
-        "session": "ses_child",
-        "parent": "ses_parent",
-        "agent": "general",
-        "message": "msg_original",
-        "tail_message": "msg_original",
+        "session": session,
+        "parent": parent,
+        "agent": agent,
+        "message": message,
+        "tail_message": message,
         "last_kind": "assistant",
+        "created_at": created_at,
         "unfinished": True,
         "claim": True,
         "busy": True,
         "job_count": 1,
-        "job": "msg_job",
+        "job": job,
         "job_status": "running",
         "job_kind": "subagent",
     }
+
+
+@contextlib.contextmanager
+def _mock_server(
+    directory,
+    row,
+    *,
+    version="2.5.1",
+    active_sessions=None,
+    child_descendants=None,
+    delete_status=204,
+    post_delete_get_status=404,
+):
+    requests = []
+    deleted = set()
+    message = {"id": row["message"], "type": "assistant", "time": {}}
+    sessions = {
+        row["parent"]: {
+            "id": row["parent"],
+            "location": {"directory": directory},
+            "time": {"updated": 1},
+        },
+        row["session"]: {
+            "id": row["session"],
+            "parentID": row["parent"],
+            "agent": row["agent"],
+            "location": {"directory": directory},
+            "time": {"updated": 1},
+        },
+    }
+    state = {
+        "requests": requests,
+        "deleted": deleted,
+        "message": message,
+        "sessions": sessions,
+        "active": {} if active_sessions is None else dict(active_sessions),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def _send_json(self, status, value):
+            wire = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(wire)))
+            self.end_headers()
+            self.wfile.write(wire)
+
+        def do_GET(self):
+            requests.append(("GET", self.path))
+            if self.path == "/api/info":
+                self._send_json(200, {"pid": 42, "version": version, "urls": [url]})
+            elif self.path == "/api/session/active":
+                self._send_json(200, {"data": state["active"]})
+            elif self.path.startswith("/api/session?parentID="):
+                if child_descendants is not None:
+                    self._send_json(200, child_descendants)
+                else:
+                    self._send_json(
+                        200, {"data": [], "cursor": {"previous": None, "next": None}}
+                    )
+            elif "/message?" in self.path:
+                self._send_json(200, {"data": [message], "cursor": {}})
+            elif self.path.endswith("/export"):
+                self._send_json(
+                    200,
+                    {
+                        "data": {
+                            "info": sessions[row["session"]],
+                            "messages": [message],
+                        }
+                    },
+                )
+            else:
+                ident = self.path.rsplit("/", 1)[-1]
+                if ident in deleted:
+                    if post_delete_get_status == 404:
+                        self._send_json(404, {"_tag": "SessionNotFoundError"})
+                    else:
+                        self._send_json(
+                            post_delete_get_status, {"data": sessions[ident]}
+                        )
+                    return
+                self._send_json(200, {"data": sessions[ident]})
+
+        def do_DELETE(self):
+            requests.append(("DELETE", self.path))
+            ident = self.path.rsplit("/", 1)[-1]
+            deleted.add(ident)
+            if delete_status == 204:
+                self.send_response(204)
+                self.end_headers()
+            else:
+                self._send_json(delete_status, {"data": True})
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield url, state
+        finally:
+            server.shutdown()
+            thread.join(3)
+
+
+def _run_probe(directory, payload):
+    source = repair._probe_worker_source(box.PACKAGE)
+    return subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            source,
+            "interrupted-repair-probe",
+            "/synthetic/opencode",
+        ],
+        input=json.dumps(payload),
+        cwd=directory,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
 
 
 class GuidedRepairTest(unittest.TestCase):
@@ -45,15 +221,11 @@ class GuidedRepairTest(unittest.TestCase):
         job = "msg_" + "4" * 26
         idle = "msg_" + "5" * 26
         with contextlib.closing(sqlite3.connect(":memory:")) as db:
-            for table, by_type in observer._SCHEMA.items():
-                primary = "notification_id" if table == "job" else "id"
-                columns = [
-                    f"{name} {kind}" + (" PRIMARY KEY" if name == primary else "")
-                    for kind, names in by_type.items()
-                    for name in names.split()
-                ]
-                db.execute(f"CREATE TABLE {table} ({', '.join(columns)})")
-            observer._probe_schema(db)
+            _create_schema(db, _SCHEMA_242)
+            capabilities = observer._probe_schema(db)
+            self.assertEqual(
+                capabilities, observer.Capabilities(True, True, True, True, True)
+            )
             db.execute(
                 "INSERT INTO session_v2 (id, project_id, directory) VALUES (?, 'p', '/demo')",
                 (parent,),
@@ -90,11 +262,13 @@ class GuidedRepairTest(unittest.TestCase):
             def rows(targets):
                 db.set_authorizer(observer._authorizer(sqlite3))
                 try:
-                    return observer._rows(db, Path("/demo"), targets)
+                    return observer._rows(db, Path("/demo"), targets, capabilities)
                 finally:
                     db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
 
-            self.assertTrue(repair._candidate(rows(None)[0]))
+            first = rows(None)[0]
+            self.assertTrue(repair._candidate(first))
+            self.assertEqual(first["created_at"], 1)
             db.execute(
                 "UPDATE job SET recovery = json_set(recovery, '$.agent', 'Explore')"
             )
@@ -124,6 +298,256 @@ class GuidedRepairTest(unittest.TestCase):
             )
             self.assertTrue(after["original_completed"])
             self.assertFalse(after["claim"])
+
+    def test_capability_schema_matrix_across_2x_series(self):
+        parent = "ses_" + "a" * 26
+        child = "ses_" + "b" * 26
+        original = "msg_" + "c" * 26
+        job = "msg_" + "d" * 26
+        created_ms = 1_750_000_000_000
+
+        schema_25 = {
+            **_SCHEMA_242,
+            "session_inbox": {
+                "TEXT": "id session_id type payload delivery",
+                "INTEGER": "wake_on_restart enqueued_seq time_created",
+            },
+        }
+        schema_23 = {
+            "session_v2": {
+                "TEXT": "id project_id parent_id directory agent revert",
+                "INTEGER": "time_archived time_compacting",
+            },
+            "session_message": {
+                "TEXT": "id session_id type data",
+                "INTEGER": "seq time_created time_updated",
+            },
+            "job": {
+                "TEXT": "notification_id id session_id child_session_id kind status recovery",
+                "INTEGER": "time_created time_updated",
+            },
+        }
+        schema_future = {
+            "session_v2": {
+                "TEXT": _SCHEMA_242["session_v2"]["TEXT"] + " future_note",
+                "INTEGER": _SCHEMA_242["session_v2"]["INTEGER"] + " future_flags",
+                "REAL": "cost",
+            },
+            "session_message": {
+                "TEXT": _SCHEMA_242["session_message"]["TEXT"] + " future_meta",
+                "INTEGER": _SCHEMA_242["session_message"]["INTEGER"],
+            },
+            "session_inbox": {
+                "TEXT": schema_25["session_inbox"]["TEXT"] + " future_tag",
+                "INTEGER": schema_25["session_inbox"]["INTEGER"] + " future_seq",
+            },
+            "job": {
+                "TEXT": _SCHEMA_242["job"]["TEXT"] + " future_trace",
+                "INTEGER": _SCHEMA_242["job"]["INTEGER"] + " future_priority",
+            },
+        }
+
+        variants = (
+            (
+                "2.4.2",
+                _SCHEMA_242,
+                observer.Capabilities(True, True, True, True, True),
+                "general",
+                "General",
+            ),
+            (
+                "2.5.x",
+                schema_25,
+                observer.Capabilities(True, True, True, True, True),
+                "explore",
+                "Explore",
+            ),
+            (
+                "2.3.x",
+                schema_23,
+                observer.Capabilities(False, False, False, False, False),
+                "code-reviewer",
+                "Code-Reviewer",
+            ),
+            (
+                "future-2.x",
+                schema_future,
+                observer.Capabilities(True, True, True, True, True),
+                "qa_bot.v2",
+                "QA_BOT.V2",
+            ),
+        )
+
+        for label, schema, expected_caps, agent, recovery_agent in variants:
+            with (
+                self.subTest(variant=label),
+                contextlib.closing(sqlite3.connect(":memory:")) as db,
+            ):
+                _create_schema(db, schema)
+                caps = observer._probe_schema(db)
+                self.assertEqual(caps, expected_caps)
+                db.execute(
+                    "INSERT INTO session_v2 (id, project_id, directory) VALUES (?, 'p', '/demo')",
+                    (parent,),
+                )
+                if caps.time_suspended:
+                    db.execute(
+                        "INSERT INTO session_v2 (id, project_id, directory, parent_id, agent, time_suspended, time_busy) "
+                        "VALUES (?, 'p', '/demo', ?, ?, 10, 10)",
+                        (child, parent, agent),
+                    )
+                else:
+                    db.execute(
+                        "INSERT INTO session_v2 (id, project_id, directory, parent_id, agent) "
+                        "VALUES (?, 'p', '/demo', ?, ?)",
+                        (child, parent, agent),
+                    )
+                db.execute(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, data) "
+                    "VALUES (?, ?, 'assistant', 1, ?, ?)",
+                    (
+                        original,
+                        child,
+                        created_ms,
+                        json.dumps({"time": {"created": created_ms}}),
+                    ),
+                )
+                db.execute(
+                    "INSERT INTO job (notification_id, id, session_id, child_session_id, kind, status, recovery) "
+                    "VALUES (?, ?, ?, ?, 'subagent', 'running', ?)",
+                    (
+                        job,
+                        child,
+                        parent,
+                        child,
+                        json.dumps(
+                            {
+                                "kind": "subagent",
+                                "parentSessionID": parent,
+                                "childSessionID": child,
+                                "agent": recovery_agent,
+                            }
+                        ),
+                    ),
+                )
+                selection = [{"session": child, "message": original}]
+
+                def query(targets):
+                    db.set_authorizer(observer._authorizer(sqlite3))
+                    try:
+                        return observer._rows(db, Path("/demo"), targets, caps)
+                    finally:
+                        db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+
+                discovered = query(None)
+                self.assertEqual(len(discovered), 1)
+                row = discovered[0]
+                self.assertEqual(row["agent"], agent)
+                self.assertEqual(row["created_at"], created_ms)
+                self.assertEqual(row["inbox_count"], 0)
+                self.assertEqual(row["claim"], caps.time_suspended)
+                self.assertEqual(row["busy"], caps.time_busy)
+                self.assertTrue(repair._candidate(row))
+                self.assertEqual(repair._rows({"rows": discovered})[child], row)
+
+                # Deleting the session while leaving an orphaned job still refuses.
+                db.execute("DELETE FROM session_message WHERE session_id = ?", (child,))
+                db.execute("DELETE FROM session_v2 WHERE id = ?", (child,))
+                with self.assertRaises(observer._Refusal) as ctx:
+                    query(selection)
+                self.assertEqual(ctx.exception.args[0], "target-unavailable")
+
+                # Removing the job as well leaves the target cleanly absent ([]).
+                db.execute("DELETE FROM job WHERE child_session_id = ?", (child,))
+                self.assertEqual(query(selection), [])
+
+    def test_probe_schema_refuses_missing_columns_wrong_affinity_or_wrong_pk(self):
+        def base_db():
+            db = sqlite3.connect(":memory:")
+            _create_schema(db, _SCHEMA_242)
+            return db
+
+        cases = (
+            (
+                "missing-required-column",
+                "DROP TABLE job; CREATE TABLE job (notification_id TEXT PRIMARY KEY, id TEXT, session_id TEXT, child_session_id TEXT, kind TEXT, status TEXT)",
+            ),
+            (
+                "wrong-required-affinity",
+                "DROP TABLE session_message; CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq TEXT, time_created INTEGER, data TEXT)",
+            ),
+            (
+                "wrong-pk",
+                "DROP TABLE job; CREATE TABLE job (notification_id TEXT, id TEXT PRIMARY KEY, session_id TEXT, child_session_id TEXT, kind TEXT, status TEXT, recovery TEXT)",
+            ),
+            (
+                "composite-pk",
+                "DROP TABLE job; CREATE TABLE job (notification_id TEXT, id TEXT, session_id TEXT, child_session_id TEXT, kind TEXT, status TEXT, recovery TEXT, PRIMARY KEY (notification_id, id))",
+            ),
+            (
+                "wrong-optional-column-affinity",
+                "DROP TABLE session_v2; CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, workspace_id INTEGER, parent_id TEXT, directory TEXT, agent TEXT, revert TEXT, time_archived INTEGER, time_compacting INTEGER)",
+            ),
+            (
+                "inbox-as-view",
+                "DROP TABLE session_inbox; CREATE VIEW session_inbox AS SELECT '1' AS id, '2' AS session_id",
+            ),
+            (
+                "inbox-wrong-pk",
+                "DROP TABLE session_inbox; CREATE TABLE session_inbox (id TEXT, session_id TEXT PRIMARY KEY)",
+            ),
+        )
+        for name, ddl in cases:
+            with (
+                self.subTest(case=name),
+                contextlib.closing(base_db()) as db,
+            ):
+                db.executescript(ddl)
+                with self.assertRaises(observer._Refusal) as ctx:
+                    observer._probe_schema(db)
+                self.assertEqual(ctx.exception.args[0], "sqlite-schema")
+
+    def test_version_gate_accepts_canonical_2x_and_rejects_others(self):
+        for good in ("2.0.0", "2.3.2", "2.4.2", "2.5.1", "2.15.0"):
+            with self.subTest(good=good):
+                self.assertTrue(repair._supported_version(good))
+                payload = json.dumps(
+                    {
+                        "version": good,
+                        "directory": "/demo",
+                        "home": "/home/demo",
+                        "pid": 999999,
+                        "targets": None,
+                    }
+                ).encode()
+                fake_stdin = Mock()
+                fake_stdin.buffer = Mock(read=Mock(return_value=payload))
+                with patch.object(observer.sys, "stdin", fake_stdin):
+                    directory, _db, pid, targets = observer._request()
+                self.assertEqual(
+                    (directory, pid, targets), (Path("/demo"), 999999, None)
+                )
+
+        for bad in ("1.19.5", "3.0.0", "2.4.2-beta.1", "2.04.2", "2.4", "", None):
+            with self.subTest(bad=bad):
+                self.assertFalse(repair._supported_version(bad))
+                payload = json.dumps(
+                    {
+                        "version": bad,
+                        "directory": "/demo",
+                        "home": "/home/demo",
+                        "pid": 999999,
+                        "targets": None,
+                    }
+                ).encode()
+                fake_stdin = Mock()
+                fake_stdin.buffer = Mock(read=Mock(return_value=payload))
+                with (
+                    patch.object(observer.sys, "stdin", fake_stdin),
+                    self.assertRaises(observer._Refusal) as ctx,
+                ):
+                    observer._request()
+                self.assertEqual(ctx.exception.args[0], "version")
 
     def test_metadata_authorizer_stays_read_only_through_transaction_retirement(self):
         with contextlib.closing(
@@ -209,96 +633,215 @@ class GuidedRepairTest(unittest.TestCase):
 
     def test_isolated_bridge_checks_pending_and_settled_transcripts(self):
         row = candidate()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            _mock_server(directory, row, version="2.5.1") as (url, state),
+        ):
+            for expect, version_opt in (
+                ("tail", None),
+                ("tail", "2.5.1"),
+                ("settled", "2.5.1"),
+            ):
+                if expect == "settled":
+                    state["message"]["time"]["completed"] = 2
+                payload = {
+                    "endpoint": {"url": url, "password": "synthetic"},
+                    "directory": directory,
+                    "expect": expect,
+                    "target": {
+                        key: row[key]
+                        for key in ("session", "parent", "agent", "message")
+                    },
+                }
+                if version_opt is not None:
+                    payload["version"] = version_opt
+                result = _run_probe(directory, payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {"pid": 42, "active": [], "check": "verified"},
+                )
+            # Mismatched expected version is refused.
+            mismatch = _run_probe(
+                directory,
+                {
+                    "endpoint": {"url": url, "password": "synthetic"},
+                    "directory": directory,
+                    "version": "2.4.2",
+                    "expect": None,
+                    "target": None,
+                },
+            )
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertEqual(
+                sum(route.endswith("/export") for _, route in state["requests"]), 1
+            )
+            self.assertEqual(
+                sum(method == "DELETE" for method, _ in state["requests"]), 0
+            )
+
+    def test_isolated_bridge_discard_preflight_delete_and_refusals(self):
+        row = candidate()
+        target = {key: row[key] for key in ("session", "parent", "agent", "message")}
+
+        # 1. Verified leaf discard on HTTP 204 and HTTP 200.
+        for delete_status in (204, 200):
+            with (
+                self.subTest(delete_status=delete_status),
+                tempfile.TemporaryDirectory() as directory,
+                _mock_server(
+                    directory, row, version="2.5.1", delete_status=delete_status
+                ) as (url, state),
+            ):
+                result = _run_probe(
+                    directory,
+                    {
+                        "endpoint": {"url": url, "password": "synthetic"},
+                        "directory": directory,
+                        "version": "2.5.1",
+                        "target": target,
+                        "expect": "tail",
+                        "action": "discard",
+                    },
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {"pid": 42, "active": [], "check": "discarded"},
+                )
+                self.assertIn(row["session"], state["deleted"])
+                self.assertNotIn(row["parent"], state["deleted"])
+                self.assertIn(
+                    ("GET", f"/api/session?parentID={row['session']}&limit=1"),
+                    state["requests"],
+                )
+                self.assertEqual(
+                    [item for item in state["requests"] if item[0] == "DELETE"],
+                    [("DELETE", f"/api/session/{row['session']}")],
+                )
+
+        # 2. Refuses non-leaf child BEFORE issuing DELETE.
+        for descendants in (
+            {"data": [{"id": "ses_grandchild"}], "cursor": {"next": None}},
+            {"data": [], "cursor": {"next": "cursor_token"}},
+        ):
+            with (
+                self.subTest(descendants=descendants),
+                tempfile.TemporaryDirectory() as directory,
+                _mock_server(directory, row, child_descendants=descendants) as (
+                    url,
+                    state,
+                ),
+            ):
+                result = _run_probe(
+                    directory,
+                    {
+                        "endpoint": {"url": url, "password": "synthetic"},
+                        "directory": directory,
+                        "version": "2.5.1",
+                        "target": target,
+                        "expect": "tail",
+                        "action": "discard",
+                    },
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(state["deleted"], set())
+                self.assertEqual(
+                    sum(method == "DELETE" for method, _ in state["requests"]), 0
+                )
+
+        # 3. Active child or parent returns "active" WITHOUT calling DELETE.
+        for active_id in (row["session"], row["parent"]):
+            with (
+                self.subTest(active=active_id),
+                tempfile.TemporaryDirectory() as directory,
+                _mock_server(
+                    directory, row, active_sessions={active_id: {"type": "running"}}
+                ) as (url, state),
+            ):
+                result = _run_probe(
+                    directory,
+                    {
+                        "endpoint": {"url": url, "password": "synthetic"},
+                        "directory": directory,
+                        "version": "2.5.1",
+                        "target": target,
+                        "expect": "tail",
+                        "action": "discard",
+                    },
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["check"], "active")
+                self.assertEqual(state["deleted"], set())
+
+        # 4. Fails closed if post-delete GET still returns 200 instead of 404.
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            _mock_server(directory, row, post_delete_get_status=200) as (url, _state),
+        ):
+            result = _run_probe(
+                directory,
+                {
+                    "endpoint": {"url": url, "password": "synthetic"},
+                    "directory": directory,
+                    "version": "2.5.1",
+                    "target": target,
+                    "expect": "tail",
+                    "action": "discard",
+                },
+            )
+            self.assertNotEqual(result.returncode, 0)
+
+        # 5. Refuses discard without expect="tail" or without target.
         with tempfile.TemporaryDirectory() as directory:
-            requests = []
-            message = {"id": row["message"], "type": "assistant", "time": {}}
-            sessions = {
-                row["parent"]: {
-                    "id": row["parent"],
-                    "location": {"directory": directory},
-                    "time": {"updated": 1},
+            for bad_payload in (
+                {
+                    "endpoint": {"url": "http://127.0.0.1:9", "password": "synthetic"},
+                    "directory": directory,
+                    "target": target,
+                    "expect": "settled",
+                    "action": "discard",
                 },
-                row["session"]: {
-                    "id": row["session"],
-                    "parentID": row["parent"],
-                    "agent": row["agent"],
-                    "location": {"directory": directory},
-                    "time": {"updated": 1},
+                {
+                    "endpoint": {"url": "http://127.0.0.1:9", "password": "synthetic"},
+                    "directory": directory,
+                    "target": None,
+                    "expect": None,
+                    "action": "discard",
                 },
-            }
+            ):
+                result = _run_probe(directory, bad_payload)
+                self.assertNotEqual(result.returncode, 0)
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, *_):
-                    pass
-
-                def do_GET(self):
-                    requests.append(self.path)
-                    if self.path == "/api/info":
-                        value = {"pid": 42, "version": "2.4.2", "urls": [url]}
-                    elif self.path == "/api/session/active":
-                        value = {"data": {}}
-                    elif "/message?" in self.path:
-                        value = {"data": [message], "cursor": {}}
-                    elif self.path.endswith("/export"):
-                        value = {
-                            "data": {
-                                "info": sessions[row["session"]],
-                                "messages": [message],
-                            }
-                        }
-                    else:
-                        value = {"data": sessions[self.path.rsplit("/", 1)[-1]]}
-                    wire = json.dumps(value).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(wire)))
-                    self.end_headers()
-                    self.wfile.write(wire)
-
-            with HTTPServer(("127.0.0.1", 0), Handler) as server:
-                url = f"http://127.0.0.1:{server.server_port}"
-                thread = threading.Thread(target=server.serve_forever, daemon=True)
-                thread.start()
-                try:
-                    source = repair._probe_worker_source(box.PACKAGE)
-                    for expect in ("tail", "settled"):
-                        if expect == "settled":
-                            message["time"]["completed"] = 2
-                        payload = {
-                            "endpoint": {"url": url, "password": "synthetic"},
-                            "directory": directory,
-                            "expect": expect,
-                            "target": {
-                                key: row[key]
-                                for key in ("session", "parent", "agent", "message")
-                            },
-                        }
-                        result = subprocess.run(
-                            [
-                                sys.executable,
-                                "-I",
-                                "-S",
-                                "-B",
-                                "-c",
-                                source,
-                                "interrupted-repair-probe",
-                                "/synthetic/opencode",
-                            ],
-                            input=json.dumps(payload),
-                            cwd=directory,
-                            text=True,
-                            capture_output=True,
-                            timeout=10,
-                        )
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(
-                            json.loads(result.stdout),
-                            {"pid": 42, "active": [], "check": "verified"},
-                        )
-                finally:
-                    server.shutdown()
-                    thread.join(3)
-            self.assertEqual(sum(route.endswith("/export") for route in requests), 1)
+    def test_owner_passes_expected_version_and_handles_discard_status(self):
+        row = candidate()
+        owner = repair.Owner.__new__(repair.Owner)
+        owner.box = box
+        owner.directory = "/demo"
+        owner.data = {"home": "/home/demo"}
+        owner.version = "2.5.1"
+        owner.pid = None
+        owner.recheck = Mock()
+        owner.worker = Mock(
+            side_effect=[
+                {"pid": 42, "active": [], "check": "verified"},
+                {"rows": [row]},
+                {"pid": 42, "active": [], "check": "discarded"},
+                {"pid": 42, "active": [row["session"]], "check": "active"},
+            ]
+        )
+        conn = {"url": "http://127.0.0.1:12345", "password": "synthetic"}
+        self.assertEqual(owner.probe(conn), (set(), "verified"))
+        self.assertEqual(owner.worker.call_args_list[0].args[1]["version"], "2.5.1")
+        self.assertEqual(owner.observe(row), {row["session"]: row})
+        self.assertEqual(owner.worker.call_args_list[1].args[1]["version"], "2.5.1")
+        owner.discard(conn, row)
+        discard_settings = owner.worker.call_args_list[2].args[1]
+        self.assertEqual(discard_settings["version"], "2.5.1")
+        self.assertEqual(discard_settings["action"], "discard")
+        self.assertEqual(discard_settings["expect"], "tail")
+        with self.assertRaisesRegex(repair.Unverified, "active"):
+            owner.discard(conn, row)
 
     def test_parser_dispatch_is_early_and_only_for_sync_selectors(self):
         prefix = ["sync", "--repair-interrupted"]
@@ -356,6 +899,13 @@ class GuidedRepairTest(unittest.TestCase):
                     with self.assertRaises(repair.Unverified):
                         owner.check({}, reviewed, stage)
 
+        # Stage "discarded" accepts empty observation and refuses leftover rows.
+        owner.observe = Mock(return_value={})
+        owner.check({}, reviewed, "discarded")
+        owner.observe = Mock(return_value={reviewed["session"]: reviewed})
+        with self.assertRaises(repair.Unverified):
+            owner.check({}, reviewed, "discarded")
+
     def test_only_confirmed_child_opens_parent_and_only_verified_cancel_shows_followup(
         self,
     ):
@@ -399,6 +949,159 @@ class GuidedRepairTest(unittest.TestCase):
                         browser.call_args.args[-1].web_session, row["parent"]
                     )
 
+    def test_multi_session_table_selection_and_confirmed_discard(self):
+        now_ms = 1_750_000_000_000
+        self.assertEqual(repair._format_age(now_ms, now_ms=now_ms), "now")
+        self.assertEqual(repair._format_age(now_ms - 59_000, now_ms=now_ms), "now")
+        self.assertEqual(repair._format_age(now_ms - 60_000, now_ms=now_ms), "1m")
+        self.assertEqual(repair._format_age(now_ms - 3 * 3600_000, now_ms=now_ms), "3h")
+        self.assertEqual(
+            repair._format_age(now_ms - 14 * 86400_000, now_ms=now_ms), "14d"
+        )
+
+        rows = [
+            candidate(
+                session="ses_child_1",
+                parent="ses_parent_1",
+                agent="general",
+                created_at=now_ms - 14 * 86400_000,
+            ),
+            candidate(
+                session="ses_child_2",
+                parent="ses_parent_2",
+                agent="explore",
+                created_at=now_ms - 3 * 3600_000,
+            ),
+            candidate(
+                session="ses_child_3",
+                parent="ses_parent_3",
+                agent="custom-agent",
+                created_at=now_ms - 15_000,
+            ),
+        ]
+        table = repair._format_table(rows, now_ms=now_ms)
+        self.assertIn("Eligible interrupted subagent sessions (3):", table)
+        for text in (
+            "ses_child_1",
+            "ses_parent_1",
+            "14d",
+            "ses_child_2",
+            "explore",
+            "3h",
+            "ses_child_3",
+            "custom-agent",
+            "now",
+        ):
+            self.assertIn(text, table)
+
+        # Selection parser validation.
+        self.assertEqual(repair._parse_selection("all", 3), [0, 1, 2])
+        self.assertEqual(repair._parse_selection("2", 3), [1])
+        self.assertEqual(repair._parse_selection("1,3", 3), [0, 2])
+        self.assertEqual(repair._parse_selection("1, 3", 3), [0, 2])
+        for bad in ("", "0", "4", "1,1", "1,", ",1", "1,,2", "-1", "01", "foo"):
+            with self.subTest(bad_selection=bad):
+                self.assertIsNone(repair._parse_selection(bad, 3))
+
+        self.assertEqual(repair._parse_command("", rows), ("quit", []))
+        self.assertEqual(repair._parse_command("quit", rows), ("quit", []))
+        self.assertEqual(repair._parse_command("guide 2", rows), ("guide", [1]))
+        self.assertEqual(repair._parse_command("ses_child_3", rows), ("guide", [2]))
+        self.assertEqual(repair._parse_command("guide", rows[:1]), ("guide", [0]))
+        self.assertEqual(repair._parse_command("guide", rows)[0], "invalid")
+        self.assertEqual(
+            repair._parse_command("discard all", rows), ("discard", [0, 1, 2])
+        )
+        self.assertEqual(
+            repair._parse_command("discard 1,3", rows), ("discard", [0, 2])
+        )
+        self.assertEqual(repair._parse_command("discard", rows)[0], "invalid")
+
+        # Cancelled typed confirmation deletes nothing and returns unresolved on quit.
+        owner = Mock()
+        output = StringIO()
+        with (
+            patch.object(
+                repair,
+                "_prompt",
+                side_effect=["discard 1,3", "discard 1", "discard 1,3", "", "quit"],
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            resolved, settled, discarded = repair._review_candidates(
+                owner, {}, rows, now_ms=now_ms
+            )
+        self.assertEqual((resolved, settled, discarded), (False, 0, 0))
+        owner.discard.assert_not_called()
+        self.assertIn("Discard cancelled. No sessions were deleted.", output.getvalue())
+
+        # Confirmed discard 1,3 then guide remaining single child -> all resolved!
+        owner = Mock()
+        output = StringIO()
+        with (
+            patch.object(
+                repair,
+                "_prompt",
+                side_effect=["discard 1,3", "discard 2", "guide"],
+            ),
+            patch.object(repair, "_guide_child", return_value=True) as guide_child,
+            contextlib.redirect_stdout(output),
+        ):
+            resolved, settled, discarded = repair._review_candidates(
+                owner, {}, rows, now_ms=now_ms
+            )
+        self.assertEqual((resolved, settled, discarded), (True, 1, 2))
+        self.assertEqual(
+            [call.args[1]["session"] for call in owner.discard.call_args_list],
+            ["ses_child_1", "ses_child_3"],
+        )
+        self.assertEqual(
+            [
+                (call.args[1]["session"], call.args[2])
+                for call in owner.check.call_args_list
+            ],
+            [
+                ("ses_child_1", "reviewed"),
+                ("ses_child_1", "discarded"),
+                ("ses_child_3", "reviewed"),
+                ("ses_child_3", "discarded"),
+            ],
+        )
+        guide_child.assert_called_once()
+        self.assertEqual(guide_child.call_args.args[2]["session"], "ses_child_2")
+        self.assertIn("Discarded: ses_child_1", output.getvalue())
+        self.assertIn("Discarded: ses_child_3", output.getvalue())
+        self.assertIn("Settled: ses_child_2", output.getvalue())
+
+        # Failure mid-batch stops honestly without continuing to remaining children.
+        owner = Mock()
+        owner.check.side_effect = [
+            None,
+            None,
+            repair.Unverified("child became active"),
+        ]
+        output = StringIO()
+        with (
+            patch.object(
+                repair,
+                "_prompt",
+                side_effect=["discard all", "discard 3"],
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            resolved, settled, discarded = repair._review_candidates(
+                owner, {}, rows, now_ms=now_ms
+            )
+        self.assertEqual((resolved, settled, discarded), (False, 0, 0))
+        self.assertEqual(
+            [call.args[1]["session"] for call in owner.discard.call_args_list],
+            ["ses_child_1"],
+        )
+        self.assertIn("Discarded: ses_child_1", output.getvalue())
+        self.assertNotIn("Discarded: ses_child_2", output.getvalue())
+        self.assertNotIn("Discarded: ses_child_3", output.getvalue())
+        self.assertIn("Could not verify this discard step.", output.getvalue())
+
     def test_hint_is_pending_only_and_never_appears_for_uncertain_cleanup(self):
         for reason, recovery, expected in (
             ("pending", False, True),
@@ -428,12 +1131,13 @@ class GuidedRepairTest(unittest.TestCase):
         settings = {
             "endpoint": {"url": "http://127.0.0.1:12345", "password": "synthetic"},
             "directory": "/demo",
+            "version": "2.5.1",
             "target": {
                 key: row[key] for key in ("session", "parent", "agent", "message")
             },
             "expect": "tail",
         }
-        info = {"version": "2.4.2", "pid": 42, "urls": [settings["endpoint"]["url"]]}
+        info = {"version": "2.5.1", "pid": 42, "urls": [settings["endpoint"]["url"]]}
         mocked_request = Mock(
             side_effect=[info, {"data": {row["parent"]: {"type": "running"}}}]
         )

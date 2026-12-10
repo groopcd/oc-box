@@ -2,17 +2,19 @@
 
 
 def interrupted_repair_probe(settings):
-    """Inspect one attached owner and optionally check one exact transcript."""
-    if not isinstance(settings, dict) or set(settings) != {
-        "endpoint",
-        "directory",
-        "target",
-        "expect",
-    }:
+    """Inspect one attached owner and optionally check or discard one leaf child."""
+    required = {"endpoint", "directory", "target", "expect"}
+    optional = {"version", "action"}
+    if not isinstance(settings, dict) or not (
+        required <= set(settings) <= (required | optional)
+    ):
         raise FixedError(HISTORY)
     endpoint = settings["endpoint"]
     directory = settings["directory"]
     target, expect = settings["target"], settings["expect"]
+    expected_version = settings.get("version")
+    action = settings.get("action")
+    v2_pattern = r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
     if (
         not isinstance(directory, str)
         or directory != os.getcwd()
@@ -20,11 +22,21 @@ def interrupted_repair_probe(settings):
         or set(endpoint) != {"url", "password"}
         or expect not in (None, "tail", "settled")
         or (target is None and expect is not None)
+        or (
+            expected_version is not None
+            and (
+                type(expected_version) is not str
+                or re.fullmatch(v2_pattern, expected_version) is None
+            )
+        )
+        or action not in (None, "discard")
+        or (action == "discard" and (target is None or expect != "tail"))
     ):
         raise FixedError(HISTORY)
     read = endpoint_request(endpoint, no_redirect=True)
     deadline = time.monotonic() + 16
     reads = 0
+    observed_version = expected_version
 
     def request(method, route):
         nonlocal reads
@@ -38,17 +50,65 @@ def interrupted_repair_probe(settings):
             max_body=16 * 1024 * 1024 if route.endswith("/export") else 2 * 1024 * 1024,
         )
 
+    def status_request(method, route, *, allowed):
+        nonlocal reads
+        reads += 1
+        if reads > 40 or method not in ("GET", "DELETE"):
+            raise FixedError(HISTORY)
+        port = named_native_port(endpoint["url"])
+        auth = (
+            "Basic "
+            + base64.b64encode(("opencode:" + endpoint["password"]).encode()).decode()
+        )
+        connection = HTTPConnection(
+            "127.0.0.1", port, timeout=_deadline_timeout(deadline)
+        )
+        try:
+            connection.connect()
+            stream = connection.sock
+            stream.settimeout(_deadline_timeout(deadline))
+            connection.request(
+                method,
+                route,
+                headers={"Authorization": auth, "Content-Type": "application/json"},
+            )
+            stream.settimeout(_deadline_timeout(deadline))
+            with connection.getresponse() as response:
+                if response.status not in allowed or any(
+                    key in response.headers
+                    for key in ("Location", "Set-Cookie", "Set-Cookie2")
+                ):
+                    raise FixedError(CHANGED)
+                size = 0
+                while not response.isclosed():
+                    stream.settimeout(_deadline_timeout(deadline))
+                    chunk = response.read1(2 * 1024 * 1024 + 1 - size)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > 2 * 1024 * 1024:
+                        raise FixedError(READINESS)
+                _deadline_timeout(deadline)
+                return response.status
+        finally:
+            connection.close()
+
     def identity():
+        nonlocal observed_version
         info = request("GET", "/api/info")
         url = f"http://127.0.0.1:{named_native_port(endpoint['url'])}"
+        version = info.get("version") if isinstance(info, dict) else None
         if (
             not isinstance(info, dict)
-            or info.get("version") != "2.4.2"
+            or type(version) is not str
+            or re.fullmatch(v2_pattern, version) is None
+            or (observed_version is not None and version != observed_version)
             or type(info.get("pid")) is not int
             or info["pid"] <= 1
             or info.get("urls") != [url]
         ):
             raise FixedError(READINESS)
+        observed_version = version
         return info["pid"]
 
     def active():
@@ -78,6 +138,7 @@ def interrupted_repair_probe(settings):
             )
             or target["session"] == target["parent"]
             or not isinstance(target["agent"], str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", target["agent"]) is None
             or not isinstance(target["message"], str)
             or re.fullmatch(r"msg[A-Za-z0-9_-]{1,125}", target["message"]) is None
         ):
@@ -98,6 +159,20 @@ def interrupted_repair_probe(settings):
                 or info.get("parentID")
                 != (target["parent"] if key == "session" else None)
                 or (key == "session" and info.get("agent") != target["agent"])
+            ):
+                raise FixedError(INVENTORY_INCONSISTENT)
+        if action == "discard":
+            children = request(
+                "GET",
+                "/api/session?parentID="
+                + quote(target["session"], safe="")
+                + "&limit=1",
+            )
+            if (
+                not isinstance(children, dict)
+                or children.get("data") != []
+                or not isinstance(children.get("cursor"), dict)
+                or children["cursor"].get("next") is not None
             ):
                 raise FixedError(INVENTORY_INCONSISTENT)
         if expect is not None:
@@ -142,6 +217,13 @@ def interrupted_repair_probe(settings):
             return {"pid": pid, "active": sorted(observed), "check": "active"}
         if identity() != pid:
             raise FixedError(READINESS)
+        if action == "discard":
+            child_route = "/api/session/" + quote(target["session"], safe="")
+            status_request("DELETE", child_route, allowed=(200, 204))
+            status_request("GET", child_route, allowed=(404,))
+            if identity() != pid:
+                raise FixedError(READINESS)
+            return {"pid": pid, "active": sorted(observed), "check": "discarded"}
     return {"pid": pid, "active": sorted(observed), "check": "verified"}
 
 
