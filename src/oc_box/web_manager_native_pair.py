@@ -560,9 +560,11 @@ def _verify_pre_pair_root(peer, site, profile, auth, *, left, checked, review=No
     if review is not None and _reviewed_model_matches(row, review):
         # Only repeat known empty, bounded stock reads on this same
         # authenticated stream. Transport errors are never a warm-up.
-        for attempt in range(6):
+        for attempt in range(30):
             if attempt:
-                sleep(min(0.2, left()))
+                if deadline - monotonic() <= 0.5:
+                    break
+                sleep(0.2)
             ready = _reviewed_catalogs(get, profile, review)
             if ready is not False:
                 break
