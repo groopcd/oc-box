@@ -1,6 +1,7 @@
 """Fixed prepared-store resident, not an installed carrier or launcher."""
 
 from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -120,6 +121,25 @@ def _native_restore_project(read, project, directory):
     )
 
 
+def _sqlite_prefix_digest(fd, prefix_size, expected_stamp, deadline):
+    prepared._budget(deadline)
+    _require(
+        prepared._file_stamp(os.fstat(fd)) == expected_stamp
+        and 0 <= prefix_size < expected_stamp[3]
+    )
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < prefix_size:
+        prepared._budget(deadline)
+        part = os.pread(fd, min(256 * 1024, prefix_size - offset), offset)
+        _require(part)
+        digest.update(part)
+        offset += len(part)
+    _require(prepared._file_stamp(os.fstat(fd)) == expected_stamp)
+    prepared._budget(deadline)
+    return digest.digest()
+
+
 def _transition(before, after, *, startup=None, deadline=None):
     a, b = before.evidence, after.evidence
     _require(
@@ -140,22 +160,46 @@ def _transition(before, after, *, startup=None, deadline=None):
         if old is None or old == new:
             continue
         _require(
-            old[:-1] == new[:-1]
-            and old[-1] < new[-1]
+            old[:3] == new[:3]
             and stat.S_IMODE(old[2]) == 0o600
             and type(startup) is prepared._SQLiteContent
             and startup.pins is before
             and type(startup.digests) is tuple
             and len(startup.digests) == len(saved)
         )
-        # Stock startup may chmod an already-private file to the same mode.
         # Read through the original descriptor, not a freshly selected path.
         fd = before.sqlite[index]
         _require(_same_fd(fd, after.sqlite[index]))
-        _require(
-            prepared._sqlite_digest(fd, new, prepared._SQLITE_LIMITS[index], deadline)
-            == startup.digests[index]
-        )
+        if old[:-1] == new[:-1] and old[-1] < new[-1]:
+            # Stock startup may chmod an already-private file to the same mode.
+            _require(
+                prepared._sqlite_digest(
+                    fd, new, prepared._SQLITE_LIMITS[index], deadline
+                )
+                == startup.digests[index]
+            )
+            continue
+        # When reopening an existing SQLite WAL-mode store left by a prior
+        # owner, stock OpenCode appends startup WAL frames on the same -wal
+        # inode (preserving every prior byte) and refreshes its ephemeral -shm
+        # WAL-index on the same inode. The main database bytes never change.
+        if index == 1:
+            _require(
+                old[3] < new[3] <= prepared._SQLITE_LIMITS[1]
+                and old[4] < new[4]
+                and old[5] < new[5]
+                and _sqlite_prefix_digest(fd, old[3], new, deadline)
+                == startup.digests[1]
+            )
+            continue
+        if index == 2:
+            _require(
+                old[3] <= new[3] <= prepared._SQLITE_LIMITS[2]
+                and old[4] < new[4]
+                and old[5] < new[5]
+            )
+            continue
+        raise prepared.PreparedProfileError()
     return saved
 
 
