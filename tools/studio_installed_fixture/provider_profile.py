@@ -12,6 +12,7 @@ import re
 import select
 import sqlite3
 import stat
+import subprocess
 from time import monotonic
 
 from oc_box import private_memory, session_terminal, web_named_protocol
@@ -461,6 +462,284 @@ def _native_store(stack, process, sqlite, mount, deadline):
     _require(observed == expected.keys())
 
 
+_PROTECTED_NATIVE_PROBE = r"""
+import ctypes, fcntl, hashlib, json, os, pathlib, re, resource, stat, sys
+
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+cfg = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+REG = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+F_GET_SEALS = 1034
+IMMUTABLE_SEALS = 0x0001 | 0x0002 | 0x0004 | 0x0008
+PROC_MAGIC = 0x9FA0
+
+def req(ok, tag="check"):
+    if not ok:
+        raise ValueError(tag)
+
+def mnt_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as s:
+        raw = s.read(4097)
+    ids = re.findall(rb"^mnt_id:\s*([0-9]{1,20})$", raw, re.MULTILINE)
+    req(len(raw) <= 4096 and len(ids) == 1, "mnt_id")
+    return int(ids[0])
+
+def stamp(info, *, directory=False):
+    req(
+        info.st_uid == os.geteuid()
+        and not (info.st_mode & 0o022)
+        and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1),
+        "stamp",
+    )
+    return [info.st_dev, info.st_ino, info.st_mode]
+
+def file_stamp(info):
+    return stamp(info) + [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+def procfs_ok(fd):
+    buf = ctypes.create_string_buffer(128)
+    libc = ctypes.CDLL(None, use_errno=True)
+    req(libc.fstatfs(fd, buf) == 0, "fstatfs")
+    magic = int.from_bytes(buf.raw[:8], sys.byteorder, signed=False)
+    return magic == PROC_MAGIC
+
+def read_proc(dfd, name):
+    fd = os.open(name, REG, dir_fd=dfd)
+    try:
+        chunks = []
+        total = 0
+        while True:
+            part = os.read(fd, 65536)
+            if not part:
+                break
+            total += len(part)
+            req(total <= 262144, "proc_limit")
+            chunks.append(part)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+def missing(dfd, names):
+    for nm in names:
+        try:
+            os.stat(nm, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        req(False, f"unexpected:{nm}")
+
+fds = []
+def hold(path, flags, dfd=None):
+    fd = os.open(path, flags) if dfd is None else os.open(path, flags, dir_fd=dfd)
+    fds.append(fd)
+    return fd
+
+try:
+    init_dir = hold(f"/proc/{cfg['init_pid']}", DIR)
+    sib_dir = hold(f"/proc/{cfg['sibling_pid']}", DIR)
+    req(os.path.samestat(os.stat("ns/user", dir_fd=sib_dir), os.stat("ns/user", dir_fd=init_dir)), "ns_user")
+    req(read_proc(sib_dir, "cgroup") == read_proc(init_dir, "cgroup"), "cgroup")
+    for nm in ("mnt", "pid", "net"):
+        req(not os.path.samestat(os.stat(f"ns/{nm}", dir_fd=sib_dir), os.stat(f"ns/{nm}", dir_fd=init_dir)), f"ns_diff_{nm}")
+    root = hold("root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, sib_dir)
+    proc = hold("proc", DIR, root)
+    req(procfs_ok(proc), "procfs")
+    native = hold(str(cfg["native_pid"]), DIR, proc)
+    exe = hold("exe", os.O_RDONLY | os.O_CLOEXEC, native)
+    req(fcntl.fcntl(exe, F_GET_SEALS) == IMMUTABLE_SEALS, "seals")
+    req(os.readlink("exe", dir_fd=native) == "/memfd:oc-box-resident-native (deleted)", "exe_link")
+    for nm in ("mnt", "pid", "net", "user"):
+        req(os.path.samestat(os.stat(f"ns/{nm}", dir_fd=native), os.stat(f"ns/{nm}", dir_fd=sib_dir)), f"native_ns_{nm}")
+    ifaces = read_proc(native, "net/dev").splitlines()
+    req(len(ifaces) == 3 and ifaces[2].partition(b":")[0].strip() == b"lo", "net_dev")
+    native_root = hold("root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, native)
+    native_cwd = hold("cwd", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, native)
+
+    cwd = pathlib.PurePosixPath(cfg["cwd"])
+    home = pathlib.PurePosixPath(cfg["home"])
+    held = {cwd.parents[-1]: root}
+    for path in (cwd, home):
+        chain = (*reversed(path.parents), path)
+        req(len(chain) <= 64, "depth")
+        for parent, child in zip(chain, chain[1:]):
+            if child not in held:
+                anc = held[parent]
+                fd = held[child] = hold(child.name, DIR, anc)
+                req((mnt_id(fd) != mnt_id(anc)) == (child in (cwd, home)), "mount_edge")
+    for fd in held.values():
+        missing(fd, cfg["locals"])
+    etc = hold("etc", DIR, root)
+    req(mnt_id(etc) == mnt_id(root), "etc_mnt")
+    missing(etc, ("opencode",))
+    project_fd, home_fd = held[cwd], held[home]
+    req([stamp(os.fstat(project_fd), directory=True), stamp(os.fstat(home_fd), directory=True)] == cfg["roots"][:2], "roots_01")
+    req(os.path.samestat(os.fstat(root), os.fstat(native_root)), "root_same")
+    req(os.path.samestat(os.fstat(native_cwd), os.fstat(project_fd)), "cwd_same")
+
+    home_mnt = mnt_id(home_fd)
+    cfg_dir = hold(".config", DIR, home_fd)
+    req(mnt_id(cfg_dir) == home_mnt and stamp(os.fstat(cfg_dir), directory=True) == cfg["roots"][2], "root2")
+    cfg_oc = hold("opencode", DIR, cfg_dir)
+    req(mnt_id(cfg_oc) == home_mnt and stamp(os.fstat(cfg_oc), directory=True) == cfg["roots"][3], "root3")
+    scan = hold(".", DIR, cfg_oc)
+    with os.scandir(scan) as rows:
+        first = next(rows, None)
+        req(first is not None and first.name == cfg["profile_name"] and next(rows, None) is None, "profile_only")
+    pfd = hold(cfg["profile_name"], REG, cfg_oc)
+    pinfo = os.fstat(pfd)
+    req(mnt_id(pfd) == home_mnt and file_stamp(pinfo) == cfg["profile_stamp"] and stat.S_IMODE(pinfo.st_mode) == 0o400, "profile_stamp")
+    pdata = os.pread(pfd, cfg["profile_size"] + 1, 0)
+    req(len(pdata) == cfg["profile_size"] and hashlib.sha256(pdata).hexdigest() == cfg["profile_sha"], "profile_sha")
+
+    store = home_fd
+    for idx, nm in ((4, ".local"), (5, "share"), (6, "opencode")):
+        store = hold(nm, DIR, store)
+        req(mnt_id(store) == home_mnt and stamp(os.fstat(store), directory=True) == cfg["roots"][idx], f"root{idx}")
+    missing(store, cfg["auth"])
+
+    expected_sql = {tuple(row[:2]): row for row in cfg["sqlite_stamps"]}
+    fd_dir = hold("fd", DIR, native)
+    obs = set()
+    with os.scandir(fd_dir) as entries:
+        for count, entry in enumerate(entries, 1):
+            req(count <= cfg["max_fds"] and entry.name.isdecimal(), "max_fds")
+            try:
+                info = os.stat(entry.name, dir_fd=fd_dir)
+            except FileNotFoundError:
+                continue
+            key = (info.st_dev, info.st_ino)
+            if key in expected_sql:
+                sfd = hold(entry.name, os.O_RDONLY | os.O_CLOEXEC, fd_dir)
+                req(mnt_id(sfd) == home_mnt and file_stamp(os.fstat(sfd)) == expected_sql[key], "sql_stamp")
+                obs.add(key)
+    req(obs == expected_sql.keys(), "sql_missing")
+
+    req(read_proc(native, "cmdline") == b"\0".join(os.fsencode(a) for a in cfg["argv"]) + b"\0", "cmdline")
+    env_raw = read_proc(native, "environ")
+    req(env_raw.endswith(b"\0") and sorted(env_raw[:-1].split(b"\0")) == sorted(os.fsencode(e) for e in cfg["expected_env"]), "environ")
+
+    watched = (*held.values(), etc, cfg_oc)
+    paths = [
+        [info.st_dev, info.st_ino, mnt_id(fd), info.st_ctime_ns, info.st_mtime_ns]
+        for fd in watched
+        for info in (os.fstat(fd),)
+    ]
+    n_st, e_st = os.fstat(native), os.fstat(exe)
+    sys.stdout.write(json.dumps({"native": [n_st.st_dev, n_st.st_ino], "exe": [e_st.st_dev, e_st.st_ino], "paths": paths}))
+finally:
+    for fd in reversed(fds):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+"""
+
+
+class _StatKey:
+    __slots__ = ("st_dev", "st_ino")
+
+    def __init__(self, dev, ino):
+        self.st_dev = dev
+        self.st_ino = ino
+
+
+def _native_process_unshare(
+    producer,
+    init,
+    scope,
+    identity,
+    password,
+    sqlite,
+    deadline,
+    *,
+    protected_candidate,
+):
+    prepared._budget(deadline)
+    init.current()
+    _require(
+        type(protected_candidate.sibling_pid) is int
+        and protected_candidate.sibling_pid > 1
+        and type(protected_candidate.sibling_pidfd) is int
+        and protected_candidate.sibling_pidfd >= 3
+    )
+    watch = select.poll()
+    watch.register(protected_candidate.sibling_pidfd, select.POLLIN)
+    _require(not watch.poll(0))
+    home = scope.home
+    expected_env = {
+        "HOME": home,
+        "PWD": scope.cwd,
+        "XDG_CONFIG_HOME": home + "/.config",
+        "XDG_DATA_HOME": home + "/.local/share",
+        "XDG_STATE_HOME": home + "/.local/state",
+        "XDG_CACHE_HOME": home + "/.cache",
+        "OPENCODE_CONFIG": home + "/" + _CONFIG + "/" + prepared._PROFILE,
+        "OPENCODE_DB": prepared._DB,
+        "OPENCODE_PASSWORD": password,
+        "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "OPENCODE_FLAGS": "-machines,-sqlite_fts",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_DISABLE_MODELS_FETCH": "1",
+        "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+        "OPENCODE_FILEWATCHER_DISABLE": "1",
+        "OPENCODE_CONFIG_CONTENT": json.dumps(_POLICY, separators=(",", ":")),
+        "BUN_TMPDIR": startup_inputs.shell_view._BUN_CACHE_PATH,
+        "OPENCODE_PTY_BIN": "/" + startup_inputs.shell_view._DAEMON,
+    }
+    sql_rows = [list(row) for row in sqlite if row is not None]
+    _require(len(sql_rows) == len(prepared._SQLITE))
+    payload = json.dumps(
+        {
+            "init_pid": init._pid,
+            "sibling_pid": protected_candidate.sibling_pid,
+            "native_pid": identity.native_pid,
+            "cwd": scope.cwd,
+            "home": scope.home,
+            "argv": [supervisor.resident.NATIVE, *supervisor.resident.startup._ARGS],
+            "expected_env": [f"{k}={v}" for k, v in expected_env.items()],
+            "roots": [list(r) for r in scope.evidence.roots],
+            "profile_name": prepared._PROFILE,
+            "profile_stamp": list(scope.evidence.profile[:-1]),
+            "profile_sha": scope.evidence.profile[-1],
+            "profile_size": len(_CONFIG_BYTES),
+            "sqlite_stamps": sql_rows,
+            "locals": list(_LOCALS),
+            "auth": list(_AUTH),
+            "max_fds": supervisor._MAX_NATIVE_FDS,
+        }
+    ).encode("utf-8")
+    remaining = max(0.5, deadline - monotonic())
+    result = subprocess.run(
+        (
+            *producer._engine(),
+            "unshare",
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            _PROTECTED_NATIVE_PROBE,
+        ),
+        input=payload,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        cwd="/",
+        env=dict(producer._plan.engine_environment),
+        timeout=remaining,
+        check=False,
+    )
+    _require(result.returncode == 0 and 0 < len(result.stdout) <= 65536)
+    data = json.loads(result.stdout.decode("ascii"))
+    init.current()
+    prepared._budget(deadline)
+    return (
+        _StatKey(*data["native"]),
+        _StatKey(*data["exe"]),
+        tuple(tuple(row) for row in data["paths"]),
+    )
+
+
 def _native_process(
     stack,
     init,
@@ -471,6 +750,7 @@ def _native_process(
     deadline,
     *,
     protected_candidate=None,
+    producer=None,
 ):
     prepared._budget(deadline)
     init.current()
@@ -491,21 +771,37 @@ def _native_process(
             f"/proc/{protected_candidate.sibling_pid}",
             _GUEST_DIR,
         )
-        _require(
-            os.path.samestat(
-                os.stat("ns/user", dir_fd=source),
-                os.stat("ns/user", dir_fd=init._directory),
-            )
-            and passive._read_proc(source, "cgroup")
-            == passive._read_proc(init._directory, "cgroup")
-            and all(
-                not os.path.samestat(
-                    os.stat(f"ns/{name}", dir_fd=source),
-                    os.stat(f"ns/{name}", dir_fd=init._directory),
+        try:
+            _require(
+                os.path.samestat(
+                    os.stat("ns/user", dir_fd=source),
+                    os.stat("ns/user", dir_fd=init._directory),
                 )
-                for name in ("mnt", "pid", "net")
+                and passive._read_proc(source, "cgroup")
+                == passive._read_proc(init._directory, "cgroup")
+                and all(
+                    not os.path.samestat(
+                        os.stat(f"ns/{name}", dir_fd=source),
+                        os.stat(f"ns/{name}", dir_fd=init._directory),
+                    )
+                    for name in ("mnt", "pid", "net")
+                )
             )
-        )
+        except PermissionError:
+            # Protected siblings set PR_SET_DUMPABLE=0, so direct /proc/<pid>/ns
+            # and /proc/<pid>/root reads require CAP_SYS_PTRACE in the owning
+            # rootless user namespace (via the same pinned `podman unshare`).
+            _require(producer is not None)
+            return _native_process_unshare(
+                producer,
+                init,
+                scope,
+                identity,
+                password,
+                sqlite,
+                deadline,
+                protected_candidate=protected_candidate,
+            )
     # The first hop is the verified init's (or sibling's) kernel magic link;
     # subsequent lookups use that guest's real procfs and the native guest PID.
     root = prepared._open(
@@ -753,6 +1049,7 @@ class _StagedProfile:
                     sqlite,
                     deadline,
                     protected_candidate=protected,
+                    producer=producer,
                 )
                 _no_stored_overrides(store, deadline)
                 with sessions._borrow_paired(
@@ -778,6 +1075,7 @@ class _StagedProfile:
                         sqlite,
                         deadline,
                         protected_candidate=protected,
+                        producer=producer,
                     )
                     _require(
                         all(

@@ -1318,6 +1318,25 @@ def run(
                     command, lambda: guarded.spawn(sys.modules[__name__]), **options
                 )
 
+        if (
+            command
+            and Path(command[0]).name == "podman"
+            and os.geteuid() != 0
+            and not any(arg.startswith("--root=") for arg in command[1:])
+        ):
+            src_env = os.environ if kwargs.get("env") is None else kwargs["env"]
+            s_conf = src_env.get("CONTAINERS_STORAGE_CONF")
+            if s_conf:
+                xdg = src_env.get("XDG_CONFIG_HOME") or (
+                    os.path.join(src_env["HOME"], ".config")
+                    if src_env.get("HOME")
+                    else ""
+                )
+                if xdg and s_conf == os.path.join(xdg, "containers", "storage.conf"):
+                    cleaned = dict(src_env)
+                    cleaned.pop("CONTAINERS_STORAGE_CONF", None)
+                    kwargs["env"] = cleaned
+
         if capture:
             # Mainline OpenCode can truncate large exports when stdout is a
             # pipe. Use regular files for captured CLI output instead.

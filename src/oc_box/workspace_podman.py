@@ -379,6 +379,26 @@ def _private_capture(executable, argv, environment, deadline, limit):
     return _capture_pinned(executable, argv, environment, deadline, limit)
 
 
+def _rootless_podman_env(environment):
+    """Avoid Podman 5.4.x ignoring graphroot/runroot when CONTAINERS_STORAGE_CONF
+    equals the default $XDG_CONFIG_HOME/containers/storage.conf (podman#20020)."""
+    if os.geteuid() == 0:
+        return environment
+    source = os.environ if environment is None else environment
+    conf = source.get("CONTAINERS_STORAGE_CONF")
+    if not conf:
+        return environment
+    xdg = source.get("XDG_CONFIG_HOME")
+    if not xdg:
+        home = source.get("HOME")
+        xdg = os.path.join(home, ".config") if home else ""
+    if xdg and conf == os.path.join(xdg, "containers", "storage.conf"):
+        cleaned = dict(source)
+        cleaned.pop("CONTAINERS_STORAGE_CONF", None)
+        return cleaned
+    return environment
+
+
 def _capture_pinned(
     executable,
     argv,
@@ -404,7 +424,7 @@ def _capture_pinned(
                 (executable.path, *argv),
                 executable=f"/proc/self/fd/{executable.fd}",
                 pass_fds=(executable.fd,),
-                env=environment,
+                env=_rootless_podman_env(environment),
                 cwd="/",
                 stdin=stdin,
                 stdout=subprocess.PIPE,

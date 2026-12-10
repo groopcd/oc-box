@@ -101,6 +101,7 @@ class SettingsProposals:
         self._state = self._retiring = self._receipt = None
         self._reviewing = self._writes_fenced = False
         self._availability_reported = False
+        self._reviewed_once = False
 
     def _live(self):
         return self._key is not None and self._document._grant_is_current(self._grant)
@@ -327,6 +328,7 @@ class SettingsProposals:
                     receipt.result = final
                 self._reviewing = False
                 self._state = None
+                self._reviewed_once = True
 
     def close(self):
         with self._lock:

@@ -569,7 +569,11 @@ class _ForegroundLaunch:
                 handoff = session_backup.service(terminal, held=held)
                 if handoff is not None and handoff is self._workspace_handoff:
                     return handoff
-            if observation is not None and held():
+            if (
+                observation is not None
+                and held()
+                and (broker is None or getattr(broker, "_reviewed_once", False))
+            ):
                 observation._service_wait(self, scope, terminal, grant, selected_root)
 
         have_proposals = observation is not None or any(
