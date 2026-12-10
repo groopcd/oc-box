@@ -62,7 +62,6 @@ class GuestNativeScope:
             or not 0 < self.native_pid <= 2**31 - 1
             or type(self.version) is not str
             or not web_native_pair.named_native_supports(self.version)
-            or self.version == "2.3.2"
         ):
             _refuse()
 

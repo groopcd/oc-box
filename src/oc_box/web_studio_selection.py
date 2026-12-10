@@ -100,7 +100,7 @@ class SelectionRegistry:
         if (
             os.environ.get("OC_BOX_CONTAINER") == "1"
             or type(owner) is not web_named_owner.OwnerIdentity
-            or owner.version != studio.NATIVE_VERSION
+            or not studio._is_studio_version(owner.version)
             or type(admission) is not web_admission.BrowserAdmission
             or not admission._matches(binding)
             or binding.workspace_id != owner.workspace_id

@@ -55,7 +55,7 @@ class ReadScope:
     def __post_init__(self):
         if (
             type(self.owner) is not web_named_owner.OwnerIdentity
-            or self.owner.version != studio.NATIVE_VERSION
+            or not studio._is_studio_version(self.owner.version)
             or type(self.browser) is not web_admission.BrowserSession
             or type(self.session_id) is not str
             or not studio._session_id(self.session_id)

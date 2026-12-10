@@ -27,7 +27,7 @@ def _is_studio_version(version):
     if type(version) is not str:
         return False
     m = _CANONICAL_STUDIO_V2.fullmatch(version)
-    return m is not None and (2, int(m.group(1)), int(m.group(2))) >= (2, 4, 1)
+    return m is not None and (2, int(m.group(1)), int(m.group(2))) >= (2, 0, 0)
 
 
 PAGE_SIZE = 24

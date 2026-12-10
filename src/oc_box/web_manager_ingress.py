@@ -1077,7 +1077,12 @@ def _exchange(
             else compat.PINNED_241_VERSION
         ),
     )
-    if operation is Operation.STOCK_ASSET:
+    if operation in (
+        Operation.STOCK_ASSET,
+        Operation.STOCK_READ,
+        Operation.STOCK_SESSION,
+        Operation.STOCK_COMPOSER,
+    ):
         deadline = max(deadline, monotonic() + _STOCK_ASSET_SECONDS)
     if manager_page is None and (
         operation in _PAGE_ASSETS

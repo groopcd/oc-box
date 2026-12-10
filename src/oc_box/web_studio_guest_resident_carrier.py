@@ -28,7 +28,7 @@ _LIMIT = 96 * 1024  # Also bound the single interpreter argv payload.
 _PREPARED_ARGV_LIMIT = 127 * 1024  # Leave room below Linux's 128 KiB per argument.
 # Bound canonical source separately from its argv encoding.
 _PREPARED_SOURCE_LIMIT = 288 * 1024
-_PAYLOAD_SHA256 = "c2993847c64ff591d2531b1eb3d0153b46dc498548920f2dc0f8adaa948a3e33"
+_PAYLOAD_SHA256 = "77d067af28538668b58a6b0329234e894917f08a9b2f7d952fd00956ef5e6ef5"
 _RESIDENT_MODULES = (
     "web_studio_guest_native_retirement",
     "web_studio_guest_native_startup",

@@ -5,11 +5,11 @@ from pathlib import Path
 import re
 
 
-# Audited 2.3.2 plus any canonical stable 2.x >= 2.4.1 using the same native
-# wire contract. Reject prereleases, V1, < 2.4.1, or malformed strings.
+# Any canonical stable 2.x release using the same native wire contract.
+# Reject prereleases, V1, >= 3.x, or malformed strings.
 NAMED_NATIVE_RELEASES = frozenset(("2.3.2", "2.4.1"))
 _CANONICAL_STUDIO_V2 = re.compile(r"2\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
-_STUDIO_MIN_VERSION = (2, 4, 1)
+_STUDIO_MIN_VERSION = (2, 0, 0)
 
 
 class NamedNativeWireError(ValueError):

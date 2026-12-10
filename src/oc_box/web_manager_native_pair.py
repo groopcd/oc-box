@@ -1244,11 +1244,15 @@ class OriginalPairTransport:
                 raw, site, html=False, asset=path, selected=attempt.profile, version=ver
             )
             return checked_output(raw)
+
+        def read_fetch(path, *, max_body=native._MAX_BODY, accept=None):
+            return fetch(path, max_body=max_body, accept=accept, inspect=False)
+
         if startup_read:
             path = attempt.path
             if path != b"/api/info":
-                _identity(fetch("/api/info"), scope)
-            raw = fetch(
+                _identity(read_fetch("/api/info"), scope)
+            raw = read_fetch(
                 path.decode("ascii"), max_body=ingress.STOCK_STARTUP_READS[path]
             )
             _checked_stock_reply(raw, site, html=False, startup_path=path)
@@ -1258,17 +1262,17 @@ class OriginalPairTransport:
             profile, path = attempt.profile, attempt.path
             rule = profile.reads[path]
             check_root = rule.kind in {"active", "children", "messages", "inbox"}
-            _identity(fetch("/api/info"), scope)
+            _identity(read_fetch("/api/info"), scope)
             if check_root:
-                _checked_selected(fetch, site, profile, attempt.project)
-            raw = fetch(path.decode("ascii"), max_body=rule.max_body)
+                _checked_selected(read_fetch, site, profile, attempt.project)
+            raw = read_fetch(path.decode("ascii"), max_body=rule.max_body)
             _checked_stock_reply(raw, site, html=False, session_limit=rule.max_body)
             if rule.kind == "project":
                 _checked_startup_metadata(raw, scope, path)
             else:
                 session_view.check_read(raw, profile, path, attempt.project)
             if check_root:
-                _checked_selected(fetch, site, profile, attempt.project)
+                _checked_selected(read_fetch, site, profile, attempt.project)
             return checked_output(raw)
         raw = fetch("/api/info")
         _identity(raw, scope)
@@ -2341,6 +2345,7 @@ class OriginalPairTransport:
                 dispatched=dispatched,
                 admit_effect=dispatched is not None
                 and self._resident_lease is not None,
+                inspect=dispatched is not None,
             )
 
         def get(path, limit=native._MAX_BODY):
