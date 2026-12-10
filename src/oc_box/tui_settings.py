@@ -1,4 +1,4 @@
-"""Dashboard preferences and separately committed host logging settings."""
+"""Dashboard preferences and explicit workspace and host settings."""
 
 from types import MappingProxyType
 
@@ -12,11 +12,13 @@ if __package__:
     from . import log_config
     from .activity_log import _root as _activity_state_root
     from .tui_clipboard import ClipboardInput
+    from .tui_limits import SAVED_FIELDS
     from .tui_logs import JOURNAL_SOURCE
 else:
     import log_config
     from activity_log import _root as _activity_state_root
     from tui_clipboard import ClipboardInput
+    from tui_limits import SAVED_FIELDS
     from tui_logs import JOURNAL_SOURCE
 
 REFRESH_INTERVALS = tuple(range(1, 61))
@@ -65,7 +67,7 @@ class RoundedSwitch(Switch):
 
 
 class SettingsPanel(Vertical):
-    """Independent session and host drafts; only the host Save writes to disk."""
+    """Keep dashboard preferences separate from explicit save actions."""
 
     BINDINGS = [("escape", "revert", "Revert edits")]
     DEFAULT_CSS = """
@@ -82,6 +84,7 @@ class SettingsPanel(Vertical):
     SettingsPanel .settings-row SelectCurrent > #label {
       height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     SettingsPanel #pref-interval-error { height: auto; color: $error; }
+    SettingsPanel #review-saved-limits { width: auto; min-width: 16; }
     SettingsPanel #preferences-actions, SettingsPanel #host-logging-actions { height: 3; }
     SettingsPanel #preferences-actions Button, SettingsPanel #host-logging-actions Button {
       width: auto; min-width: 8; padding: 0; margin-right: 1;
@@ -104,6 +107,11 @@ class SettingsPanel(Vertical):
             super().__init__()
             self.panel = panel
 
+    class ReviewLimitsRequested(Message):
+        def __init__(self, panel, selection, values):
+            super().__init__()
+            self.panel, self.selection, self.values = panel, selection, values
+
     def __init__(
         self, values, themes, *, read_only=False, demo=False, resources="", **kwargs
     ):
@@ -111,6 +119,7 @@ class SettingsPanel(Vertical):
         self.values, self.themes = dict(values), tuple(themes)
         self.read_only, self.demo, self.resources = read_only, demo, resources
         self._host_logging = None
+        self._limit_selection = None
 
     def _host_logging_view(self):
         if self.demo:
@@ -209,10 +218,53 @@ class SettingsPanel(Vertical):
                 )
             yield Static(welcome, id="host-logging-result", markup=False)
 
+    def _compose_workspace_limits(self):
+        with Vertical(classes="settings-topic", id="workspace-limit-settings"):
+            yield Label("Workspace limits", classes="settings-topic-title")
+            yield Static(
+                self.resources or "No workspace selected.",
+                id="settings-info",
+                markup=False,
+            )
+            yield Static(
+                "Leave unchanged limits blank. Confirming a review applies and saves the "
+                "entered limits to the stopped container.",
+                markup=False,
+            )
+            for name, label, example in SAVED_FIELDS:
+                with Horizontal(classes="settings-row"):
+                    yield Label(label)
+                    yield ClipboardInput(
+                        placeholder=example,
+                        id=f"saved-limit-{name}",
+                        max_length=40,
+                        disabled=True,
+                    )
+            yield Static("", id="workspace-limits-availability", markup=False)
+            yield Button(
+                "Review limits",
+                id="review-saved-limits",
+                variant="primary",
+                disabled=True,
+            )
+            yield Static("", id="workspace-limits-result", markup=False)
+
+    def show_workspace_limits(self, selection, blocked):
+        if self._limit_selection != selection:
+            self._limit_selection = selection
+            self.clear_workspace_limits()
+        for name, _, _ in SAVED_FIELDS:
+            self.query_one(f"#saved-limit-{name}", Input).disabled = blocked is not None
+        self.query_one("#review-saved-limits", Button).disabled = blocked is not None
+
+    def clear_workspace_limits(self):
+        for name, _, _ in SAVED_FIELDS:
+            self.query_one(f"#saved-limit-{name}", Input).value = ""
+
     def compose(self):
         with Vertical():
             yield Static(
-                "Dashboard settings · session only · Reset fills defaults; Apply activates them",
+                "Dashboard settings · Reset fills defaults; Apply changes this session",
                 id="preferences-title",
                 markup=False,
             )
@@ -238,6 +290,7 @@ class SettingsPanel(Vertical):
                         "Slow queries never overlap or queue; storage scans remain manual.",
                         markup=False,
                     )
+                yield from self._compose_workspace_limits()
                 with Vertical(classes="settings-topic"):
                     yield Label("Display", classes="settings-topic-title")
                     with Horizontal(classes="settings-row"):
@@ -310,19 +363,6 @@ class SettingsPanel(Vertical):
                         markup=False,
                     )
                 yield from self._compose_host_logging()
-                with Vertical(classes="settings-topic"):
-                    yield Label(
-                        "Resources · information only", classes="settings-topic-title"
-                    )
-                    yield Static(
-                        self.resources or "No workspace selected.",
-                        id="settings-info",
-                        markup=False,
-                    )
-                    yield Static(
-                        "CPU/RAM/storage editing is deferred. These preferences never reset a container or apply resource limits.",
-                        markup=False,
-                    )
                 with Vertical(classes="settings-topic"):
                     yield Label("Safety and terminals", classes="settings-topic-title")
                     yield Static(
@@ -449,7 +489,25 @@ class SettingsPanel(Vertical):
         self.query_one("#pref-log-query", Input).value = DEFAULT_SETTINGS["log_query"]
 
     def on_button_pressed(self, event):
-        if event.button.id in ("host-logging-save", "host-logging-default"):
+        if event.button.id == "review-saved-limits":
+            event.stop()
+            if (
+                self._limit_selection is None
+                or event.button.disabled
+                or event.button is not self.query_one("#review-saved-limits", Button)
+            ):
+                return
+            self.post_message(
+                self.ReviewLimitsRequested(
+                    self,
+                    self._limit_selection,
+                    {
+                        name: self.query_one(f"#saved-limit-{name}", Input).value
+                        for name, _, _ in SAVED_FIELDS
+                    },
+                )
+            )
+        elif event.button.id in ("host-logging-save", "host-logging-default"):
             event.stop()
             if (
                 not self._can_edit_host_logging

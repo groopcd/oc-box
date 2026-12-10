@@ -136,6 +136,64 @@ class ReleaseChannelTests(unittest.TestCase):
         ):
             check_release.require_listed(identity)
 
+    def test_publishing_accepts_paginated_releases_json_with_same_selection_bounds(
+        self,
+    ):
+        identity = {
+            "release_channel": "devel",
+            "tag": "v1.9.761.dev0",
+            "distribution_version": "1.9.761.dev0",
+        }
+        matching = {
+            "tag_name": "v1.9.761.dev0",
+            "draft": False,
+            "prerelease": True,
+        }
+        older = {
+            "tag_name": "v1.9.725.dev0",
+            "draft": False,
+            "prerelease": True,
+        }
+        newer = {
+            "tag_name": "v1.9.800.dev0",
+            "draft": False,
+            "prerelease": True,
+        }
+        stable = {
+            "tag_name": "v1.8.948",
+            "draft": False,
+            "prerelease": False,
+        }
+        # Authenticated paginated pages bypass anonymous available_releases().
+        with patch.object(
+            update_channels,
+            "available_releases",
+            side_effect=AssertionError("unexpected anonymous network call"),
+        ):
+            check_release.require_listed(identity, releases=[[older, matching, stable]])
+            # Exact multiple of 100 on page 1 (< 10 pages) still succeeds.
+            full_page = [matching] + [
+                {"tag_name": f"v1.9.{i}.dev0", "draft": False, "prerelease": True}
+                for i in range(1, 100)
+            ]
+            check_release.require_listed(identity, releases=[full_page])
+            # Superseded, draft, wrong-prerelease, empty, or >10-page inventories still refuse.
+            for bad in (
+                [],
+                "not-a-list",
+                [[matching, newer]],
+                [[{**matching, "draft": True}]],
+                [[{**matching, "prerelease": False}]],
+                [[{"tag_name": "other", "draft": False, "prerelease": True}] * 100]
+                * 10,
+                [[matching]] + [[]] * 10,
+            ):
+                with (
+                    self.subTest(bad=type(bad).__name__),
+                    self.assertRaisesRegex(ValueError, "PyPI publication is withheld"),
+                ):
+                    check_release.require_listed(identity, releases=bad)
+
     def test_build_only_allows_feature_branch_without_release_or_lineage(self):
         self.git("checkout", "-b", "feature/package-work")
         self.set_channel("devel")
@@ -175,15 +233,23 @@ class ReleaseChannelTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/master", "HEAD")
         tag, release = self.release()
         self.assertEqual(tag, "v1.8.1")
-        stable = check_release.validate(self.root, publish=True, tag=tag, release=release)
-        self.assertEqual((stable["commit_count"], stable["release_channel"]), (30, "stable"))
+        stable = check_release.validate(
+            self.root, publish=True, tag=tag, release=release
+        )
+        self.assertEqual(
+            (stable["commit_count"], stable["release_channel"]), (30, "stable")
+        )
         self.git("checkout", "-b", "devel")
         self.set_channel("devel", series="1.9")
         self.git("update-ref", "refs/remotes/origin/devel", "HEAD")
         tag, release = self.release(channel="devel")
         self.assertEqual(tag, "v1.9.2.dev0")
-        devel = check_release.validate(self.root, publish=True, tag=tag, release=release)
-        self.assertEqual((devel["commit_count"], devel["release_channel"]), (31, "devel"))
+        devel = check_release.validate(
+            self.root, publish=True, tag=tag, release=release
+        )
+        self.assertEqual(
+            (devel["commit_count"], devel["release_channel"]), (31, "devel")
+        )
 
     def test_publishing_existing_release_is_not_implied_by_a_publish_flag(self):
         for release in (None, {}, [], {"draft": False}):

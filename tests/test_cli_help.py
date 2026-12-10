@@ -196,6 +196,8 @@ class CliHelpTests(unittest.TestCase):
             show="--help --status --version --about",
             hide=(
                 "--new --resume --import-session --cpus --device --no-vault "
+                "--live-history-sync --no-live-history-sync "
+                "--live-history-sync-sidebar --no-live-history-sync-sidebar "
                 "--all --delete-sessions --yes --maintenance --log-dir --journald "
                 "--capture-preparation"
             ),
@@ -205,12 +207,16 @@ class CliHelpTests(unittest.TestCase):
         selector_logging = f"{_SELECTORS} {_LAUNCH_LOGGING}"
         host_file_open = "--host-file-open --no-host-file-open"
         image_preview = "--image-preview --no-image-preview"
+        live_sync = (
+            "--live-history-sync --no-live-history-sync "
+            "--live-history-sync-sidebar --no-live-history-sync-sidebar"
+        )
         scope = {
             "start": (
                 (
                     f"{selector_logging} --new --resume --import-session --model "
                     "--distro --cpus --memory --pids-limit --device --podman-arg "
-                    f"--host-drop --no-vault {host_file_open} {image_preview}"
+                    f"--host-drop --no-vault {host_file_open} {image_preview} {live_sync}"
                 ),
                 "--all --delete-sessions --maintenance --credential-mode --check --status --version",
             ),
@@ -218,7 +224,7 @@ class CliHelpTests(unittest.TestCase):
                 (
                     f"{selector_logging} --new --resume --model --distro --cpus "
                     "--memory --pids-limit --device --podman-arg --clear-devices "
-                    f"--clear-podman-args --no-vault {host_file_open} {image_preview}"
+                    f"--clear-podman-args --no-vault {host_file_open} {image_preview} {live_sync}"
                 ),
                 "--import-session --all --delete-sessions --maintenance",
             ),
@@ -261,7 +267,7 @@ class CliHelpTests(unittest.TestCase):
             with self.subTest(command=command):
                 output = self.help(command, "--help", command=command)
                 show, hide = scope.get(command, ("", ""))
-                conversion = "--convert-legacy-container --rebuild-legacy-container"
+                conversion = "--runtime-slots --convert-legacy-container --rebuild-legacy-container"
                 if command == "start":
                     show = f"{show} {conversion}"
                 else:
@@ -279,10 +285,19 @@ class CliHelpTests(unittest.TestCase):
                 else:
                     hide = f"{hide} --capture-preparation"
                 if command == "preferences":
-                    show = f"{show} --host-file-open --image-preview"
-                    hide = f"{hide} --no-host-file-open --no-image-preview"
-                elif command not in ("start", "reset"):
+                    show = (
+                        f"{show} --host-file-open --image-preview "
+                        "--live-history-sync --live-history-sync-sidebar"
+                    )
+                    hide = (
+                        f"{hide} --no-host-file-open --no-image-preview "
+                        "--no-live-history-sync --no-live-history-sync-sidebar"
+                    )
+                elif command == "web":
+                    show = f"{show} {live_sync}"
                     hide = f"{hide} {host_file_open} {image_preview}"
+                elif command not in ("start", "reset"):
+                    hide = f"{hide} {host_file_open} {image_preview} {live_sync}"
                 self.assert_options(output, show=f"--help {show}", hide=hide)
 
     def test_start_help_groups_workspace_session_and_logging_options(self):
@@ -316,7 +331,9 @@ class CliHelpTests(unittest.TestCase):
             web,
             show=(
                 f"{_SELECTORS} {_LAUNCH_LOGGING} --capture-preparation "
-                "--port --no-open --session --no-vault"
+                "--port --no-open --session --no-vault "
+                "--live-history-sync --no-live-history-sync "
+                "--live-history-sync-sidebar --no-live-history-sync-sidebar"
             ),
             hide="--path --level --limit -f --follow --json --new",
         )

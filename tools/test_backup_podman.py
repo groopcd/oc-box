@@ -30,9 +30,9 @@ def run(root, image):
         box.check_backend(env=crypto.environment())
         crypto.tools()
         identity = root / "identity.txt"
-        identity.write_bytes(crypto.small(["age-keygen"]))
+        private, recipient = crypto.generate_identity()
+        identity.write_bytes(private)
         identity.chmod(0o600)
-        recipient = crypto.small(["age-keygen", "-y", str(identity)]).decode().strip()
         source = root / "source"
         source.mkdir()
         path, data = box.create_workspace(source, "alpine")

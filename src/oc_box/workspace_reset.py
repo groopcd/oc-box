@@ -30,7 +30,13 @@ _AUTO_OPTIONS = {
 }
 _PREFERENCE_NAMES = ("host_drop", "host_clipboard", "host_clipboard_symlinks")
 _NATIVE_SWITCHES = ("new", "resume", "no_vault")
-_NATIVE_VALUES = ("model", "host_file_open", "image_preview")
+_NATIVE_VALUES = (
+    "model",
+    "host_file_open",
+    "image_preview",
+    "live_history_sync",
+    "live_history_sync_sidebar",
+)
 _CREATION_OPTIONS = (
     "distro",
     "device",
@@ -428,7 +434,8 @@ def _apply_fixed(box, path, data, request, intent, reviewed, owned):
             "Stopped resource limits could not be verified. " + PENDING_MESSAGE
         )
     if reviewed is not None and (
-        not reviewed.dispatch.started or owned.published is None
+        not (reviewed.dispatch.started or reviewed.dispatch.verified_noop)
+        or owned.published is None
     ):
         raise PendingUpdateError()
 
@@ -443,7 +450,15 @@ def _apply_fixed(box, path, data, request, intent, reviewed, owned):
             reviewed.verify_stop()
         if updates:
             updated = {**data, **_saved_values(updates)}
-            box.atomic_json(path, updated, durable=True)
+            if reviewed is None:
+                box.atomic_json(path, updated, durable=True)
+            else:
+                box.atomic_json(
+                    path,
+                    updated,
+                    durable=True,
+                    publish_gate=lambda: reviewed.publication_gate(box),
+                )
             if box.read_json(path) != updated:
                 raise box.BoxError("The registry readback did not match.")
         if prepared or intent is not None:

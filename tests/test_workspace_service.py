@@ -415,7 +415,10 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.2.8", {"shell"}),
             ("2.4.0", {"shell", "subagent"}),
             ("2.4.2", {"shell", "subagent"}),
-            ("2.5.0", {"shell"}),
+            ("2.5.0", {"shell", "subagent"}),
+            ("2.5.1", {"shell", "subagent"}),
+            ("2.6.0", {"shell"}),
+            ("2.5.0-rc1", {"shell"}),
             ("2.3.01", {"shell"}),
             ("2.3.٢", {"shell"}),
             ("2.3.0+unknown", {"shell"}),
@@ -918,10 +921,14 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.1", True, None),
             ("2.4.0", True, None),
             ("2.4.2", True, None),
-            ("2.5.0", False, None),
+            ("2.5.0", True, None),
+            ("2.6.0", False, None),
             ("2.4.1", False, "video"),
+            ("2.5.0", False, "video"),
             ("2.4.1", False, "codemode"),
+            ("2.5.0", False, "codemode"),
             ("2.4.1", False, "image"),
+            ("2.5.0", False, "image"),
         ):
             with self.subTest(release=release, replacement=replacement):
                 self.now = 100.0
@@ -961,7 +968,8 @@ class HistoryWaitTests(unittest.TestCase):
             ("2.4.0", [self.busy, jobs] * 2, True),
             ("2.4.1", [self.busy, jobs] * 2, True),
             ("2.4.2", [self.busy, jobs] * 2, True),
-            ("2.5.0", [self.busy, jobs] * 2, False),
+            ("2.5.0", [self.busy, jobs] * 2, True),
+            ("2.6.0", [self.busy, jobs] * 2, False),
             ("2.3.2", [self.idle, jobs, self.busy, jobs], False),
             ("2.3.2", [self.busy, jobs, self.idle, jobs], False),
             (
@@ -1712,6 +1720,94 @@ class WorkspaceServiceTests(unittest.TestCase):
         self.assertEqual(owner._client_exit_code, 0)
         readiness.assert_called_once_with(box, self.data, owner.connection)
 
+    def test_checked_export_wire_is_scoped_to_normal_owning_tui_quit(self):
+        for command, code, matching_owner, sync_failure in (
+            ("start", 0, True, False),
+            ("start", 0, True, True),
+            ("start", 7, True, False),
+            ("start", 0, False, False),
+            ("web", 0, True, False),
+        ):
+            with self.subTest(
+                command=command,
+                code=code,
+                matching_owner=matching_owner,
+                sync_failure=sync_failure,
+            ):
+                owner = service.Owner(box, self.path, self.data)
+                owner.connection = self.connection
+                owner.child = Mock()
+                owner.child.poll.return_value = None
+                args = box.parser().parse_args(["start", "--resume"])
+                args.command = command
+                expect_wire = command == "start" and code == 0 and matching_owner
+
+                def synchronize(path, data):
+                    self.assertEqual(path, self.path)
+                    self.assertTrue(owner.closing)
+                    self.assertEqual(owner.clients, 0)
+                    inventory = box.run_v2_history(data, "sessions")
+                    self.assertFalse(getattr(inventory, "quiet_export_envelope", False))
+                    self.assertNotIn(
+                        "checked_export_wire", json.loads(run.call_args.kwargs["input"])
+                    )
+                    exported = box.run_v2_history(data, "export", session="ses_shared")
+                    payload = json.loads(run.call_args.kwargs["input"])
+                    self.assertEqual(
+                        payload.get("checked_export_wire", False), expect_wire
+                    )
+                    self.assertEqual(
+                        getattr(exported, "quiet_export_envelope", False), expect_wire
+                    )
+                    if sync_failure:
+                        raise box.BoxError("Synthetic archive refusal.")
+
+                connection = (
+                    owner.connection if matching_owner else dict(owner.connection)
+                )
+                token = service.CONNECTION.set(connection)
+                try:
+                    with (
+                        patch.object(
+                            box, "refresh_sessions", return_value={"last": "ses_shared"}
+                        ),
+                        patch.object(
+                            service, "client_command", return_value=["synthetic-tui"]
+                        ),
+                        patch.object(box, "run_native_tui", return_value=code),
+                        patch.object(service, "web_session", return_value=code),
+                        patch.object(service, "wait_history"),
+                        patch.object(
+                            box, "exec_command", return_value=["synthetic-helper"]
+                        ),
+                        patch.object(box, "sync_sessions", side_effect=synchronize),
+                        patch.object(
+                            box,
+                            "run",
+                            side_effect=lambda *_args, **_kwargs: (
+                                subprocess.CompletedProcess([], 0, "", "")
+                            ),
+                        ) as run,
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        self.assertEqual(
+                            box.launch_client(
+                                self.path, self.data, args, "2.2.6", None, owner
+                            ),
+                            1 if sync_failure else code,
+                        )
+                        later = box.run_v2_history(
+                            self.data, "export", session="ses_shared"
+                        )
+                        self.assertFalse(getattr(later, "quiet_export_envelope", False))
+                        self.assertNotIn(
+                            "checked_export_wire",
+                            json.loads(run.call_args.kwargs["input"]),
+                        )
+                finally:
+                    service.CONNECTION.reset(token)
+
     def test_readiness_failure_keeps_sync_pending_without_export_or_success_message(
         self,
     ):
@@ -1820,11 +1916,15 @@ class WorkspaceServiceTests(unittest.TestCase):
         source_read = box.BoxError("fixed-source-read-error")
         source_read.history_retryable = True
         source_read.history_source_read_failed = True
+        audited_disconnect = box.BoxError("fixed-audited-disconnect")
+        audited_disconnect.history_audited_disconnect = True
+        audited_disconnect.history_source_read_failed = True
         destination_timeout = box.BoxError("fixed-destination-timeout")
         destination_timeout.__cause__ = subprocess.TimeoutExpired("synthetic", 1)
         cases = [
             (retryable, True),
             (source_read, True),
+            (audited_disconnect, True),
             (destination_timeout, True),
             (box.BoxError("unclassified-error"), False),
             (box.HistoryPending("fixed-pending-error"), True),
@@ -1842,7 +1942,17 @@ class WorkspaceServiceTests(unittest.TestCase):
             error.history_retryable = True
             setattr(error, attribute, True)
             cases.append((error, False))
-        for release in ("2.2.7", "2.3.2", "2.4.0", "2.4.1", "2.4.2", "2.5.0"):
+        for release in (
+            "2.2.7",
+            "2.3.2",
+            "2.4.0",
+            "2.4.1",
+            "2.4.2",
+            "2.4.3",
+            "2.5.0",
+            "2.5.1",
+            "2.6.0",
+        ):
             for available in (False, True):
                 for stage in ("wait", "sync"):
                     for error, eligible in cases:
@@ -1890,12 +2000,22 @@ class WorkspaceServiceTests(unittest.TestCase):
                             deferred = available and (
                                 (eligible and release == "2.3.2")
                                 or (
-                                    release in ("2.4.0", "2.4.1", "2.4.2")
-                                    and stage == "sync"
-                                    and (
-                                        error is source_read
-                                        or isinstance(error, box.HistoryPending)
+                                    release
+                                    in (
+                                        "2.4.0",
+                                        "2.4.1",
+                                        "2.4.2",
+                                        "2.4.3",
+                                        "2.5.0",
+                                        "2.5.1",
                                     )
+                                    and stage == "sync"
+                                    and isinstance(error, box.HistoryPending)
+                                )
+                                or (
+                                    release in ("2.4.3", "2.5.0")
+                                    and stage == "sync"
+                                    and error is audited_disconnect
                                 )
                             )
                             self.assertEqual(

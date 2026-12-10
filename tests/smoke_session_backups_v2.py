@@ -143,10 +143,7 @@ def run(binary):
                 version.returncode == 0
                 and opencode_compat.version(version.stdout.decode("utf-8")) == "2.2.6"
             )
-            private = crypto.small(["age-keygen"])
-            recipient = (
-                crypto.small(["age-keygen", "-y"], data=private).decode().strip()
-            )
+            private, recipient = crypto.generate_identity()
             identity = root / "synthetic-age-identity"
             identity.write_bytes(private)
             identity.chmod(0o600)

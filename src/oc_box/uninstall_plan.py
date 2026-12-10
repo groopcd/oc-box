@@ -61,6 +61,10 @@ def _workspace_items(workspace):
             result.append(
                 uninstall_review.ReviewItem("home-volume", targets.home_volume.name)
             )
+        if targets.slot_volume is not None:
+            result.append(
+                uninstall_review.ReviewItem("slot-volume", targets.slot_volume.name)
+            )
     return result
 
 

@@ -46,6 +46,7 @@ if __package__:
         plugin_compat,
         private_memory,
         runtime_safeguard,
+        runtime_slot,
         startup_output,
         sync_config,
         vault,
@@ -69,6 +70,7 @@ else:
     import plugin_compat
     import private_memory
     import runtime_safeguard
+    import runtime_slot
     import startup_output
     import sync_config
     import vault
@@ -154,6 +156,8 @@ class HistoryWaitTimeout(BoxError):
 
 _TTY_PROGRESS = ContextVar("oc_box_tty_progress", default=())
 _QUIET_SYNC_BINDING = ContextVar("oc_box_quiet_sync_binding", default=None)
+_QUIT_EXPORT_CONNECTION = ContextVar("oc_box_quit_export_connection", default=None)
+_LIVE_EXPORT_WORKER = ContextVar("oc_box_live_export_worker", default=None)
 _GUARDED_PURGE_HISTORY = ContextVar("oc_box_guarded_purge_history", default=None)
 _RESET_CONTAINER = ContextVar("oc_box_reset_container", default=(None, None))
 _RESET_CONTAINER_MISSING = (
@@ -169,18 +173,14 @@ class _QuietSyncBinding:
         "container",
         "mounts",
         "engine_env",
-        "engine",
-        "overlap",
         "start_requested",
         "start_verified",
     )
 
-    def __init__(self, container, mounts, engine_env, *, engine=None, overlap=None):
+    def __init__(self, container, mounts, engine_env):
         self.container = container
         self.mounts = mounts
         self.engine_env = engine_env
-        self.engine = engine
-        self.overlap = overlap
         self.start_requested = False
         self.start_verified = False
 
@@ -642,6 +642,131 @@ def effective_image_preview(args):
     return getattr(args, "_image_preview_enabled", False) is True
 
 
+def effective_live_history_sync(args):
+    """Return whether an owning V2 launch should run paced background history sync."""
+    resolved = getattr(args, "_live_history_sync_enabled", None)
+    if resolved is not None:
+        return resolved is True
+    requested = getattr(args, "live_history_sync", None)
+    if requested is not None:
+        return requested is True
+    return True
+
+
+def effective_live_history_sync_sidebar(args):
+    """Return whether an owning V2 TUI should show live history sync status in the sidebar."""
+    if not effective_live_history_sync(args):
+        return False
+    resolved = getattr(args, "_live_history_sync_sidebar_enabled", None)
+    if resolved is not None:
+        return resolved is True
+    requested = getattr(args, "live_history_sync_sidebar", None)
+    if requested is not None:
+        return requested is True
+    return True
+
+
+def _persist_live_history_sync(
+    path, data, *, live_history_sync=None, live_history_sync_sidebar=None
+):
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    try:
+        workspace_preferences.set_preferences(
+            path,
+            data["id"],
+            live_history_sync=live_history_sync,
+            live_history_sync_sidebar=live_history_sync_sidebar,
+        )
+    except workspace_preferences.PreferenceError as error:
+        raise BoxError(str(error)) from None
+    if live_history_sync is not None:
+        startup_output.line(
+            "oc-box: Saved workspace live history sync: "
+            + ("enabled." if live_history_sync else "disabled.")
+            + " Final Quit sync remains enabled.",
+            flush=True,
+        )
+    if live_history_sync_sidebar is not None:
+        startup_output.line(
+            "oc-box: Saved workspace live history sync sidebar: "
+            + ("enabled." if live_history_sync_sidebar else "disabled."),
+            flush=True,
+        )
+
+
+def configure_live_history_sync(path, data, args, version, *, saved=None, persist=True):
+    """Resolve host-only live background history sync and sidebar policy for an owning V2 launch."""
+    if getattr(args, "_live_history_sync_resolved", False):
+        return
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    requested = getattr(args, "live_history_sync", None)
+    sidebar = getattr(args, "live_history_sync_sidebar", None)
+    if requested is not None and type(requested) is not bool:
+        raise BoxError("Invalid live history sync preference.")
+    if sidebar is not None and type(sidebar) is not bool:
+        raise BoxError("Invalid live history sync sidebar preference.")
+    if requested is not None or sidebar is not None:
+        if version is None:
+            version = (
+                getattr(args, "_opencode_release", None) or detect_opencode_release()
+            )
+            args._opencode_release = version
+        if opencode_compat.major(version) != 2:
+            if requested is not None:
+                raise BoxError(
+                    "--live-history-sync/--no-live-history-sync require native OpenCode 2.x."
+                )
+            raise BoxError(
+                "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
+            )
+    elif version is not None and opencode_compat.major(version) != 2:
+        args._live_history_sync_enabled = False
+        args._live_history_sync_sidebar_enabled = False
+        args._live_history_sync_resolved = True
+        return
+    try:
+        if saved is None:
+            saved = workspace_ui_preferences(path, data)
+        wanted = (
+            saved.get(
+                "live_history_sync",
+                workspace_preferences.DEFAULT_LIVE_HISTORY_SYNC,
+            )
+            if requested is None
+            else requested
+        )
+        if sidebar is not None and not wanted:
+            raise BoxError(
+                "Live history sync sidebar options require --live-history-sync or a saved enabled preference."
+            )
+        wanted_sidebar = (
+            saved.get(
+                "live_history_sync_sidebar",
+                workspace_preferences.DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR,
+            )
+            if sidebar is None
+            else sidebar
+        )
+        if persist and (requested is not None or sidebar is not None):
+            _persist_live_history_sync(
+                path,
+                data,
+                live_history_sync=requested,
+                live_history_sync_sidebar=sidebar,
+            )
+    except workspace_preferences.PreferenceError as error:
+        raise BoxError(str(error)) from None
+    args._live_history_sync_enabled = wanted
+    args._live_history_sync_sidebar_enabled = wanted_sidebar
+    args._live_history_sync_resolved = True
+
+
 def validate_host_file_open(args, version=None, data=None):
     if getattr(args, "host_file_open", None) is not True:
         return
@@ -937,7 +1062,7 @@ def _atomic_json_file(
         tmp.unlink(missing_ok=True)
 
 
-def atomic_json(path, value, *, durable=False, checksum=False):
+def atomic_json(path, value, *, durable=False, checksum=False, publish_gate=None):
     """Write the usual JSON bytes, optionally hashing and syncing the write."""
     path = Path(path)
     if (
@@ -946,7 +1071,9 @@ def atomic_json(path, value, *, durable=False, checksum=False):
     ):
         durable = True
     digest = hashlib.sha256() if checksum else None
-    with _atomic_json_file(path, binary=checksum, durable=durable) as stream:
+    with _atomic_json_file(
+        path, binary=checksum, durable=durable, publish_gate=publish_gate
+    ) as stream:
         if digest is None:
             json.dump(value, stream, indent=2)
             stream.write("\n")
@@ -1086,6 +1213,7 @@ def run(
     private=False,
     preparation=None,
     detail_step=None,
+    action_deadline=None,
     **kwargs,
 ):
     remaining = history_recovery.remaining()
@@ -1115,10 +1243,10 @@ def run(
             else subprocess.run
         )
         guarded = runtime_safeguard.current()
-        if _bound_overlap() is not None and _history_overlap_engine_conflict():
-            raise BoxError(
-                "The bound history source cannot share another runtime engine."
-            )
+        if action_deadline is not None:
+            if history_recovery.FENCE.get() is None or guarded is not None:
+                raise history_recovery.RecoveryError("invalid-command-scope")
+            kwargs["action_deadline"] = action_deadline
         if (
             _GUARDED_PURGE_HISTORY.get() is not None
             and command
@@ -1162,30 +1290,6 @@ def run(
                 return history_recovery.run_admitted(
                     command, lambda: guarded.spawn(sys.modules[__name__]), **options
                 )
-
-        if command[:1] == ["podman"] and _QUIET_SYNC_BINDING.get() is not None:
-            native_invoke = invoke
-
-            def invoke(command, **options):
-                pins = bound_history_engine_options(command)
-                if pins and ("executable" in options or options.get("cwd") is not None):
-                    raise BoxError(
-                        "Conflicting engine selection for the bound history source."
-                    )
-                options = {**options, **pins}
-                if _bound_overlap() is not None:
-                    if (
-                        options.get("env")
-                        != _QUIET_SYNC_BINDING.get().engine.environment
-                    ):
-                        raise BoxError(
-                            "Invalid environment for the bound history source."
-                        )
-                    if command[1:2] == ["exec"]:
-                        return history_recovery.run_admitted(
-                            command, _bound_preparation_spawn, **options
-                        )
-                return native_invoke(command, **options)
 
         if capture:
             # Mainline OpenCode can truncate large exports when stdout is a
@@ -1268,66 +1372,15 @@ def run(
     return result
 
 
+_DEFAULT_RUN = run
+
+
 def podman(*args, **kwargs):
     if _QUIET_SYNC_BINDING.get() is not None:
         # All direct engine calls in the bound ordinary sync use the same local
         # discovery selectors as admission and the optional quiet helper.
         kwargs["env"] = maintenance_host_env()
     return run(["podman", *args], **kwargs)
-
-
-def bound_history_engine_options(argv):
-    """Keep normal argv[0]; execute through the original live engine pin."""
-    binding = _QUIET_SYNC_BINDING.get()
-    if binding is None or binding.engine is None:
-        return {}
-    if binding.overlap is not None and _history_overlap_engine_conflict():
-        raise BoxError("The bound history source cannot share another runtime engine.")
-    if not argv or argv[0] != "podman":
-        raise BoxError("Invalid engine command for the bound history source.")
-    if __package__:
-        from .history_overlap_order import OverlapRefusal
-    else:
-        from history_overlap_order import OverlapRefusal
-    try:
-        return {"executable": binding.engine.command_path(), "cwd": "/"}
-    except OverlapRefusal:
-        raise BoxError(
-            "The bound history source engine changed or is unavailable."
-        ) from None
-
-
-def _bound_overlap():
-    binding = _QUIET_SYNC_BINDING.get()
-    return binding.overlap if binding is not None else None
-
-
-def _history_overlap_engine_conflict():
-    return (
-        runtime_safeguard.current() is not None
-        or history_reader.current() is not None
-        or history_recovery.FENCE.get() is not None
-        or workspace_service._DEVICE_LEASE.get() is not None
-    )
-
-
-@contextlib.contextmanager
-def _bound_preparation_spawn():
-    ownership = _bound_overlap()
-    if ownership is None:
-        raise BoxError("Missing owning history pass.")
-    ownership.check()
-    end = time.monotonic() + 1
-    try:
-        with workspace_control.admission(ownership.path, timeout=1):
-            ownership.check()
-            ownership.original.require_running(end)
-            ownership.check()
-            if time.monotonic() >= end:
-                raise BoxError("The bound history source admission expired.")
-            yield
-    except workspace_control.ControlError:
-        raise BoxError("The bound history source admission is unavailable.") from None
 
 
 def check_backend(*, env=None, feature="maintenance", local_only=False):
@@ -1530,7 +1583,7 @@ def find_workspace(project=None, workspace_id=None, *, allow_identity_change=Fal
     return path, data
 
 
-def create_workspace(project, distro):
+def create_workspace(project, distro, *, extra=None):
     ident = uuid.uuid4().hex
     folder = state_root() / "workspaces" / ident
     folder.mkdir(parents=True, mode=0o700)
@@ -1549,6 +1602,9 @@ def create_workspace(project, distro):
         "memory": "8g",
         "pids": 2048,
     }
+    if extra:
+        updates = extra(ident) if callable(extra) else extra
+        data.update(updates)
     workspace_identity.record(data, *workspace_identity.snapshot(project))
     path = folder / "workspace.json"
     atomic_json(path, data)
@@ -1834,9 +1890,33 @@ def container_project(data):
     return data.get("container_project", data["project"])
 
 
-def create_container(path, data, *, environment=None):
+def create_container(path, data, *, environment=None, slot_volume=None):
+    effective_slot = slot_volume if slot_volume is not None else data.get("slot_volume")
+    if effective_slot is not None:
+        try:
+            expected_slot = runtime_slot.slot_volume_name(data.get("id"))
+        except runtime_slot.SlotError:
+            raise BoxError("Invalid workspace ID for runtime slot volume.") from None
+        if effective_slot != expected_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+        if data.get("distro") == "alpine":
+            raise BoxError("--runtime-slots does not support Alpine.")
+        if data.get("devices"):
+            raise BoxError(
+                "--runtime-slots cannot be used with custom device mappings."
+            )
+        if data.get("podman_args"):
+            raise BoxError(
+                "--runtime-slots cannot be used with custom Podman arguments."
+            )
+
     def create_podman(*args, **kwargs):
         return podman(
+            *(
+                ("--remote=false",)
+                if effective_slot is not None and environment is not None
+                else ()
+            ),
             *args,
             **kwargs,
             **({"env": environment} if environment is not None else {}),
@@ -1881,14 +1961,39 @@ def create_container(path, data, *, environment=None):
     )[0]
     if (volume_info.get("Labels") or {}).get(LABEL) != data["id"]:
         raise BoxError("Private home volume ownership mismatch.")
-    create_podman(*container_create_args(data, project), preparation="container-image")
+    if effective_slot is not None:
+        try:
+            created_slot = runtime_slot.create_slot_volume(
+                sys.modules[__name__], data, engine_env=environment
+            )
+        except runtime_slot.SlotError as exc:
+            raise BoxError(str(exc)) from None
+        if created_slot != effective_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+        data["slot_volume"] = effective_slot
+        create_podman(
+            *container_create_args(data, project, slot_volume=effective_slot),
+            preparation="container-image",
+        )
+    else:
+        create_podman(
+            *container_create_args(data, project), preparation="container-image"
+        )
     data["ready"] = False
     atomic_json(path, data)
 
 
-def container_create_args(data, project, *, conversion=None):
+def container_create_args(data, project, *, conversion=None, slot_volume=None):
     # Conversion uses only this argument builder: it must neither create a
     # home volume nor publish workspace state on the ordinary create path.
+    if slot_volume is not None:
+        try:
+            expected_slot = runtime_slot.slot_volume_name(data.get("id"))
+        except runtime_slot.SlotError:
+            raise BoxError("Invalid workspace ID for runtime slot volume.") from None
+        if slot_volume != expected_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+    protected = slot_volume is not None
     return (
         "create",
         "--name",
@@ -1908,6 +2013,11 @@ def container_create_args(data, project, *, conversion=None):
             )
             if conversion
             else ("--pull=missing",)
+        ),
+        *(
+            ("--security-opt=no-new-privileges", "--ulimit=core=0:0")
+            if protected
+            else ()
         ),
         "--init",
         "--user",
@@ -1934,6 +2044,14 @@ def container_create_args(data, project, *, conversion=None):
         f"{data['home_volume']}:{data['home']}:rw" + (",nocopy" if conversion else ""),
         "--volume",
         f"{project}:{container_project(data)}:rw,z,rprivate,nosuid,nodev",
+        *(
+            (
+                "--volume",
+                f"{slot_volume}:{runtime_slot.SLOT_ROOT}:ro,Z,nocopy,nosuid,nodev",
+            )
+            if slot_volume is not None
+            else ()
+        ),
         *(
             ("--image-volume=ignore", "--unsetenv-all", "--no-healthcheck")
             if conversion or data.get("restored_from")
@@ -1966,13 +2084,7 @@ def start_container(path, data):
         )
     check_resource_controllers(data)
     binding = _QUIET_SYNC_BINDING.get()
-    overlap = _bound_overlap()
-    if overlap is not None:
-        overlap.check()
-        if data.get("ready") is not True or data.get("container") != binding.container:
-            raise BoxError("Invalid execution target for the bound history source.")
-        info = overlap.original.require_before_start(time.monotonic() + 5)
-    elif binding is not None:
+    if binding is not None:
         info = _inspect_sync_container(data, binding.container)
         if (
             data["container"] != binding.container
@@ -2004,18 +2116,7 @@ def start_container(path, data):
         for m in mounts
     ):
         raise BoxError("Container workspace mount does not match the host registry.")
-    if overlap is not None:
-        try:
-            info = overlap.original.start(
-                path,
-                overlap.stop_token,
-                lifetime=overlap.lifetime,
-                deadline=time.monotonic() + 20,
-            )
-            binding.start_verified = True
-        finally:
-            binding.start_requested = overlap.original.start_requested
-    elif binding is not None:
+    if binding is not None:
         binding.start_requested = True
         podman("start", binding.container, capture=True, private=True, timeout=20)
         _verify_quiet_sync_source(data, binding)
@@ -2232,6 +2333,8 @@ def host_command(data, *arguments):
     guarded = runtime_safeguard.current()
     if guarded is not None and release != guarded.record.version:
         raise BoxError("Host OpenCode release does not match the guarded workspace.")
+    if getattr(history_reader.current(), "audited_host", None) is not None:
+        raise BoxError("Audited host history requires a bound native service.")
     return opencode_compat.command(
         release,
         guarded.host.command(sys.modules[__name__]) if guarded else "opencode",
@@ -2573,8 +2676,6 @@ def check_guarded_exec_environment(data, engine_env):
 
 
 def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
-    if _bound_overlap() is not None:
-        raise BoxError("Forwarded execution is unavailable in the bound history pass.")
     forwarded = container_env(data)
     live = workspace_service.live_connection()
     if live and live["workspace"] == data["id"]:
@@ -2639,7 +2740,15 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
             container_cli(data, command[1:]) if "--version" not in command else command
         )
     if guarded:
-        command = runtime_safeguard.bound_command(command, guarded.record.digest)
+        command = runtime_safeguard.bound_command(
+            command,
+            guarded.record.digest,
+            layout=getattr(
+                guarded.record,
+                "layout",
+                runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+            ),
+        )
         if guarded.launching:
             result.guarded_spawn = True
     if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2:
@@ -2656,6 +2765,9 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
         [guarded.record.container if guarded else data["container"], *command]
     )
     return result
+
+
+_DEFAULT_EXEC_COMMAND = exec_command
 
 
 def container_cli(data, arguments):
@@ -3094,6 +3206,19 @@ def ensure_opencode_version(data, version):
     if guarded:
         digest = runtime_safeguard.container_digest(sys.modules[__name__], data)
         install = digest != guarded.record.digest
+        if (
+            install
+            and getattr(
+                guarded.record,
+                "layout",
+                runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+            )
+            == runtime_safeguard.native_runtime_guard.SLOT_LAYOUT
+        ):
+            raise BoxError(
+                "The protected runtime slot did not match the admitted artifact; "
+                "in-container npm installation is forbidden for digest-slot workspaces."
+            )
         if install and not guarded.transition:
             raise BoxError(
                 "The installed OpenCode artifact changed in a guarded workspace; "
@@ -3163,10 +3288,6 @@ def prepare_runtime(
     activity_timeline=False,
     inline_timestamps=False,
 ):
-    if _bound_overlap() is not None:
-        raise BoxError(
-            "Ordinary native preparation is unavailable in the bound history pass."
-        )
     # Owning launches carry the preflight bytes past credential prompts/reset;
     # never reopen that CLI input after resource removal.
     if image_preview and opencode_compat.major(version) != 2:
@@ -3455,6 +3576,7 @@ def prepare_runtime(
 def run_v2_history(data, action, **settings):
     """Use the owning service when present; never elect a host shared service."""
     source_is_live = False
+    live_export_transport = False
 
     def failed(result, fallback):
         message = opencode_v2_io.fixed_message(result.stderr)
@@ -3463,7 +3585,26 @@ def run_v2_history(data, action, **settings):
             error.history_pending_reason = opencode_v2_io.pending_reason(result.stderr)
             raise error
         error = BoxError(message or fallback)
-        if message is not None and message != opencode_v2_io.NOT_READY:
+        if message == opencode_v2_io.HISTORY_TRANSPORT:
+            profile = history_reader.snapshot_profile(data.get("opencode_version"))
+            error.history_source_read_failed = (
+                live_export_transport
+                and type(result.returncode) is int
+                and result.returncode == 2
+                and (
+                    profile == "2.3"
+                    or (
+                        history_reader.audited_disconnect(data.get("opencode_version"))
+                        is not None
+                        and runtime_safeguard.current() is None
+                    )
+                )
+            )
+            error.history_audited_disconnect = (
+                error.history_source_read_failed
+                and profile in history_reader.SNAPSHOT_24_PLUS
+            )
+        elif message is not None and message != opencode_v2_io.NOT_READY:
             error.history_contract_refusal = True
         else:
             error.history_retryable = True
@@ -3494,6 +3635,62 @@ def run_v2_history(data, action, **settings):
     binding = _QUIET_SYNC_BINDING.get()
     quiet_source = workspace_service.quiet_history_source()
     quiet = binding is not None and quiet_source is not None
+    live_export_transport = (
+        source_is_live and not quiet and action in ("sessions", "export")
+    )
+    checked_wire = (
+        action == "export"
+        and source_is_live
+        and live is _QUIT_EXPORT_CONNECTION.get()
+        and binding is None
+        and quiet_source is None
+        and runtime_safeguard.current() is None
+        and history_recovery.FENCE.get() is None
+    )
+    worker = _LIVE_EXPORT_WORKER.get()
+    if worker is not None and action in ("sessions", "export"):
+        if quiet:
+            if (
+                not source_is_live
+                or runtime_safeguard.current() is not None
+                or history_recovery.FENCE.get() is not None
+                or not binding.start_verified
+                or data.get("container") != binding.container
+                or quiet_source.connection is not live
+                or workspace_service.LIFECYCLE_LOCK.get()
+                is not quiet_source._lifecycle_lock
+            ):
+                raise BoxError("Invalid execution target for the bound history source.")
+            if quiet_source.child is None or quiet_source._poll() is not None:
+                raise quiet_source.fail("lease-ended")
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        try:
+            result = worker.run(
+                action,
+                session=settings.get("session"),
+                wire=checked_wire or (quiet and action == "export"),
+                timeout=180,
+            )
+        except live_history_sync.LiveWorkerError as exc:
+            text = (
+                opencode_v2_io.HISTORY_TRANSPORT
+                if exc.category == "transport"
+                else "OpenCode 2.x history worker timed out."
+                if exc.category == "timeout"
+                else "OpenCode 2.x history worker failed."
+            )
+            error = BoxError(text)
+            if exc.category in ("timeout", "transport"):
+                error.history_source_read_failed = True
+            if exc.history_source_cleanup_failed:
+                error.history_source_cleanup_failed = True
+            raise error from None
+        if result.returncode:
+            failed(result, f"podman failed (exit {result.returncode})")
+        return result
     if quiet:
         if (
             not source_is_live
@@ -3522,7 +3719,12 @@ def run_v2_history(data, action, **settings):
         result = run(
             command,
             input=json.dumps(
-                {"directory": container_project(data), "endpoint": endpoint, **settings}
+                {
+                    "directory": container_project(data),
+                    "endpoint": endpoint,
+                    **settings,
+                    **({"checked_export_wire": True} if checked_wire else {}),
+                }
             ),
             capture=True,
             check=False,
@@ -3537,7 +3739,7 @@ def run_v2_history(data, action, **settings):
         # Only a whitelisted constant explanation is ever shown; native errors
         # and private output stay hidden behind the generic exit status.
         failed(result, f"podman failed (exit {result.returncode})")
-    if quiet and action == "export":
+    if checked_wire or (quiet and action == "export"):
         result.quiet_export_envelope = True
     return result
 
@@ -4034,15 +4236,80 @@ def archive_session(export, data, *, copy_payload=True):
     return result
 
 
+def _run_host_archive(path, data, *arguments, **options):
+    reader = history_reader.current()
+    host = getattr(reader, "audited_host", None)
+    env = private_host_env(path, data)
+    cwd = path.parent / "controller"
+    if host is None:
+        return run(
+            host_command(data, *arguments),
+            env=env,
+            cwd=cwd,
+            capture=True,
+            timeout=60,
+            **options,
+        )
+
+    if __package__:
+        from . import history_overlap_writer
+    else:
+        import history_overlap_writer
+
+    # Start a fresh direct server for every action, including readback. Native
+    # --standalone reopens process.execPath and would lose the pinned ELF.
+    deadline = time.monotonic() + min(60, reader.remaining())
+    try:
+        with history_overlap_writer.pinned_archive_service(
+            host,
+            env,
+            cwd,
+            gate=history_recovery.admit,
+            deadline=deadline,
+            version=data["opencode_version"],
+        ) as endpoint:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise history_recovery.RecoveryError("deadline")
+            result = run(
+                opencode_compat.command(
+                    data["opencode_version"],
+                    host.command(sys.modules[__name__]),
+                    arguments,
+                    server=endpoint["url"],
+                ),
+                env={**env, "OPENCODE_PASSWORD": endpoint["password"]},
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                capture=True,
+                timeout=timeout,
+                action_deadline=deadline,
+                **{**options, "private": True},
+            )
+            if result.returncode != 0:
+                raise BoxError("The pinned native host history operation failed.")
+            return result
+    except history_overlap_writer.WriterRefusal as error:
+        if (
+            error.category == "deadline"
+            and not error.history_destination_cleanup_failed
+        ):
+            raise history_recovery.RecoveryError("deadline") from None
+        raise
+
+
+_DEFAULT_RUN_HOST_ARCHIVE = _run_host_archive
+
+
 def guard_host_archive_children(path, data, ident):
     """Native delete is recursive, even across children not owned by oc-box."""
-    result = run(
-        host_command(data, "api", "get", "/api/session?parentID=" + ident + "&limit=1"),
-        env=private_host_env(path, data),
-        cwd=path.parent / "controller",
-        capture=True,
+    result = _run_host_archive(
+        path,
+        data,
+        "api",
+        "get",
+        "/api/session?parentID=" + ident + "&limit=1",
         private=True,
-        timeout=60,
     )
     response = json.loads(result.stdout)
     if (
@@ -4059,16 +4326,19 @@ def guard_host_archive_children(path, data, ident):
         )
 
 
+_DEFAULT_GUARD_HOST_ARCHIVE_CHILDREN = guard_host_archive_children
+
+
 def verify_host_archive(path, data, archived):
     """A successful native CLI import may be a conflict/no-op, not an update."""
     ident = archived["info"]["id"]
-    result = run(
-        host_command(data, "--pure", "export", ident),
-        env=private_host_env(path, data),
-        cwd=path.parent / "controller",
-        capture=True,
+    result = _run_host_archive(
+        path,
+        data,
+        "--pure",
+        "export",
+        ident,
         private=True,
-        timeout=60,
     )
     if _GUARDED_PURGE_HISTORY.get() is None:
         _verify_host_projection(path, archived, json.loads(result.stdout))
@@ -4085,6 +4355,218 @@ def verify_host_archive(path, data, archived):
     _verify_host_projection(
         path, archived, bridge._purge_decode_json(raw), guarded_purge=True
     )
+
+
+_DEFAULT_VERIFY_HOST_ARCHIVE = verify_host_archive
+
+
+def _direct_host_archive_eligible(data):
+    if (
+        history_reader.current() is not None
+        or history_recovery.FENCE.get() is not None
+        or runtime_safeguard.current() is not None
+        or _GUARDED_PURGE_HISTORY.get() is not None
+        or run is not _DEFAULT_RUN
+        or _run_host_archive is not _DEFAULT_RUN_HOST_ARCHIVE
+        or guard_host_archive_children is not _DEFAULT_GUARD_HOST_ARCHIVE_CHILDREN
+        or verify_host_archive is not _DEFAULT_VERIFY_HOST_ARCHIVE
+    ):
+        return False
+    if __package__:
+        from . import host_archive_service
+    else:
+        import host_archive_service
+    return host_archive_service._can_pin_child()
+
+
+@contextlib.contextmanager
+def _acquired_host_archive_lock():
+    """Acquire the host archive flock, mapping only lock-acquisition OSError."""
+    if __package__:
+        from . import live_history_sync
+    else:
+        import live_history_sync
+    cm = live_history_sync.host_archive_lock(state_root(), blocking=True)
+    try:
+        cm.__enter__()
+    except OSError:
+        raise BoxError(
+            "Cannot acquire host archive lock; history sync remains pending."
+        ) from None
+    try:
+        yield
+    finally:
+        cm.__exit__(None, None, None)
+
+
+def _archive_host_session_direct(
+    path, data, archived, *, replace, state=None, ident=None, report=None
+):
+    """Archive one V2 session via sequential S_write + fresh S_read stdio servers.
+
+    Returns ``True`` when handled directly and verified by ``_verify_host_projection``,
+    or ``False`` only on pre-mutation capability ``unsupported`` so older native
+    releases fall back cleanly to the classic CLI path.
+    """
+    if __package__:
+        from . import host_archive_service
+    else:
+        import host_archive_service
+
+    executable = host_command(data)[0]
+    env = private_host_env(path, data)
+    cwd = path.parent / "controller"
+    archive_id = archived["info"]["id"]
+    payload_bytes = json.dumps(archived, separators=(",", ":")).encode("utf-8")
+    if len(payload_bytes) > max(0, host_archive_service.MAX_ARCHIVE_BYTES - 8192):
+        return False
+    version = data.get("opencode_version")
+    live_active = workspace_service.live_connection() is not None
+    expected_version = version if live_active else None
+    with _acquired_host_archive_lock():
+        try:
+            readback = host_archive_service.archive_session_direct(
+                executable,
+                env,
+                cwd,
+                archive_id,
+                payload_bytes,
+                replace=replace,
+                expected_version=expected_version,
+                fence_version=version,
+            )
+        except host_archive_service.DirectArchiveError as exc:
+            if (
+                exc.category == "unsupported"
+                and not exc.mutated
+                and not exc.history_destination_cleanup_failed
+            ):
+                return False
+            if exc.mutated and not replace and state is not None and ident is not None:
+                state.setdefault("host_sessions", {})[ident] = archive_id
+                with contextlib.suppress(OSError):
+                    atomic_json(session_file(path), state)
+            if exc.category == "child-sessions":
+                error = BoxError(
+                    "Host archive has linked child sessions; refusing recursive replacement. "
+                    "Container history and host conversations are retained."
+                )
+            elif exc.category == "conflict":
+                error = BoxError(
+                    "Host archive verification failed; history sync remains pending."
+                )
+            else:
+                error = BoxError(
+                    "Host archive synchronization failed; history sync remains pending."
+                )
+            if exc.history_destination_cleanup_failed:
+                error.history_destination_cleanup_failed = True
+            raise error from None
+    if report is not None:
+        report.phase = "host archive verification"
+    try:
+        _verify_host_projection(path, archived, readback)
+    except BaseException:
+        if not replace and state is not None and ident is not None:
+            state.setdefault("host_sessions", {})[ident] = archive_id
+            with contextlib.suppress(OSError):
+                atomic_json(session_file(path), state)
+        raise
+    return True
+
+
+@contextlib.contextmanager
+def _live_export_pass(data):
+    """Hold one pass-local persistent container worker for live V2 sync_sessions."""
+    live = workspace_service.live_connection()
+    binding = _QUIET_SYNC_BINDING.get()
+    quiet_source = workspace_service.quiet_history_source()
+    if (
+        live is None
+        or live.get("workspace") != data.get("id")
+        or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
+        or history_reader.current() is not None
+        or _GUARDED_PURGE_HISTORY.get() is not None
+        or runtime_safeguard.current() is not None
+        or history_recovery.FENCE.get() is not None
+        or run is not _DEFAULT_RUN
+    ):
+        yield
+        return
+    ordinary_live = (
+        workspace_service.live_worker_eligible(live)
+        and binding is None
+        and quiet_source is None
+    )
+    quiet_live = (
+        binding is not None
+        and quiet_source is not None
+        and quiet_source.exact
+        and binding.start_verified
+        and data.get("container") == binding.container
+        and isinstance(quiet_source.child, subprocess.Popen)
+    )
+    if not ordinary_live and not quiet_live:
+        yield
+        return
+    if __package__:
+        from . import live_history_sync
+    else:
+        import live_history_sync
+
+    if quiet_live:
+        command = quiet_source.worker_command(data, live_history_sync.WORKER_SCRIPT)
+        worker = live_history_sync.LiveExportWorker(
+            {key: live[key] for key in ("url", "password")},
+            container_project(data),
+            command=list(command),
+            command_env=command.environment,
+            version=data.get("opencode_version"),
+        )
+    else:
+        worker = live_history_sync.LiveExportWorker(
+            {key: live[key] for key in ("url", "password")},
+            container_project(data),
+            box=sys.modules[__name__],
+            data=data,
+            connection=live,
+            version=data.get("opencode_version"),
+        )
+    token = _LIVE_EXPORT_WORKER.set(worker)
+    caught = None
+    try:
+        try:
+            worker.start()
+        except live_history_sync.LiveWorkerError as exc:
+            error = BoxError(
+                opencode_v2_io.HISTORY_TRANSPORT
+                if exc.category == "transport"
+                else "OpenCode 2.x history worker timed out."
+                if exc.category == "timeout"
+                else "OpenCode 2.x history worker failed."
+            )
+            if exc.category in ("timeout", "transport"):
+                error.history_source_read_failed = True
+            if exc.history_source_cleanup_failed:
+                error.history_source_cleanup_failed = True
+            raise error from None
+        yield
+    except BaseException as exc:
+        caught = exc
+        raise
+    finally:
+        _LIVE_EXPORT_WORKER.reset(token)
+        try:
+            worker.close()
+        except live_history_sync.LiveWorkerError:
+            if caught is not None:
+                caught.history_source_cleanup_failed = True
+            else:
+                cleanup_err = BoxError(
+                    "OpenCode 2.x history worker cleanup could not be verified."
+                )
+                cleanup_err.history_source_cleanup_failed = True
+                raise cleanup_err from None
 
 
 def _verify_host_projection(path, archived, imported, *, guarded_purge=False):
@@ -4203,17 +4685,21 @@ def _require_resolved_history_write(path, data):
             path, data["id"], profile=_overlap_journal_profile(data)
         ) as journal:
             if journal.load() is not None:
-                raise BoxError(
+                error = BoxError(
                     "A previous host history write is unresolved; independent destination "
                     "verification is required before syncing. Existing history was retained."
                 )
+                error.history_write_intent_unresolved = True
+                raise error
     except (OSError, KeyError, history_write_intent.JournalError):
-        raise BoxError(
+        error = BoxError(
             "Cannot verify the previous host history write; no archive was synchronized."
-        ) from None
+        )
+        error.history_write_intent_unresolved = True
+        raise error from None
 
 
-def sync_sessions(path, data, *, announce=True, first_overlap=None):
+def sync_sessions(path, data, *, announce=True):
     started = time.monotonic()
     source_mode = (
         "post-stop-reader"
@@ -4233,11 +4719,9 @@ def sync_sessions(path, data, *, announce=True, first_overlap=None):
         _require_resolved_history_write(path, data)
         with (
             history_reader.export_pass(sys.modules[__name__], data),
-            contextlib.ExitStack() as stack,
+            _live_export_pass(data),
         ):
-            populated = _sync_sessions(
-                path, data, started, source_mode, counts, first_overlap, stack
-            )
+            populated = _sync_sessions(path, data, started, source_mode, counts)
     except BaseException as exc:
         reason = _history_failure_reason(exc)
         if report is not None and reason == "cleanup-unverified":
@@ -4259,7 +4743,7 @@ def sync_sessions(path, data, *, announce=True, first_overlap=None):
             "history.pass",
             level="debug",
             stage=source_mode,
-            reason=reason,
+            reason=history_recovery.journal_reason(reason),
             outcome="success" if reason is None else "failure",
             duration_ms=int(max(0, min(time.monotonic() - started, 9999)) * 1000),
             metrics={key: min(count, 9999) for key, count in counts.items()},
@@ -4318,9 +4802,11 @@ def _archive_matches_checkpoint(path, checkpoint, size):
 _HISTORY_ARCHIVE_BUFFER = 4 * 1024 * 1024
 
 
-def _write_history_archive(path, archived, checkpoint, *, before_replace=None):
+def _write_history_archive(
+    path, archived, checkpoint, *, before_replace=None, publish_gate=None
+):
     """Return the digest without replacing a verified unchanged private copy."""
-    if not isinstance(checkpoint, str):
+    if not isinstance(checkpoint, str) and publish_gate is None:
         return atomic_json(path, archived, checksum=True)
     digest, size, buffered = hashlib.sha256(), 0, []
     for chunk in _json_byte_chunks(archived):
@@ -4336,230 +4822,41 @@ def _write_history_archive(path, archived, checkpoint, *, before_replace=None):
         return verified
     if before_replace is not None:
         before_replace()
-    if buffered is None:
+    if buffered is None and publish_gate is None:
         # Bound extra memory even for very large transcripts. Only a changed
         # or damaged oversized archive needs the second encoder pass.
         return atomic_json(path, archived, checksum=True)
-    with _atomic_json_file(path, binary=True) as stream:
-        stream.writelines(buffered)
+    with _atomic_json_file(path, binary=True, publish_gate=publish_gate) as stream:
+        stream.writelines(_json_byte_chunks(archived) if buffered is None else buffered)
     return verified
 
 
-def _create_guarded_history_archive(
-    path,
-    state,
-    route,
-    archived,
-    target,
-    staged,
-    ahead,
-    destination,
-    journal,
-):
-    if __package__:
-        from . import (
-            history_overlap_order,
-            history_overlap_transaction,
-            history_write_intent,
-        )
-    else:
-        import history_overlap_order
-        import history_overlap_transaction
-        import history_write_intent
-
-    if type(destination) is not history_overlap_transaction.DestinationCreate:
-        raise history_overlap_order.OverlapRefusal("destination-binding")
-    verified = None
-
-    def readback(selected, digest):
-        nonlocal verified
-        imported = destination.readback(selected)
-        _verify_host_projection(path, archived, imported)
-        # Compare actual native messages and understood metadata in archive
-        # representation. The independent comparator above checked fields that
-        # native rebinding changes rather than pretending they round-trip raw.
-        native_info = imported["info"]
-        info = dict(archived["info"])
-        for key in ("title", "agent", "model", "cost", "tokens", "metadata"):
-            if key in info:
-                info[key] = native_info.get(key, {} if key == "metadata" else None)
-        normalized = {**archived, "info": info, "messages": imported["messages"]}
-        observed = hashlib.sha256()
-        for chunk in _json_byte_chunks(normalized):
-            observed.update(chunk)
-        verified = observed.hexdigest()
-        return verified == digest
-
-    def publish_archive(candidate):
-        with _atomic_json_file(
-            target,
-            binary=True,
-            durable=True,
-            replace=False,
-            publish_gate=destination.publish_gate,
-        ) as output:
-            candidate.write_to(output)
-        if not _archive_matches_checkpoint(target, candidate.digest, candidate.size):
-            raise history_overlap_order.OverlapRefusal("destination-archive")
-
-    def checkpoint(selected, digest):
-        updated = {
-            **state,
-            "synced": {**state.get("synced", {}), selected.source: digest},
-            "host_sessions": {
-                **state.get("host_sessions", {}),
-                selected.source: selected.archive,
-            },
-        }
-        payload = (json.dumps(updated, indent=2) + "\n").encode()
-        checkpoint_path = session_file(path)
-        with _atomic_json_file(
-            checkpoint_path,
-            binary=True,
-            durable=True,
-            publish_gate=destination.publish_gate,
-        ) as output:
-            output.write(payload)
-        if not _archive_matches_checkpoint(
-            checkpoint_path, hashlib.sha256(payload).hexdigest(), len(payload)
-        ):
-            raise history_overlap_order.OverlapRefusal("destination-checkpoint")
-        state.update(updated)
-        return updated["synced"][selected.source]
-
-    def retire(intent, published):
-        proof = history_write_intent.VerifiedCheckpoint(
-            intent.operation_id,
-            intent.workspace_id,
-            intent.profile,
-            intent.source_id,
-            intent.archive_id,
-            verified,
-            published,
-        )
-        with destination.publish_gate():
-            journal.retire(intent, proof)
-        return True
-
-    reservation_started = False
-
-    def reserve(selected, digest):
-        nonlocal reservation_started
-        with destination.publish_gate():
-            reservation_started = True
-            return journal.reserve_create(selected.source, selected.archive, digest)
-
-    operations = history_overlap_transaction.AtomicFirstImport(
-        reserve,
-        ahead.before_serial_destination,
-        destination.create,
-        readback,
-        publish_archive,
-        checkpoint,
-        retire,
-    )
-    try:
-        return history_overlap_transaction.create_candidate_once(
-            route, staged, operations
-        )
-    except BaseException as error:
-        if reservation_started:
-            error.history_write_intent_unresolved = True
-        raise
-
-
-def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stack):
+def _sync_sessions(path, data, started, source_mode, counts):
     report = history_recovery.REPORT.get()
     if report is not None:
         report.phase = "source inventory"
     detailed = not lifecycle_output.concise()
     phase = time.monotonic() if detailed else None
     guarded_purge = _GUARDED_PURGE_HISTORY.get()
-    if first_overlap is None:
-        state = (
-            guarded_purge.inventory(path, data)
-            if guarded_purge is not None
-            else refresh_sessions(path, data)
-        )
-        ahead = routes = None
-    else:
-        if __package__:
-            from . import (
-                history_overlap_archive,
-                history_overlap_order,
-                history_overlap_transaction,
-                history_write_intent,
-            )
-        else:
-            import history_overlap_archive
-            import history_overlap_order
-            import history_overlap_transaction
-            import history_write_intent
-        binding = _QUIET_SYNC_BINDING.get()
-        if (
-            type(first_overlap) is not history_overlap_transaction.FirstPass
-            or data.get("opencode_version")
-            not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES
-            or source_mode != "private-endpoint"
-            or history_reader.current() is not None
-            or history_recovery.FENCE.get() is not None
-            or runtime_safeguard.current() is not None
-            or workspace_service.LIFECYCLE_LOCK.get() is None
-            or workspace_service.quiet_history_source() is None
-            or binding is None
-            or not binding.start_verified
-            or data["container"] != binding.container
-        ):
-            raise history_overlap_order.OverlapRefusal("pass-binding")
-        journal = stack.enter_context(
-            history_write_intent.Journal(
-                path, data["id"], profile=_overlap_journal_profile(data)
-            )
-        )
-        if journal.load() is not None:
-            raise history_overlap_order.OverlapRefusal("destination-intent")
-        state = first_overlap.inventory(path, data)
-        if (
-            type(state) is not dict
-            or type(state.get("sessions")) is not list
-            or len(state["sessions"]) > 10000
-        ):
-            raise history_overlap_order.OverlapRefusal("inventory-binding")
-        if state.get("synced") or state.get("host_sessions"):
-            raise history_overlap_order.OverlapRefusal("create-only-pass")
-        routes = {
-            sid: history_overlap_order.Route(
-                sid, archive_id(data["id"] + "-v2", sid, "ses")
-            )
-            for sid in state.get("sessions", [])
-            if valid_session_id(sid)
-        }
-        if len(routes) != len(state.get("sessions", [])):
-            raise history_overlap_order.OverlapRefusal("inventory-binding")
-        ahead = stack.enter_context(
-            history_overlap_order.OrderedOverlap(
-                routes.values(),
-                read=first_overlap.read,
-                begin=first_overlap.begin,
-                receive=first_overlap.receive,
-                cancel=first_overlap.cancel,
-                pending_error=HistoryPending,
-            )
-        )
+    state = (
+        guarded_purge.inventory(path, data)
+        if guarded_purge is not None
+        else refresh_sessions(path, data)
+    )
     inventory_seconds = time.monotonic() - phase if detailed else 0
     source_seconds = archive_seconds = destination_seconds = 0
     counts["sessions"] = len(state.get("sessions", []))
     archives = path.parent / "history"
     archives.mkdir(exist_ok=True, mode=0o700)
-    if ahead is not None:
-        info = archives.lstat()
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) != 0o700
-        ):
-            raise history_overlap_order.OverlapRefusal("unverified-private-destination")
     pending = []
+    audited = getattr(history_reader.current(), "audited_host", None) is not None
+
+    @contextlib.contextmanager
+    def publish_archive():
+        private_host_env(path, data)
+        with history_recovery.admit():
+            yield
+
     pending_reasons = (
         {}
         if detailed
@@ -4575,20 +4872,19 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         if report is not None:
             report.phase = "source export"
         try:
-            exported = (
-                ahead.take(routes[ident])
-                if ahead is not None
-                else export_container_session(data, ident)
-            )
+            exported = export_container_session(data, ident)
         except HistoryPending as exc:
             # Keep this session's last good archives and continue with the rest.
             pending.append(str(exc))
             reason = getattr(exc, "history_pending_reason", None)
             if (
                 reason == "assistant-tail"
-                and data.get("opencode_version") == "2.4.2"
+                and re.fullmatch(
+                    r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+                    str(data.get("opencode_version") or ""),
+                )
+                is not None
                 and data.get("ready") is True
-                and not (data.get("devices") or data.get("podman_args"))
                 and report is not None
                 and report.manual
                 and not report.recovery_attempted
@@ -4608,12 +4904,6 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             if detailed:
                 source_seconds += time.monotonic() - phase
         counts["exported"] += 1
-        if ahead is not None:
-            validate_session_export(exported, ident)
-            if not opencode_compat.native(exported) or opencode_compat.directory(
-                exported
-            ) != container_project(data):
-                raise history_overlap_order.OverlapRefusal("source-binding")
         if guarded_purge is not None and opencode_v2_io.INTERRUPTED in exported:
             raise BoxError(
                 "Guarded purge cannot discard history omitted by native export."
@@ -4630,46 +4920,6 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
         checkpoint = state.setdefault("synced", {}).get(ident)
         if guarded_purge is not None:
             guarded_purge.check_archive(ident, archived, target, checkpoint, state)
-        if ahead is not None:
-            route = routes[ident]
-            if (
-                not opencode_compat.native(archived)
-                or route.archive != archived["info"]["id"]
-                or checkpoint is not None
-                or os.path.lexists(target)
-            ):
-                raise history_overlap_order.OverlapRefusal(
-                    "unverified-private-destination"
-                )
-            with history_overlap_archive.sealed_candidate(
-                _json_byte_chunks(archived)
-            ) as staged:
-                if detailed:
-                    now = time.monotonic()
-                    archive_seconds += now - phase
-                    phase = now
-                destination = first_overlap.destination(
-                    path,
-                    data,
-                    route,
-                    archived,
-                    target,
-                )
-                _create_guarded_history_archive(
-                    path,
-                    state,
-                    route,
-                    archived,
-                    target,
-                    staged,
-                    ahead,
-                    destination,
-                    journal,
-                )
-            counts["updated"] += 1
-            if detailed:
-                destination_seconds += time.monotonic() - phase
-            continue
         digest = _write_history_archive(
             target,
             archived,
@@ -4681,6 +4931,8 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
                     )
                 }
                 if guarded_purge is not None and checkpoint is not None
+                else {"publish_gate": publish_archive}
+                if audited
                 else {}
             ),
         )
@@ -4689,50 +4941,85 @@ def _sync_sessions(path, data, started, source_mode, counts, first_overlap, stac
             archive_seconds += now - phase
             phase = now
         if checkpoint == digest:
-            if guarded_purge is not None:
-                # The checkpoint is only a write optimization, not authority
-                # to remove the source when the native host copy is gone/stale.
+            if audited or guarded_purge is not None:
+                # A matching private JSON is not proof of the native host copy.
+                if report is not None:
+                    report.phase = "host archive verification"
                 verify_host_archive(path, data, archived)
+            if guarded_purge is not None:
                 guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
             counts["unchanged"] += 1
             continue
         if report is not None:
             report.phase = "host archive replacement"
-        if ident in state.get("host_sessions", {}):
-            if guarded_purge is not None:
-                guarded_purge.attest_delete(ident, archived["info"]["id"])
-            elif opencode_compat.native(archived):
-                guard_host_archive_children(path, data, archived["info"]["id"])
-            # Mainline import appends new messages but does not update existing
-            # parts or metadata. Replace only this namespaced archive copy.
-            run(
-                host_command(
-                    data, "--pure", "session", "delete", archived["info"]["id"]
-                ),
-                env=private_host_env(path, data),
-                cwd=path.parent / "controller",
-                capture=True,
-                check=False,
-                timeout=60,
-                **({"private": True} if guarded_purge is not None else {}),
+        replace = ident in state.get("host_sessions", {})
+        direct_handled = False
+        if (
+            opencode_compat.native(archived)
+            and guarded_purge is None
+            and not audited
+            and _direct_host_archive_eligible(data)
+        ):
+            direct_handled = _archive_host_session_direct(
+                path,
+                data,
+                archived,
+                replace=replace,
+                state=state,
+                ident=ident,
+                report=report,
             )
-        run(
-            host_command(data, "--pure", "import", str(target)),
-            env=private_host_env(path, data),
-            cwd=path.parent / "controller",
-            capture=True,
-            timeout=60,
-            **({"private": True} if guarded_purge is not None else {}),
-        )
-        if opencode_compat.native(archived):
-            if report is not None:
-                report.phase = "host archive verification"
-            verify_host_archive(path, data, archived)
+        if not direct_handled:
+            serialize_fallback = (
+                opencode_compat.native(archived)
+                and guarded_purge is None
+                and not audited
+                and history_reader.current() is None
+                and history_recovery.FENCE.get() is None
+                and runtime_safeguard.current() is None
+                and run is _DEFAULT_RUN
+            )
+            fallback_lock = (
+                _acquired_host_archive_lock()
+                if serialize_fallback
+                else contextlib.nullcontext()
+            )
+            with fallback_lock:
+                if replace:
+                    if guarded_purge is not None:
+                        guarded_purge.attest_delete(ident, archived["info"]["id"])
+                    elif opencode_compat.native(archived):
+                        guard_host_archive_children(path, data, archived["info"]["id"])
+                    # Mainline import appends new messages but does not update existing
+                    # parts or metadata. Replace only this namespaced archive copy.
+                    _run_host_archive(
+                        path,
+                        data,
+                        "--pure",
+                        "session",
+                        "delete",
+                        archived["info"]["id"],
+                        check=False,
+                        **({"private": True} if guarded_purge is not None else {}),
+                    )
+                _run_host_archive(
+                    path,
+                    data,
+                    "--pure",
+                    "import",
+                    str(target),
+                    **({"private": True} if guarded_purge is not None else {}),
+                )
+                if opencode_compat.native(archived):
+                    if report is not None:
+                        report.phase = "host archive verification"
+                    verify_host_archive(path, data, archived)
         if report is not None:
             report.phase = "verified checkpoint write"
         state["synced"][ident] = digest
         state.setdefault("host_sessions", {})[ident] = archived["info"]["id"]
-        atomic_json(session_file(path), state)
+        with history_recovery.admit() if audited else contextlib.nullcontext():
+            atomic_json(session_file(path), state)
         if guarded_purge is not None:
             guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
         counts["updated"] += 1
@@ -4799,6 +5086,10 @@ def _history_failure_reason(error):
         return compatibility
     if isinstance(error, HistoryWaitTimeout):
         return "timeout"
+    if getattr(error, "history_write_intent_unresolved", False):
+        return "destination-unverified"
+    if getattr(error, "history_source_read_failed", False) is True:
+        return "transport"
     if isinstance(error, HistoryPending):
         return "pending"
     return "sync-failed"
@@ -4810,7 +5101,16 @@ _HISTORY_FAILURE_DETAILS = {
     "schema": "the OpenCode compatibility contract was not recognized",
     "stop-requested": "a workspace stop was requested",
     "sync-failed": "verification did not finish",
+    "transport": "the live history source connection did not finish",
     "timeout": "OpenCode activity did not settle",
+    "snapshot-timeout": "the post-stop history copy reached its time limit",
+    "destination-unverified": "an earlier host archive write could not be verified",
+    "engine-unverified": "the local rootless Podman engine could not be verified",
+    "migration-state": "the OpenCode store migration state could not be verified",
+    "project-state": "an OpenCode project checkout could not be verified",
+    "push-state": "the OpenCode store contains durable push state",
+    "space-state": "the OpenCode store's space epoch could not be verified",
+    "workspace-state": "the OpenCode store contains idle workspace suspension state",
     "unsupported-version": "this OpenCode version is not supported for post-stop recovery",
     "video-state": "the OpenCode store contains durable video state",
     "machine-state": "the OpenCode store contains paired-machine state",
@@ -4819,6 +5119,7 @@ _HISTORY_FAILURE_DETAILS = {
 }
 _HISTORY_PHASES = frozenset(
     (
+        "waiting for native history",
         "source inventory",
         "source export",
         "private archive",
@@ -4827,7 +5128,16 @@ _HISTORY_PHASES = frozenset(
         "verified checkpoint write",
     )
 )
-_HISTORY_SOURCE_INSPECT_FIRST = ("project-state", "migration-state", "push-state")
+_HISTORY_SOURCE_INSPECT_FIRST = (
+    "project-state",
+    "migration-state",
+    "push-state",
+    "workspace-state",
+    "database-schema",
+    "space-schema",
+    "space-state",
+    "blob-schema",
+)
 
 
 def _report_history_result(report, *, recovered, error):
@@ -4845,7 +5155,7 @@ def _report_history_result(report, *, recovered, error):
         level, outcome = "error", "failure"
         retry = (
             "before any retry."
-            if (report.manual and report.recovery_attempted)
+            if report.recovery_attempted
             or getattr(error, "history_write_intent_unresolved", False)
             else "before retrying with 'oc-box sync'."
         )
@@ -4883,10 +5193,12 @@ def _report_history_result(report, *, recovered, error):
                 " Check for an oc-box update first; update OpenCode if necessary. "
                 "Do not reset or downgrade workspace state."
             )
-        if getattr(error, "history_write_intent_unresolved", False):
+        if reason == "destination-unverified" or getattr(
+            error, "history_write_intent_unresolved", False
+        ):
             message = (
                 f"{status}: {detail}.{guidance} "
-                "A native write intent may remain unresolved. Prior data retained; "
+                "The host archive outcome is unconfirmed. Container data retained; "
                 "independently verify the destination before any retry."
             )
         elif quiet_refused:
@@ -4950,12 +5262,13 @@ def _report_history_result(report, *, recovered, error):
         "history.result",
         level=level,
         stage="history-recovery" if report.recovery_attempted else "history-sync",
-        reason=reason,
+        reason=history_recovery.journal_reason(reason),
         outcome=outcome,
     )
     if (
         concise
         or inspect_source
+        or reason == "destination-unverified"
         or (report.manual and not report.recovery_attempted and reason == "pending")
     ):
         if error is not None:
@@ -5159,16 +5472,80 @@ def _quiet_sync_mounts(data, info):
     return None
 
 
+def _workspace_mounts_verified(data, info):
+    mounts = info.get("Mounts") if isinstance(info, dict) else None
+    host_project = data.get("project") if isinstance(data, dict) else None
+    home = data.get("home") if isinstance(data, dict) else None
+    home_volume = data.get("home_volume") if isinstance(data, dict) else None
+    if (
+        not isinstance(mounts, list)
+        or not all(isinstance(item, dict) for item in mounts)
+        or not isinstance(host_project, str)
+        or not host_project.startswith("/")
+        or not isinstance(home, str)
+        or not home.startswith("/")
+        or not isinstance(home_volume, str)
+        or not home_volume
+    ):
+        return False
+    project = container_project(data)
+    if not isinstance(project, str) or not project.startswith("/"):
+        return False
+    norm_project = os.path.normpath(project)
+    norm_home = os.path.normpath(home)
+    if norm_project == norm_home or norm_home == "/":
+        return False
+    if not data.get("podman_args") and len(mounts) != 2:
+        return False
+    project_matches = 0
+    home_matches = 0
+    home_prefix = norm_home + "/"
+    for item in mounts:
+        dest = item.get("Destination")
+        if not isinstance(dest, str) or not dest.startswith("/"):
+            return False
+        norm_dest = os.path.normpath(dest)
+        if norm_dest == norm_project:
+            if item.get("Source") != host_project or item.get("Type") != "bind":
+                return False
+            project_matches += 1
+        elif norm_dest == norm_home:
+            source = item.get("Source")
+            if (
+                item.get("Type") != "volume"
+                or item.get("Name") != home_volume
+                or not isinstance(source, str)
+                or not source.startswith("/")
+            ):
+                return False
+            home_matches += 1
+        elif norm_dest.startswith(home_prefix):
+            return False
+    return project_matches == 1 and home_matches == 1
+
+
 def _interrupted_repair_hint_stopped(data, initial_info):
+    if runtime_safeguard.current() is not None or (
+        isinstance(data, dict) and data.get("slot_volume")
+    ):
+        return False
     ident = initial_info.get("Id") if isinstance(initial_info, dict) else None
     if not isinstance(ident, str) or re.fullmatch(r"[a-f0-9]{64}", ident) is None:
         return False
     try:
+        if isinstance(data, dict) and isinstance(data.get("id"), str):
+            ws_path = state_root() / "workspaces" / data["id"] / "workspace.json"
+            if (
+                ws_path.exists()
+                and runtime_safeguard.guard_stamp(sys.modules[__name__], ws_path)
+                is not None
+            ):
+                return False
         final = _inspect_sync_container(data, ident)
         return (
             history_recovery.verified_container_state(final, running=False)
             and final["Id"] == ident
-            and _quiet_sync_mounts(data, final) is not None
+            and _workspace_mounts_verified(data, final)
         )
     except (BoxError, OSError, ValueError, KeyError):
         return False
@@ -5188,124 +5565,7 @@ def _capture_quiet_sync_binding(data):
     return _QuietSyncBinding(info["Id"], mounts, engine_env)
 
 
-class _HistoryOverlapOwnership:
-    def __init__(self, path, lock, lifetime, stop_token, original, host):
-        self.path, self.lock, self.lifetime = path, lock, lifetime
-        self.stop_token, self.original, self.host = stop_token, original, host
-        self.closed = False
-
-    def check(self):
-        try:
-            if (
-                self.closed
-                or workspace_service.LIFECYCLE_LOCK.get() is not self.lock
-                or _history_overlap_engine_conflict()
-                or not workspace_control.unchanged(self.path, self.stop_token)
-            ):
-                raise BoxError("The bound history source admission changed.")
-        except workspace_control.ControlError:
-            raise BoxError(
-                "The bound history source admission is unavailable."
-            ) from None
-
-
-def _require_ordinary_overlap_workspace(path, data):
-    """Do not let the private handoff bypass the public guarded entry checks."""
-    migration = runtime_safeguard.entrypoint_migration
-    if data.get("devices") or any(
-        field in data
-        for field in (migration.FIELD, migration.RETIRE, migration.RECEIPT)
-    ):
-        raise BoxError("The bound first history pass requires an ordinary workspace.")
-    if read_json(path) != data:
-        raise BoxError(
-            "The workspace registration changed; no history source was started."
-        )
-    if runtime_safeguard.load(sys.modules[__name__], path) is not None:
-        raise BoxError(
-            "The bound first history pass cannot bypass guarded runtime enrollment."
-        )
-
-
-@contextlib.contextmanager
-def _bind_first_history_sync(path, data):
-    """Private owning admission for qualification; not selected by the CLI."""
-    if __package__:
-        from . import (
-            history_overlap_engine,
-            history_overlap_writer,
-            history_write_intent,
-        )
-    else:
-        import history_overlap_engine
-        import history_overlap_writer
-        import history_write_intent
-
-    lock = workspace_service.LIFECYCLE_LOCK.get()
-    if (
-        type(lock) is not tuple
-        or len(lock) != 2
-        or lock[0] != path
-        or _QUIET_SYNC_BINDING.get() is not None
-        or _history_overlap_engine_conflict()
-        or workspace_service.live_connection() is not None
-        or data.get("opencode_version")
-        not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES
-        or data.get("ready") is not True
-        or data.get("podman_args")
-        or data.get("devices")
-        or data.get("restore_incomplete")
-    ):
-        raise BoxError(
-            "This workspace is not eligible for the bound first history pass."
-        )
-    _require_ordinary_overlap_workspace(path, data)
-    token = workspace_control.capture(path)
-    state = session_state(path)
-    if state.get("synced") or state.get("host_sessions"):
-        raise BoxError("An existing history checkpoint requires serial sync.")
-    with history_write_intent.Journal(
-        path, data["id"], profile=_overlap_journal_profile(data)
-    ) as journal:
-        if journal.load() is not None:
-            raise BoxError(
-                "An unresolved native write requires independent destination inspection."
-            )
-    with contextlib.ExitStack() as lifetime:
-        host = lifetime.enter_context(
-            runtime_safeguard.pinned_host(sys.modules[__name__])
-        )
-        if not history_overlap_writer.supports(host, data["opencode_version"]):
-            raise BoxError(
-                "The stock host executable is not eligible for the bound history pass."
-            )
-        engine = lifetime.enter_context(
-            history_overlap_engine.pin_local_witness_engine(maintenance_host_env())
-        )
-        original = history_overlap_engine.Original(
-            sys.modules[__name__], engine, data, time.monotonic() + 5
-        )
-        ownership = _HistoryOverlapOwnership(
-            path, lock, lifetime, token, original, host
-        )
-        ownership.check()
-        try:
-            yield _QuietSyncBinding(
-                original.container,
-                original.mounts,
-                dict(engine.environment),
-                engine=engine,
-                overlap=ownership,
-            )
-        finally:
-            ownership.closed = True
-
-
 def _verify_quiet_sync_source(data, binding):
-    if binding.overlap is not None:
-        binding.overlap.check()
-        binding.overlap.original.require_running(time.monotonic() + 5)
-        return
     info = _inspect_sync_container(data, binding.container)
     if not history_recovery.verified_container_state(info, running=True):
         raise BoxError(
@@ -5352,37 +5612,12 @@ def _stop_quiet_sync_source(data):
         )
 
 
-def launch_environment(
-    path, data, args, *, image_preview_snapshot=None, _first_history=None
-):
+def launch_environment(path, data, args, *, image_preview_snapshot=None):
     version = getattr(args, "_opencode_release", None)
-    if _first_history is not None:
-        if (
-            type(_first_history) is not _QuietSyncBinding
-            or type(_first_history.overlap) is not _HistoryOverlapOwnership
-            or _first_history.overlap.path != path
-            or _first_history.overlap.original._data != data
-            or _first_history.start_requested
-            or version not in (None, data.get("opencode_version"))
-            or any(
-                getattr(args, flag, False)
-                for flag in (
-                    "runtime_guard",
-                    "convert_legacy_container",
-                    "rebuild_legacy_container",
-                )
-            )
-        ):
-            raise BoxError("Invalid ownership for the bound first history pass.")
-        _first_history.overlap.check()
-        _require_ordinary_overlap_workspace(path, data)
-        version = data["opencode_version"]
-    elif version is None:
+    if version is None:
         with loading_stage("Checking OpenCode version", stage="version"):
             version = detect_opencode_release()
     if args.command == "sync" and getattr(args, "persisted", False):
-        if _first_history is not None:
-            raise BoxError("Persisted sync cannot use the bound first history pass.")
         return _launch_persisted_sync(path, data, version)
     validate_host_file_open(args, version, data)
     if getattr(args, "host_drop", None) is True:
@@ -5403,7 +5638,7 @@ def launch_environment(
     quiet_24_candidate = (
         args.command == "sync"
         and not guarded
-        and version in opencode_v2_io.HISTORY_SOURCE_24
+        and opencode_v2_io.history_source_2x(version)
         and data.get("opencode_version") == version
         and data.get("ready") is True
         and not data.get("podman_args")
@@ -5415,8 +5650,6 @@ def launch_environment(
             for name in os.environ
         )
     )
-    if _first_history is not None and (not quiet_24_candidate or args.import_session):
-        raise BoxError("Invalid ownership for the bound first history pass.")
     if guarded:
         check_guarded_exec_environment(data, guarded.engine_env)
         guarded.begin(sys.modules[__name__], data)
@@ -5431,15 +5664,14 @@ def launch_environment(
     recovered = False
     history_started = False
     manual_populated = False
-    quiet_binding = _first_history or (
-        _capture_quiet_sync_binding(data) if quiet_24_candidate else None
-    )
+    quiet_binding = _capture_quiet_sync_binding(data) if quiet_24_candidate else None
     manual_source = (
         {**data, "container": quiet_binding.container} if quiet_binding else None
     )
     manual_closing_source = client_returned = owner_closed = False
     error, owner, pressure_monitor = None, None, None
     stop_token, source, cleanup_data = None, None, data
+    recovery_stop = None
     control_refusal = "control-unavailable"
     if guarded:
         stop_token = guarded.stop_token
@@ -5496,70 +5728,67 @@ def launch_environment(
                         file=sys.stderr,
                     )
         migration = runtime_safeguard.entrypoint_migration
-        if guarded and migration.needs_bootstrap(data):
+        slot_bootstrap = bool(
+            guarded
+            and getattr(
+                guarded.record,
+                "layout",
+                runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+            )
+            == runtime_safeguard.native_runtime_guard.SLOT_LAYOUT
+            and data.get("ready") is not True
+        )
+        if guarded and (migration.needs_bootstrap(data) or slot_bootstrap):
             install_baseline(data, guarded=guarded)
+            if slot_bootstrap:
+                guarded.verify_slot_mount(sys.modules[__name__], data)
             with workspace_control.admission(path):
                 guarded._unchanged(sys.modules[__name__])
                 guarded.require_live(sys.modules[__name__], data, running=True)
-                data[migration.RECEIPT] = {
-                    **data[migration.RECEIPT],
-                    "bootstrap": False,
-                }
+                if migration.needs_bootstrap(data):
+                    data[migration.RECEIPT] = {
+                        **data[migration.RECEIPT],
+                        "bootstrap": False,
+                    }
+                if slot_bootstrap:
+                    data["ready"] = True
                 atomic_json(path, data, durable=True)
-        if _first_history is None:
-            with loading_stage(
-                "Preparing OpenCode and syncing configuration", stage="configuration"
-            ):
-                prepare_runtime(
-                    path,
-                    manual_source or data,
-                    version,
-                    **({"history_only": True} if args.command == "sync" else {}),
-                    **(
-                        {"activity_timeline": True}
-                        if args.command in ("start", "reset")
-                        and getattr(args, "_activity_timeline", False)
-                        else {}
-                    ),
-                    **(
-                        {"inline_timestamps": True}
-                        if args.command in ("start", "reset")
-                        and getattr(args, "_inline_timestamps", False)
-                        else {}
-                    ),
-                    **(
-                        {
-                            "image_preview": True,
-                            "image_preview_snapshot": image_preview_snapshot,
-                        }
-                        if effective_image_preview(args)
-                        else {}
-                    ),
-                )
-        # A first-pass admission is for an already provisioned exact runtime.
-        # Its isolated lease checks native and store identity before any service.
+        with loading_stage(
+            "Preparing OpenCode and syncing configuration", stage="configuration"
+        ):
+            prepare_runtime(
+                path,
+                manual_source or data,
+                version,
+                **({"history_only": True} if args.command == "sync" else {}),
+                **(
+                    {"activity_timeline": True}
+                    if args.command in ("start", "reset")
+                    and getattr(args, "_activity_timeline", False)
+                    else {}
+                ),
+                **(
+                    {"inline_timestamps": True}
+                    if args.command in ("start", "reset")
+                    and getattr(args, "_inline_timestamps", False)
+                    else {}
+                ),
+                **(
+                    {
+                        "image_preview": True,
+                        "image_preview_snapshot": image_preview_snapshot,
+                    }
+                    if effective_image_preview(args)
+                    else {}
+                ),
+            )
         if args.command == "sync":
             history_started = True
             report.attempted = True
             if quiet_binding is not None:
                 _verify_quiet_sync_source(manual_source, quiet_binding)
             with loading_stage("Syncing session history", stage="history-sync"):
-                if _first_history is not None:
-                    if __package__:
-                        from . import history_overlap_pass
-                    else:
-                        import history_overlap_pass
-                    scope = history_overlap_pass.open_first_pass(
-                        sys.modules[__name__],
-                        path,
-                        manual_source,
-                        binding=quiet_binding,
-                        original=quiet_binding.overlap.original,
-                        host=quiet_binding.overlap.host,
-                        stop_token=quiet_binding.overlap.stop_token,
-                        deadline=time.monotonic() + 600,
-                    )
-                elif not guarded and opencode_compat.major(version) == 2:
+                if not guarded and opencode_compat.major(version) == 2:
                     scope = workspace_service.history_source(
                         sys.modules[__name__],
                         manual_source or data,
@@ -5567,16 +5796,11 @@ def launch_environment(
                     )
                 else:
                     scope = contextlib.nullcontext()
-                with scope as first:
+                with scope:
                     sync_sessions(
                         path,
                         manual_source or data,
                         announce=False,
-                        **(
-                            {"first_overlap": first}
-                            if _first_history is not None
-                            else {}
-                        ),
                     )
                     manual_closing_source = True
                 manual_closing_source = False
@@ -5611,8 +5835,16 @@ def launch_environment(
                     stop_token,
                     refusal=refusals.append,
                     runtime_digest=guarded.record.digest if guarded else None,
+                    runtime_layout=getattr(
+                        guarded.record,
+                        "layout",
+                        runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+                    )
+                    if guarded
+                    else None,
                 )
                 owner._history_source = source
+                owner._stop_token = stop_token
                 owner._history_source_refusal = (
                     control_refusal
                     if stop_token is None
@@ -5666,8 +5898,20 @@ def launch_environment(
         ):
             cleanup_data = {**data, "container": source.container_id}
             report.recovery_attempted = True
+            if getattr(failure, "history_audited_disconnect", False):
+                recovery_stop = history_recovery.FinalStop()
             recovered = (
-                history_recovery.recover(sys.modules[__name__], path, data, source)
+                history_recovery.recover(
+                    sys.modules[__name__],
+                    path,
+                    data,
+                    source,
+                    **(
+                        {"audited_disconnect": True, "final_stop": recovery_stop}
+                        if recovery_stop is not None
+                        else {}
+                    ),
+                )
                 is True
             )
             if recovered:
@@ -5702,7 +5946,7 @@ def launch_environment(
         if (
             history_started
             and not concise
-            and _first_history is None
+            and not getattr(exc, "history_write_intent_unresolved", False)
             and not (
                 report.manual
                 and (
@@ -5727,11 +5971,7 @@ def launch_environment(
             ):
                 try:
                     with loading_stage("Stopping container", stage="shutdown"):
-                        if _first_history is not None:
-                            quiet_binding.overlap.original.stop(
-                                path, deadline=time.monotonic() + 8
-                            )
-                        elif manual_source is not None:
+                        if manual_source is not None:
                             _stop_quiet_sync_source(manual_source)
                             if not quiet_binding.start_verified:
                                 raise BoxError(
@@ -5747,20 +5987,7 @@ def launch_environment(
                                     )
                                 )
                 except BaseException as exc:
-                    preserve = (
-                        _first_history is not None
-                        and error is not None
-                        and (
-                            isinstance(error, (KeyboardInterrupt, SystemExit))
-                            or not isinstance(exc, (KeyboardInterrupt, SystemExit))
-                        )
-                    )
-                    if not preserve:
-                        error = exc
-                    elif error is not exc:
-                        error.history_source_cleanup_failed = True
-                        if isinstance(error, SystemExit) and error.code in (None, 0):
-                            error.code = 1
+                    error = exc
                     report.reason = "cleanup-unverified"
                     if not report.attempted:
                         lifecycle_output.record(
@@ -5781,28 +6008,27 @@ def launch_environment(
                                 file=sys.stderr,
                             )
                     elif not concise:
-                        if _first_history is not None or report.manual:
-                            retry = (
-                                "before any retry."
-                                if _first_history is not None
-                                else "before retrying with 'oc-box sync'."
-                            )
+                        if report.manual:
                             message = (
                                 "oc-box: Shutdown could not be verified. "
-                                f"Inspect the workspace {retry}"
+                                "Inspect the workspace before retrying with 'oc-box sync'."
                             )
                         else:
                             message = "oc-box: Container data retained. Retry with 'oc-box sync'."
                         startup_output.line(message, file=sys.stderr)
-                    if not preserve:
-                        raise
+                    raise
             elif cleanup_data is not data:
                 try:
                     with (
                         loading_stage("Stopping container", stage="shutdown"),
                         history_recovery.budget(history_recovery.CLEANUP_BUDGET),
                     ):
-                        stop_container(cleanup_data)
+                        if recovery_stop is None:
+                            stop_container(cleanup_data)
+                        else:
+                            recovery_stop.finish(
+                                sys.modules[__name__], path, cleanup_data
+                            )
                 except BaseException as exc:
                     # A saved snapshot is not a clean launch outcome unless the
                     # final stop also completes. Do not mask an existing exception.
@@ -5953,6 +6179,37 @@ def launch_client(path, data, args, version, exported, owner=None):
             f"oc-box: {data['distro']} | {data['project']} | {selection}", flush=True
         )
     report = history_recovery.REPORT.get()
+    live_sync = None
+    if (
+        owner is not None
+        and type(owner) is workspace_service.Owner
+        and args.command in ("start", "reset", "web")
+        and effective_live_history_sync(args)
+        and owner.ready is True
+        and workspace_service.live_worker_eligible(owner.connection)
+        and owner._named_stop_token is None
+        and owner._guest_stop_token is None
+        and runtime_safeguard.current() is None
+        and history_recovery.FENCE.get() is None
+        and opencode_compat.major(version) == 2
+        and run is _DEFAULT_RUN
+    ):
+        if __package__:
+            from . import host_archive_service, live_history_sync
+        else:
+            import host_archive_service
+            import live_history_sync
+        if host_archive_service._can_pin_child():
+            live_sync = live_history_sync.LiveBackgroundSync(
+                sys.modules[__name__],
+                path,
+                data,
+                owner.connection,
+                stop_token=getattr(owner, "_stop_token", None),
+                state_root=state_root(),
+            )
+            live_sync.start()
+    live_sync_stop = None
     try:
         if args.command == "web":
             assert owner is not None
@@ -5991,6 +6248,9 @@ def launch_client(path, data, args, version, exported, owner=None):
                     if file_preview.supports(version)
                     else "native-version-unsupported"
                 )
+            live_history_sidebar = (
+                live_sync is not None and effective_live_history_sync_sidebar(args)
+            )
             code = run_native_tui(
                 data,
                 workspace_service.client_command(
@@ -6003,6 +6263,11 @@ def launch_client(path, data, args, version, exported, owner=None):
                     file_preview=file_open,
                     **({"activity_timeline": True} if activity_timeline else {}),
                     **({"inline_timestamps": True} if inline_timestamps else {}),
+                    **(
+                        {"live_history_sync_sidebar": True}
+                        if live_history_sidebar
+                        else {}
+                    ),
                 )
                 if owner
                 else exec_command(data, command, interactive=True),
@@ -6028,13 +6293,46 @@ def launch_client(path, data, args, version, exported, owner=None):
         if report is not None:
             report.attempted = True
     finally:
-        if owner:
-            owner.wait_clients()
+        if live_sync is not None:
+            live_sync._stop_event.set()
+        try:
+            if owner:
+                owner.wait_clients()
+        finally:
+            if live_sync is not None:
+                live_sync_stop = live_sync.stop(timeout=35.0)
     if owner:
         owner._client_exit_code = code
     source_ready = False
     try:
+        if live_sync is not None and live_sync.is_alive():
+            error = BoxError(
+                "Live background history sync could not be stopped cleanly."
+            )
+            error.history_source_cleanup_failed = True
+            raise error
+        if live_sync is not None and not (
+            live_sync_stop and live_sync_stop.get("clean_stop")
+        ):
+            lifecycle_output.record(
+                "history.pass",
+                level="debug",
+                stage="private-endpoint",
+                reason="cleanup-unverified",
+                outcome="failure",
+            )
         if owner:
+            owner_child = getattr(owner, "child", None)
+            if (
+                getattr(owner, "closing", False) is True
+                and type(getattr(owner, "clients", None)) is int
+                and owner.clients == 0
+                and (owner_child is None or owner_child.poll() is None)
+                and opencode_compat.major(version) == 2
+            ):
+                workspace_service.cancel_background_jobs_on_exit(
+                    sys.modules[__name__], data, owner.connection
+                )
             with loading_stage(
                 "Waiting for OpenCode activity to settle", stage="history-wait"
             ):
@@ -6043,12 +6341,35 @@ def launch_client(path, data, args, version, exported, owner=None):
                 )
             source_ready = True
         with loading_stage("Syncing session history", stage="history-sync"):
-            sync_sessions(path, data)
+            # Only select the output representation of the existing serial
+            # export. The normal owner, checks and helper lifecycle still apply.
+            quit_connection = (
+                owner.connection
+                if source_ready
+                and type(owner) is workspace_service.Owner
+                and args.command in ("start", "reset")
+                and type(code) is int
+                and code == 0
+                and owner.ready is True
+                and owner.closing is True
+                and owner.clients == 0
+                and owner._named_stop_token is None
+                and owner._guest_stop_token is None
+                and runtime_safeguard.current() is None
+                else None
+            )
+            token = _QUIT_EXPORT_CONNECTION.set(quit_connection)
+            try:
+                sync_sessions(path, data)
+            finally:
+                _QUIT_EXPORT_CONNECTION.reset(token)
     except (BoxError, ValueError, KeyError) as exc:
         concise = lifecycle_output.concise()
         if report is not None:
             report.reason = _history_failure_reason(exc)
             report.interrupted = getattr(exc, "interrupted_foreground", False)
+            if report.phase is None and not source_ready and owner is not None:
+                report.phase = "waiting for native history"
         if isinstance(exc, HistoryWaitTimeout) and not concise:
             startup_output.line(f"oc-box: {exc.diagnostic}", file=sys.stderr)
             if exc.timing_diagnostic is not None:
@@ -6057,9 +6378,14 @@ def launch_client(path, data, args, version, exported, owner=None):
             owner
             and getattr(owner, "_history_source", None) is not None
             and (
-                history_reader.snapshot_profile(version) != history_reader.SNAPSHOT_24
+                history_reader.snapshot_profile(version)
+                not in history_reader.SNAPSHOT_24_PLUS
                 or source_ready
                 or isinstance(exc, HistoryWaitTimeout)
+            )
+            and (
+                not getattr(exc, "history_audited_disconnect", False)
+                or args.command in ("start", "reset")
             )
             and history_recovery.exit_retry_eligible(sys.modules[__name__], data, exc)
         ):
@@ -6092,7 +6418,7 @@ def launch_client(path, data, args, version, exported, owner=None):
         history_recovery.report_compatibility_refusal(
             _history_compatibility_refusal(exc)
         )
-        if not concise:
+        if not concise and not getattr(exc, "history_write_intent_unresolved", False):
             startup_output.line(
                 f"oc-box: history sync pending: {exc}\nContainer data retained. Retry with 'oc-box sync'.",
                 file=sys.stderr,
@@ -6114,6 +6440,7 @@ def resource_ids(kind, ident):
 
 def remove_resources(data, *, keep_home=False):
     # Only resources carrying this exact workspace ownership label are eligible.
+    removed_volumes = set()
     for kind in ("container", "volume", "network"):
         if kind == "volume" and keep_home:
             continue
@@ -6140,6 +6467,33 @@ def remove_resources(data, *, keep_home=False):
                     ident,
                     capture=True,
                 )
+            if kind == "volume":
+                removed_volumes.add(ident)
+    slot_volume = data.get("slot_volume")
+    if (
+        not keep_home
+        and isinstance(slot_volume, str)
+        and slot_volume
+        and slot_volume not in removed_volumes
+    ):
+        try:
+            expected_slot = runtime_slot.slot_volume_name(data.get("id"))
+        except runtime_slot.SlotError:
+            raise BoxError("Invalid workspace ID for runtime slot volume.") from None
+        if slot_volume != expected_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+        exists = podman("volume", "exists", slot_volume, capture=True, check=False)
+        if exists.returncode == 0:
+            info = json.loads(
+                podman("volume", "inspect", slot_volume, capture=True).stdout
+            )[0]
+            if not runtime_slot.is_valid_slot_volume_info(
+                info, sys.modules[__name__], data["id"], slot_volume
+            ):
+                raise BoxError(f"Ownership mismatch for volume {slot_volume}")
+            podman("volume", "rm", slot_volume, capture=True)
+        elif exists.returncode != 1:
+            raise BoxError(f"Cannot check runtime slot volume {slot_volume}.")
     # Base images are shared cache. Never prune them globally.
 
 
@@ -6185,7 +6539,9 @@ def purge(path, data, args):
         or runtime_safeguard.entrypoint_migration.durable_registry(data)
     ):
         raise BoxError(_GUARDED_PURGE_RESELECT)
-    if not data.get("restore_incomplete") or args.all or args.delete_sessions:
+    uninitialized_slot = bool(data.get("slot_volume")) and data.get("ready") is False
+    skip_history = bool(data.get("restore_incomplete")) or uninitialized_slot
+    if not skip_history or args.all or args.delete_sessions:
         try:
             dependencies.require("history")
         except dependencies.DependencyError as exc:
@@ -6209,7 +6565,7 @@ def purge(path, data, args):
             + data["id"]
             + "' to retain project files and host history."
         )
-    if not data.get("restore_incomplete") or args.all or args.delete_sessions:
+    if not skip_history or args.all or args.delete_sessions:
         release = detect_opencode_release()
         if opencode_compat.major(release) != opencode_compat.major(
             data.get("opencode_version", "1.0.0")
@@ -6231,7 +6587,7 @@ def purge(path, data, args):
     try:
         if (
             not (args.delete_sessions or args.all)
-            and not data.get("restore_incomplete")
+            and not skip_history
             and inspect_owned(data)
             and Path(data["project"]).is_dir()
         ):
@@ -6537,10 +6893,47 @@ def parser():
         action="store_true",
         help="V2 owning start/reset/web only: skip vault use for this launch without changing saved policy",
     )
+    live_history_sync_choice = result.add_mutually_exclusive_group()
+    live_history_sync_choice.add_argument(
+        "--live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=True,
+        default=None,
+        help="V2 owning start/reset/web only: save and enable paced background history sync during the session (default: on); Quit sync stays enabled",
+    )
+    live_history_sync_choice.add_argument(
+        "--no-live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=False,
+        help="V2 owning start/reset/web only: save and disable paced background history sync during the session; Quit sync stays enabled",
+    )
+    live_history_sync_sidebar_choice = result.add_mutually_exclusive_group()
+    live_history_sync_sidebar_choice.add_argument(
+        "--live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=True,
+        default=None,
+        help="V2 owning start/reset/web only: save and show live history sync status in the right sidebar when live sync is enabled (default: on)",
+    )
+    live_history_sync_sidebar_choice.add_argument(
+        "--no-live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=False,
+        help="V2 owning start/reset/web only: save and hide live history sync status in the right sidebar (requires live history sync)",
+    )
     result.add_argument(
         "--runtime-guard",
         action="store_true",
         help="enroll an existing stopped V2 workspace in isolated runtime preflight",
+    )
+    result.add_argument(
+        "--runtime-slots",
+        action="store_true",
+        help="create or launch a read-only digest-slot V2 workspace on stock Podman",
     )
     conversion = result.add_mutually_exclusive_group()
     conversion.add_argument(
@@ -6701,6 +7094,7 @@ def secrets_parser():
             "Actions:\n"
             "  init     Create a new encrypted vault; never replace an existing one.\n"
             "  set      Add or replace the named secret using a masked prompt.\n"
+            "  get      Verify the named secret in a masked interactive host viewer.\n"
             "  list     Unlock the vault and show credential names only.\n"
             "  remove   Remove the named secret from the vault.\n"
             "  passwd   Unlock the vault and re-encrypt it with a new passphrase."
@@ -6708,11 +7102,11 @@ def secrets_parser():
     )
     parser.add_argument(
         "action",
-        choices=("init", "set", "list", "remove", "passwd"),
+        choices=("init", "set", "get", "list", "remove", "passwd"),
         help="vault operation; see action details below",
     )
     parser.add_argument(
-        "name", nargs="?", help="credential environment name for set/remove"
+        "name", nargs="?", help="credential environment name for set/get/remove"
     )
     parser.add_argument(
         "--min-passphrase-length",
@@ -6724,8 +7118,8 @@ def secrets_parser():
 
 def secrets_command(argv):
     args = secrets_parser().parse_args(argv)
-    if (args.action in ("set", "remove")) != (args.name is not None):
-        raise BoxError("Use a credential NAME only with secrets set/remove.")
+    if (args.action in ("set", "get", "remove")) != (args.name is not None):
+        raise BoxError("Use a credential NAME only with secrets set/get/remove.")
     if args.min_passphrase_length is not None and args.action not in ("init", "passwd"):
         raise BoxError("--min-passphrase-length applies only to secrets init/passwd.")
     if os.environ.get("OC_BOX_CONTAINER") == "1":
@@ -7020,6 +7414,8 @@ def main(argv=None):
         args.command, args.port, args.no_open = "web", web.port, web.no_open
         args.web_session = web.session
         args.no_vault = web.no_vault
+        args.live_history_sync = web.live_history_sync
+        args.live_history_sync_sidebar = web.live_history_sync_sidebar
         args.attachments = web.attachments
         args.log_dir = web.log_dir
         args.journald = web.journald
@@ -7189,7 +7585,11 @@ def _reset_request(path, data, args):
         raise BoxError(migration.PENDING)
     if migration.RETIRE in data:
         raise BoxError(migration.RETIRE_PENDING)
-    if migration.RECEIPT in data or runtime_safeguard.load(box, path) is not None:
+    if (
+        migration.RECEIPT in data
+        or runtime_safeguard.load(box, path) is not None
+        or data.get("slot_volume")
+    ):
         raise BoxError(
             "Reset is unavailable on a runtime-guarded workspace. Use guarded start or sync with the admitted version, or back up the workspace."
         )
@@ -7217,6 +7617,24 @@ def _reset_request(path, data, args):
         ):
             raise BoxError(
                 "Clipboard symlink options require --host-clipboard or a saved enabled preference on a native launch."
+            )
+    if getattr(args, "live_history_sync_sidebar", None) is not None:
+        if __package__:
+            from . import workspace_preferences
+        else:
+            import workspace_preferences
+        saved = workspace_ui_preferences(path, data)
+        effective = (
+            saved.get(
+                "live_history_sync",
+                workspace_preferences.DEFAULT_LIVE_HISTORY_SYNC,
+            )
+            if args.live_history_sync is None
+            else args.live_history_sync
+        )
+        if not effective:
+            raise BoxError(
+                "Live history sync sidebar options require --live-history-sync or a saved enabled preference."
             )
     if args.host_file_open is True and request.settings.get(
         "podman_args", data.get("podman_args")
@@ -7354,6 +7772,35 @@ def _main_command(args, argv):
         raise BoxError(
             f"--{owning_start_option.replace('_', '-')} applies only to owning start on a registered workspace."
         )
+    if getattr(args, "runtime_slots", False):
+        if (
+            args.command != "start"
+            or args.status
+            or args.about
+            or args.version
+            or args.json
+        ):
+            raise BoxError("--runtime-slots applies only to owning start.")
+        if getattr(args, "convert_legacy_container", False) or getattr(
+            args, "rebuild_legacy_container", False
+        ):
+            raise BoxError(
+                "--runtime-slots cannot be combined with legacy container conversion or rebuild."
+            )
+        if getattr(args, "import_session", None):
+            raise BoxError("--runtime-slots cannot be used with --import-session.")
+        if getattr(args, "device", None) or getattr(args, "clear_devices", False):
+            raise BoxError(
+                "--runtime-slots cannot be used with --device or --clear-devices."
+            )
+        if getattr(args, "podman_arg", None) or getattr(
+            args, "clear_podman_args", False
+        ):
+            raise BoxError(
+                "--runtime-slots cannot be used with --podman-arg or --clear-podman-args."
+            )
+        if args.distro and distro_name(args.distro) == "alpine":
+            raise BoxError("--runtime-slots does not support Alpine.")
     if args.command == "runtime-check":
         raise BoxError("Use 'oc-box runtime-check VERSION' with no workspace options.")
     _validate_table_options(args)
@@ -7439,6 +7886,26 @@ def _main_command(args, argv):
     ):
         raise BoxError(
             "--no-vault applies only to an owning OpenCode 2.x start/reset/web launch."
+        )
+    if (
+        getattr(args, "live_history_sync", None) is not None
+        or getattr(args, "live_history_sync_sidebar", None) is not None
+    ) and (
+        args.command not in ("start", "reset", "web")
+        or args.status
+        or args.about
+        or args.version
+        or args.json
+    ):
+        raise BoxError(
+            "--live-history-sync/--no-live-history-sync and sidebar options apply only to an owning OpenCode 2.x start/reset/web launch."
+        )
+    if (
+        getattr(args, "live_history_sync", None) is False
+        and getattr(args, "live_history_sync_sidebar", None) is not None
+    ):
+        raise BoxError(
+            "Live history sync sidebar options require --live-history-sync or a saved enabled preference."
         )
     if args.command == "completion":
         raise BoxError("Use 'oc-box completion bash' with no workspace options.")
@@ -7882,6 +8349,17 @@ def _main_command(args, argv):
             _validate_web_release(args, version)
         if args.no_vault and opencode_compat.major(version) != 2:
             raise BoxError("--no-vault requires native OpenCode 2.x.")
+        if args.live_history_sync is not None and opencode_compat.major(version) != 2:
+            raise BoxError(
+                "--live-history-sync/--no-live-history-sync require native OpenCode 2.x."
+            )
+        if (
+            args.live_history_sync_sidebar is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
+            )
         if args.image_preview:
             image_preview_snapshot = validate_image_preview(version)
         validate_host_file_open(args, version)
@@ -7890,10 +8368,40 @@ def _main_command(args, argv):
         configure_host_clipboard(args, version)
         if opencode_compat.major(version) == 2:
             check_private_output()
+        chosen_distro = distro_name(args.distro or host_default())
+        if getattr(args, "runtime_slots", False):
+            if chosen_distro == "alpine":
+                raise BoxError("--runtime-slots does not support Alpine.")
+            if (
+                opencode_compat.major(version) != 2
+                or runtime_safeguard.release_key(version) is None
+            ):
+                raise BoxError(
+                    "--runtime-slots requires a stable native OpenCode 2.x release."
+                )
+            runtime_safeguard.entrypoint_migration.engine_environment(
+                sys.modules[__name__]
+            )
+            runtime_safeguard.check_slot_engine(sys.modules[__name__])
         args._opencode_release = version
-        path, data = create_workspace(
-            project, distro_name(args.distro or host_default())
-        )
+        if getattr(args, "runtime_slots", False):
+
+            def _slot_extra(ident):
+                updates = {
+                    "slot_volume": runtime_slot.slot_volume_name(ident),
+                    "opencode_version": version,
+                    "ready": False,
+                }
+                for name in ("cpus", "memory"):
+                    if getattr(args, name):
+                        updates[name] = getattr(args, name)
+                if args.pids_limit is not None:
+                    updates["pids"] = args.pids_limit
+                return updates
+
+            path, data = create_workspace(project, chosen_distro, extra=_slot_extra)
+        else:
+            path, data = create_workspace(project, chosen_distro)
     if data.get("version") != 2:
         raise BoxError(
             "This workspace uses the retired experimental tool-routing design. Purge it with the older launcher before creating a new environment."
@@ -7977,7 +8485,10 @@ def _main_command(args, argv):
                     args.clear_podman_args if reset_selection is None else False,
                     args.no_vault,
                     args.image_preview is not None,
+                    args.live_history_sync is not None,
+                    args.live_history_sync_sidebar is not None,
                     getattr(args, "runtime_guard", False),
+                    getattr(args, "runtime_slots", False),
                     getattr(args, "convert_legacy_container", False),
                     getattr(args, "rebuild_legacy_container", False),
                 )
@@ -8067,6 +8578,13 @@ def _main_command(args, argv):
                 raise BoxError(
                     "An attached web client cannot change vault use; exit the owning launcher before a --no-vault launch."
                 )
+            if (
+                args.live_history_sync is not None
+                or args.live_history_sync_sidebar is not None
+            ):
+                raise BoxError(
+                    "An attached web client cannot change live history sync; exit the owning launcher before using --live-history-sync/--no-live-history-sync or sidebar options."
+                )
             with workspace_service.attach(
                 sys.modules[__name__], path, data
             ) as connection:
@@ -8142,8 +8660,97 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             isolated=True
         )
         return _launch_persisted_sync(path, data, version)
+    if getattr(args, "runtime_slots", False) and not data.get("slot_volume"):
+        raise BoxError(
+            "--runtime-slots cannot be enabled on an existing standard workspace; "
+            "create a new workspace with --runtime-slots instead."
+        )
+    created_slot_container = False
+    if (
+        args.command == "start"
+        and data.get("slot_volume")
+        and record is None
+        and data.get("ready") is False
+    ):
+        try:
+            expected_slot = runtime_slot.slot_volume_name(data.get("id"))
+        except runtime_slot.SlotError:
+            raise BoxError("Invalid workspace ID for runtime slot volume.") from None
+        if data.get("slot_volume") != expected_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+        if data.get("distro") == "alpine":
+            raise BoxError("--runtime-slots does not support Alpine.")
+        if args.distro and distro_name(args.distro) != data["distro"]:
+            raise BoxError(
+                f"Existing digest-slot workspace uses {data['distro']}; "
+                "changing the distribution is unavailable on a digest-slot workspace."
+            )
+        if getattr(args, "import_session", None):
+            raise BoxError("--runtime-slots cannot be used with --import-session.")
+        if getattr(args, "convert_legacy_container", False) or getattr(
+            args, "rebuild_legacy_container", False
+        ):
+            raise BoxError(
+                "--runtime-slots cannot be combined with legacy container conversion or rebuild."
+            )
+        if data.get("devices") or args.device or args.clear_devices:
+            raise BoxError(
+                "--runtime-slots cannot be used with custom device mappings."
+            )
+        if data.get("podman_args") or args.podman_arg or args.clear_podman_args:
+            raise BoxError(
+                "--runtime-slots cannot be used with custom Podman arguments."
+            )
+        engine_env = migration.engine_environment(sys.modules[__name__])
+        if inspect_owned(data, local_only=True, env=engine_env) is None:
+            live_version = (
+                getattr(args, "_opencode_release", None) or detect_opencode_release()
+            )
+            if (
+                opencode_compat.major(live_version) != 2
+                or runtime_safeguard.release_key(live_version) is None
+            ):
+                raise BoxError(
+                    "--runtime-slots requires a stable native OpenCode 2.x release."
+                )
+            recorded_version = data.get("opencode_version")
+            if recorded_version is not None:
+                recorded_key = runtime_safeguard.release_key(recorded_version)
+                if recorded_key is None or (
+                    runtime_safeguard.release_key(live_version) < recorded_key
+                ):
+                    raise BoxError(
+                        "The host OpenCode release is below or outside this digest-slot "
+                        "workspace's recorded OpenCode 2.x baseline."
+                    )
+            if args.pids_limit is not None and args.pids_limit < 32:
+                raise BoxError("--pids-limit must be at least 32.")
+            runtime_safeguard.check_slot_engine(sys.modules[__name__])
+            args._opencode_release = live_version
+            if recorded_version is None:
+                data["opencode_version"] = live_version
+            for name in ("cpus", "memory"):
+                if getattr(args, name):
+                    data[name] = getattr(args, name)
+            if args.pids_limit is not None:
+                data["pids"] = args.pids_limit
+            create_container(
+                path,
+                data,
+                environment=engine_env,
+                slot_volume=expected_slot,
+            )
+            created_slot_container = True
+    pre_enrollment_slot_purge = (
+        args.command == "purge"
+        and record is None
+        and bool(data.get("slot_volume"))
+        and data.get("ready") is False
+    )
     guard = (
         record is not None
+        or (bool(data.get("slot_volume")) and not pre_enrollment_slot_purge)
+        or getattr(args, "runtime_slots", False)
         or migration.RETIRE in data
         or getattr(args, "runtime_guard", False)
         or explicit
@@ -8185,10 +8792,26 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         or getattr(args, "host_file_open", None) is True
         or args.host_drop is True
         or effective_host_clipboard(args)
+        or getattr(args, "live_history_sync", None) is not None
+        or getattr(args, "live_history_sync_sidebar", None) is not None
     ):
         version = getattr(args, "_opencode_release", None) or detect_opencode_release()
         if args.image_preview and image_preview_snapshot is None:
             image_preview_snapshot = validate_image_preview(version)
+        if (
+            getattr(args, "live_history_sync", None) is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--live-history-sync/--no-live-history-sync require native OpenCode 2.x."
+            )
+        if (
+            getattr(args, "live_history_sync_sidebar", None) is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
+            )
         validate_host_file_open(args, version, data)
         args._opencode_release = version
         configure_host_clipboard(args, version)
@@ -8230,6 +8853,21 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         configure_host_clipboard_preferences(
             path, data, args, getattr(args, "_opencode_release", None), **defer
         )
+        configure_live_history_sync(
+            path,
+            data,
+            args,
+            getattr(args, "_opencode_release", None),
+            saved=saved,
+            **defer,
+        )
+    elif args.command == "web":
+        configure_live_history_sync(
+            path,
+            data,
+            args,
+            args._opencode_release,
+        )
     if reset is not None and reset.mode == "client":
         if args.no_vault:
             version = (
@@ -8269,6 +8907,11 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             and args.distro
             and distro_name(args.distro) != data["distro"]
         ):
+            if data.get("slot_volume"):
+                raise BoxError(
+                    f"Existing digest-slot workspace uses {data['distro']}; "
+                    "changing the distribution is unavailable on a digest-slot workspace."
+                )
             raise BoxError(
                 f"Existing workspace uses {data['distro']}. Use 'oc-box reset --recreate --distro {args.distro}' to switch."
             )
@@ -8294,11 +8937,31 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             desired = workspace_reset.settings_for_recreation(data, reset, DISTROS)
             check_resource_controllers(desired)
             workspace_reset.save_preferences(sys.modules[__name__], path, data, reset)
+            if (
+                args.live_history_sync is not None
+                or args.live_history_sync_sidebar is not None
+            ):
+                _persist_live_history_sync(
+                    path,
+                    data,
+                    live_history_sync=args.live_history_sync,
+                    live_history_sync_sidebar=args.live_history_sync_sidebar,
+                )
             remove_resources(data, keep_home=True)
             data = desired
             atomic_json(path, data)
         elif reset.mode == "client":
             workspace_reset.save_preferences(sys.modules[__name__], path, data, reset)
+            if (
+                args.live_history_sync is not None
+                or args.live_history_sync_sidebar is not None
+            ):
+                _persist_live_history_sync(
+                    path,
+                    data,
+                    live_history_sync=args.live_history_sync,
+                    live_history_sync_sidebar=args.live_history_sync_sidebar,
+                )
         else:
             raise BoxError(
                 "Reset action changed before launch; retry 'oc-box reset --plan'."
@@ -8306,13 +8969,13 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         if reset is None:
             for name in ("cpus", "memory"):
                 if getattr(args, name):
-                    if inspect_owned(data):
+                    if not created_slot_container and inspect_owned(data):
                         raise BoxError("Change resource limits using 'oc-box reset'.")
                     data[name] = getattr(args, name)
             if args.pids_limit is not None:
                 if args.pids_limit < 32:
                     raise BoxError("--pids-limit must be at least 32.")
-                if inspect_owned(data):
+                if not created_slot_container and inspect_owned(data):
                     raise BoxError("Change resource limits using 'oc-box reset'.")
                 data["pids"] = args.pids_limit
             atomic_json(path, data)

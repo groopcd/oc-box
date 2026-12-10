@@ -48,6 +48,8 @@ MAX_SMALL = 4 * 1024 * 1024
 MAX_HOST_CIPHERTEXT = MAX_SMALL + 64 * 1024
 MAX_BACKUP = 16 * 1024**4
 PROGRESS_INTERVAL = 1.0
+CLASSIC_RECIPIENT_RE = re.compile(r"age1[0-9a-z]{58}")
+CLASSIC_SECRET_RE = re.compile(r"AGE-SECRET-KEY-1[0-9A-Z]{58}")
 
 
 class BackupError(Exception):
@@ -214,12 +216,21 @@ def digest(path, *, progress=None):
     return result
 
 
+def _secret_lines(content):
+    return [
+        line.strip()
+        for line in content.decode("ascii", errors="replace").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+
+
 def validate_recipients(recipients):
     if len(recipients) > 16 or any(
-        not re.fullmatch(r"age1[0-9a-z]{58}", value) for value in recipients
+        not isinstance(value, str) or not CLASSIC_RECIPIENT_RE.fullmatch(value)
+        for value in recipients
     ):
         raise BackupError(
-            "Backup recipients must be at most 16 native age X25519 public keys (age1...). Plugins and SSH recipients are not accepted in format v1."
+            "Backup recipients must be at most 16 native classic age X25519 public keys (age1...). Post-quantum (age1pq1...), plugin, and SSH recipients are not accepted in format v1/v2; generate a classic key with 'age-keygen -pq=false' on age 1.4+."
         )
 
 
@@ -347,14 +358,39 @@ def _passphrase_tool(command, phrase, *, source=None, prompts=(b"Enter passphras
                 process.wait()
 
 
+def generate_identity():
+    try:
+        private = small(["age-keygen", "-pq=false"])
+    except BackupError as exc:
+        if isinstance(exc.__cause__, (OSError, subprocess.TimeoutExpired)):
+            raise
+        private = small(["age-keygen"])
+    lines = _secret_lines(private)
+    if (
+        len(private) > 16384
+        or len(lines) != 1
+        or not CLASSIC_SECRET_RE.fullmatch(lines[0])
+    ):
+        raise BackupError(
+            "Unexpected age-keygen identity output; classic age X25519 keys are required in format v1/v2 (use 'age-keygen -pq=false' on age 1.4+)."
+        )
+    recipient = (
+        small(["age-keygen", "-y"], data=private)
+        .decode("ascii", errors="replace")
+        .strip()
+    )
+    if not CLASSIC_RECIPIENT_RE.fullmatch(recipient):
+        raise BackupError(
+            "Unexpected age-keygen recipient output; classic age X25519 keys are required in format v1/v2 (use 'age-keygen -pq=false' on age 1.4+)."
+        )
+    return private, recipient
+
+
 def generate_key(recipients, output, *, minimum=None):
     tools()
     validate_recipients(recipients)
     minimum = passphrase_minimum(recipients, minimum)
-    private = small(["age-keygen"])
-    recipient = small(["age-keygen", "-y"], data=private).decode().strip()
-    if not re.fullmatch(r"age1[0-9a-z]{58}", recipient):
-        raise BackupError("Unexpected age-keygen recipient output.")
+    private, recipient = generate_identity()
     command = ["age", "--encrypt", "--output", str(output)]
     if recipients:
         for value in recipients:
@@ -405,21 +441,14 @@ def load_key(path, identities):
                 prefix = source.read(65536)
             # Validate the exact bytes that age will read, not a pathname that
             # could be swapped into a plugin/SSH identity after the check.
-            lines = [
-                line.strip()
-                for line in prefix.decode("ascii", errors="replace").splitlines()
-                if line.strip() and not line.startswith("#")
-            ]
+            lines = _secret_lines(prefix)
             if (
                 not lines
-                or any(
-                    not re.fullmatch(r"AGE-SECRET-KEY-1[0-9A-Z]{58}", line)
-                    for line in lines
-                )
+                or any(not CLASSIC_SECRET_RE.fullmatch(line) for line in lines)
                 or len(prefix) >= 65536
             ):
                 raise BackupError(
-                    "Use a native unencrypted age X25519 identity file (0600), not a plugin/SSH identity. Passphrase-protected backups instead prompt through age directly."
+                    "Use a native unencrypted classic age X25519 identity file (0600), not a post-quantum (AGE-SECRET-KEY-PQ-1...), plugin, or SSH identity; generate one with 'age-keygen -pq=false' on age 1.4+. Passphrase-protected backups instead prompt through age directly."
                 )
             memory = stack.enter_context(memory_file(prefix))
             descriptors.append(memory.fileno())
@@ -436,22 +465,20 @@ def load_key(path, identities):
             private = small(
                 command,
                 timeout=300,
-                tty_errors=not secret_prompt.operation_active(),
+                tty_errors=not identities and not secret_prompt.operation_active(),
                 pass_fds=tuple(descriptors),
             )
     # The decrypted key envelope is untrusted archive input too. Do not feed
     # arbitrary identity/plugin lines from it to a subsequent age invocation.
-    lines = [
-        line.strip()
-        for line in private.decode("ascii", errors="replace").splitlines()
-        if line.strip() and not line.startswith("#")
-    ]
+    lines = _secret_lines(private)
     if (
         len(private) > 16384
         or len(lines) != 1
-        or not re.fullmatch(r"AGE-SECRET-KEY-1[0-9A-Z]{58}", lines[0])
+        or not CLASSIC_SECRET_RE.fullmatch(lines[0])
     ):
-        raise BackupError("Invalid backup key envelope.")
+        raise BackupError(
+            "Invalid backup key envelope. Classic age X25519 keys are required in format v1/v2 (use 'age-keygen -pq=false' on age 1.4+)."
+        )
     return private
 
 

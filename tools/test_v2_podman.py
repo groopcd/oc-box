@@ -1549,11 +1549,9 @@ def run(root, v1, v2, distro, *, resume=False):
                 )
             }
             identity = root / "age-identity.txt"
-            identity.write_bytes(crypto.small(["age-keygen"]))
+            private, recipient = crypto.generate_identity()
+            identity.write_bytes(private)
             identity.chmod(0o600)
-            recipient = (
-                crypto.small(["age-keygen", "-y", str(identity)]).decode().strip()
-            )
             for portable in (False, True):
                 kind = "portable" if portable else "full"
                 output = root / (kind + ".ocbox")

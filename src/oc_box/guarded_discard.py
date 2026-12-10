@@ -19,6 +19,7 @@ if __package__:
         podman_config_layers,
         private_memory,
         runtime_safeguard,
+        runtime_slot,
         uninstall_tty,
         workspace_control,
         workspace_identity,
@@ -32,6 +33,7 @@ else:
     import podman_config_layers
     import private_memory
     import runtime_safeguard
+    import runtime_slot
     import uninstall_tty
     import workspace_control
     import workspace_identity
@@ -118,18 +120,17 @@ def _require_plain_history_runtime(guard):
     _require(
         keys == legacy
         or (
-            keys == (*legacy, "layout")
+            keys in ((*legacy, "layout"), (*legacy, "layout", "slot_volume"))
             and guard.layout == "npm-global"
+            and getattr(guard, "slot_volume", "") == ""
             and getattr(native_runtime_guard, "LEGACY_LAYOUT", None) == "npm-global"
         ),
         "Guarded purge history does not support this runtime layout.",
     )
     _require(
-        guard.ready is True
-        and guard.version in opencode_v2_io.HISTORY_SOURCE_PURGE_RELEASES,
-        "Guarded purge history requires a ready native runtime with verified quiet-source behavior ("
-        + ", ".join(sorted(opencode_v2_io.HISTORY_SOURCE_PURGE_RELEASES))
-        + ").",
+        guard.ready is True and opencode_v2_io.history_source_2x(guard.version),
+        "Guarded purge history requires a ready canonical stable OpenCode 2.x "
+        "(>= 2.4.0) runtime with verified quiet-source capabilities.",
     )
 
 
@@ -1183,7 +1184,7 @@ class Engine:
                 kind == "container"
                 and _ID.fullmatch(target)
                 or kind == "volume"
-                and re.fullmatch(r"oc-box-home-[a-f0-9]{32}", target)
+                and re.fullmatch(r"oc-box-(?:home|slots)-[a-f0-9]{32}", target)
             ),
             "The reviewed removal selector is invalid.",
         )
@@ -1209,9 +1210,10 @@ class Plan:
     container: tuple | None
     volume: tuple | None
     other_resources: tuple
+    slot_volume: tuple | None = None
 
 
-def _old_container(data, container_id, rows):
+def _old_container(data, container_id, rows, *, expected_slot_name=None):
     name = data["container"]
     _require(
         all(
@@ -1251,10 +1253,29 @@ def _old_container(data, container_id, rows):
         and row["HostConfig"]["RestartPolicy"]["Name"] in ("", "no"),
         "The selected container is not verified stopped and standalone. Stop it explicitly before disposal.",
     )
-    mounts = row["Mounts"]
+    mounts = row.get("Mounts")
+    slot_name = f"oc-box-slots-{data['id']}"
+    registered_slot = data.get("slot_volume")
+    _require(
+        registered_slot in (None, slot_name)
+        and expected_slot_name in (None, slot_name),
+        "The workspace runtime-slot binding could not be verified.",
+    )
+    slot_allowed = expected_slot_name == slot_name or registered_slot == slot_name
     _require(
         isinstance(mounts, list)
-        and len(mounts) == 2
+        and all(isinstance(mount, dict) for mount in mounts)
+        and (
+            len(mounts) == 2
+            or (
+                slot_allowed
+                and len(mounts) == 3
+                and any(
+                    runtime_slot.is_valid_slot_mount(mount, slot_name)
+                    for mount in mounts
+                )
+            )
+        )
         and any(
             mount.get("Type") == "bind"
             and mount.get("Source") == data["project"]
@@ -1501,6 +1522,66 @@ def _volume(data, scope, volume, selected, known, *, stale=False):
         return binding
 
 
+def _slot_volume(
+    data, scope, slot_vol, selected, known, *, stale=False, expected_slot_name=None
+):
+    slot_name = f"oc-box-slots-{data['id']}"
+    registered_slot = data.get("slot_volume")
+    _require(
+        registered_slot in (None, slot_name)
+        and expected_slot_name in (None, slot_name),
+        "The workspace runtime-slot binding could not be verified.",
+    )
+    slot_allowed = expected_slot_name == slot_name or registered_slot == slot_name
+    base = Path(scope[2][0])
+    directory = base / slot_name
+    if slot_vol is None:
+        _require(
+            (selected is None or len(selected["Mounts"]) == 2) and _absent(directory),
+            "The original runtime-slot volume is missing or retains unverified storage.",
+        )
+        return None
+    _require(
+        slot_allowed,
+        "An unexpected runtime-slot volume exists for a non-slot workspace.",
+    )
+    directory, mount = _local_volume(slot_vol, base)
+    labels = slot_vol.get("Labels") or {}
+    _require(
+        slot_vol["Name"] == slot_name
+        and slot_vol.get("Anonymous", False) is False
+        and labels.get("io.oc-box.workspace") == data["id"]
+        and labels.get(runtime_slot.ROLE_LABEL) == runtime_slot.SLOT_ROLE
+        and slot_vol["MountCount"] == 0,
+        "The original unused runtime-slot volume could not be verified.",
+    )
+    stamp = _identity(mount)
+    parent = _identity(directory)
+    binding = (slot_name, stamp, slot_vol["CreatedAt"], parent)
+    _require(
+        all(
+            item[0] == scope[2][1][0] and item[2] == scope[2][1][2]
+            for item in (stamp, parent)
+        )
+        and (
+            expected_slot_name == slot_name
+            or registered_slot == slot_name
+            or known == binding
+        ),
+        "The original runtime-slot volume filesystem identity could not be verified.",
+    )
+    if selected is not None:
+        _require(
+            any(
+                runtime_slot.is_valid_slot_mount(item, slot_name)
+                and item.get("Source") == str(mount)
+                for item in selected["Mounts"]
+            ),
+            "The old container does not use the verified runtime-slot volume.",
+        )
+    return binding
+
+
 def _other_consumers(
     data,
     container_id,
@@ -1511,10 +1592,12 @@ def _other_consumers(
     scope,
     *,
     missing_bind=None,
+    slot_name=None,
 ):
     name = data["home_volume"]
+    owned_volumes = {name} if slot_name is None else {name, slot_name}
     for volume in volume_rows:
-        if volume["Name"] == name:
+        if volume["Name"] in owned_volumes:
             continue
         directory, mount = _local_volume(volume, scope[2][0])
         _require(
@@ -1538,7 +1621,7 @@ def _other_consumers(
         )
         for item in row["Mounts"]:
             _require(
-                item.get("Name") != name,
+                item.get("Name") not in owned_volumes,
                 "Another container still references the original private home.",
             )
             kind = item["Type"]
@@ -1578,7 +1661,13 @@ def _registered(box, path, ident):
     )
     guard = runtime_safeguard.load(box, path)
     _require(
-        guard is not None and guard.volume == registration.home_volume,
+        guard is not None
+        and guard.volume == registration.home_volume
+        and (
+            getattr(guard, "layout", native_runtime_guard.LEGACY_LAYOUT)
+            != native_runtime_guard.SLOT_LAYOUT
+            or getattr(guard, "slot_volume", "") == f"oc-box-slots-{ident}"
+        ),
         "This disposal mode requires a valid matching guarded runtime record.",
     )
     if entrypoint_migration.RECEIPT in data:
@@ -1595,6 +1684,7 @@ class Resources:
     container: tuple | None
     volume: tuple | None
     other_resources: tuple
+    slot_volume: tuple | None = None
 
 
 def _review_resources(
@@ -1608,31 +1698,39 @@ def _review_resources(
     stale=False,
     missing_bind=None,
     exact_pair=False,
+    expected_slot_name=None,
 ):
     """Review canonical objects using the bound local engine, without mutations."""
     scope = engine.scope()
     containers, volumes = engine.catalog("container"), engine.catalog("volume")
     rows = engine.inspect("container", containers)
-    selected = _old_container(data, container_id, rows)
+    selected = _old_container(
+        data, container_id, rows, expected_slot_name=expected_slot_name
+    )
     if selected is not None:
         container_id = selected["Id"]
     elif container_id is None and reviewed is not None and reviewed.container:
         container_id = reviewed.container[0]
     name = registration.home_volume
+    slot_name = f"oc-box-slots-{data['id']}"
     # Native LookupVolume falls back to unique prefixes even without --force.
     # Never leave a pre-existing prefix neighbor as a possible rm target.
     _require(
         not any(
-            candidate != name and candidate.startswith(name) for candidate in volumes
+            candidate != prefix and candidate.startswith(prefix)
+            for prefix in (name, slot_name)
+            for candidate in volumes
         ),
         "Another volume matches the original name as a prefix.",
     )
     volume_rows = engine.inspect("volume", volumes)
     volume = next((row for row in volume_rows if row["Name"] == name), None)
+    slot_vol = next((row for row in volume_rows if row["Name"] == slot_name), None)
+    allowed_volumes = {name} if exact_pair else {name, slot_name}
     if stale or exact_pair:
         _require(
             not any(
-                row["Name"] != name
+                row["Name"] not in allowed_volumes
                 and (row.get("Labels") or {}).get("io.oc-box.workspace") == data["id"]
                 for row in volume_rows
             ),
@@ -1644,8 +1742,21 @@ def _review_resources(
         "container", registration.container_name, present=selected is not None
     )
     engine.exists("volume", name, present=volume is not None)
+    check_slot = (
+        slot_vol is not None
+        or data.get("slot_volume") == slot_name
+        or expected_slot_name == slot_name
+        or (reviewed is not None and reviewed.slot_volume is not None)
+        or (selected is not None and len(selected["Mounts"]) == 3)
+    )
+    if check_slot:
+        engine.exists("volume", slot_name, present=slot_vol is not None)
     _require(
-        stale or selected is not None or volume is not None or reviewed is not None,
+        stale
+        or selected is not None
+        or volume is not None
+        or slot_vol is not None
+        or reviewed is not None,
         "Neither original resource could bind this Podman store. An empty store cannot establish disposal.",
     )
     if reviewed is not None:
@@ -1667,11 +1778,23 @@ def _review_resources(
         reviewed.volume if reviewed is not None else None,
         stale=stale,
     )
-    home_directory = str(Path(scope[2][0]) / name)
-    targets = (home_directory,) + (
-        ((writable or original_layer)[0],) if (writable or original_layer) else ()
+    slot_binding = _slot_volume(
+        data,
+        scope,
+        slot_vol,
+        selected,
+        reviewed.slot_volume if reviewed is not None else None,
+        stale=stale,
+        expected_slot_name=expected_slot_name,
     )
-    metadata_only = stale and selected is None and home is None
+    home_directory = str(Path(scope[2][0]) / name)
+    slot_directory = str(Path(scope[2][0]) / slot_name)
+    targets = (
+        (home_directory,)
+        + ((slot_directory,) if slot_binding is not None or check_slot else ())
+        + (((writable or original_layer)[0],) if (writable or original_layer) else ())
+    )
+    metadata_only = stale and selected is None and home is None and slot_binding is None
     namespace_targets = []
     if not metadata_only:
         mounts = _mounts()
@@ -1681,6 +1804,9 @@ def _review_resources(
         if home is not None:
             _exclusive_storage(mounts, home_directory, home[3])
             namespace_targets.append((home_directory, home[3]))
+        if slot_binding is not None:
+            _exclusive_storage(mounts, slot_directory, slot_binding[3])
+            namespace_targets.append((slot_directory, slot_binding[3]))
     engine.check_namespace(namespace_targets)
     if not metadata_only:
         _other_consumers(
@@ -1692,6 +1818,7 @@ def _review_resources(
             targets,
             scope,
             missing_bind=missing_bind,
+            slot_name=slot_name if slot_binding is not None else None,
         )
     # Protect the project (including its marker), registry/evidence, and the
     # native host store. Keep them out of even the parent's engine trees, so
@@ -1730,8 +1857,9 @@ def _review_resources(
         home,
         (
             tuple(item for item in containers if item != container_id),
-            tuple(item for item in volumes if item != name),
+            tuple(item for item in volumes if item not in {name, slot_name}),
         ),
+        slot_binding,
     )
 
 
@@ -1749,7 +1877,13 @@ def _plan(box, path, ident, engine, *, observe=None, reviewed=None):
         "The original project directory identity could not be verified.",
     )
     resources = _review_resources(
-        box, registration, data, engine, guard.container, reviewed=reviewed
+        box,
+        registration,
+        data,
+        engine,
+        guard.container,
+        reviewed=reviewed,
+        expected_slot_name=getattr(guard, "slot_volume", "") or None,
     )
     _require(
         _registered(box, path, ident) == (registration, data, guard)
@@ -1764,6 +1898,7 @@ def _plan(box, path, ident, engine, *, observe=None, reviewed=None):
         resources.container,
         resources.volume,
         resources.other_resources,
+        resources.slot_volume,
     )
 
 
@@ -1822,12 +1957,21 @@ def _workspace_lock(path, registration):
 
 def _review(plan):
     registration = plan.registration
+    slot_line = (
+        (
+            f"Remove runtime slots: {plan.slot_volume[0] if plan.slot_volume else 'already absent'}",
+        )
+        if plan.slot_volume is not None
+        or getattr(plan.guard, "layout", None) == native_runtime_guard.SLOT_LAYOUT
+        else ()
+    )
     return "\n".join(
         (
             f"Discard guarded workspace: {registration.workspace_id}",
             f"Project directory and marker retained: {json.dumps(registration.project)}",
             f"Remove stopped container: {plan.container[0] if plan.container else 'already absent'}",
             f"Remove private home: {plan.volume[0] if plan.volume else 'already absent'}",
+            *slot_line,
             "The private home includes conversations that never synced. No final sync will run.",
             "The project, host conversations, registration and original fence will be retained.",
             "No OpenCode startup, credential refresh or fence reset will occur.",
@@ -1882,9 +2026,22 @@ def discard(box, ident):
                 "The confirmed disposal plan changed; no resource was removed.",
             )
             expected = reviewed
-            for kind, target in (
-                ("container", reviewed.container[0] if reviewed.container else None),
-                ("volume", reviewed.volume[0] if reviewed.volume else None),
+            for kind, field_name, target in (
+                (
+                    "container",
+                    "container",
+                    reviewed.container[0] if reviewed.container else None,
+                ),
+                (
+                    "volume",
+                    "volume",
+                    reviewed.volume[0] if reviewed.volume else None,
+                ),
+                (
+                    "volume",
+                    "slot_volume",
+                    reviewed.slot_volume[0] if reviewed.slot_volume else None,
+                ),
             ):
                 if target is None:
                     continue
@@ -1894,7 +2051,7 @@ def discard(box, ident):
                 )
                 attempted = True
                 engine.remove(kind, target)
-                expected = replace(expected, **{kind: None})
+                expected = replace(expected, **{field_name: None})
                 _require(
                     check(reviewed=reviewed) == expected,
                     "Resource absence was not verified. No further removal was attempted.",

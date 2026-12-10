@@ -253,6 +253,199 @@ class Editor:
         return prefix + field + suffix, max(0, position)
 
 
+class Viewer:
+    """Read-only single-line viewer for verifying one stored secret on /dev/tty."""
+
+    def __init__(self, value):
+        self.chars = list(value)
+        self.cursor = 0
+        self.visible = False
+
+    def key(self, key):
+        if key == "left":
+            self.cursor = max(0, self.cursor - 1)
+        elif key == "right":
+            self.cursor = min(len(self.chars), self.cursor + 1)
+        elif key == "home":
+            self.cursor = 0
+        elif key == "end":
+            self.cursor = len(self.chars)
+        elif key == "reveal":
+            self.visible = not self.visible
+
+    def line(self, prompt, columns):
+        budget = max(1, columns - 1)  # never autowrap the last column
+        mode = "visible" if self.visible else "masked"
+        toggle = ", Ctrl+R " + ("hide" if self.visible else "show")
+        suffix = f" [{len(self.chars)} chars, {mode}{toggle}]"
+        if len(suffix) + len(prompt) + min(len(self.chars), 48) > budget:
+            suffix = f" [{len(self.chars)}, {mode}{toggle}]"
+        if len(suffix) + min(len(prompt), 14) + 12 > budget:
+            suffix = f" [{len(self.chars)} {'vis' if self.visible else 'mask'}]"
+        suffix = suffix[: max(0, budget - 1)]
+        prefix = prompt[: max(0, min(len(prompt), budget - len(suffix) - 8))]
+        available = max(0, budget - len(prefix) - len(suffix))
+        units = [safe_glyph(char) if self.visible else "*" for char in self.chars]
+        start = self.cursor
+        used = 0
+        while start and used + width(units[start - 1]) <= max(0, available - 2):
+            start -= 1
+            used += width(units[start])
+        left = "<" if start else ""
+        end = start
+        used = len(left)
+        while end < len(units):
+            extra = width(units[end])
+            reserve = 1 if end + 1 < len(units) else 0
+            if used + extra + reserve > available:
+                break
+            used += extra
+            end += 1
+        field = left + "".join(units[start:end])
+        if width(field) > available:
+            field = ""
+        if end < len(units) and width(field) < available:
+            field += ">"
+        position = min(
+            budget - 1,
+            len(prefix)
+            + len(left)
+            + sum(width(unit) for unit in units[start : self.cursor]),
+        )
+        return prefix + field + suffix, max(0, position)
+
+
+def view_secret(prompt, value):
+    """Display one stored secret on /dev/tty only; start masked and erase on exit."""
+    if operation_active():
+        raise OSError("Unsupported private operation prompt")
+    fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+    attributes = None
+    handlers = {}
+    enabled = False
+    viewer = Viewer(value)
+    pending = bytearray()
+    closed = False
+
+    def columns():
+        size = os.get_terminal_size(fd).columns
+        return size if size > 0 else 80
+
+    def cancel(*_):
+        cancel_operation()
+
+    def draw():
+        text, position = viewer.line(prompt, columns())
+        write(fd, "\r\x1b[2K" + text + "\r" + (f"\x1b[{position}C" if position else ""))
+
+    try:
+        if not os.isatty(fd):
+            raise OSError("Secret display needs a controlling terminal")
+        attributes = termios.tcgetattr(fd)
+        raw = list(attributes)
+        raw[6] = list(attributes[6])
+        raw[0] &= ~(
+            termios.ICRNL
+            | termios.INLCR
+            | termios.IGNCR
+            | termios.IXON
+            | termios.ISTRIP
+        )
+        raw[3] &= ~(
+            termios.ECHO
+            | termios.ECHONL
+            | termios.ICANON
+            | termios.IEXTEN
+            | termios.ISIG
+        )
+        raw[6][termios.VMIN] = 1
+        raw[6][termios.VTIME] = 0
+        for sig in (
+            signal.SIGINT,
+            signal.SIGTERM,
+            signal.SIGHUP,
+            signal.SIGQUIT,
+            signal.SIGTSTP,
+        ):
+            previous = signal.signal(sig, cancel)
+            handlers[sig] = previous
+        termios.tcsetattr(fd, termios.TCSAFLUSH, raw)
+        enabled = True
+        draw()
+        previous_columns = columns()
+        while True:
+            if not select.select([fd], [], [], 0.1)[0]:
+                if columns() != previous_columns:
+                    draw()
+                    previous_columns = columns()
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                raise EOFError
+            pending.extend(chunk)
+            while pending:
+                if pending[0] == 27:
+                    if len(pending) == 1:
+                        # Distinguish bare Escape from an ANSI arrow/home/end sequence.
+                        if select.select([fd], [], [], 0.05)[0]:
+                            more = os.read(fd, 4096)
+                            if more:
+                                pending.extend(more)
+                        if len(pending) == 1:
+                            closed = True
+                            return
+                    if pending.startswith(b"\x1b\x1b"):
+                        closed = True
+                        return
+                    key = next((key for key in KEYS if pending.startswith(key)), None)
+                    if key is not None:
+                        viewer.key(KEYS[key])
+                        del pending[: len(key)]
+                    elif any(key.startswith(pending) for key in KEYS):
+                        break
+                    else:
+                        sequence = re.match(rb"\x1b\[[0-?]*[ -/]*[@-~]", pending)
+                        if sequence:
+                            del pending[: sequence.end()]
+                        elif pending.startswith(b"\x1bO") and len(pending) >= 3:
+                            del pending[:3]
+                        elif len(pending) < 32 and re.fullmatch(
+                            rb"\x1b\[[0-?]*[ -/]*", pending
+                        ):
+                            break
+                        else:
+                            del pending[: min(2, len(pending))]
+                    continue
+                char = pending[0]
+                del pending[0]
+                if char in (10, 13, 4, ord("q"), ord("Q")):
+                    closed = True
+                    return
+                if char in (3, 26, 28):
+                    raise KeyboardInterrupt
+                controls = {
+                    1: "home",
+                    5: "end",
+                    18: "reveal",
+                }
+                if char in controls:
+                    viewer.key(controls[char])
+            draw()
+    finally:
+        try:
+            if enabled:
+                final = prompt + ("[closed]" if closed else "[cancelled]")
+                write(fd, "\r\x1b[2K" + final[: max(0, columns() - 1)] + "\n")
+        finally:
+            try:
+                if attributes is not None:
+                    termios.tcsetattr(fd, termios.TCSAFLUSH, attributes)
+            finally:
+                for sig, previous in handlers.items():
+                    signal.signal(sig, previous)
+                os.close(fd)
+
+
 def read_secret(prompt, *, allow_reveal=False, maximum=1024, purpose=None):
     """Mask input with a count; Ctrl+R toggles values only when allowed."""
     fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
@@ -374,7 +567,9 @@ def read_secret(prompt, *, allow_reveal=False, maximum=1024, purpose=None):
                             del pending[: sequence.end()]
                         elif pending.startswith(b"\x1bO") and len(pending) >= 3:
                             del pending[:3]
-                        elif len(pending) < 32 and pending.startswith(b"\x1b["):
+                        elif len(pending) < 32 and re.fullmatch(
+                            rb"\x1b\[[0-?]*[ -/]*", pending
+                        ):
                             break
                         else:
                             # Drop an unrecognized Alt/key sequence as a unit,

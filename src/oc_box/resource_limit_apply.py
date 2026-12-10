@@ -1,5 +1,6 @@
 """Host-only, exact-resource compute limit updates through local Podman."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
@@ -57,6 +58,7 @@ class ReserveError(LimitError):
 @dataclass
 class _Dispatch:
     started: bool = False
+    verified_noop: bool = False
 
 
 @dataclass(frozen=True)
@@ -67,10 +69,11 @@ class ReviewedTarget:
     container: str
     state: str
     started_at: str
-    resource: str
-    current: int
+    resource: str | None
+    current: int | None
     stop_token: str | None
     dispatch: _Dispatch = field(default_factory=_Dispatch, compare=False)
+    stopped_witness: str | None = None
 
     def verify_registration(self, box):
         _require(
@@ -90,6 +93,18 @@ class ReviewedTarget:
             == self.stop_token,
             "stale",
         )
+
+    @contextmanager
+    def publication_gate(self, box):
+        """Recheck at the registry rename, serialized with stop publication."""
+        control = verified.workspace_control
+        try:
+            with control.retirement_gate(self.record.row.record_path, timeout=0):
+                self.verify_registration(box)
+                self.verify_stop()
+                yield
+        except control.ControlError:
+            raise LimitError("busy") from None
 
 
 def stop_observation(path, data):
@@ -408,6 +423,7 @@ def _apply(
     prepare=None,
     reviewed=None,
     admit_cgroup=None,
+    preview=False,
 ):
     attempted = False
     try:
@@ -466,7 +482,11 @@ def _apply(
             if reviewed is not None:
                 # The stopped path additionally requires the exact reviewed
                 # state and start rather than accepting any verified stopped run.
-                _require(before.limits[reviewed.resource] == reviewed.current, "stale")
+                if reviewed.resource is not None:
+                    _require(
+                        before.limits[reviewed.resource] == reviewed.current,
+                        "stale",
+                    )
                 _require(
                     started_at == reviewed.started_at and reviewed.state == "running"
                     if started_at is not None
@@ -474,6 +494,19 @@ def _apply(
                     "stale",
                 )
             same = all(before.limits[name] == value for name, value in changes.items())
+            manual_stopped = (
+                path is not None and reviewed is not None and reviewed.resource is None
+            )
+            if manual_stopped:
+                witness = _digest(
+                    (_binding(engine, scope, before), before.host, before.resources)
+                )
+                if preview:
+                    if not same:
+                        _plan(before, changes)
+                    recheck()
+                    return witness
+                _require(witness == reviewed.stopped_witness, "stale")
             if path is None:
                 _require(
                     expected_cgroup is None
@@ -505,11 +538,11 @@ def _apply(
                     and _digest((before.host, before.resources)) == expected["post"],
                     "unverified",
                 )
-            if same:
+            if same and not manual_stopped:
                 allowed()
                 lock_current()
                 return {name: int(before.limits[name]) for name in changes}
-            flags, planned = _plan(before, changes)
+            flags, planned = ((), before.host) if same else _plan(before, changes)
             # Bind every saved/observed resource, including those absent from
             # HostConfig, to the planned after-state before journaling.
             post = _digest((planned, _planned_resources(before, planned)))
@@ -526,6 +559,11 @@ def _apply(
             allowed()
             lock_current()
             verify_stop()
+            if same:
+                # Settings may save limits already persisted by a prior live
+                # adjustment. Fence registry publication without a native write.
+                reviewed.dispatch.verified_noop = True
+                return {name: int(before.limits[name]) for name in changes}
             # A competing external Podman user still need not honor oc-box's
             # locks. Bind dispatch to the full ID and treat failed readback as
             # uncertain; never retry inside this pass.
@@ -584,6 +622,7 @@ def live(
     ``admit_cgroup(identity)`` checks capacity for the verified live cgroup.
     """
     _require(tui_limits._identity(workspace_id, container, started_at))
+    _require(reviewed is None or reviewed.resource is not None)
     changes = _requested(changes)
     page_size = os.sysconf("SC_PAGE_SIZE")
     _require(all(changes.get(name, 0) % page_size == 0 for name in ("memory", "swap")))
@@ -621,7 +660,8 @@ def offline(
     expected=None,
     prepare=None,
     reviewed: ReviewedTarget | None = None,
-) -> dict[str, int]:
+    preview=False,
+) -> dict[str, int] | str:
     """Verify persisted engine limits under the caller's lifetime workspace lock.
 
     ``prepare(witness)`` may durably record intent in a separate sidecar before
@@ -633,9 +673,18 @@ def offline(
     category; ``unverified`` means a dispatch may already have changed limits.
     An interactive review additionally requires the exact stopped generation,
     prior persisted cap and stop observation before preparing intent.
+    The explicit Settings preview returns a fingerprint of the whole persisted
+    snapshot. A confirmed Settings update must match that fingerprint.
     """
     _require(type(data) is dict and type(data.get("id")) is str)
     _require(isinstance(path, (str, Path)))
+    if preview:
+        _require(
+            reviewed is not None
+            and reviewed.resource is None
+            and expected is None
+            and prepare is None
+        )
     changes = _requested(changes)
     page_size = os.sysconf("SC_PAGE_SIZE")
     _require(all(changes.get(name, 0) % page_size == 0 for name in ("memory", "swap")))
@@ -658,4 +707,5 @@ def offline(
         expected=expected,
         prepare=prepare,
         reviewed=reviewed,
+        preview=preview,
     )

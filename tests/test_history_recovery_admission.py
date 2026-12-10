@@ -33,11 +33,19 @@ class AdmittedProcessTests(unittest.TestCase):
         error = oc_box.BoxError("History source read failed.")
         error.__cause__ = timeout
         error.history_source_read_failed = True
-        for release in ("2.3.0", "2.4.1"):
-            with self.subTest(release=release):
+        for release, audited, eligible in (
+            ("2.3.0", False, True),
+            ("2.4.1", False, False),
+            ("2.4.3", False, False),
+            ("2.4.3", True, True),
+        ):
+            with self.subTest(release=release, audited=audited):
                 data = {"opencode_version": release}
+                error.history_audited_disconnect = audited
                 timeout.history_local_cleanup_failed = False
-                self.assertTrue(recovery.exit_retry_eligible(oc_box, data, error))
+                self.assertIs(
+                    recovery.exit_retry_eligible(oc_box, data, error), eligible
+                )
                 timeout.history_local_cleanup_failed = True
                 self.assertFalse(recovery.exit_retry_eligible(oc_box, data, error))
                 self.assertEqual(
@@ -83,6 +91,41 @@ class AdmittedProcessTests(unittest.TestCase):
             stderr=subprocess.PIPE,
             **options,
         )
+
+    def test_action_deadline_is_rechecked_at_spawn_and_bounds_remaining_wait(self):
+        for after_gate, after_spawn in ((10, None), (2, 4)):
+            with self.subTest(after_gate=after_gate):
+                clock = [0]
+
+                @contextlib.contextmanager
+                def gate():
+                    clock[0] = after_gate
+                    yield
+
+                child = Mock(returncode=0)
+                child.communicate.return_value = (None, None)
+
+                def spawn(*_args, **_options):
+                    clock[0] = after_spawn
+                    return child
+
+                with (
+                    patch.object(
+                        recovery.time, "monotonic", side_effect=lambda: clock[0]
+                    ),
+                    patch.object(
+                        recovery.subprocess, "Popen", side_effect=spawn
+                    ) as popen,
+                ):
+                    if after_spawn is None:
+                        with self.assertRaisesRegex(recovery.RecoveryError, "deadline"):
+                            self.run_held(gate, timeout=10, action_deadline=10)
+                        popen.assert_not_called()
+                    else:
+                        result = self.run_held(gate, timeout=10, action_deadline=10)
+                        self.assertEqual(result.returncode, 0)
+                        popen.assert_called_once()
+                        child.communicate.assert_called_once_with(input=None, timeout=6)
 
     def test_gate_exit_error_or_interruption_reaps_the_local_process(self):
         for original in (RuntimeError("gate exit"), KeyboardInterrupt(), SystemExit(9)):

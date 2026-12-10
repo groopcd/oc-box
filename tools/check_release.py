@@ -128,12 +128,20 @@ def validate(root, *, publish=False, tag=None, release=None):
     }
 
 
-def require_listed(identity):
+def require_listed(identity, *, releases=None):
     from oc_box import update_channels
 
     channel = identity["release_channel"]
     try:
-        selected = update_channels.available_releases().get(channel)
+        if releases is None:
+            catalogue = update_channels.available_releases()
+        else:
+            if not isinstance(releases, list):
+                raise update_channels.ChannelError(
+                    "Unexpected GitHub release response."
+                )
+            catalogue = update_channels.select_release_pages(releases)
+        selected = catalogue.get(channel)
     except update_channels.ChannelError:
         selected = None
     expected = {
@@ -155,9 +163,12 @@ def main(argv=None):
     parser.add_argument("--require-listed", action="store_true")
     parser.add_argument("--tag")
     parser.add_argument("--release-json", type=Path)
+    parser.add_argument("--releases-json", type=Path)
     args = parser.parse_args(argv)
     if args.require_listed and not args.publish:
         parser.error("--require-listed requires --publish.")
+    if args.releases_json is not None and not args.require_listed:
+        parser.error("--releases-json requires --require-listed.")
     try:
         release = (
             json.loads(args.release_json.read_text())
@@ -168,7 +179,12 @@ def main(argv=None):
             args.root, publish=args.publish, tag=args.tag, release=release
         )
         if args.require_listed:
-            require_listed(result)
+            releases = (
+                json.loads(args.releases_json.read_text())
+                if args.releases_json is not None
+                else None
+            )
+            require_listed(result, releases=releases)
     except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
         # Git output and release bodies are deliberately not echoed.
         parser.exit(

@@ -151,8 +151,11 @@ class PackagingTests(unittest.TestCase):
                     sys.executable,
                     "-B",
                     "-c",
-                    "import oc_box, history_overlap_pass, guarded_purge, opencode_v2_io; "
-                    "assert callable(oc_box._bind_first_history_sync); "
+                    "import oc_box, history_overlap_writer, host_archive_service, live_history_sync, process_identity, guarded_purge, opencode_v2_io; "
+                    "assert callable(history_overlap_writer.pinned_archive_service); "
+                    "assert callable(host_archive_service.archive_session_direct); "
+                    "assert callable(live_history_sync.LiveBackgroundSync); "
+                    "assert callable(process_identity.observe_process_start); "
                     "assert callable(guarded_purge.purge); "
                     "assert len(opencode_v2_io._purge_transcript_signature('ses_test', [])) == 64",
                 ],
@@ -249,23 +252,12 @@ class PackagingTests(unittest.TestCase):
                     "workspace_control.py",
                     "guarded_devices.py",
                     "workspace_podman.py",
-                    "history_overlap_archive.py",
-                    "history_overlap_binding.py",
-                    "history_overlap_domains.py",
-                    "history_overlap_engine.py",
-                    "history_overlap_engine_config.py",
-                    "history_overlap_guest.py",
-                    "history_overlap_host_env.py",
-                    "history_overlap_host_scratch.py",
-                    "history_overlap_io.py",
-                    "history_overlap_order.py",
-                    "history_overlap_pass.py",
-                    "history_overlap_remote.py",
-                    "history_overlap_transaction.py",
+                    "process_identity.py",
                     "history_overlap_writer.py",
+                    "host_archive_service.py",
+                    "live_history_sync.py",
                     "history_reader.py",
                     "history_recovery.py",
-                    "history_volume_scratch.py",
                     "history_write_intent.py",
                     "native_tabs.py",
                     "ui_state.py",
@@ -278,6 +270,8 @@ class PackagingTests(unittest.TestCase):
                     "file_preview_tui.tsx",
                     "activity_timeline_tui.tsx",
                     "activity_timeline_events.mjs",
+                    "history_sync_tui.tsx",
+                    "history_sync_status.mjs",
                     "inline_timestamps.mjs",
                     "inline_timestamps_tui.mjs",
                     "file_preview_png.py",
@@ -340,6 +334,8 @@ class PackagingTests(unittest.TestCase):
                     "tests/smoke_native_preferences_v2.py",
                     "tests/smoke_activity_timeline_v2.py",
                     "tests/opencode_activity_timeline.test.mjs",
+                    "tests/opencode_history_sync_sidebar.test.mjs",
+                    "tests/test_history_sync_sidebar.py",
                     "tests/opencode_inline_timestamps.test.mjs",
                     "tests/smoke_image_preview_preferences_v2.py",
                     "tests/test_sync_config_preferences.py",
@@ -375,6 +371,8 @@ class PackagingTests(unittest.TestCase):
                     "src/oc_box/file_preview_tui.tsx",
                     "src/oc_box/activity_timeline_tui.tsx",
                     "src/oc_box/activity_timeline_events.mjs",
+                    "src/oc_box/history_sync_tui.tsx",
+                    "src/oc_box/history_sync_status.mjs",
                     "src/oc_box/inline_timestamps.mjs",
                     "src/oc_box/inline_timestamps_tui.mjs",
                     "src/oc_box/file_preview_png.py",
@@ -396,7 +394,7 @@ class PackagingTests(unittest.TestCase):
                     "src/oc_box/workspace_control.py",
                     *(
                         "src/oc_box/" + module
-                        for module in check_package._HISTORY_OVERLAP_RUNTIME
+                        for module in check_package._HISTORY_RUNTIME
                     ),
                     "src/oc_box/history_reader.py",
                     "src/oc_box/history_recovery.py",

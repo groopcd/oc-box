@@ -439,6 +439,128 @@ else:
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(VALUE, result.stdout + result.stderr)
 
+    def test_viewer_starts_masked_neutralizes_control_chars_and_scrolls_long_values(
+        self,
+    ):
+        viewer = secret_prompt.Viewer("head-\x1b[31m\u202e-tail")
+        masked, _ = viewer.line("API_KEY: ", 120)
+        self.assertIn("*", masked)
+        self.assertIn("masked", masked)
+        self.assertNotIn("head-", masked)
+        viewer.key("reveal")
+        revealed, _ = viewer.line("API_KEY: ", 120)
+        self.assertIn("visible", revealed)
+        self.assertIn("head-", revealed)
+        self.assertIn("\\x1b", revealed)
+        self.assertIn("\\u202e", revealed)
+        self.assertNotIn("\x1b", revealed)
+        self.assertNotIn("\u202e", revealed)
+        long_value = "A" * 40 + "Z" * 40
+        wide = secret_prompt.Viewer(long_value)
+        wide.key("reveal")
+        start_line, _ = wide.line("KEY: ", 40)
+        self.assertIn("AAAA", start_line)
+        self.assertTrue(len(start_line) < 40)
+        wide.key("end")
+        end_line, _ = wide.line("KEY: ", 40)
+        self.assertIn("ZZZZ", end_line)
+        self.assertTrue(len(end_line) < 40)
+        wide.key("home")
+        self.assertIn("AAAA", wide.line("KEY: ", 40)[0])
+
+    def test_view_secret_tty_starts_masked_reveals_on_ctrl_r_and_erases_on_close(self):
+        for ending in (b"\n", b"\x1b", b"\x1b\x1b", b"q", b"\x03"):
+            with self.subTest(ending=ending):
+                master, slave = pty.openpty()
+                fcntl.ioctl(
+                    slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0)
+                )
+                program = (
+                    "import fcntl, os, sys, termios; "
+                    "os.setsid(); fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+                    "sys.path.insert(0, sys.argv[1] + '/src'); "
+                    "from oc_box.secret_prompt import view_secret; "
+                    "view_secret('EXAMPLE_TOKEN: ', sys.argv[2])"
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, "-B", "-c", program, str(APP), VALUE],
+                    stdin=slave,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                os.close(slave)
+                output = bytearray()
+                try:
+                    deadline = time.monotonic() + 5
+                    while b"masked" not in output and time.monotonic() < deadline:
+                        if select.select([master], [], [], 0.1)[0]:
+                            try:
+                                chunk = os.read(master, 4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            output.extend(chunk)
+                    self.assertIn(b"masked", output)
+                    self.assertNotIn(VALUE.encode(), output)
+                    # A malformed CSI prefix (Alt+[ + Ctrl+R) must not wedge Ctrl+R or close.
+                    os.write(master, b"\x1b[\x12")
+                    while VALUE.encode() not in output and time.monotonic() < deadline:
+                        if select.select([master], [], [], 0.1)[0]:
+                            try:
+                                chunk = os.read(master, 4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            output.extend(chunk)
+                    self.assertIn(VALUE.encode(), output)
+                    # Close or cancel and ensure line is erased cleanly.
+                    os.write(master, ending)
+                    stdout, stderr = proc.communicate(timeout=5)
+                    while select.select([master], [], [], 0.05)[0]:
+                        try:
+                            chunk = os.read(master, 4096)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    os.close(master)
+                self.assertEqual(stdout, b"")
+                if ending == b"\x03":
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(b"\r\x1b[2KEXAMPLE_TOKEN: [cancelled]", output)
+                    self.assertNotIn(VALUE.encode(), stderr)
+                else:
+                    self.assertEqual(proc.returncode, 0)
+                    self.assertEqual(stderr, b"")
+                    self.assertIn(b"\r\x1b[2KEXAMPLE_TOKEN: [closed]", output)
+
+    def test_view_secret_refuses_without_controlling_terminal_or_during_operation(self):
+        program = (
+            "import sys; sys.path.insert(0, sys.argv[1] + '/src'); "
+            "from oc_box.secret_prompt import view_secret; "
+            "view_secret('EXAMPLE_TOKEN: ', sys.argv[2])"
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", program, str(APP), VALUE],
+            input="\n",
+            capture_output=True,
+            text=True,
+            start_new_session=True,
+            timeout=5,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(VALUE, result.stdout + result.stderr)
+        with secret_prompt.operation_prompts(lambda **_: None):
+            with self.assertRaises(OSError):
+                secret_prompt.view_secret("EXAMPLE_TOKEN: ", VALUE)
+
 
 if __name__ == "__main__":
     unittest.main()

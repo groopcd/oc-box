@@ -23,7 +23,7 @@ _COMMAND_GROUPS = (
             ("purge", "Remove workspace resources"),
             (
                 "preferences",
-                "View or save file-open, import, and image-preview preferences",
+                "View or save file-open, import, preview, and sync preferences",
             ),
         ),
     ),
@@ -102,7 +102,16 @@ _OPTION_GROUPS = {
     ),
     "reset-client": (
         "Native client and launch choices (no rebuild)",
-        ("new", "resume", "model", "image_preview", "host_file_open", "no_vault"),
+        (
+            "new",
+            "resume",
+            "model",
+            "image_preview",
+            "host_file_open",
+            "no_vault",
+            "live_history_sync",
+            "live_history_sync_sidebar",
+        ),
     ),
     "auto-limits": (
         "Optional automatic resource ceilings",
@@ -120,9 +129,18 @@ _OPTION_GROUPS = {
         ),
     ),
     "vault": ("Credential delivery", ("no_vault",)),
+    "history": (
+        "History synchronization",
+        ("live_history_sync", "live_history_sync_sidebar"),
+    ),
     "runtime-guard": (
         "Native runtime safeguard",
-        ("runtime_guard", "convert_legacy_container", "rebuild_legacy_container"),
+        (
+            "runtime_guard",
+            "runtime_slots",
+            "convert_legacy_container",
+            "rebuild_legacy_container",
+        ),
     ),
     "logging": (
         "Lifecycle logging",
@@ -154,6 +172,7 @@ _LAUNCH_GROUPS = (
     "container",
     "native",
     "vault",
+    "history",
     "logging",
     "preparation",
 )
@@ -198,7 +217,7 @@ _COMMAND_NOTES = {
         "Rebuilding keeps the project, private home and sessions. Exit the owning client first; packages installed in the old OS are lost.",
         "Fixed resource changes by themselves require a stopped container and a verified in-place update. They do not launch OpenCode.",
         "Save automatic ceilings separately. Standalone host drop and clipboard options save future-client preferences without launching.",
-        "Session, model, vault, host file-open and image-preview options use the existing container unless you ask to rebuild.",
+        "Session, model, vault, live history sync, host file-open and image-preview options use the existing container unless you ask to rebuild.",
         _LOGGING_NOTE,
     ),
     "stop": (_WORKSPACE_NOTE, _LOGGING_NOTE),

@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 from oc_box import guarded_discard, history_reader, history_recovery, oc_box
 from oc_box import opencode_v2_io as bridge, workspace_service as service
-from oc_box import runtime_safeguard
+from oc_box import runtime_safeguard, workspace_uninstall
 from test_history_reader import (
     AUTOMATION_SCHEMA,
     BoxError,
@@ -71,6 +71,8 @@ SCHEMAS_242 = (
     "strategy TEXT, time_created INTEGER NOT NULL, PRIMARY KEY (project_id,directory))",
 )
 SYNTHETIC_MIGRATIONS = tuple(f"00000000000000_synthetic_{i:02}" for i in range(64))
+SYNTHETIC_MIGRATION_243 = "00000000000000_synthetic_64"
+SYNTHETIC_EPOCH = "12345678-1234-4234-8234-123456789abc"
 
 
 EMPTY_METADATA = bridge._purge_metadata_signature(None)[0]
@@ -1329,14 +1331,6 @@ class Database24Tests(unittest.TestCase):
         self.project = Path(temporary.name) / "project"
         self.project.mkdir()
         self.guards = {**vars(history_reader), "_check_system_config": Mock()}
-        digest = hashlib.sha256(
-            "".join(ident + "\n" for ident in SYNTHETIC_MIGRATIONS).encode()
-        )
-        scope = patch.object(
-            history_reader, "_HISTORY_SOURCE_242_MIGRATIONS", digest.hexdigest()
-        )
-        scope.start()
-        self.addCleanup(scope.stop)
 
     def create(self):
         self.database.unlink(missing_ok=True)
@@ -1365,16 +1359,553 @@ class Database24Tests(unittest.TestCase):
             **options,
         )
 
+    def create_243(self):
+        self.create()
+        self.database.chmod(0o600)
+        with contextlib.closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",)
+            )
+        self.update("INSERT INTO migration VALUES (?,1)", (SYNTHETIC_MIGRATION_243,))
+        self.update(
+            "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
+            "revision INTEGER NOT NULL, PRIMARY KEY (space,key))"
+        )
+        self.update("INSERT INTO space VALUES ('','epoch',?,0)", (SYNTHETIC_EPOCH,))
+
+    def inspect_243(self, *, projects=None, **options):
+        if projects is None:
+            projects = (self.project,)
+        before = self.database.read_bytes() if self.database.exists() else None
+        migrations = (*SYNTHETIC_MIGRATIONS, SYNTHETIC_MIGRATION_243)
+        digest = hashlib.sha256(
+            "".join(ident + "\n" for ident in migrations).encode()
+        ).hexdigest()
+        try:
+            with patch.object(
+                history_reader, "_DISCONNECT_READER_243_MIGRATIONS", digest
+            ):
+                history_reader._check_database(
+                    self.database,
+                    version="2.4.3",
+                    startup_projects=tuple(str(path) for path in projects),
+                    **options,
+                )
+        finally:
+            if before is None:
+                self.assertFalse(self.database.exists())
+            else:
+                self.assertEqual(self.database.read_bytes(), before)
+
+    def assert_243_refused(self, category, **options):
+        with self.assertRaises(history_reader.Refusal) as caught:
+            self.inspect_243(**options)
+        self.assertEqual(caught.exception.category, category)
+
     def test_exact_profiles_and_empty_durable_state(self):
-        self.assertEqual(bridge.HISTORY_SOURCE_24, {"2.4.0", "2.4.1", "2.4.2"})
-        self.assertEqual(bridge.HISTORY_SOURCE_SCRATCH_RELEASES, {"2.4.0", "2.4.1"})
+        admitted = ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0")
+        for release in admitted:
+            with self.subTest(admitted=release):
+                self.assertTrue(bridge.history_source_2x(release))
+                self.assertTrue(bridge.history_source_supported(release))
+        self.assertFalse(bridge.history_source_2x("2.3.0"))
+        self.assertTrue(bridge.history_source_supported("2.3.0"))
+        for rejected in (
+            None,
+            False,
+            "",
+            "1.19.5",
+            "2.0.0",
+            "2.2.6",
+            "2.3.1",
+            "2.3.2",
+            "2.4.01",
+            "2.4.5-rc1",
+            "2.5.0+local",
+            "3.0.0",
+            "2.4.\u0660",
+            "v2.4.5",
+            " 2.4.5",
+        ):
+            with self.subTest(rejected=rejected):
+                self.assertFalse(bridge.history_source_2x(rejected))
+                self.assertFalse(bridge.history_source_supported(rejected))
         self.create()
         self.update("INSERT INTO session_v2 (id,time_idle,time_busy) VALUES ('s',2,1)")
         before = self.database.read_bytes()
-        for release in bridge.HISTORY_SOURCE_24:
+        for release in admitted:
             with self.subTest(release=release):
                 self.assertIsNone(self.check(release))
         self.assertEqual(self.database.read_bytes(), before)
+
+    def test_bound_snapshot_work_separates_serial_and_transcript_checks(self):
+        self.create()
+        self.update("INSERT INTO session_v2 (id) VALUES ('ses_x')")
+        self.update(
+            "INSERT INTO session_inbox VALUES "
+            "('msg_x','ses_x','user','{\"text\":\"synthetic\"}','queue',1,1)"
+        )
+        self.update(
+            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+            "VALUES ('foreign','/synthetic/other',1,1,'[]')"
+        )
+        before = self.database.read_bytes()
+        with contextlib.closing(
+            sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)
+        ) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+
+            def work(*, transcript=False, serial=None):
+                return bridge._history_source_work(
+                    connection,
+                    self.guards,
+                    time.monotonic() + 5,
+                    strict_layout=True,
+                    require_transcript_columns=transcript,
+                    serial_store_check=serial,
+                )
+
+            def serial_check(snapshot):
+                self.assertIs(snapshot, connection)
+                return self.guards["_history_source_2x_refusal"](
+                    snapshot, str(self.project)
+                )
+
+            with self.assertRaisesRegex(
+                bridge.HistorySourceError, "^execution-schema$"
+            ):
+                work(transcript=True, serial=serial_check)
+            self.assertEqual(work(), "queued-work")
+            with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+                work(serial=serial_check)
+            self.assertTrue(connection.in_transaction)
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_closed_world_tables_space_blob_v2_and_migrations_fail_closed(self):
+        space_schema = (
+            "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
+            "revision INTEGER NOT NULL, PRIMARY KEY (space, key))"
+        )
+        blob_v2_schema = (
+            "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+            "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+            "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+            "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+        )
+        valid_blob_id = "blob_da4dcdc69ffeOmSJnC3uWTBXgS"
+        valid_blob_hash = (
+            "0e7604836e5da632f91e2a9c868028a5c486ff0aec71386b7b127df37fc70b23"
+        )
+        cleanup_migration = (
+            "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)"
+        )
+        valid_blob_row = (
+            f"INSERT INTO blob_v2 VALUES ('{valid_blob_id}', NULL, '{valid_blob_hash}', "
+            "'text/plain', 20, 'test.txt', NULL, NULL, NULL, NULL, 10, 10)"
+        )
+        # Positive capability checks across 2.4.3 (space), 2.4.5 (+blob_v2), and future 2.5.0.
+        self.create()
+        self.update(space_schema)
+        self.assertIsNone(self.check("2.4.3"))
+        self.update(
+            "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)"
+        )
+        self.assertIsNone(self.check("2.4.3"))
+        self.update("UPDATE space SET revision = 7")
+        self.assertIsNone(self.check("2.4.3"))
+        self.update(blob_v2_schema)
+        self.update(cleanup_migration)
+        self.update(valid_blob_row)
+        # Legitimate SQLite internal tables (sqlite_sequence, sqlite_stat1) still pass.
+        self.update(
+            "CREATE TABLE account_state (id INTEGER PRIMARY KEY AUTOINCREMENT, active_account_id TEXT)"
+        )
+        self.update("ANALYZE")
+        for release in ("2.4.5", "2.5.0"):
+            with self.subTest(full_245_schema=release):
+                self.assertIsNone(self.check(release))
+        # Structural migration counts beyond 64 (e.g. 65 on 2.4.3, 70 on 2.4.5, 75 on 2.5.0) pass.
+        for extra in range(64, 75):
+            self.update(
+                "INSERT INTO migration VALUES (?, ?)",
+                (f"20261203211648_synthetic_{extra:02}", extra + 1),
+            )
+        self.assertIsNone(self.check("2.5.0"))
+
+        # Fail-closed unknown table, LIKE-wildcard, virtual table, space, blob_v2, and migration checks.
+        for label, sql, category in (
+            (
+                "unknown-table",
+                "CREATE TABLE future_daemon (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "sqlite-like-wildcard-X",
+                "CREATE TABLE sqliteX (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "sqlite-like-wildcard-daemon",
+                "CREATE TABLE sqlite2_daemon (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "sqlite-like-wildcard-upper",
+                "CREATE TABLE SQLITE0_work (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "sqlite-like-wildcard-V",
+                "CREATE TABLE sqliteV (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "virtual-table-audited-name",
+                "CREATE VIRTUAL TABLE event USING fts5vocab(nonexistent, instance)",
+                "database-schema",
+            ),
+            (
+                "virtual-table-sqliteV",
+                "CREATE VIRTUAL TABLE sqliteV USING fts5(x)",
+                "database-schema",
+            ),
+            (
+                "unexpected-view",
+                "CREATE VIEW extra_view AS SELECT 1 AS id",
+                "database-schema",
+            ),
+            (
+                "space-extra-row",
+                "INSERT INTO space VALUES ('sync','cursor','v1',1)",
+                "space-state",
+            ),
+            (
+                "space-wrong-key",
+                "UPDATE space SET key = 'other'",
+                "space-state",
+            ),
+            (
+                "space-empty-value",
+                "UPDATE space SET value = ''",
+                "space-state",
+            ),
+            (
+                "space-null-value",
+                "UPDATE space SET value = NULL",
+                "space-state",
+            ),
+            (
+                "space-oversized-value",
+                f"UPDATE space SET value = '{'x' * 129}'",
+                "space-state",
+            ),
+            (
+                "space-nul-value",
+                "UPDATE space SET value = 'abc' || char(0) || 'def'",
+                "space-state",
+            ),
+            (
+                "space-whitespace-value",
+                "UPDATE space SET value = 'abc def'",
+                "space-state",
+            ),
+            (
+                "space-newline-value",
+                "UPDATE space SET value = 'abc' || char(10) || 'def'",
+                "space-state",
+            ),
+            (
+                "space-non-ascii-value",
+                "UPDATE space SET value = 'abcé'",
+                "space-state",
+            ),
+            (
+                "space-negative-revision",
+                "UPDATE space SET revision = -1",
+                "space-state",
+            ),
+            (
+                "space-bad-column",
+                "ALTER TABLE space ADD COLUMN extra TEXT",
+                "space-schema",
+            ),
+            (
+                "space-swapped-pk",
+                "DROP TABLE space; CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, "
+                "value TEXT, revision INTEGER NOT NULL, PRIMARY KEY (key, space))",
+                "space-schema",
+            ),
+            (
+                "space-notnull-value",
+                "DROP TABLE space; CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, "
+                "value TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY (space, key))",
+                "space-schema",
+            ),
+            (
+                "blob-v2-extra-column",
+                "ALTER TABLE blob_v2 ADD COLUMN extra TEXT",
+                "blob-schema",
+            ),
+            (
+                "blob-v2-wrong-type",
+                "DROP TABLE blob_v2; CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, "
+                "hash TEXT NOT NULL, mime TEXT NOT NULL, bytes TEXT NOT NULL, name TEXT, "
+                "width INTEGER, height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                "blob-schema",
+            ),
+            (
+                "blob-v2-missing-cleanup-migration",
+                "DELETE FROM migration WHERE id = '20261202051500_blob_hash_cleanup'",
+                "migration-state",
+            ),
+            (
+                "blob-v2-zero-cleanup-migration",
+                "UPDATE migration SET time_completed = 0 WHERE id = '20261202051500_blob_hash_cleanup'",
+                "migration-state",
+            ),
+            (
+                "blob-v2-text-cleanup-migration",
+                "UPDATE migration SET time_completed = 'soon' WHERE id = '20261202051500_blob_hash_cleanup'",
+                "migration-state",
+            ),
+            (
+                "blob-v2-traversal-id",
+                f"UPDATE blob_v2 SET id = '../opencode.db' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-slash-id",
+                f"UPDATE blob_v2 SET id = 'blob_0123456789ab0123456789/BCD' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-dotdot-id",
+                f"UPDATE blob_v2 SET id = 'blob_0123456789ab..23456789ABCD' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-nul-id",
+                f"UPDATE blob_v2 SET id = '{valid_blob_id}' || char(0) || 'x' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-upper-hex-id",
+                f"UPDATE blob_v2 SET id = 'blob_0123456789AB0123456789ABCD' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-null-id",
+                f"UPDATE blob_v2 SET id = NULL WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-upper-hash",
+                f"UPDATE blob_v2 SET hash = '{'A' * 64}' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-short-hash",
+                f"UPDATE blob_v2 SET hash = '{'a' * 63}' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-nul-hash",
+                f"UPDATE blob_v2 SET hash = '{'a' * 64}' || char(0) WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-negative-bytes",
+                f"UPDATE blob_v2 SET bytes = -1 WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-text-bytes",
+                f"UPDATE blob_v2 SET bytes = 'ten' WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-negative-created",
+                f"UPDATE blob_v2 SET time_created = -1 WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-negative-updated",
+                f"UPDATE blob_v2 SET time_updated = -1 WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            (
+                "blob-v2-real-updated",
+                f"UPDATE blob_v2 SET time_updated = 1.5 WHERE id = '{valid_blob_id}'",
+                "blob-state",
+            ),
+            ("migration-empty", "DELETE FROM migration", "migration-state"),
+            (
+                "migration-bad-id",
+                "INSERT INTO migration VALUES ('not-a-valid-migration', 1)",
+                "migration-state",
+            ),
+            (
+                "migration-uppercase",
+                "INSERT INTO migration VALUES ('20261203211648_UPPER', 1)",
+                "migration-state",
+            ),
+            (
+                "migration-zero-time",
+                "INSERT INTO migration VALUES ('20261203211648_zero_time', 0)",
+                "migration-state",
+            ),
+            (
+                "migration-text-time",
+                "INSERT INTO migration VALUES ('20261203211648_text_time', 'soon')",
+                "migration-state",
+            ),
+        ):
+            with self.subTest(fault=label):
+                self.create()
+                self.update(space_schema)
+                self.update(
+                    "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)"
+                )
+                self.update(blob_v2_schema)
+                self.update(cleanup_migration)
+                self.update(valid_blob_row)
+                with contextlib.closing(sqlite3.connect(self.database)) as con, con:
+                    con.executescript(sql)
+                before = self.database.read_bytes()
+                with self.assertRaisesRegex(bridge.HistorySourceError, f"^{category}$"):
+                    self.check("2.5.0", preflight=True)
+                self.assertEqual(self.database.read_bytes(), before)
+
+        # Bounded migration count check.
+        self.create()
+        with (
+            patch.object(history_reader, "_MAX_MIGRATIONS", 10),
+            self.assertRaisesRegex(bridge.HistorySourceError, "^migration-state$"),
+        ):
+            self.check("2.5.0", preflight=True)
+
+    def test_245_eight_column_session_inbox_empty_queued_and_malformed(self):
+        inbox_245 = (
+            "CREATE TABLE session_inbox (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+            "type TEXT NOT NULL, payload TEXT NOT NULL, delivery TEXT NOT NULL, "
+            "wake_on_restart INTEGER NOT NULL DEFAULT false, "
+            "enqueued_seq INTEGER NOT NULL, time_created INTEGER NOT NULL)"
+        )
+        self.create()
+        self.update("DROP TABLE session_inbox")
+        self.update(inbox_245)
+        for release in ("2.4.5", "2.5.0"):
+            with self.subTest(empty_inbox=release):
+                self.assertIsNone(self.check(release))
+        self.update("INSERT INTO session_v2 (id) VALUES ('ses_q')")
+        for wake in (0, 1):
+            with self.subTest(wake_on_restart=wake):
+                self.update("DELETE FROM session_inbox")
+                self.update(
+                    "INSERT INTO session_inbox VALUES "
+                    "('msg_q','ses_q','user','{\"text\":\"synthetic\"}','queue',?,1,1)",
+                    (wake,),
+                )
+                self.assertEqual(self.check("2.4.5", preflight=True), "queued-work")
+                with self.assertRaisesRegex(bridge.HistorySourceError, "^queued-work$"):
+                    self.check("2.4.5", preflight=False)
+        for bad_wake in (2, -1, "false"):
+            with self.subTest(bad_wake=bad_wake):
+                self.update("DELETE FROM session_inbox")
+                self.update(
+                    "INSERT INTO session_inbox VALUES "
+                    "('msg_q','ses_q','user','{\"text\":\"synthetic\"}','queue',?,1,1)",
+                    (bad_wake,),
+                )
+                with self.assertRaisesRegex(
+                    bridge.HistorySourceError, "^queue-metadata$"
+                ):
+                    self.check("2.4.5", preflight=True)
+        for bad_schema in (
+            inbox_245.replace(
+                "wake_on_restart INTEGER NOT NULL", "wake_on_restart TEXT NOT NULL"
+            ),
+            inbox_245.replace(
+                "wake_on_restart INTEGER NOT NULL", "wake_on_restart INTEGER"
+            ),
+            inbox_245.replace(
+                "time_created INTEGER NOT NULL)",
+                "time_created INTEGER NOT NULL, extra TEXT)",
+            ),
+        ):
+            with self.subTest(bad_schema=bad_schema):
+                self.create()
+                self.update("DROP TABLE session_inbox")
+                self.update(bad_schema)
+                with self.assertRaisesRegex(
+                    bridge.HistorySourceError, "^execution-schema$"
+                ):
+                    self.check("2.4.5", preflight=True)
+
+    def test_push_state_and_project_state_enforced_uniformly_across_2x_and_purge(self):
+        for release in ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0"):
+            for purge_mode in (False, True):
+                for fault, sql, category in (
+                    (
+                        "push-state",
+                        ("INSERT INTO kv VALUES ('push:device:1', '{}', 1, 1)",),
+                        "push-state",
+                    ),
+                    (
+                        "workspace-idle-state",
+                        ("INSERT INTO kv VALUES ('workspace.idle:ws_1', '{}', 1, 1)",),
+                        "workspace-state",
+                    ),
+                    (
+                        "workspace-table-state",
+                        (
+                            "CREATE TABLE workspace (id TEXT PRIMARY KEY, provider TEXT NOT NULL, "
+                            "binding TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL)",
+                            "INSERT INTO workspace VALUES ('ws_1', 'local', NULL, 1, 1)",
+                        ),
+                        "workspace-state",
+                    ),
+                    (
+                        "project-state",
+                        (
+                            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+                            "VALUES ('foreign', '/synthetic/other', 1, 1, '[]')",
+                        ),
+                        "project-state",
+                    ),
+                ):
+                    with self.subTest(
+                        release=release, purge_mode=purge_mode, fault=fault
+                    ):
+                        self.create()
+                        if purge_mode:
+                            self.update(
+                                "ALTER TABLE session_v2 ADD COLUMN directory TEXT"
+                            )
+                            self.update("ALTER TABLE session_v2 ADD COLUMN revert TEXT")
+                        for statement in sql:
+                            self.update(statement)
+                        capture = Mock()
+                        with self.assertRaisesRegex(
+                            bridge.HistorySourceError, f"^{category}$"
+                        ):
+                            bridge.history_source_database(
+                                self.guards,
+                                self.database,
+                                version=release,
+                                project=str(self.project),
+                                preflight=True,
+                                purge_inventory=capture if purge_mode else None,
+                            )
+                        capture.assert_not_called()
+        # Missing project witness always fails closed with project-state.
+        self.create()
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^project-state$"):
+            bridge.history_source_database(
+                self.guards, self.database, version="2.4.5", project=None
+            )
 
     def test_242_push_state_in_wal_is_a_refusal_before_and_after_admission(self):
         self.create()
@@ -1392,6 +1923,187 @@ class Database24Tests(unittest.TestCase):
                 ):
                     self.check("2.4.2", preflight=preflight)
             self.assertEqual(writer.execute("SELECT COUNT(*) FROM kv").fetchone(), (2,))
+
+    def test_250_artifact_codemode_repl_and_workspace_state_guards(self):
+        workspace_ddl = (
+            "CREATE TABLE workspace (id TEXT PRIMARY KEY, provider TEXT NOT NULL, "
+            "binding TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL)"
+        )
+        artifact_ddl = (
+            "CREATE TABLE artifact (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, "
+            "session_id TEXT, directory TEXT NOT NULL, provider TEXT NOT NULL, "
+            "title TEXT NOT NULL, entry TEXT NOT NULL, url TEXT NOT NULL, "
+            "visibility TEXT, destination TEXT, manifest TEXT NOT NULL, receipt TEXT, "
+            "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+        )
+        repl_session_ddl = (
+            "CREATE TABLE codemode_repl_session (session_id TEXT PRIMARY KEY, "
+            "visible_seq INTEGER NOT NULL, root_blob BLOB NOT NULL, "
+            "bytes INTEGER NOT NULL, metadata TEXT, time_updated INTEGER NOT NULL)"
+        )
+        repl_blob_ddl = (
+            "CREATE TABLE codemode_repl_blob (hash TEXT PRIMARY KEY, "
+            "bytes INTEGER NOT NULL, data BLOB NOT NULL)"
+        )
+        repl_ref_ddl = (
+            "CREATE TABLE codemode_repl_blob_ref (session_id TEXT NOT NULL, "
+            "hash TEXT NOT NULL, PRIMARY KEY (session_id, hash))"
+        )
+        self.create()
+        for statement in (
+            workspace_ddl,
+            artifact_ddl,
+            repl_session_ddl,
+            repl_blob_ddl,
+            repl_ref_ddl,
+            "INSERT INTO kv VALUES ('workspace.idle;unrelated', '{}', 1, 1)",
+            "INSERT INTO artifact VALUES ('art_1','proj_1','ses_1','/p','local',"
+            "'title','index.html','http://127.0.0.1','private',NULL,'{}',NULL,1,1)",
+            "INSERT INTO codemode_repl_session VALUES ('ses_1', 1, X'00', 1, NULL, 1)",
+            "INSERT INTO codemode_repl_blob VALUES ('" + "a" * 64 + "', 1, X'00')",
+            "INSERT INTO codemode_repl_blob_ref VALUES ('ses_1', '" + "a" * 64 + "')",
+        ):
+            self.update(statement)
+        self.assertIsNone(self.check("2.5.0", preflight=True))
+        self.assertIsNone(self.check("2.5.0", preflight=False))
+
+        faults = (
+            (
+                "artifact-extra-column",
+                ("ALTER TABLE artifact ADD COLUMN extra TEXT",),
+                "database-schema",
+            ),
+            (
+                "artifact-missing-receipt",
+                (
+                    "DROP TABLE artifact",
+                    "CREATE TABLE artifact (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, "
+                    "session_id TEXT, directory TEXT NOT NULL, provider TEXT NOT NULL, "
+                    "title TEXT NOT NULL, entry TEXT NOT NULL, url TEXT NOT NULL, "
+                    "visibility TEXT, destination TEXT, manifest TEXT NOT NULL, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-missing-ref",
+                ("DROP TABLE codemode_repl_blob_ref",),
+                "database-schema",
+            ),
+            (
+                "repl-missing-blob",
+                ("DROP TABLE codemode_repl_blob",),
+                "database-schema",
+            ),
+            (
+                "repl-missing-session",
+                ("DROP TABLE codemode_repl_session",),
+                "database-schema",
+            ),
+            (
+                "repl-only-session",
+                ("DROP TABLE codemode_repl_blob", "DROP TABLE codemode_repl_blob_ref"),
+                "database-schema",
+            ),
+            (
+                "repl-only-blob",
+                (
+                    "DROP TABLE codemode_repl_session",
+                    "DROP TABLE codemode_repl_blob_ref",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-only-ref",
+                ("DROP TABLE codemode_repl_session", "DROP TABLE codemode_repl_blob"),
+                "database-schema",
+            ),
+            (
+                "repl-pre-metadata-session",
+                (
+                    "DROP TABLE codemode_repl_session",
+                    "CREATE TABLE codemode_repl_session (session_id TEXT PRIMARY KEY, "
+                    "visible_seq INTEGER NOT NULL, root_blob BLOB NOT NULL, "
+                    "bytes INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-mode-key-session",
+                (
+                    "DROP TABLE codemode_repl_session",
+                    "CREATE TABLE codemode_repl_session (session_id TEXT PRIMARY KEY, "
+                    "visible_seq INTEGER NOT NULL, root_blob BLOB NOT NULL, "
+                    "bytes INTEGER NOT NULL, mode_key TEXT, time_updated INTEGER NOT NULL)",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-blob-text-data",
+                (
+                    "DROP TABLE codemode_repl_blob",
+                    "CREATE TABLE codemode_repl_blob (hash TEXT PRIMARY KEY, "
+                    "bytes INTEGER NOT NULL, data TEXT NOT NULL)",
+                ),
+                "database-schema",
+            ),
+            (
+                "repl-ref-reversed-pk",
+                (
+                    "DROP TABLE codemode_repl_blob_ref",
+                    "CREATE TABLE codemode_repl_blob_ref (session_id TEXT NOT NULL, "
+                    "hash TEXT NOT NULL, PRIMARY KEY (hash, session_id))",
+                ),
+                "database-schema",
+            ),
+            (
+                "workspace-bad-schema",
+                ("ALTER TABLE workspace ADD COLUMN extra TEXT",),
+                "database-schema",
+            ),
+            (
+                "workspace-nonempty",
+                ("INSERT INTO workspace VALUES ('ws_1', 'local', NULL, 1, 2)",),
+                "workspace-state",
+            ),
+            (
+                "workspace-idle-kv",
+                ("INSERT INTO kv VALUES ('workspace.idle:ws_1', '{}', 1, 1)",),
+                "workspace-state",
+            ),
+        )
+        for label, statements, category in faults:
+            with self.subTest(fault=label):
+                self.create()
+                for base in (
+                    workspace_ddl,
+                    artifact_ddl,
+                    repl_session_ddl,
+                    repl_blob_ddl,
+                    repl_ref_ddl,
+                ):
+                    self.update(base)
+                for stmt in statements:
+                    self.update(stmt)
+                for preflight in (True, False):
+                    with self.assertRaisesRegex(
+                        bridge.HistorySourceError, f"^{category}$"
+                    ):
+                        self.check("2.5.0", preflight=preflight)
+
+        # WAL-committed workspace.idle: row refuses before and after admission.
+        self.create()
+        self.update(workspace_ddl)
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("INSERT INTO kv VALUES ('workspace.idle:wal','{}',1,1)")
+            writer.commit()
+            for preflight in (True, False):
+                with self.assertRaisesRegex(
+                    bridge.HistorySourceError, "^workspace-state$"
+                ):
+                    self.check("2.5.0", preflight=preflight)
 
     def test_242_sweep_must_not_see_an_unbound_canonical_checkout(self):
         self.create()
@@ -1421,6 +2133,288 @@ class Database24Tests(unittest.TestCase):
         self.update("UPDATE migration SET id = id || char(0) || 'unrecognized'")
         with self.assertRaisesRegex(bridge.HistorySourceError, "^migration-state$"):
             self.check("2.4.2", preflight=True)
+
+    def test_243_reader_requires_exact_completed_migration_journal(self):
+        self.assert_243_refused("database-missing", allow_missing=True)
+        self.create_243()
+        self.inspect_243()
+
+        for case, statement, parameters in (
+            (
+                "old 64-row inventory",
+                "DELETE FROM migration WHERE id=?",
+                (SYNTHETIC_MIGRATION_243,),
+            ),
+            ("missing journal table", "DROP TABLE migration", ()),
+            ("unfinished migration", "UPDATE migration SET time_completed=0", ()),
+            (
+                "extra migration",
+                "INSERT INTO migration VALUES ('00000000000000_synthetic_65',1)",
+                (),
+            ),
+            ("same count, different IDs", "UPDATE migration SET id=id || '_other'", ()),
+        ):
+            with self.subTest(case=case):
+                self.create_243()
+                self.update(statement, parameters)
+                self.assert_243_refused("migration-state")
+
+        self.create_243()
+        self.update("CREATE TABLE session (id TEXT PRIMARY KEY)")
+        self.assert_243_refused("migration-state")
+        self.update(
+            "INSERT INTO kv VALUES ('migration.v1-v2',?,1,1)", ('{"phase":"pending"}',)
+        )
+        self.assert_243_refused("migration-state")
+        self.update(
+            "UPDATE kv SET value=? WHERE key='migration.v1-v2'",
+            ('{"phase":"completed"}',),
+        )
+        self.inspect_243()
+
+    def test_243_reader_refuses_unverified_database_sidecars(self):
+        self.create_243()
+        self.database.chmod(0o644)
+        self.assert_243_refused("database-unsafe")
+        self.database.chmod(0o600)
+        link_target = self.database.with_name("unrelated")
+        link_target.write_bytes(b"unmodified")
+        sidecar = self.database.with_name(self.database.name + "-wal")
+        sidecar.symlink_to(link_target)
+        self.assert_243_refused("database-unsafe")
+        self.assertEqual(link_target.read_bytes(), b"unmodified")
+
+    def test_243_reader_refuses_any_push_key_in_wal(self):
+        self.create_243()
+        wal = self.database.with_name(self.database.name + "-wal")
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            with writer:
+                writer.execute("INSERT INTO kv VALUES ('push;unrelated','{}',1,1)")
+            self.inspect_243()
+            for key in (
+                "push:",
+                "push:settings",
+                "push:sent:synthetic",
+                "push:unknown",
+            ):
+                with self.subTest(key=key):
+                    with writer:
+                        writer.execute("DELETE FROM kv WHERE key != 'push;unrelated'")
+                        writer.execute(
+                            "INSERT INTO kv VALUES (?, 'not-json', 1, 1)", (key,)
+                        )
+                    before = wal.read_bytes()
+                    self.assert_243_refused("push-state")
+                    self.assertEqual(wal.read_bytes(), before)
+
+    def test_243_reader_requires_the_reserved_space_epoch(self):
+        self.create_243()
+        self.inspect_243()
+        for case, statement, parameters in (
+            ("missing table", "DROP TABLE space", ()),
+            ("missing reserved row", "UPDATE space SET space='another-space'", ()),
+            (
+                "malformed UUID",
+                "UPDATE space SET value=?",
+                ("g2345678-1234-4234-8234-123456789abc",),
+            ),
+            (
+                "non-v4 UUID",
+                "UPDATE space SET value=?",
+                ("12345678-1234-1234-8234-123456789abc",),
+            ),
+            (
+                "non-RFC variant",
+                "UPDATE space SET value=?",
+                ("12345678-1234-4234-1234-123456789abc",),
+            ),
+            ("nonzero revision", "UPDATE space SET revision=1", ()),
+            (
+                "trigger",
+                "CREATE TRIGGER epoch_trigger AFTER UPDATE ON space BEGIN SELECT 1; END",
+                (),
+            ),
+        ):
+            with self.subTest(case=case):
+                self.create_243()
+                self.update(statement, parameters)
+                self.assert_243_refused("space-state")
+
+    def test_243_reader_requires_independently_bound_canonical_checkouts(self):
+        self.create_243()
+        insert = (
+            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+            "VALUES (?,?,1,1,'[]')"
+        )
+        self.update(insert, ("bound", str(self.project)))
+        self.update(
+            "INSERT INTO worktree VALUES ('bound',?,NULL,1)",
+            (str(self.project.with_name("missing-linked")),),
+        )
+        self.inspect_243()
+
+        restored = self.project.with_name("restored")
+        self.update(insert, ("restored", str(restored)))
+        self.assert_243_refused("project-state", projects=(self.project, restored))
+        restored.mkdir()
+        self.assert_243_refused("project-state")
+        self.inspect_243(projects=(self.project, restored))
+
+    def test_243_host_admits_only_live_registered_peer_controllers(self):
+        self.create_243()
+        root = self.project.with_name("state")
+        peer = self.project.with_name("peer")
+        peer.mkdir()
+        with patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(root)}):
+            record, data = oc_box.create_workspace(peer, "tumbleweed")
+        controller = record.parent / "controller"
+        verified = {
+            "startup_peer_controller": lambda directory: (
+                workspace_uninstall.verified_archive_controller(root, directory)
+            ),
+        }
+        self.update(
+            "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+            "VALUES ('peer',?,1,1,'[]')",
+            (str(controller),),
+        )
+        self.assert_243_refused("project-state")  # Source has no peer authority.
+        self.inspect_243(**verified)
+
+        self.update("UPDATE project SET worktree=?", (str(peer),))
+        self.assert_243_refused("project-state", **verified)
+        self.update("UPDATE project SET worktree=?", (str(controller),))
+        controller.chmod(0o755)
+        self.assert_243_refused("project-state", **verified)
+        controller.chmod(0o700)
+        oc_box.atomic_json(record, {**data, "restore_incomplete": True})
+        self.assert_243_refused("project-state", **verified)
+        oc_box.atomic_json(record, data)
+        self.inspect_243(**verified)
+
+        controller.rmdir()
+        controller.symlink_to(peer, target_is_directory=True)
+        self.assert_243_refused("project-state", **verified)
+
+    def test_250_reader_requires_74_migrations_inbox_wake_schema_and_peer_controllers(
+        self,
+    ):
+        self.create_243()
+        migrations_250 = (
+            *SYNTHETIC_MIGRATIONS,
+            SYNTHETIC_MIGRATION_243,
+            *(f"2026120{index}000000_mig_{index}" for index in range(1, 9)),
+            "20261202051500_blob_hash_cleanup",
+        )
+        self.assertEqual(len(migrations_250), 74)
+        digest_250 = hashlib.sha256(
+            "".join(ident + "\n" for ident in sorted(migrations_250)).encode()
+        ).hexdigest()
+
+        # Missing blob_v2 fails closed with blob-schema on 2.5.0.
+        with patch.object(
+            history_reader, "_DISCONNECT_READER_250_MIGRATIONS", digest_250
+        ):
+            with self.assertRaisesRegex(history_reader.Refusal, "blob-schema"):
+                history_reader._check_database(
+                    self.database,
+                    version="2.5.0",
+                    startup_projects=(str(self.project),),
+                )
+
+        # Add blob_v2 + cleanup migration; 7-column session_inbox still fails inbox-schema.
+        self.update(
+            "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, "
+            "hash TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, "
+            "name TEXT, width INTEGER, height INTEGER, duration_ms INTEGER, "
+            "metadata TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+        )
+        self.update(
+            "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)"
+        )
+        with patch.object(
+            history_reader, "_DISCONNECT_READER_250_MIGRATIONS", digest_250
+        ):
+            with self.assertRaisesRegex(history_reader.Refusal, "inbox-schema"):
+                history_reader._check_database(
+                    self.database,
+                    version="2.5.0",
+                    startup_projects=(str(self.project),),
+                )
+
+        # Upgrade session_inbox to 8 columns, still missing 8 migrations -> migration-state.
+        self.update(
+            "ALTER TABLE session_inbox ADD COLUMN wake_on_restart INTEGER NOT NULL DEFAULT 0"
+        )
+        self.update(
+            "INSERT INTO session_inbox VALUES "
+            "('msg_wake','ses_one','synthetic','{\"text\":\"done\"}','steer',1,10,1)"
+        )
+        with patch.object(
+            history_reader, "_DISCONNECT_READER_250_MIGRATIONS", digest_250
+        ):
+            with self.assertRaisesRegex(history_reader.Refusal, "migration-state"):
+                history_reader._check_database(
+                    self.database,
+                    version="2.5.0",
+                    startup_projects=(str(self.project),),
+                )
+
+        # Add the 8 remaining migrations -> exact 2.5.0 startup state passes.
+        for ident in migrations_250[65:73]:
+            self.update("INSERT INTO migration VALUES (?, 1)", (ident,))
+        with patch.object(
+            history_reader, "_DISCONNECT_READER_250_MIGRATIONS", digest_250
+        ):
+            history_reader._check_database(
+                self.database,
+                version="2.5.0",
+                startup_projects=(str(self.project),),
+            )
+            # Peer controller check works identically on 2.5.0.
+            root = self.project.with_name("state-250")
+            peer = self.project.with_name("peer-250")
+            peer.mkdir()
+            with patch.dict(os.environ, {"OC_BOX_STATE_HOME": str(root)}):
+                record, _ = oc_box.create_workspace(peer, "tumbleweed")
+            controller = record.parent / "controller"
+            self.update(
+                "INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) "
+                "VALUES ('peer250',?,1,1,'[]')",
+                (str(controller),),
+            )
+            with self.assertRaisesRegex(history_reader.Refusal, "project-state"):
+                history_reader._check_database(
+                    self.database,
+                    version="2.5.0",
+                    startup_projects=(str(self.project),),
+                )
+            history_reader._check_database(
+                self.database,
+                version="2.5.0",
+                startup_projects=(str(self.project),),
+                startup_peer_controller=lambda directory: (
+                    workspace_uninstall.verified_archive_controller(root, directory)
+                ),
+            )
+            # workspace.idle:* refuses even on a fully migrated 2.5.0 DB.
+            self.update("INSERT INTO kv VALUES ('workspace.idle:ws_1','1',1,1)")
+            with self.assertRaisesRegex(history_reader.Refusal, "workspace-state"):
+                history_reader._check_database(
+                    self.database,
+                    version="2.5.0",
+                    startup_projects=(str(self.project),),
+                )
+
+    def test_24_quiet_source_guard_preserves_workspace_state_refusal_category(self):
+        self.create()
+        self.update("INSERT INTO kv VALUES ('workspace.idle:ws_1','1',1,1)")
+        with self.assertRaises(bridge.HistorySourceError) as caught:
+            bridge.history_source_database(self.guards, self.database, version="2.4.1")
+        self.assertEqual(caught.exception.category, "workspace-state")
+        self.assertIn("workspace-state", oc_box._HISTORY_SOURCE_INSPECT_FIRST)
 
     def test_r24_default_guard_never_treats_durable_work_as_quiet(self):
         cases = (
@@ -1477,6 +2471,113 @@ class Database24Tests(unittest.TestCase):
                     self.check()
                 self.assertEqual(self.database.read_bytes(), before)
 
+    def test_r24_plus_admits_done_automation_history_and_refuses_other_rows(self):
+        insert = (
+            "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
+            "status,time_created,time_updated) VALUES (?,'p','/p','a','{}',"
+            "'UTC','{}',?,1,1)"
+        )
+        self.create()
+        self.update(insert, ("done_main", "done"))
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(insert, ("done_wal", "done"))
+            writer.commit()
+            wal = self.database.with_name(self.database.name + "-wal")
+            self.assertTrue(wal.is_file())
+            before = (self.database.read_bytes(), wal.read_bytes())
+            for version in ("2.4.0", "2.4.1", "2.4.5", "2.5.0", "2.5.1", "2.6.0"):
+                for preflight in (True, False):
+                    with self.subTest(version=version, preflight=preflight):
+                        self.assertIsNone(self.check(version, preflight=preflight))
+            self.assertEqual((self.database.read_bytes(), wal.read_bytes()), before)
+
+            # Mixing non-done status (including WAL-only) refuses with schedule-present.
+            for status in (
+                "active",
+                "paused",
+                "cancelled",
+                "unknown",
+                "",
+                "DONE",
+                b"done",
+            ):
+                with self.subTest(mixed_status=status):
+                    writer.execute("DELETE FROM automation WHERE id = 'mixed'")
+                    writer.execute(insert, ("mixed", status))
+                    writer.commit()
+                    snap = (self.database.read_bytes(), wal.read_bytes())
+                    for version in ("2.4.1", "2.5.1", "2.6.0"):
+                        for preflight in (True, False):
+                            with self.assertRaisesRegex(
+                                bridge.HistorySourceError, "^schedule-present$"
+                            ):
+                                self.check(version, preflight=preflight)
+                    self.assertEqual(
+                        (self.database.read_bytes(), wal.read_bytes()), snap
+                    )
+            writer.execute("DELETE FROM automation WHERE id = 'mixed'")
+            writer.commit()
+            self.assertIsNone(self.check("2.5.1", preflight=False))
+
+        # Audited 2.4.3 disconnect startup path admits done history and refuses others.
+        self.create_243()
+        self.update(insert, ("done_243", "done"))
+        self.inspect_243()
+        for status in ("active", "paused", "unknown", ""):
+            with self.subTest(audited_243_status=status):
+                self.update("DELETE FROM automation WHERE id = 'bad_243'")
+                self.update(insert, ("bad_243", status))
+                self.assert_243_refused("schedule-present")
+
+        # Crafted NULL and integer storage in automation.status refuse.
+        for label, column_type, value in (
+            ("null", "TEXT", None),
+            ("integer", "INTEGER", 1),
+        ):
+            with self.subTest(crafted_type=label):
+                self.create()
+                relaxed = AUTOMATION_SCHEMA.replace(
+                    "status TEXT NOT NULL DEFAULT 'active'",
+                    f"status {column_type}",
+                )
+                with (
+                    contextlib.closing(sqlite3.connect(self.database)) as connection,
+                    connection,
+                ):
+                    connection.execute("DROP TABLE automation")
+                    connection.execute(relaxed)
+                    connection.execute(insert, ("done_row", "done"))
+                    connection.execute(insert, ("bad_row", value))
+                    connection.execute("PRAGMA writable_schema=ON")
+                    connection.execute(
+                        "UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'automation'",
+                        (AUTOMATION_SCHEMA,),
+                    )
+                with self.assertRaisesRegex(
+                    bridge.HistorySourceError, "^schedule-present$"
+                ):
+                    self.check("2.5.1", preflight=False)
+
+        # Exceeding MAX_DONE_AUTOMATIONS refuses with schedule-present.
+        self.create()
+        with (
+            contextlib.closing(sqlite3.connect(self.database)) as connection,
+            connection,
+        ):
+            connection.executemany(
+                insert,
+                [
+                    (f"a_{i}", "done")
+                    for i in range(history_reader.MAX_DONE_AUTOMATIONS)
+                ],
+            )
+        self.assertIsNone(self.check("2.5.1", preflight=False))
+        self.update(insert, (f"a_{history_reader.MAX_DONE_AUTOMATIONS}", "done"))
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^schedule-present$"):
+            self.check("2.5.1", preflight=False)
+
     def test_malformed_sidecars_legacy_journal_and_expired_blobs_are_not_opened(self):
         self.create()
         for suffix in ("-wal", "-shm", "-journal"):
@@ -1503,6 +2604,41 @@ class Database24Tests(unittest.TestCase):
         with self.assertRaisesRegex(bridge.HistorySourceError, "^blob-state$"):
             self.check()
         self.assertTrue(old.is_file())
+        old.unlink()
+        # Valid 2.4.5 64-hex content-addressed blob passes; unknown names/symlinks/subdirs refuse.
+        hashed = blobs / ("f" * 64)
+        hashed.write_bytes(b"ok")
+        self.assertIsNone(self.check("2.4.5"))
+        hashed.unlink()
+        for label, setup in (
+            ("unexpected-file", lambda: (blobs / "stray.bin").write_bytes(b"x")),
+            ("subdir", lambda: (blobs / "nested").mkdir(mode=0o700)),
+            ("symlink", lambda: (blobs / ("e" * 64)).symlink_to(self.database)),
+        ):
+            with self.subTest(blob_entry=label):
+                setup()
+                with self.assertRaisesRegex(bridge.HistorySourceError, "^blob-state$"):
+                    self.check("2.4.5")
+                for item in list(blobs.iterdir()):
+                    if item.is_dir() and not item.is_symlink():
+                        item.rmdir()
+                    else:
+                        item.unlink()
+
+    def test_history_source_database_disables_trusted_schema(self):
+        self.create()
+        connect = sqlite3.connect
+        queries = []
+
+        def observed(*args, **kwargs):
+            result = connect(*args, **kwargs)
+            result.set_trace_callback(queries.append)
+            return result
+
+        with patch.object(bridge.sqlite3, "connect", side_effect=observed):
+            self.assertIsNone(self.check("2.4.5"))
+        self.assertIn("PRAGMA trusted_schema=OFF", queries)
+        self.assertIn("PRAGMA query_only=ON", queries)
 
     def test_committed_queue_in_wal_is_visible_and_cross_phase_binding_is_enforced(
         self,
@@ -1525,6 +2661,141 @@ class Database24Tests(unittest.TestCase):
         self.create()
         with self.assertRaisesRegex(bridge.HistorySourceError, "^database-unsafe$"):
             self.check(expected=original)
+
+    @unittest.skipUnless(
+        hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE")
+        and hasattr(sqlite3.Connection, "setconfig"),
+        "fixture requires SQLite no-checkpoint-on-close support",
+    )
+    def test_detached_snapshot_classifies_work_only_in_committed_wal(self):
+        cases = (
+            (
+                "active-automation",
+                "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
+                "status,time_created,time_updated) VALUES ('a','p','/p','a','{}',"
+                "'UTC','{}','active',1,1)",
+                "SELECT status FROM main.automation",
+                [("active",)],
+                history_reader.Refusal,
+                "schedule-present",
+            ),
+            (
+                "paused-automation",
+                "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
+                "status,time_created,time_updated) VALUES ('a','p','/p','a','{}',"
+                "'UTC','{}','paused',1,1)",
+                "SELECT status FROM main.automation",
+                [("paused",)],
+                history_reader.Refusal,
+                "schedule-present",
+            ),
+            (
+                "done-automation",
+                "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
+                "status,time_created,time_updated) VALUES ('a','p','/p','a','{}',"
+                "'UTC','{}','done',1,1)",
+                "SELECT status FROM main.automation",
+                [("done",)],
+                None,
+                None,
+            ),
+            (
+                "execution-claim",
+                "INSERT INTO session_v2 (id,time_busy) VALUES ('ses_claim',3)",
+                "SELECT time_busy,time_idle FROM main.session_v2",
+                [(3, None)],
+                None,
+                "execution-present",
+            ),
+        )
+        for name, statement, query, rows, raised, category in cases:
+            with (
+                self.subTest(work=name),
+                tempfile.TemporaryDirectory(dir=self.database.parent) as private,
+            ):
+                self._check_detached_wal_work(
+                    Path(private), statement, query, rows, raised, category
+                )
+
+    def _check_detached_wal_work(
+        self, private, statement, query, rows, raised, category
+    ):
+        self.create()
+        source = private / "source.db"
+        source.write_bytes(self.database.read_bytes())
+        suffixes = ("", "-wal", "-shm")
+
+        def file(database, suffix):
+            return database.with_name(database.name + suffix)
+
+        def fingerprint():
+            return {
+                suffix: hashlib.sha256(file(source, suffix).read_bytes()).digest()
+                for suffix in suffixes
+                if file(source, suffix).exists()
+            }
+
+        with contextlib.closing(sqlite3.connect(source)) as writer:
+            self.assertEqual(
+                writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",)
+            )
+            self.assertEqual(
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(),
+                (0, 0, 0),
+            )
+            original_main = fingerprint()[""]
+            writer.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            self.assertTrue(writer.getconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE))
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(statement)
+            writer.commit()
+
+        preserved = fingerprint()
+        self.assertEqual(set(preserved), set(suffixes))
+        self.assertEqual(preserved[""], original_main)
+        self.assertGreater(file(source, "-wal").stat().st_size, 32)
+        negative = private / "main-only.db"
+        positive = private / "wal-copy.db"
+        for copy in (negative, positive):
+            copy.write_bytes(source.read_bytes())
+        file(positive, "-wal").write_bytes(file(source, "-wal").read_bytes())
+
+        for copy, expected_rows in ((negative, []), (positive, rows)):
+            with (
+                self.subTest(wal=copy == positive),
+                contextlib.closing(
+                    sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True, timeout=1)
+                ) as snapshot,
+            ):
+                snapshot.execute("PRAGMA trusted_schema=OFF")
+                snapshot.execute("PRAGMA query_only=ON")
+                snapshot.execute("BEGIN")
+                deadline = time.monotonic() + 5
+                snapshot.set_progress_handler(
+                    lambda: int(time.monotonic() >= deadline), 1000
+                )
+                self.assertEqual(snapshot.execute(query).fetchall(), expected_rows)
+
+                def classify():
+                    return bridge._history_source_work(
+                        snapshot,
+                        self.guards,
+                        deadline,
+                        strict_layout=True,
+                        require_transcript_columns=False,
+                    )
+
+                if not expected_rows:
+                    self.assertIsNone(classify())
+                elif raised is None:
+                    self.assertEqual(classify(), category)
+                else:
+                    with self.assertRaises(raised) as refusal:
+                        classify()
+                    self.assertEqual(refusal.exception.category, category)
+
+                self.assertTrue(snapshot.in_transaction)
+        self.assertEqual(fingerprint(), preserved)
 
     def test_only_known_preflight_disqualifiers_allow_fallback(self):
         self.assertEqual(self.check(preflight=True), "database-missing")
@@ -1571,6 +2842,7 @@ class Database24Tests(unittest.TestCase):
 class LeaseTests(unittest.TestCase):
     def setUp(self):
         self.box = fake_box()
+        self.box.container_project = lambda _: "/synthetic/project"
         self.children = []
         token = service.CONNECTION.set(None)
         self.addCleanup(service.CONNECTION.reset, token)
@@ -1586,153 +2858,6 @@ class LeaseTests(unittest.TestCase):
         self.children.append(value)
         self.addCleanup(value.dispose)
         return value
-
-    def test_explicit_volume_scratch_scope_stays_out_of_connection_metadata(self):
-        data = {**DATA, "opencode_version": "2.4.1"}
-        self.box.container_project = lambda _: "/synthetic/project"
-        scratch = {"version": "2.4.1", "home": data["home"]}
-        scope = {
-            "pid": 42,
-            "cwd": data["home"] + "/.oc-box-quiet-history-" + "a" * 32 + "/work",
-        }
-        child = self.child({"endpoint": ENDPOINT, "source": scope})
-        calls = []
-
-        def bind(command):
-            calls.append("engine options")
-            return {"executable": "/proc/123/fd/4", "cwd": "/"}
-
-        pin = Mock(side_effect=bind)
-
-        @contextlib.contextmanager
-        def admission():
-            calls.append("gate")
-            yield
-            calls.append("release gate")
-
-        def spawn(*args, **kwargs):
-            calls.append("spawn")
-            return child
-
-        token = service.LIFECYCLE_LOCK.set(object())
-        self.addCleanup(service.LIFECYCLE_LOCK.reset, token)
-        with (
-            patch.object(service.subprocess, "Popen", side_effect=spawn) as popen,
-            patch.object(service.HistorySource, "_poll", return_value=None),
-            patch.object(
-                service.HistorySource,
-                "_wait",
-                side_effect=lambda timeout: child.wait(timeout=timeout),
-            ),
-            service.history_source(
-                self.box,
-                data,
-                stopped_source=True,
-                scratch_binding=scratch,
-                engine_spawn=pin,
-                spawn_admission=admission,
-            ) as live,
-        ):
-            lease = service.quiet_history_source()
-            self.assertEqual(lease.source_scope, scope)
-            self.assertEqual(set(live), {"url", "password", "workspace"})
-            self.assertEqual(calls, ["engine options", "gate", "spawn", "release gate"])
-            self.assertEqual(popen.call_count, 1)
-            self.assertEqual(popen.call_args.kwargs["executable"], "/proc/123/fd/4")
-            self.assertEqual(popen.call_args.kwargs["cwd"], "/")
-            pin.assert_called_once_with(popen.call_args.args[0])
-            from oc_box.history_overlap_io import SourceAttempt
-
-            attempt = SourceAttempt(data["container"], "synthetic-generation")
-            command = lease.overlap_command(data, attempt)
-            self.assertEqual(command[-3], attempt.token)
-            self.assertIn("guest.supervise", command[-4])
-            self.assertNotIn(ENDPOINT["password"], repr(command))
-            self.assertNotIn(ENDPOINT["password"], repr(command.environment))
-            with self.assertRaisesRegex(BoxError, "source"):
-                lease.overlap_command(
-                    data, SourceAttempt("f" * 64, "another-generation")
-                )
-        self.assertIsNone(lease.source_scope)
-        settings = json.loads(child.stdin.saved)
-        self.assertEqual(settings["scratch_binding"], scratch)
-        self.assertIn("volume_scratch", settings["scratch_source"])
-
-    def test_scoped_cleanup_tracks_interruption_inside_spawn_but_not_refused_gate(self):
-        data = {**DATA, "opencode_version": "2.4.1"}
-        scratch = {"version": "2.4.1", "home": data["home"]}
-        token = service.LIFECYCLE_LOCK.set(object())
-        self.addCleanup(service.LIFECYCLE_LOCK.reset, token)
-        refused = BoxError("fixed-gate-refusal")
-
-        @contextlib.contextmanager
-        def reject():
-            pin.assert_called_once()
-            raise refused
-            yield
-
-        pin = Mock(return_value={"executable": "/proc/123/fd/4", "cwd": "/"})
-        with (
-            patch.object(service.subprocess, "Popen") as popen,
-            self.assertRaises(BoxError) as raised,
-        ):
-            with service.history_source(
-                self.box,
-                data,
-                stopped_source=True,
-                scratch_binding=scratch,
-                engine_spawn=pin,
-                spawn_admission=reject,
-            ):
-                self.fail("A refused final gate reached the caller.")
-        popen.assert_not_called()
-        self.assertIs(raised.exception, refused)
-        self.assertFalse(hasattr(refused, "history_source_cleanup_failed"))
-
-        for original, exit_code in (
-            (KeyboardInterrupt(), None),
-            (SystemExit(0), 1),
-            (SystemExit(7), 7),
-        ):
-            with (
-                self.subTest(
-                    kind=type(original).__name__, code=getattr(original, "code", None)
-                ),
-                patch.object(
-                    service.subprocess, "Popen", side_effect=original
-                ) as popen,
-                self.assertRaises(type(original)) as raised,
-            ):
-                with service.history_source(
-                    self.box, data, stopped_source=True, scratch_binding=scratch
-                ):
-                    self.fail("An interrupted spawn reached the caller.")
-            popen.assert_called_once()
-            self.assertIs(raised.exception, original)
-            self.assertTrue(original.history_source_cleanup_failed)
-            if isinstance(original, SystemExit):
-                self.assertEqual(original.code, exit_code)
-            self.assertIsNone(service.live_connection())
-
-    def test_explicit_scratch_never_substitutes_an_existing_owner_or_legacy_scope(self):
-        data = {**DATA, "opencode_version": "2.4.1"}
-        scratch = {"version": "2.4.1", "home": data["home"]}
-        with patch.object(service.subprocess, "Popen") as popen:
-            with self.assertRaisesRegex(BoxError, "scratch-unverified"):
-                with service.history_source(self.box, data, scratch_binding=scratch):
-                    self.fail("An unverified stopped source was admitted")
-            token = service.CONNECTION.set({**ENDPOINT, "workspace": data["id"]})
-            try:
-                with self.assertRaisesRegex(BoxError, "scratch-unverified"):
-                    with service.history_source(
-                        self.box, data, stopped_source=True, scratch_binding=scratch
-                    ):
-                        self.fail(
-                            "The existing owner was substituted for a scratch scope"
-                        )
-            finally:
-                service.CONNECTION.reset(token)
-            popen.assert_not_called()
 
     def test_exact_read_client_uses_only_bound_engine_and_private_stdin(self):
         data = {**DATA, "opencode_version": "2.4.2", "project": "/synthetic/project"}
@@ -1833,6 +2958,101 @@ class LeaseTests(unittest.TestCase):
         with self.assertRaises(oc_box.BoxError):
             source.read_command(data, "sessions")
 
+    def test_exact_worker_command_enforces_same_binding_and_lease_guards_as_read_command(
+        self,
+    ):
+        data = {**DATA, "opencode_version": "2.5.0", "project": "/synthetic/project"}
+        child = self.child()
+        lock_token = service.LIFECYCLE_LOCK.set(object())
+        self.addCleanup(service.LIFECYCLE_LOCK.reset, lock_token)
+        binding = oc_box._QuietSyncBinding(data["container"], (), {"PATH": "/usr/bin"})
+        bind_token = oc_box._QUIET_SYNC_BINDING.set(binding)
+        self.addCleanup(oc_box._QUIET_SYNC_BINDING.reset, bind_token)
+        with (
+            patch.object(service.subprocess, "Popen", return_value=child),
+            patch.object(
+                service.HistorySource,
+                "_wait",
+                side_effect=lambda timeout: child.wait(timeout=timeout),
+            ),
+            patch.object(oc_box, "captured_output", new=self.box.captured_output),
+            service.history_source(oc_box, data, stopped_source=True) as connection,
+        ):
+            source = service.quiet_history_source()
+            self.assertIsNotNone(source)
+            cmd = source.worker_command(data, "print('ok')")
+            self.assertEqual(
+                list(cmd),
+                [
+                    "podman",
+                    "exec",
+                    "-i",
+                    "--workdir",
+                    "/",
+                    data["container"],
+                    "/usr/bin/env",
+                    "-i",
+                    "PATH=" + history_reader.PATH,
+                    "LANG=C.UTF-8",
+                    "/usr/bin/python3",
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    "print('ok')",
+                ],
+            )
+            self.assertEqual(cmd.environment, binding.engine_env)
+            self.assertNotIn(ENDPOINT["password"], repr(cmd))
+            self.assertNotIn(ENDPOINT["password"], repr(cmd.environment))
+
+            for key in ("id", "container", "home", "project", "opencode_version"):
+                with self.subTest(key=key), self.assertRaises(oc_box.BoxError) as err:
+                    source.worker_command({**data, key: "different"}, "print(1)")
+                self.assertEqual(err.exception.history_source_category, "source")
+
+            for bad_script in ("", None, 123):
+                with (
+                    self.subTest(bad_script=bad_script),
+                    self.assertRaises(oc_box.BoxError) as err,
+                ):
+                    source.worker_command(data, bad_script)
+                self.assertEqual(err.exception.history_source_category, "source")
+
+            changed_lock = service.LIFECYCLE_LOCK.set(object())
+            try:
+                with self.assertRaises(oc_box.BoxError) as err:
+                    source.worker_command(data, "print(1)")
+                self.assertEqual(err.exception.history_source_category, "source")
+            finally:
+                service.LIFECYCLE_LOCK.reset(changed_lock)
+
+            foreign_conn = service.CONNECTION.set(dict(connection))
+            try:
+                with self.assertRaises(oc_box.BoxError) as err:
+                    source.worker_command(data, "print(1)")
+                self.assertEqual(err.exception.history_source_category, "source")
+            finally:
+                service.CONNECTION.reset(foreign_conn)
+
+            with patch.object(source, "_poll", return_value=0):
+                with self.assertRaises(oc_box.BoxError) as err:
+                    source.worker_command(data, "print(1)")
+                self.assertEqual(err.exception.history_source_category, "lease-ended")
+
+            # Non-exact (2.3.0) or non-stopped_source refuses with source.
+            non_exact = service.HistorySource(
+                oc_box, {**data, "opencode_version": "2.3.0"}, stopped_source=True
+            )
+            with self.assertRaises(oc_box.BoxError):
+                non_exact.worker_command(
+                    {**data, "opencode_version": "2.3.0"}, "print(1)"
+                )
+
+        # After leaving context, worker_command refuses cleanly.
+        with self.assertRaises(oc_box.BoxError):
+            source.worker_command(data, "print(1)")
+
     def test_quiet_read_helper_without_endpoint_never_starts_native(self):
         for action in ("quiet-history-sessions", "quiet-history-export"):
             for payload in (
@@ -1919,7 +3139,7 @@ class LeaseTests(unittest.TestCase):
     def test_r24_selection_is_exact_explicit_locked_and_pinned(self):
         data = {**DATA, "opencode_version": "2.4.2"}
         with patch.object(service.subprocess, "Popen") as popen:
-            for version in ("2.4.0", "2.4.1", "2.4.2"):
+            for version in ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0"):
                 for stopped in (False, 1):
                     with service.history_source(
                         self.box,
@@ -1927,7 +3147,17 @@ class LeaseTests(unittest.TestCase):
                         stopped_source=stopped,
                     ) as selected:
                         self.assertIsNone(selected)
-            for version in (None, "2.4.3", "2.4.2+modified"):
+            for version in (
+                None,
+                "1.19.5",
+                "2.0.0",
+                "2.3.2",
+                "2.4.2+modified",
+                "2.4.5-rc1",
+                "2.5.0+local",
+                "2.4.01",
+                "3.0.0",
+            ):
                 with service.history_source(
                     self.box, {**data, "opencode_version": version}, stopped_source=True
                 ) as selected:
@@ -1937,18 +3167,6 @@ class LeaseTests(unittest.TestCase):
                     self.fail("An unlocked source must not start.")
             token = service.LIFECYCLE_LOCK.set(object())
             try:
-                # The exact serial source does not qualify scratch or scoped
-                # engine admission; reject before any worker receives inputs.
-                for options in (
-                    {"scratch_binding": {"version": "2.4.2", "home": data["home"]}},
-                    {"engine_spawn": Mock()},
-                    {"spawn_admission": Mock()},
-                ):
-                    with self.assertRaisesRegex(BoxError, "scratch-unverified"):
-                        with service.history_source(
-                            self.box, data, stopped_source=True, **options
-                        ):
-                            self.fail("A scoped 2.4.2 source must not start.")
                 with self.assertRaisesRegex(BoxError, r"\(source\)"):
                     with service.history_source(
                         self.box,
@@ -2026,21 +3244,16 @@ sys.exit(int(status))
                     self.assertEqual(check.exception.history_source_category, expected)
                     self.assertNotIn("private-sentinel", str(check.exception))
 
-    def test_scoped_real_wrapper_startup_cleanup_requires_terminal_evidence(self):
+    def test_exact_real_wrapper_startup_cleanup_requires_terminal_evidence(self):
         script = """
 import sys
-from pathlib import Path
-wire, report, status, scratch, remove, wait = sys.argv[1:]
+wire, report, status, wait = sys.argv[1:]
 sys.stdin.buffer.readline()
-scratch = Path(scratch)
-scratch.mkdir()
 if wire:
     sys.stdout.write(wire)
     sys.stdout.flush()
 if wire.endswith("\\n") or wait == "True":
     sys.stdin.buffer.read()
-if remove == "True":
-    scratch.rmdir()
 if report:
     print(report, file=sys.stderr, end="", flush=True)
 sys.exit(int(status))
@@ -2049,26 +3262,11 @@ sys.exit(int(status))
         token = service.LIFECYCLE_LOCK.set(object())
         self.addCleanup(service.LIFECYCLE_LOCK.reset, token)
         data = {**DATA, "opencode_version": "2.4.1"}
-        scratch_binding = {"version": "2.4.1", "home": data["home"]}
         marker = bridge.HISTORY_SOURCE_MARKER
         cleanup = marker + "cleanup-failed\n"
         refusal = marker + "unsupported-version\n"
         fallback = '{"fallback":"queued-work"}\n'
-        ready = (
-            json.dumps(
-                {
-                    "endpoint": ENDPOINT,
-                    "source": {
-                        "pid": 42,
-                        "cwd": data["home"]
-                        + "/.oc-box-quiet-history-"
-                        + "a" * 32
-                        + "/work",
-                    },
-                }
-            )
-            + "\n"
-        )
+        ready = json.dumps({"endpoint": ENDPOINT}) + "\n"
         cases = (
             ("ready-clean", ready, "", 0, True, None),
             ("ready-failed", ready, cleanup, 2, False, "cleanup-failed"),
@@ -2085,7 +3283,7 @@ sys.exit(int(status))
                 "cleanup-failed",
             ),
             ("wrong-status", "", refusal, 7, False, "cleanup-failed"),
-            ("missing-readiness", "", "", 0, False, "cleanup-failed"),
+            ("missing-readiness", "", "", 0, True, "startup-failed"),
             (
                 "malformed-readiness",
                 "{not-json}\n",
@@ -2094,110 +3292,98 @@ sys.exit(int(status))
                 False,
                 "cleanup-failed",
             ),
-            ("malformed-zero", "{not-json}\n", "", 0, False, "cleanup-failed"),
+            ("malformed-zero", "{not-json}\n", "", 0, True, "startup-failed"),
             ("partial-readiness", "{", refusal, 2, False, "cleanup-failed"),
             ("conflicting-zero", fallback, cleanup, 0, False, "cleanup-failed"),
             ("timeout", "", cleanup, 2, False, "cleanup-failed"),
             ("interrupted", "", cleanup, 2, False, KeyboardInterrupt()),
             ("clean-interruption", "", refusal, 2, True, SystemExit(0)),
         )
-        with tempfile.TemporaryDirectory(prefix="history-source-proof-") as root:
-            for name, wire, report, status, remove, expected in cases:
-                with self.subTest(case=name), contextlib.ExitStack() as stack:
-                    scratch = Path(root) / name
-                    command = self.box.ContainerCommand(
-                        [
-                            sys.executable,
-                            "-I",
-                            "-S",
-                            "-c",
-                            script,
-                            wire,
-                            report,
-                            str(status),
-                            str(scratch),
-                            str(remove),
-                            str(name == "timeout"),
-                        ],
-                        {"PATH": os.defpath},
+        for name, wire, report, status, clean, expected in cases:
+            with self.subTest(case=name), contextlib.ExitStack() as stack:
+                command = self.box.ContainerCommand(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        "-c",
+                        script,
+                        wire,
+                        report,
+                        str(status),
+                        str(name == "timeout"),
+                    ],
+                    {"PATH": os.defpath},
+                )
+                stack.enter_context(
+                    patch.object(service.HistorySource, "command", return_value=command)
+                )
+                if name == "timeout":
+                    write = service.HistorySource._write
+                    real_clock = service.time.monotonic
+                    expire = []
+
+                    def send(lease, payload, deadline):
+                        write(lease, payload, deadline)
+                        expire.append(deadline + 1)
+
+                    stack.enter_context(
+                        patch.object(service.HistorySource, "_write", send)
                     )
                     stack.enter_context(
                         patch.object(
-                            service.HistorySource, "command", return_value=command
+                            service,
+                            "time",
+                            SimpleNamespace(
+                                monotonic=lambda: (
+                                    expire.pop() if expire else real_clock()
+                                )
+                            ),
                         )
                     )
-                    if name == "timeout":
-                        write = service.HistorySource._write
-                        real_clock = service.time.monotonic
-                        expire = []
+                if isinstance(expected, BaseException):
+                    write = service.HistorySource._write
 
-                        def send(lease, payload, deadline):
-                            write(lease, payload, deadline)
-                            expire.append(deadline + 1)
+                    def interrupted(lease, payload, deadline):
+                        write(lease, payload, deadline)
+                        raise expected
 
-                        stack.enter_context(
-                            patch.object(service.HistorySource, "_write", send)
-                        )
-                        stack.enter_context(
-                            patch.object(
-                                service,
-                                "time",
-                                SimpleNamespace(
-                                    monotonic=lambda: (
-                                        expire.pop() if expire else real_clock()
-                                    )
-                                ),
-                            )
-                        )
-                    if isinstance(expected, BaseException):
-                        write = service.HistorySource._write
-
-                        def interrupted(lease, payload, deadline):
-                            write(lease, payload, deadline)
-                            raise expected
-
-                        stack.enter_context(
-                            patch.object(service.HistorySource, "_write", interrupted)
-                        )
-                        check = self.assertRaises(type(expected))
-                    elif expected is not None:
-                        check = self.assertRaisesRegex(BoxError, rf"\({expected}\)")
-                    else:
-                        check = contextlib.nullcontext()
-                    with check:
-                        with service.history_source(
-                            self.box,
-                            data,
-                            stopped_source=True,
-                            scratch_binding=scratch_binding,
-                        ) as connection:
-                            if name.startswith("ready-"):
-                                self.assertIsNotNone(connection)
-                            elif name == "fallback-clean":
-                                self.assertIsNone(connection)
-                            else:
-                                self.fail("An ambiguous startup reached the caller.")
-                    self.assertIsNone(service.live_connection())
-                    self.assertIsNone(service.quiet_history_source())
-                    self.assertEqual(scratch.is_dir(), not remove)
-                    if isinstance(expected, BaseException):
-                        self.assertIs(check.exception, expected)
-                        self.assertEqual(
-                            getattr(expected, "history_source_cleanup_failed", False),
-                            not remove,
-                        )
-                        if isinstance(expected, SystemExit):
-                            self.assertEqual(expected.code, 0)
-                    elif expected is not None:
-                        self.assertEqual(
-                            check.exception.history_source_category, expected
-                        )
-                        self.assertEqual(
-                            getattr(
-                                check.exception, "history_source_cleanup_failed", False
-                            ),
-                            expected == "cleanup-failed",
-                        )
+                    stack.enter_context(
+                        patch.object(service.HistorySource, "_write", interrupted)
+                    )
+                    check = self.assertRaises(type(expected))
+                elif expected is not None:
+                    check = self.assertRaisesRegex(BoxError, rf"\({expected}\)")
+                else:
+                    check = contextlib.nullcontext()
+                with check:
+                    with service.history_source(
+                        self.box, data, stopped_source=True
+                    ) as connection:
+                        if name.startswith("ready-"):
+                            self.assertIsNotNone(connection)
+                        elif name == "fallback-clean":
+                            self.assertIsNone(connection)
+                        else:
+                            self.fail("An ambiguous startup reached the caller.")
+                self.assertIsNone(service.live_connection())
+                self.assertIsNone(service.quiet_history_source())
+                if isinstance(expected, BaseException):
+                    self.assertIs(check.exception, expected)
+                    self.assertEqual(
+                        getattr(expected, "history_source_cleanup_failed", False),
+                        not clean,
+                    )
+                    if isinstance(expected, SystemExit):
+                        self.assertEqual(expected.code, 0)
+                elif expected is not None:
+                    self.assertEqual(check.exception.history_source_category, expected)
+                    self.assertEqual(
+                        getattr(
+                            check.exception, "history_source_cleanup_failed", False
+                        ),
+                        expected == "cleanup-failed",
+                    )
 
     def test_only_known_prestartup_fallbacks_allow_original_path(self):
         for category in bridge.HISTORY_SOURCE_FALLBACKS:
@@ -2596,6 +3782,8 @@ print("flat-history-source-ok")
                 "history_reader.py",
                 "history_recovery.py",
                 "lifecycle_output.py",
+                "native_runtime_guard.py",
+                "runtime_slot.py",
                 "startup_output.py",
                 "workspace_control.py",
                 "opencode_v2_io.py",
@@ -3064,11 +4252,12 @@ def _check_version(output, version):
             with self.subTest(mode=mode):
                 payload = {
                     **settings,
-                    "version": "2.4.2" if mode == "unknown" else settings["version"],
+                    "version": "2.3.2" if mode == "unknown" else settings["version"],
                 }
                 events, output, request = [], io.StringIO(), Mock()
 
                 def guard(*args, **kwargs):
+                    self.assertEqual(kwargs.get("project"), settings["directory"])
                     events.append("metadata")
                     if mode == "queued":
                         return "queued-work"
@@ -3085,6 +4274,7 @@ def _check_version(output, version):
                     self.assertEqual(code, "PINNED_GUARDS")
                     namespace.update(
                         _check_version=history_reader._check_version,
+                        _check_capability_version=history_reader._check_capability_version,
                         _check_24_host_service=lambda *args: events.append("service"),
                         Refusal=history_reader.Refusal,
                     )
@@ -3279,6 +4469,119 @@ def _check_version(output, version):
                     if mode == "success"
                     else "",
                 )
+
+    def test_purge_read_admits_canonical_2x_capabilities_and_rejects_prereleases(self):
+        source = tempfile.TemporaryDirectory()
+        self.addCleanup(source.cleanup)
+        binary = str(Path(source.name) / "opencode")
+        Path(binary).touch(mode=0o700, exist_ok=False)
+        base = {
+            "guards": "PINNED_GUARDS",
+            "home": DATA["home"],
+            "digest": "a" * 64,
+            "directory": "/synthetic/project",
+            "action": "sessions",
+            "session": None,
+        }
+        for release in ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.5", "2.5.0"):
+            with self.subTest(admitted=release):
+                payload = {**base, "version": release}
+                output, seen_projects = io.StringIO(), []
+
+                def guard(*args, **kwargs):
+                    seen_projects.append(kwargs.get("project"))
+                    kwargs["purge_inventory"](database)
+                    return None
+
+                def guards(code, namespace):
+                    namespace.update(
+                        _check_version=history_reader._check_version,
+                        _check_capability_version=history_reader._check_capability_version,
+                        _check_24_host_service=lambda *_: None,
+                        Refusal=history_reader.Refusal,
+                    )
+
+                @contextlib.contextmanager
+                def server(
+                    selected, *, exit_info, startup_deadline, exact_history_source
+                ):
+                    try:
+                        yield Mock()
+                    finally:
+                        exit_info.update(code=0, forced=False)
+
+                with (
+                    contextlib.closing(sqlite3.connect(":memory:")) as database,
+                    patch.dict(os.environ, {}, clear=True),
+                    patch.object(bridge.sys, "stdout", output),
+                    patch.object(
+                        bridge,
+                        "_history_source_payload",
+                        return_value=json.dumps(payload).encode() + b"\n",
+                    ),
+                    patch.object(bridge, "exec", side_effect=guards, create=True),
+                    patch.object(bridge, "history_source_database", side_effect=guard),
+                    patch.object(bridge, "_purge_home_scope"),
+                    patch.object(
+                        bridge,
+                        "_pinned_history_source_binary",
+                        return_value=contextlib.nullcontext((binary, lambda: None)),
+                    ),
+                    patch.object(
+                        bridge,
+                        "_history_source_environment",
+                        return_value=contextlib.nullcontext(
+                            ("/", {}, "/synthetic/scratch")
+                        ),
+                    ),
+                    patch.object(bridge.os, "chdir"),
+                    patch.object(
+                        bridge.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=0, stdout=release),
+                    ),
+                    patch.object(bridge, "_history_source_24_identity"),
+                    patch.object(bridge, "history_source_quiet"),
+                    patch.object(bridge, "server", side_effect=server),
+                    patch.object(
+                        bridge,
+                        "_purge_session_inventory",
+                        return_value={
+                            "scope": bridge.PURGE_INVENTORY_SCOPE,
+                            "sessions": [],
+                        },
+                    ),
+                ):
+                    database.execute(PURGE_SESSION_SCHEMA)
+                    for schema in PURGE_TRANSCRIPT_SCHEMAS:
+                        database.execute(schema)
+                    bridge.history_source_lease(binary, purge_read=True)
+                self.assertEqual(seen_projects, [base["directory"]] * 5)
+                self.assertEqual(
+                    json.loads(output.getvalue()),
+                    {"scope": bridge.PURGE_INVENTORY_SCOPE, "sessions": []},
+                )
+        for rejected in (
+            "1.19.5",
+            "2.0.0",
+            "2.3.0",
+            "2.4.5-rc1",
+            "2.5.0+local",
+            "2.4.01",
+        ):
+            with self.subTest(rejected=rejected):
+                payload = {**base, "version": rejected}
+                with (
+                    patch.object(
+                        bridge,
+                        "_history_source_payload",
+                        return_value=json.dumps(payload).encode() + b"\n",
+                    ),
+                    patch.object(bridge, "_pinned_history_source_binary") as pin,
+                    self.assertRaisesRegex(bridge.HistorySourceError, "^payload$"),
+                ):
+                    bridge.history_source_lease(binary, purge_read=True)
+                pin.assert_not_called()
 
 
 if __name__ == "__main__":

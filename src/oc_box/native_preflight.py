@@ -324,6 +324,43 @@ def open_native(prefix):
                 os.close(fd)
 
 
+@contextlib.contextmanager
+def open_slot(prefix, digest):
+    if not _SHA.fullmatch(digest):
+        raise ValueError()
+    with prefix_directory(prefix) as base, directory(base, ".oc-box-native-slots") as slots:
+        slots_dev = os.fstat(slots).st_dev
+        if not os.fstatvfs(slots).f_flag & os.ST_RDONLY:
+            raise ValueError()
+        with directory(slots, digest) as target:
+            target_dev = os.fstat(target).st_dev
+            if not os.fstatvfs(target).f_flag & os.ST_RDONLY or target_dev != slots_dev:
+                raise ValueError()
+            fd = os.open("opencode", _FILE, dir_fd=target)
+            try:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or not info.st_mode & 0o111
+                    or info.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022)
+                    or not os.fstatvfs(fd).f_flag & os.ST_RDONLY
+                    or info.st_dev != target_dev
+                ):
+                    raise ValueError()
+                proof = native_digest(fd)
+                if (
+                    proof != digest
+                    or not os.fstatvfs(fd).f_flag & os.ST_RDONLY
+                    or snapshot(os.stat("opencode", dir_fd=target, follow_symlinks=False))
+                    != snapshot(os.fstat(fd))
+                ):
+                    raise ValueError()
+                yield fd, proof
+            finally:
+                os.close(fd)
+
+
 def fingerprint(prefix):
     with open_native(prefix) as (_, proof):
         return proof
@@ -463,6 +500,9 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 2:
             print(fingerprint(sys.argv[1]))
+        elif len(sys.argv) == 4 and sys.argv[2] == "--slot":
+            with open_slot(sys.argv[1], sys.argv[3]) as (_, proof):
+                print(proof)
         elif len(sys.argv) == 5 and sys.argv[2] == "--materialize":
             print(materialize(sys.argv[1], sys.argv[3], sys.argv[4]))
         else:
@@ -477,15 +517,26 @@ EXEC_SOURCE = (
     + r"""
 try:
     prefix, expected = sys.argv[1:3]
-    with open_native(prefix) as (fd, proof):
+    args = sys.argv[3:]
+    slot = bool(args) and args[0] == "--slot"
+    if slot:
+        args = args[1:]
+    if not args:
+        raise ValueError()
+    opener = open_slot(prefix, expected) if slot else open_native(prefix)
+    with opener as (fd, proof):
         if proof != expected:
             raise ValueError()
         # A companion Python bridge may spawn the CLI after it has started.
         # Keep this fd open in that bridge and give it the fixed parent-fd name.
         os.set_inheritable(fd, True)
         name = f"/proc/{os.getpid()}/fd/{fd}"
-        command = [name if item == prefix + "/bin/opencode" else item for item in sys.argv[3:]]
-        os.execvpe(command[0], command, os.environ)
+        command = [name if item == prefix + "/bin/opencode" else item for item in args]
+        env = dict(os.environ)
+        if slot:
+            slot_dir = prefix + "/.oc-box-native-slots/" + expected
+            env["PATH"] = slot_dir + (":" + env["PATH"] if env.get("PATH") else "")
+        os.execvpe(command[0], command, env)
 except Exception:
     raise SystemExit(126) from None
 """

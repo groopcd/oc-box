@@ -256,10 +256,7 @@ class BackupInfoTableTests(unittest.TestCase):
         crypto.tools.side_effect = self.check_crypto_tools
         with tempfile.TemporaryDirectory(prefix="oc-box-backup-info-age-") as directory:
             root = Path(directory)
-            private = crypto.small(["age-keygen"])
-            recipient = (
-                crypto.small(["age-keygen", "-y"], data=private).decode().strip()
-            )
+            private, recipient = crypto.generate_identity()
             identity = root / "identity.txt"
             with identity.open("xb") as output:
                 # The enclosing directory is private; enforce the identity file

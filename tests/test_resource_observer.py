@@ -100,7 +100,7 @@ class ResourceObserverTests(unittest.TestCase):
 
     def discover(self, engine):
         with mock.patch.object(
-            observer.history_overlap_domains,
+            observer.process_identity,
             "observe_process_start",
             side_effect=lambda pid: pid + 100,
         ):

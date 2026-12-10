@@ -782,11 +782,17 @@ def exercise(binary, root):
             patch.object(box, "private_host_env", return_value=host_env)
         )
 
-        def sync(output=None):
-            with contextlib.redirect_stdout(
-                output if output is not None else io.StringIO()
-            ):
-                box.sync_sessions(path, data)
+        def sync(output=None, *, checked_wire=False):
+            wire_token = box._QUIT_EXPORT_CONNECTION.set(
+                workspace_service.live_connection() if checked_wire else None
+            )
+            try:
+                with contextlib.redirect_stdout(
+                    output if output is not None else io.StringIO()
+                ):
+                    box.sync_sessions(path, data)
+            finally:
+                box._QUIT_EXPORT_CONNECTION.reset(wire_token)
 
         def archive_id(ident, prefix="ses"):
             return box.archive_id(data["id"] + "-v2", ident, prefix)
@@ -952,8 +958,8 @@ def exercise(binary, root):
 
         children = {ident: exported(host, archive_id(ident)) for ident in (c, d)}
         child_digests = {ident: state["synced"][ident] for ident in (c, d)}
-        rename(source, a, "Parent-only source title change")
-        sync()
+        rename(source, a, "Parent-only source title change 🧪")
+        sync(checked_wire=True)
         verify_archive(a)
         require(
             all(
@@ -1007,11 +1013,16 @@ def exercise(binary, root):
         for ident in current:
             verify_archive(ident)
         before = box.session_file(path).read_bytes()
+        before_archives = {ident: archive_path(ident).read_bytes() for ident in current}
         host_calls.clear()
-        sync()
+        sync(checked_wire=True)
         require(
-            box.session_file(path).read_bytes() == before,
-            "Idempotent retry changed session checkpoints.",
+            box.session_file(path).read_bytes() == before
+            and all(
+                archive_path(ident).read_bytes() == before_archives[ident]
+                for ident in current
+            ),
+            "Checked wire changed existing serial archive or checkpoint bytes.",
         )
         require(
             not any("import" in args or "delete" in args for args in host_calls),

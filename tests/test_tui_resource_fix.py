@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from oc_box import (
     oc_box as box,
@@ -19,6 +19,7 @@ from oc_box import (
     resource_monitor as monitor,
     tui_backend,
     tui_limit_apply,
+    tui_limits,
     tui_resource_fix as host,
     workspace_control as control,
     workspace_identity,
@@ -122,6 +123,121 @@ class ResourceFixTests(unittest.TestCase):
         self.engine.container["State"].update(
             Status="exited", Running=False, Pid=0, ConmonPid=0, FinishedAt=STARTED
         )
+
+    def prepare_saved(self, limits):
+        selection = tui_limits.SavedLimitSelection.from_report(
+            {
+                "workspace_id": WORKSPACE,
+                "project": self.data["project"],
+                "project_status": "present",
+                "container_id": CONTAINER,
+                "state": "exited",
+                "started_at": STARTED,
+                "configured_limits": tui_backend.status_report.configured_limits(
+                    self.data
+                ),
+            }
+        )
+        return self.backend.prepare_saved_limits(
+            selection, limits, read_only=False, demo=False
+        )
+
+    def test_settings_preview_preserves_limits_until_confirmed(self):
+        self.stop()
+        limits = {"cpus": 2250, "memory": 5 * GIB, "pids": 512, "swap": 0}
+        review = self.prepare_saved(limits)
+        self.assertEqual(self.path.read_bytes(), self.saved)
+        self.assertIsNone(workspace_reset.pending(box, self.path, self.data))
+        self.assertEqual(self.engine.calls, [])
+        self.backend.apply_saved_limits(review, read_only=False, demo=False)
+        self.assertEqual(
+            self.engine.calls,
+            [
+                (
+                    CONTAINER,
+                    (
+                        "--pids-limit=512",
+                        "--cpu-period=100000",
+                        "--cpu-quota=225000",
+                        f"--memory={5 * GIB}",
+                        f"--memory-swap={5 * GIB}",
+                    ),
+                )
+            ],
+        )
+        current = box.read_json(self.path)
+        self.assertEqual(workspace_reset.saved_limits(current), limits)
+        self.assertEqual(self.engine.container["State"]["Status"], "exited")
+        self.assertIsNone(workspace_reset.pending(box, self.path, current))
+
+    def test_settings_can_save_a_limit_already_persisted_by_podman(self):
+        self.stop()
+        review = self.prepare_saved({"cpus": 4000})
+        self.backend.apply_saved_limits(review, read_only=False, demo=False)
+        self.assertEqual(self.engine.calls, [])
+        current = box.read_json(self.path)
+        self.assertEqual(current, {**self.data, "cpus": "4"})
+        self.assertIsNone(workspace_reset.pending(box, self.path, current))
+
+    def test_settings_rechecks_the_entire_stopped_snapshot_before_dispatch(self):
+        self.stop()
+        review = self.prepare_saved({"cpus": 2500})
+        self.engine.container["HostConfig"]["PidsLimit"] = 1024
+        with self.assertRaisesRegex(tui_limits.SavedLimitError, "limits changed"):
+            self.backend.apply_saved_limits(review, read_only=False, demo=False)
+        self.assertEqual(self.engine.calls, [])
+        self.assertEqual(self.path.read_bytes(), self.saved)
+        self.assertIsNone(workspace_reset.pending(box, self.path, self.data))
+
+    def test_settings_refuses_ram_incompatible_with_legacy_swap_at_recreation(self):
+        self.stop()
+        self.data["podman_args"] = ["--memory-swap=10g"]
+        box.atomic_json(self.path, self.data)
+        with self.assertRaisesRegex(tui_limits.SavedLimitError, "RAM-plus-swap"):
+            self.prepare_saved({"memory": 12 * GIB})
+        self.open_engine.assert_not_called()
+        self.assertEqual(box.read_json(self.path), self.data)
+
+    def test_settings_rechecks_stop_at_the_no_dispatch_registry_commit(self):
+        self.stop()
+        review = self.prepare_saved({"cpus": 4000})
+        atomic = box._atomic_json_file
+
+        @contextmanager
+        def stop_before_publish(path, **kwargs):
+            with atomic(path, **kwargs) as stream:
+                yield stream
+                if path == self.path:
+                    control.request_stop(path)
+
+        with patch.object(box, "_atomic_json_file", side_effect=stop_before_publish):
+            with self.assertRaisesRegex(tui_limits.SavedLimitError, "--cpus 4"):
+                self.backend.apply_saved_limits(review, read_only=False, demo=False)
+        self.assertEqual(self.engine.calls, [])
+        self.assertEqual(self.path.read_bytes(), self.saved)
+        self.assertIsNotNone(workspace_reset.pending(box, self.path, self.data))
+
+    def test_settings_does_not_suggest_a_reset_when_intent_cleanup_is_uncertain(self):
+        self.stop()
+        review = self.prepare_saved({"cpus": 4000})
+        remove = workspace_reset.workspace_preferences._OwnedIntent.remove
+
+        def lose_cleanup_acknowledgement(owned, data):
+            remove(owned, data)
+            raise OSError("PRIVATE_DIAGNOSTIC")
+
+        with patch.object(
+            workspace_reset.workspace_preferences._OwnedIntent,
+            "remove",
+            lose_cleanup_acknowledgement,
+        ):
+            with self.assertRaises(tui_limits.SavedLimitError) as caught:
+                self.backend.apply_saved_limits(review, read_only=False, demo=False)
+        self.assertIn("could not be verified", str(caught.exception))
+        self.assertNotIn("oc-box reset", str(caught.exception))
+        self.assertNotIn("PRIVATE_DIAGNOSTIC", str(caught.exception))
+        self.assertEqual(box.read_json(self.path)["cpus"], "4")
+        self.assertIsNone(workspace_reset.pending(box, self.path, self.data))
 
     def review(self, resource="tasks", current=2048):
         self.resource = resource
@@ -597,9 +713,9 @@ class ResourceFixTests(unittest.TestCase):
         review, choice = self.review()
         with patch.object(box, "atomic_json") as publish:
             self.assert_refused("unverified", review, choice)
-            publish.assert_called_once_with(
-                self.path, {**self.data, "pids": 2560}, durable=True
-            )
+        publish.assert_called_once_with(
+            self.path, {**self.data, "pids": 2560}, durable=True, publish_gate=ANY
+        )
         self.assertEqual(self.engine.calls, [(CONTAINER, ("--pids-limit=2560",))])
         self.assertEqual(self.path.read_bytes(), self.saved)
         self.assertIsNotNone(workspace_reset.pending(box, self.path, self.data))

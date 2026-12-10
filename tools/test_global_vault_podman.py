@@ -1750,10 +1750,10 @@ def full_backup_restore(root, baseline, expected, state, port, password, report)
     before = snapshot_source(root, path, source)
     vault_before = crypto.digest(vault.vault_path())
     identity = root / "age-identity.txt"
+    private, recipient = crypto.generate_identity()
     descriptor = os.open(identity, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "wb") as output:
-        output.write(crypto.small(["age-keygen"]))
-    recipient = crypto.small(["age-keygen", "-y", str(identity)]).decode().strip()
+        output.write(private)
     crypto.validate_recipients([recipient])
     archive = root / "full.ocbox"
     with no_vault_probe():

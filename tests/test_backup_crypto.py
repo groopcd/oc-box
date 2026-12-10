@@ -28,11 +28,9 @@ class AgeEnvelopeTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.identity = self.root / "identity.txt"
-        self.identity.write_bytes(crypto.small(["age-keygen"]))
+        private, self.recipient = crypto.generate_identity()
+        self.identity.write_bytes(private)
         self.identity.chmod(0o600)
-        self.recipient = (
-            crypto.small(["age-keygen", "-y", str(self.identity)]).decode().strip()
-        )
 
     def envelope(self, *, kind="portable"):
         staging = self.root / "ciphertext"
@@ -95,7 +93,8 @@ class AgeEnvelopeTests(unittest.TestCase):
     def test_wrong_recipient_identity_cannot_open_backup(self):
         output, _ = self.envelope()
         wrong = self.root / "wrong.txt"
-        wrong.write_bytes(crypto.small(["age-keygen"]))
+        wrong_private, _ = crypto.generate_identity()
+        wrong.write_bytes(wrong_private)
         wrong.chmod(0o600)
         with self.assertRaises(crypto.BackupError):
             with crypto.opened(output, [wrong]):
@@ -613,6 +612,153 @@ class BackupEnvironmentTests(unittest.TestCase):
         with patch.object(crypto.shutil, "which", return_value=None):
             with self.assertRaisesRegex(crypto.BackupError, "age, age-keygen"):
                 crypto.tools()
+
+    def test_generate_identity_probes_pq_flag_and_falls_back_cleanly(self):
+        classic_secret = (
+            b"# created: 2026-01-01T00:00:00Z\nAGE-SECRET-KEY-1" + (b"A" * 58) + b"\n"
+        )
+        classic_recipient = b"age1" + (b"q" * 58) + b"\n"
+        pq_secret = (
+            b"# created: 2026-01-01T00:00:00Z\nAGE-SECRET-KEY-PQ-1"
+            + (b"A" * 58)
+            + b"\n"
+        )
+        pq_recipient = b"age1pq1" + (b"q" * 1952) + b"\n"
+
+        # Direct -pq=false support (age 1.4+) does not run bare age-keygen.
+        calls = []
+
+        def pq_flag_supported(command, *, data=None, **_kwargs):
+            calls.append((list(command), data))
+            if command == ["age-keygen", "-pq=false"]:
+                return classic_secret
+            if command == ["age-keygen", "-y"]:
+                return classic_recipient
+            raise AssertionError(f"unexpected command: {command}")
+
+        with patch.object(crypto, "small", side_effect=pq_flag_supported):
+            private, recipient = crypto.generate_identity()
+        self.assertEqual(private, classic_secret)
+        self.assertEqual(recipient, classic_recipient.decode().strip())
+        self.assertEqual(
+            calls,
+            [
+                (["age-keygen", "-pq=false"], None),
+                (["age-keygen", "-y"], classic_secret),
+            ],
+        )
+
+        # Older age (1.0-1.2) rejects -pq=false with a nonzero exit BackupError.
+        calls.clear()
+
+        def legacy_fallback(command, *, data=None, **_kwargs):
+            calls.append((list(command), data))
+            if command == ["age-keygen", "-pq=false"]:
+                raise crypto.BackupError("Backup encryption/tool operation failed.")
+            if command == ["age-keygen"]:
+                return classic_secret
+            if command == ["age-keygen", "-y"]:
+                return classic_recipient
+            raise AssertionError(f"unexpected command: {command}")
+
+        with patch.object(crypto, "small", side_effect=legacy_fallback):
+            private, recipient = crypto.generate_identity()
+        self.assertEqual(private, classic_secret)
+        self.assertEqual(recipient, classic_recipient.decode().strip())
+        self.assertEqual(
+            calls,
+            [
+                (["age-keygen", "-pq=false"], None),
+                (["age-keygen"], None),
+                (["age-keygen", "-y"], classic_secret),
+            ],
+        )
+
+        # PQ output from either keygen or -y is strictly rejected.
+        with patch.object(
+            crypto,
+            "small",
+            side_effect=[crypto.BackupError("flag rejected"), pq_secret],
+        ) as run:
+            with self.assertRaisesRegex(crypto.BackupError, "age-keygen -pq=false"):
+                crypto.generate_identity()
+            self.assertEqual(run.call_count, 2)
+
+        with patch.object(
+            crypto, "small", side_effect=[classic_secret, pq_recipient]
+        ) as run:
+            with self.assertRaisesRegex(crypto.BackupError, "age-keygen -pq=false"):
+                crypto.generate_identity()
+            self.assertEqual(run.call_count, 2)
+
+    def test_generate_identity_does_not_retry_on_oserror_or_timeout(self):
+        for cause in (
+            OSError("age-keygen missing"),
+            subprocess.TimeoutExpired(["age-keygen", "-pq=false"], 30),
+        ):
+            with self.subTest(cause=type(cause).__name__):
+
+                def fail(_command, **_kwargs):
+                    try:
+                        raise cause
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        raise crypto.BackupError("tool failed or timed out") from exc
+
+                with patch.object(crypto, "small", side_effect=fail) as run:
+                    with self.assertRaises(crypto.BackupError) as caught:
+                        crypto.generate_identity()
+                self.assertIs(caught.exception.__cause__, cause)
+                run.assert_called_once_with(["age-keygen", "-pq=false"])
+
+    def test_pq_recipient_identity_and_key_envelope_are_rejected(self):
+        pq_recipient = "age1pq1" + ("q" * 1952)
+        with self.assertRaisesRegex(crypto.BackupError, "age-keygen -pq=false"):
+            crypto.validate_recipients([pq_recipient])
+
+        with tempfile.TemporaryDirectory(prefix="oc-box-pq-test-") as temporary:
+            root = Path(temporary)
+            pq_identity = root / "pq-identity.txt"
+            pq_identity.write_text(
+                "# created: 2026-01-01T00:00:00Z\n"
+                + "AGE-SECRET-KEY-PQ-1"
+                + ("A" * 58)
+                + "\n"
+            )
+            pq_identity.chmod(0o600)
+            with patch.object(crypto, "small") as execute:
+                with self.assertRaises(crypto.BackupError) as caught:
+                    crypto.load_key(root / "key.age", [pq_identity])
+                execute.assert_not_called()
+            self.assertIn("native unencrypted", str(caught.exception))
+            self.assertIn("age-keygen -pq=false", str(caught.exception))
+
+            pq_envelope = b"AGE-SECRET-KEY-PQ-1" + (b"A" * 58) + b"\n"
+            with patch.object(crypto, "small", return_value=pq_envelope):
+                with self.assertRaises(crypto.BackupError) as caught:
+                    crypto.load_key(root / "key.age", [])
+            self.assertIn("Invalid backup key envelope.", str(caught.exception))
+            self.assertIn("age-keygen -pq=false", str(caught.exception))
+
+    def test_load_key_disables_tty_errors_when_identities_are_provided(self):
+        envelope = b"AGE-SECRET-KEY-1" + (b"A" * 58) + b"\n"
+        with tempfile.TemporaryDirectory(prefix="oc-box-load-key-tty-") as temporary:
+            root = Path(temporary)
+            identity = root / "identity.txt"
+            identity.write_text("AGE-SECRET-KEY-1" + ("A" * 58) + "\n")
+            identity.chmod(0o600)
+            with (
+                patch.object(
+                    crypto.secret_prompt, "operation_active", return_value=False
+                ),
+                patch.object(crypto, "small", return_value=envelope) as execute,
+            ):
+                self.assertEqual(
+                    crypto.load_key(root / "key.age", [identity]), envelope
+                )
+                self.assertIs(execute.call_args.kwargs["tty_errors"], False)
+
+                self.assertEqual(crypto.load_key(root / "key.age", []), envelope)
+                self.assertIs(execute.call_args.kwargs["tty_errors"], True)
 
 
 if __name__ == "__main__":

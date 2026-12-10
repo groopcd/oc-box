@@ -21,6 +21,7 @@ from oc_box import history_reader as reader, oc_box as launcher
 from oc_box import (
     history_recovery,
     native_runtime_guard,
+    opencode_v2_io as bridge,
     runtime_safeguard,
     workspace_control,
     workspace_service,
@@ -56,7 +57,30 @@ key TEXT PRIMARY KEY, value TEXT NOT NULL,
 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"""
 ENDPOINT = {"url": "http://127.0.0.1:23456", "password": "synthetic_" + "x" * 32}
 STABLE_23_VERSIONS = ("2.3.0", "2.3.1", "2.3.2", "2.3.47", "2.3.9999")
-STABLE_24_VERSIONS = ("2.4.0", "2.4.1", "2.4.2", "2.4.9999")
+STABLE_24_VERSIONS = ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.9999")
+STABLE_25_VERSIONS = ("2.5.0", "2.5.1", "2.5.9999")
+FENCED_24_PLUS_FLAGS = (
+    "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
+    "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets"
+)
+WORKSPACE_SCHEMA = """CREATE TABLE workspace (
+id TEXT PRIMARY KEY, provider TEXT NOT NULL, binding TEXT,
+created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL)"""
+ARTIFACT_SCHEMA = """CREATE TABLE artifact (
+id TEXT PRIMARY KEY, project_id TEXT NOT NULL, session_id TEXT,
+directory TEXT NOT NULL, provider TEXT NOT NULL, title TEXT NOT NULL,
+entry TEXT NOT NULL, url TEXT NOT NULL, visibility TEXT, destination TEXT,
+manifest TEXT NOT NULL, receipt TEXT,
+time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"""
+CODEMODE_REPL_SESSION_SCHEMA = """CREATE TABLE codemode_repl_session (
+session_id TEXT PRIMARY KEY, visible_seq INTEGER NOT NULL,
+root_blob BLOB NOT NULL, bytes INTEGER NOT NULL, metadata TEXT,
+time_updated INTEGER NOT NULL)"""
+CODEMODE_REPL_BLOB_SCHEMA = """CREATE TABLE codemode_repl_blob (
+hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL)"""
+CODEMODE_REPL_BLOB_REF_SCHEMA = """CREATE TABLE codemode_repl_blob_ref (
+session_id TEXT NOT NULL, hash TEXT NOT NULL,
+PRIMARY KEY (session_id, hash))"""
 DATA = {
     "id": "synthetic-workspace",
     "container": "a" * 64,
@@ -208,6 +232,7 @@ class SchedulerGuardTests(unittest.TestCase):
             reader._check_database(self.database)
         self.assertEqual(self.database.read_bytes(), before)
         self.assertEqual(list(self.root.iterdir()), [self.database])
+        self.assertIn("PRAGMA trusted_schema=OFF", queries)
         self.assertIn("PRAGMA query_only=ON", queries)
         self.assertTrue(any("SELECT 1" in query for query in queries))
         self.assertFalse(
@@ -385,6 +410,7 @@ class JobMetadataGuardTests(unittest.TestCase):
                 "2.2": {"shell"},
                 "2.3": {"shell", "subagent"},
                 "2.4": {"shell", "subagent"},
+                "2.5": {"shell", "subagent"},
             },
         )
         self.store(self.job("image"))
@@ -394,7 +420,17 @@ class JobMetadataGuardTests(unittest.TestCase):
         for version in STABLE_23_VERSIONS:
             with self.subTest(version=version):
                 self.refusal("job-kind", version=version)
-        for version in ("2.2.8", "2.5.0", "2.3.01", "2.3.0+unknown", "2.3.0-dev"):
+        for version in (
+            "2.2.8",
+            "2.6.0",
+            "2.5.0-rc1",
+            "2.5.0+local",
+            "2.5.01",
+            "2.3.01",
+            "2.3.0+unknown",
+            "2.3.0-dev",
+            "3.0.0",
+        ):
             with self.subTest(version=version):
                 with patch.object(reader.sqlite3, "connect") as native_store:
                     with self.assertRaisesRegex(reader.Refusal, "unsupported-version"):
@@ -451,6 +487,12 @@ class JobMetadataGuardTests(unittest.TestCase):
                         "cancelled",
                         "expired",
                         "unknown",
+                        "",
+                        "DONE",
+                        "Done",
+                        "done ",
+                        "done\0",
+                        b"done",
                     )
                 ):
                     with self.subTest(table=table, status=status):
@@ -494,10 +536,17 @@ class JobMetadataGuardTests(unittest.TestCase):
                             if table == "schedule"
                             else ("2.3.2", "2.3.9999")[index % 2]
                         )
-                        self.refusal("schedule-present", version=version)
-                        self.assert_pre_native_refusal(
-                            "schedule-present", version=version
-                        )
+                        if table == "automation" and status == "done":
+                            for admitted in ("2.3.1", "2.3.2", "2.3.9999"):
+                                reader._check_database(self.database, version=admitted)
+                            self.assert_pre_native_refusal(
+                                "schedule-schema", version="2.3.0"
+                            )
+                        else:
+                            self.refusal("schedule-present", version=version)
+                            self.assert_pre_native_refusal(
+                                "schedule-present", version=version
+                            )
                         self.assertEqual(
                             (self.database.read_bytes(), wal.read_bytes()), before
                         )
@@ -534,6 +583,155 @@ class JobMetadataGuardTests(unittest.TestCase):
                 layout(*schemas)
                 self.refusal("schedule-schema", version="2.3.9999")
                 self.assert_pre_native_refusal("schedule-schema", version="2.3.9999")
+
+    def test_automation_done_history_admission_mixed_types_and_bounds(self):
+        self.assertEqual(reader.MAX_DONE_AUTOMATIONS, 10000)
+        insert = (
+            "INSERT INTO automation (id, project_id, session_id, directory, name, "
+            '"trigger", tz, action, status, time_created, time_updated) '
+            "VALUES (?, 'proj_1', 'ses_parent', '/p', 'done-history', '{}', 'UTC', "
+            "'{}', ?, 1, 2)"
+        )
+        self.audited_250_database()
+        with self.connect() as connection:
+            connection.execute(insert, ("auto_done_main", "done"))
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(insert, ("auto_done_wal", "done"))
+            writer.commit()
+            wal = Path(str(self.database) + "-wal")
+            self.assertTrue(wal.is_file())
+            before = (self.database.read_bytes(), wal.read_bytes())
+            for version in (
+                "2.3.1",
+                "2.3.2",
+                "2.3.9999",
+                *STABLE_24_VERSIONS,
+                *STABLE_25_VERSIONS,
+            ):
+                with self.subTest(admitted_version=version):
+                    reader._check_database(self.database, version=version)
+            reader._check_database(self.database, version="2.6.0", capability_2x=True)
+            for version in ("2.4.1", "2.5.1"):
+                box = fake_box()
+                box.run.side_effect = lambda command, v=version, **_kw: SimpleNamespace(
+                    stdout=v + "\n"
+                    if command[1:] == ["--version"]
+                    else str(self.database) + "\n"
+                )
+                with (
+                    patch.object(reader, "_check_system_config"),
+                    patch.dict(
+                        os.environ, {"XDG_STATE_HOME": str(self.root / "host-state")}
+                    ),
+                ):
+                    reader.assert_host_safe(
+                        box,
+                        None,
+                        {**DATA, "opencode_version": version},
+                        {"XDG_DATA_HOME": str(self.database.parent.parent)},
+                        lambda: 5,
+                    )
+            self.assertEqual((self.database.read_bytes(), wal.read_bytes()), before)
+
+            # Mixing any non-done row (including WAL-only) with done history refuses.
+            for status in (
+                "active",
+                "paused",
+                "cancelled",
+                "unknown",
+                "",
+                "DONE",
+                "Done",
+                "done ",
+                "done\0",
+                b"done",
+            ):
+                with self.subTest(mixed_status=status):
+                    writer.execute("DELETE FROM automation WHERE id = 'auto_mixed'")
+                    writer.execute(insert, ("auto_mixed", status))
+                    writer.commit()
+                    snap = (self.database.read_bytes(), wal.read_bytes())
+                    for version in ("2.3.2", "2.4.1", "2.5.1"):
+                        self.refusal("schedule-present", version=version)
+                    self.assert_pre_native_refusal("schedule-present", version="2.5.1")
+                    self.assertEqual(
+                        (self.database.read_bytes(), wal.read_bytes()), snap
+                    )
+            writer.execute("DELETE FROM automation WHERE id = 'auto_mixed'")
+            writer.commit()
+            reader._check_database(self.database, version="2.5.1")
+
+        # Non-text storage classes (NULL, integer, real, blob) under the audited
+        # TEXT NOT NULL schema refuse via typeof(status) = 'text'.
+        for label, column_type, value in (
+            ("null", "TEXT", None),
+            ("integer", "INTEGER", 1),
+            ("real", "REAL", 1.5),
+            ("blob", "BLOB", b"done"),
+        ):
+            with self.subTest(crafted_type=label):
+                self.database.unlink(missing_ok=True)
+                for suffix in ("-wal", "-shm"):
+                    self.database.with_name(self.database.name + suffix).unlink(
+                        missing_ok=True
+                    )
+                with self.connect() as connection:
+                    for schema in (SCHEDULE_SCHEMA, JOB_SCHEMA, KV_SCHEMA):
+                        connection.execute(schema)
+                self.audited_250_database()
+                relaxed = AUTOMATION_SCHEMA.replace(
+                    "status TEXT NOT NULL DEFAULT 'active'",
+                    f"status {column_type}",
+                )
+                with self.connect() as connection:
+                    connection.execute("DROP TABLE automation")
+                    connection.execute(relaxed)
+                    connection.execute(insert, ("auto_done", "done"))
+                    connection.execute(insert, ("auto_bad", value))
+                    connection.execute("PRAGMA writable_schema=ON")
+                    connection.execute(
+                        "UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'automation'",
+                        (AUTOMATION_SCHEMA,),
+                    )
+                with self.connect() as connection:
+                    stored = connection.execute(
+                        "SELECT typeof(status) FROM automation WHERE id = 'auto_bad'"
+                    ).fetchone()
+                    self.assertEqual(stored, (label,))
+                for version in ("2.3.2", "2.4.1", "2.5.1"):
+                    self.refusal("schedule-present", version=version)
+                self.assert_pre_native_refusal("schedule-present", version="2.5.1")
+
+        # Binary collation is enforced even if a column declares COLLATE NOCASE.
+        with self.connect() as connection:
+            connection.execute("DROP TABLE automation")
+            connection.execute(
+                AUTOMATION_SCHEMA.replace(
+                    "status TEXT NOT NULL DEFAULT 'active'",
+                    "status TEXT NOT NULL COLLATE NOCASE DEFAULT 'active'",
+                )
+            )
+            connection.execute(insert, ("auto_nocase", "DONE"))
+        self.refusal("schedule-present", version="2.5.1")
+        self.assert_pre_native_refusal("schedule-present", version="2.5.1")
+
+        # Historical done rows are bounded by MAX_DONE_AUTOMATIONS.
+        with self.connect() as connection:
+            connection.execute("DROP TABLE automation")
+            connection.execute(AUTOMATION_SCHEMA)
+            connection.executemany(
+                insert,
+                [(f"auto_{i}", "done") for i in range(reader.MAX_DONE_AUTOMATIONS)],
+            )
+        for version in ("2.3.2", "2.4.1", "2.5.1"):
+            reader._check_database(self.database, version=version)
+        with self.connect() as connection:
+            connection.execute(insert, (f"auto_{reader.MAX_DONE_AUTOMATIONS}", "done"))
+        for version in ("2.3.2", "2.4.1", "2.5.1"):
+            self.refusal("schedule-present", version=version)
+        self.assert_pre_native_refusal("schedule-present", version="2.5.1")
 
     def test_known_shell_subagent_statuses_are_read_only_not_execution_claim_waivers(
         self,
@@ -710,6 +908,207 @@ class JobMetadataGuardTests(unittest.TestCase):
             writer.execute("INSERT INTO kv VALUES ('videoother', '{}', 0, 0)")
         reader._check_database(self.database, version="2.4.1")
 
+    def audited_250_database(self):
+        self.audited_241_database()
+        valid_blob_id = "blob_da4dcdc69ffeOmSJnC3uWTBXgS"
+        valid_blob_hash = (
+            "0e7604836e5da632f91e2a9c868028a5c486ff0aec71386b7b127df37fc70b23"
+        )
+        with self.connect() as connection:
+            for statement in (
+                WORKSPACE_SCHEMA,
+                "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)",
+                "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)",
+                "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
+                "revision INTEGER NOT NULL, PRIMARY KEY (space, key))",
+                "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)",
+                "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+                "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+                "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                f"INSERT INTO blob_v2 VALUES ('{valid_blob_id}', NULL, '{valid_blob_hash}', "
+                "'text/plain', 20, 'test.txt', NULL, NULL, NULL, NULL, 10, 10)",
+                ARTIFACT_SCHEMA,
+                CODEMODE_REPL_SESSION_SCHEMA,
+                CODEMODE_REPL_BLOB_SCHEMA,
+                CODEMODE_REPL_BLOB_REF_SCHEMA,
+            ):
+                connection.execute(statement)
+
+    def test_24_and_25_reader_refuse_push_and_workspace_state(self):
+        for release in ("2.4.1", "2.5.0"):
+            with self.subTest(release=release):
+                self.database.unlink(missing_ok=True)
+                with self.connect() as connection:
+                    for schema in (SCHEDULE_SCHEMA, JOB_SCHEMA, KV_SCHEMA):
+                        connection.execute(schema)
+                if release == "2.5.0":
+                    self.audited_250_database()
+                else:
+                    self.audited_241_database()
+                    with self.connect() as connection:
+                        connection.execute(WORKSPACE_SCHEMA)
+                with self.connect() as connection:
+                    connection.execute("INSERT INTO kv VALUES ('push;ok', '{}', 0, 0)")
+                    connection.execute(
+                        "INSERT INTO kv VALUES ('workspace.idle;ok', '{}', 0, 0)"
+                    )
+                reader._check_database(self.database, version=release)
+                with self.connect() as writer:
+                    writer.execute("PRAGMA journal_mode=WAL")
+                    writer.execute("PRAGMA wal_autocheckpoint=0")
+                    for key, category in (
+                        ("push:device:1", "push-state"),
+                        ("push:sent:abc", "push-state"),
+                        ("workspace.idle:", "workspace-state"),
+                        ("workspace.idle:ws_1", "workspace-state"),
+                    ):
+                        with self.subTest(release=release, key=key):
+                            writer.execute(
+                                "INSERT INTO kv VALUES (?, '{}', 0, 0)", (key,)
+                            )
+                            writer.commit()
+                            self.assert_pre_native_refusal(category, version=release)
+                            writer.execute("DELETE FROM kv WHERE key = ?", (key,))
+                            writer.commit()
+                    writer.execute(
+                        "INSERT INTO workspace VALUES ('ws_1', 'local', NULL, 1, 2)"
+                    )
+                    writer.commit()
+                    self.assert_pre_native_refusal("workspace-state", version=release)
+                    writer.execute("DELETE FROM workspace")
+                    writer.commit()
+                with self.connect() as connection:
+                    connection.execute("ALTER TABLE workspace ADD COLUMN extra TEXT")
+                self.assert_pre_native_refusal("database-schema", version=release)
+
+    def test_25_reader_enforces_closed_world_tables_blob_v2_artifact_and_codemode_repl(
+        self,
+    ):
+        self.audited_250_database()
+        self.store(self.job("subagent"))
+        with self.connect() as connection:
+            connection.execute(
+                "INSERT INTO artifact VALUES ('art_1','proj_1','ses_1','/p','local',"
+                "'title','index.html','http://127.0.0.1','private',NULL,'{}',NULL,1,1)"
+            )
+            connection.execute(
+                "INSERT INTO codemode_repl_session VALUES ('ses_1', 1, X'00', 1, NULL, 1)"
+            )
+            connection.execute(
+                "INSERT INTO codemode_repl_blob VALUES ('" + "a" * 64 + "', 1, X'00')"
+            )
+            connection.execute(
+                "INSERT INTO codemode_repl_blob_ref VALUES ('ses_1', '"
+                + "a" * 64
+                + "')"
+            )
+        for version in STABLE_25_VERSIONS:
+            with self.subTest(version=version):
+                reader._check_database(self.database, version=version)
+        for kind in ("image", "video", "codemode", "unknown"):
+            with self.subTest(kind=kind):
+                self.store(self.job(kind))
+                self.assert_pre_native_refusal("job-kind", version="2.5.0")
+        self.store(self.job("shell"))
+        faults = (
+            ("missing-blob-v2", "DROP TABLE blob_v2", "blob-schema"),
+            (
+                "unknown-table",
+                "CREATE TABLE future_daemon (id TEXT PRIMARY KEY)",
+                "database-schema",
+            ),
+            (
+                "artifact-extra-col",
+                "ALTER TABLE artifact ADD COLUMN extra TEXT",
+                "database-schema",
+            ),
+            (
+                "artifact-missing-col",
+                "DROP TABLE artifact; CREATE TABLE artifact (id TEXT PRIMARY KEY, "
+                "project_id TEXT NOT NULL, session_id TEXT, directory TEXT NOT NULL, "
+                "provider TEXT NOT NULL, title TEXT NOT NULL, entry TEXT NOT NULL, "
+                "url TEXT NOT NULL, visibility TEXT, destination TEXT, "
+                "manifest TEXT NOT NULL, time_created INTEGER NOT NULL, "
+                "time_updated INTEGER NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "artifact-wrong-nullability",
+                "DROP TABLE artifact; CREATE TABLE artifact (id TEXT PRIMARY KEY, "
+                "project_id TEXT NOT NULL, session_id TEXT NOT NULL, directory TEXT NOT NULL, "
+                "provider TEXT NOT NULL, title TEXT NOT NULL, entry TEXT NOT NULL, "
+                "url TEXT NOT NULL, visibility TEXT, destination TEXT, "
+                "manifest TEXT NOT NULL, receipt TEXT, time_created INTEGER NOT NULL, "
+                "time_updated INTEGER NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "repl-partial-missing-ref",
+                "DROP TABLE codemode_repl_blob_ref",
+                "database-schema",
+            ),
+            (
+                "repl-partial-missing-blob",
+                "DROP TABLE codemode_repl_blob",
+                "database-schema",
+            ),
+            (
+                "repl-partial-only-session",
+                "DROP TABLE codemode_repl_blob; DROP TABLE codemode_repl_blob_ref",
+                "database-schema",
+            ),
+            (
+                "repl-partial-only-blob",
+                "DROP TABLE codemode_repl_session; DROP TABLE codemode_repl_blob_ref",
+                "database-schema",
+            ),
+            (
+                "repl-partial-only-ref",
+                "DROP TABLE codemode_repl_session; DROP TABLE codemode_repl_blob",
+                "database-schema",
+            ),
+            (
+                "repl-session-pre-metadata",
+                "DROP TABLE codemode_repl_session; CREATE TABLE codemode_repl_session ("
+                "session_id TEXT PRIMARY KEY, visible_seq INTEGER NOT NULL, "
+                "root_blob BLOB NOT NULL, bytes INTEGER NOT NULL, "
+                "time_updated INTEGER NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "repl-session-mode-key",
+                "DROP TABLE codemode_repl_session; CREATE TABLE codemode_repl_session ("
+                "session_id TEXT PRIMARY KEY, visible_seq INTEGER NOT NULL, "
+                "root_blob BLOB NOT NULL, bytes INTEGER NOT NULL, mode_key TEXT, "
+                "time_updated INTEGER NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "repl-blob-wrong-type",
+                "DROP TABLE codemode_repl_blob; CREATE TABLE codemode_repl_blob ("
+                "hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data TEXT NOT NULL)",
+                "database-schema",
+            ),
+            (
+                "repl-ref-reversed-pk",
+                "DROP TABLE codemode_repl_blob_ref; CREATE TABLE codemode_repl_blob_ref ("
+                "session_id TEXT NOT NULL, hash TEXT NOT NULL, "
+                "PRIMARY KEY (hash, session_id))",
+                "database-schema",
+            ),
+        )
+        for label, sql, category in faults:
+            with self.subTest(fault=label):
+                self.database.unlink(missing_ok=True)
+                with self.connect() as connection:
+                    for schema in (SCHEDULE_SCHEMA, JOB_SCHEMA, KV_SCHEMA):
+                        connection.execute(schema)
+                self.audited_250_database()
+                with self.connect() as connection:
+                    connection.executescript(sql)
+                self.assert_pre_native_refusal(category, version="2.5.0")
+
     def test_241_checks_native_blob_retention_before_both_stores(self):
         self.audited_241_database()
         root = self.database.parent
@@ -735,6 +1134,105 @@ class JobMetadataGuardTests(unittest.TestCase):
         alternate.symlink_to(root.parent, target_is_directory=True)
         with self.assertRaisesRegex(reader.Refusal, "blob-state"):
             reader._check_24_blobs(alternate / "opencode", deadline)
+
+    def test_24_blobs_validates_all_entries_and_content_addressed_hashes(self):
+        self.audited_241_database()
+        root = self.database.parent
+        blobs = root / "blobs"
+        blobs.mkdir(mode=0o700)
+        deadline = time.monotonic() + 4
+        # Stock 2.4.5 content-addressed 64-hex files pass regardless of age.
+        digest = "a" * 64
+        hashed = blobs / digest
+        hashed.write_bytes(b"synthetic-blob")
+        old = time.time() - 30 * 24 * 3600
+        os.utime(hashed, (old, old))
+        reader._check_24_blobs(root, deadline)
+
+        # Hardlink on a valid 64-hex blob must refuse.
+        external = self.root / "linked-target"
+        os.link(hashed, external)
+        with self.assertRaisesRegex(reader.Refusal, "blob-state"):
+            reader._check_24_blobs(root, deadline)
+        external.unlink()
+        reader._check_24_blobs(root, deadline)
+
+        # Group/world-writable 64-hex blob must refuse.
+        for mode in (0o660, 0o602):
+            with self.subTest(mode=oct(mode)):
+                hashed.chmod(mode)
+                with self.assertRaisesRegex(reader.Refusal, "blob-state"):
+                    reader._check_24_blobs(root, deadline)
+        hashed.chmod(0o600)
+
+        # Foreign-owned entry must refuse.
+        real_stat = os.stat(hashed)
+        foreign = os.stat_result(
+            (
+                real_stat.st_mode,
+                real_stat.st_ino,
+                real_stat.st_dev,
+                real_stat.st_nlink,
+                os.getuid() + 1,
+                real_stat.st_gid,
+                real_stat.st_size,
+                real_stat.st_atime,
+                real_stat.st_mtime,
+                real_stat.st_ctime,
+            )
+        )
+        real_scandir = reader.os.scandir
+
+        class _ForeignEntry:
+            def __init__(self, entry):
+                self._entry = entry
+                self.name = entry.name
+
+            def stat(self, *, follow_symlinks=True):
+                return foreign
+
+        @contextlib.contextmanager
+        def _foreign_scandir(fd):
+            with real_scandir(fd) as entries:
+                yield (_ForeignEntry(entry) for entry in entries)
+
+        with (
+            patch.object(reader.os, "scandir", side_effect=_foreign_scandir),
+            self.assertRaisesRegex(reader.Refusal, "blob-state"),
+        ):
+            reader._check_24_blobs(root, deadline)
+        hashed.unlink()
+
+        # Unexpected filenames, uppercase hex, .part leftovers, subdirs, symlinks, FIFOs refuse.
+        for label, setup in (
+            ("unexpected-name", lambda: (blobs / "unexpected.txt").write_bytes(b"x")),
+            (
+                "part-temp-file",
+                lambda: (blobs / "blob_0123456789ab0123456789ABCD.part").write_bytes(
+                    b"x"
+                ),
+            ),
+            ("uppercase-hash", lambda: (blobs / ("A" * 64)).write_bytes(b"x")),
+            ("short-hash", lambda: (blobs / ("a" * 63)).write_bytes(b"x")),
+            ("long-hash", lambda: (blobs / ("a" * 65)).write_bytes(b"x")),
+            ("subdir-any", lambda: (blobs / "subdir").mkdir(mode=0o700)),
+            ("subdir-hash", lambda: (blobs / ("b" * 64)).mkdir(mode=0o700)),
+            (
+                "symlink-hash",
+                lambda: (blobs / ("c" * 64)).symlink_to(self.database),
+            ),
+            ("symlink-any", lambda: (blobs / "link").symlink_to(self.database)),
+            ("fifo-hash", lambda: os.mkfifo(blobs / ("d" * 64), 0o600)),
+        ):
+            with self.subTest(entry=label):
+                setup()
+                with self.assertRaisesRegex(reader.Refusal, "blob-state"):
+                    reader._check_24_blobs(root, deadline)
+                for item in list(blobs.iterdir()):
+                    if item.is_dir() and not item.is_symlink():
+                        item.rmdir()
+                    else:
+                        item.unlink()
 
     def test_unknown_kind_status_invalid_ids_and_timestamp_types_are_fixed_refusals(
         self,
@@ -1095,6 +1593,476 @@ class EnvironmentTests(unittest.TestCase):
             self.assertTrue(legacy.is_symlink())
             self.assertFalse(candidate.exists())
 
+    def test_guarded_purge_destination_admits_canonical_2x_capabilities_and_fails_closed(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as temporary:
+            data_home = Path(temporary)
+            native = data_home / "opencode"
+            native.mkdir()
+            candidate = native / "opencode.db"
+
+            valid_blob_id = "blob_da4dcdc69ffeOmSJnC3uWTBXgS"
+            valid_blob_hash = (
+                "0e7604836e5da632f91e2a9c868028a5c486ff0aec71386b7b127df37fc70b23"
+            )
+
+            def create_db(*extra_sql):
+                candidate.unlink(missing_ok=True)
+                with contextlib.closing(sqlite3.connect(candidate)) as con, con:
+                    for schema in (
+                        AUTOMATION_SCHEMA,
+                        JOB_SCHEMA,
+                        KV_SCHEMA,
+                        "CREATE TABLE machine (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL, key TEXT)",
+                        "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)",
+                        "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)",
+                        "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
+                        "revision INTEGER NOT NULL, PRIMARY KEY (space, key))",
+                        "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)",
+                        "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+                        "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+                        "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                        "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                        f"INSERT INTO blob_v2 VALUES ('{valid_blob_id}', NULL, '{valid_blob_hash}', "
+                        "'text/plain', 20, 'test.txt', NULL, NULL, NULL, NULL, 10, 10)",
+                        "CREATE TABLE account_state (id INTEGER PRIMARY KEY AUTOINCREMENT, active_account_id TEXT)",
+                        "ANALYZE",
+                    ):
+                        con.execute(schema)
+                    for sql in extra_sql:
+                        con.executescript(sql)
+
+            create_db()
+            for release in (
+                "2.4.0",
+                "2.4.1",
+                "2.4.2",
+                "2.4.3",
+                "2.4.5",
+                "2.5.0",
+                "2.6.0",
+            ):
+                with self.subTest(release=release):
+                    box = fake_box()
+                    box.run.side_effect = [
+                        SimpleNamespace(stdout=f"opencode v{release}\n"),
+                        SimpleNamespace(stdout=str(candidate) + "\n"),
+                    ]
+                    fenced = reader.assert_host_safe(
+                        box,
+                        None,
+                        {**DATA, "opencode_version": release},
+                        {"XDG_DATA_HOME": str(data_home)},
+                        lambda: 5,
+                        purge_destination=True,
+                    )
+                    self.assertEqual(fenced["OPENCODE_FLAGS"], FENCED_24_PLUS_FLAGS)
+                    parsed = json.loads(fenced["OPENCODE_CONFIG_CONTENT"])
+                    self.assertIs(parsed["automations"], False)
+                    self.assertEqual(parsed["experimental"], {"all_flags": False})
+            # Reader profile admits audited 2.5.x and refuses unknown 2.6.0 without purge_destination.
+            self.assertEqual(reader.snapshot_profile("2.5.0"), reader.SNAPSHOT_25)
+            self.assertIsNone(reader.snapshot_profile("2.6.0"))
+            box = fake_box()
+            with self.assertRaisesRegex(BoxError, "unsupported-version"):
+                reader.assert_host_safe(
+                    box,
+                    None,
+                    {**DATA, "opencode_version": "2.6.0"},
+                    {"XDG_DATA_HOME": str(data_home)},
+                    lambda: 5,
+                )
+            box.run.assert_not_called()
+
+            for unsupported in (
+                "1.19.5",
+                "2.0.0",
+                "2.2.6",
+                "2.3.0",
+                "2.3.2",
+                "2.4.5-rc1",
+                "2.5.0+local",
+                "2.4.01",
+                "3.0.0",
+                None,
+            ):
+                with self.subTest(unsupported=unsupported):
+                    box = fake_box()
+                    with self.assertRaisesRegex(BoxError, "unsupported-version"):
+                        reader.assert_host_safe(
+                            box,
+                            None,
+                            {**DATA, "opencode_version": unsupported},
+                            {"XDG_DATA_HOME": str(data_home)},
+                            lambda: 5,
+                            purge_destination=True,
+                        )
+                    box.run.assert_not_called()
+
+            # Version output mismatch fails closed even on 2.5.0.
+            box = fake_box()
+            box.run.side_effect = [SimpleNamespace(stdout="opencode v2.4.5\n")]
+            with self.assertRaisesRegex(BoxError, "unsupported-version"):
+                reader.assert_host_safe(
+                    box,
+                    None,
+                    {**DATA, "opencode_version": "2.5.0"},
+                    {"XDG_DATA_HOME": str(data_home)},
+                    lambda: 5,
+                    purge_destination=True,
+                )
+
+            # Schema/state capability refusals fail closed on the host destination too.
+            for label, sql, category in (
+                (
+                    "unknown-table",
+                    "CREATE TABLE future_daemon (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "sqlite-like-wildcard-X",
+                    "CREATE TABLE sqliteX (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "sqlite-like-wildcard-daemon",
+                    "CREATE TABLE sqlite2_daemon (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "sqlite-like-wildcard-upper",
+                    "CREATE TABLE SQLITE0_work (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "virtual-table-audited-name",
+                    "CREATE VIRTUAL TABLE event USING fts5vocab(nonexistent, instance)",
+                    "database-schema",
+                ),
+                (
+                    "virtual-table-sqliteV",
+                    "CREATE VIRTUAL TABLE sqliteV USING fts5(x)",
+                    "database-schema",
+                ),
+                (
+                    "unexpected-space-row",
+                    "INSERT INTO space VALUES ('sync', 'cursor', 'v1', 1)",
+                    "space-state",
+                ),
+                (
+                    "space-value-nul",
+                    "UPDATE space SET value = 'abc' || char(0) || 'def'",
+                    "space-state",
+                ),
+                (
+                    "space-value-whitespace",
+                    "UPDATE space SET value = 'abc def'",
+                    "space-state",
+                ),
+                (
+                    "bad-space-schema",
+                    "ALTER TABLE space ADD COLUMN extra TEXT",
+                    "space-schema",
+                ),
+                (
+                    "bad-blob-v2-schema",
+                    "ALTER TABLE blob_v2 ADD COLUMN extra TEXT",
+                    "blob-schema",
+                ),
+                (
+                    "blob-v2-missing-cleanup-migration",
+                    "DELETE FROM migration WHERE id = '20261202051500_blob_hash_cleanup'",
+                    "migration-state",
+                ),
+                (
+                    "blob-v2-zero-cleanup-migration",
+                    "UPDATE migration SET time_completed = 0 WHERE id = '20261202051500_blob_hash_cleanup'",
+                    "migration-state",
+                ),
+                (
+                    "blob-v2-missing-migration-table",
+                    "DROP TABLE migration",
+                    "migration-state",
+                ),
+                (
+                    "blob-v2-traversal-id",
+                    f"UPDATE blob_v2 SET id = '../opencode.db' WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-nul-id",
+                    f"UPDATE blob_v2 SET id = '{valid_blob_id}' || char(0) || 'x' WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-bad-hash",
+                    f"UPDATE blob_v2 SET hash = '{'A' * 64}' WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-negative-bytes",
+                    f"UPDATE blob_v2 SET bytes = -1 WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-negative-created",
+                    f"UPDATE blob_v2 SET time_created = -1 WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "blob-v2-negative-updated",
+                    f"UPDATE blob_v2 SET time_updated = -1 WHERE id = '{valid_blob_id}'",
+                    "blob-state",
+                ),
+                (
+                    "push-state",
+                    "INSERT INTO kv VALUES ('push:device:1', '{}', 1, 1)",
+                    "push-state",
+                ),
+                (
+                    "workspace-idle-kv",
+                    "INSERT INTO kv VALUES ('workspace.idle:ws1', '{}', 1, 1)",
+                    "workspace-state",
+                ),
+                (
+                    "workspace-nonempty",
+                    WORKSPACE_SCHEMA
+                    + "; INSERT INTO workspace VALUES ('ws1', 'local', NULL, 1, 1)",
+                    "workspace-state",
+                ),
+                (
+                    "workspace-bad-schema",
+                    "CREATE TABLE workspace (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "artifact-bad-schema",
+                    "CREATE TABLE artifact (id TEXT PRIMARY KEY)",
+                    "database-schema",
+                ),
+                (
+                    "repl-partial",
+                    CODEMODE_REPL_SESSION_SCHEMA,
+                    "database-schema",
+                ),
+            ):
+                with self.subTest(fault=label):
+                    create_db(sql)
+                    box = fake_box()
+                    box.run.side_effect = [
+                        SimpleNamespace(stdout="opencode v2.5.0\n"),
+                        SimpleNamespace(stdout=str(candidate) + "\n"),
+                    ]
+                    with self.assertRaisesRegex(BoxError, category):
+                        reader.assert_host_safe(
+                            box,
+                            None,
+                            {**DATA, "opencode_version": "2.5.0"},
+                            {"XDG_DATA_HOME": str(data_home)},
+                            lambda: 5,
+                            purge_destination=True,
+                        )
+
+    def test_2x_capability_tables_rejects_null_master_rows_virtual_shadow_and_limits(
+        self,
+    ):
+        for label, mutation in (
+            ("null-type", "UPDATE sqlite_master SET type = NULL WHERE name = 'extra'"),
+            ("null-name", "UPDATE sqlite_master SET name = NULL WHERE name = 'extra'"),
+            ("int-type", "UPDATE sqlite_master SET type = 123 WHERE name = 'extra'"),
+            ("int-name", "UPDATE sqlite_master SET name = 123 WHERE name = 'extra'"),
+        ):
+            with (
+                self.subTest(corruption=label),
+                contextlib.closing(sqlite3.connect(":memory:")) as con,
+            ):
+                con.execute(KV_SCHEMA)
+                con.execute("CREATE TABLE extra (id INT)")
+                con.execute("PRAGMA writable_schema = ON")
+                con.execute(mutation)
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+
+        # Direct virtual-table checks via both sqlite_master sql and PRAGMA main.table_list.
+        for label, ddl in (
+            (
+                "fts5vocab-audited-name",
+                "CREATE VIRTUAL TABLE event USING fts5vocab(nonexistent, instance)",
+            ),
+            ("fts5-sqliteV", "CREATE VIRTUAL TABLE sqliteV USING fts5(x)"),
+        ):
+            with (
+                self.subTest(virtual=label),
+                contextlib.closing(sqlite3.connect(":memory:")) as con,
+            ):
+                con.execute(KV_SCHEMA)
+                con.execute(ddl)
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+
+        # PRAGMA main.table_list rejects virtual, shadow, excess rows (>128), and mismatches.
+        class _FakeCursor:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+        for label, listed_rows in (
+            (
+                "shadow-entry",
+                [
+                    ("main", "kv", "table", 4, 0, 0),
+                    ("main", "event", "shadow", 2, 0, 0),
+                ],
+            ),
+            ("virtual-entry", [("main", "kv", "virtual", 4, 0, 0)]),
+            ("too-many-listed", [("main", "kv", "table", 4, 0, 0)] * 129),
+            ("mismatched-set", [("main", "sqlite_schema", "table", 5, 0, 0)]),
+        ):
+            with self.subTest(table_list=label):
+
+                class _Conn:
+                    def execute(self, sql, params=()):
+                        if "typeof(type)" in sql:
+                            return _FakeCursor([])
+                        if "SELECT name, sql FROM main.sqlite_master" in sql:
+                            return _FakeCursor(
+                                [("kv", "CREATE TABLE kv (key TEXT PRIMARY KEY)")]
+                            )
+                        if sql == "PRAGMA main.table_list":
+                            return _FakeCursor(listed_rows)
+                        raise AssertionError(sql)
+
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(_Conn())
+
+        # Bounded blob_v2 row cap refuses when rows exceed MAX_BLOB_ENTRIES.
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            con.execute(KV_SCHEMA)
+            con.execute(
+                "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)"
+            )
+            con.execute(
+                "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)"
+            )
+            con.execute(
+                "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+                "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+                "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+            )
+            for idx in range(3):
+                con.execute(
+                    "INSERT INTO blob_v2 VALUES (?, NULL, ?, 'text/plain', 1, NULL, NULL, NULL, NULL, NULL, 1, 1)",
+                    (f"blob_{idx:012x}0123456789ABCD", f"{idx:064x}"),
+                )
+            reader._check_2x_capability_tables(con)
+            with (
+                patch.object(reader, "MAX_BLOB_ENTRIES", 2),
+                self.assertRaisesRegex(reader.Refusal, "blob-state"),
+            ):
+                reader._check_2x_capability_tables(con)
+
+    def test_2x_capability_tables_admits_v1_migrated_session_share_and_todo_and_refuses_unknown(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as temporary:
+            project_dir = Path(temporary) / "project"
+            project_dir.mkdir()
+            with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                for statement in (
+                    AUTOMATION_SCHEMA,
+                    JOB_SCHEMA,
+                    KV_SCHEMA,
+                    "CREATE TABLE machine (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL, key TEXT)",
+                    "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)",
+                    "INSERT INTO migration VALUES ('20260127222353_familiar_lady_ursula', 1)",
+                    "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 2)",
+                    "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, "
+                    "name TEXT, icon_url TEXT, icon_url_override TEXT, icon_color TEXT, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, "
+                    "time_initialized INTEGER, time_active INTEGER NOT NULL, time_archived INTEGER, "
+                    "sandboxes TEXT NOT NULL, commands TEXT)",
+                    "CREATE TABLE worktree (project_id TEXT NOT NULL, directory TEXT NOT NULL, "
+                    "strategy TEXT, time_created INTEGER NOT NULL, PRIMARY KEY (project_id, directory))",
+                    "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, "
+                    "revision INTEGER NOT NULL, PRIMARY KEY (space, key))",
+                    "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)",
+                    "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+                    "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+                    "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                    "CREATE TABLE session_v2 (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session_message (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session_part (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE message (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE part (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session_share (session_id TEXT PRIMARY KEY, id TEXT NOT NULL, "
+                    "secret TEXT NOT NULL, url TEXT NOT NULL, time_created INTEGER NOT NULL, "
+                    "time_updated INTEGER NOT NULL)",
+                    "CREATE TABLE todo (session_id TEXT NOT NULL, content TEXT NOT NULL, "
+                    "status TEXT NOT NULL, priority TEXT NOT NULL, position INTEGER NOT NULL, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, "
+                    "PRIMARY KEY (session_id, position))",
+                    "INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}', 1, 1)",
+                ):
+                    con.execute(statement)
+                names = reader._check_2x_capability_tables(con)
+                self.assertTrue(
+                    {"session", "message", "part", "session_share", "todo"} <= names
+                )
+                self.assertIsNone(
+                    reader._history_source_2x_refusal(con, str(project_dir))
+                )
+                # Removing the completed v1-v2 marker refuses even if only session_share/todo remain.
+                con.execute("DROP TABLE session")
+                con.execute("DROP TABLE message")
+                con.execute("DROP TABLE part")
+                con.execute("DELETE FROM kv WHERE key = 'migration.v1-v2'")
+                with self.assertRaisesRegex(reader.Refusal, "migration-state"):
+                    reader._check_2x_capability_tables(con)
+                self.assertEqual(
+                    reader._history_source_2x_refusal(con, str(project_dir)),
+                    "migration-state",
+                )
+                con.execute(
+                    "INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}', 1, 1)"
+                )
+                self.assertIsNone(
+                    reader._history_source_2x_refusal(con, str(project_dir))
+                )
+                # Audited v2.5.1 env_secret table is admitted with exact schema and
+                # disabled via -env_secrets; wrong schema still fails closed.
+                con.execute(
+                    "CREATE TABLE env_secret ("
+                    "id TEXT PRIMARY KEY, name TEXT NOT NULL, scope TEXT NOT NULL, "
+                    "scope_key TEXT NOT NULL, project_id TEXT, value TEXT NOT NULL, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+                )
+                self.assertIn("env_secret", reader._check_2x_capability_tables(con))
+                self.assertIsNone(
+                    reader._history_source_2x_refusal(con, str(project_dir))
+                )
+                con.execute("DROP TABLE env_secret")
+                con.execute("CREATE TABLE env_secret (id TEXT PRIMARY KEY)")
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+                con.execute("DROP TABLE env_secret")
+                # Unknown tables still fail closed with database-schema.
+                con.execute("CREATE TABLE future_legacy_extra (id TEXT PRIMARY KEY)")
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+                self.assertEqual(
+                    reader._history_source_2x_refusal(con, str(project_dir)),
+                    "database-schema",
+                )
+
     def test_guarded_purge_requires_completed_legacy_auth_migration_evidence(self):
         with contextlib.closing(sqlite3.connect(":memory:")) as connection:
             connection.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
@@ -1159,6 +2127,7 @@ class EnvironmentTests(unittest.TestCase):
             "2.2.7": "2.2",
             **dict.fromkeys(STABLE_23_VERSIONS, "2.3"),
             **dict.fromkeys(STABLE_24_VERSIONS, "2.4"),
+            **dict.fromkeys(STABLE_25_VERSIONS, "2.5"),
         }
         supported = tuple(profiles)
         for release in supported:
@@ -1168,9 +2137,10 @@ class EnvironmentTests(unittest.TestCase):
                     reader._check_version(output, release)
             for changed in (
                 *(version for version in supported if version != release),
-                "2.5.0",
+                "2.6.0",
                 "2.3.0+unknown",
                 "2.3.0-dev",
+                "2.5.0-rc1",
             ):
                 with self.subTest(release=release, changed=changed):
                     with self.assertRaisesRegex(reader.Refusal, "unsupported-version"):
@@ -1183,10 +2153,18 @@ class EnvironmentTests(unittest.TestCase):
             {"version": "2.3.2"},
             "",
             "2.2.8",
-            "2.5.0",
+            "2.6.0",
+            "2.5.01",
+            "2.5.00",
+            "2.5.٢",
+            "2.5.0+unreviewed",
+            "2.5.0+local",
+            "2.5.0-dev",
+            "2.5.0-rc1",
             "2.4.01",
             "2.4.1+unreviewed",
             "2.4.1-dev",
+            "3.0.0",
             "3.3.0",
             "2.3",
             "2.3.-1",
@@ -1306,11 +2284,20 @@ class EnvironmentTests(unittest.TestCase):
                 for action in ("plugin.use", "provider.use", "tool.use")
             ],
         )
-        current = reader.fence_environment(original, version="2.4.1")
-        current_settings = json.loads(current["OPENCODE_CONFIG_CONTENT"])
-        self.assertEqual(current["OPENCODE_FLAGS"], "-machines,-sqlite_fts")
-        self.assertEqual(current_settings, {**settings, "automations": False})
-        self.assertNotIn("private-sentinel", repr(current))
+        for release in ("2.4.1", "2.5.0", "2.6.0"):
+            with self.subTest(release=release):
+                current = reader.fence_environment(original, version=release)
+                current_settings = json.loads(current["OPENCODE_CONFIG_CONTENT"])
+                self.assertEqual(current["OPENCODE_FLAGS"], FENCED_24_PLUS_FLAGS)
+                self.assertEqual(
+                    current_settings,
+                    {
+                        **settings,
+                        "automations": False,
+                        "experimental": {"all_flags": False},
+                    },
+                )
+                self.assertNotIn("private-sentinel", repr(current))
 
     def test_host_destination_uses_native_path_handler_and_local_guard_only(self):
         box = fake_box()
@@ -1820,6 +2807,45 @@ class ReaderTests(unittest.TestCase):
             self.assertTrue(call.kwargs["private"])
             self.assertEqual(call.kwargs["timeout"], 4)
 
+    def test_audited_reader_includes_exact_wire_profile_and_requires_eof(self):
+        self.box.container_project = Mock(return_value="/example/project")
+        for trailing in (b"", b"\n"):
+            with self.subTest(trailing=bool(trailing)):
+                lease = reader.Reader(
+                    self.box,
+                    {**DATA, "opencode_version": "2.4.3"},
+                    remaining=self.remaining,
+                    audited_host=SimpleNamespace(
+                        digest=reader._DISCONNECT_READER_243_DIGEST
+                    ),
+                )
+                child = self.child()
+
+                def wait(*, timeout):
+                    if trailing:
+                        os.write(child.outgoing, trailing)
+                    return FakeChild.wait(child, timeout=timeout)
+
+                outcome = (
+                    self.assertRaisesRegex(BoxError, "cleanup-failed")
+                    if trailing
+                    else contextlib.nullcontext()
+                )
+                with (
+                    patch.object(reader.subprocess, "Popen", return_value=child),
+                    patch.object(child, "wait", side_effect=wait),
+                    outcome,
+                    lease,
+                ):
+                    pass
+                payload = json.loads(child.stdin.saved)
+                self.assertIs(payload["audited_startup"], True)
+                self.assertEqual(payload["project"], "/example/project")
+                namespace = {"__name__": "oc_box_history_bridge"}
+                exec(payload["bridge"], namespace)
+                self.assertEqual(namespace["named_native_port"](ENDPOINT["url"]), 23456)
+                self.assertIsNone(reader.current())
+
     def test_source_command_clears_container_env_and_never_uses_host_provider_values(
         self,
     ):
@@ -2094,7 +3120,10 @@ class ReaderTests(unittest.TestCase):
                 "2.2.5",
                 "2.2.8",
                 "2.2.7+unknown",
-                "2.5.0",
+                "2.6.0",
+                "2.5.0-dev",
+                "2.5.0-rc1",
+                "2.5.0+local",
                 "2.3.01",
                 "2.3.٢",
                 "2.3.2-dev",
@@ -2337,6 +3366,219 @@ class RemoteHelperTests(unittest.TestCase):
             )
         guard.assert_not_called()
         self.assertTrue(all(not root.exists() for root in roots))
+
+    def test_history_worker_body_uses_fresh_action_deadline_within_pass(self):
+        action_timeout, pass_timeout = 6, 24
+        clock = [0]
+        body_budgets = []
+
+        def connection_for(*chunks):
+            connection = Mock()
+            response = Mock(status=200)
+            response.isclosed.side_effect = [False] * len(chunks) + [True]
+            timeline = iter(chunks)
+
+            def read_chunk(_maximum):
+                body_budgets.append(connection.sock.settimeout.call_args.args[0])
+                clock[0], chunk = next(timeline)
+                return chunk
+
+            response.read1.side_effect = read_chunk
+            connection.getresponse.return_value = contextlib.nullcontext(response)
+            return connection
+
+        first = connection_for((5, b'{"data":[],"cursor":{}}'))
+        # The second action starts at 5. Its first chunk arrives past the
+        # first deadline (6), and the final chunk arrives past its own (11).
+        second = connection_for((8, b'{"data":[],'), (12, b'"cursor":{}}'))
+        records = (
+            {"endpoint": ENDPOINT, "directory": "/synthetic", "timeout": pass_timeout},
+            {"id": 1, "action": "sessions"},
+            {"id": 2, "action": "sessions"},
+        )
+        request_fd, send_fd = os.pipe()
+        response_fd, reply_fd = os.pipe()
+        with (
+            os.fdopen(request_fd, "rb") as requests,
+            os.fdopen(response_fd, "rb") as responses,
+        ):
+            with os.fdopen(send_fd, "wb") as sender:
+                for record in records:
+                    sender.write(json.dumps(record).encode() + b"\n")
+            with (
+                os.fdopen(reply_fd, "wb") as replies,
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(bridge.sys, "stdin", requests),
+                patch.object(bridge.sys, "stdout", replies),
+                patch.object(
+                    bridge, "time", SimpleNamespace(monotonic=lambda: clock[0])
+                ),
+                patch.object(bridge, "HISTORY_WORKER_ACTION_TIMEOUT", action_timeout),
+                patch.object(bridge, "HISTORY_WORKER_TIMEOUT", pass_timeout),
+                patch.object(bridge, "HTTPConnection", side_effect=[first, second]),
+                self.assertRaises(bridge.FixedError) as failure,
+            ):
+                bridge.history_worker()
+            handshake, header, body = responses.read().split(b"\n", 2)
+
+        self.assertEqual(str(failure.exception), bridge.NOT_READY)
+        self.assertEqual(body_budgets, [6, 6, 3])
+        self.assertEqual(
+            json.loads(handshake), {"protocol": bridge.HISTORY_WORKER_PROTOCOL}
+        )
+        self.assertEqual(json.loads(header), {"id": 1, "size": 2})
+        self.assertEqual(body, b"[]")
+
+    def test_25_profile_fences_workspace_idle_and_validates_inbox_wake_schema(self):
+        with tempfile.TemporaryDirectory(prefix="history-25-") as root:
+            database = Path(root) / "opencode.db"
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.executescript(
+                    AUTOMATION_SCHEMA
+                    + ";\n"
+                    + JOB_SCHEMA
+                    + ";\n"
+                    + KV_SCHEMA
+                    + """;
+                    CREATE TABLE machine (
+                        id TEXT PRIMARY KEY,
+                        time_created INTEGER NOT NULL,
+                        key TEXT
+                    );
+                    CREATE TABLE migration (
+                        id TEXT PRIMARY KEY,
+                        time_completed INTEGER NOT NULL
+                    );
+                    INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1);
+                    CREATE TABLE blob_v2 (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT,
+                        hash TEXT NOT NULL,
+                        mime TEXT NOT NULL,
+                        bytes INTEGER NOT NULL,
+                        name TEXT,
+                        width INTEGER,
+                        height INTEGER,
+                        duration_ms INTEGER,
+                        metadata TEXT,
+                        time_created INTEGER NOT NULL,
+                        time_updated INTEGER NOT NULL
+                    );
+                    CREATE TABLE session_inbox (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        type TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        delivery TEXT NOT NULL,
+                        wake_on_restart INTEGER NOT NULL DEFAULT 0,
+                        enqueued_seq INTEGER NOT NULL,
+                        time_created INTEGER NOT NULL
+                    );
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO session_inbox VALUES "
+                    "('msg_one','ses_one','user','{\"text\":\"a\"}','queue',0,1,10),"
+                    "('msg_two','ses_one','synthetic','{\"text\":\"b\"}','steer',1,2,11)"
+                )
+                connection.commit()
+
+            # Valid 2.5.0 DB with both wake_on_restart 0 and 1 passes ordinary check.
+            reader._check_database(database, version="2.5.0")
+            reader._check_database(database, version="2.5.3")
+
+            # Corrupt wake_on_restart values fail closed with inbox-schema.
+            for bad_value in (2, -1, 0.5, "yes", b"\x00"):
+                with self.subTest(wake_on_restart=bad_value):
+                    with contextlib.closing(sqlite3.connect(database)) as connection:
+                        connection.execute(
+                            "UPDATE session_inbox SET wake_on_restart = ? WHERE id = 'msg_two'",
+                            (bad_value,),
+                        )
+                        connection.commit()
+                    with self.assertRaisesRegex(reader.Refusal, "inbox-schema"):
+                        reader._check_database(database, version="2.5.0")
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    "UPDATE session_inbox SET wake_on_restart = 1 WHERE id = 'msg_two'"
+                )
+                connection.commit()
+
+            # workspace.idle:* KV rows refuse on both 2.4 and 2.5.
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    "INSERT INTO kv VALUES ('workspace.idle:ws_1', '1', 1, 1)"
+                )
+                connection.commit()
+            for release in ("2.4.3", "2.5.0"):
+                with (
+                    self.subTest(release=release),
+                    self.assertRaisesRegex(reader.Refusal, "workspace-state"),
+                ):
+                    reader._check_database(database, version=release)
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute("DELETE FROM kv")
+                connection.execute("DROP TABLE session_inbox")
+                connection.execute(
+                    """CREATE TABLE session_inbox (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        type TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        delivery TEXT NOT NULL,
+                        enqueued_seq INTEGER NOT NULL,
+                        time_created INTEGER NOT NULL
+                    )"""
+                )
+                connection.commit()
+            # 7-column 2.4 layout refuses under 2.5 profile.
+            with self.assertRaisesRegex(reader.Refusal, "inbox-schema"):
+                reader._check_database(database, version="2.5.0")
+            # 2.4 still accepts it.
+            reader._check_database(database, version="2.4.3")
+
+    def test_25_environment_and_audited_disconnect_contract(self):
+        env_24 = reader.fence_environment({"HOME": "/synthetic"}, version="2.4.3")
+        env_25 = reader.fence_environment({"HOME": "/synthetic"}, version="2.5.0")
+        self.assertEqual(env_24["OPENCODE_FLAGS"], FENCED_24_PLUS_FLAGS)
+        self.assertEqual(env_25["OPENCODE_FLAGS"], FENCED_24_PLUS_FLAGS)
+        config_25 = json.loads(env_25["OPENCODE_CONFIG_CONTENT"])
+        self.assertIs(config_25["automations"], False)
+        self.assertEqual(config_25["experimental"], {"all_flags": False})
+        self.assertEqual(
+            reader.audited_disconnect("2.5.0"),
+            (
+                reader._DISCONNECT_READER_250_DIGEST,
+                74,
+                reader._DISCONNECT_READER_250_MIGRATIONS,
+                "--audited-2.5.0",
+            ),
+        )
+        self.assertIsNone(reader.audited_disconnect("2.5.1"))
+        self.assertIsNone(reader.audited_disconnect("2.6.0"))
+
+        box = fake_box()
+        box.container_project = Mock(return_value="/example/project")
+        lease_250 = reader.Reader(
+            box,
+            {**DATA, "opencode_version": "2.5.0"},
+            remaining=lambda: 5,
+            audited_host=SimpleNamespace(digest=reader._DISCONNECT_READER_250_DIGEST),
+        )
+        helper_cmd = lease_250._helper_command(
+            "command", [box.CONTAINER_OPENCODE, "api"]
+        )
+        self.assertIn("--audited-2.5.0", helper_cmd)
+        self.assertNotIn("--audited-2.4.3", helper_cmd)
+
+        wrong_digest = reader.Reader(
+            box,
+            {**DATA, "opencode_version": "2.5.0"},
+            remaining=lambda: 5,
+            audited_host=SimpleNamespace(digest=reader._DISCONNECT_READER_243_DIGEST),
+        )
+        with self.assertRaisesRegex(BoxError, "runtime-executable-unverified"):
+            wrong_digest.__enter__()
 
     def test_public_module_top_level_imports_are_only_stdlib(self):
         tree = ast.parse(Path(reader.__file__).read_text())

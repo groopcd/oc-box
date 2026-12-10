@@ -29,14 +29,18 @@ EXPORTS = contextvars.ContextVar("oc_box_history_exports", default=None)
 # are ONLY for unregistered serve --stdio, not managed-service restart continuity.
 # No profile waives live readiness or establishes whole-container acceptance.
 SNAPSHOT_24 = "2.4"
-SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24))
+SNAPSHOT_25 = "2.5"
+SNAPSHOT_24_PLUS = frozenset((SNAPSHOT_24, SNAPSHOT_25))
+SUBAGENT_SNAPSHOT_PROFILES = frozenset(("2.3", SNAPSHOT_24, SNAPSHOT_25))
 _SHELL_SUBAGENT = frozenset(("shell", "subagent"))
 SNAPSHOT_JOB_KINDS = {
     "2.2": frozenset(("shell",)),
     "2.3": _SHELL_SUBAGENT,
     SNAPSHOT_24: _SHELL_SUBAGENT,
+    SNAPSHOT_25: _SHELL_SUBAGENT,
 }
 MAX_JOB_ROWS = 10000
+MAX_DONE_AUTOMATIONS = 10000
 MAX_JOB_RECOVERY_BYTES = 65536
 MAX_JOB_METADATA_BYTES = 8 * 1024 * 1024
 MAX_BLOB_ENTRIES = 10000
@@ -46,6 +50,7 @@ MAX_SERVICE_ENTRIES = 4096
 BLOB_MAX_AGE = 7 * 24 * 3600 - 3600
 MAX_CONTROL = 16384
 MAX_PAYLOAD = 131072
+MAX_PEER_CONTROLLERS = 128
 PATH = "/opt/oc-box/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 MARKER = "oc-box-history-reader: "
 GUARD_CATEGORIES = frozenset(
@@ -53,6 +58,7 @@ GUARD_CATEGORIES = frozenset(
         "database-missing",
         "database-unsafe",
         "database-invalid",
+        "database-schema",
         "schedule-schema",
         "schedule-present",
         "job-schema",
@@ -61,13 +67,23 @@ GUARD_CATEGORIES = frozenset(
         "job-limit",
         "legacy-jobs",
         "video-state",
+        "push-state",
+        "workspace-state",
+        "project-state",
+        "migration-state",
+        "space-schema",
+        "space-state",
         "machine-schema",
         "machine-state",
+        "inbox-schema",
+        "blob-schema",
         "blob-state",
         "host-service-state",
         "deadline",
         "system-config",
         "unsupported-version",
+        "runtime-executable-unverified",
+        "cleanup-failed",
     )
 )
 CATEGORIES = GUARD_CATEGORIES | frozenset(
@@ -81,7 +97,6 @@ CATEGORIES = GUARD_CATEGORIES | frozenset(
         "startup-timeout",
         "startup-failed",
         "startup-response",
-        "cleanup-failed",
         "reader-ended",
         "client-command",
         "reader-reuse",
@@ -89,7 +104,6 @@ CATEGORIES = GUARD_CATEGORIES | frozenset(
         "foreground-active",
         "active-query",
         "reader-source",
-        "runtime-executable-unverified",
         "history-command",
         "history-response",
         "history-cleanup",
@@ -134,13 +148,34 @@ def snapshot_profile(version):
         return "2.2"
     if re.fullmatch(r"2\.4\.(?:0|[1-9][0-9]*)", version):
         return SNAPSHOT_24
+    if re.fullmatch(r"2\.5\.(?:0|[1-9][0-9]*)", version):
+        return SNAPSHOT_25
     return None
 
 
-def _check_version(output, expected):
-    match = re.fullmatch(r"(?:opencode\s+)?v?([12]\.\d+\.\d+)", output.strip())
-    if not match or match[1] != expected or snapshot_profile(expected) is None:
+def _is_history_source_2x(version):
+    if type(version) is not str:
+        return False
+    match = re.fullmatch(r"2\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", version)
+    return match is not None and int(match[1]) >= 4
+
+
+def _check_version(output, expected, *, capability_2x=False):
+    match = re.fullmatch(
+        r"(?:opencode\s+)?v?([12]\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))",
+        output.strip(),
+    )
+    supported = (
+        _is_history_source_2x(expected)
+        if capability_2x
+        else snapshot_profile(expected) is not None
+    )
+    if not match or match[1] != expected or not supported:
         raise Refusal("unsupported-version")
+
+
+def _check_capability_version(output, expected):
+    _check_version(output, expected, capability_2x=True)
 
 
 def _budget(remaining, maximum):
@@ -173,12 +208,21 @@ def _history_source_24_queue_known(connection):
     # Only the audited persisted user/queue envelope can opt out to standalone
     # sync. Refuse orphaned, unknown, oversized, or malformed rows instead.
     # Validate in SQLite without returning or logging any payload.
+    wake = (
+        "OR typeof(i.wake_on_restart) != 'integer' OR i.wake_on_restart NOT IN (0, 1) "
+        if any(
+            row[1] == "wake_on_restart"
+            for row in connection.execute("PRAGMA table_xinfo('session_inbox')")
+        )
+        else ""
+    )
     return (
         connection.execute(
             "SELECT 1 FROM session_inbox AS i LEFT JOIN session_v2 AS s "
             "ON s.id=i.session_id WHERE s.id IS NULL "
             "OR i.type != 'user' OR i.delivery != 'queue' "
-            "OR typeof(i.id) != 'text' OR typeof(i.session_id) != 'text' "
+            + wake
+            + "OR typeof(i.id) != 'text' OR typeof(i.session_id) != 'text' "
             "OR substr(i.id,1,3) != 'msg' OR length(i.id) NOT BETWEEN 4 AND 256 "
             "OR i.id GLOB '*[^A-Za-z0-9_-]*' "
             "OR substr(i.session_id,1,3) != 'ses' "
@@ -195,19 +239,366 @@ def _history_source_24_queue_known(connection):
     )
 
 
-# Sorted, newline-terminated IDs from stock 2.4.2's 64 native SQL migrations.
-_HISTORY_SOURCE_242_MIGRATIONS = (
-    "8f8c35cabeb6bf03da9a818c7f0bfbcdb6deff336abb32637bd0393393c082eb"
+_AUDITED_2X_TABLES = frozenset(
+    (
+        "account",
+        "account_state",
+        "artifact",
+        "automation",
+        "blob",
+        "blob_ref",
+        "blob_v2",
+        "codemode_repl_blob",
+        "codemode_repl_blob_ref",
+        "codemode_repl_session",
+        "control_account",
+        "credential",
+        "env_secret",
+        "event",
+        "event_sequence",
+        "instruction_blob",
+        "instruction_entry",
+        "instruction_state",
+        "job",
+        "kv",
+        "machine",
+        "migration",
+        "permission",
+        "project",
+        "project_directory",
+        "schedule",
+        "session_inbox",
+        "session_message",
+        "session_part",
+        "session_v2",
+        "space",
+        "workspace",
+        "worktree",
+    )
 )
+# Exact audited Linux x64 stock builds and sorted SQL inventories for automatic
+# disconnect recovery. Later releases can change startup behavior without
+# changing the minor profile.
+_DISCONNECT_READER_243_DIGEST = (
+    "a96b460eb050b92ae49ab6598d6652790870c8e211c325ad907f89ebd54ea184"
+)
+_DISCONNECT_READER_243_MIGRATIONS = (
+    "e332ba68457f4ae457792da15d2bab29b917fcf182411e264f3a4836b1644fd0"
+)
+_DISCONNECT_READER_250_DIGEST = (
+    "ad7ec72fd40aa52e8d0e08061b1084f2eb3416a4eeb505078ec402c6f47e6bb5"
+)
+_DISCONNECT_READER_250_MIGRATIONS = (
+    "6838293d171c27b3ea3b82caa4fb086d022e87a5532a0316187da97b9350feb9"
+)
+_AUDITED_COMMAND_VERSIONS = {
+    "--audited-2.4.3": "2.4.3",
+    "--audited-2.5.0": "2.5.0",
+}
 
 
-def _history_source_242_refusal(connection, project):
-    """Return a lease-only refusal category using the stdin-supplied guards."""
-    # Stock 2.4.2 starts push watchers even for an unregistered stdio server.
+def audited_disconnect(version):
+    """Return exact (digest, migration_count, migration_digest, marker) or None."""
+    if version == "2.4.3":
+        return (
+            _DISCONNECT_READER_243_DIGEST,
+            65,
+            _DISCONNECT_READER_243_MIGRATIONS,
+            "--audited-2.4.3",
+        )
+    if version == "2.5.0":
+        return (
+            _DISCONNECT_READER_250_DIGEST,
+            74,
+            _DISCONNECT_READER_250_MIGRATIONS,
+            "--audited-2.5.0",
+        )
+    return None
+
+
+_CODEMODE_REPL_TABLES = frozenset(
+    ("codemode_repl_session", "codemode_repl_blob", "codemode_repl_blob_ref")
+)
+_LEGACY_TABLES = frozenset(("session", "message", "part", "session_share", "todo"))
+_SQLITE_INTERNAL_TABLES = frozenset(
+    (
+        "sqlite_sequence",
+        "sqlite_stat1",
+        "sqlite_stat2",
+        "sqlite_stat3",
+        "sqlite_stat4",
+    )
+)
+_SQLITE_LISTED_INTERNALS = _SQLITE_INTERNAL_TABLES | frozenset(
+    ("sqlite_schema", "sqlite_master")
+)
+_MAX_MIGRATIONS = 1024
+
+
+def _check_2x_capability_tables(connection):
+    """Fail closed on unrecognized tables/objects, push state, space, or blob_v2 drift."""
+    if connection.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE "
+        "typeof(type) != 'text' OR type NOT IN ('table', 'index') "
+        "OR typeof(name) != 'text' LIMIT 1"
+    ).fetchone():
+        raise Refusal("database-schema")
+    tables = connection.execute(
+        "SELECT name, sql FROM main.sqlite_master WHERE type = 'table' LIMIT 129"
+    ).fetchall()
+    if len(tables) > 128:
+        raise Refusal("database-schema")
+    names = set()
+    for name, sql in tables:
+        if type(name) is not str:
+            raise Refusal("database-schema")
+        if name in _SQLITE_INTERNAL_TABLES:
+            continue
+        if (
+            type(sql) is not str
+            or re.match(r"CREATE\s+TABLE\s+", sql, re.IGNORECASE) is None
+        ):
+            raise Refusal("database-schema")
+        names.add(name)
+    if not names <= (_AUDITED_2X_TABLES | _LEGACY_TABLES):
+        raise Refusal("database-schema")
+    if names & _LEGACY_TABLES:
+        marker = connection.execute(
+            "SELECT CASE WHEN typeof(kv.value)='text' "
+            "AND length(CAST(kv.value AS BLOB)) <= 256 "
+            "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
+            "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END "
+            "FROM kv WHERE key COLLATE BINARY='migration.v1-v2'"
+        ).fetchone()
+        if marker != (1,):
+            raise Refusal("migration-state")
+    listed = connection.execute("PRAGMA main.table_list").fetchall()
+    if len(listed) > 128:
+        raise Refusal("database-schema")
+    listed_names = set()
+    for row in listed:
+        if (
+            len(row) < 3
+            or row[0] != "main"
+            or type(row[1]) is not str
+            or row[2] != "table"
+        ):
+            raise Refusal("database-schema")
+        if row[1] in _SQLITE_LISTED_INTERNALS:
+            continue
+        listed_names.add(row[1])
+    if listed_names != names:
+        raise Refusal("database-schema")
+    # Native 2.x can start push watchers even for an unregistered stdio server.
     # Refuse persisted settings, devices, bells and sent records without
     # reading their values or opting out to standalone.
     if connection.execute(
-        "SELECT 1 FROM kv WHERE key >= 'push:' AND key < 'push;' LIMIT 1"
+        "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'push:' "
+        "AND key COLLATE BINARY < 'push;' LIMIT 1"
+    ).fetchone():
+        raise Refusal("push-state")
+    if "space" in names:
+        _table_schema(
+            connection,
+            "space",
+            {
+                "space": ("TEXT", True, True),
+                "key": ("TEXT", True, True),
+                "value": ("TEXT", False, False),
+                "revision": ("INTEGER", True, False),
+            },
+            "space-schema",
+        )
+        pks = {
+            row[1]: row[5] for row in connection.execute("PRAGMA table_xinfo('space')")
+        }
+        if pks.get("space") != 1 or pks.get("key") != 2:
+            raise Refusal("space-schema")
+        if (
+            connection.execute(
+                "SELECT 1 FROM space WHERE NOT ("
+                "typeof(space) = 'text' AND space COLLATE BINARY = '' "
+                "AND typeof(key) = 'text' AND key COLLATE BINARY = 'epoch' "
+                "AND typeof(value) = 'text' AND length(value) BETWEEN 1 AND 128 "
+                "AND length(CAST(value AS BLOB)) = length(value) "
+                "AND instr(CAST(value AS BLOB), X'00') = 0 "
+                "AND value NOT GLOB '*[^A-Za-z0-9_-]*' "
+                "AND typeof(revision) = 'integer' AND revision >= 0"
+                ") LIMIT 1"
+            ).fetchone()
+            or len(connection.execute("SELECT 1 FROM space LIMIT 2").fetchall()) > 1
+        ):
+            raise Refusal("space-state")
+    if "blob_v2" in names:
+        _table_schema(
+            connection,
+            "blob_v2",
+            {
+                "id": ("TEXT", None, True),
+                "session_id": ("TEXT", False, False),
+                "hash": ("TEXT", True, False),
+                "mime": ("TEXT", True, False),
+                "bytes": ("INTEGER", True, False),
+                "name": ("TEXT", False, False),
+                "width": ("INTEGER", False, False),
+                "height": ("INTEGER", False, False),
+                "duration_ms": ("INTEGER", False, False),
+                "metadata": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "blob-schema",
+        )
+        _table_schema(
+            connection,
+            "migration",
+            {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
+            "migration-state",
+        )
+        cleanup = connection.execute(
+            "SELECT time_completed FROM migration WHERE typeof(id) = 'text' "
+            "AND id COLLATE BINARY = '20261202051500_blob_hash_cleanup' LIMIT 2"
+        ).fetchall()
+        if len(cleanup) != 1 or type(cleanup[0][0]) is not int or cleanup[0][0] <= 0:
+            raise Refusal("migration-state")
+        if (
+            connection.execute(
+                "SELECT 1 FROM blob_v2 LIMIT 1 OFFSET ?",
+                (MAX_BLOB_ENTRIES,),
+            ).fetchone()
+            is not None
+            or connection.execute(
+                "SELECT 1 FROM blob_v2 WHERE NOT ("
+                "typeof(id) = 'text' AND length(id) = 31 "
+                "AND length(CAST(id AS BLOB)) = 31 "
+                "AND instr(CAST(id AS BLOB), X'00') = 0 "
+                "AND substr(id, 1, 5) COLLATE BINARY = 'blob_' "
+                "AND substr(id, 6, 12) NOT GLOB '*[^0-9a-f]*' "
+                "AND substr(id, 18, 14) NOT GLOB '*[^0-9A-Za-z]*' "
+                "AND typeof(hash) = 'text' AND length(hash) = 64 "
+                "AND length(CAST(hash AS BLOB)) = 64 "
+                "AND instr(CAST(hash AS BLOB), X'00') = 0 "
+                "AND hash NOT GLOB '*[^0-9a-f]*' "
+                "AND typeof(bytes) = 'integer' AND bytes >= 0 "
+                "AND typeof(time_created) = 'integer' AND time_created >= 0 "
+                "AND typeof(time_updated) = 'integer' AND time_updated >= 0"
+                ") LIMIT 1"
+            ).fetchone()
+            is not None
+        ):
+            raise Refusal("blob-state")
+    if "artifact" in names:
+        _table_schema(
+            connection,
+            "artifact",
+            {
+                "id": ("TEXT", None, True),
+                "project_id": ("TEXT", True, False),
+                "session_id": ("TEXT", False, False),
+                "directory": ("TEXT", True, False),
+                "provider": ("TEXT", True, False),
+                "title": ("TEXT", True, False),
+                "entry": ("TEXT", True, False),
+                "url": ("TEXT", True, False),
+                "visibility": ("TEXT", False, False),
+                "destination": ("TEXT", False, False),
+                "manifest": ("TEXT", True, False),
+                "receipt": ("TEXT", False, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
+    if names & _CODEMODE_REPL_TABLES:
+        if not _CODEMODE_REPL_TABLES <= names:
+            raise Refusal("database-schema")
+        _table_schema(
+            connection,
+            "codemode_repl_session",
+            {
+                "session_id": ("TEXT", None, True),
+                "visible_seq": ("INTEGER", True, False),
+                "root_blob": ("BLOB", True, False),
+                "bytes": ("INTEGER", True, False),
+                "metadata": ("TEXT", False, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
+        _table_schema(
+            connection,
+            "codemode_repl_blob",
+            {
+                "hash": ("TEXT", None, True),
+                "bytes": ("INTEGER", True, False),
+                "data": ("BLOB", True, False),
+            },
+            "database-schema",
+        )
+        _table_schema(
+            connection,
+            "codemode_repl_blob_ref",
+            {
+                "session_id": ("TEXT", True, True),
+                "hash": ("TEXT", True, True),
+            },
+            "database-schema",
+        )
+        ref_pks = {
+            row[1]: row[5]
+            for row in connection.execute(
+                "PRAGMA table_xinfo('codemode_repl_blob_ref')"
+            )
+        }
+        if ref_pks.get("session_id") != 1 or ref_pks.get("hash") != 2:
+            raise Refusal("database-schema")
+    if "env_secret" in names:
+        _table_schema(
+            connection,
+            "env_secret",
+            {
+                "id": ("TEXT", None, True),
+                "name": ("TEXT", True, False),
+                "scope": ("TEXT", True, False),
+                "scope_key": ("TEXT", True, False),
+                "project_id": ("TEXT", False, False),
+                "value": ("TEXT", True, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
+    return names
+
+
+def _history_source_2x_refusal(connection, project):
+    """Return a lease-only refusal category using the stdin-supplied guards."""
+    return _startup_state_refusal(
+        connection,
+        (project,),
+        capability_tables=True,
+    )
+
+
+def _startup_state_refusal(
+    connection,
+    projects,
+    migration_count=None,
+    migration_digest=None,
+    *,
+    deadline=None,
+    peer_controller=None,
+    capability_tables=False,
+):
+    names = None
+    if capability_tables:
+        try:
+            names = _check_2x_capability_tables(connection)
+        except Refusal as error:
+            return error.category
+    elif connection.execute(
+        "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'push:' "
+        "AND key COLLATE BINARY < 'push;' LIMIT 1"
     ).fetchone():
         return "push-state"
     try:
@@ -215,38 +606,61 @@ def _history_source_242_refusal(connection, project):
             connection,
             "migration",
             {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
-            "job-schema",
+            "migration-state",
         )
     except Refusal:
         return "migration-state"
-    migrations = connection.execute(
-        "SELECT CASE WHEN typeof(id)='text' THEN substr(CAST(id AS BLOB),1,81) END "
-        "FROM migration ORDER BY id COLLATE BINARY LIMIT 65"
-    ).fetchall()
-    if (
-        len(migrations) != 64
-        or any(
+    if migration_count is not None:
+        migrations = connection.execute(
+            "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) <= 80 "
+            "AND (?=0 OR (typeof(time_completed)='integer' AND time_completed>0)) "
+            "THEN CAST(id AS BLOB) END "
+            "FROM migration ORDER BY id COLLATE BINARY LIMIT ?",
+            (deadline is not None, migration_count + 1),
+        ).fetchall()
+        if (
+            len(migrations) != migration_count
+            or any(
+                type(ident) is not bytes
+                or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
+                for (ident,) in migrations
+            )
+            or hashlib.sha256(
+                b"".join(ident + b"\n" for (ident,) in migrations)
+            ).hexdigest()
+            != migration_digest
+        ):
+            return "migration-state"
+    else:
+        migrations = connection.execute(
+            "SELECT CASE WHEN typeof(id)='text' AND typeof(time_completed)='integer' "
+            "AND time_completed > 0 THEN substr(CAST(id AS BLOB),1,81) END "
+            "FROM migration LIMIT ?",
+            (_MAX_MIGRATIONS + 1,),
+        ).fetchall()
+        if not 1 <= len(migrations) <= _MAX_MIGRATIONS or any(
             type(ident) is not bytes
             or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
             for (ident,) in migrations
-        )
-        or hashlib.sha256(
-            b"".join(ident + b"\n" for (ident,) in migrations)
-        ).hexdigest()
-        != _HISTORY_SOURCE_242_MIGRATIONS
-    ):
-        return "migration-state"
-    if (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
+        ):
+            return "migration-state"
+    has_legacy = (
+        bool(names & _LEGACY_TABLES)
+        if names is not None
+        else connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name IN ('session', 'message', 'part', 'session_share', 'todo') LIMIT 1"
         ).fetchone()
-        and not connection.execute(
-            "SELECT 1 FROM kv WHERE key='migration.v1-v2' AND CASE "
-            "WHEN typeof(kv.value)='text' AND length(CAST(kv.value AS BLOB)) <= 256 "
-            "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
-            "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END"
-        ).fetchone()
-    ):
+        is not None
+    )
+    marker = connection.execute(
+        "SELECT CASE WHEN typeof(kv.value)='text' "
+        "AND length(CAST(kv.value AS BLOB)) <= 256 "
+        "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
+        "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END "
+        "FROM kv WHERE key COLLATE BINARY='migration.v1-v2'"
+    ).fetchone()
+    if (has_legacy or (deadline is not None and marker is not None)) and marker != (1,):
         return "migration-state"
     try:
         _table_schema(
@@ -268,7 +682,7 @@ def _history_source_242_refusal(connection, project):
                 "sandboxes": ("TEXT", True, False),
                 "commands": ("TEXT", False, False),
             },
-            "job-schema",
+            "project-state",
         )
         _table_schema(
             connection,
@@ -279,23 +693,108 @@ def _history_source_242_refusal(connection, project):
                 "strategy": ("TEXT", False, False),
                 "time_created": ("INTEGER", True, False),
             },
-            "job-schema",
+            "project-state",
         )
-        # Only the existing immutable project bind can witness a canonical
-        # checkout. Don't follow paths from SQLite or infer safety from age.
-        if project is None or not stat.S_ISDIR(
-            os.stat(project, follow_symlinks=False).st_mode
-        ):
-            return "project-state"
-    except (Refusal, OSError):
+        if deadline is not None:
+            # Sweep decodes every linked-worktree row, but a valid canonical
+            # checkout makes the linked paths irrelevant to its decision.
+            count = connection.execute(
+                "SELECT count(*) FROM (SELECT 1 FROM worktree LIMIT 4097)"
+            ).fetchone()[0]
+            if (
+                count > 4096
+                or connection.execute(
+                    "SELECT 1 FROM worktree WHERE typeof(project_id)!='text' "
+                    "OR length(CAST(project_id AS BLOB)) NOT BETWEEN 1 AND 256 "
+                    "OR typeof(directory)!='text' "
+                    "OR length(CAST(directory AS BLOB)) NOT BETWEEN 1 AND 4096 "
+                    "OR substr(directory,1,1)!='/' OR instr(directory,char(0)) "
+                    "OR (strategy IS NOT NULL AND (typeof(strategy)!='text' "
+                    "OR length(CAST(strategy AS BLOB))>256)) "
+                    "OR typeof(time_created)!='integer' OR time_created<0 LIMIT 1"
+                ).fetchone()
+            ):
+                return "project-state"
+        # Every candidate path comes from the launcher, not from SQLite.
+        for path in projects:
+            if deadline is None:
+                if path is None or not stat.S_ISDIR(
+                    os.stat(path, follow_symlinks=False).st_mode
+                ):
+                    return "project-state"
+            else:
+                with _native_directory(Path(path), deadline, "project-state") as fd:
+                    if fd is None:
+                        return "project-state"
+    except Refusal as error:
+        return "deadline" if error.category == "deadline" else "project-state"
+    except OSError:
         return "project-state"
-    if connection.execute(
-        "SELECT 1 FROM project WHERE time_archived IS NULL AND ("
+    allowed = ",".join("?" for _ in projects)
+    unrecognized = (
+        "FROM project WHERE time_archived IS NULL AND ("
         "typeof(id) != 'text' OR (id COLLATE BINARY != 'global' AND "
-        "(typeof(worktree) != 'text' OR worktree COLLATE BINARY != ?))) LIMIT 1",
-        (project,),
-    ).fetchone():
+        f"(typeof(worktree) != 'text' OR worktree COLLATE BINARY NOT IN ({allowed}))))"
+    )
+    if peer_controller is None:
+        if connection.execute(
+            "SELECT 1 " + unrecognized + " LIMIT 1", projects
+        ).fetchone():
+            return "project-state"
+        return None
+    # Host archives from other oc-box workspaces use their own controller
+    # as a native project. Admit only names independently bound to the
+    # active registry. Never follow arbitrary worktree paths from SQLite.
+    peers = connection.execute(
+        "SELECT DISTINCT CASE WHEN typeof(id)='text' AND typeof(worktree)='text' "
+        "AND length(CAST(worktree AS BLOB)) BETWEEN 1 AND 4095 THEN worktree END "
+        + unrecognized
+        + " LIMIT ?",
+        (*projects, MAX_PEER_CONTROLLERS + 1),
+    ).fetchall()
+    if len(peers) > MAX_PEER_CONTROLLERS:
         return "project-state"
+    for (controller,) in peers:
+        if time.monotonic() >= deadline:
+            return "deadline"
+        if not peer_controller(controller):
+            return "project-state"
+
+
+def _check_space_epoch(connection):
+    _table_schema(
+        connection,
+        "space",
+        {
+            "space": ("TEXT", True, True),
+            "key": ("TEXT", True, True),
+            "value": ("TEXT", False, False),
+            "revision": ("INTEGER", True, False),
+        },
+        "space-state",
+    )
+    primary = {
+        row[1]: row[5] for row in connection.execute("PRAGMA table_xinfo('space')")
+    }
+    if (primary["space"], primary["key"]) != (1, 2) or connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' "
+        "AND tbl_name COLLATE NOCASE='space' LIMIT 1"
+    ).fetchone():
+        raise Refusal("space-state")
+    rows = connection.execute(
+        "SELECT CASE WHEN typeof(revision)='integer' AND revision=0 "
+        "AND typeof(value)='text' AND length(CAST(value AS BLOB))=36 THEN value END "
+        "FROM space WHERE space COLLATE BINARY='' AND key COLLATE BINARY='epoch' LIMIT 2"
+    ).fetchall()
+    if (
+        len(rows) != 1
+        or not isinstance(rows[0][0], str)
+        or not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            rows[0][0],
+        )
+    ):
+        raise Refusal("space-state")
 
 
 def _check_scheduler(connection, profile):
@@ -308,7 +807,7 @@ def _check_scheduler(connection, profile):
         if len(layouts) != 1 or layouts[0][1] != "table":
             raise Refusal("schedule-schema")
         table = layouts[0][0]
-        if profile == SNAPSHOT_24 and table != "automation":
+        if profile in SNAPSHOT_24_PLUS and table != "automation":
             raise Refusal("schedule-schema")
         # 2.3.0's schedule and 2.3.1+'s automation are the two known contracts.
         # Empty old stores may migrate forward; missing/ambiguous/new shapes
@@ -368,7 +867,24 @@ def _check_scheduler(connection, profile):
             or not columns["id"][5]
         ):
             raise Refusal("schedule-schema")
-    if (
+    if table == "automation":
+        # OpenCode 2.3.1+ indexes active automations only; completed one-shot
+        # and ended timers remain as inert historical status='done' rows.
+        if (
+            connection.execute(
+                'SELECT 1 FROM "automation" LIMIT 1 OFFSET ?',
+                (MAX_DONE_AUTOMATIONS,),
+            ).fetchone()
+            is not None
+            or connection.execute(
+                'SELECT 1 FROM "automation" WHERE NOT ('
+                "typeof(status) = 'text' AND status COLLATE BINARY = 'done'"
+                ") LIMIT 1"
+            ).fetchone()
+            is not None
+        ):
+            raise Refusal("schedule-present")
+    elif (
         connection.execute('SELECT 1 FROM "' + table + '" LIMIT 1').fetchone()
         is not None
     ):
@@ -577,17 +1093,34 @@ def _check_jobs(connection, deadline):
 
 def _check_24_state(connection):
     """Refuse new startup work outside the native job/automation tables."""
-    # An unregistered server also starts the video poller. It can remove
-    # malformed/expired rows, acquire a leader lease, or contact a provider
-    # for a durable job created outside a session. Never read its values.
+    # An unregistered server also starts the video poller and workspace idle
+    # suspension sweep. They can remove malformed/expired rows, acquire a
+    # leader lease, write workspace/kv rows, or contact a provider.
     if (
         connection.execute(
-            "SELECT 1 FROM kv WHERE key = 'video-leader' OR "
-            "(key >= 'video:' AND key < 'video;') LIMIT 1"
+            "SELECT 1 FROM kv WHERE key COLLATE BINARY = 'video-leader' OR "
+            "(key COLLATE BINARY >= 'video:' AND key COLLATE BINARY < 'video;') LIMIT 1"
         ).fetchone()
         is not None
     ):
         raise Refusal("video-state")
+    # Native 2.x can start push watchers even for an unregistered stdio server.
+    if (
+        connection.execute(
+            "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'push:' "
+            "AND key COLLATE BINARY < 'push;' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise Refusal("push-state")
+    if (
+        connection.execute(
+            "SELECT 1 FROM kv WHERE key COLLATE BINARY >= 'workspace.idle:' "
+            "AND key COLLATE BINARY < 'workspace.idle;' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise Refusal("workspace-state")
     _table_schema(
         connection,
         "machine",
@@ -600,10 +1133,56 @@ def _check_24_state(connection):
     )
     if connection.execute("SELECT 1 FROM machine LIMIT 1").fetchone() is not None:
         raise Refusal("machine-state")
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'workspace' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        _table_schema(
+            connection,
+            "workspace",
+            {
+                "id": ("TEXT", None, True),
+                "provider": ("TEXT", True, False),
+                "binding": ("TEXT", False, False),
+                "created_at": ("INTEGER", True, False),
+                "last_used_at": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
+        if connection.execute("SELECT 1 FROM workspace LIMIT 1").fetchone() is not None:
+            raise Refusal("workspace-state")
+
+
+def _check_25_inbox(connection):
+    _table_schema(
+        connection,
+        "session_inbox",
+        {
+            "id": ("TEXT", None, True),
+            "session_id": ("TEXT", True, False),
+            "type": ("TEXT", True, False),
+            "payload": ("TEXT", True, False),
+            "delivery": ("TEXT", True, False),
+            "wake_on_restart": ("INTEGER", True, False),
+            "enqueued_seq": ("INTEGER", True, False),
+            "time_created": ("INTEGER", True, False),
+        },
+        "inbox-schema",
+    )
+    if (
+        connection.execute(
+            "SELECT 1 FROM session_inbox WHERE typeof(wake_on_restart) != 'integer' "
+            "OR wake_on_restart NOT IN (0, 1) LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise Refusal("inbox-schema")
 
 
 @contextlib.contextmanager
-def _native_directory(root, deadline, category):
+def _native_directory(root, deadline, category, *, owner=True):
     """Traverse native storage paths without following links; None is absent."""
     root = Path(root)
     if not root.is_absolute() or ".." in root.parts:
@@ -622,7 +1201,8 @@ def _native_directory(root, deadline, category):
                     return
                 os.close(fd)
                 fd = child
-            _native_directory_identity(os.fstat(fd), category)
+            if owner:
+                _native_directory_identity(os.fstat(fd), category)
             yield fd
         finally:
             os.close(fd)
@@ -684,16 +1264,19 @@ def _check_24_blobs(root, deadline):
                     check_budget()
                     if count > MAX_BLOB_ENTRIES:
                         raise Refusal("blob-state")
-                    if entry.name.startswith("blob_"):
-                        info = entry.stat(follow_symlinks=False)
-                        if (
-                            not stat.S_ISREG(info.st_mode)
-                            or info.st_uid != os.getuid()
-                            or info.st_nlink != 1
-                            or info.st_mode & 0o022
-                            or info.st_mtime <= cutoff
-                        ):
-                            raise Refusal("blob-state")
+                    name = entry.name
+                    legacy = re.fullmatch(r"blob_[A-Za-z0-9_-]+", name) is not None
+                    if not legacy and re.fullmatch(r"[0-9a-f]{64}", name) is None:
+                        raise Refusal("blob-state")
+                    info = entry.stat(follow_symlinks=False)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.getuid()
+                        or info.st_nlink != 1
+                        or info.st_mode & 0o022
+                        or (legacy and info.st_mtime <= cutoff)
+                    ):
+                        raise Refusal("blob-state")
             check_budget()
             if (
                 check(os.stat("blobs", dir_fd=data_fd, follow_symlinks=False))
@@ -758,16 +1341,24 @@ def _check_database(
     timeout=1,
     version=None,
     require_completed_legacy_auth=False,
+    startup_projects=None,
+    startup_peer_controller=None,
+    capability_2x=False,
 ):
     """Inspect scheduler and explicitly selected job metadata without mutation.
 
-    Disabled schedules/automations flags do NOT disable native startup rewake. All rows,
-    including terminal/unknown statuses, therefore refuse service construction.
-    Missing schemas are not evidence of an empty scheduler. Never use immutable
-    SQLite mode here: it can hide committed schedule rows in an existing WAL.
-    The default remains scheduler-only for the independent quiet-source guard.
+    Disabled schedules/automations flags do NOT disable native startup rewake.
+    Legacy schedule rows of any status and non-done or unbounded automation
+    rows therefore refuse service construction; only bounded strictly
+    ``status = 'done'`` historical rows in the audited automation table are
+    admitted. Missing schemas are not evidence of an empty scheduler. Never use
+    immutable SQLite mode here: it can hide committed schedule rows in an
+    existing WAL. The default remains scheduler-only for the independent
+    quiet-source guard.
     """
     profile = snapshot_profile(version)
+    if profile is None and capability_2x and _is_history_source_2x(version):
+        profile = SNAPSHOT_24
     if version is not None and profile is None:
         raise Refusal("unsupported-version")
     strict = profile in SUBAGENT_SNAPSHOT_PROFILES
@@ -778,7 +1369,7 @@ def _check_database(
     except FileNotFoundError:
         if require_completed_legacy_auth:
             raise Refusal("host-legacy-auth") from None
-        if allow_missing:
+        if allow_missing and startup_projects is None:
             return
         raise Refusal("database-missing") from None
     except OSError:
@@ -790,6 +1381,31 @@ def _check_database(
         or before.st_mode & 0o022
     ):
         raise Refusal("database-unsafe")
+    if startup_projects is not None:
+        if (
+            not path.is_absolute()
+            or os.path.normpath(os.fspath(path)) != os.fspath(path)
+            or stat.S_IMODE(before.st_mode) != 0o600
+        ):
+            raise Refusal("database-unsafe")
+        with _native_directory(path.parent, deadline, "database-unsafe") as parent:
+            if parent is None:
+                raise Refusal("database-unsafe")
+            for suffix in ("-wal", "-shm", "-journal"):
+                try:
+                    info = os.stat(
+                        path.name + suffix, dir_fd=parent, follow_symlinks=False
+                    )
+                except FileNotFoundError:
+                    continue
+                if (
+                    suffix == "-journal"
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                ):
+                    raise Refusal("database-unsafe")
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with contextlib.ExitStack() as stack:
@@ -813,6 +1429,7 @@ def _check_database(
                 connection.set_progress_handler(
                     lambda: int(time.monotonic() >= deadline), 1000
                 )
+            connection.execute("PRAGMA trusted_schema=OFF")
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
             scheduler = _check_scheduler(connection, profile)
@@ -823,8 +1440,35 @@ def _check_database(
                 raise Refusal("schedule-schema")
             if strict:
                 _check_jobs(connection, deadline)
-            if profile == SNAPSHOT_24:
+            if profile in SNAPSHOT_24_PLUS:
                 _check_24_state(connection)
+            if capability_2x or profile == SNAPSHOT_25:
+                names = _check_2x_capability_tables(connection)
+                if profile == SNAPSHOT_25 and "blob_v2" not in names:
+                    raise Refusal("blob-schema")
+                if profile == SNAPSHOT_25 and (
+                    "session_inbox" in names or startup_projects is not None
+                ):
+                    _check_25_inbox(connection)
+            if startup_projects is not None:
+                audited = audited_disconnect(version)
+                if audited is None:
+                    raise Refusal("unsupported-version")
+                if connection.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+                    raise Refusal("database-unsafe")
+                reason = _startup_state_refusal(
+                    connection,
+                    startup_projects,
+                    audited[1],
+                    audited[2],
+                    deadline=deadline,
+                    peer_controller=startup_peer_controller,
+                )
+                if reason is not None:
+                    raise Refusal(reason)
+                _check_space_epoch(connection)
+                if time.monotonic() >= deadline:
+                    raise Refusal("deadline")
             if require_completed_legacy_auth:
                 _require_completed_legacy_auth_import(connection)
             after = path.lstat()
@@ -900,10 +1544,14 @@ def fence_environment(env, *, version=None):
             ),
         }
     )
-    if snapshot_profile(version) == SNAPSHOT_24:
-        result["OPENCODE_FLAGS"] = "-machines,-sqlite_fts"
+    if snapshot_profile(version) in SNAPSHOT_24_PLUS or _is_history_source_2x(version):
+        result["OPENCODE_FLAGS"] = (
+            "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
+            "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets"
+        )
         config = json.loads(result["OPENCODE_CONFIG_CONTENT"])
         config["automations"] = False
+        config["experimental"] = {"all_flags": False}
         result["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
     return result
 
@@ -928,7 +1576,9 @@ def _check_system_config():
         raise Refusal("system-config") from None
 
 
-def _probe_host_version(box, executable, release, env, remaining):
+def _probe_host_version(
+    box, executable, release, env, remaining, *, capability_2x=False
+):
     version = box.run(
         [executable, "--version"],
         env=env,
@@ -936,11 +1586,19 @@ def _probe_host_version(box, executable, release, env, remaining):
         private=True,
         timeout=_budget(remaining, 10),
     )
-    _check_version(version.stdout, release)
+    _check_version(version.stdout, release, capability_2x=capability_2x)
 
 
 def assert_host_safe(
-    box, path, data, env, remaining, *, admission=None, purge_destination=False
+    box,
+    path,
+    data,
+    env,
+    remaining,
+    *,
+    admission=None,
+    purge_destination=False,
+    audited_host=None,
 ):
     """Fence a destination before native projection; never query a host service.
 
@@ -949,13 +1607,20 @@ def assert_host_safe(
     of an admitted pinned binary may be reused, and only inside one export pass.
     """
     try:
-        if snapshot_profile(data.get("opencode_version")) is None:
+        release = data.get("opencode_version")
+        capability_2x = bool(purge_destination)
+        profile = snapshot_profile(release)
+        if profile is None and capability_2x and _is_history_source_2x(release):
+            profile = SNAPSHOT_24
+        if profile is None or (capability_2x and not _is_history_source_2x(release)):
             raise Refusal("unsupported-version")
         _check_system_config()
-        release = data["opencode_version"]
         result_env = fence_environment(env, version=release)
+        if audited_host is None:
+            audited_host = getattr(CURRENT.get(), "audited_host", None)
+        audited_startup = audited_host is not None
         legacy_auth_input = False
-        if snapshot_profile(release) == SNAPSHOT_24:
+        if profile in SNAPSHOT_24_PLUS:
             _check_24_host_service(time.monotonic() + _budget(remaining, 1))
             data_home = result_env.get("XDG_DATA_HOME")
             if not isinstance(data_home, str) or not Path(data_home).is_absolute():
@@ -974,14 +1639,27 @@ def assert_host_safe(
                     raise Refusal("host-legacy-auth") from None
                 else:
                     legacy_auth_input = True
-        command = box.host_command(data, "debug", "paths", "db")
-        stream = EXPORTS.get()
-        if stream is None:
-            _probe_host_version(box, command[0], release, result_env, remaining)
+        if audited_startup:
+            audited = audited_disconnect(release)
+            if audited is None or audited_host.digest != audited[0]:
+                raise Refusal("runtime-executable-unverified")
+            command = [audited_host.command(box), "debug", "paths", "db"]
         else:
-            stream.check_host_version(
-                path, command[0], release, result_env, remaining, admission
-            )
+            command = box.host_command(data, "debug", "paths", "db")
+            stream = EXPORTS.get()
+            if stream is None:
+                _probe_host_version(
+                    box,
+                    command[0],
+                    release,
+                    result_env,
+                    remaining,
+                    capability_2x=capability_2x,
+                )
+            else:
+                stream.check_host_version(
+                    path, command[0], release, result_env, remaining, admission
+                )
         result = box.run(
             command,
             env=result_env,
@@ -999,18 +1677,40 @@ def assert_host_safe(
             or len(candidate) > 4096
         ):
             raise Refusal("host-database-path")
+        startup = {}
+        if audited_startup:
+            # Host-only import: the transmitted Reader never traverses other
+            # workspace registrations, and the 2.4.2 source contract stays closed.
+            if __package__:
+                from .workspace_uninstall import verified_archive_controller
+            else:
+                from workspace_uninstall import verified_archive_controller
+            if path.name != "workspace.json" or path.parent.parent.name != "workspaces":
+                raise Refusal("project-state")
+            state_root = path.parents[2]
+            startup = {
+                "startup_projects": (str(path.parent / "controller"), data["project"]),
+                "startup_peer_controller": lambda directory: (
+                    verified_archive_controller(state_root, directory)
+                ),
+            }
         _check_database(
             candidate,
-            allow_missing=not legacy_auth_input,
+            allow_missing=not legacy_auth_input and not audited_startup,
             timeout=_budget(remaining, 1),
-            version=data["opencode_version"],
-            **({"require_completed_legacy_auth": True} if legacy_auth_input else {}),
+            version=release,
+            require_completed_legacy_auth=legacy_auth_input,
+            capability_2x=capability_2x,
+            **startup,
         )
         return result_env
     except Refusal as error:
         raise _boxed(box, error.category) from None
-    except (OSError, ValueError, subprocess.SubprocessError, box.BoxError):
-        raise _boxed(box, "host-database-probe") from None
+    except (OSError, ValueError, subprocess.SubprocessError, box.BoxError) as error:
+        failure = _boxed(box, "host-database-probe")
+        if getattr(error, "history_local_cleanup_failed", False) is True:
+            failure.history_local_cleanup_failed = True
+        raise failure from None
 
 
 @contextlib.contextmanager
@@ -1039,6 +1739,80 @@ def _remote_environment(home, *, version=None):
         yield root, env
 
 
+@contextlib.contextmanager
+def _stock_executable(binary, deadline, expected_digest):
+    """Open the fixed private runtime and execute only its verified ELF."""
+    prefix = Path("/opt/oc-box/runtime")
+    if binary != str(prefix / "bin/opencode"):
+        raise Refusal("runtime-executable-unverified")
+    with contextlib.ExitStack() as stack:
+        try:
+            path = Path(binary).resolve(strict=True)
+            if not path.is_relative_to(prefix):
+                raise Refusal("runtime-executable-unverified")
+            with _native_directory(
+                path.parent, deadline, "runtime-executable-unverified", owner=False
+            ) as parent:
+                if parent is None:
+                    raise Refusal("runtime-executable-unverified")
+                fd = os.open(
+                    path.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                    dir_fd=parent,
+                )
+                stack.callback(os.close, fd)
+            before = os.fstat(fd)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or not before.st_mode & 0o111
+                or before.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022)
+                or not 1 <= before.st_size <= 512 * 1024 * 1024
+                or os.pread(fd, 4, 0) != b"\x7fELF"
+            ):
+                raise Refusal("runtime-executable-unverified")
+
+            def stamp(info):
+                return (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_mode,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                )
+
+            digest = hashlib.sha256()
+            remaining = before.st_size
+            while remaining:
+                if time.monotonic() >= deadline:
+                    raise Refusal("deadline")
+                part = os.read(fd, min(1024 * 1024, remaining))
+                if not part:
+                    raise Refusal("runtime-executable-unverified")
+                remaining -= len(part)
+                digest.update(part)
+            if digest.hexdigest() != expected_digest or stamp(os.fstat(fd)) != stamp(
+                before
+            ):
+                raise Refusal("runtime-executable-unverified")
+        except (OSError, RuntimeError):
+            raise Refusal("runtime-executable-unverified") from None
+
+        def command():
+            try:
+                if stamp(os.fstat(fd)) == stamp(before):
+                    return f"/proc/{os.getpid()}/fd/{fd}"
+            except OSError:
+                pass
+            raise Refusal("runtime-executable-unverified")
+
+        yield command
+
+
+def _stock_243_executable(binary, deadline):
+    return _stock_executable(binary, deadline, _DISCONNECT_READER_243_DIGEST)
+
+
 def _remote(argv):
     action, home, *arguments = argv
     password = os.environ.get("OPENCODE_PASSWORD") if action == "command" else None
@@ -1046,6 +1820,7 @@ def _remote(argv):
     os.environ.clear()
     os.environ.update({"PATH": PATH, "LANG": "C.UTF-8"})
     release = None
+    audited_digest = None
     if action == "lease":
         payload = sys.stdin.buffer.readline(MAX_PAYLOAD + 1)
         if len(payload) > MAX_PAYLOAD or not payload.endswith(b"\n"):
@@ -1058,13 +1833,35 @@ def _remote(argv):
             raise Refusal("unsupported-version")
         _check_system_config()
         release = settings["version"]
-        if snapshot_profile(release) == SNAPSHOT_24:
+        audited_startup = settings.get("audited_startup") is True
+        project = settings.get("project")
+        audited = audited_disconnect(release) if audited_startup else None
+        if audited_startup and (
+            audited is None
+            or not isinstance(project, str)
+            or not os.path.isabs(project)
+            or os.path.normpath(project) != project
+            or "\0" in project
+            or len(project) > 4096
+        ):
+            raise Refusal("startup-payload")
+        if audited is not None:
+            audited_digest = audited[0]
+        if snapshot_profile(release) in SNAPSHOT_24_PLUS:
             _check_24_blobs(Path(home) / ".local/share/opencode", time.monotonic() + 1)
+        if audited_startup:
+            os.environ["XDG_STATE_HOME"] = home + "/.local/state"
+            _check_24_host_service(time.monotonic() + 1)
         _check_database(
             Path(home) / ".local/share/opencode/oc-box-v2.db",
             version=settings["version"],
+            **({"startup_projects": (project,)} if audited_startup else {}),
         )
-    elif action != "command":
+    elif action == "command":
+        if arguments[:1] and arguments[0] in _AUDITED_COMMAND_VERSIONS:
+            release = _AUDITED_COMMAND_VERSIONS[arguments[0]]
+            audited_digest = audited_disconnect(release)[0]
+    else:
         raise Refusal("startup-payload")
     with _remote_environment(home, version=release) as (root, env):
         os.chdir(root)
@@ -1073,33 +1870,72 @@ def _remote(argv):
         if password is not None:
             os.environ["OPENCODE_PASSWORD"] = password
         if action == "command":
-            # Keep the temporary discovery roots alive until the client exits.
+            # A normal command has no scope marker; the audited route does
+            # not run an unaudited executable for its native idle probes.
+            if audited_digest is not None:
+                arguments = arguments[1:]
+                if arguments[:1] == ["/opt/oc-box/runtime/bin/opencode"]:
+                    with _stock_executable(
+                        arguments[0], time.monotonic() + 10, audited_digest
+                    ) as command:
+                        return subprocess.call(
+                            [command(), *arguments[1:]], env=os.environ
+                        )
+                if arguments[:1] == ["python3"]:
+                    arguments[0] = "/usr/bin/python3"
             return subprocess.call(arguments, env=os.environ)
         if snapshot_profile(settings.get("version")) is None:
             raise Refusal("unsupported-version")
-        version = subprocess.run(
-            [arguments[0], "--version"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if version.returncode != 0:
-            raise Refusal("unsupported-version")
-        _check_version(version.stdout, settings["version"])
-        namespace = {"__name__": "oc_box_history_bridge"}
-        exec(settings["bridge"], namespace)
-        # Reuse only its unregistered serve --stdio server; no managed-service
-        # discovery/restart continuity, which can resume native 2.3.x subagents.
-        # The public bridge owns/reaps the one native child.
-        exit_info = {}
-        with namespace["server"](arguments[0], exit_info=exit_info) as request:
-            print(json.dumps(request.endpoint), flush=True)
-            while request.alive():
-                if select.select([sys.stdin], [], [], 0.1)[0] and not os.read(0, 4096):
-                    break
-        if exit_info != {"code": 0, "forced": False}:
-            raise Refusal("cleanup-failed")
+        with (
+            _stock_executable(arguments[0], time.monotonic() + 10, audited_digest)
+            if audited_startup
+            else contextlib.nullcontext(lambda: arguments[0])
+        ) as command:
+            version = subprocess.run(
+                [command(), "--version"],
+                env=(
+                    {**env, "XDG_DATA_HOME": str(root / "home")}
+                    if audited_startup
+                    else env
+                ),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if version.returncode != 0:
+                raise Refusal("unsupported-version")
+            _check_version(version.stdout, settings["version"])
+            namespace = {"__name__": "oc_box_history_bridge"}
+            exec(settings["bridge"], namespace)
+            # Reuse only its unregistered serve --stdio server; no managed-service
+            # discovery/restart continuity, which can resume native 2.3.x subagents.
+            exit_info = {}
+            try:
+                with namespace["server"](
+                    command(),
+                    exit_info=exit_info,
+                    **({"exact_history_source": True} if audited_startup else {}),
+                ) as request:
+                    if audited_startup and not os.path.samestat(
+                        os.stat(command()), os.stat(f"/proc/{request.child_pid}/exe")
+                    ):
+                        raise Refusal("runtime-executable-unverified")
+                    print(json.dumps(request.endpoint), flush=True)
+                    while request.alive():
+                        if select.select([sys.stdin], [], [], 0.1)[0] and not os.read(
+                            0, 4096
+                        ):
+                            break
+            except ValueError as error:
+                if (
+                    audited_startup
+                    and isinstance(error, namespace["HistorySourceError"])
+                    and error.category == "cleanup-failed"
+                ):
+                    raise Refusal("cleanup-failed") from None
+                raise
+            if exit_info != {"code": 0, "forced": False}:
+                raise Refusal("cleanup-failed")
     return 0
 
 
@@ -1172,7 +2008,7 @@ class _Exports:
         self.failed = True
         return _boxed(self.box, category)
 
-    def deadline(self, maximum=180):
+    def deadline(self, maximum):
         return time.monotonic() + _budget(self.reader.remaining, maximum)
 
     def write(self, payload, deadline):
@@ -1195,6 +2031,11 @@ class _Exports:
 
     def read(self, size, deadline, *, line=False):
         while True:
+            timeout = min(
+                deadline - time.monotonic(), _budget(self.reader.remaining, 180)
+            )
+            if timeout <= 0:
+                raise self.fail("deadline")
             if line:
                 end = self.buffer.find(b"\n")
                 if end >= 0:
@@ -1209,11 +2050,6 @@ class _Exports:
                 value = bytes(self.buffer[:size])
                 del self.buffer[:size]
                 return value
-            timeout = min(
-                deadline - time.monotonic(), _budget(self.reader.remaining, 180)
-            )
-            if timeout <= 0:
-                raise self.fail("deadline")
             if select.select([self.child.stdout], [], [], min(0.1, timeout))[0]:
                 try:
                     chunk = os.read(
@@ -1257,7 +2093,9 @@ class _Exports:
                 {
                     "endpoint": self.endpoint,
                     "directory": self.directory,
-                    "timeout": _budget(self.reader.remaining, 180),
+                    "timeout": _budget(
+                        self.reader.remaining, bridge.HISTORY_WORKER_TIMEOUT
+                    ),
                 }
             )
             + "\n"
@@ -1304,7 +2142,7 @@ class _Exports:
             payload = (json.dumps(packet) + "\n").encode()
             if len(payload) > bridge.HISTORY_WORKER_CONTROL:
                 raise self.fail("history-command")
-            deadline = self.deadline()
+            deadline = self.deadline(bridge.HISTORY_WORKER_ACTION_TIMEOUT)
             with self.box.history_recovery.admit():
                 self.write(payload, min(deadline, time.monotonic() + 5))
             response = json.loads(self.read(4096, deadline, line=True))
@@ -1327,7 +2165,9 @@ class _Exports:
             ):
                 raise self.fail("history-response")
             value = self.read(response["size"], deadline).decode("utf-8")
-            _budget(self.reader.remaining, 180)
+            if time.monotonic() >= deadline:
+                raise self.fail("deadline")
+            _budget(self.reader.remaining, bridge.HISTORY_WORKER_ACTION_TIMEOUT)
             return subprocess.CompletedProcess([], 0, value, "")
         except Refusal as error:
             raise self.fail(error.category) from None
@@ -1466,10 +2306,23 @@ def export_pass(box, data):
 class Reader:
     """One unregistered private native lease; never retry the same instance."""
 
-    def __init__(self, box, data, *, remaining, runtime_digest=None, engine_env=None):
+    def __init__(
+        self,
+        box,
+        data,
+        *,
+        remaining,
+        runtime_digest=None,
+        runtime_layout="npm-global",
+        engine_env=None,
+        audited_host=None,
+    ):
         self.box, self.data, self.remaining = box, dict(data), remaining
         self._runtime_digest = runtime_digest
+        self._runtime_layout = runtime_layout
         self._engine_env = None if engine_env is None else dict(engine_env)
+        self.audited_startup = audited_host is not None
+        self.audited_host = audited_host
         self.child = self.errors = self.error_file = None
         self.connection = None
         self.tokens = []
@@ -1573,7 +2426,19 @@ class Reader:
             self.data["home"],
             *arguments,
         ]
-        if self._runtime_digest is not None:
+        if self.audited_startup:
+            audited = audited_disconnect(self.data.get("opencode_version"))
+            if (
+                audited is None
+                or self.box.CONTAINER_OPENCODE != "/opt/oc-box/runtime/bin/opencode"
+            ):
+                raise Refusal("runtime-executable-unverified")
+            # Ordinary npm may install a symlink without the guarded layout;
+            # the remote lease hashes and executes the descriptor it opened.
+            command[0] = "/usr/bin/python3"
+            if action == "command":
+                command.insert(len(command) - len(arguments), audited[3])
+        elif self._runtime_digest is not None:
             # Host-only import. The unchanged, isolated guard replaces the
             # native path with its verified descriptor before the Reader can
             # execute a version probe, server, or subsequent export helper.
@@ -1584,6 +2449,7 @@ class Reader:
             if (
                 type(self._runtime_digest) is not str
                 or re.fullmatch(r"[a-f0-9]{64}", self._runtime_digest) is None
+                or self._runtime_layout not in ("npm-global", "digest-slot")
                 or self.box.CONTAINER_OPENCODE
                 != runtime_safeguard.PREFIX + "/bin/opencode"
                 or self.box.CONTAINER_OPENCODE not in arguments
@@ -1592,7 +2458,9 @@ class Reader:
             # The command action may itself invoke a second launcher-authored
             # Python bridge. Pin both levels, not just the first interpreter.
             command[-len(arguments) :] = runtime_safeguard.private_python(arguments)
-            command = runtime_safeguard.bound_command(command, self._runtime_digest)
+            command = runtime_safeguard.bound_command(
+                command, self._runtime_digest, layout=self._runtime_layout
+            )
         return self._container_command(command)
 
     def _startup_category(self):
@@ -1609,7 +2477,8 @@ class Reader:
                 if line.startswith(MARKER) and line[len(MARKER) :] in GUARD_CATEGORIES
             ),
             "runtime-executable-unverified"
-            if self._runtime_digest is not None and self.child.returncode == 126
+            if (self._runtime_digest is not None or self.audited_startup)
+            and self.child.returncode == 126
             else "startup-failed",
         )
 
@@ -1666,6 +2535,19 @@ class Reader:
                 or not self.data["home"].startswith("/")
             ):
                 raise Refusal("reader-source")
+            bridge_source = (self.box.PACKAGE / "opencode_v2_io.py").read_text()
+            if self.audited_startup:
+                audited = audited_disconnect(self.data.get("opencode_version"))
+                if (
+                    audited is None
+                    or getattr(self.audited_host, "digest", None) != audited[0]
+                ):
+                    raise Refusal("runtime-executable-unverified")
+                if __package__:
+                    from .web_named_native_profile import named_native_worker_source
+                else:
+                    from web_named_native_profile import named_native_worker_source
+                bridge_source = named_native_worker_source(bridge_source)
             deadline = time.monotonic() + _budget(self.remaining, 45)
             command = self._helper_command("lease", [self.box.CONTAINER_OPENCODE])
             self.errors = self.box.captured_output(private=True)
@@ -1682,8 +2564,16 @@ class Reader:
             payload = (
                 json.dumps(
                     {
-                        "bridge": (self.box.PACKAGE / "opencode_v2_io.py").read_text(),
+                        "bridge": bridge_source,
                         "version": self.data["opencode_version"],
+                        **(
+                            {
+                                "audited_startup": True,
+                                "project": self.box.container_project(self.data),
+                            }
+                            if self.audited_startup
+                            else {}
+                        ),
                     }
                 ).encode()
                 + b"\n"
@@ -1800,6 +2690,11 @@ class Reader:
                         self.child.wait(timeout=5)
                         raise _boxed(self.box, "cleanup-failed") from None
                     if code != 0:
+                        raise _boxed(self.box, "cleanup-failed")
+                    if self.audited_startup and (
+                        not select.select([self.child.stdout], [], [], 0)[0]
+                        or os.read(self.child.stdout.fileno(), 1) != b""
+                    ):
                         raise _boxed(self.box, "cleanup-failed")
                 finally:
                     if self.child.stdout:

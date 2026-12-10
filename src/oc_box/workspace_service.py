@@ -39,6 +39,9 @@ else:
     import startup_output
 
 CONNECTION = contextvars.ContextVar("oc_box_v2_connection")
+_LIVE_WORKER_CONNECTION = contextvars.ContextVar(
+    "oc_box_live_worker_connection", default=None
+)
 _DEVICE_LEASE = contextvars.ContextVar("oc_box_device_lease_engine", default=None)
 _QUIET_HISTORY_SOURCE = contextvars.ContextVar(
     "oc_box_quiet_history_source", default=None
@@ -102,34 +105,20 @@ class HistorySource:
     identified, clean preflight opt-outs can return to ordinary sync.
     """
 
-    def __init__(
-        self,
-        box,
-        data,
-        *,
-        stopped_source=False,
-        scratch_binding=None,
-        engine_spawn=None,
-        spawn_admission=None,
-    ):
+    def __init__(self, box, data, *, stopped_source=False):
         if __package__:
-            from .opencode_v2_io import HISTORY_SOURCE_24
+            from .opencode_v2_io import history_source_2x
         else:
-            from opencode_v2_io import HISTORY_SOURCE_24
+            from opencode_v2_io import history_source_2x
 
         self.box, self.data = box, dict(data)
         release = self.data.get("opencode_version")
-        self.exact = type(release) is str and release in HISTORY_SOURCE_24
+        self.exact = history_source_2x(release)
         self.stopped_source = stopped_source
-        self._scratch_binding = scratch_binding
-        self._engine_spawn = engine_spawn
-        self._spawn_admission = spawn_admission
-        self.source_scope = None
         self.child = self.errors = self.error_file = self.token = None
         self.connection = None
         self._source_code = None
         self._lifecycle_lock = None
-        self._spawning = False
         self.started = False
         self.fallback = False
 
@@ -158,14 +147,7 @@ class HistorySource:
         return self.child.returncode
 
     def _poll(self):
-        if self._scratch_binding is None:
-            return self.child.poll()
-        # Popen.poll() can cache a synthetic zero on ECHILD. The scoped
-        # protocol must carry a real wait status, including on early exit.
-        try:
-            return self._wait(0)
-        except subprocess.TimeoutExpired:
-            return None
+        return self.child.poll()
 
     def command(self):
         if __package__:
@@ -255,43 +237,52 @@ class HistorySource:
             self.box.maintenance_host_env(),
         )
 
-    def overlap_command(self, data, attempt):
-        """One READY/GO export worker, after independently bound scratch admission."""
+    def worker_command(self, data, script):
+        """One pass-local credential-free worker bound to this verified quiet lease."""
         if __package__:
-            from .history_overlap_io import SourceAttempt
+            from .history_reader import PATH
         else:
-            from history_overlap_io import SourceAttempt
+            from history_reader import PATH
         if (
-            self._scratch_binding is None
-            or self.source_scope is None
-            or type(attempt) is not SourceAttempt
-            or attempt.container_id != self.data["container"]
+            not self.exact
+            or self.stopped_source is not True
+            or self._lifecycle_lock is None
+            or LIFECYCLE_LOCK.get() is not self._lifecycle_lock
+            or self.connection is None
+            or self.connection is not live_connection()
+            or not isinstance(script, str)
+            or not script
+            or not isinstance(data, dict)
+            or any(
+                data.get(key) != self.data.get(key)
+                for key in ("id", "container", "home", "opencode_version")
+            )
+            or self.box.container_project(data) != self.box.container_project(self.data)
         ):
             raise self.fail("source")
-        command = self.read_command(data, "export")
-        # Both texts are trusted launcher resources, not settings sent from
-        # the container. The attempt token binds the protocol, not the native
-        # endpoint credential (which still arrives only via private stdin).
-        launcher = (
-            "import sys, types\n"
-            "bridge = types.ModuleType('oc_box_overlap_bridge')\n"
-            "guest = types.ModuleType('oc_box_overlap_guest')\n"
-            "sys.modules[bridge.__name__] = bridge\n"
-            "sys.modules[guest.__name__] = guest\n"
-            "exec(sys.argv[2], bridge.__dict__)\n"
-            "exec(sys.argv[3], guest.__dict__)\n"
-            "try:\n"
-            "    guest.supervise(sys.argv[1], bridge)\n"
-            "except Exception:\n"
-            "    sys.exit(2)\n"
+        if self.child is None or self._poll() is not None:
+            raise self.fail("lease-ended")
+        return self.box.ContainerCommand(
+            [
+                "podman",
+                "exec",
+                "-i",
+                "--workdir",
+                "/",
+                self.data["container"],
+                "/usr/bin/env",
+                "-i",
+                "PATH=" + PATH,
+                "LANG=C.UTF-8",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                script,
+            ],
+            self.box.maintenance_host_env(),
         )
-        command[-3:] = [
-            launcher,
-            attempt.token,
-            self._source_code,
-            (self.box.PACKAGE / "history_overlap_guest.py").read_text(),
-        ]
-        return command
 
     def _write(self, payload, deadline):
         descriptor = self.child.stdin.fileno()
@@ -345,18 +336,12 @@ class HistorySource:
         report = self.error_file.read(MAX_CONTROL + 1)
         marker = bridge.HISTORY_SOURCE_MARKER.encode()
         if code == 0:
-            if (
-                # The scoped guest returns zero only after a normal readiness
-                # or fallback path and successful scratch removal. Zero alone
-                # after an unrecognized/missing startup record is not proof.
-                self._scratch_binding is not None and (startup_failed or report)
-            ) or marker + b"cleanup-failed" in report.splitlines():
+            if marker + b"cleanup-failed" in report.splitlines():
                 raise self.fail("cleanup-failed")
             return None
         if startup_failed and preflight:
-            # The trusted guest emits exactly this terminal status and fixed
-            # refusal only after unwinding the scratch context (if entered).
-            # ScratchCleanupUncertain replaces the original category there.
+            # The trusted guest emits this terminal status and fixed refusal
+            # only after unwinding its local context.
             for category in bridge.HISTORY_SOURCE_ERRORS - {
                 "cleanup-failed",
                 "control",
@@ -408,45 +393,22 @@ class HistorySource:
                 "version": self.data["opencode_version"],
                 "home": self.data["home"],
             }
-            if settings["version"] == "2.4.2":
+            if self.exact:
                 settings["project"] = self.box.container_project(self.data)
-            if self._scratch_binding is not None:
-                if (
-                    settings["version"] not in bridge.HISTORY_SOURCE_SCRATCH_RELEASES
-                    or type(self._scratch_binding) is not dict
-                    or self._scratch_binding.get("home") != settings["home"]
-                    or self._scratch_binding.get("version") != settings["version"]
-                ):
-                    raise self.fail("scratch-unverified")
-                settings["scratch_binding"] = self._scratch_binding
-                settings["scratch_source"] = (
-                    self.box.PACKAGE / "history_volume_scratch.py"
-                ).read_text()
             payload = json.dumps(settings).encode() + b"\n"
             if len(payload) > bridge.HISTORY_SOURCE_MAX_PAYLOAD:
                 raise self.fail("payload")
             command = self.command()
             self.errors = self.box.captured_output(private=True)
             self.error_file = self.errors.__enter__()
-            spawn_options = (
-                self._engine_spawn(command) if self._engine_spawn is not None else {}
+            self.child = subprocess.Popen(
+                command,
+                env=command.environment,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self.error_file,
+                start_new_session=True,
             )
-            with (
-                self._spawn_admission()
-                if self._spawn_admission is not None
-                else contextlib.nullcontext()
-            ):
-                self._spawning = True
-                self.child = subprocess.Popen(
-                    command,
-                    env=command.environment,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=self.error_file,
-                    start_new_session=True,
-                    **spawn_options,
-                )
-                self._spawning = False
             # Child startup alarm is 45s, leaving time for its native cleanup
             # before this wrapper's independent hard deadline.
             deadline = time.monotonic() + 60
@@ -491,37 +453,12 @@ class HistorySource:
                 self.shutdown()
                 self.fallback = True
                 return None
-            expected = (
-                {"endpoint"}
-                if self._scratch_binding is None
-                else {"endpoint", "source"}
-            )
-            if set(response) != expected or set(response["endpoint"]) != {
+            if set(response) != {"endpoint"} or set(response["endpoint"]) != {
                 "url",
                 "password",
             }:
                 raise self.fail("startup-response")
             endpoint = validate_endpoint(response["endpoint"])
-            if self._scratch_binding is not None:
-                source = response["source"]
-                if (
-                    type(source) is not dict
-                    or set(source) != {"pid", "cwd"}
-                    or type(source["pid"]) is not int
-                    or not 1 <= source["pid"] < 2**31
-                    or type(source["cwd"]) is not str
-                    or source["cwd"].rsplit("/", 2)[0] != self.data["home"]
-                    or not source["cwd"].endswith("/work")
-                    or re.fullmatch(
-                        r"\.oc-box-quiet-history-[a-f0-9]{32}",
-                        source["cwd"].rsplit("/", 2)[-2],
-                    )
-                    is None
-                ):
-                    raise self.fail("scratch-unverified")
-                # Not authority: host-side acquisition must independently
-                # match this PID/cwd to the original engine and volume.
-                self.source_scope = source
             ready = True
             if self._poll() is not None:
                 raise self.fail("startup-failed" if self.exact else self._category())
@@ -567,11 +504,7 @@ class HistorySource:
             error.code = 1
 
     def shutdown(self, *, startup_failed=False, preflight=False):
-        # An interruption during Popen can prevent receiving a handle even
-        # though the scoped guest may have been launched.
-        failed = (
-            self._scratch_binding is not None and self._spawning and self.child is None
-        )
+        failed = False
         interruption = None
         refusal = None
 
@@ -625,7 +558,6 @@ class HistorySource:
                             caught(error)
                     self.child = None
         finally:
-            self._spawning = False
             if self.token is not None:
                 try:
                     CONNECTION.reset(self.token)
@@ -633,7 +565,6 @@ class HistorySource:
                     caught(error)
                 self.token = None
             self.connection = None
-            self.source_scope = None
             self._source_code = self._lifecycle_lock = None
             if self.error_file is not None:
                 try:
@@ -666,15 +597,7 @@ class HistorySource:
 
 
 @contextlib.contextmanager
-def history_source(
-    box,
-    data,
-    *,
-    stopped_source=False,
-    scratch_binding=None,
-    engine_spawn=None,
-    spawn_admission=None,
-):
+def history_source(box, data, *, stopped_source=False):
     """Lease an ordinary source; 2.4 requires the caller's verified pre-start stop."""
     if __package__:
         from . import history_reader, history_recovery, opencode_v2_io
@@ -685,43 +608,22 @@ def history_source(
 
     live = live_connection()
     version = data.get("opencode_version")
-    scoped = any(
-        option is not None
-        for option in (scratch_binding, engine_spawn, spawn_admission)
-    )
     if (
         live is not None
         or history_reader.current() is not None
         or history_recovery.FENCE.get() is not None
-        or type(version) is not str
-        or version not in opencode_v2_io.HISTORY_SOURCE_SUPPORTED
-        or (scoped and version not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES)
+        or not opencode_v2_io.history_source_supported(version)
     ):
-        if scoped:
-            raise box.BoxError(
-                "Private history source lease failed (scratch-unverified)."
-            )
         yield live
         return
-    if version in opencode_v2_io.HISTORY_SOURCE_24:
+    if opencode_v2_io.history_source_2x(version):
         safeguard = getattr(box, "runtime_safeguard", None)
         if stopped_source is not True or (
             safeguard is not None and safeguard.current() is not None
         ):
-            if scoped:
-                raise box.BoxError(
-                    "Private history source lease failed (scratch-unverified)."
-                )
             yield None
             return
-    source = HistorySource(
-        box,
-        data,
-        stopped_source=stopped_source,
-        scratch_binding=scratch_binding,
-        engine_spawn=engine_spawn,
-        spawn_admission=spawn_admission,
-    )
+    source = HistorySource(box, data, stopped_source=stopped_source)
     with source as connection:
         token = _QUIET_HISTORY_SOURCE.set(
             source if source.exact and connection is not None else None
@@ -730,6 +632,70 @@ def history_source(
             yield connection
         finally:
             _QUIET_HISTORY_SOURCE.reset(token)
+
+
+def live_worker_eligible(connection):
+    return connection is not None and _LIVE_WORKER_CONNECTION.get() is connection
+
+
+def history_worker_command(box, data, connection, script, *, engine_env=None):
+    """Minimal credential-free exec command for a pass-local live history worker.
+
+    Endpoint credentials travel only via private stdin, never in argv or
+    container environment variables. If ``box.exec_command`` has been replaced
+    (e.g., local native offline smokes without Podman), delegate cleanly to it.
+    """
+    default_exec = getattr(box, "_DEFAULT_EXEC_COMMAND", None)
+    if (
+        default_exec is not None
+        and getattr(box, "exec_command", None) is not default_exec
+    ):
+        return box.exec_command(data, ["python3", "-I", "-S", "-B", "-c", script])
+    safeguard = getattr(box, "runtime_safeguard", None)
+    guarded = safeguard.current() if safeguard else None
+    guarded_container = (
+        guarded.record.container if guarded else connection.get("_runtime_container")
+    )
+    guarded_digest = (
+        guarded.record.digest if guarded else connection.get("_runtime_digest")
+    )
+    active_engine = getattr(guarded, "engine_env", None)
+    if active_engine is None:
+        active_engine = _borrowed_device_engine(data, guarded_container)
+    if engine_env is not None and (
+        not guarded_container
+        or not guarded_digest
+        or (active_engine is not None and engine_env != active_engine)
+    ):
+        raise box.BoxError("Private workspace worker lost its local engine binding.")
+    pinned = active_engine if active_engine is not None else engine_env
+    if data.get("devices") and guarded_container and pinned is None:
+        raise box.BoxError(
+            "Private workspace worker lost its local device engine binding."
+        )
+    env = pinned.copy() if pinned is not None else box.maintenance_host_env()
+    return box.ContainerCommand(
+        [
+            "podman",
+            *(("--remote=false",) if pinned is not None else ()),
+            "exec",
+            "-i",
+            "--workdir",
+            "/",
+            guarded_container or data["container"],
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "LANG=C.UTF-8",
+            "python3",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            script,
+        ],
+        env,
+    )
 
 
 def quiet_history_source():
@@ -873,6 +839,7 @@ def client_command(
     file_preview=False,
     activity_timeline=False,
     inline_timestamps=False,
+    live_history_sync_sidebar=False,
     engine_env=None,
 ):
     """No host pass_env, auth refresh, profiles, or vault unlock on attach.
@@ -887,6 +854,11 @@ def client_command(
     )
     guarded_digest = (
         guarded.record.digest if guarded else connection.get("_runtime_digest")
+    )
+    guarded_layout = (
+        getattr(guarded.record, "layout", "npm-global")
+        if guarded
+        else connection.get("_runtime_layout", "npm-global")
     )
     image_preview = connection.get("image_preview", False)
     if type(image_preview) is not bool:
@@ -980,6 +952,8 @@ def client_command(
                 "oc-box: Inline timestamps requested (matched transcript rows only).",
                 flush=True,
             )
+        if live_history_sync_sidebar:
+            names["OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR"] = "1"
         if file_preview:
             if __package__:
                 from . import file_preview as preview, file_preview_host
@@ -1061,7 +1035,9 @@ def client_command(
     )
     bridge = "import os,sys,json; env=json.loads(sys.argv[1]); env['OPENCODE_PASSWORD']=os.environ['OPENCODE_PASSWORD']; os.execvpe(sys.argv[2],sys.argv[2:],env)"
     if guarded_digest and safeguard:
-        arguments = safeguard.bound_command(arguments, guarded_digest)
+        arguments = safeguard.bound_command(
+            arguments, guarded_digest, layout=guarded_layout
+        )
     interpreter = (
         safeguard.SYSTEM_HELPER
         if guarded_digest and safeguard
@@ -1181,6 +1157,386 @@ def api(box, data, connection, method, target, value=None, *, timeout=60):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
+_DEFAULT_API = api
+
+_EXIT_JOB_CANCEL_WORKER = r"""import base64, http.client, json, math, os, re, socket, sys, time
+from urllib.parse import quote, urlparse
+
+os.environ.clear()
+os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+os.umask(0o077)
+
+MAX_STDIN = 16384
+MAX_JOBS_BODY = 4 * 1024 * 1024
+MAX_CANCEL_BODY = 65536
+MAX_JOBS = 128
+ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
+def emit(supported, cancelled):
+    sys.stdout.write(
+        json.dumps(
+            {"supported": bool(supported), "cancelled": int(cancelled)},
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+
+
+def read_bounded(resp, sock, limit, deadline):
+    if resp.length is not None and resp.length > limit:
+        raise ValueError("oversized")
+    chunks = []
+    total = 0
+    while not resp.isclosed():
+        left = deadline - time.monotonic()
+        if not math.isfinite(left) or left <= 0:
+            raise TimeoutError("deadline")
+        if sock is not None:
+            sock.settimeout(min(5.0, left))
+        chunk = resp.read(min(65536, limit + 1 - total))
+        if not chunk:
+            if resp.length:
+                raise http.client.IncompleteRead(b"".join(chunks), resp.length)
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ValueError("oversized")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def main():
+    raw = sys.stdin.buffer.read(MAX_STDIN + 1)
+    if not raw or len(raw) > MAX_STDIN:
+        emit(False, 0)
+        return
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except Exception:
+        emit(False, 0)
+        return
+    if not isinstance(cfg, dict):
+        emit(False, 0)
+        return
+    url = cfg.get("url")
+    password = cfg.get("password")
+    timeout = cfg.get("timeout", 8.0)
+    if (
+        not isinstance(url, str)
+        or not isinstance(password, str)
+        or not password
+        or len(password) > 4096
+        or "\0" in password
+        or isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        emit(False, 0)
+        return
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        emit(False, 0)
+        return
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or not port
+        or not (1 <= port <= 65535)
+        or parsed.netloc != f"127.0.0.1:{port}"
+        or parsed.path not in ("", "/")
+        or parsed.params
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        emit(False, 0)
+        return
+
+    auth = "Basic " + base64.b64encode(
+        ("opencode:" + password).encode("utf-8")
+    ).decode("ascii")
+    del cfg, password, raw
+
+    deadline = time.monotonic() + min(float(timeout), 30.0)
+    conn = None
+
+    def close_conn():
+        nonlocal conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+
+    def request(method, path, limit):
+        nonlocal conn
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("deadline")
+        headers = {
+            "Authorization": auth,
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+        }
+        try:
+            if conn is None:
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", port, timeout=min(5.0, left)
+                )
+                conn.connect()
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            elif conn.sock is not None:
+                conn.sock.settimeout(min(5.0, left))
+            body_out = b"" if method == "POST" else None
+            conn.request(method, path, body=body_out, headers=headers)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("deadline")
+            if conn.sock is not None:
+                conn.sock.settimeout(min(5.0, left))
+            resp = conn.getresponse()
+            status = resp.status
+            if (method == "GET" and status != 200) or (
+                method == "POST" and status not in (200, 204)
+            ):
+                close_conn()
+                return status, b""
+            data = read_bounded(resp, conn.sock, limit, deadline)
+            if (
+                resp.will_close
+                or (resp.getheader("connection") or "").lower() == "close"
+            ):
+                close_conn()
+            return status, data
+        except Exception:
+            close_conn()
+            raise
+
+    try:
+        try:
+            status, body = request("GET", "/api/experimental/job", MAX_JOBS_BODY)
+        except Exception:
+            emit(False, 0)
+            return
+        if status != 200:
+            emit(False, 0)
+            return
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else None
+        except Exception:
+            emit(False, 0)
+            return
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            emit(False, 0)
+            return
+
+        job_ids = []
+        seen = set()
+        for item in payload["data"]:
+            if len(job_ids) >= MAX_JOBS:
+                break
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") != "running":
+                continue
+            jid = item.get("id")
+            if (
+                not isinstance(jid, str)
+                or jid in (".", "..")
+                or ID_RE.fullmatch(jid) is None
+                or jid in seen
+            ):
+                continue
+            seen.add(jid)
+            job_ids.append(jid)
+
+        cancelled = 0
+        supported = True
+        for jid in job_ids:
+            if time.monotonic() >= deadline:
+                break
+            path = "/api/experimental/job/" + quote(jid, safe="") + "/cancel"
+            reused = conn is not None
+            try:
+                status, _ = request("POST", path, MAX_CANCEL_BODY)
+            except (
+                http.client.RemoteDisconnected,
+                http.client.CannotSendRequest,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+            ):
+                if not reused or time.monotonic() >= deadline:
+                    break
+                try:
+                    status, _ = request("POST", path, MAX_CANCEL_BODY)
+                except Exception:
+                    break
+            except Exception:
+                break
+            if status in (405, 501):
+                if cancelled == 0:
+                    supported = False
+                break
+            if status == 404:
+                if cancelled == 0:
+                    supported = False
+                    break
+                continue
+            if status in (401, 403):
+                break
+            if status in (200, 204):
+                cancelled += 1
+        emit(supported, cancelled)
+    finally:
+        close_conn()
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def cancel_background_jobs_on_exit(box, data, connection, *, timeout=8.0):
+    """Best-effort capability-checked cancellation of live V2 background jobs on exit.
+
+    Only called by the owning shutdown path after all attached clients have
+    detached and right before ``wait_history``. Never raises or blocks shutdown.
+    """
+    if __package__:
+        from . import opencode_compat
+    else:
+        import opencode_compat
+
+    try:
+        if not isinstance(data, dict) or not isinstance(connection, dict):
+            return 0
+        release = data.get("opencode_version")
+        if not isinstance(release, str) or opencode_compat.major(release) != 2:
+            return 0
+        container = data.get("container")
+        if not isinstance(container, str) or not container:
+            return 0
+        url = connection.get("url")
+        password = connection.get("password")
+        if (
+            not isinstance(url, str)
+            or not isinstance(password, str)
+            or not password
+            or len(password) > 4096
+            or "\0" in password
+        ):
+            return 0
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            return 0
+        parsed = urlparse(url)
+        port = parsed.port
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname != "127.0.0.1"
+            or not port
+            or not (1 <= port <= 65535)
+            or parsed.netloc != f"127.0.0.1:{port}"
+            or parsed.path not in ("", "/")
+            or parsed.params
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            return 0
+
+        safeguard = getattr(box, "runtime_safeguard", None)
+        guarded = safeguard.current() if safeguard else None
+        guarded_container = (
+            guarded.record.container
+            if guarded and getattr(guarded, "record", None) is not None
+            else connection.get("_runtime_container")
+        )
+        pinned = getattr(guarded, "engine_env", None)
+        if pinned is None and "id" in data:
+            pinned = _borrowed_device_engine(data, guarded_container)
+        if data.get("devices") and guarded_container and pinned is None:
+            return 0
+        target_container = (
+            guarded_container
+            if isinstance(guarded_container, str) and guarded_container
+            else container
+        )
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", target_container):
+            return 0
+        env = dict(pinned) if pinned is not None else box.maintenance_host_env()
+        command = [
+            "podman",
+            *(("--remote=false",) if pinned is not None else ()),
+            "exec",
+            "-i",
+            "--workdir",
+            "/",
+            target_container,
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "LANG=C.UTF-8",
+            "python3",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            _EXIT_JOB_CANCEL_WORKER,
+        ]
+        bounded_timeout = min(float(timeout), 30.0)
+        worker_timeout = max(0.05, bounded_timeout - min(1.0, bounded_timeout * 0.15))
+        payload = json.dumps(
+            {"url": url, "password": password, "timeout": worker_timeout},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(payload) > MAX_CONTROL:
+            return 0
+        result = subprocess.run(
+            command,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=bounded_timeout,
+            check=False,
+        )
+        if (
+            result.returncode != 0
+            or not result.stdout
+            or len(result.stdout) > MAX_CONTROL
+        ):
+            return 0
+        parsed_reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
+        if (
+            not isinstance(parsed_reply, dict)
+            or set(parsed_reply) != {"supported", "cancelled"}
+            or type(parsed_reply["supported"]) is not bool
+            or type(parsed_reply["cancelled"]) is not int
+            or not 0 <= parsed_reply["cancelled"] <= 128
+        ):
+            return 0
+        return parsed_reply["cancelled"] if parsed_reply["supported"] else 0
+    except Exception:
+        return 0
+
+
 def confirm_guarded_owner(box, data, connection, expected, deadline):
     """A fresh lease frame carries credentials, not the native release."""
     remaining = deadline - time.monotonic()
@@ -1216,6 +1572,21 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
     else:
         import history_reader
 
+    default_run = getattr(box, "_DEFAULT_RUN", None)
+    if (
+        live_worker_eligible(connection)
+        and api is _DEFAULT_API
+        and (default_run is None or getattr(box, "run", None) is default_run)
+    ):
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        live_history_sync.probe_activity_worker(
+            box, data, connection, timeout=timeout, interval=interval
+        )
+        return
+
     phase = "foreground-query"
     observation = "unavailable"
     kind_observation = "unavailable"
@@ -1223,7 +1594,7 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
     profile = history_reader.snapshot_profile(data.get("opencode_version"))
     kinds = history_reader.SNAPSHOT_JOB_KINDS.get(profile, frozenset(("shell",)))
     recognized_kinds = ("shell", "subagent", "image")
-    if profile == history_reader.SNAPSHOT_24:
+    if profile in history_reader.SNAPSHOT_24_PLUS:
         # Native recognizes these, but the history reader must not resume them.
         recognized_kinds += ("video", "codemode")
     insufficient = (
@@ -1564,6 +1935,7 @@ class Owner:
         self._guest_stop_token = guest_stop_token
         self._guest_proof = None
         self._engine_env = None
+        self._live_worker_token = None
 
     def __enter__(self):
         box = self.box
@@ -1766,6 +2138,9 @@ class Owner:
             if guarded:
                 self.connection["_runtime_container"] = guarded.record.container
                 self.connection["_runtime_digest"] = guarded.record.digest
+                self.connection["_runtime_layout"] = getattr(
+                    guarded.record, "layout", "npm-global"
+                )
             if __package__:
                 from . import ui_state
             else:
@@ -1781,6 +2156,13 @@ class Owner:
                 else {"available": False}
             )
             self.token = CONNECTION.set(self.connection)
+            if (
+                not named
+                and not guest
+                and not guarded
+                and isinstance(self.child, subprocess.Popen)
+            ):
+                self._live_worker_token = _LIVE_WORKER_CONNECTION.set(self.connection)
             self.listener = socket.socket(socket.AF_UNIX)
             self.listener.bind(str(self.address))
             self.bound = True
@@ -2000,6 +2382,9 @@ class Owner:
                     self.child.wait(timeout=5)
             if self.child.stdout:
                 self.child.stdout.close()
+        if getattr(self, "_live_worker_token", None) is not None:
+            _LIVE_WORKER_CONNECTION.reset(self._live_worker_token)
+            self._live_worker_token = None
         if hasattr(self, "token"):
             CONNECTION.reset(self.token)
         if hasattr(self, "errors"):
@@ -2762,6 +3147,38 @@ def web_parser():
         "--no-vault",
         action="store_true",
         help="owning V2 launch only: skip vault use once; refused when attaching",
+    )
+    live_history_sync_choice = result.add_mutually_exclusive_group()
+    live_history_sync_choice.add_argument(
+        "--live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=True,
+        default=None,
+        help="owning V2 launch only: save and enable paced background history sync during the session (default: on); refused when attaching",
+    )
+    live_history_sync_choice.add_argument(
+        "--no-live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=False,
+        help="owning V2 launch only: save and disable paced background history sync during the session; refused when attaching",
+    )
+    live_history_sync_sidebar_choice = result.add_mutually_exclusive_group()
+    live_history_sync_sidebar_choice.add_argument(
+        "--live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=True,
+        default=None,
+        help="owning V2 launch only: save and show live history sync status in the right sidebar when live sync is enabled (default: on); refused when attaching",
+    )
+    live_history_sync_sidebar_choice.add_argument(
+        "--no-live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=False,
+        help="owning V2 launch only: save and hide live history sync status in the right sidebar (requires live history sync); refused when attaching",
     )
     add_launch_arguments(result)
     return result

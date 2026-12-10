@@ -980,6 +980,65 @@ class WorkspaceExecutorTest(WorkspaceFixture, unittest.TestCase):
         self.remove.assert_called_once()
         self.absent.assert_not_called()
 
+    def test_slot_volume_is_planned_and_executed_without_orphan_refusal(self):
+        slot_name = "oc-box-slots-" + self.ident
+        dev, _, mount_id = self.scope.volume_root.identity
+        slot_mp = review.StoragePath(
+            f"{self.scope.volume_root.path}/{slot_name}/_data", (dev, 99999, mount_id)
+        )
+        slot_vol = review.VolumeInspection(
+            name=slot_name,
+            workspace_label=self.ident,
+            driver="local",
+            scope="local",
+            anonymous=False,
+            default_options=True,
+            external_storage=False,
+            created_at="2026-04-01T00:00:00Z",
+            mountpoint=slot_mp,
+            mount_count=0,
+        )
+        slotted_container = replace(
+            self.container,
+            mounts=(
+                *self.container.mounts,
+                review.HostMount(
+                    "volume",
+                    slot_mp.path,
+                    "/opt/oc-box/runtime/.oc-box-native-slots",
+                    slot_name,
+                ),
+            ),
+        )
+        self.inventory = replace(
+            self.inventory,
+            containers=(slotted_container, self.last_container),
+            volumes=(self.volume, slot_vol, self.last_volume),
+        )
+        self.reviewed = self.plan(self.inventory)
+        self.assertEqual(self.reviewed.workspaces[0].slot_volume, slot_vol)
+        result = self.execute()
+        self.assertTrue(result.complete)
+        self.assertEqual(
+            [(r.resource.kind, r.resource.name) for r in result.resources],
+            [
+                ("container", self.container.name),
+                ("volume", self.volume.name),
+                ("volume", slot_name),
+                ("container", self.last_container.name),
+                ("volume", self.last_volume.name),
+            ],
+        )
+
+        # Foreign unregistered slot volume still fails with orphaned-or-unexpected-resource.
+        foreign_slot = replace(
+            slot_vol, name="oc-box-slots-" + "f" * 32, workspace_label="f" * 32
+        )
+        self.refused(
+            "orphaned-or-unexpected-resource",
+            replace(self.inventory, volumes=(*self.inventory.volumes, foreign_slot)),
+        )
+
 
 class PodmanWorkspaceCommandsTest(WorkspaceFixture, unittest.TestCase):
     def test_only_scoped_nonforce_commands_and_exact_absence_codes(self):
