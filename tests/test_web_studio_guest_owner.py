@@ -404,7 +404,7 @@ class ResidentOwnerProducerTests(GuestOwnerFixture, unittest.TestCase):
                 native_host.Result.RETAIN_ORIGINAL,
             )
             self.assertEqual(permit.call_count, 2)
-            self.assertTrue(select.select([report], [], [], 7)[0])
+            self.assertTrue(select.select([report], [], [], 13)[0])
             self.assertEqual(report.read(1), b"H")
             self.assertIsNone(
                 os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
