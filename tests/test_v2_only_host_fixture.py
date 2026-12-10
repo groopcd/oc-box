@@ -731,6 +731,7 @@ class V2OnlyHostFixtureTests(unittest.TestCase):
             (root / "nested").mkdir()
             payload = root / "nested/payload"
             payload.write_text("first")
+            payload.chmod(0o644)
             link = root / "link"
             link.symlink_to("nested/payload")
 

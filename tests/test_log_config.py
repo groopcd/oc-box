@@ -730,6 +730,7 @@ class LogConfigTests(unittest.TestCase):
         settings = load_host_settings()
         target = self.base / "private"
         target.mkdir(mode=0o755)
+        target.chmod(0o755)
         alias = self.base / "alias"
         alias.symlink_to(target, target_is_directory=True)
         for invalid in (target, alias, alias / "new"):

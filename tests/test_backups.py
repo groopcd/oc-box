@@ -1416,6 +1416,7 @@ class WorkspaceBackupTests(unittest.TestCase):
     def test_rollback_removes_restrictive_staging_without_following_symlinks(self):
         outside = self.root / "unrelated"
         outside.mkdir(mode=0o755)
+        outside.chmod(0o755)
         (outside / "keep").write_text("keep")
         stage = self.root / "restrictive-staging"
         (stage / "locked/nested").mkdir(parents=True)

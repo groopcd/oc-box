@@ -286,6 +286,7 @@ class V2HostFixtureTests(unittest.TestCase):
                     pass
             (root / "temporary").unlink()
             (root / "temporary").mkdir(mode=0o755)
+            (root / "temporary").chmod(0o755)
             with self.assertRaisesRegex(ValueError, "private"):
                 with fixture.temporary_location(root):
                     pass

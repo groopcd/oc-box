@@ -536,6 +536,7 @@ class VaultPresenceTests(SyntheticFixture):
 
     def test_unsafe_parent_symlink_permissions_and_inspection_failure_fail_closed(self):
         self.path.parent.mkdir(parents=True, mode=0o755)
+        self.path.parent.chmod(0o755)
         with self.assertRaisesRegex(vault.VaultError, "0700"):
             vault.is_present(path=self.path)
         self.path.parent.chmod(0o700)
