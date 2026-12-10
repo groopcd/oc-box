@@ -1329,6 +1329,8 @@ class WorkspacePreferenceCliTests(_WorkspaceFixture):
                 "--host-drop on|off",
                 "--host-clipboard on|off",
                 "--host-clipboard-symlinks on|off",
+                "--live-history-sync on|off",
+                "--live-history-sync-sidebar on|off",
                 "--table",
                 "--json",
             ):
@@ -1410,6 +1412,129 @@ class WorkspacePreferenceCliTests(_WorkspaceFixture):
                     preferences.PreferenceError, preferences.INVALID_DATA
                 ):
                     preferences.read(self.path, WORKSPACE)
+
+    def test_live_history_sync_defaults_on_validates_type_and_saves_without_tty(self):
+        box = self.box()
+        original = self.path.read_bytes()
+        self.assertIs(preferences.DEFAULT_LIVE_HISTORY_SYNC, True)
+        self.assertIs(preferences.DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR, True)
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("sys.stdin.isatty", side_effect=AssertionError("TTY queried")),
+        ):
+            plain_default = self.invoke(box)
+            self.assertIn(
+                "Live history sync preference: enabled (default).", plain_default
+            )
+            self.assertIn(
+                "Live history sync sidebar preference: enabled (default).",
+                plain_default,
+            )
+            table_default = self.invoke(box, "--table")
+            self.assertRegex(
+                table_default, r"Live history sync[^\n]*enabled[^\n]*default"
+            )
+            self.assertRegex(
+                table_default, r"Live history sync sidebar[^\n]*enabled[^\n]*default"
+            )
+            self.assertFalse(self.file.exists())
+            self.assertFalse(self.lock.exists())
+
+            saved_off_text = self.invoke(box, "--live-history-sync", "off")
+            self.assertIn(
+                "Saved live history sync preference: disabled.", saved_off_text
+            )
+            self.assertIn("final Quit sync remains enabled", saved_off_text)
+            self.assertIs(
+                preferences.read(self.path, WORKSPACE)["live_history_sync"], False
+            )
+            self.assertEqual(self.path.read_bytes(), original)
+
+            sidebar_off_text = self.invoke(box, "--live-history-sync-sidebar", "off")
+            self.assertIn(
+                "Saved live history sync sidebar preference: disabled.",
+                sidebar_off_text,
+            )
+            self.assertIs(
+                preferences.read(self.path, WORKSPACE)["live_history_sync_sidebar"],
+                False,
+            )
+
+            plain_saved = self.invoke(box)
+            self.assertIn(
+                "Live history sync preference: disabled (saved).", plain_saved
+            )
+            self.assertIn(
+                "Live history sync sidebar preference: disabled (saved).", plain_saved
+            )
+            table_saved = self.invoke(box, "--table")
+            self.assertRegex(table_saved, r"Live history sync[^\n]*disabled[^\n]*saved")
+            self.assertRegex(
+                table_saved, r"Live history sync sidebar[^\n]*disabled[^\n]*saved"
+            )
+            json_read = json.loads(self.invoke(box, "--json"))
+            self.assertIs(json_read["live_history_sync"], False)
+            self.assertIs(json_read["live_history_sync_sidebar"], False)
+            self.assertEqual(json_read["source"], "saved")
+
+            json_on = json.loads(
+                self.invoke(box, "--live-history-sync", "on", "--json")
+            )
+            self.assertIs(json_on["live_history_sync"], True)
+            self.assertIs(json_on["live_history_sync_sidebar"], False)
+            self.assertTrue(json_on["applies_to_future_clients"])
+            self.assertTrue(json_on["current_clients_unchanged"])
+            saved = preferences.read(self.path, WORKSPACE)
+            self.assertIs(saved["live_history_sync"], True)
+            self.assertIs(saved["live_history_sync_sidebar"], False)
+
+            json_sidebar_on = json.loads(
+                self.invoke(box, "--live-history-sync-sidebar", "on", "--json")
+            )
+            self.assertIs(json_sidebar_on["live_history_sync_sidebar"], True)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual([call[0] for call in box.calls], ["find_workspace"] * 9)
+
+        for field, invalid_message in (
+            ("live_history_sync", preferences.INVALID_LIVE_HISTORY_SYNC),
+            (
+                "live_history_sync_sidebar",
+                preferences.INVALID_LIVE_HISTORY_SYNC_SIDEBAR,
+            ),
+        ):
+            for invalid in (None, 0, 1, "on", "off", [], {}):
+                with self.subTest(field=field, stored_invalid=invalid):
+                    self.seed(
+                        {
+                            "version": 1,
+                            "workspace": WORKSPACE,
+                            "host_drop": True,
+                            field: invalid,
+                        }
+                    )
+                    before = self.file.read_bytes()
+                    self.refuse(preferences.read, self.path, WORKSPACE)
+                    self.refuse(
+                        lambda f=field: preferences.set_preferences(
+                            self.path,
+                            WORKSPACE,
+                            **{f: False},
+                        )
+                    )
+                    self.assertEqual(self.file.read_bytes(), before)
+            self.file.unlink()
+            self.lock.unlink(missing_ok=True)
+            for invalid in (0, 1, "on", "off", [], {}):
+                with self.subTest(field=field, setter_invalid=invalid):
+                    with self.assertRaisesRegex(
+                        preferences.PreferenceError,
+                        invalid_message,
+                    ):
+                        preferences.set_preferences(
+                            self.path, WORKSPACE, **{field: invalid}
+                        )
+                    self.assertFalse(self.file.exists())
+                    self.assertFalse(self.lock.exists())
 
     def test_json_projects_only_boolean_status_and_fixed_source_not_unknown_fields(
         self,

@@ -138,6 +138,8 @@ RUNTIME_FILES = (
     "resource_sampler.py",
     "resource_limit_apply.py",
     "resource_pressure_tui.js",
+    "history_sync_tui.tsx",
+    "history_sync_status.mjs",
     "file_preview.py",
     "file_preview_io.py",
     "file_preview_tui.tsx",

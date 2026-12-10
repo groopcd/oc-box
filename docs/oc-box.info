@@ -60,7 +60,7 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
      oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
      oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
      oc-box attach --broker --session ID [--project PATH | --workspace ID]
-     oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--startup-logo ascii|graphics] [--json | --table]
+     oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--startup-logo ascii|graphics] [--json | --table]
      oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
      oc-box list
      oc-box distros
@@ -68,7 +68,7 @@ File: oc-box.info,  Node: Synopsis,  Next: Description,  Prev: Name,  Up: Top
      oc-box runtime-check VERSION
      oc-box completion bash
      oc-box addon [NAME [on|off]] [--project PATH | --workspace ID]
-     oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+     oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
      oc-box --status [--project PATH | --workspace ID] [--json | --table]
      oc-box status [--project PATH | --workspace ID] [--json | --table]
      oc-box logs [--log-dir PATH] [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [--tail [--details]] [-f | --follow] [--json | --table]
@@ -649,6 +649,8 @@ refreshing native configuration or unlocking credentials:
      oc-box preferences --project ~/devel/demo --host-clipboard off
      oc-box preferences --project ~/devel/demo --host-file-open on
      oc-box preferences --project ~/devel/demo --image-preview on
+     oc-box preferences --project ~/devel/demo --live-history-sync off
+     oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
      oc-box preferences --project ~/devel/demo --startup-logo graphics
      oc-box preferences --project ~/devel/demo --json
      oc-box preferences --project ~/devel/demo --table
@@ -664,6 +666,9 @@ except ‘--startup-logo’:
 file imports | | ‘--host-file-open’ | Follow the verified installation
 policy for Ctrl-click host opening | | ‘--image-preview’ | ‘off’: no
 launcher image-preview override; keep native settings | |
+‘--live-history-sync’ | ‘on’: run paced background history sync during
+owning V2 launches | | ‘--live-history-sync-sidebar’ | ‘on’: show live
+history sync status in the right sidebar when live sync is enabled | |
 ‘--startup-logo ascii\|graphics’ | ‘graphics’: cube PNG where supported;
 otherwise ‘[/]’ |
 
@@ -678,14 +683,22 @@ installation policy.  The preference reports the requested policy, not
 whether the current TUI supports it.  An image-preview preference
 applies only on the next owning native V2 start/reset; additional
 clients inherit their running owner's setting, not a preference changed
-after that owner started.  JSON output includes the effective
-‘host_clipboard’ and ‘host_clipboard_symlinks’ booleans.  It includes
-‘host_file_open’ and ‘image_preview’ and ‘startup_logo’ only when
-explicitly saved; absence means use their default rules.  ‘source’ still
-describes the preference file, not each field.  Use ‘--table’ to see the
-choices and which are saved, default, or inherited.  These are requests
-for future clients, not a live availability check.  The presentation
-does not save a preference by itself.
+after that owner started.  A live history sync preference applies on the
+next owning native V2 ‘start’, ‘reset’, or ‘web’ launch; setting it to
+‘off’ disables paced background syncing while the session is open,
+without disabling authoritative Quit history synchronization.  The
+‘--live-history-sync-sidebar’ preference can be saved independently,
+even while live history sync is off; it stays saved if live history sync
+is toggled off and back on, and activates only when live history sync is
+enabled on an owning native V2 TUI launch.  JSON output includes the
+effective ‘host_clipboard’ and ‘host_clipboard_symlinks’ booleans.  It
+includes ‘host_file_open’, ‘image_preview’, ‘live_history_sync’,
+‘live_history_sync_sidebar’ and ‘startup_logo’ only when explicitly
+saved; absence means use their default rules.  ‘source’ still describes
+the preference file, not each field.  Use ‘--table’ to see the choices
+and which are saved, default, or inherited.  These are requests for
+future clients, not a live availability check.  The presentation does
+not save a preference by itself.
 
 Corrupt, unsafe or mismatched preferences refuse rather than silently
 granting access.  Changes apply to future clients only.  Preferences
@@ -2150,21 +2163,22 @@ inspecting Podman, unlocking credentials, or writing state.  ‘reset
 drop and clipboard switches set future-client preferences.  These
 operations do not start a client or change the container.  | | **Open a
 client using the existing container** | ‘--new’, ‘--resume’, ‘--model’,
-‘--no-vault’, and host file-open and image-preview switches use the
-corresponding ‘start’ semantics.  Start-only changes may require the
-existing owner and its clients to exit.  A client-scoped switch is never
-applied to a running client.  | | **Apply fixed limits in place** |
-‘--cpus’, ‘--memory’, ‘--swap’, and ‘--pids-limit’ apply supported
-settings to the verified **stopped** container and save them for future
-recreation.  No automatic start, rebuild, or vault unlock.  If the
-engine cannot prove the stopped settings, the command refuses.  After an
-interrupted update, the same options verify the exact stopped container
-and complete a pending registry write only if all limits match the
-intended result.  They do not dispatch the update again.  | | **Recreate
-and launch** | Plain ‘reset’ (including selector-only reset) keeps its
-rebuild behavior.  Changed distro, device, and additional Podman create
-options require ‘--recreate’.  Use that flag when you deliberately want
-to rebuild while changing other settings.  |
+‘--no-vault’, live history sync switches, and host file-open and
+image-preview switches use the corresponding ‘start’ semantics.
+Start-only changes may require the existing owner and its clients to
+exit.  A client-scoped switch is never applied to a running client.  | |
+**Apply fixed limits in place** | ‘--cpus’, ‘--memory’, ‘--swap’, and
+‘--pids-limit’ apply supported settings to the verified **stopped**
+container and save them for future recreation.  No automatic start,
+rebuild, or vault unlock.  If the engine cannot prove the stopped
+settings, the command refuses.  After an interrupted update, the same
+options verify the exact stopped container and complete a pending
+registry write only if all limits match the intended result.  They do
+not dispatch the update again.  | | **Recreate and launch** | Plain
+‘reset’ (including selector-only reset) keeps its rebuild behavior.
+Changed distro, device, and additional Podman create options require
+‘--recreate’.  Use that flag when you deliberately want to rebuild while
+changing other settings.  |
 
 Save automatic ceilings separately from other reset changes.  Apply
 fixed limits separately from client or preference switches unless
@@ -4476,7 +4490,93 @@ processes.
      oc-box reset --project ~/devel/demo --no-vault
      oc-box web --project ~/devel/demo --no-vault --no-open
 
-5.66 -env-secret NAME
+5.66 -live-history-sync
+=======================
+
+V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
+‘web’ launch, or with ‘on|off’ under ‘preferences’.  Enables paced
+background history synchronization during the active session and saves
+‘live_history_sync: true’ in the workspace's host-only
+‘ui-preferences.json’ for future owning V2 launches.  Background syncing
+is **on by default** when no choice is saved.
+
+Mutually exclusive with ‘--no-live-history-sync’.  Attached TUI and web
+clients reject both flags; a running owner is never live-toggled.  V1
+workspaces ignore any saved preference and refuse explicit
+‘--live-history-sync’ or ‘--no-live-history-sync’ flags.  Non-owning and
+informational commands (‘stop’, ‘sync’, ‘terminal’, ‘tui’, ‘status’,
+‘list’, etc.)  reject both flags.  Like other host-only
+‘ui-preferences.json’ settings, this preference never modifies
+‘workspace.json’ and is not transported as archive authority on
+backup/restore.
+
+     oc-box preferences --project ~/devel/demo --live-history-sync on
+     oc-box start --project ~/devel/demo --live-history-sync
+     oc-box web --project ~/devel/demo --live-history-sync --no-open
+
+5.67 -no-live-history-sync
+==========================
+
+V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
+‘web’ launch.  Disables the paced background history sync thread while
+the session is active and saves ‘live_history_sync: false’ in the
+workspace's host-only ‘ui-preferences.json’ for future owning V2
+launches.  Mutually exclusive with ‘--live-history-sync’.
+
+This disables **only** background on-the-fly syncing during the active
+session.  Authoritative Quit history synchronization (waiting for
+activity to settle and running the fast serial Quit export/archive pass
+on exit) remains enabled either way.  To save the choice without
+launching a workspace, use ‘oc-box preferences --live-history-sync off’.
+
+     oc-box preferences --project ~/devel/demo --live-history-sync off
+     oc-box start --project ~/devel/demo --no-live-history-sync
+     oc-box reset --project ~/devel/demo --no-live-history-sync
+     oc-box web --project ~/devel/demo --no-live-history-sync --no-open
+
+5.68 -live-history-sync-sidebar
+===============================
+
+V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
+‘web’ launch, or with ‘on|off’ under ‘preferences’.  Enables the
+right-sidebar live history sync status indicator on owning native V2 TUI
+launches when live history sync is enabled, and saves
+‘live_history_sync_sidebar: true’ in host-only ‘ui-preferences.json’ for
+future owning V2 launches.  Enabled **by default** when live history
+sync is enabled.
+
+Mutually exclusive with ‘--no-live-history-sync-sidebar’.  On ‘start’,
+‘reset’, and ‘web’, requires effective live history sync to be enabled
+(via ‘--live-history-sync’ or a saved/default enabled preference);
+combining with ‘--no-live-history-sync’ or a saved disabled
+‘live_history_sync’ preference is refused without modifying preferences.
+In ‘oc-box preferences’, ‘--live-history-sync-sidebar on|off’ can be
+saved independently even while live history sync is off, and the saved
+choice is preserved if live history sync is later disabled and
+re-enabled.  Attached TUI and web clients, V1 workspaces, and non-owning
+or informational commands reject both startup flags.
+
+     oc-box preferences --project ~/devel/demo --live-history-sync-sidebar on
+     oc-box start --project ~/devel/demo --live-history-sync-sidebar
+
+5.69 -no-live-history-sync-sidebar
+==================================
+
+V2-only, for an **owning** ‘start’ (the default command), ‘reset’, or
+‘web’ launch.  Keeps paced background history sync running while hiding
+the right-sidebar live history sync status indicator, and saves
+‘live_history_sync_sidebar: false’ in host-only ‘ui-preferences.json’
+for future owning V2 launches.  Mutually exclusive with
+‘--live-history-sync-sidebar’, and requires effective live history sync
+to be enabled on startup launches.  To save the preference without
+launching a workspace (even while live history sync is off), use ‘oc-box
+preferences --live-history-sync-sidebar off’.
+
+     oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
+     oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
+     oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
+
+5.70 -env-secret NAME
 =====================
 
 With ‘credentials’, append an uppercase environment credential name to
@@ -4489,7 +4589,7 @@ per-name selections are refused in vault mode; choose an explicit
 env/selected mode to use them.  Example: ‘oc-box credentials
 --credential-mode selected --env-secret PERSONAL_GITHUB_TOKEN’.
 
-5.67 -vault-secret NAME
+5.71 -vault-secret NAME
 =======================
 
 With ‘credentials’, select an existing encrypted vault entry name to
@@ -4501,7 +4601,7 @@ selected with -env-secret.  Example: ‘oc-box credentials
 --credential-mode selected --vault-secret BRAVE_API_KEY’.  Vault mode
 instead uses every current entry and refuses nonempty per-name lists.
 
-5.68 -clear-credentials
+5.72 -clear-credentials
 =======================
 
 With ‘credentials’, clear both saved env-name and vault-name lists
@@ -4513,7 +4613,7 @@ workflow without deleting encrypted vault entries.  Use
 ‘--credential-mode vault --clear-credentials’ to replace selections with
 dynamic global V2 use.  Clearing alone does not change the mode.
 
-5.69 -output FILE
+5.73 -output FILE
 =================
 
 Backup-only.  Required new encrypted backup output pathname.  Its parent
@@ -4523,7 +4623,7 @@ destination created during capture.  Example: ‘oc-box backup --project
 ~/devel/demo --output /backup/demo.ocbox’.  The archive suffix is
 conventional; the versioned format is checked on restore.
 
-5.70 -portable
+5.74 -portable
 ==============
 
 Backup-only.  Omit the container OS image while retaining project,
@@ -4534,7 +4634,7 @@ packages and native-cache compatibility are the user's responsibility.
 Example: ‘oc-box backup --project ~/devel/demo --portable --output
 /backup/demo.ocbox’.
 
-5.71 -recipient AGE_KEY
+5.75 -recipient AGE_KEY
 =======================
 
 Backup-only, repeatable (up to 16).  Encrypt the backup key envelope to
@@ -4545,7 +4645,7 @@ recipients are not secret; private identities must be stored
 independently of the archive and project.  Example: ‘oc-box backup
 --recipient age1PUBLIC_KEY --output /backup/demo.ocbox’.
 
-5.72 -host
+5.76 -host
 ==========
 
 For ‘backup’, include the [host migration
@@ -4556,14 +4656,14 @@ vault; omit ‘--project’ for a host-only restore from either type of
 host-containing archive.  A host-only archive cannot be used with
 ‘--project’.
 
-5.73 -opencode-auth-export FILE
+5.77 -opencode-auth-export FILE
 ===============================
 
 For ‘backup --host’, include a native V2 credential export from a
 private file, or use ‘-’ for a binary stdin stream.  The export is
 encrypted separately and is never printed by ‘oc-box backup-info’.
 
-5.74 -include-opencode
+5.78 -include-opencode
 ======================
 
 For ‘restore --host’, additionally install the native OpenCode profile
@@ -4571,7 +4671,7 @@ and saved credentials when present.  Requires separate typed
 confirmation and fresh destination paths.  It does not activate or start
 OpenCode.
 
-5.75 -identity FILE
+5.79 -identity FILE
 ===================
 
 Restore/backup-info only, repeatable.  Read a native age X25519 private
@@ -4582,7 +4682,7 @@ backups instead use age's terminal prompt.  No identity text or
 passphrase is accepted through argv/environment.  Example: ‘oc-box
 backup-info /backup/demo.ocbox --identity ~/.config/backup-age-key.txt’.
 
-5.76 -persisted
+5.80 -persisted
 ===============
 
 With ‘sync’ only, attempt a guarded snapshot from an existing, verified
@@ -4592,7 +4692,7 @@ are not admitted.  This option does not fall back to ordinary ‘sync’ if
 the snapshot is refused.  It cannot declare earlier unfinished work
 complete.
 
-5.77 -repair-interrupted
+5.81 -repair-interrupted
 ========================
 
 With ‘sync’ only, review one interrupted subagent through an
@@ -4602,7 +4702,7 @@ Requires an interactive host terminal.  Only ‘--project PATH’ or
 ‘--persisted’ or other sync options.  See [Guided repair of an
 interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
-5.78 -plan
+5.82 -plan
 ==========
 
 With ‘reset’ only, preview the action for the registered workspace and
@@ -4610,7 +4710,7 @@ the requested options, including ‘--recreate’ if supplied.  The preview
 validates the registration and options without inspecting Podman,
 unlocking credentials, or writing state.
 
-5.79 -recreate
+5.83 -recreate
 ==============
 
 With ‘reset’ only, explicitly rebuild the container OS and launch
@@ -4619,7 +4719,7 @@ additional Podman create options, or to apply fixed limits as part of a
 rebuild.  The project, private home, and session history are retained;
 OS-layer changes are discarded.
 
-5.80 -cpus NUMBER
+5.84 -cpus NUMBER
 =================
 
 Set the CPU quota in core units; fractions such as ‘2.5’ are accepted by
@@ -4631,7 +4731,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --cpus 8
 
-5.81 -memory SIZE
+5.85 -memory SIZE
 =================
 
 Set the memory limit using Podman size syntax, such as ‘512m’, ‘8g’, or
@@ -4645,7 +4745,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --memory 16g
 
-5.82 -pids-limit NUMBER
+5.86 -pids-limit NUMBER
 =======================
 
 Set the container's task limit (threads included); default ‘2048’.
@@ -4655,7 +4755,7 @@ new value when recreating a missing container for a registered
 workspace.  Example: ‘oc-box reset --project ~/devel/demo --pids-limit
 4096’.
 
-5.83 -swap SIZE
+5.87 -swap SIZE
 ===============
 
 Reset-only.  Set the swap allowance independently of RAM. Use a
@@ -4664,7 +4764,7 @@ workspace needs a finite RAM limit, and the host must already support
 swap accounting.  Use ‘--auto-swap-max SIZE|off’ to control automatic
 increases separately.
 
-5.84 -auto-pids-max N|off
+5.88 -auto-pids-max N|off
 =========================
 
 With ‘reset’ only, save a host-side ceiling for automatic task
@@ -4673,21 +4773,21 @@ threads), or ‘off’ to disable automatic task increases.  Automatic
 ceilings can be saved together, separately from other reset changes,
 without starting a client or changing the container.
 
-5.85 -auto-cpus-max N|off
+5.89 -auto-cpus-max N|off
 =========================
 
 With ‘reset’ only, save a host-side ceiling for automatic CPU quota
 increases.  Use a positive number of cores up to 1024, with up to three
 decimal places, or ‘off’ to disable automatic CPU increases.
 
-5.86 -auto-memory-max SIZE|off
+5.90 -auto-memory-max SIZE|off
 ==============================
 
 With ‘reset’ only, save a host-side ceiling for automatic RAM increases.
 Use a positive binary size such as ‘16g’ that resolves to whole bytes,
 up to 1 PiB, or ‘off’ to disable automatic RAM increases.
 
-5.87 -auto-swap-max SIZE|off
+5.91 -auto-swap-max SIZE|off
 ============================
 
 With ‘reset’ only, save a host-side ceiling for automatic swap increases
@@ -4695,7 +4795,7 @@ independently of RAM. Use a positive binary size such as ‘4g’ that
 resolves to whole bytes, up to 1 PiB, or ‘off’ to disable automatic swap
 increases.
 
-5.88 -device MAPPING
+5.92 -device MAPPING
 ====================
 
 Add a persistent Podman mapping, repeatable.  Supports
@@ -4709,7 +4809,7 @@ does not install an NPU/GPU SDK.
      oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
      oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 
-5.89 -podman-arg=-OPTION[=VALUE]
+5.93 -podman-arg=-OPTION[=VALUE]
 ================================
 
 Append one literal long-option token to the Podman create command before
@@ -4736,7 +4836,7 @@ options extend the default boundary as requested by the host operator.
 Podman and the host's rootless permissions determine which settings are
 available.
 
-5.90 -clear-devices
+5.94 -clear-devices
 ===================
 
 Clear all saved ‘--device’ mappings before adding any new ones on this
@@ -4747,7 +4847,7 @@ does not remove a device passed as a raw Podman option; use
      oc-box reset --project ~/devel/demo --recreate --clear-devices
      oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 
-5.91 -clear-podman-args
+5.95 -clear-podman-args
 =======================
 
 Clear saved additional Podman options before appending replacements.
@@ -4757,7 +4857,7 @@ dedicated device list unchanged.
      oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
        --podman-arg=--shm-size=2g
 
-5.92 -delete-sessions
+5.96 -delete-sessions
 =====================
 
 Purge-only.  Delete recorded host archive session copies as well as
@@ -4766,7 +4866,7 @@ never deletes an original host source conversation merely because that
 conversation was imported into this workspace.  Example: ‘oc-box purge
 --workspace WORKSPACE_ID --delete-sessions’.
 
-5.93 -all
+5.97 -all
 =========
 
 Purge-only.  Remove environment resources, recorded host session
@@ -4774,14 +4874,14 @@ archives, metadata, and the entire original project directory, including
 untracked files.  The directory identity and marker must still match.
 Example: ‘oc-box purge --project ~/devel/disposable --all’.
 
-5.94 -y, -yes
+5.98 -y, -yes
 =============
 
 Skip purge's ID-prefix confirmation.  Purge-only; it does not answer
 OpenCode questions or bypass permissions on other commands.  Example:
 ‘oc-box purge --workspace WORKSPACE_ID --all --yes’.
 
-5.95 -discard-guarded
+5.99 -discard-guarded
 =====================
 
 Purge-only.  With ‘--workspace WORKSPACE_ID’ and no other options,
@@ -4792,8 +4892,8 @@ may contain unsynced conversations; the project, host archives,
 registration and original fence are preserved.  See [purge](#purge) for
 the supported host profile and refusal conditions.
 
-5.96 -cleanup
-=============
+5.100 -cleanup
+==============
 
 Purge-only.  Review all registered workspaces with missing project
 directories and clean up the verified stopped Podman remnants after
@@ -6167,22 +6267,22 @@ Tag Table:
 Node: Top210
 Node: Name769
 Node: Synopsis930
-Node: Description5765
-Node: Commands11745
-Node: Options190516
-Node: Lifecycle and persistence263599
-Node: Distribution images266018
-Node: Sessions and recovery271095
-Node: Devices and host permissions277781
-Node: Resource reports280138
-Node: Configuration and environment282249
-Node: Files293630
-Node: Exit status304540
-Node: Examples305948
-Node: Troubleshooting308116
-Node: Installation and manuals320783
-Node: Authors and license330973
-Node: See also331580
+Node: Description5941
+Node: Commands11921
+Node: Options191682
+Node: Lifecycle and persistence269334
+Node: Distribution images271753
+Node: Sessions and recovery276830
+Node: Devices and host permissions283516
+Node: Resource reports285873
+Node: Configuration and environment287984
+Node: Files299365
+Node: Exit status310275
+Node: Examples311683
+Node: Troubleshooting313851
+Node: Installation and manuals326518
+Node: Authors and license336708
+Node: See also337315
 
 End Tag Table
 

@@ -237,6 +237,53 @@ class HistorySource:
             self.box.maintenance_host_env(),
         )
 
+    def worker_command(self, data, script):
+        """One pass-local credential-free worker bound to this verified quiet lease."""
+        if __package__:
+            from .history_reader import PATH
+        else:
+            from history_reader import PATH
+        if (
+            not self.exact
+            or self.stopped_source is not True
+            or self._lifecycle_lock is None
+            or LIFECYCLE_LOCK.get() is not self._lifecycle_lock
+            or self.connection is None
+            or self.connection is not live_connection()
+            or not isinstance(script, str)
+            or not script
+            or not isinstance(data, dict)
+            or any(
+                data.get(key) != self.data.get(key)
+                for key in ("id", "container", "home", "opencode_version")
+            )
+            or self.box.container_project(data) != self.box.container_project(self.data)
+        ):
+            raise self.fail("source")
+        if self.child is None or self._poll() is not None:
+            raise self.fail("lease-ended")
+        return self.box.ContainerCommand(
+            [
+                "podman",
+                "exec",
+                "-i",
+                "--workdir",
+                "/",
+                self.data["container"],
+                "/usr/bin/env",
+                "-i",
+                "PATH=" + PATH,
+                "LANG=C.UTF-8",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                script,
+            ],
+            self.box.maintenance_host_env(),
+        )
+
     def _write(self, payload, deadline):
         descriptor = self.child.stdin.fileno()
         os.set_blocking(descriptor, False)
@@ -792,6 +839,7 @@ def client_command(
     file_preview=False,
     activity_timeline=False,
     inline_timestamps=False,
+    live_history_sync_sidebar=False,
     engine_env=None,
 ):
     """No host pass_env, auth refresh, profiles, or vault unlock on attach.
@@ -904,6 +952,8 @@ def client_command(
                 "oc-box: Inline timestamps requested (matched transcript rows only).",
                 flush=True,
             )
+        if live_history_sync_sidebar:
+            names["OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR"] = "1"
         if file_preview:
             if __package__:
                 from . import file_preview as preview, file_preview_host
@@ -2720,6 +2770,38 @@ def web_parser():
         "--no-vault",
         action="store_true",
         help="owning V2 launch only: skip vault use once; refused when attaching",
+    )
+    live_history_sync_choice = result.add_mutually_exclusive_group()
+    live_history_sync_choice.add_argument(
+        "--live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=True,
+        default=None,
+        help="owning V2 launch only: save and enable paced background history sync during the session (default: on); refused when attaching",
+    )
+    live_history_sync_choice.add_argument(
+        "--no-live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=False,
+        help="owning V2 launch only: save and disable paced background history sync during the session; refused when attaching",
+    )
+    live_history_sync_sidebar_choice = result.add_mutually_exclusive_group()
+    live_history_sync_sidebar_choice.add_argument(
+        "--live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=True,
+        default=None,
+        help="owning V2 launch only: save and show live history sync status in the right sidebar when live sync is enabled (default: on); refused when attaching",
+    )
+    live_history_sync_sidebar_choice.add_argument(
+        "--no-live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=False,
+        help="owning V2 launch only: save and hide live history sync status in the right sidebar (requires live history sync); refused when attaching",
     )
     add_launch_arguments(result)
     return result

@@ -19,7 +19,7 @@ oc\-box terminal [\-\-project PATH | \-\-workspace ID] [\-\-maintenance] [LIFECY
 oc\-box share PATH [\-\-project PATH | \-\-workspace ID] [\-\-acknowledge\-risk]
 oc\-box attach PATH \-\-session ID [\-\-project PATH | \-\-workspace ID] [\-\-text TEXT] [\-\-send] [\-\-acknowledge\-risk]
 oc\-box attach \-\-broker \-\-session ID [\-\-project PATH | \-\-workspace ID]
-oc\-box preferences [\-\-project PATH | \-\-workspace ID] [\-\-host\-drop on|off] [\-\-host\-clipboard on|off] [\-\-host\-clipboard\-symlinks on|off] [\-\-host\-file\-open on|off] [\-\-image\-preview on|off] [\-\-startup\-logo ascii|graphics] [\-\-json | \-\-table]
+oc\-box preferences [\-\-project PATH | \-\-workspace ID] [\-\-host\-drop on|off] [\-\-host\-clipboard on|off] [\-\-host\-clipboard\-symlinks on|off] [\-\-host\-file\-open on|off] [\-\-image\-preview on|off] [\-\-live\-history\-sync on|off] [\-\-live\-history\-sync\-sidebar on|off] [\-\-startup\-logo ascii|graphics] [\-\-json | \-\-table]
 oc\-box purge [\-\-project PATH | \-\-workspace ID] [\-\-delete\-sessions | \-\-all] [\-y]
 oc\-box list
 oc\-box distros
@@ -27,7 +27,7 @@ oc\-box doctor [\-\-json | \-\-table] [\-\-feature FEATURE]...
 oc\-box runtime\-check VERSION
 oc\-box completion bash
 oc\-box addon [NAME [on|off]] [\-\-project PATH | \-\-workspace ID]
-oc\-box web [\-\-project PATH | \-\-workspace ID] [\-\-session ID] [\-\-port N] [\-\-no\-open] [\-\-no\-vault] [\-\-attachments] [\-\-workspace\-layout] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
+oc\-box web [\-\-project PATH | \-\-workspace ID] [\-\-session ID] [\-\-port N] [\-\-no\-open] [\-\-no\-vault] [\-\-live\-history\-sync | \-\-no\-live\-history\-sync] [\-\-live\-history\-sync\-sidebar | \-\-no\-live\-history\-sync\-sidebar] [\-\-attachments] [\-\-workspace\-layout] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
 oc\-box \-\-status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
 oc\-box status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
 oc\-box logs [\-\-log\-dir PATH] [\-\-project PATH | \-\-workspace ID] [\-\-level LEVEL | \-\-verbose[=LEVEL]] [\-\-limit N] [\-\-tail [\-\-details]] [\-f | \-\-follow] [\-\-json | \-\-table]
@@ -208,6 +208,8 @@ oc\-box preferences \-\-project ~/devel/demo \-\-host\-clipboard\-symlinks off
 oc\-box preferences \-\-project ~/devel/demo \-\-host\-clipboard off
 oc\-box preferences \-\-project ~/devel/demo \-\-host\-file\-open on
 oc\-box preferences \-\-project ~/devel/demo \-\-image\-preview on
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync off
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync\-sidebar off
 oc\-box preferences \-\-project ~/devel/demo \-\-startup\-logo graphics
 oc\-box preferences \-\-project ~/devel/demo \-\-json
 oc\-box preferences \-\-project ~/devel/demo \-\-table
@@ -216,9 +218,9 @@ oc\-box preferences \-\-project ~/devel/demo \-\-table
 .PP
 \fB\-\-project\fR and \fB\-\-workspace\fR are mutually exclusive. With no change option this is read\-only. The independent settings accept \fBon\fR/\fBoff\fR except \fB\-\-startup\-logo\fR:
 .PP
-| Setting | Default when no choice is saved | | \-\-\- | \-\-\- | | \fB\-\-host\-drop\fR | \fBon\fR: pathname/file\-drop imports on supported clients | | \fB\-\-host\-clipboard\fR | \fBoff\fR: no clipboard shortcut | | \fB\-\-host\-clipboard\-symlinks\fR | \fBon\fR: follow ordinary links for clipboard file imports | | \fB\-\-host\-file\-open\fR | Follow the verified installation policy for Ctrl\-click host opening | | \fB\-\-image\-preview\fR | \fBoff\fR: no launcher image\-preview override; keep native settings | | \fB\-\-startup\-logo ascii\e|graphics\fR | \fBgraphics\fR: cube PNG where supported; otherwise \fB[/\:]\fR |
+| Setting | Default when no choice is saved | | \-\-\- | \-\-\- | | \fB\-\-host\-drop\fR | \fBon\fR: pathname/file\-drop imports on supported clients | | \fB\-\-host\-clipboard\fR | \fBoff\fR: no clipboard shortcut | | \fB\-\-host\-clipboard\-symlinks\fR | \fBon\fR: follow ordinary links for clipboard file imports | | \fB\-\-host\-file\-open\fR | Follow the verified installation policy for Ctrl\-click host opening | | \fB\-\-image\-preview\fR | \fBoff\fR: no launcher image\-preview override; keep native settings | | \fB\-\-live\-history\-sync\fR | \fBon\fR: run paced background history sync during owning V2 launches | | \fB\-\-live\-history\-sync\-sidebar\fR | \fBon\fR: show live history sync status in the right sidebar when live sync is enabled | | \fB\-\-startup\-logo ascii\e|graphics\fR | \fBgraphics\fR: cube PNG where supported; otherwise \fB[/\:]\fR |
 .PP
-The symlink preference can be saved independently, even while clipboard importing is off; it takes effect on a later enabled client. The strict symlink choice remains saved when clipboard importing is later disabled, so re\-enabling does not silently restore link following. This command also works without a TTY. It does not discover desktop helpers or read the clipboard, even when saving an enable choice. Host opening resolves the current launch flag first, then the saved workspace choice, then the installation policy. The preference reports the requested policy, not whether the current TUI supports it. An image\-preview preference applies only on the next owning native V2 start/reset; additional clients inherit their running owner's setting, not a preference changed after that owner started. JSON output includes the effective \fBhost_clipboard\fR and \fBhost_clipboard_symlinks\fR booleans. It includes \fBhost_file_open\fR and \fBimage_preview\fR and \fBstartup_logo\fR only when explicitly saved; absence means use their default rules. \fBsource\fR still describes the preference file, not each field. Use \fB\-\-table\fR to see the choices and which are saved, default, or inherited. These are requests for future clients, not a live availability check. The presentation does not save a preference by itself.
+The symlink preference can be saved independently, even while clipboard importing is off; it takes effect on a later enabled client. The strict symlink choice remains saved when clipboard importing is later disabled, so re\-enabling does not silently restore link following. This command also works without a TTY. It does not discover desktop helpers or read the clipboard, even when saving an enable choice. Host opening resolves the current launch flag first, then the saved workspace choice, then the installation policy. The preference reports the requested policy, not whether the current TUI supports it. An image\-preview preference applies only on the next owning native V2 start/reset; additional clients inherit their running owner's setting, not a preference changed after that owner started. A live history sync preference applies on the next owning native V2 \fBstart\fR, \fBreset\fR, or \fBweb\fR launch; setting it to \fBoff\fR disables paced background syncing while the session is open, without disabling authoritative Quit history synchronization. The \fB\-\-live\-history\-sync\-sidebar\fR preference can be saved independently, even while live history sync is off; it stays saved if live history sync is toggled off and back on, and activates only when live history sync is enabled on an owning native V2 TUI launch. JSON output includes the effective \fBhost_clipboard\fR and \fBhost_clipboard_symlinks\fR booleans. It includes \fBhost_file_open\fR, \fBimage_preview\fR, \fBlive_history_sync\fR, \fBlive_history_sync_sidebar\fR and \fBstartup_logo\fR only when explicitly saved; absence means use their default rules. \fBsource\fR still describes the preference file, not each field. Use \fB\-\-table\fR to see the choices and which are saved, default, or inherited. These are requests for future clients, not a live availability check. The presentation does not save a preference by itself.
 .PP
 Corrupt, unsafe or mismatched preferences refuse rather than silently granting access. Changes apply to future clients only. Preferences survive ordinary stop/start and reset in a private host \fBui\-preferences.json\fR beside workspace metadata, with an independent lock so an active owning launcher need not exit. Only policy booleans and the startup logo choice are saved, never clipboard contents or a helper path. They are not native CLI settings, credential policy or archived authority: backup/restore into a fresh workspace does not reactivate these host preferences. The new workspace uses the defaults above until explicitly changed.
 .SS stop
@@ -587,7 +589,7 @@ exit
 .PP
 Use \fBreset \-\-plan\fR with the intended options to see which action is needed. The preview validates the registration and options without inspecting Podman, unlocking credentials, or writing state. \fBreset \-\-help\fR groups options by effect and does not resolve a workspace.
 .PP
-| Action | Options and effect | |\-\-\-|\-\-\-| | **Save only** | \fB\-\-auto\-pids\-max\fR, \fB\-\-auto\-cpus\-max\fR, \fB\-\-auto\-memory\-max\fR, and \fB\-\-auto\-swap\-max\fR set host\-only automatic ceilings. Standalone host drop and clipboard switches set future\-client preferences. These operations do not start a client or change the container. | | **Open a client using the existing container** | \fB\-\-new\fR, \fB\-\-resume\fR, \fB\-\-model\fR, \fB\-\-no\-vault\fR, and host file\-open and image\-preview switches use the corresponding \fBstart\fR semantics. Start\-only changes may require the existing owner and its clients to exit. A client\-scoped switch is never applied to a running client. | | **Apply fixed limits in place** | \fB\-\-cpus\fR, \fB\-\-memory\fR, \fB\-\-swap\fR, and \fB\-\-pids\-limit\fR apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. | | **Recreate and launch** | Plain \fBreset\fR (including selector\-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require \fB\-\-recreate\fR\&. Use that flag when you deliberately want to rebuild while changing other settings. |
+| Action | Options and effect | |\-\-\-|\-\-\-| | **Save only** | \fB\-\-auto\-pids\-max\fR, \fB\-\-auto\-cpus\-max\fR, \fB\-\-auto\-memory\-max\fR, and \fB\-\-auto\-swap\-max\fR set host\-only automatic ceilings. Standalone host drop and clipboard switches set future\-client preferences. These operations do not start a client or change the container. | | **Open a client using the existing container** | \fB\-\-new\fR, \fB\-\-resume\fR, \fB\-\-model\fR, \fB\-\-no\-vault\fR, live history sync switches, and host file\-open and image\-preview switches use the corresponding \fBstart\fR semantics. Start\-only changes may require the existing owner and its clients to exit. A client\-scoped switch is never applied to a running client. | | **Apply fixed limits in place** | \fB\-\-cpus\fR, \fB\-\-memory\fR, \fB\-\-swap\fR, and \fB\-\-pids\-limit\fR apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. | | **Recreate and launch** | Plain \fBreset\fR (including selector\-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require \fB\-\-recreate\fR\&. Use that flag when you deliberately want to rebuild while changing other settings. |
 .PP
 Save automatic ceilings separately from other reset changes. Apply fixed limits separately from client or preference switches unless deliberately rebuilding. A refused or uncertain in\-place update never falls back to recreation.
 .PP
@@ -1399,6 +1401,56 @@ V2\-only, for one **owning** start (including \fB\-\-import\-session\fR), reset,
 oc\-box start \-\-project ~/devel/demo \-\-no\-vault
 oc\-box reset \-\-project ~/devel/demo \-\-no\-vault
 oc\-box web \-\-project ~/devel/demo \-\-no\-vault \-\-no\-open
+.fam T
+.fi
+.SS \-\-live\-history\-sync
+.PP
+V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \fBweb\fR launch, or with \fBon|off\fR under \fBpreferences\fR\&. Enables paced background history synchronization during the active session and saves \fBlive_history_sync: true\fR in the workspace's host\-only \fBui\-preferences.json\fR for future owning V2 launches. Background syncing is **on by default** when no choice is saved.
+.PP
+Mutually exclusive with \fB\-\-no\-live\-history\-sync\fR\&. Attached TUI and web clients reject both flags; a running owner is never live\-toggled. V1 workspaces ignore any saved preference and refuse explicit \fB\-\-live\-history\-sync\fR or \fB\-\-no\-live\-history\-sync\fR flags. Non\-owning and informational commands (\fBstop\fR, \fBsync\fR, \fBterminal\fR, \fBtui\fR, \fBstatus\fR, \fBlist\fR, etc.) reject both flags. Like other host\-only \fBui\-preferences.json\fR settings, this preference never modifies \fBworkspace.json\fR and is not transported as archive authority on backup/restore.
+.PP
+.nf
+.fam C
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync on
+oc\-box start \-\-project ~/devel/demo \-\-live\-history\-sync
+oc\-box web \-\-project ~/devel/demo \-\-live\-history\-sync \-\-no\-open
+.fam T
+.fi
+.SS \-\-no\-live\-history\-sync
+.PP
+V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \fBweb\fR launch. Disables the paced background history sync thread while the session is active and saves \fBlive_history_sync: false\fR in the workspace's host\-only \fBui\-preferences.json\fR for future owning V2 launches. Mutually exclusive with \fB\-\-live\-history\-sync\fR\&.
+.PP
+This disables **only** background on\-the\-fly syncing during the active session. Authoritative Quit history synchronization (waiting for activity to settle and running the fast serial Quit export/archive pass on exit) remains enabled either way. To save the choice without launching a workspace, use \fBoc\-box preferences \-\-live\-history\-sync off\fR\&.
+.PP
+.nf
+.fam C
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync off
+oc\-box start \-\-project ~/devel/demo \-\-no\-live\-history\-sync
+oc\-box reset \-\-project ~/devel/demo \-\-no\-live\-history\-sync
+oc\-box web \-\-project ~/devel/demo \-\-no\-live\-history\-sync \-\-no\-open
+.fam T
+.fi
+.SS \-\-live\-history\-sync\-sidebar
+.PP
+V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \fBweb\fR launch, or with \fBon|off\fR under \fBpreferences\fR\&. Enables the right\-sidebar live history sync status indicator on owning native V2 TUI launches when live history sync is enabled, and saves \fBlive_history_sync_sidebar: true\fR in host\-only \fBui\-preferences.json\fR for future owning V2 launches. Enabled **by default** when live history sync is enabled.
+.PP
+Mutually exclusive with \fB\-\-no\-live\-history\-sync\-sidebar\fR\&. On \fBstart\fR, \fBreset\fR, and \fBweb\fR, requires effective live history sync to be enabled (via \fB\-\-live\-history\-sync\fR or a saved/default enabled preference); combining with \fB\-\-no\-live\-history\-sync\fR or a saved disabled \fBlive_history_sync\fR preference is refused without modifying preferences. In \fBoc\-box preferences\fR, \fB\-\-live\-history\-sync\-sidebar on|off\fR can be saved independently even while live history sync is off, and the saved choice is preserved if live history sync is later disabled and re\-enabled. Attached TUI and web clients, V1 workspaces, and non\-owning or informational commands reject both startup flags.
+.PP
+.nf
+.fam C
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync\-sidebar on
+oc\-box start \-\-project ~/devel/demo \-\-live\-history\-sync\-sidebar
+.fam T
+.fi
+.SS \-\-no\-live\-history\-sync\-sidebar
+.PP
+V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \fBweb\fR launch. Keeps paced background history sync running while hiding the right\-sidebar live history sync status indicator, and saves \fBlive_history_sync_sidebar: false\fR in host\-only \fBui\-preferences.json\fR for future owning V2 launches. Mutually exclusive with \fB\-\-live\-history\-sync\-sidebar\fR, and requires effective live history sync to be enabled on startup launches. To save the preference without launching a workspace (even while live history sync is off), use \fBoc\-box preferences \-\-live\-history\-sync\-sidebar off\fR\&.
+.PP
+.nf
+.fam C
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync\-sidebar off
+oc\-box start \-\-project ~/devel/demo \-\-no\-live\-history\-sync\-sidebar
+oc\-box reset \-\-project ~/devel/demo \-\-no\-live\-history\-sync\-sidebar
 .fam T
 .fi
 .SS \-\-env\-secret NAME

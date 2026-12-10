@@ -68,6 +68,26 @@ _LOCK_NAME = ".host-archive.lock"
 
 _SESSION_ID_RE = re.compile(r"ses[A-Za-z0-9_-]{1,253}")
 
+STATUS_DEFAULT_DIR = "/dev/shm/oc-box-history-sync"
+STATUS_STATES = frozenset(
+    ("starting", "syncing", "synced", "paused", "deferred", "error")
+)
+STATUS_REASONS = frozenset(("active", "host-service", "lock-busy", "error"))
+STATUS_FIELDS = frozenset(
+    (
+        "version",
+        "state",
+        "reason",
+        "synced",
+        "total",
+        "pending",
+        "busy",
+        "percent",
+        "updated_at",
+    )
+)
+STATUS_MAX_COUNT = 99999
+
 WORKER_CATEGORIES = frozenset(
     (
         "binding",
@@ -87,11 +107,12 @@ WORKER_CATEGORIES = frozenset(
 # Compact stdlib-only worker executed via ``python3 -I -S -B -c``.
 # Never receives provider secrets; only the ephemeral loopback endpoint travels
 # over the private stdin pipe, and os.environ is cleared immediately.
-WORKER_SCRIPT = r"""import base64, http.client, json, math, os, re, select, socket, sys, time
+WORKER_SCRIPT = r"""import base64, ctypes, http.client, json, math, os, re, select, socket, stat, sys, time
 from urllib.parse import quote, urlparse
 
 os.environ.clear()
 os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+os.umask(0o077)
 
 PROTOCOL = "oc-box.live-history/1"
 MAX_CONTROL = 65536
@@ -99,6 +120,17 @@ MAX_PAYLOAD = 1073741824
 MAX_ACTION = 180.0
 QUIET_WIRE_LIMIT = 16 * 1024 * 1024
 KEEPALIVE_IDLE_MAX = 3.5
+
+TMPFS_MAGIC = 0x01021994
+PROC_SUPER_MAGIC = 0x9FA0
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+STATUS_STATES = frozenset(("starting", "syncing", "synced", "paused", "deferred", "error"))
+STATUS_REASONS = frozenset(("active", "host-service", "lock-busy", "error"))
+STATUS_FIELDS = frozenset(("version", "state", "reason", "synced", "total", "pending", "busy", "percent", "updated_at"))
+STATUS_MAX_COUNT = 99999
+STATUS_MAX_BYTES = 4096
+STATUS_FILE = "status.json"
 
 ENDPOINT = "Invalid private OpenCode 2.x endpoint."
 NOT_READY = "Private OpenCode 2.x server did not become ready."
@@ -372,6 +404,224 @@ def _activity_probe(client, deadline):
     return {"active": active, "jobs": jobs, "foreground_s": fg_s, "background_s": bg_s}, None
 
 
+def _on_fs(fd, magic):
+    result = (ctypes.c_long * 32)()
+    libc = ctypes.CDLL(None)
+    return libc.fstatfs(ctypes.c_int(fd), ctypes.byref(result)) == 0 and result[0] == magic
+
+
+def _self_writer():
+    pid = os.getpid()
+    proc = os.open("/proc", DIR_FLAGS)
+    try:
+        if not _on_fs(proc, PROC_SUPER_MAGIC):
+            raise ValueError("procfs")
+        pdir = os.open(str(pid), DIR_FLAGS, dir_fd=proc)
+        try:
+            sfd = os.open("stat", READ_FLAGS, dir_fd=pdir)
+            try:
+                info = os.fstat(sfd)
+                if not stat.S_ISREG(info.st_mode) or info.st_dev != os.fstat(pdir).st_dev:
+                    raise ValueError("stat")
+                raw = os.read(sfd, 4096)
+            finally:
+                os.close(sfd)
+        finally:
+            os.close(pdir)
+    finally:
+        os.close(proc)
+    prefix, end, tail = raw.rpartition(b") ")
+    fields = tail.split()
+    if not end or not prefix.startswith(f"{pid} (".encode("ascii")) or len(fields) <= 19:
+        raise ValueError("stat-parse")
+    token = fields[19]
+    if not re.fullmatch(rb"[0-9]{1,16}", token):
+        raise ValueError("ticks")
+    ticks = int(token)
+    if ticks <= 0 or ticks > (2**53 - 1):
+        raise ValueError("ticks")
+    return {"pid": pid, "start_ticks": ticks}
+
+
+def _validate_status(snap):
+    if not isinstance(snap, dict) or set(snap) != STATUS_FIELDS:
+        return None
+    if type(snap["version"]) is not int or snap["version"] != 1:
+        return None
+    if snap["state"] not in STATUS_STATES:
+        return None
+    reason = snap["reason"]
+    if reason is not None and reason not in STATUS_REASONS:
+        return None
+    for key in ("synced", "total", "pending", "busy"):
+        val = snap[key]
+        if type(val) is not int or not 0 <= val <= STATUS_MAX_COUNT:
+            return None
+    pct = snap["percent"]
+    if type(pct) is not int or not 0 <= pct <= 100:
+        return None
+    ts = snap["updated_at"]
+    if type(ts) not in (int, float) or not math.isfinite(ts) or not 0 < ts <= (2**53 - 1):
+        return None
+    return {
+        "version": 1,
+        "state": snap["state"],
+        "reason": reason,
+        "synced": snap["synced"],
+        "total": snap["total"],
+        "pending": snap["pending"],
+        "busy": snap["busy"],
+        "percent": pct,
+        "updated_at": float(ts),
+    }
+
+
+def _private_reg(info, uid):
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == uid
+        and stat.S_IMODE(info.st_mode) == 0o600
+        and info.st_nlink == 1
+    )
+
+
+class _StatusStore:
+    def __init__(self, status_dir):
+        parts = [p for p in status_dir.rstrip("/").split("/") if p]
+        if not parts or any(p in (".", "..") for p in parts):
+            raise ValueError("status-dir")
+        self.parent_parts = parts[:-1]
+        self.leaf = parts[-1]
+        self.under_shm = len(parts) >= 2 and parts[0] == "dev" and parts[1] == "shm"
+        self.uid = os.geteuid()
+        self.generation = os.urandom(16).hex()
+        self.writer = _self_writer()
+        self.parent_fd = None
+        self.dir_fd = None
+        self.published = None
+        self._counter = 0
+
+        fd = os.open("/", DIR_FLAGS)
+        try:
+            for idx, part in enumerate(self.parent_parts):
+                nxt = os.open(part, DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+                if self.under_shm and idx == 1:
+                    mode = os.fstat(fd).st_mode
+                    if not _on_fs(fd, TMPFS_MAGIC) or ((mode & 0o022) and not (mode & stat.S_ISVTX)):
+                        raise ValueError("shm")
+            self.parent_fd = fd
+            fd = None
+            try:
+                os.mkdir(self.leaf, 0o700, dir_fd=self.parent_fd)
+            except FileExistsError:
+                pass
+            self.dir_fd = os.open(self.leaf, DIR_FLAGS, dir_fd=self.parent_fd)
+            self._check()
+        except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.close()
+            raise
+
+    def _check(self):
+        pinfo = os.fstat(self.parent_fd)
+        dinfo = os.fstat(self.dir_fd)
+        linfo = os.stat(self.leaf, dir_fd=self.parent_fd, follow_symlinks=False)
+        if (
+            (linfo.st_dev, linfo.st_ino) != (dinfo.st_dev, dinfo.st_ino)
+            or dinfo.st_dev != pinfo.st_dev
+            or not stat.S_ISDIR(dinfo.st_mode)
+            or dinfo.st_uid != self.uid
+            or stat.S_IMODE(dinfo.st_mode) != 0o700
+            or (self.under_shm and not _on_fs(self.dir_fd, TMPFS_MAGIC))
+        ):
+            raise ValueError("dir-check")
+
+    def write(self, snap):
+        clean = _validate_status(snap)
+        if clean is None:
+            return False
+        self._check()
+        record = {
+            **clean,
+            "generation": self.generation,
+            "writer": self.writer,
+        }
+        payload = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(payload) > STATUS_MAX_BYTES:
+            return False
+        try:
+            cur = os.stat(STATUS_FILE, dir_fd=self.dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            cur = None
+        if cur is not None and not _private_reg(cur, self.uid):
+            return False
+        self._counter += 1
+        tmp = f".status-{self.writer['pid']}-{self._counter}.tmp"
+        created = False
+        try:
+            tfd = os.open(
+                tmp,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=self.dir_fd,
+            )
+            created = True
+            try:
+                os.fchmod(tfd, 0o600)
+                view = memoryview(payload)
+                while view:
+                    n = os.write(tfd, view)
+                    if n <= 0:
+                        raise OSError("short-write")
+                    view = view[n:]
+                tinfo = os.fstat(tfd)
+                stamp = (tinfo.st_dev, tinfo.st_ino)
+            finally:
+                os.close(tfd)
+            self._check()
+            os.replace(tmp, STATUS_FILE, src_dir_fd=self.dir_fd, dst_dir_fd=self.dir_fd)
+            created = False
+            self.published = stamp
+            return True
+        finally:
+            if created:
+                try:
+                    os.unlink(tmp, dir_fd=self.dir_fd)
+                except OSError:
+                    pass
+
+    def close(self):
+        try:
+            if self.published is not None and self.dir_fd is not None and self.parent_fd is not None:
+                try:
+                    self._check()
+                    info = os.stat(STATUS_FILE, dir_fd=self.dir_fd, follow_symlinks=False)
+                    if _private_reg(info, self.uid) and (info.st_dev, info.st_ino) == self.published:
+                        os.unlink(STATUS_FILE, dir_fd=self.dir_fd)
+                except (OSError, ValueError):
+                    pass
+        finally:
+            self.published = None
+            if self.dir_fd is not None:
+                try:
+                    os.close(self.dir_fd)
+                except OSError:
+                    pass
+                self.dir_fd = None
+            if self.parent_fd is not None:
+                try:
+                    os.close(self.parent_fd)
+                except OSError:
+                    pass
+                self.parent_fd = None
+
+
 def main():
     incoming, outgoing = sys.stdin.fileno(), sys.stdout.fileno()
     os.set_blocking(incoming, False)
@@ -379,6 +629,7 @@ def main():
     pending, eof = bytearray(), object()
     worker_deadline = time.monotonic() + 45.0
     client = None
+    status_store = None
 
     def read_control(deadline):
         while b"\n" not in pending:
@@ -420,14 +671,27 @@ def main():
         init = read_control(worker_deadline)
         if init is eof:
             return
-        if not isinstance(init, dict) or set(init) != {"endpoint", "directory", "timeout"}:
+        if (
+            not isinstance(init, dict)
+            or not {"endpoint", "directory", "timeout"} <= set(init) <= {"endpoint", "directory", "timeout", "status_dir"}
+        ):
             raise FixedError(WORKER)
         directory, timeout = init["directory"], init["timeout"]
+        status_dir = init.get("status_dir")
         if (
             not isinstance(directory, str)
             or not directory.startswith("/")
             or len(directory) > 4096
             or any(c in directory for c in "\0\r\n")
+            or (
+                status_dir is not None
+                and (
+                    not isinstance(status_dir, str)
+                    or not status_dir.startswith("/")
+                    or len(status_dir) > 4096
+                    or any(c in status_dir for c in "\0\r\n")
+                )
+            )
             or (
                 timeout is not None
                 and (
@@ -458,7 +722,12 @@ def main():
         ):
             raise FixedError(ENDPOINT)
         client = _KeepAlive(parsed.port, password)
-        del init, ep, password
+        if status_dir is not None:
+            try:
+                status_store = _StatusStore(status_dir)
+            except (OSError, ValueError):
+                status_store = None
+        del init, ep, password, status_dir
         write_reply({"protocol": PROTOCOL}, end=worker_deadline)
 
         seq = 1
@@ -471,13 +740,15 @@ def main():
                 if not isinstance(msg, dict) or type(msg.get("id")) is not int or msg["id"] != seq:
                     raise FixedError(WORKER)
                 action = msg.get("action")
-                if action not in ("sessions", "export", "export-wire", "activity"):
+                if action not in ("sessions", "export", "export-wire", "activity", "status"):
                     raise FixedError(WORKER)
                 allowed = {"id", "action", "timeout"}
                 if action in ("export", "export-wire"):
                     allowed.add("session")
                 if action == "export":
                     allowed.add("wire")
+                if action == "status":
+                    allowed.add("status")
                 if not set(msg) <= allowed:
                     raise FixedError(WORKER)
                 req_timeout = msg.get("timeout", MAX_ACTION)
@@ -495,7 +766,17 @@ def main():
                     grace = time.monotonic() + 2.0
                     return min(grace, worker_deadline) if worker_deadline is not None else grace
 
-                if action == "sessions":
+                if action == "status":
+                    ok = False
+                    if status_store is not None:
+                        try:
+                            ok = bool(status_store.write(msg.get("status")))
+                        except (OSError, ValueError):
+                            ok = False
+                    write_reply({"id": seq, "status_ok": ok}, end=reply_deadline())
+                    seq += 1
+                    continue
+                elif action == "sessions":
                     val = _session_inventory(client, directory, act_deadline)
                     body = json.dumps(val, separators=(",", ":")).encode("utf-8")
                     header = {"id": seq, "size": len(body)}
@@ -545,6 +826,11 @@ def main():
     except Exception:
         sys.exit(1)
     finally:
+        if status_store is not None:
+            try:
+                status_store.close()
+            except Exception:
+                pass
         if client is not None:
             client.close()
 
@@ -650,6 +936,104 @@ def _validate_directory(directory):
     return directory
 
 
+def _validate_status_dir(status_dir):
+    if (
+        not isinstance(status_dir, str)
+        or not status_dir.startswith("/")
+        or len(status_dir) > 4096
+        or any(ch in status_dir for ch in "\0\r\n")
+    ):
+        raise LiveWorkerError("binding")
+    parts = [part for part in status_dir.rstrip("/").split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise LiveWorkerError("binding")
+    return "/" + "/".join(parts)
+
+
+def _compute_percent(synced, total):
+    if total <= 0 or synced >= total:
+        return 100
+    return min(99, max(0, (synced * 100) // total))
+
+
+def _clamp_count(value):
+    return min(STATUS_MAX_COUNT, max(0, int(value)))
+
+
+def validate_status_snapshot(snapshot):
+    """Validate closed advisory sync status schema (no IDs, paths, or raw text)."""
+    if not isinstance(snapshot, dict) or set(snapshot) != STATUS_FIELDS:
+        raise LiveWorkerError("binding")
+    if type(snapshot["version"]) is not int or snapshot["version"] != 1:
+        raise LiveWorkerError("binding")
+    state = snapshot["state"]
+    if state not in STATUS_STATES:
+        raise LiveWorkerError("binding")
+    reason = snapshot["reason"]
+    if reason is not None and reason not in STATUS_REASONS:
+        raise LiveWorkerError("binding")
+    counts = {}
+    for key in ("synced", "total", "pending", "busy"):
+        val = snapshot[key]
+        if type(val) is not int or not 0 <= val <= STATUS_MAX_COUNT:
+            raise LiveWorkerError("binding")
+        counts[key] = val
+    percent = snapshot["percent"]
+    if type(percent) is not int or not 0 <= percent <= 100:
+        raise LiveWorkerError("binding")
+    updated_at = snapshot["updated_at"]
+    if (
+        type(updated_at) not in (int, float)
+        or not math.isfinite(updated_at)
+        or not 0 < updated_at <= (2**53 - 1)
+    ):
+        raise LiveWorkerError("binding")
+    return {
+        "version": 1,
+        "state": state,
+        "reason": reason,
+        **counts,
+        "percent": percent,
+        "updated_at": float(updated_at),
+    }
+
+
+def _build_status_snapshot(
+    state,
+    *,
+    reason=None,
+    synced=0,
+    total=0,
+    pending=0,
+    busy=0,
+    percent=None,
+    updated_at=None,
+):
+    s = _clamp_count(synced)
+    t = _clamp_count(total)
+    p = _clamp_count(pending)
+    b = _clamp_count(busy)
+    pct = (
+        int(percent)
+        if percent is not None
+        else (0 if state == "starting" and t == 0 else _compute_percent(s, t))
+    )
+    ts = time.time() if updated_at is None else float(updated_at)
+    return validate_status_snapshot(
+        {
+            "version": 1,
+            "state": state,
+            "reason": reason,
+            "synced": s,
+            "total": t,
+            "pending": p,
+            "busy": b,
+            "percent": max(0, min(100, pct)),
+            "updated_at": ts,
+        }
+    )
+
+
 def _audited_disconnect_flags(version):
     profile = history_reader.snapshot_profile(version)
     source_read_failed = profile == "2.3" or (
@@ -685,9 +1069,13 @@ class LiveExportWorker:
         startup_timeout=DEFAULT_STARTUP_TIMEOUT,
         abort_event=None,
         version=None,
+        status_dir=None,
     ):
         self._endpoint = _validate_endpoint(endpoint)
         self._directory = _validate_directory(directory)
+        self._status_dir = (
+            _validate_status_dir(status_dir) if status_dir is not None else None
+        )
         if worker_timeout is not None and (
             type(worker_timeout) not in (int, float)
             or not math.isfinite(worker_timeout)
@@ -870,17 +1258,16 @@ class LiveExportWorker:
             self._failed = True
             raise LiveWorkerError("startup") from None
 
-        init_payload = (
-            json.dumps(
-                {
-                    "endpoint": self._endpoint,
-                    "directory": self._directory,
-                    "timeout": self._worker_timeout,
-                },
-                separators=(",", ":"),
-            )
-            + "\n"
-        ).encode("utf-8")
+        init_msg = {
+            "endpoint": self._endpoint,
+            "directory": self._directory,
+            "timeout": self._worker_timeout,
+        }
+        if self._status_dir is not None:
+            init_msg["status_dir"] = self._status_dir
+        init_payload = (json.dumps(init_msg, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
         if len(init_payload) > MAX_CONTROL:
             self._failed = True
             raise LiveWorkerError("binding")
@@ -1095,6 +1482,71 @@ class LiveExportWorker:
             self._failed = True
             raise LiveWorkerError("protocol")
         return data
+
+    def publish_status(self, snapshot, *, timeout=2.0):
+        """Publish one closed advisory status snapshot to the guest status file.
+
+        Returns ``True`` if the guest persisted the snapshot, ``False`` if status
+        output is disabled or best-effort writing failed. Never fails sync on
+        guest filesystem errors.
+        """
+        if self._closed or self._failed:
+            raise LiveWorkerError("closed")
+        clean = validate_status_snapshot(snapshot)
+        if (
+            type(timeout) not in (int, float)
+            or not math.isfinite(timeout)
+            or not 0 < timeout <= DEFAULT_ACTION_TIMEOUT
+        ):
+            raise LiveWorkerError("binding")
+        eff_timeout = float(timeout)
+        req_timeout = min(eff_timeout, DEFAULT_ACTION_TIMEOUT)
+
+        if not self._started:
+            self.start()
+
+        if (
+            not self._alive()
+            or self._buffer
+            or _readable(self._child.stdout.fileno(), timeout=0.0)
+        ):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+
+        self._sequence += 1
+        packet = {
+            "id": self._sequence,
+            "action": "status",
+            "status": clean,
+            "timeout": req_timeout,
+        }
+        payload = (json.dumps(packet, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(payload) > MAX_CONTROL:
+            self._failed = True
+            raise LiveWorkerError("binding")
+
+        deadline = time.monotonic() + eff_timeout + 0.5
+        self._write_all(payload, min(deadline, time.monotonic() + 5.0))
+        try:
+            header = json.loads(
+                self._read_exact(MAX_CONTROL, deadline, line=True).decode("utf-8")
+            )
+        except LiveWorkerError:
+            raise
+        except Exception:
+            self._failed = True
+            raise LiveWorkerError("protocol") from None
+
+        if (
+            not isinstance(header, dict)
+            or set(header) != {"id", "status_ok"}
+            or type(header.get("id")) is not int
+            or header["id"] != self._sequence
+            or type(header.get("status_ok")) is not bool
+        ):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+        return header["status_ok"]
 
     def close(self):
         """Close stdin, enforce strict stdout EOF + pidfd reap + ESRCH."""
@@ -1408,6 +1860,7 @@ class LiveBackgroundSync:
         worker_factory=None,
         write_timeout=12.0,
         expected_version=None,
+        status_dir=None,
     ):
         self._box = box
         self._path = Path(path)
@@ -1428,6 +1881,9 @@ class LiveBackgroundSync:
             if expected_version is not None
             else self._data.get("opencode_version")
         )
+        self._status_dir = (
+            _validate_status_dir(status_dir) if status_dir is not None else None
+        )
 
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
@@ -1438,6 +1894,9 @@ class LiveBackgroundSync:
 
         self._seen = {}  # sid -> (updated_ts, consecutive_count)
         self._clean_watermarks = {}  # sid -> (updated_ts, digest)
+        self._dirty_sids = set()
+        self._last_counts = (0, 0, 0, 0, 0)  # synced, total, pending, busy, percent
+        self._last_status = None
         self._synced_count = 0
         self._skipped_busy = 0
         self._deferred_host_service = 0
@@ -1475,6 +1934,61 @@ class LiveBackgroundSync:
         except Exception:
             return False
 
+    def _publish_status(
+        self,
+        worker,
+        state,
+        *,
+        reason=None,
+        synced=None,
+        total=None,
+        pending=None,
+        busy=None,
+        percent=None,
+    ):
+        with self._lock:
+            last_s, last_t, last_p, last_b, last_pct = self._last_counts
+        s = last_s if synced is None else _clamp_count(synced)
+        t = last_t if total is None else _clamp_count(total)
+        p = last_p if pending is None else _clamp_count(pending)
+        b = last_b if busy is None else _clamp_count(busy)
+        if percent is not None:
+            pct = max(0, min(100, int(percent)))
+        elif synced is None and total is None:
+            pct = last_pct
+        elif state == "starting" and t == 0:
+            pct = 0
+        else:
+            pct = _compute_percent(s, t)
+        snapshot = _build_status_snapshot(
+            state,
+            reason=reason,
+            synced=s,
+            total=t,
+            pending=p,
+            busy=b,
+            percent=pct,
+        )
+        with self._lock:
+            self._last_counts = (s, t, p, b, pct)
+            self._last_status = dict(snapshot)
+        if self._stop_event.is_set() or worker is None:
+            return
+        publisher = getattr(worker, "publish_status", None)
+        if not callable(publisher):
+            return
+        try:
+            publisher(snapshot, timeout=2.0)
+        except LiveWorkerError as exc:
+            if exc.category == "aborted":
+                raise
+        except Exception:
+            pass
+
+    def last_status(self):
+        with self._lock:
+            return dict(self._last_status) if self._last_status is not None else None
+
     def _ensure_worker(self):
         if self._worker is not None:
             return self._worker
@@ -1492,6 +2006,11 @@ class LiveBackgroundSync:
                 action_timeout=min(30.0, DEFAULT_ACTION_TIMEOUT),
                 abort_event=self._stop_event,
                 version=self._data.get("opencode_version"),
+                status_dir=(
+                    self._status_dir
+                    if self._status_dir is not None
+                    else STATUS_DEFAULT_DIR
+                ),
             )
         try:
             worker.start()
@@ -1500,6 +2019,16 @@ class LiveBackgroundSync:
                 worker.close()
             raise
         self._worker = worker
+        self._publish_status(
+            worker,
+            "starting",
+            reason=None,
+            synced=0,
+            total=0,
+            pending=0,
+            busy=0,
+            percent=0,
+        )
         return worker
 
     def _close_worker(self):
@@ -1553,19 +2082,12 @@ class LiveBackgroundSync:
 
         worker = self._ensure_worker()
         active, jobs = self._poll_activity(worker)
-        if active:
-            with self._lock:
-                self._skipped_busy += 1
-            self._record_debug(
-                outcome="success",
-                reason="holder-active",
-                metrics={"foreground": min(len(active), 9999)},
-            )
-            return
-
         sessions = worker.sessions(timeout=15.0)
         excluded = busy_session_trees(sessions, active, jobs)
         present = set()
+        busy_sids = set()
+        synced_sids = set()
+        pending_sids = set()
         candidates = []
 
         state = self._box.session_state(self._path)
@@ -1579,54 +2101,138 @@ class LiveBackgroundSync:
                 continue
             present.add(sid)
             updated = item.get("time", {}).get("updated")
-            if sid in excluded or type(updated) not in (int, float):
+            current_digest = synced_map.get(sid)
+            if sid in excluded:
+                busy_sids.add(sid)
                 self._seen.pop(sid, None)
+                self._dirty_sids.add(sid)
+                continue
+            if type(updated) not in (int, float):
+                self._seen.pop(sid, None)
+                if current_digest is not None and sid not in self._dirty_sids:
+                    synced_sids.add(sid)
+                else:
+                    pending_sids.add(sid)
                 continue
             prev = self._seen.get(sid)
             if prev is not None and prev[0] == updated:
                 count = prev[1] + 1
             else:
+                if prev is not None:
+                    self._dirty_sids.add(sid)
                 count = 1
             self._seen[sid] = (updated, count)
+            watermark_clean = current_digest is not None and self._clean_watermarks.get(
+                sid
+            ) == (updated, current_digest)
+            if watermark_clean:
+                self._dirty_sids.discard(sid)
+                synced_sids.add(sid)
+            elif (
+                current_digest is not None
+                and sid not in self._dirty_sids
+                and sid not in self._clean_watermarks
+            ):
+                synced_sids.add(sid)
+            else:
+                pending_sids.add(sid)
             if count < self._cooldown_polls:
                 continue
-            current_digest = synced_map.get(sid)
-            if current_digest is not None and self._clean_watermarks.get(sid) == (
-                updated,
-                current_digest,
-            ):
+            if watermark_clean:
                 continue
-            candidates.append((updated, sid))
+            priority = 0 if sid in pending_sids else 1
+            candidates.append((priority, updated, sid))
 
         for stale in list(self._seen):
             if stale not in present:
                 self._seen.pop(stale, None)
                 self._clean_watermarks.pop(stale, None)
+                self._dirty_sids.discard(stale)
+        for stale in list(self._clean_watermarks):
+            if stale not in present:
+                self._clean_watermarks.pop(stale, None)
+        for stale in list(self._dirty_sids):
+            if stale not in present:
+                self._dirty_sids.discard(stale)
+
+        total = len(present)
+
+        def publish_counts(st, *, reason=None):
+            self._publish_status(
+                worker,
+                st,
+                reason=reason,
+                synced=len(synced_sids),
+                total=total,
+                pending=len(pending_sids),
+                busy=len(busy_sids),
+            )
 
         if not candidates:
+            if not pending_sids and not busy_sids:
+                publish_counts("synced")
+            elif busy_sids:
+                with self._lock:
+                    self._skipped_busy += 1
+                publish_counts("paused", reason="active")
+                self._record_debug(
+                    outcome="success",
+                    reason="holder-active",
+                    metrics={"foreground": min(len(active), 9999)},
+                )
+            else:
+                publish_counts("syncing")
             return
 
-        candidates.sort(key=lambda pair: (-pair[0], pair[1]))
+        candidates.sort(key=lambda item: (item[0], -item[1], item[2]))
         archives = self._path.parent / "history"
         archives.mkdir(parents=True, exist_ok=True, mode=0o700)
+        needs_summary_publish = True
+        write_budget = 1 if active else self._max_sessions_per_cycle
+        export_budget = max(
+            write_budget, min(20, max(self._max_sessions_per_cycle * 10, 20))
+        )
+        writes_done = 0
+        exports_done = 0
 
-        for updated, sid in candidates[: self._max_sessions_per_cycle]:
+        for _priority, updated, sid in candidates:
+            if writes_done >= write_budget or exports_done >= export_budget:
+                break
             if self._stop_event.is_set() or not self._stop_unchanged():
                 self._stop_event.set()
                 return
 
             active_now, jobs_now = self._poll_activity(worker)
-            if active_now or sid in busy_session_trees(sessions, active_now, jobs_now):
+            if active_now:
+                write_budget = min(write_budget, 1)
+            if sid in busy_session_trees(sessions, active_now, jobs_now):
                 with self._lock:
                     self._skipped_busy += 1
                 self._seen.pop(sid, None)
-                return
+                self._dirty_sids.add(sid)
+                synced_sids.discard(sid)
+                pending_sids.discard(sid)
+                busy_sids.add(sid)
+                needs_summary_publish = True
+                if writes_done >= write_budget:
+                    break
+                continue
+            if writes_done >= write_budget:
+                break
 
+            if sid in pending_sids:
+                publish_counts("syncing")
+
+            exports_done += 1
             try:
                 exported = worker.export(sid, timeout=30.0)
             except LiveWorkerError as exc:
                 if exc.category == "pending":
                     self._seen.pop(sid, None)
+                    if sid in synced_sids:
+                        synced_sids.discard(sid)
+                        pending_sids.add(sid)
+                    needs_summary_publish = True
                     continue
                 raise
 
@@ -1634,6 +2240,7 @@ class LiveBackgroundSync:
             if opencode_compat.directory(exported) != self._box.container_project(
                 self._data
             ):
+                needs_summary_publish = True
                 continue
 
             archived = self._box.archive_session(
@@ -1654,7 +2261,16 @@ class LiveBackgroundSync:
             )
             if checkpoint == digest and file_matches:
                 self._clean_watermarks[sid] = (updated, digest)
+                self._dirty_sids.discard(sid)
+                pending_sids.discard(sid)
+                synced_sids.add(sid)
+                needs_summary_publish = True
                 continue
+
+            if sid not in pending_sids:
+                synced_sids.discard(sid)
+                pending_sids.add(sid)
+                publish_counts("syncing")
 
             if self._stop_event.is_set() or not self._stop_unchanged():
                 self._stop_event.set()
@@ -1664,6 +2280,7 @@ class LiveBackgroundSync:
                 if not locked:
                     with self._lock:
                         self._skipped_busy += 1
+                    publish_counts("deferred", reason="lock-busy")
                     self._record_debug(outcome="success", reason="holder-active")
                     return
 
@@ -1673,6 +2290,7 @@ class LiveBackgroundSync:
                 except history_reader.Refusal:
                     with self._lock:
                         self._deferred_host_service += 1
+                    publish_counts("deferred", reason="host-service")
                     self._record_debug(outcome="success", reason="host-service-state")
                     return
 
@@ -1694,6 +2312,10 @@ class LiveBackgroundSync:
                 )
                 if latest_checkpoint == digest and file_matches_now:
                     self._clean_watermarks[sid] = (updated, digest)
+                    self._dirty_sids.discard(sid)
+                    pending_sids.discard(sid)
+                    synced_sids.add(sid)
+                    needs_summary_publish = True
                     continue
                 replace = sid in latest_state.get("host_sessions", {})
 
@@ -1752,12 +2374,31 @@ class LiveBackgroundSync:
                 self._box.atomic_json(self._box.session_file(self._path), latest_state)
 
                 self._clean_watermarks[sid] = (updated, written_digest)
+                self._dirty_sids.discard(sid)
+                pending_sids.discard(sid)
+                synced_sids.add(sid)
                 with self._lock:
                     self._synced_count += 1
+                writes_done += 1
+                if not pending_sids and not busy_sids:
+                    publish_counts("synced")
+                elif not pending_sids and busy_sids:
+                    publish_counts("paused", reason="active")
+                else:
+                    publish_counts("syncing")
+                needs_summary_publish = False
                 self._record_debug(
                     outcome="success",
                     metrics={"updated": 1, "sessions": min(len(sessions), 9999)},
                 )
+
+        if needs_summary_publish and not self._stop_event.is_set():
+            if not pending_sids and not busy_sids:
+                publish_counts("synced")
+            elif not pending_sids and busy_sids:
+                publish_counts("paused", reason="active")
+            elif pending_sids:
+                publish_counts("syncing")
 
     def _run(self):
         try:
@@ -1775,6 +2416,12 @@ class LiveBackgroundSync:
                         if exc.category == "transport"
                         else "sync-failed",
                     )
+                    if (
+                        self._worker is not None
+                        and not getattr(self._worker, "_failed", False)
+                        and self._worker._alive()
+                    ):
+                        self._publish_status(self._worker, "error", reason="error")
                     self._close_worker()
                 except Exception:
                     if self._stop_event.is_set():
@@ -1782,7 +2429,13 @@ class LiveBackgroundSync:
                     with self._lock:
                         self._errors += 1
                     self._record_debug(outcome="failure", reason="sync-failed")
-                    if self._worker is not None and not self._worker._alive():
+                    if (
+                        self._worker is not None
+                        and self._worker._alive()
+                        and not getattr(self._worker, "_failed", False)
+                    ):
+                        self._publish_status(self._worker, "error", reason="error")
+                    elif self._worker is not None and not self._worker._alive():
                         self._close_worker()
                 if self._stop_event.wait(self._poll_interval):
                     break

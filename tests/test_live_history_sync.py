@@ -25,6 +25,8 @@ from oc_box import (
     oc_box as box,
     opencode_v2_io,
     workspace_control,
+    workspace_preferences as preferences,
+    workspace_service,
 )
 
 
@@ -672,8 +674,15 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         self.assertNotIn("ses_tree_child", state.get("synced", {}))
 
     def test_active_session_pauses_cycles_completely(self):
-        self.srv.add_session("ses_idle_one", updated=100)
-        self.srv.active = {"ses_other": {"type": "running"}}
+        # When ALL sessions belong to an active tree, cycles pause with reason="active".
+        self.srv.add_session("ses_active_root", title="Active Root", updated=200)
+        self.srv.add_session(
+            "ses_active_child",
+            title="Active Child",
+            updated=200,
+            parent_id="ses_active_root",
+        )
+        self.srv.active = {"ses_active_root": {"type": "running"}}
         with patch.object(
             host_archive_service,
             "archive_session_direct",
@@ -683,14 +692,280 @@ class LiveBackgroundSyncTests(unittest.TestCase):
             sync.start()
             self.assertTrue(self._wait_for(lambda: sync.metrics()["skipped_busy"] >= 2))
             self.assertEqual(len(self.direct_calls), 0)
-            # Clear active -> immediately syncs!
+            paused = sync.last_status()
+            self.assertIsNotNone(paused)
+            self.assertEqual(paused["state"], "paused")
+            self.assertEqual(paused["reason"], "active")
+            self.assertEqual(paused["synced"], 0)
+            self.assertEqual(paused["total"], 2)
+            self.assertEqual(paused["pending"], 0)
+            self.assertEqual(paused["busy"], 2)
+            self.assertEqual(paused["percent"], 0)
+            # Clear active -> both sessions sync cleanly!
             with self.srv.lock:
                 self.srv.active = {}
-            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 1))
+            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 2))
+            self.assertTrue(
+                self._wait_for(
+                    lambda: (sync.last_status() or {}).get("state") == "synced"
+                )
+            )
             metrics = sync.stop(timeout=5.0)
         self.assertTrue(metrics["clean_stop"])
-        self.assertEqual(metrics["synced_count"], 1)
+        self.assertEqual(metrics["synced_count"], 2)
         self.assertGreaterEqual(metrics["skipped_busy"], 2)
+
+    def test_unrelated_active_sibling_allows_idle_tree_sync_paced_to_one_write_per_cycle(
+        self,
+    ):
+        # Active sibling tree (root + child) MUST stay untouched while unrelated idle
+        # sessions sync gently at max 1 host DB write per cycle (even with max_sessions_per_cycle=3).
+        self.srv.add_session("ses_busy_root", title="Busy Root", updated=900)
+        self.srv.add_session(
+            "ses_busy_child",
+            title="Busy Child",
+            updated=900,
+            parent_id="ses_busy_root",
+        )
+        self.srv.add_session("ses_idle_a", title="Idle A", updated=300)
+        self.srv.add_session("ses_idle_b", title="Idle B", updated=200)
+        self.srv.add_session("ses_idle_c", title="Idle C", updated=100)
+        self.srv.active = {"ses_busy_root": {"type": "running"}}
+
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=3)
+            try:
+                # Cycle 1: active sibling -> write_budget=1 -> syncs ONLY newest idle (ses_idle_a)!
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 1)
+                state = box.session_state(self.ws_path)
+                self.assertEqual(set(state["synced"]), {"ses_idle_a"})
+                self.assertEqual(sync.last_status()["state"], "syncing")
+                self.assertEqual(sync.last_status()["synced"], 1)
+                self.assertEqual(sync.last_status()["busy"], 2)
+
+                # Cycle 2: still active -> max 1 more write (ses_idle_b).
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 2)
+                state = box.session_state(self.ws_path)
+                self.assertEqual(set(state["synced"]), {"ses_idle_a", "ses_idle_b"})
+
+                # Cycle 3: syncs last idle session (ses_idle_c); remaining unsynced are busy -> paused!
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 3)
+                state = box.session_state(self.ws_path)
+                self.assertEqual(
+                    set(state["synced"]), {"ses_idle_a", "ses_idle_b", "ses_idle_c"}
+                )
+                self.assertNotIn("ses_busy_root", state["synced"])
+                self.assertNotIn("ses_busy_child", state["synced"])
+                status = sync.last_status()
+                self.assertEqual(status["state"], "paused")
+                self.assertEqual(status["reason"], "active")
+                self.assertEqual(status["synced"], 3)
+                self.assertEqual(status["total"], 5)
+                self.assertEqual(status["pending"], 0)
+                self.assertEqual(status["busy"], 2)
+                self.assertEqual(status["percent"], 60)
+
+                # Cycle 4: no idle candidates left while busy tree stays active -> increments skipped_busy!
+                before_skips = sync.metrics()["skipped_busy"]
+                sync._cycle()
+                self.assertEqual(sync.metrics()["skipped_busy"], before_skips + 1)
+                self.assertEqual(len(self.direct_calls), 3)
+
+                # Confirm neither busy session was ever exported while active!
+                exported_paths = [
+                    p for p in self.srv.request_log if p.endswith("/export")
+                ]
+                self.assertFalse(
+                    any(
+                        "ses_busy_root" in p or "ses_busy_child" in p
+                        for p in exported_paths
+                    )
+                )
+
+                # Now clear active -> remaining 2 sessions sync in 1 idle cycle (write_budget=3)!
+                with self.srv.lock:
+                    self.srv.active = {}
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 5)
+                final = sync.last_status()
+                self.assertEqual(final["state"], "synced")
+                self.assertEqual(final["synced"], 5)
+                self.assertEqual(final["total"], 5)
+                self.assertEqual(final["busy"], 0)
+                self.assertEqual(final["percent"], 100)
+            finally:
+                sync._close_worker()
+
+    def test_mid_cycle_sibling_activity_tightens_write_budget_without_aborting_idle_candidate(
+        self,
+    ):
+        self.srv.add_session("ses_sibling", title="Sibling", updated=500)
+        self.srv.add_session("ses_idle_1", title="Idle 1", updated=400)
+        self.srv.add_session("ses_idle_2", title="Idle 2", updated=300)
+        self.srv.add_session("ses_idle_3", title="Idle 3", updated=200)
+
+        # Call 1 (cycle start): idle. Call 2 (before ses_sibling): ses_sibling becomes active!
+        # ses_sibling is skipped; ses_idle_1 proceeds with tightened write_budget=1;
+        # ses_idle_2 is NOT written in this same cycle because writes_done == 1 == write_budget!
+        def flip_mid_cycle(call_n):
+            if call_n >= 2:
+                with self.srv.lock:
+                    self.srv.active = {"ses_sibling": {"type": "running"}}
+
+        self.srv.activity_hook = flip_mid_cycle
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=3)
+            try:
+                sync._cycle()
+                # ses_sibling was skipped (busy), ses_idle_1 synced (1 write), and
+                # tightened write_budget=1 stopped the cycle before ses_idle_2!
+                self.assertEqual(len(self.direct_calls), 1)
+                state = box.session_state(self.ws_path)
+                self.assertEqual(set(state["synced"]), {"ses_idle_1"})
+                self.assertEqual(sync.metrics()["skipped_busy"], 1)
+            finally:
+                sync._close_worker()
+
+    def test_unsynced_prioritized_ahead_of_checkpointed_and_unchanged_watermark_budget(
+        self,
+    ):
+        # Pre-populate 25 already-checkpointed sessions with NEWER timestamps (5000..5024).
+        synced_map = {}
+        host_sessions = {}
+        session_ids = []
+        for idx in range(25):
+            sid = f"ses_old_{idx:02d}"
+            self.srv.add_session(sid, title=f"Old {idx}", updated=5000 + idx)
+            raw = {
+                "info": self.srv.sessions[sid]["info"],
+                "messages": self.srv.sessions[sid]["messages"],
+            }
+            archived = box.archive_session(raw, self.data, copy_payload=True)
+            aid = archived["info"]["id"]
+            target = self.ws_dir / "history" / (aid + ".json")
+            digest = box._write_history_archive(target, archived, None)
+            synced_map[sid] = digest
+            host_sessions[sid] = aid
+            session_ids.append(sid)
+        box.atomic_json(
+            box.session_file(self.ws_path),
+            {
+                "sessions": session_ids,
+                "synced": synced_map,
+                "host_sessions": host_sessions,
+            },
+        )
+
+        # Add 3 genuinely unsynced sessions with OLDER timestamps (100, 200, 300).
+        self.srv.add_session("ses_new_1", title="New 1", updated=100)
+        self.srv.add_session("ses_new_2", title="New 2", updated=200)
+        self.srv.add_session("ses_new_3", title="New 3", updated=300)
+
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=2)
+            try:
+                # Cycle 1: prioritizes unsynced sessions (newest first: ses_new_3, ses_new_2),
+                # stops immediately at write_budget=2 without wasting exports on old sessions!
+                self.srv.request_log.clear()
+                sync._cycle()
+                exports_c1 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(len(self.direct_calls), 2)
+                self.assertEqual(
+                    exports_c1,
+                    [
+                        "/api/experimental/session/ses_new_3/export",
+                        "/api/experimental/session/ses_new_2/export",
+                    ],
+                )
+                state = box.session_state(self.ws_path)
+                self.assertIn("ses_new_3", state["synced"])
+                self.assertIn("ses_new_2", state["synced"])
+                self.assertNotIn("ses_new_1", state["synced"])
+
+                # Cycle 2: syncs remaining unsynced ses_new_1 FIRST (1 write < write_budget=2),
+                # then verifies 19 already-checkpointed watermarks in the SAME cycle (20 exports total)!
+                self.srv.request_log.clear()
+                sync._cycle()
+                exports_c2 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(len(self.direct_calls), 3)
+                self.assertEqual(len(exports_c2), 20)
+                self.assertEqual(
+                    exports_c2[0], "/api/experimental/session/ses_new_1/export"
+                )
+                self.assertEqual(len(sync._clean_watermarks), 22)
+
+                # Cycle 3: verifies the remaining 6 checkpointed sessions with 0 host writes -> synced 100%!
+                self.srv.request_log.clear()
+                sync._cycle()
+                exports_c3 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(len(self.direct_calls), 3)
+                self.assertEqual(len(exports_c3), 6)
+                self.assertEqual(len(sync._clean_watermarks), 28)
+                final = sync.last_status()
+                self.assertEqual(final["state"], "synced")
+                self.assertEqual(final["synced"], 28)
+                self.assertEqual(final["total"], 28)
+                self.assertEqual(final["percent"], 100)
+
+                # Cycle 4: all 28 clean -> 0 exports, 0 writes!
+                self.srv.request_log.clear()
+                sync._cycle()
+                exports_c4 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(exports_c4, [])
+                self.assertEqual(len(self.direct_calls), 3)
+            finally:
+                sync._close_worker()
+
+            # Fresh daemon over the same 28 checkpointed sessions (0 unsynced):
+            # verifies up to 20 unchanged watermarks in 1 cycle with 0 host writes,
+            # and prioritizes a dirty older session ahead of newer unverified ones!
+            fresh = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=2)
+            try:
+                self.srv.request_log.clear()
+                fresh._cycle()
+                exports_f1 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(len(exports_f1), 20)
+                self.assertEqual(len(self.direct_calls), 3)
+                self.assertEqual(len(fresh._clean_watermarks), 20)
+
+                # Mutate ses_old_00 (updated=5000 -> 5001, still older than unverified
+                # ses_old_04 at 5004!) -> dirty priority runs ses_old_00 FIRST!
+                with self.srv.lock:
+                    self.srv.sessions["ses_old_00"]["info"]["title"] = "Old 0 Dirty"
+                    self.srv.sessions["ses_old_00"]["info"]["time"]["updated"] = 5001
+                    self.srv.sessions["ses_old_00"]["messages"].append(
+                        {
+                            "id": "msg_old_00_dirty",
+                            "type": "user",
+                            "text": "updated",
+                            "time": {"created": 1700000009000},
+                        }
+                    )
+                self.srv.request_log.clear()
+                fresh._cycle()
+                exports_f2 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(
+                    exports_f2[0], "/api/experimental/session/ses_old_00/export"
+                )
+                self.assertEqual(len(self.direct_calls), 4)
+                self.assertTrue(self.direct_calls[-1][1])  # replace=True
+            finally:
+                fresh._close_worker()
 
     def test_host_archive_lock_non_blocking_deferral(self):
         self.srv.add_session("ses_locked", updated=100)
@@ -1141,6 +1416,178 @@ class LauncherWiringTests(unittest.TestCase):
             box.workspace_service._LIVE_WORKER_CONNECTION.reset(e_tok)
             box.workspace_service.CONNECTION.reset(c_tok)
 
+    def test_live_export_pass_routes_bound_quiet_source_wire_export_and_lease_ended(
+        self,
+    ):
+        srv = _MockLoopbackServer(str(self.project))
+        self.addCleanup(srv.close)
+        srv.add_session("ses_quiet_1", title="Quiet One", updated=500)
+
+        data = {**self.data, "container": "c" * 64, "opencode_version": "2.5.0"}
+        connection = {**srv.endpoint, "workspace": data["id"]}
+        engine_env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": "/tmp/synthetic-run"}
+        binding = box._QuietSyncBinding(data["container"], (), engine_env)
+        binding.start_verified = True
+
+        def spawn_holder():
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+
+            def cleanup():
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+                if proc.poll() is None:
+                    proc.kill()
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=5)
+
+            self.addCleanup(cleanup)
+            return proc
+
+        lock_obj = object()
+        lock_tok = workspace_service.LIFECYCLE_LOCK.set(lock_obj)
+        bind_tok = box._QUIET_SYNC_BINDING.set(binding)
+        conn_tok = workspace_service.CONNECTION.set(connection)
+        self.addCleanup(workspace_service.CONNECTION.reset, conn_tok)
+        self.addCleanup(box._QUIET_SYNC_BINDING.reset, bind_tok)
+        self.addCleanup(workspace_service.LIFECYCLE_LOCK.reset, lock_tok)
+
+        source = workspace_service.HistorySource(box, data, stopped_source=True)
+        source._lifecycle_lock = lock_obj
+        source.connection = connection
+        source.child = spawn_holder()
+        q_tok = workspace_service._QUIET_HISTORY_SOURCE.set(source)
+        self.addCleanup(workspace_service._QUIET_HISTORY_SOURCE.reset, q_tok)
+
+        # 1. Bound quiet source activates LiveExportWorker with worker_command, routes
+        #    sessions (wire=False) & export (wire=True), refuses audited disconnect, and
+        #    raises lease-ended immediately if quiet_source.child dies mid-pass!
+        wire_reply = subprocess.CompletedProcess(
+            [],
+            0,
+            json.dumps(
+                {
+                    "data": {
+                        "info": srv.sessions["ses_quiet_1"]["info"],
+                        "messages": srv.sessions["ses_quiet_1"]["messages"],
+                    }
+                }
+            ).encode("utf-8"),
+            "",
+        )
+        wire_reply.quiet_export_envelope = True
+        fake_worker = MagicMock()
+        fake_worker.run.side_effect = [
+            subprocess.CompletedProcess([], 0, "[]", ""),
+            wire_reply,
+            subprocess.CompletedProcess(
+                [], 2, "", opencode_v2_io.MARKER + opencode_v2_io.HISTORY_TRANSPORT
+            ),
+        ]
+        with patch.object(lhs, "LiveExportWorker", return_value=fake_worker) as cls:
+            with box._live_export_pass(data):
+                self.assertEqual(cls.call_count, 1)
+                kw = cls.call_args.kwargs
+                self.assertEqual(
+                    kw["command"][:8],
+                    [
+                        "podman",
+                        "exec",
+                        "-i",
+                        "--workdir",
+                        "/",
+                        data["container"],
+                        "/usr/bin/env",
+                        "-i",
+                    ],
+                )
+                self.assertEqual(kw["command"][-1], lhs.WORKER_SCRIPT)
+                self.assertEqual(kw["command_env"], engine_env)
+                self.assertNotIn(connection["password"], repr(kw["command"]))
+                self.assertNotIn(connection["password"], repr(kw["command_env"]))
+
+                inv = box.run_v2_history(data, "sessions")
+                self.assertEqual(inv.stdout, "[]")
+                self.assertEqual(fake_worker.run.call_args_list[0].args, ("sessions",))
+                self.assertFalse(fake_worker.run.call_args_list[0].kwargs["wire"])
+
+                exp = box.run_v2_history(data, "export", session="ses_quiet_1")
+                self.assertTrue(getattr(exp, "quiet_export_envelope", False))
+                self.assertEqual(fake_worker.run.call_args_list[1].args, ("export",))
+                self.assertEqual(
+                    fake_worker.run.call_args_list[1].kwargs["session"], "ses_quiet_1"
+                )
+                self.assertTrue(fake_worker.run.call_args_list[1].kwargs["wire"])
+
+                # Quiet transport error must NOT authorize post-stop Reader retry!
+                with self.assertRaises(box.BoxError) as transport_err:
+                    box.run_v2_history(data, "export", session="ses_quiet_1")
+                self.assertFalse(
+                    getattr(
+                        transport_err.exception, "history_audited_disconnect", False
+                    )
+                )
+                self.assertFalse(
+                    getattr(
+                        transport_err.exception, "history_source_read_failed", False
+                    )
+                )
+
+                # Kill the quiet lease mid-pass -> next call refuses with lease-ended
+                # BEFORE invoking worker.run!
+                source.child.stdin.close()
+                source.child.wait(timeout=5)
+                calls_before = fake_worker.run.call_count
+                with self.assertRaisesRegex(box.BoxError, r"\(lease-ended\)") as ended:
+                    box.run_v2_history(data, "export", session="ses_quiet_1")
+                self.assertEqual(
+                    getattr(ended.exception, "history_source_category", None),
+                    "lease-ended",
+                )
+                self.assertEqual(fake_worker.run.call_count, calls_before)
+        fake_worker.start.assert_called_once()
+        fake_worker.close.assert_called_once()
+
+        # 2. End-to-end with a REAL LiveExportWorker speaking to _MockLoopbackServer!
+        source.child = spawn_holder()
+        local_cmd = box.ContainerCommand(
+            [sys.executable, "-I", "-S", "-B", "-c", lhs.WORKER_SCRIPT],
+            {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+        )
+        with patch.object(source, "worker_command", return_value=local_cmd):
+            with box._live_export_pass(data):
+                listed = box.list_container_sessions(data)
+                self.assertEqual([s["id"] for s in listed], ["ses_quiet_1"])
+                exported = box.export_container_session(data, "ses_quiet_1")
+                self.assertEqual(exported["info"]["title"], "Quiet One")
+                self.assertEqual(len(exported["messages"]), 1)
+        self.assertEqual(srv.connections, 1)
+
+        # 3. Non-Popen child, unverified start, or mismatched container skips worker!
+        for case, mutate in (
+            ("mock-child", lambda: setattr(source, "child", MagicMock())),
+            ("unverified-start", lambda: setattr(binding, "start_verified", False)),
+            (
+                "wrong-container",
+                lambda: setattr(binding, "container", "d" * 64),
+            ),
+        ):
+            with self.subTest(skip_case=case):
+                source.child = spawn_holder()
+                binding.start_verified = True
+                binding.container = data["container"]
+                mutate()
+                with patch.object(lhs, "LiveExportWorker") as cls:
+                    with box._live_export_pass(data):
+                        self.assertIsNone(box._LIVE_EXPORT_WORKER.get())
+                    cls.assert_not_called()
+
     def test_check_host_service_with_none_inspects_real_host_state(self):
         host_state = self.root / "real-host-state"
         (host_state / "opencode").mkdir(parents=True, mode=0o700)
@@ -1318,6 +1765,549 @@ class LauncherWiringTests(unittest.TestCase):
                     replace=True,
                     state=state,
                     ident="ses_src",
+                )
+
+
+class LiveHistorySyncPreferenceTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        root = Path(
+            self.stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="oc-box-live-sync-pref-")
+            )
+        )
+        self.root = root
+        self.state = root / "state"
+        self.stack.enter_context(
+            patch.dict(
+                os.environ,
+                {"OC_BOX_STATE_HOME": str(self.state), "OC_BOX_CONTAINER": "0"},
+            )
+        )
+        self.project = root / "project"
+        self.project.mkdir()
+        self.path, self.data = box.create_workspace(self.project, "tumbleweed")
+        self.data.update(ready=True, opencode_version="2.5.0")
+        box.atomic_json(self.path, self.data)
+        self.ident = self.data["id"]
+        self.original = self.path.read_bytes()
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def test_parsers_keep_default_none_and_reject_conflicting_flags(self):
+        for parser_fn in (box.parser, workspace_service.web_parser):
+            with self.subTest(parser=parser_fn.__name__):
+                p = parser_fn()
+                default = p.parse_args([])
+                self.assertIsNone(default.live_history_sync)
+                self.assertIsNone(default.live_history_sync_sidebar)
+                self.assertTrue(box.effective_live_history_sync(default))
+                self.assertTrue(box.effective_live_history_sync_sidebar(default))
+                self.assertIs(
+                    p.parse_args(["--live-history-sync"]).live_history_sync, True
+                )
+                self.assertIs(
+                    p.parse_args(["--no-live-history-sync"]).live_history_sync, False
+                )
+                self.assertIs(
+                    p.parse_args(
+                        ["--live-history-sync-sidebar"]
+                    ).live_history_sync_sidebar,
+                    True,
+                )
+                self.assertIs(
+                    p.parse_args(
+                        ["--no-live-history-sync-sidebar"]
+                    ).live_history_sync_sidebar,
+                    False,
+                )
+                for conflict in (
+                    ["--live-history-sync", "--no-live-history-sync"],
+                    ["--live-history-sync-sidebar", "--no-live-history-sync-sidebar"],
+                ):
+                    with (
+                        contextlib.redirect_stderr(io.StringIO()),
+                        self.assertRaises(SystemExit) as raised,
+                    ):
+                        p.parse_args(conflict)
+                    self.assertEqual(raised.exception.code, 2)
+
+    def test_configure_resolution_persistence_coupling_corrupt_and_v1(self):
+        args = box.parser().parse_args([])
+        box.configure_live_history_sync(self.path, self.data, args, "2.5.0")
+        self.assertTrue(box.effective_live_history_sync(args))
+        self.assertTrue(box.effective_live_history_sync_sidebar(args))
+        self.assertFalse((self.path.parent / preferences.FILE_NAME).exists())
+
+        # Disabling sidebar alone persists sidebar=False while live sync stays True.
+        no_sidebar = box.parser().parse_args(["--no-live-history-sync-sidebar"])
+        box.configure_live_history_sync(self.path, self.data, no_sidebar, "2.5.0")
+        self.assertTrue(box.effective_live_history_sync(no_sidebar))
+        self.assertFalse(box.effective_live_history_sync_sidebar(no_sidebar))
+        self.assertIs(
+            preferences.read(self.path, self.ident)["live_history_sync_sidebar"], False
+        )
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+        # Disabling live sync persists live_history_sync=False and preserves sidebar=False.
+        off = box.parser().parse_args(["--no-live-history-sync"])
+        box.configure_live_history_sync(self.path, self.data, off, "2.5.0")
+        self.assertFalse(box.effective_live_history_sync(off))
+        self.assertFalse(box.effective_live_history_sync_sidebar(off))
+        saved = preferences.read(self.path, self.ident)
+        self.assertIs(saved["live_history_sync"], False)
+        self.assertIs(saved["live_history_sync_sidebar"], False)
+
+        # Sidebar startup flags refuse when effective live sync is False.
+        for flag in ("--live-history-sync-sidebar", "--no-live-history-sync-sidebar"):
+            with self.subTest(flag=flag):
+                bad = box.parser().parse_args([flag])
+                with self.assertRaisesRegex(
+                    box.BoxError, "require --live-history-sync"
+                ):
+                    box.configure_live_history_sync(self.path, self.data, bad, "2.5.0")
+                bad_combo = box.parser().parse_args(["--no-live-history-sync", flag])
+                with self.assertRaisesRegex(
+                    box.BoxError, "require --live-history-sync"
+                ):
+                    box.configure_live_history_sync(
+                        self.path, self.data, bad_combo, "2.5.0"
+                    )
+
+        # Re-enabling live sync restores live_history_sync=True while preserving saved sidebar=False!
+        on = box.parser().parse_args(["--live-history-sync"])
+        box.configure_live_history_sync(self.path, self.data, on, "2.5.0")
+        self.assertTrue(box.effective_live_history_sync(on))
+        self.assertFalse(box.effective_live_history_sync_sidebar(on))
+        # Idempotent on same client args (does not rewrite preference file).
+        policy = self.path.parent / preferences.FILE_NAME
+        stamp = policy.stat().st_mtime_ns
+        box.configure_live_history_sync(self.path, self.data, on, "2.5.0")
+        self.assertEqual(policy.stat().st_mtime_ns, stamp)
+
+        # V1 ignores saved preferences without explicit flag, refuses explicit flags.
+        v1_default = box.parser().parse_args([])
+        box.configure_live_history_sync(self.path, self.data, v1_default, "1.19.5")
+        self.assertFalse(box.effective_live_history_sync(v1_default))
+        self.assertFalse(box.effective_live_history_sync_sidebar(v1_default))
+        for flag, expected in (
+            (
+                "--live-history-sync",
+                "--live-history-sync/--no-live-history-sync require native OpenCode 2.x.",
+            ),
+            (
+                "--no-live-history-sync",
+                "--live-history-sync/--no-live-history-sync require native OpenCode 2.x.",
+            ),
+            (
+                "--live-history-sync-sidebar",
+                "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x.",
+            ),
+            (
+                "--no-live-history-sync-sidebar",
+                "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x.",
+            ),
+        ):
+            with self.subTest(v1_flag=flag):
+                v1_explicit = box.parser().parse_args([flag])
+                with self.assertRaisesRegex(box.BoxError, expected):
+                    box.configure_live_history_sync(
+                        self.path, self.data, v1_explicit, "1.19.5"
+                    )
+
+        # Corrupt preference file refuses cleanly even with explicit override.
+        policy.write_text("{corrupt")
+        policy.chmod(0o600)
+        for flags in ((), ("--no-live-history-sync",), ("--live-history-sync",)):
+            with self.subTest(corrupt_flags=flags):
+                corrupt_args = box.parser().parse_args(list(flags))
+                with self.assertRaises(box.BoxError):
+                    box.configure_live_history_sync(
+                        self.path, self.data, corrupt_args, "2.5.0"
+                    )
+                self.assertEqual(policy.read_text(), "{corrupt")
+
+    def test_unrelated_commands_attach_and_v1_are_refused_before_side_effects(self):
+        flags = (
+            "--live-history-sync",
+            "--no-live-history-sync",
+            "--live-history-sync-sidebar",
+            "--no-live-history-sync-sidebar",
+        )
+        non_owning = (
+            ["stop"],
+            ["sync"],
+            ["sync", "--persisted"],
+            ["terminal"],
+            ["terminal", "--maintenance"],
+            ["repair"],
+            ["list"],
+            ["distros"],
+            ["status"],
+            ["--status"],
+            ["--about"],
+            ["--version"],
+            ["--json"],
+            ["credentials"],
+            ["purge"],
+            ["upgrade"],
+        )
+        with (
+            patch.object(box, "check_backend") as backend,
+            patch.object(box, "launch_credentials") as unlock,
+        ):
+            for cmd in non_owning:
+                for flag in flags:
+                    with (
+                        self.subTest(cmd=cmd, flag=flag),
+                        self.assertRaises(box.BoxError),
+                    ):
+                        box.main([*cmd, flag])
+            with contextlib.redirect_stderr(io.StringIO()):
+                for dedicated in (
+                    "tui",
+                    "logs",
+                    "preferences",
+                    "doctor",
+                    "completion",
+                    "backup",
+                    "secrets",
+                ):
+                    with (
+                        self.subTest(dedicated=dedicated),
+                        self.assertRaises(SystemExit),
+                    ):
+                        box.main([dedicated, "--no-live-history-sync"])
+                    with (
+                        self.subTest(dedicated_sidebar=dedicated),
+                        self.assertRaises(SystemExit),
+                    ):
+                        box.main([dedicated, "--no-live-history-sync-sidebar"])
+            # Combining --no-live-history-sync with sidebar flags refuses before backend.
+            for cmd in (["start"], ["reset"], ["web"]):
+                for sflag in (
+                    "--live-history-sync-sidebar",
+                    "--no-live-history-sync-sidebar",
+                ):
+                    with (
+                        self.subTest(combo=(cmd, sflag)),
+                        self.assertRaisesRegex(
+                            box.BoxError, "require --live-history-sync"
+                        ),
+                    ):
+                        box.main([*cmd, "--no-live-history-sync", sflag])
+        backend.assert_not_called()
+        unlock.assert_not_called()
+
+        # Refused when attaching to an already-running controller (TUI, reset, web).
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(workspace_service, "controller_running", return_value=True),
+            patch.object(workspace_service, "attach") as attach,
+            patch.object(box, "launch_credentials") as unlock,
+        ):
+            for flag in flags:
+                for argv, pattern in (
+                    (["start", "--workspace", self.ident, flag], "active V2 workspace"),
+                    (["reset", "--workspace", self.ident, flag], "active V2 workspace"),
+                    (["web", "--workspace", self.ident, flag], "attached web client"),
+                ):
+                    with (
+                        self.subTest(attach_argv=argv),
+                        self.assertRaisesRegex(box.BoxError, pattern),
+                    ):
+                        box.main(argv)
+        attach.assert_not_called()
+        unlock.assert_not_called()
+        self.assertFalse((self.path.parent / preferences.FILE_NAME).exists())
+
+        # V1 refusal precedes workspace creation, reset removal, and credentials.
+        fresh = self.root / "fresh-v1-project"
+        fresh.mkdir()
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(workspace_service, "controller_running", return_value=False),
+            patch.object(box, "detect_opencode_release", return_value="1.19.5"),
+            patch.object(box, "create_workspace") as create,
+            patch.object(box, "remove_resources") as remove,
+            patch.object(box, "launch_credentials") as unlock,
+        ):
+            for flag in flags:
+                for argv in (
+                    ["--project", str(fresh), flag],
+                    ["start", "--workspace", self.ident, flag],
+                    ["reset", "--workspace", self.ident, flag],
+                    ["reset", "--recreate", "--workspace", self.ident, flag],
+                ):
+                    with (
+                        self.subTest(v1_argv=argv),
+                        self.assertRaisesRegex(box.BoxError, "native OpenCode 2.x"),
+                    ):
+                        box.main(argv)
+            create.assert_not_called()
+            remove.assert_not_called()
+            unlock.assert_not_called()
+        self.assertFalse((self.path.parent / preferences.FILE_NAME).exists())
+
+    def test_owning_start_reset_and_web_persist_and_inherit_preferences(self):
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(box, "check_resource_controllers"),
+            patch.object(box, "check_private_output"),
+            patch.object(workspace_service, "controller_running", return_value=False),
+            patch.object(box, "detect_opencode_release", return_value="2.5.0"),
+            patch.object(
+                box, "inspect_owned", return_value={"Id": "f" * 64}
+            ) as inspect,
+            patch.object(box, "remove_resources") as remove,
+            patch.object(
+                box,
+                "launch_credentials",
+                side_effect=lambda *a: contextlib.nullcontext(),
+            ),
+            patch.object(
+                box,
+                "validate_host_drop",
+                side_effect=box.HostImportUnavailable("not interactive"),
+            ),
+            patch.object(box, "launch", return_value=0) as launch,
+        ):
+            # start --no-live-history-sync persists False and resolves effective False.
+            self.assertEqual(
+                box.main(
+                    ["start", "--workspace", self.ident, "--no-live-history-sync"]
+                ),
+                0,
+            )
+            self.assertFalse(box.effective_live_history_sync(launch.call_args.args[2]))
+            self.assertFalse(
+                box.effective_live_history_sync_sidebar(launch.call_args.args[2])
+            )
+            self.assertIs(
+                preferences.read(self.path, self.ident)["live_history_sync"], False
+            )
+            workspace_data = box.read_json(self.path)
+            self.assertNotIn("live_history_sync", workspace_data)
+            self.assertNotIn("live_history_sync_sidebar", workspace_data)
+
+            # Subsequent web launch with no flag inherits saved False.
+            self.assertEqual(
+                box.main(["web", "--workspace", self.ident, "--no-open"]), 0
+            )
+            self.assertFalse(box.effective_live_history_sync(launch.call_args.args[2]))
+
+            # reset --plan with sidebar flag while live_history_sync is saved False refuses!
+            with self.assertRaisesRegex(box.BoxError, "require --live-history-sync"):
+                box.main(
+                    [
+                        "reset",
+                        "--plan",
+                        "--workspace",
+                        self.ident,
+                        "--live-history-sync-sidebar",
+                    ]
+                )
+
+            # web --live-history-sync --no-live-history-sync-sidebar re-enables sync & hides sidebar.
+            self.assertEqual(
+                box.main(
+                    [
+                        "web",
+                        "--workspace",
+                        self.ident,
+                        "--no-open",
+                        "--live-history-sync",
+                        "--no-live-history-sync-sidebar",
+                    ]
+                ),
+                0,
+            )
+            self.assertTrue(box.effective_live_history_sync(launch.call_args.args[2]))
+            self.assertFalse(
+                box.effective_live_history_sync_sidebar(launch.call_args.args[2])
+            )
+            saved = preferences.read(self.path, self.ident)
+            self.assertIs(saved["live_history_sync"], True)
+            self.assertIs(saved["live_history_sync_sidebar"], False)
+
+            # reset --workspace ID --live-history-sync-sidebar uses existing container (no rebuild) & saves True.
+            self.assertEqual(
+                box.main(
+                    ["reset", "--workspace", self.ident, "--live-history-sync-sidebar"]
+                ),
+                0,
+            )
+            remove.assert_not_called()
+            self.assertTrue(box.effective_live_history_sync(launch.call_args.args[2]))
+            self.assertTrue(
+                box.effective_live_history_sync_sidebar(launch.call_args.args[2])
+            )
+            self.assertIs(
+                preferences.read(self.path, self.ident)["live_history_sync_sidebar"],
+                True,
+            )
+
+            # reset with missing container does NOT persist preferences!
+            inspect.return_value = None
+            with self.assertRaisesRegex(box.BoxError, "container is missing"):
+                box.main(["reset", "--workspace", self.ident, "--no-live-history-sync"])
+            self.assertIs(
+                preferences.read(self.path, self.ident)["live_history_sync"], True
+            )
+
+    def _make_eligible_owner(self):
+        owner = object.__new__(workspace_service.Owner)
+        owner.connection = {
+            "url": "http://127.0.0.1:42424",
+            "password": "p" * 48,
+            "workspace": self.ident,
+        }
+        owner.ready = True
+        owner.closing = True
+        owner.clients = 0
+        owner._named_stop_token = None
+        owner._guest_stop_token = None
+        owner._stop_token = workspace_control.capture(self.path)
+        owner.publish = MagicMock()
+        owner.wait_clients = MagicMock()
+        return owner
+
+    def test_launch_client_gates_live_background_sync_and_sidebar_while_keeping_quit_sync(
+        self,
+    ):
+        for command, live_enabled, sidebar_enabled, expect_bg, expect_sidebar in (
+            ("start", True, True, True, True),
+            ("start", True, False, True, False),
+            ("start", False, True, False, False),
+            ("reset", False, True, False, False),
+            ("web", True, True, True, False),
+            ("web", False, True, False, False),
+        ):
+            with self.subTest(
+                command=command,
+                live_enabled=live_enabled,
+                sidebar_enabled=sidebar_enabled,
+            ):
+                owner = self._make_eligible_owner()
+                args = box.parser().parse_args(
+                    ["start" if command == "web" else command]
+                )
+                args.command = command
+                args._live_history_sync_enabled = live_enabled
+                args._live_history_sync_sidebar_enabled = sidebar_enabled
+                args._live_history_sync_resolved = True
+
+                fake_sync = MagicMock()
+                fake_sync._stop_event = threading.Event()
+                fake_sync.is_alive.return_value = False
+                fake_sync.stop.return_value = {"clean_stop": True}
+                seen_quit_conn = []
+
+                def capture_sync_sessions(path, data):
+                    seen_quit_conn.append(box._QUIT_EXPORT_CONNECTION.get())
+
+                token = workspace_service._LIVE_WORKER_CONNECTION.set(owner.connection)
+                try:
+                    with (
+                        patch.object(
+                            box, "refresh_sessions", return_value={"last": "ses_demo"}
+                        ),
+                        patch.object(
+                            host_archive_service, "_can_pin_child", return_value=True
+                        ),
+                        patch.object(
+                            lhs, "LiveBackgroundSync", return_value=fake_sync
+                        ) as bg_cls,
+                        patch.object(
+                            workspace_service,
+                            "client_command",
+                            return_value=["native-tui"],
+                        ) as client_cmd,
+                        patch.object(box, "run_native_tui", return_value=0),
+                        patch.object(workspace_service, "web_session", return_value=0),
+                        patch.object(workspace_service, "wait_history") as wait_hist,
+                        patch.object(
+                            box, "sync_sessions", side_effect=capture_sync_sessions
+                        ),
+                    ):
+                        code = box.launch_client(
+                            self.path, self.data, args, "2.5.0", None, owner
+                        )
+                finally:
+                    workspace_service._LIVE_WORKER_CONNECTION.reset(token)
+
+                self.assertEqual(code, 0)
+                if expect_bg:
+                    bg_cls.assert_called_once()
+                    fake_sync.start.assert_called_once()
+                    fake_sync.stop.assert_called_once()
+                else:
+                    bg_cls.assert_not_called()
+                    fake_sync.start.assert_not_called()
+                if command != "web":
+                    self.assertEqual(
+                        client_cmd.call_args.kwargs.get(
+                            "live_history_sync_sidebar", False
+                        ),
+                        expect_sidebar,
+                    )
+                # Authoritative Quit sync stays active even when LiveBackgroundSync is off!
+                wait_hist.assert_called_once()
+                self.assertEqual(len(seen_quit_conn), 1)
+                if command in ("start", "reset"):
+                    self.assertIs(seen_quit_conn[0], owner.connection)
+
+    def test_client_command_sets_live_history_sync_sidebar_env_only_for_interactive_tui(
+        self,
+    ):
+        connection = {
+            "url": "http://127.0.0.1:42424",
+            "password": "p" * 48,
+            "workspace": self.ident,
+        }
+        tui_argv = [
+            box.CONTAINER_OPENCODE,
+            box.container_project(self.data),
+            "--server",
+            connection["url"],
+        ]
+
+        def env_names(arguments, *, interactive=True, ui_owner=True, sidebar=False):
+            cmd = workspace_service.client_command(
+                box,
+                self.data,
+                connection,
+                arguments,
+                interactive=interactive,
+                ui_owner=ui_owner,
+                live_history_sync_sidebar=sidebar,
+            )
+            return json.loads(cmd[cmd.index("-c") + 2])
+
+        self.assertEqual(
+            env_names(tui_argv, sidebar=True).get("OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR"),
+            "1",
+        )
+        self.assertEqual(
+            env_names(tui_argv, ui_owner=False, sidebar=True).get(
+                "OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR"
+            ),
+            "1",
+        )
+        self.assertNotIn(
+            "OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR", env_names(tui_argv, sidebar=False)
+        )
+        # Non-TUI or non-interactive commands never receive the sidebar env flag.
+        for non_tui, interactive in (
+            ([box.CONTAINER_OPENCODE, "api", "get", "/api/info"], False),
+            ([box.CONTAINER_OPENCODE, "export", "ses_demo"], False),
+            (["python3", "-c", "session-terminal"], True),
+            (tui_argv, False),
+        ):
+            with self.subTest(non_tui=non_tui, interactive=interactive):
+                self.assertNotIn(
+                    "OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR",
+                    env_names(non_tui, interactive=interactive, sidebar=True),
                 )
 
 

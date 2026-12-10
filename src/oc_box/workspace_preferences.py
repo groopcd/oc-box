@@ -2,8 +2,9 @@
 
 The preference is a request for future TUI clients, not native-version/terminal
 compatibility or live activation. Absent preferences mean host_drop=True,
-host_clipboard=False, host_clipboard_symlinks=True, host file opening follows
-the installation policy, and there is no launcher image-preview override.
+host_clipboard=False, host_clipboard_symlinks=True, live_history_sync=True,
+live_history_sync_sidebar=True, host file opening follows the installation
+policy, and there is no launcher image-preview override.
 Reads never create directories, files or locks. Only an intentional setter
 writes, using a distinct per-workspace lock and an atomic private-file replace.
 
@@ -31,6 +32,8 @@ import time
 DEFAULT_HOST_DROP = True
 DEFAULT_HOST_CLIPBOARD = False
 DEFAULT_HOST_CLIPBOARD_SYMLINKS = True
+DEFAULT_LIVE_HISTORY_SYNC = True
+DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR = True
 DEFAULT_STARTUP_LOGO = "graphics"
 STARTUP_LOGOS = ("ascii", "graphics")
 ADDON_DEFAULTS = {"activity-timeline": False, "inline-timestamps": False}
@@ -54,6 +57,10 @@ INVALID_VALUE = "Host drop preference must be a boolean."
 INVALID_CLIPBOARD_VALUE = "Host clipboard preferences must be booleans."
 INVALID_HOST_FILE_OPEN = "Host file open preference must be a boolean."
 INVALID_IMAGE_PREVIEW = "Image preview preference must be a boolean."
+INVALID_LIVE_HISTORY_SYNC = "Live history sync preference must be a boolean."
+INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
+    "Live history sync sidebar preference must be a boolean."
+)
 INVALID_ADDON = "A known add-on and a boolean setting are required."
 INVALID_STARTUP_LOGO = "Startup logo preference must be ascii or graphics."
 UNSAFE_STORAGE = "Workspace preference storage is unsafe or unavailable."
@@ -379,6 +386,8 @@ def _preferences(directory):
                 "host_clipboard_symlinks",
                 "host_file_open",
                 "image_preview",
+                "live_history_sync",
+                "live_history_sync_sidebar",
             )
         )
     ):
@@ -641,6 +650,8 @@ def set_preferences(
     host_clipboard_symlinks=None,
     host_file_open=None,
     image_preview=None,
+    live_history_sync=None,
+    live_history_sync_sidebar=None,
     startup_logo=None,
     addon=None,
 ):
@@ -652,6 +663,12 @@ def set_preferences(
         ("host_clipboard_symlinks", host_clipboard_symlinks, INVALID_CLIPBOARD_VALUE),
         ("host_file_open", host_file_open, INVALID_HOST_FILE_OPEN),
         ("image_preview", image_preview, INVALID_IMAGE_PREVIEW),
+        ("live_history_sync", live_history_sync, INVALID_LIVE_HISTORY_SYNC),
+        (
+            "live_history_sync_sidebar",
+            live_history_sync_sidebar,
+            INVALID_LIVE_HISTORY_SYNC_SIDEBAR,
+        ),
     ):
         if value is not None:
             if type(value) is not bool:
@@ -741,6 +758,18 @@ def parser():
         metavar="on|off",
         help="save the launcher image-preview override for future owning native V2 start/reset launches (default: off)",
     )
+    result.add_argument(
+        "--live-history-sync",
+        choices=("on", "off"),
+        metavar="on|off",
+        help="save whether future owning V2 launches run paced background history sync (default: on)",
+    )
+    result.add_argument(
+        "--live-history-sync-sidebar",
+        choices=("on", "off"),
+        metavar="on|off",
+        help="save whether future owning V2 TUI clients show live history sync status in the right sidebar when live sync is enabled (default: on)",
+    )
     output = result.add_mutually_exclusive_group()
     output.add_argument(
         "--json", action="store_true", help="emit machine-readable preference status"
@@ -786,6 +815,22 @@ def _table(value, source, changed):
                 "Image preview override",
                 "enabled" if value.get("image_preview", False) else "disabled",
                 "saved" if "image_preview" in value else "default",
+            ),
+            (
+                "Live history sync",
+                "enabled"
+                if value.get("live_history_sync", DEFAULT_LIVE_HISTORY_SYNC)
+                else "disabled",
+                "saved" if "live_history_sync" in value else "default",
+            ),
+            (
+                "Live history sync sidebar",
+                "enabled"
+                if value.get(
+                    "live_history_sync_sidebar", DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR
+                )
+                else "disabled",
+                "saved" if "live_history_sync_sidebar" in value else "default",
             ),
             (
                 "Startup logo",
@@ -897,6 +942,8 @@ def cli(box, args):
                 "host_clipboard_symlinks",
                 "host_file_open",
                 "image_preview",
+                "live_history_sync",
+                "live_history_sync_sidebar",
             )
             if getattr(args, name) is not None
         }
@@ -922,7 +969,13 @@ def cli(box, args):
         # fields in the established JSON shape for existing preferences.
         projected.update(
             (name, value[name])
-            for name in ("host_file_open", "image_preview", "startup_logo")
+            for name in (
+                "host_file_open",
+                "image_preview",
+                "live_history_sync",
+                "live_history_sync_sidebar",
+                "startup_logo",
+            )
             if name in value
         )
         if changed:
@@ -939,6 +992,8 @@ def cli(box, args):
             ("host_clipboard_symlinks", "host clipboard symlink"),
             ("host_file_open", "host file open"),
             ("image_preview", "image preview override"),
+            ("live_history_sync", "live history sync"),
+            ("live_history_sync_sidebar", "live history sync sidebar"),
         ):
             if name in updates:
                 print(
@@ -953,6 +1008,14 @@ def cli(box, args):
         if "image_preview" in updates:
             print(
                 "The image preview override changes on the next owning native V2 launch."
+            )
+        if "live_history_sync" in updates:
+            print(
+                "Live background history sync changes on the next owning native V2 launch; final Quit sync remains enabled."
+            )
+        if "live_history_sync_sidebar" in updates:
+            print(
+                "The live history sync sidebar changes on the next owning native V2 TUI launch when live history sync is enabled."
             )
     else:
         print(
@@ -970,6 +1033,12 @@ def cli(box, args):
                 DEFAULT_HOST_CLIPBOARD_SYMLINKS,
             ),
             ("image_preview", "Image preview override", False),
+            ("live_history_sync", "Live history sync", DEFAULT_LIVE_HISTORY_SYNC),
+            (
+                "live_history_sync_sidebar",
+                "Live history sync sidebar",
+                DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR,
+            ),
         ):
             print(
                 label
