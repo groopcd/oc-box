@@ -23,6 +23,7 @@ if __package__:
         web_named_protocol,
         web_named_headers,
     )
+    from .web_studio_guest_resident_producer import HeldResidentOwner
 else:
     import history_recovery
     import status_report
@@ -32,6 +33,7 @@ else:
     import web_manager_data
     import web_named_protocol
     import web_named_headers
+    from web_studio_guest_resident_producer import HeldResidentOwner
 
 
 class ReadKind(Enum):
@@ -253,16 +255,32 @@ def _pinned_directory(path):
         os.close(fd)
 
 
+def _owner_engine_env(owner):
+    if type(owner) is HeldResidentOwner:
+        if not owner._same_custody():
+            raise web_manager_data.ManagerDataError()
+        return owner._producer._proof._engine_env
+    return owner._engine_env
+
+
 def original_workspace_read(owner, identity, query, *, deadline, current):
     """Use only the original owner/registration and the closed document query."""
+    resident = type(owner) is HeldResidentOwner
 
     def require_current():
-        if owner._identity is not identity or monotonic() >= deadline or not current():
+        current_identity = owner.identity if resident else owner._identity
+        if (
+            current_identity is not identity
+            or (resident and not owner._same_custody())
+            or monotonic() >= deadline
+            or not current()
+        ):
             raise web_manager_data.ManagerDataError()
 
     if type(query) is not ReadQuery or query.session_step is not None:
         raise web_manager_data.ManagerDataError()
     require_current()
+    engine_env = _owner_engine_env(owner)
     scope = web_manager_data.WorkspaceScope(
         identity.workspace_id, identity.container_id
     )
@@ -298,13 +316,18 @@ def original_workspace_read(owner, identity, query, *, deadline, current):
             query,
             deadline=deadline,
             require_current=require_current,
+            engine_env=engine_env,
         )
     collector._current()
     require_current()
     return result
 
 
-def _original_report(owner, identity, collector, query, *, deadline, require_current):
+def _original_report(
+    owner, identity, collector, query, *, deadline, require_current, engine_env=None
+):
+    if engine_env is None:
+        engine_env = _owner_engine_env(owner)
     box, scope, record = collector._box, collector._scope, collector._record
     status = query.kind is ReadKind.STATUS
     measure = query.kind is ReadKind.MEASURE
@@ -345,7 +368,7 @@ def _original_report(owner, identity, collector, query, *, deadline, require_cur
                 check=False,
                 private=True,
                 timeout=remaining,
-                env=owner._engine_env,
+                env=engine_env,
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=subprocess.DEVNULL,
@@ -441,7 +464,7 @@ def _original_report(owner, identity, collector, query, *, deadline, require_cur
                     cwd=f"/proc/self/fd/{fd}",
                     pass_fds=(fd,),
                     timeout=remaining,
-                    env=owner._engine_env,
+                    env=engine_env,
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.DEVNULL,
