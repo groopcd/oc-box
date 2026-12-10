@@ -83,7 +83,7 @@ _CALL_SECONDS = 0.6
 _NAVIGATION_SECONDS = 60
 # Only fixed first-party structure from web_manager_page and web_studio_composer.
 _STRUCTURE = frozenset(
-    ("landmark", "section", "panel", "filler", "grouping", "redundant object")
+    ("landmark", "section", "panel", "filler", "grouping", "redundant object", "header")
 )
 _COMPOSER_DIVS = (
     ("id", "workspace-studio-composer"),
