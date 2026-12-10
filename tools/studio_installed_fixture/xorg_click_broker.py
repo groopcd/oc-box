@@ -688,6 +688,7 @@ class RootActionBroker(_Endpoint):
         actor = self._actor
         parent, peer = wire.private_pair()
         with parent, peer:
+            parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             peer.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             wire.send(
                 self._control, wire._LOAN + auth + pack("!Q", expiry), (peer.fileno(),)
