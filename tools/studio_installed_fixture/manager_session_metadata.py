@@ -106,8 +106,8 @@ def _rows(image, project, directory, chat, deadline):
             and len(title.encode("utf-8")) <= 160
             and (parent is None or (type(parent) is str and _ID.fullmatch(parent)))
             and (archived is None or (type(archived) is int and 0 < archived < 2**53))
-            and (actual_project, path, subpath, workspace)
-            == (project, directory, None, None)
+            and (actual_project, path, workspace) == (project, directory, None)
+            and subpath in (None, "")
         )
         rows[ident] = SessionRow(ident, title, parent, archived is not None)
     _require(rows.get(chat) == SessionRow(chat, profile.SEED_TITLE, None, False))
