@@ -469,7 +469,7 @@ else:
         self.assertIn("AAAA", wide.line("KEY: ", 40)[0])
 
     def test_view_secret_tty_starts_masked_reveals_on_ctrl_r_and_erases_on_close(self):
-        for ending in (b"\n", b"\x1b", b"q", b"\x03"):
+        for ending in (b"\n", b"\x1b", b"\x1b\x1b", b"q", b"\x03"):
             with self.subTest(ending=ending):
                 master, slave = pty.openpty()
                 fcntl.ioctl(
@@ -503,8 +503,8 @@ else:
                             output.extend(chunk)
                     self.assertIn(b"masked", output)
                     self.assertNotIn(VALUE.encode(), output)
-                    # Reveal with Ctrl+R, then verify plaintext appears only on /dev/tty.
-                    os.write(master, b"\x12")
+                    # A malformed CSI prefix (Alt+[ + Ctrl+R) must not wedge Ctrl+R or close.
+                    os.write(master, b"\x1b[\x12")
                     while VALUE.encode() not in output and time.monotonic() < deadline:
                         if select.select([master], [], [], 0.1)[0]:
                             try:

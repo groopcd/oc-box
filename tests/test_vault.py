@@ -335,18 +335,29 @@ class EncryptedVaultTests(VaultFixture):
         self.encrypted({"EXAMPLE_TOKEN": VALUE, "OTHER_TOKEN": "other-secret"})
         before = self.path.read_bytes()
         viewed = []
+        lock_free = []
+
+        def check_unlocked_viewer(prompt, val):
+            import fcntl
+
+            fd = os.open(self.path.parent / ".vault.lock", os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_free.append(True)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+            viewed.append((prompt, val))
+
         with (
             patch.object(vault, "hidden", return_value=PASSPHRASE),
-            patch.object(
-                vault,
-                "inspect_value",
-                side_effect=lambda prompt, val: viewed.append((prompt, val)),
-            ),
+            patch.object(vault, "inspect_value", side_effect=check_unlocked_viewer),
             contextlib.redirect_stdout(io.StringIO()) as stdout,
             contextlib.redirect_stderr(io.StringIO()) as stderr,
         ):
             vault.manage("get", "EXAMPLE_TOKEN", path=self.path)
         self.assertEqual(viewed, [("EXAMPLE_TOKEN: ", VALUE)])
+        self.assertEqual(lock_free, [True])
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(stderr.getvalue(), "")
         self.assertEqual(self.path.read_bytes(), before)

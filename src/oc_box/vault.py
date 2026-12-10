@@ -496,6 +496,7 @@ def manage(action, name=None, *, path=None, min_passphrase_length=None):
     if action in ("set", "get", "remove"):
         validate_name(name)
     target = vault_path() if path is None else Path(path)
+    selected_for_view = None
     with locked(target, create=action == "init"):
         if action == "init":
             if target.exists() or target.is_symlink():
@@ -523,27 +524,33 @@ def manage(action, name=None, *, path=None, min_passphrase_length=None):
                 raise VaultError(
                     "Credential name is not present; vault was not changed."
                 )
-            selected = values[name]
+            selected_for_view = values[name]
             values.clear()
-            inspect_value(f"{name}: ", selected)
-            return
-        if action == "set":
-            value = hidden("Secret value: ", allow_reveal=True, maximum=MAX_SECRET)
-            validate_value(value)
-            if value != hidden(
-                "Confirm secret value: ", allow_reveal=True, maximum=MAX_SECRET
-            ):
-                raise VaultError("Secret values do not match; vault was not changed.")
-            values[name] = value
-        elif action == "remove":
-            if name not in values:
-                raise VaultError(
-                    "Credential name is not present; vault was not changed."
-                )
-            del values[name]
-        elif action == "passwd":
-            passphrase = new_passphrase(minimum)
+            passphrase = None
+            envelope = None
         else:
-            raise VaultError("Unknown vault operation.")
-        write_encrypted(target, values, passphrase)
-        print("Encrypted vault updated.")
+            if action == "set":
+                value = hidden("Secret value: ", allow_reveal=True, maximum=MAX_SECRET)
+                validate_value(value)
+                if value != hidden(
+                    "Confirm secret value: ", allow_reveal=True, maximum=MAX_SECRET
+                ):
+                    raise VaultError(
+                        "Secret values do not match; vault was not changed."
+                    )
+                values[name] = value
+            elif action == "remove":
+                if name not in values:
+                    raise VaultError(
+                        "Credential name is not present; vault was not changed."
+                    )
+                del values[name]
+            elif action == "passwd":
+                passphrase = new_passphrase(minimum)
+            else:
+                raise VaultError("Unknown vault operation.")
+            write_encrypted(target, values, passphrase)
+            print("Encrypted vault updated.")
+            return
+    if selected_for_view is not None:
+        inspect_value(f"{name}: ", selected_for_view)

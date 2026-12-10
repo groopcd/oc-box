@@ -394,6 +394,9 @@ def view_secret(prompt, value):
                         if len(pending) == 1:
                             closed = True
                             return
+                    if pending.startswith(b"\x1b\x1b"):
+                        closed = True
+                        return
                     key = next((key for key in KEYS if pending.startswith(key)), None)
                     if key is not None:
                         viewer.key(KEYS[key])
@@ -406,7 +409,9 @@ def view_secret(prompt, value):
                             del pending[: sequence.end()]
                         elif pending.startswith(b"\x1bO") and len(pending) >= 3:
                             del pending[:3]
-                        elif len(pending) < 32 and pending.startswith(b"\x1b["):
+                        elif len(pending) < 32 and re.fullmatch(
+                            rb"\x1b\[[0-?]*[ -/]*", pending
+                        ):
                             break
                         else:
                             del pending[: min(2, len(pending))]
@@ -562,7 +567,9 @@ def read_secret(prompt, *, allow_reveal=False, maximum=1024, purpose=None):
                             del pending[: sequence.end()]
                         elif pending.startswith(b"\x1bO") and len(pending) >= 3:
                             del pending[:3]
-                        elif len(pending) < 32 and pending.startswith(b"\x1b["):
+                        elif len(pending) < 32 and re.fullmatch(
+                            rb"\x1b\[[0-?]*[ -/]*", pending
+                        ):
                             break
                         else:
                             # Drop an unrecognized Alt/key sequence as a unit,

@@ -2539,10 +2539,9 @@ Actions: `init` creates an empty vault after entering/confirming a passphrase;
 it never overwrites an existing vault. `set NAME` unlocks, then enters/confirms
 the secret value and creates or replaces that entry. `get NAME` unlocks and
 opens a read-only controlling-terminal viewer for that entry starting masked;
-press **Ctrl+R** to reveal or re-hide it, **Left**/**Right**/**Home**/**End**
-(or **Ctrl+A**/**Ctrl+E**) to scroll long values, and **Enter**, **Esc**, or
-**q** to erase the line and exit without writing to stdout, stderr, pipes, or
-files. `list` unlocks and prints only sorted names, never values. `remove NAME`
+press Ctrl+R to reveal or re-hide it, Left/Right/Home/End (or Ctrl+A/Ctrl+E)
+to scroll long values, and Enter, Esc, or q to erase the line and exit without
+writing to stdout, stderr, pipes, or files. `list` unlocks and prints only sorted names, never values. `remove NAME`
 unlocks and deletes the named entry; a missing entry causes a clear error
 without changes. `passwd` unlocks with the old passphrase and asks for a new
 confirmed passphrase. No plaintext stdout dump, clipboard export, insecure batch

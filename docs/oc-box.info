@@ -2824,16 +2824,15 @@ Actions: ‘init’ creates an empty vault after entering/confirming a
 passphrase; it never overwrites an existing vault.  ‘set NAME’ unlocks,
 then enters/confirms the secret value and creates or replaces that
 entry.  ‘get NAME’ unlocks and opens a read-only controlling-terminal
-viewer for that entry starting masked; press **Ctrl+R** to reveal or
-re-hide it, **Left**/**Right**/**Home**/**End** (or
-**Ctrl+A**/**Ctrl+E**) to scroll long values, and **Enter**, **Esc**, or
-**q** to erase the line and exit without writing to stdout, stderr,
-pipes, or files.  ‘list’ unlocks and prints only sorted names, never
-values.  ‘remove NAME’ unlocks and deletes the named entry; a missing
-entry causes a clear error without changes.  ‘passwd’ unlocks with the
-old passphrase and asks for a new confirmed passphrase.  No plaintext
-stdout dump, clipboard export, insecure batch password option, or
-automated env-file import is provided.  ‘oc-box secrets --help’
+viewer for that entry starting masked; press Ctrl+R to reveal or re-hide
+it, Left/Right/Home/End (or Ctrl+A/Ctrl+E) to scroll long values, and
+Enter, Esc, or q to erase the line and exit without writing to stdout,
+stderr, pipes, or files.  ‘list’ unlocks and prints only sorted names,
+never values.  ‘remove NAME’ unlocks and deletes the named entry; a
+missing entry causes a clear error without changes.  ‘passwd’ unlocks
+with the old passphrase and asks for a new confirmed passphrase.  No
+plaintext stdout dump, clipboard export, insecure batch password option,
+or automated env-file import is provided.  ‘oc-box secrets --help’
 describes the action syntax.
 
 Input feedback shows a mask and character count for typing and pasting.
@@ -6301,20 +6300,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5945
 Node: Commands11925
-Node: Options193792
-Node: Lifecycle and persistence271674
-Node: Distribution images274093
-Node: Sessions and recovery279170
-Node: Devices and host permissions285856
-Node: Resource reports288213
-Node: Configuration and environment290324
-Node: Files301705
-Node: Exit status312615
-Node: Examples314023
-Node: Troubleshooting316191
-Node: Installation and manuals328858
-Node: Authors and license339048
-Node: See also339655
+Node: Options193752
+Node: Lifecycle and persistence271634
+Node: Distribution images274053
+Node: Sessions and recovery279130
+Node: Devices and host permissions285816
+Node: Resource reports288173
+Node: Configuration and environment290284
+Node: Files301665
+Node: Exit status312575
+Node: Examples313983
+Node: Troubleshooting316151
+Node: Installation and manuals328818
+Node: Authors and license339008
+Node: See also339615
 
 End Tag Table
 
