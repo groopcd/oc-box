@@ -1458,7 +1458,7 @@ def find_workspace(project=None, workspace_id=None, *, allow_identity_change=Fal
     return path, data
 
 
-def create_workspace(project, distro):
+def create_workspace(project, distro, *, extra=None):
     ident = uuid.uuid4().hex
     folder = state_root() / "workspaces" / ident
     folder.mkdir(parents=True, mode=0o700)
@@ -1477,6 +1477,9 @@ def create_workspace(project, distro):
         "memory": "8g",
         "pids": 2048,
     }
+    if extra:
+        updates = extra(ident) if callable(extra) else extra
+        data.update(updates)
     workspace_identity.record(data, *workspace_identity.snapshot(project))
     path = folder / "workspace.json"
     atomic_json(path, data)
@@ -6198,6 +6201,7 @@ def resource_ids(kind, ident):
 
 def remove_resources(data, *, keep_home=False):
     # Only resources carrying this exact workspace ownership label are eligible.
+    removed_volumes = set()
     for kind in ("container", "volume", "network"):
         if kind == "volume" and keep_home:
             continue
@@ -6224,6 +6228,33 @@ def remove_resources(data, *, keep_home=False):
                     ident,
                     capture=True,
                 )
+            if kind == "volume":
+                removed_volumes.add(ident)
+    slot_volume = data.get("slot_volume")
+    if (
+        not keep_home
+        and isinstance(slot_volume, str)
+        and slot_volume
+        and slot_volume not in removed_volumes
+    ):
+        try:
+            expected_slot = runtime_slot.slot_volume_name(data.get("id"))
+        except runtime_slot.SlotError:
+            raise BoxError("Invalid workspace ID for runtime slot volume.") from None
+        if slot_volume != expected_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+        exists = podman("volume", "exists", slot_volume, capture=True, check=False)
+        if exists.returncode == 0:
+            info = json.loads(
+                podman("volume", "inspect", slot_volume, capture=True).stdout
+            )[0]
+            if not runtime_slot.is_valid_slot_volume_info(
+                info, sys.modules[__name__], data["id"], slot_volume
+            ):
+                raise BoxError(f"Ownership mismatch for volume {slot_volume}")
+            podman("volume", "rm", slot_volume, capture=True)
+        elif exists.returncode != 1:
+            raise BoxError(f"Cannot check runtime slot volume {slot_volume}.")
     # Base images are shared cache. Never prune them globally.
 
 
@@ -6269,7 +6300,9 @@ def purge(path, data, args):
         or runtime_safeguard.entrypoint_migration.durable_registry(data)
     ):
         raise BoxError(_GUARDED_PURGE_RESELECT)
-    if not data.get("restore_incomplete") or args.all or args.delete_sessions:
+    uninitialized_slot = bool(data.get("slot_volume")) and data.get("ready") is False
+    skip_history = bool(data.get("restore_incomplete")) or uninitialized_slot
+    if not skip_history or args.all or args.delete_sessions:
         try:
             dependencies.require("history")
         except dependencies.DependencyError as exc:
@@ -6293,7 +6326,7 @@ def purge(path, data, args):
             + data["id"]
             + "' to retain project files and host history."
         )
-    if not data.get("restore_incomplete") or args.all or args.delete_sessions:
+    if not skip_history or args.all or args.delete_sessions:
         release = detect_opencode_release()
         if opencode_compat.major(release) != opencode_compat.major(
             data.get("opencode_version", "1.0.0")
@@ -6315,7 +6348,7 @@ def purge(path, data, args):
     try:
         if (
             not (args.delete_sessions or args.all)
-            and not data.get("restore_incomplete")
+            and not skip_history
             and inspect_owned(data)
             and Path(data["project"]).is_dir()
         ):
@@ -8026,18 +8059,26 @@ def _main_command(args, argv):
             runtime_safeguard.entrypoint_migration.engine_environment(
                 sys.modules[__name__]
             )
+            runtime_safeguard.check_slot_engine(sys.modules[__name__])
         args._opencode_release = version
-        path, data = create_workspace(project, chosen_distro)
         if getattr(args, "runtime_slots", False):
-            data["slot_volume"] = runtime_slot.slot_volume_name(data["id"])
-            data["opencode_version"] = version
-            data["ready"] = False
-            for name in ("cpus", "memory"):
-                if getattr(args, name):
-                    data[name] = getattr(args, name)
-            if args.pids_limit is not None:
-                data["pids"] = args.pids_limit
-            atomic_json(path, data)
+
+            def _slot_extra(ident):
+                updates = {
+                    "slot_volume": runtime_slot.slot_volume_name(ident),
+                    "opencode_version": version,
+                    "ready": False,
+                }
+                for name in ("cpus", "memory"):
+                    if getattr(args, name):
+                        updates[name] = getattr(args, name)
+                if args.pids_limit is not None:
+                    updates["pids"] = args.pids_limit
+                return updates
+
+            path, data = create_workspace(project, chosen_distro, extra=_slot_extra)
+        else:
+            path, data = create_workspace(project, chosen_distro)
     if data.get("version") != 2:
         raise BoxError(
             "This workspace uses the retired experimental tool-routing design. Purge it with the older launcher before creating a new environment."
@@ -8309,7 +8350,16 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             raise BoxError("--runtime-slots does not support Alpine.")
         if args.distro and distro_name(args.distro) != data["distro"]:
             raise BoxError(
-                f"Existing workspace uses {data['distro']}. Use 'oc-box reset --recreate --distro {args.distro}' to switch."
+                f"Existing digest-slot workspace uses {data['distro']}; "
+                "changing the distribution is unavailable on a digest-slot workspace."
+            )
+        if getattr(args, "import_session", None):
+            raise BoxError("--runtime-slots cannot be used with --import-session.")
+        if getattr(args, "convert_legacy_container", False) or getattr(
+            args, "rebuild_legacy_container", False
+        ):
+            raise BoxError(
+                "--runtime-slots cannot be combined with legacy container conversion or rebuild."
             )
         if data.get("devices") or args.device or args.clear_devices:
             raise BoxError(
@@ -8321,25 +8371,36 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             )
         engine_env = migration.engine_environment(sys.modules[__name__])
         if inspect_owned(data, local_only=True, env=engine_env) is None:
-            slot_version = (
-                data.get("opencode_version")
-                or getattr(args, "_opencode_release", None)
-                or detect_opencode_release()
+            live_version = (
+                getattr(args, "_opencode_release", None) or detect_opencode_release()
             )
             if (
-                opencode_compat.major(slot_version) != 2
-                or runtime_safeguard.release_key(slot_version) is None
+                opencode_compat.major(live_version) != 2
+                or runtime_safeguard.release_key(live_version) is None
             ):
                 raise BoxError(
                     "--runtime-slots requires a stable native OpenCode 2.x release."
                 )
-            data["opencode_version"] = slot_version
+            recorded_version = data.get("opencode_version")
+            if recorded_version is not None:
+                recorded_key = runtime_safeguard.release_key(recorded_version)
+                if recorded_key is None or (
+                    runtime_safeguard.release_key(live_version) < recorded_key
+                ):
+                    raise BoxError(
+                        "The host OpenCode release is below or outside this digest-slot "
+                        "workspace's recorded OpenCode 2.x baseline."
+                    )
+            if args.pids_limit is not None and args.pids_limit < 32:
+                raise BoxError("--pids-limit must be at least 32.")
+            runtime_safeguard.check_slot_engine(sys.modules[__name__])
+            args._opencode_release = live_version
+            if recorded_version is None:
+                data["opencode_version"] = live_version
             for name in ("cpus", "memory"):
                 if getattr(args, name):
                     data[name] = getattr(args, name)
             if args.pids_limit is not None:
-                if args.pids_limit < 32:
-                    raise BoxError("--pids-limit must be at least 32.")
                 data["pids"] = args.pids_limit
             create_container(
                 path,
@@ -8348,9 +8409,15 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
                 slot_volume=expected_slot,
             )
             created_slot_container = True
+    pre_enrollment_slot_purge = (
+        args.command == "purge"
+        and record is None
+        and bool(data.get("slot_volume"))
+        and data.get("ready") is False
+    )
     guard = (
         record is not None
-        or bool(data.get("slot_volume"))
+        or (bool(data.get("slot_volume")) and not pre_enrollment_slot_purge)
         or getattr(args, "runtime_slots", False)
         or migration.RETIRE in data
         or getattr(args, "runtime_guard", False)
@@ -8477,6 +8544,11 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             and args.distro
             and distro_name(args.distro) != data["distro"]
         ):
+            if data.get("slot_volume"):
+                raise BoxError(
+                    f"Existing digest-slot workspace uses {data['distro']}; "
+                    "changing the distribution is unavailable on a digest-slot workspace."
+                )
             raise BoxError(
                 f"Existing workspace uses {data['distro']}. Use 'oc-box reset --recreate --distro {args.distro}' to switch."
             )

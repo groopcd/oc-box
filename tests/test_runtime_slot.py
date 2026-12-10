@@ -284,7 +284,7 @@ class RuntimeSlotTests(unittest.TestCase):
         )
         self.assertEqual(result1, rec1)
         self.assertEqual(nrg.load(self.path), rec1)
-        self.assertGreaterEqual(len(rechecks), 3)
+        self.assertEqual(len(rechecks), 2)
         self.assertGreaterEqual(len(self.engine.namespace_calls), 2)
 
         slot_dir = self.slot_data / bin1.digest
@@ -1307,8 +1307,8 @@ class RuntimeSlotTests(unittest.TestCase):
             scope.begin(box, self.data)
         self.assertEqual(ctx_engine.entered, 1)
         self.assertEqual(publish_spy.call_count, 1)
-        # 1 initial require_live + 3 rechecks inside stage_stopped_slot.
-        self.assertEqual(rechecks, [False, False, False, False])
+        # 1 initial require_live + 2 rechecks inside stage_stopped_slot (outside retirement_gate).
+        self.assertEqual(rechecks, [False, False, False])
         self.assertEqual(nrg.load(self.path), rec1)
         self.assertTrue((self.slot_data / bin1.digest / "opencode").is_file())
 
@@ -1387,6 +1387,105 @@ class RuntimeSlotTests(unittest.TestCase):
         ):
             failing_scope.begin(box, self.data)
         self.assertEqual(nrg.load(self.path), rec2_ready)
+
+    def test_stage_stopped_slot_never_runs_recheck_inside_retirement_gate(self):
+        _, bin1 = self.make_binary("opencode-gate", b"slot-retirement-gate")
+        rec1 = self.make_guard("2.4.0", bin1.digest, ready=False)
+        in_gate = [False]
+        gate_states = []
+        orig_gate = workspace_control.retirement_gate
+
+        @contextlib.contextmanager
+        def tracked_gate(path):
+            with orig_gate(path):
+                in_gate[0] = True
+                try:
+                    yield
+                finally:
+                    in_gate[0] = False
+
+        def tracked_recheck():
+            gate_states.append(in_gate[0])
+            return True
+
+        with patch.object(
+            workspace_control, "retirement_gate", side_effect=tracked_gate
+        ):
+            runtime_slot.stage_stopped_slot(
+                box,
+                self.path,
+                self.data,
+                bin1,
+                "2.4.0",
+                engine=self.engine,
+                recheck_current=tracked_recheck,
+                previous_guard=None,
+                new_guard=rec1,
+            )
+        self.assertEqual(gate_states, [False, False])
+        self.assertEqual(nrg.load(self.path), rec1)
+
+    def test_slot_engine_sanitizes_raw_engine_exceptions(self):
+        _, bin1 = self.make_binary("opencode-san", b"slot-sanitize")
+        rec1 = self.make_guard("2.4.0", bin1.digest, ready=False)
+        token = workspace_control.capture(self.path)
+        scope = safeguard.Admission(
+            self.path,
+            bin1,
+            None,
+            rec1,
+            (self.container_id, ("mounts",)),
+            token,
+            True,
+            engine_env={"PATH": "/usr/bin"},
+        )
+        raw_failures = (
+            OSError("secret-path:/tmp/private-token"),
+            ValueError("raw-internal-parse-detail"),
+            RecursionError("deep-secret"),
+            KeyError("private-config-key"),
+            IndexError("private-index"),
+            TypeError("private-type"),
+            AttributeError("private-attr"),
+            subprocess.SubprocessError("raw-podman-stderr-secret"),
+        )
+        for failure in raw_failures:
+            with (
+                self.subTest(exc=type(failure).__name__),
+                patch.object(discard, "Engine", side_effect=failure),
+                patch.object(scope, "require_live"),
+                self.assertRaises(box.BoxError) as err,
+            ):
+                scope.begin(box, self.data)
+            self.assertEqual(str(err.exception), safeguard._SLOT_ENGINE_ERROR)
+            self.assertNotIn("secret", str(err.exception))
+            self.assertNotIn("private", str(err.exception))
+
+        # Fixed guarded_discard.Refused diagnostic is preserved cleanly.
+        with (
+            patch.object(
+                discard, "Engine", side_effect=discard.Refused("fixed-refused-reason")
+            ),
+            patch.object(scope, "require_live"),
+            self.assertRaisesRegex(box.BoxError, "^fixed-refused-reason$"),
+        ):
+            scope.begin(box, self.data)
+
+        # SlotError raised inside the body is NOT masked by slot_engine's ValueError handler!
+        class _DummyEngine:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+        with (
+            patch.object(discard, "Engine", return_value=_DummyEngine()),
+            self.assertRaises(runtime_slot.SlotError) as slot_err,
+        ):
+            with safeguard.slot_engine(box):
+                raise runtime_slot.SlotError("slot-limit")
+        self.assertEqual(slot_err.exception.category, "slot-limit")
 
 
 if __name__ == "__main__":

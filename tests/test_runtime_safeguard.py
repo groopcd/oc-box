@@ -2339,7 +2339,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
         ws_path = ws_dir / "workspace.json"
         created_state = {}
 
-        def fake_create_workspace(project_path, distro):
+        def fake_create_workspace(project_path, distro, *, extra=None):
             ws_dir.mkdir(parents=True, exist_ok=True)
             data = {
                 "version": 2,
@@ -2355,6 +2355,8 @@ class RuntimeSafeguardTests(unittest.TestCase):
                 "memory": "8g",
                 "pids": 2048,
             }
+            if extra:
+                data.update(extra(ident) if callable(extra) else extra)
             box.atomic_json(ws_path, data)
             created_state["path"] = ws_path
             created_state["data"] = data
@@ -2391,6 +2393,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
             patch.object(box, "detect_opencode_release", return_value=OLD),
             patch.object(box, "check_private_output"),
             patch.object(box, "host_default", return_value="tumbleweed"),
+            patch.object(guard, "check_slot_engine") as engine_gate,
             patch.object(box, "create_workspace", side_effect=fake_create_workspace),
             patch.object(box, "inspect_owned", return_value=None),
             patch.object(box, "create_container", side_effect=fake_create_container),
@@ -2419,6 +2422,7 @@ class RuntimeSafeguardTests(unittest.TestCase):
                 ]
             )
         self.assertEqual(code, 0)
+        self.assertGreaterEqual(engine_gate.call_count, 1)
         self.assertEqual(len(create_calls), 1)
         self.assertEqual(create_calls[0][1], slot_name)
         self.assertEqual(create_calls[0][2]["cpus"], "2")
@@ -2547,3 +2551,261 @@ class RuntimeSafeguardTests(unittest.TestCase):
                 "stop",
             ],
         )
+
+    def test_runtime_slots_early_engine_gate_and_atomic_registration(self):
+        from oc_box import guarded_discard
+
+        # 1. Unsupported Podman store fails closed BEFORE create_workspace / .oc-box-id!
+        fresh_proj = self.root / "gate-project"
+        fresh_proj.mkdir()
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "find_workspace", return_value=(None, None)),
+            patch.object(box, "detect_opencode_release", return_value=OLD),
+            patch.object(box, "check_private_output"),
+            patch.object(box, "host_default", return_value="tumbleweed"),
+            patch.object(
+                guarded_discard, "Engine", side_effect=OSError("raw:/usr/bin/podman")
+            ),
+            patch.object(box, "create_workspace") as create_ws,
+            self.assertRaises(box.BoxError) as err,
+        ):
+            box.main(["start", "--project", str(fresh_proj), "--runtime-slots"])
+        self.assertEqual(str(err.exception), guard._SLOT_ENGINE_ERROR)
+        create_ws.assert_not_called()
+        self.assertFalse((fresh_proj / box.MARKER).exists())
+
+        # 2. Real create_workspace with extra writes slot metadata in ONE atomic_json
+        #    call BEFORE creating .oc-box-id!
+        writes = []
+        real_atomic_json = box.atomic_json
+
+        def record_atomic(path_arg, payload, **kw):
+            writes.append((path_arg, dict(payload), (fresh_proj / box.MARKER).exists()))
+            return real_atomic_json(path_arg, payload, **kw)
+
+        with (
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "atomic_json", side_effect=record_atomic),
+        ):
+            ws_path, ws_data = box.create_workspace(
+                fresh_proj,
+                "tumbleweed",
+                extra=lambda ident: {
+                    "slot_volume": guard.runtime_slot.slot_volume_name(ident),
+                    "opencode_version": OLD,
+                    "ready": False,
+                    "cpus": "2",
+                },
+            )
+        self.assertEqual(len(writes), 1)
+        written_path, written_payload, marker_existed_before_write = writes[0]
+        self.assertEqual(written_path, ws_path)
+        self.assertFalse(marker_existed_before_write)
+        self.assertEqual(
+            written_payload["slot_volume"],
+            guard.runtime_slot.slot_volume_name(ws_data["id"]),
+        )
+        self.assertEqual(written_payload["opencode_version"], OLD)
+        self.assertIs(written_payload["ready"], False)
+        self.assertEqual(written_payload["cpus"], "2")
+        self.assertEqual((fresh_proj / box.MARKER).read_text().strip(), ws_data["id"])
+
+    def test_plain_purge_cleans_up_unenrolled_failed_slot_workspace(self):
+        proj = self.root / "failed-slot-purge"
+        proj.mkdir()
+        with patch.object(box, "state_root", return_value=self.root):
+            ws_path, ws_data = box.create_workspace(
+                proj,
+                "tumbleweed",
+                extra=lambda ident: {
+                    "slot_volume": guard.runtime_slot.slot_volume_name(ident),
+                    "opencode_version": OLD,
+                    "ready": False,
+                },
+            )
+        ident = ws_data["id"]
+        slot_name = ws_data["slot_volume"]
+        self.assertTrue((proj / box.MARKER).is_file())
+        self.assertIsNone(native_runtime_guard.load(ws_path))
+
+        podman_calls = []
+
+        def fake_podman(*args, **kwargs):
+            podman_calls.append(args)
+            if args[:2] == ("ps", "-aq"):
+                return SimpleNamespace(returncode=0, stdout=ws_data["container"] + "\n")
+            if args[:2] == ("volume", "ls"):
+                # Deliberately return ONLY home_volume here to verify explicit slot_volume cleanup!
+                return SimpleNamespace(
+                    returncode=0, stdout=ws_data["home_volume"] + "\n"
+                )
+            if args[:2] == ("network", "ls"):
+                return SimpleNamespace(returncode=0, stdout="")
+            if args[:2] == ("container", "inspect"):
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "Id": CONTAINER,
+                                "State": {"Running": False},
+                                "Config": {"Labels": {box.LABEL: ident}},
+                            }
+                        ]
+                    ),
+                )
+            if args[:2] == ("volume", "exists") and args[2] == slot_name:
+                return SimpleNamespace(returncode=0, stdout="")
+            if args[:2] == ("volume", "inspect"):
+                vol = args[2]
+                labels = {box.LABEL: ident}
+                if vol == slot_name:
+                    labels[guard.runtime_slot.ROLE_LABEL] = guard.runtime_slot.SLOT_ROLE
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "Name": vol,
+                                "Driver": "local",
+                                "Scope": "local",
+                                "Anonymous": False,
+                                "Options": {},
+                                "Labels": labels,
+                                "Mountpoint": str(self.root / vol),
+                            }
+                        ]
+                    ),
+                )
+            return SimpleNamespace(returncode=0, stdout="")
+
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "podman", side_effect=fake_podman),
+            patch.object(box, "sync_sessions") as sync_mock,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = box.main(["purge", "--project", str(proj), "-y"])
+
+        self.assertEqual(code, 0)
+        sync_mock.assert_not_called()
+        # Uninitialized slot container was NEVER started!
+        self.assertFalse(any(args[:1] == ("start",) for args in podman_calls))
+        # Container, home volume, AND slot volume were all removed!
+        self.assertIn(
+            ("container", "rm", "--force", ws_data["container"]), podman_calls
+        )
+        self.assertIn(("volume", "rm", ws_data["home_volume"]), podman_calls)
+        self.assertIn(("volume", "rm", slot_name), podman_calls)
+        self.assertFalse((proj / box.MARKER).exists())
+        self.assertFalse(ws_path.parent.exists())
+
+        # By contrast, a ready=True slot workspace missing its guard sidecar MUST still refuse plain purge!
+        ready_slot_data = {
+            **self.data,
+            "ready": True,
+            "slot_volume": guard.runtime_slot.slot_volume_name(self.data["id"]),
+        }
+        box.atomic_json(self.path, ready_slot_data)
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(
+                box, "find_workspace", return_value=(self.path, ready_slot_data)
+            ),
+            patch.object(box, "remove_resources") as rm_mock,
+            self.assertRaisesRegex(box.BoxError, "exact guarded purge path"),
+        ):
+            box.main(["purge", "--project", str(self.project), "-y"])
+        rm_mock.assert_not_called()
+
+    def test_retry_without_runtime_slots_validates_options_release_and_engine_before_create_container(
+        self,
+    ):
+        ident = self.data["id"]
+        slot_name = guard.runtime_slot.slot_volume_name(ident)
+        uncreated_slot_data = {
+            **self.data,
+            "distro": "tumbleweed",
+            "opencode_version": OLD,
+            "ready": False,
+            "slot_volume": slot_name,
+        }
+        box.atomic_json(self.path, uncreated_slot_data)
+
+        cases = [
+            (
+                "import-session",
+                [
+                    "start",
+                    "--project",
+                    str(self.project),
+                    "--import-session",
+                    "ses_abc123",
+                ],
+                OLD,
+                None,
+                "--import-session",
+            ),
+            (
+                "convert-legacy",
+                ["start", "--project", str(self.project), "--convert-legacy-container"],
+                OLD,
+                None,
+                "legacy container conversion",
+            ),
+            (
+                "rebuild-legacy",
+                ["start", "--project", str(self.project), "--rebuild-legacy-container"],
+                OLD,
+                None,
+                "legacy container conversion",
+            ),
+            (
+                "distro-mismatch-no-reset-advice",
+                ["start", "--project", str(self.project), "--distro", "fedora"],
+                OLD,
+                None,
+                "changing the distribution is unavailable",
+            ),
+            (
+                "host-v1-release",
+                ["start", "--project", str(self.project)],
+                "1.19.5",
+                None,
+                "OpenCode 2.x",
+            ),
+            (
+                "engine-gate-failure",
+                ["start", "--project", str(self.project)],
+                OLD,
+                box.BoxError(guard._SLOT_ENGINE_ERROR),
+                "Podman 6.2.0",
+            ),
+        ]
+        for label, argv, host_ver, engine_exc, pattern in cases:
+            with (
+                self.subTest(case=label),
+                patch.object(box, "check_backend"),
+                patch.object(box, "state_root", return_value=self.root),
+                patch.object(
+                    box,
+                    "find_workspace",
+                    return_value=(self.path, dict(uncreated_slot_data)),
+                ),
+                patch.object(
+                    workspace_service, "controller_running", return_value=False
+                ),
+                patch.object(box, "inspect_owned", return_value=None),
+                patch.object(box, "detect_opencode_release", return_value=host_ver),
+                patch.object(guard, "check_slot_engine", side_effect=engine_exc),
+                patch.object(box, "create_container") as create_mock,
+                self.assertRaisesRegex(box.BoxError, pattern) as err,
+            ):
+                box.main(argv)
+            create_mock.assert_not_called()
+            if label == "distro-mismatch-no-reset-advice":
+                self.assertNotIn("reset --recreate", str(err.exception))

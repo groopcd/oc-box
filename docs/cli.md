@@ -402,7 +402,10 @@ An optional, opt-in read-only runtime-slot layout (`digest-slot`, schema 2) is
 available for new OpenCode 2.x workspaces via `oc-box start --runtime-slots`.
 It runs natively on stock rootless Podman and stock `crun` without a custom OCI
 runtime, and never modifies or converts existing schema-1 `npm-global`
-workspaces. Slot-capable containers run with
+workspaces. Host-side stopped slot staging requires the audited local Podman
+6.2.0 overlay/SQLite store profile (matching `purge --discard-guarded`) and
+fails closed before creating any workspace or Podman resources on unsupported
+stores. Slot-capable containers run with
 `--security-opt=no-new-privileges`, `--ulimit=core=0:0`, and a dedicated
 private local volume (`oc-box-slots-<id>`) mounted read-only
 (`:ro,Z,nocopy,nosuid,nodev`, returning `EROFS` to container root) at
@@ -3972,7 +3975,10 @@ and does not apply to attach-only clients or `reset`.
 ### --runtime-slots
 
 Owning `start` only. Create or launch a read-only `digest-slot` (schema 2)
-OpenCode 2.x workspace on stock rootless Podman and stock `crun`. Mounts the
+OpenCode 2.x workspace on stock rootless Podman and stock `crun`. Host-side
+stopped slot staging requires the audited local Podman 6.2.0 overlay/SQLite
+store profile (matching `purge --discard-guarded`) and fails closed before
+workspace creation on unsupported stores. Mounts the
 verified host OpenCode binary read-only (`:ro,Z,nocopy,nosuid,nodev`, `EROFS`
 to container root) from a dedicated local volume (`oc-box-slots-<id>`), stages
 binaries on the host while stopped via `openat2` and

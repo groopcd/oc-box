@@ -728,6 +728,60 @@ def repair_private_home(box, path, data):
     return 0
 
 
+_SLOT_ENGINE_ERROR = (
+    "Protected runtime slot staging requires the audited local Podman 6.2.0 "
+    "overlay/SQLite store."
+)
+
+
+@contextlib.contextmanager
+def slot_engine(box):
+    """Open the audited local Podman store engine with fixed, secret-free errors."""
+    if __package__:
+        from . import guarded_discard
+    else:
+        import guarded_discard
+    try:
+        engine = guarded_discard.Engine(box)
+        entered = engine.__enter__()
+    except guarded_discard.Refused as exc:
+        raise box.BoxError(str(exc)) from None
+    except (
+        OSError,
+        ValueError,
+        RecursionError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        subprocess.SubprocessError,
+    ):
+        raise box.BoxError(_SLOT_ENGINE_ERROR) from None
+    try:
+        yield entered
+    finally:
+        try:
+            engine.__exit__(None, None, None)
+        except (
+            guarded_discard.Refused,
+            OSError,
+            ValueError,
+            RecursionError,
+            KeyError,
+            IndexError,
+            TypeError,
+            AttributeError,
+            subprocess.SubprocessError,
+        ):
+            pass
+
+
+def check_slot_engine(box):
+    """Verify the audited local Podman store before creating slot resources."""
+    with slot_engine(box):
+        pass
+
+
 @dataclass
 class Admission:
     path: Path
@@ -797,17 +851,13 @@ class Admission:
             raise box.BoxError(str(exc)) from None
 
     def _begin_slot(self, box, data):
-        if __package__:
-            from . import guarded_discard
-        else:
-            import guarded_discard
         try:
             with workspace_control.admission(self.path):
                 self._unchanged(box)
                 self.require_live(box, data, running=False)
                 self.host.command(box)
                 if not self.record.ready:
-                    with guarded_discard.Engine(box) as engine:
+                    with slot_engine(box) as engine:
                         runtime_slot.stage_stopped_slot(
                             box,
                             self.path,
@@ -830,7 +880,6 @@ class Admission:
         except (
             workspace_control.ControlError,
             runtime_slot.SlotError,
-            guarded_discard.Refused,
         ) as exc:
             raise box.BoxError(str(exc)) from None
 

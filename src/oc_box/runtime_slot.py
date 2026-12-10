@@ -766,7 +766,6 @@ def stage_stopped_slot(
         with workspace_control.retirement_gate(path):
             if not workspace_control.unchanged(path, token):
                 raise SlotError("stop-requested")
-            invoke_recheck()
             try:
                 native_runtime_guard.publish(path, previous_guard, new_guard)
             except native_runtime_guard.GuardError:

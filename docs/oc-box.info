@@ -484,10 +484,14 @@ An optional, opt-in read-only runtime-slot layout (‘digest-slot’, schema
 2) is available for new OpenCode 2.x workspaces via ‘oc-box start
 --runtime-slots’.  It runs natively on stock rootless Podman and stock
 ‘crun’ without a custom OCI runtime, and never modifies or converts
-existing schema-1 ‘npm-global’ workspaces.  Slot-capable containers run
-with ‘--security-opt=no-new-privileges’, ‘--ulimit=core=0:0’, and a
-dedicated private local volume (‘oc-box-slots-<id>’) mounted read-only
-(‘:ro,Z,nocopy,nosuid,nodev’, returning ‘EROFS’ to container root) at
+existing schema-1 ‘npm-global’ workspaces.  Host-side stopped slot
+staging requires the audited local Podman 6.2.0 overlay/SQLite store
+profile (matching ‘purge --discard-guarded’) and fails closed before
+creating any workspace or Podman resources on unsupported stores.
+Slot-capable containers run with ‘--security-opt=no-new-privileges’,
+‘--ulimit=core=0:0’, and a dedicated private local volume
+(‘oc-box-slots-<id>’) mounted read-only (‘:ro,Z,nocopy,nosuid,nodev’,
+returning ‘EROFS’ to container root) at
 ‘/opt/oc-box/runtime/.oc-box-native-slots’, without running ‘npm
 install’ for OpenCode inside the container.  Initial setup and
 stopped-container upgrades copy the verified official host executable
@@ -4416,7 +4420,10 @@ or ‘reset’.
 
 Owning ‘start’ only.  Create or launch a read-only ‘digest-slot’ (schema
 2) OpenCode 2.x workspace on stock rootless Podman and stock ‘crun’.
-Mounts the verified host OpenCode binary read-only
+Host-side stopped slot staging requires the audited local Podman 6.2.0
+overlay/SQLite store profile (matching ‘purge --discard-guarded’) and
+fails closed before workspace creation on unsupported stores.  Mounts
+the verified host OpenCode binary read-only
 (‘:ro,Z,nocopy,nosuid,nodev’, ‘EROFS’ to container root) from a
 dedicated local volume (‘oc-box-slots-<id>’), stages binaries on the
 host while stopped via ‘openat2’ and ‘renameat2(RENAME_NOREPLACE)’ under
@@ -6162,20 +6169,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5765
 Node: Commands11745
-Node: Options190285
-Node: Lifecycle and persistence263160
-Node: Distribution images265579
-Node: Sessions and recovery270656
-Node: Devices and host permissions277342
-Node: Resource reports279699
-Node: Configuration and environment281810
-Node: Files293191
-Node: Exit status304101
-Node: Examples305509
-Node: Troubleshooting307677
-Node: Installation and manuals320344
-Node: Authors and license330534
-Node: See also331141
+Node: Options190516
+Node: Lifecycle and persistence263599
+Node: Distribution images266018
+Node: Sessions and recovery271095
+Node: Devices and host permissions277781
+Node: Resource reports280138
+Node: Configuration and environment282249
+Node: Files293630
+Node: Exit status304540
+Node: Examples305948
+Node: Troubleshooting308116
+Node: Installation and manuals320783
+Node: Authors and license330973
+Node: See also331580
 
 End Tag Table
 
