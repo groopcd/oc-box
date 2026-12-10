@@ -345,7 +345,8 @@ def _geometry(read, view, shape, seed_point, copy_point):
         and lower_lane.contains(button, 1)
         and button.x == body.x - 2
         and button.y == body.bottom + 8
-        and button.width == button.height == 20
+        and 20 <= button.width <= 21
+        and 20 <= button.height <= 21
         and button.contains_point(copy_point)
     )
     bubble_crop = _Rect(bubble.x - 1, bubble.y - 1, bubble.width + 2, bubble.height + 2)

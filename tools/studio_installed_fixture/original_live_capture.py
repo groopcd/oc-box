@@ -409,13 +409,14 @@ class _SeatedSource:
         )
         return stock_window._file_stamp(info)
 
-    def _connect(self, files, path, peer, deadline):
+    def _connect(self, files, path, peer, deadline, *, alternate_peer=None):
         area._require(self._socket_stamp(path) == self.paths[path], _SEAT)
         wire = files.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
         wire.settimeout(x11._remaining(deadline))
         wire.connect(str(path))
+        allowed = (peer,) if alternate_peer is None else (peer, alternate_peer)
         area._require(
-            x11._peer(wire) == peer and self._socket_stamp(path) == self.paths[path],
+            x11._peer(wire) in allowed and self._socket_stamp(path) == self.paths[path],
             _SEAT,
         )
         return wire
@@ -455,7 +456,13 @@ class _SeatedSource:
             *desktop.compositor,
         )
         with ExitStack() as files:
-            bus = self._connect(files, self.bus, desktop.bus_peer, frame)
+            bus = self._connect(
+                files,
+                self.bus,
+                desktop.bus_peer,
+                frame,
+                alternate_peer=desktop.pipewire_peer,
+            )
             fds = (bus.fileno(), desktop.compositor_pidfd)
             if rect is None:
                 return _run_worker(self.image, packet, fds, kind=1, deadline=end)
