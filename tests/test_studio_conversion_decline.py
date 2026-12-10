@@ -237,11 +237,26 @@ class IndependentReadbacks(unittest.TestCase):
 
             baseline = read()
             self.assertEqual(read(), baseline)
+            self.assertTrue(decline._history_unchanged_after_view(baseline, baseline))
+            with closing(sqlite3.connect(path)) as writer, writer:
+                writer.execute(
+                    "UPDATE session_v2 SET time_viewed = time_idle WHERE id = ?",
+                    (ROOT,),
+                )
+                writer.execute(
+                    "UPDATE event_sequence SET seq = seq + 1 WHERE aggregate_id = ?",
+                    (ROOT,),
+                )
+            viewed = read()
+            self.assertNotEqual(viewed, baseline)
+            self.assertTrue(decline._history_unchanged_after_view(baseline, viewed))
             with closing(sqlite3.connect(path)) as writer, writer:
                 writer.execute(
                     'UPDATE session_message SET data = \'{"text":"changed"}\' WHERE seq = 1'
                 )
-            self.assertNotEqual(read(), baseline)
+            changed = read()
+            self.assertNotEqual(changed, baseline)
+            self.assertFalse(decline._history_unchanged_after_view(baseline, changed))
             (root / "database-wal").write_bytes(b"not checkpointed")
             with self.assertRaisesRegex(
                 decline.DeclineRefused, "history-not-checkpointed"

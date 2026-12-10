@@ -409,10 +409,12 @@ def prepare(handoff, *, disk_mount, context, nursery, warm_sdk, deadline):
                     set(os.listdir(project)) == {donor._PROJECT_MARKER, box.MARKER}
                 )
                 _require(
-                    donor._history_snapshot(
-                        home / donor._DB, session, engine.root, deadline
+                    donor._history_unchanged_after_view(
+                        before,
+                        donor._history_snapshot(
+                            home / donor._DB, session, engine.root, deadline
+                        ),
                     )
-                    == before
                 )
                 engine.recheck()
                 image_current()

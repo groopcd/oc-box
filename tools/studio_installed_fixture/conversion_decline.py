@@ -517,6 +517,11 @@ def _history_snapshot(database, root, mount, deadline):
                     rows.append((table, row, digest))
         quiet()
     sessions = [row for table, row, _ in rows if table == "session_v2"]
+    sequences = [
+        row
+        for table, row, _ in rows
+        if table == "event_sequence" and row["aggregate_id"] == root
+    ]
     messages = {
         (row["id"], row["session_id"], row["type"])
         for table, row, _ in rows
@@ -531,13 +536,44 @@ def _history_snapshot(database, root, mount, deadline):
             ("msg_studio_seed_user", root, "user"),
             ("msg_studio_seed_idle", root, "idle"),
         }
-        and any(
-            table == "event_sequence" and row["aggregate_id"] == root
-            for table, row, _ in rows
-        ),
+        and len(sequences) == 1,
         "decline-history-seed-unverified",
     )
-    return db.stamp[:3], tuple(sorted((table, digest) for table, _, digest in rows))
+    session_row = sessions[0]
+    seq_row = sequences[0]
+    session_without_viewed = tuple(
+        (key, session_row[key]) for key in sorted(session_row) if key != "time_viewed"
+    )
+    content_rows = tuple(
+        sorted(
+            (table, digest)
+            for table, _, digest in rows
+            if table not in ("session_v2", "event_sequence")
+        )
+    )
+    return (
+        db.stamp[:3],
+        content_rows,
+        session_without_viewed,
+        (seq_row["aggregate_id"], seq_row["owner_id"]),
+        (session_row["time_viewed"], session_row["time_idle"], seq_row["seq"]),
+    )
+
+
+def _history_unchanged_after_view(before, after):
+    """Accept exact equality or the single stock 2.4.1 TUI session.viewed mark."""
+    if after == before:
+        return True
+    if after[:4] != before[:4]:
+        return False
+    b_viewed, b_idle, b_seq = before[4]
+    a_viewed, a_idle, a_seq = after[4]
+    return (
+        b_viewed is None
+        and a_idle == b_idle
+        and a_viewed == b_idle
+        and a_seq == b_seq + 1
+    )
 
 
 @contextmanager
@@ -1176,7 +1212,10 @@ def _observe(handoff, context, disk_mount, deadline):
                 transport._controller_absent(address),
                 "decline-controller-present",
             )
-            _require(content(cutoff) == before, "decline-history-changed")
+            _require(
+                _history_unchanged_after_view(before, content(cutoff)),
+                "decline-history-changed",
+            )
             engine.recheck()
             image_current()
             isolation.check()
