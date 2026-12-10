@@ -978,6 +978,40 @@ def _observe(handoff, context, disk_mount, deadline):
             session = workspace_setup._seed(
                 donor, binary, project, home, root / "seed", cutoff
             )
+            warm_path = args.image_archive.with_name("warm-sdk-2.4.1.tar")
+            if warm_path.is_file():
+                from oc_box import sync_config
+                from . import conversion_case_provision as sdk_provision
+
+                saved_env = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME")}
+                try:
+                    os.environ["HOME"] = env["HOME"]
+                    os.environ["XDG_CONFIG_HOME"] = env["XDG_CONFIG_HOME"]
+                    payload = box.config_archive(data)
+                finally:
+                    for k, v in saved_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+                with open(warm_path, "rb") as warm_stream:
+                    warm_digest = sdk_provision._digest(
+                        warm_stream.fileno(),
+                        sdk_provision._SDK_ARCHIVE_MAX,
+                        cutoff,
+                    )
+                    warm_sdk = sdk_provision.WarmSDK(warm_stream.fileno(), warm_digest)
+                    config = home / ".config/opencode"
+                    _require(
+                        not sync_config.sync_config(home, payload, _VERSION),
+                        "decline-sdk-seed-unverified",
+                    )
+                    sdk_provision._install_sdk(config, warm_sdk, cutoff)
+                    _require(
+                        sync_config.mark_sdk_installed(home, _VERSION)
+                        and sync_config.sync_config(home, payload, _VERSION),
+                        "decline-sdk-seed-unverified",
+                    )
             box.atomic_json(path, data, durable=True)
             stop_token = workspace_control.capture(path)
         (runtime / f"oc-box-live-{os.getuid()}").mkdir(mode=0o700)
