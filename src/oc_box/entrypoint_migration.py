@@ -617,7 +617,7 @@ class Conversion:
             else history_recovery.passive_workspace_mounts
         )
         if self.graceful is not None:
-            _require(host.get("Init") is (not legacy))
+            _require(host.get("Init", False) is (not legacy))
             entrypoint, cmd = config.get("Entrypoint"), config.get("Cmd")
             if legacy and (
                 entrypoint in ("/bin/sh", ["/bin/sh"])

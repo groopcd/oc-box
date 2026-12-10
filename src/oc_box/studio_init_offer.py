@@ -165,7 +165,7 @@ def _prepare_review(stack, box, path, data, deadline):
     )
     if not (
         initial["Config"]["Labels"].get(box.LABEL) == data["id"]
-        and initial["HostConfig"].get("Init") is False
+        and initial["HostConfig"].get("Init", False) is False
         and migration._stopped(initial, ("exited", "stopped"))
     ):
         return None  # Be specific: flag metadata cannot qualify a running init.

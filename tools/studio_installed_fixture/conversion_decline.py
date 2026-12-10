@@ -444,7 +444,7 @@ def _legacy_row(store, engine, data, ident, deadline, *, approval=False):
         and cfg["Entrypoint"] in ("/bin/sh", ["/bin/sh"])
         and len(row["Mounts"]) == 2
         and all(item["RW"] is True for item in row["Mounts"])
-        and host["Init"] is False
+        and host.get("Init", False) is False
         and host["Privileged"] is False
         and (_stock_network(row) if approval else host["NetworkMode"] == "none")
         and host["PublishAllPorts"] is False

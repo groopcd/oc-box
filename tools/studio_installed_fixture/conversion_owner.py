@@ -148,7 +148,7 @@ def _mounts(box, data, row, *, original):
     _require(
         len(row["Mounts"]) == 2
         and args["Labels"].get("io.oc-box.managed") == "true"
-        and row["HostConfig"].get("Init") is (not original)
+        and row["HostConfig"].get("Init", False) is (not original)
     )
     check = history_recovery.passive_workspace_mounts
     if original and args.get("Cmd") == ["-c", "exec sleep infinity"]:
@@ -816,7 +816,7 @@ def _container_binding(box, target, data, row, *, approve):
         and _identifier(_ID, ident)
         and row["Name"] == target.identity[2]
         and row["Config"]["Labels"].get("io.oc-box.managed") == "true"
-        and row["HostConfig"].get("Init") is approve
+        and row["HostConfig"].get("Init", False) is approve
         and len(row["Mounts"]) == 2,
         "conversion-native-container-unverified",
     )
