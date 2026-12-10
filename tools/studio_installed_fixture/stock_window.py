@@ -1195,13 +1195,16 @@ _ORIGINAL_FRAME = MarkupStep("iframe", frozenset({"internal frame", "embedded"})
 # Exact DOM literals from the manifest-checked stock 2.4.1 assets. These are
 # required if exposed; missing/flattened structural markers are unavailable.
 # route-C828EcrQ.js QF is the ready session dock, not the preparing dock LB.
+_ORIGINAL_DOCK_CLASSES = frozenset(
+    (
+        "w-full shrink-0 flex flex-col justify-center items-center pb-3 pointer-events-none",
+        "relative z-[70] flex h-0 shrink-0 flex-col justify-end",
+    )
+)
 _ORIGINAL_DOCK = MarkupStep(
     "div",
     _STRUCTURE,
-    (
-        "class",
-        "w-full shrink-0 flex flex-col justify-center items-center pb-3 pointer-events-none",
-    ),
+    ("class", _ORIGINAL_DOCK_CLASSES),
 )
 # dropzone-B3eq3GUn.js du -> toolbar -> uu -> td (normal only) and nd (Send).
 _ORIGINAL_FORM_BASE = (
