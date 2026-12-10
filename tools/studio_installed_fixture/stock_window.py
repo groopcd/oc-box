@@ -72,11 +72,11 @@ _DEBIAN_FIREFOX_LAUNCH = (
 )
 _LAUNCH_BYTES = 1024 * 1024
 _LIMIT = 8192
-_CALLS = 256
-_NODES = 96
-_CHILDREN = 32
+_CALLS = 1536
+_NODES = 512
+_CHILDREN = 64
 _DEPTH = 14
-_SNAPSHOT_SECONDS = 5
+_SNAPSHOT_SECONDS = 10
 _CALL_SECONDS = 0.6
 _NAVIGATION_SECONDS = 60
 # Only fixed first-party structure from web_manager_page and web_studio_composer.
@@ -629,14 +629,16 @@ def _window(read, child, labels, expected_url):
                 documents.append(node)
             continue
         if role == "page tab list":
-            if (
-                read._document_url_attribute == "URI"
-                and not _has(read.state(node), _SHOWING, _VISIBLE)
-                and not read.children(node)
+            if read._document_url_attribute == "URI" and not _has(
+                read.state(node), _SHOWING, _VISIBLE
             ):
-                continue
-            lists.append(node)
-            in_tabs = True
+                # Brave 157 keeps a hidden vertical-tab container beside the
+                # visible strip. Keep in_tabs=False and still walk its children
+                # so any hidden page tab inside it still fails closed below.
+                pass
+            else:
+                lists.append(node)
+                in_tabs = True
         elif role == "page tab":
             _require(in_tabs, "stock-tab-unverified")
             tabs.append(node)

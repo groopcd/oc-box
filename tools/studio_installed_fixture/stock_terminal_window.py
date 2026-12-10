@@ -120,14 +120,11 @@ def _chrome(read, anchors, frame, url, title):
         if role in ("dialog", "alert", "file chooser"):
             ax._require(not _shown(read, node), _SCOPE)
         if role == "page tab list":
-            if (
-                read._document_url_attribute == "URI"
-                and not _shown(read, node)
-                and not read.children(node)
-            ):
-                continue
-            lists.append(node)
-            tab_list = node
+            if read._document_url_attribute == "URI" and not _shown(read, node):
+                pass
+            else:
+                lists.append(node)
+                tab_list = node
         elif role == "page tab":
             tabs.append((tab_list, node))
             continue
