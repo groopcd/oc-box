@@ -2569,6 +2569,10 @@ def _run_workspace_only_v2_cases(
                 )
                 receiver.detach()
                 if browser_review is not None:
+                    case_plans, case_object_bytes = browser_supervisor.review(
+                        sys.modules[__name__], loaded, plan_record, object_path
+                    )
+                    require(case_object_bytes == object_bytes)
                     words = tuple(
                         _case_child_words(
                             case,
@@ -2587,14 +2591,14 @@ def _run_workspace_only_v2_cases(
                             case,
                             binding,
                             boot,
-                            plan=plans[case.name],
-                            repeat_plan=plans["brave_repeat"]
+                            plan=case_plans[case.name],
+                            repeat_plan=case_plans["brave_repeat"]
                             if case.name == "brave"
                             else None,
-                            archive_plans=plans.get(case.name + "_archives"),
+                            archive_plans=case_plans.get(case.name + "_archives"),
                             contract=contract,
                             batch=batch,
-                            object_bytes=object_bytes,
+                            object_bytes=case_object_bytes,
                             interpreter=interpreter,
                             interpreter_sha=invocation.interpreter_sha256,
                             runner_path=runner_path,
