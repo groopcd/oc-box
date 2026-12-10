@@ -43,6 +43,7 @@ _NATIVE = "/opt/oc-box/runtime/bin/opencode"
 _DB = "oc-box-v2.db"
 _FILES = (_DB, _DB + "-wal", _DB + "-shm")
 _SESSION_ID = re.compile(r"ses_[0-9a-f]{12}[0-9A-Za-z]{14}")
+_SESSION_ID_LOOSE = re.compile(r"ses[A-Za-z0-9_-]{1,125}")
 _MESSAGE_ID = re.compile(r"msg_[0-9a-f]{12}[0-9A-Za-z]{14}")
 _AGENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # Native stores the agent ID on the session, but the display name on jobs
@@ -472,6 +473,7 @@ class Capabilities(NamedTuple):
     time_busy: bool
     time_idle: bool
     session_inbox: bool
+    job_table: bool = True
 
 
 _REQUIRED_COLUMNS = {
@@ -580,7 +582,13 @@ def _probe_schema(connection):
     _probe_table(
         connection, "session_message", _REQUIRED_COLUMNS["session_message"], "id"
     )
-    _probe_table(connection, "job", _REQUIRED_COLUMNS["job"], "notification_id")
+    job_cols = _probe_table(
+        connection,
+        "job",
+        _REQUIRED_COLUMNS["job"],
+        "notification_id",
+        optional=True,
+    )
     inbox_cols = _probe_table(
         connection,
         "session_inbox",
@@ -601,6 +609,7 @@ def _probe_schema(connection):
         time_busy="time_busy" in session_cols,
         time_idle="time_idle" in session_cols,
         session_inbox=inbox_cols is not None,
+        job_table=job_cols is not None,
     )
 
 
@@ -816,12 +825,15 @@ def _session_absent(connection, session, capabilities):
         "SELECT 1 FROM main.session_message WHERE session_id = ? LIMIT 1", (session,)
     ).fetchone():
         return False
-    if connection.execute(
-        "SELECT 1 FROM main.job"
-        " WHERE session_id = :child OR child_session_id = :child OR id = :child"
-        " LIMIT 1",
-        {"child": session},
-    ).fetchone():
+    if (
+        capabilities.job_table
+        and connection.execute(
+            "SELECT 1 FROM main.job"
+            " WHERE session_id = :child OR child_session_id = :child OR id = :child"
+            " LIMIT 1",
+            {"child": session},
+        ).fetchone()
+    ):
         return False
     if (
         capabilities.session_inbox
@@ -877,15 +889,19 @@ def _row(connection, directory, session, original, capabilities):
     work_count, work = connection.execute(_WORK_SQL, (session,)).fetchone()
     _count(work_count)
     running_work = _boolean(work) if work_count else False
-    jobs = connection.execute(
-        _JOBS_SQL,
-        {
-            "parent": parent,
-            "child": session,
-            "agent": agent,
-            "agent_label": _AGENT_LABELS.get(agent, agent),
-        },
-    ).fetchall()
+    jobs = (
+        connection.execute(
+            _JOBS_SQL,
+            {
+                "parent": parent,
+                "child": session,
+                "agent": agent,
+                "agent_label": _AGENT_LABELS.get(agent, agent),
+            },
+        ).fetchall()
+        if capabilities.job_table
+        else []
+    )
     job_count = _count(len(jobs))
     job = job_status = job_kind = None
     if job_count == 1:
@@ -952,6 +968,8 @@ def _rows(connection, directory, targets, capabilities=None):
                     "target-unavailable",
                 )
         return rows
+    if not capabilities.job_table:
+        return []
     candidates = connection.execute(
         _discovery_sql(capabilities), (directory, _MAX_DISCOVERY + 1)
     ).fetchall()
@@ -976,6 +994,90 @@ def _rows(connection, directory, targets, capabilities=None):
             rows.append(row)
             _require(len(rows) <= MAX_TARGETS, "metadata-bound")
     return rows
+
+
+def _effective_orphan_child(child_session_id, job_id, recovery):
+    recovery_child = None
+    if type(recovery) is str and recovery:
+        try:
+            parsed = json.loads(recovery)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            raw_child = parsed.get("childSessionID")
+            if type(raw_child) is str and raw_child:
+                recovery_child = raw_child
+    if type(child_session_id) is str and child_session_id:
+        if recovery_child is not None and recovery_child != child_session_id:
+            return None, True
+        return child_session_id, False
+    if recovery_child is not None:
+        return recovery_child, False
+    if type(job_id) is str and _SESSION_ID_LOOSE.fullmatch(job_id) is not None:
+        return job_id, False
+    return None, False
+
+
+def _subagent_child_settled_or_missing(connection, child_id):
+    if not child_id or type(child_id) is not str:
+        return True
+    if (
+        connection.execute(
+            "SELECT 1 FROM main.session_v2 WHERE id = ? LIMIT 1", (child_id,)
+        ).fetchone()
+        is None
+    ):
+        return True
+    tail = connection.execute(
+        "SELECT seq, type, data FROM main.session_message "
+        "WHERE session_id = ? ORDER BY seq DESC LIMIT 2",
+        (child_id,),
+    ).fetchall()
+    if not tail:
+        return True
+    seq, msg_type, msg_data = tail[0]
+    if type(seq) is not int or (len(tail) > 1 and tail[1][0] == seq):
+        return False
+    if msg_type != "assistant":
+        return True
+    if type(msg_data) is not str:
+        return False
+    try:
+        parsed = json.loads(msg_data)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    time_obj = parsed.get("time")
+    if not isinstance(time_obj, dict):
+        return False
+    completed = time_obj.get("completed")
+    return type(completed) is int and 0 <= completed <= _MAX_NATIVE_TIME
+
+
+def _orphan_job_count(connection, capabilities=None):
+    """Count running shell and missing/settled-child subagent job rows read-only."""
+    if capabilities is not None and not capabilities.job_table:
+        return 0
+    shell_row = connection.execute(
+        "SELECT count(*) FROM ("
+        "  SELECT 1 FROM main.job WHERE status = 'running' AND kind = 'shell' LIMIT ?"
+        ")",
+        (_MAX_COUNTS,),
+    ).fetchone()
+    count = shell_row[0] if shell_row and type(shell_row[0]) is int else 0
+    subagents = connection.execute(
+        "SELECT child_session_id, id, recovery FROM main.job "
+        "WHERE status = 'running' AND kind = 'subagent' LIMIT ?",
+        (_MAX_COUNTS,),
+    ).fetchall()
+    for child_session_id, job_id, recovery in subagents:
+        child_id, mismatch = _effective_orphan_child(child_session_id, job_id, recovery)
+        if mismatch:
+            continue
+        if _subagent_child_settled_or_missing(connection, child_id):
+            count += 1
+    return count
 
 
 def _snapshot(sqlite, source, directory, targets, deadline):
@@ -1019,6 +1121,9 @@ def _snapshot(sqlite, source, directory, targets, deadline):
             )
             connection.set_authorizer(_authorizer(sqlite))
             rows = _rows(connection, directory, targets, capabilities)
+            orphan_jobs = (
+                _orphan_job_count(connection, capabilities) if targets is None else 0
+            )
         finally:
             # Keep the query fence in place through retirement. Python 3.10
             # does not support disabling an authorizer with None.
@@ -1030,7 +1135,7 @@ def _snapshot(sqlite, source, directory, targets, deadline):
         _require(source.sqlite_fds(source.files) == database_fds, "sqlite-descriptors")
     source.sqlite_fds(())
     source.recheck()
-    return rows
+    return rows, orphan_jobs
 
 
 def _read(sqlite, directory, db, pid, targets, deadline):
@@ -1083,9 +1188,12 @@ def _main():
         import sqlite3
 
         directory, db, pid, targets = _request()
-        rows = _read(sqlite3, directory, db, pid, targets, deadline)
+        rows, orphan_jobs = _read(sqlite3, directory, db, pid, targets, deadline)
         _require(time.monotonic() < deadline, "deadline")
-        print(json.dumps({"rows": rows}, separators=(",", ":")), flush=True)
+        reply = {"rows": rows}
+        if targets is None:
+            reply["orphan_job_count"] = orphan_jobs
+        print(json.dumps(reply, separators=(",", ":")), flush=True)
         return 0
     except _Refusal as error:
         reason = error.args[0]

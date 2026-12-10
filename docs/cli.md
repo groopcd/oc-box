@@ -918,20 +918,21 @@ oc-box sync --persisted --project ~/devel/demo
 
 ### Guided repair of an interrupted subagent
 
-Run `oc-box sync --repair-interrupted` from an interactive host terminal while
-the selected workspace already has a verified private OpenCode **2.x** owner
-running on local Podman, including existing workspaces with saved `--device`
-mappings (such as `/dev/kvm:rw`) or custom `--podman-arg` options (runtime-guarded
-and legacy-conversion workspaces remain excluded). The guide checks database and
-API capabilities rather than pinning a single patch release, and accepts only the
-usual workspace selectors. It attaches to that owner without starting or preparing
-the workspace, refreshing configuration or credentials, or unlocking the vault. If
-ordinary `sync` has stopped the workspace, the guide cannot attach. The guide
-does not scan the full history or touch the archives.
+Run `oc-box sync --repair-interrupted` from an interactive host terminal for a
+registered OpenCode **2.x** workspace on local Podman, including existing
+workspaces with saved `--device` mappings (such as `/dev/kvm:rw`) or custom
+`--podman-arg` options (runtime-guarded and legacy-conversion workspaces remain
+excluded). The guide checks database and API capabilities rather than pinning a
+single patch release, and accepts only the usual workspace selectors. It never
+starts or prepares the workspace, refreshes configuration or credentials,
+unlocks the vault, scans full history, or touches host archives.
 
 ```sh
 oc-box sync --repair-interrupted --project ~/devel/demo
 ```
+
+While the workspace has a verified private owner running, the guide attaches to
+that owner to review interrupted subagent sessions:
 
 * The guide uses capability-checked job and session metadata and a targeted
   checked export to verify eligible candidates with exactly one saved subagent
@@ -939,6 +940,10 @@ oc-box sync --repair-interrupted --project ~/devel/demo
   tail and be a direct leaf child of an editable root at the exact internal
   workspace directory. The guide refuses activity in the child or parent, queued
   input, further descendants, revert state, shell work or compaction.
+* If the read-only snapshot also sees running `shell` or settled/missing-child
+  `subagent` job rows, the guide prints a note advising you to quit the
+  workspace and re-run `oc-box sync --repair-interrupted --workspace ID` while
+  stopped to clear them safely.
 * All eligible candidates are listed in a numbered summary table showing the
   child session ID, immediate parent ID, agent name and age. From the
   interactive review prompt, choose how to handle remaining candidates:
@@ -967,15 +972,37 @@ oc-box sync --repair-interrupted --project ~/devel/demo
     confirms the session and its job are absent from the database. Any refusal
     or uncertainty stops the pass without continuing to remaining sessions.
   * `quit` or Enter: exit the review without modifying remaining candidates.
+
+While the workspace container is positively verified **stopped** (with its
+registered mounts, private home volume ownership and stop state verified, and no
+controller running), the guide inspects the workspace SQLite database read-only
+inside `podman unshare` for orphaned background `job` rows still marked
+`running`:
+
+* Older OpenCode 2.x databases without a `job` table report that no persistent
+  job table is used and make no changes. Incompatible schemas or symlinked
+  database paths fail closed.
+* Eligible orphaned rows are running `shell` rows (no shell process can survive
+  container stop) and running `subagent` rows whose child session is missing or
+  already settled (no unfinished assistant tail). Running `subagent` rows whose
+  child still has an unfinished assistant tail are counted separately and left
+  for the live `guide`/`discard` review after starting the workspace.
+* Eligible rows are shown in a numbered table (`#`, `Kind`, `Job ID`,
+  `Session`, `State`, `Age`). Choose `clear <all|N|N,M,...>` or `quit` (or
+  Enter). Clearing requires a fresh typed confirmation (`clear N`), re-verifies
+  the stopped container, mounts, volume, registration and stop state under the
+  workspace lock, and removes only the confirmed `running` rows from `job`.
+  User conversations, messages and parts remain intact.
+
 * Changed or uncertain state leaves the repair pending; the guide never replays
   actions automatically. It exits `0` when no eligible candidates remain (or
   none exist) and `1` when any candidate remains pending, cancelled or
   unverified.
 
-Wait for the guide to close its browser relay and release its client lease
-before using normal Quit in the owner. The normal owner exit handles archival.
-The guide shows a command for one ordinary `oc-box sync` if exit-time sync
-does not finish. Run it only after the owner has exited.
+After a live repair, wait for the guide to close its browser relay and release
+its client lease before using normal Quit in the owner. The normal owner exit
+handles archival. The guide shows a command for one ordinary `oc-box sync` if
+exit-time sync does not finish. Run it only after the owner has exited.
 
 ### web — browser interface
 
@@ -4249,9 +4276,12 @@ With `sync` only, review eligible interrupted subagent sessions through an
 already-running verified private OpenCode 2.x owner on local Podman (including
 existing workspaces with saved `--device` mappings or `--podman-arg` options),
 with browser-guided settling (`guide`) or explicitly confirmed native
-leaf-session deletion (`discard`). Requires an interactive host terminal. Only
-`--project PATH` or `--workspace ID` may accompany the option; it cannot be
-combined with `--persisted` or other sync options. See
+leaf-session deletion (`discard`), or—when the workspace container is
+positively verified stopped—inspect and explicitly `clear` orphaned running
+`shell` and settled/missing-child `subagent` rows from the workspace `job`
+table without touching conversations. Requires an interactive host terminal.
+Only `--project PATH` or `--workspace ID` may accompany the option; it cannot
+be combined with `--persisted` or other sync options. See
 [Guided repair of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
 ### --plan

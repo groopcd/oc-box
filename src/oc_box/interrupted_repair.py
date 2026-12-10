@@ -14,9 +14,15 @@ import time
 from types import SimpleNamespace
 
 if __package__:
-    from . import opencode_compat, workspace_control, workspace_service
+    from . import (
+        interrupted_repair_jobs,
+        opencode_compat,
+        workspace_control,
+        workspace_service,
+    )
     from .web_named_native_profile import named_native_worker_source
 else:
+    import interrupted_repair_jobs
     import opencode_compat
     import workspace_control
     import workspace_service
@@ -91,8 +97,14 @@ def _matches(pattern, value):
 
 
 def _rows(reply):
-    if type(reply) is not dict or set(reply) != {"rows"}:
+    if type(reply) is not dict or not (
+        {"rows"} <= set(reply) <= {"rows", "orphan_job_count"}
+    ):
         raise Unverified("Invalid interrupted-session metadata.")
+    if "orphan_job_count" in reply:
+        orphan = reply["orphan_job_count"]
+        if type(orphan) is not int or not 0 <= orphan <= 10000:
+            raise Unverified("Invalid interrupted-session metadata.")
     rows = reply["rows"]
     if type(rows) is not list or len(rows) > LIMIT:
         raise Unverified("Invalid interrupted-session metadata.")
@@ -136,6 +148,12 @@ def _rows(reply):
             raise Unverified("Invalid interrupted-session metadata.")
         result[row["session"]] = row
     return result
+
+
+def _orphan_job_count(reply):
+    if type(reply) is dict and "orphan_job_count" in reply:
+        return reply["orphan_job_count"]
+    return 0
 
 
 def _quiet_leaf(row):
@@ -271,6 +289,7 @@ class Owner:
         self.pinned = {**data, "container": self.container}
         self.pid = None
         self.control = None
+        self.orphan_job_count = 0
         try:
             self.stop_token, uncertain = workspace_control.disposal_observation(path)
         except workspace_control.ControlError:
@@ -410,18 +429,20 @@ class Owner:
             if target is None
             else [{key: target[key] for key in ("session", "message")}]
         )
-        return _rows(
-            self.worker(
-                "interrupted_repair_observer.py",
-                {
-                    "version": self.version,
-                    "directory": self.directory,
-                    "home": self.data["home"],
-                    "pid": self.pid,
-                    "targets": targets,
-                },
-            )
+        reply = self.worker(
+            "interrupted_repair_observer.py",
+            {
+                "version": self.version,
+                "directory": self.directory,
+                "home": self.data["home"],
+                "pid": self.pid,
+                "targets": targets,
+            },
         )
+        rows = _rows(reply)
+        if target is None:
+            self.orphan_job_count = _orphan_job_count(reply)
+        return rows
 
     def discard(self, connection, reviewed):
         self.recheck()
@@ -776,6 +797,17 @@ def _close_on_suspend():
         signal.signal(signal.SIGTSTP, previous)
 
 
+def _print_orphan_hint(workspace_id, count):
+    command = shlex.join(
+        ("oc-box", "sync", "--repair-interrupted", "--workspace", workspace_id)
+    )
+    print(
+        f"Note: Found {count} running shell or settled-subagent job row(s) "
+        "that can be cleared only while the workspace is stopped. "
+        f"Quit the workspace and run:\n  {command}"
+    )
+
+
 def guide(box, args):
     if (
         sys.platform != "linux"
@@ -824,15 +856,15 @@ def guide(box, args):
         )
     try:
         _require_foreground()
-        if not workspace_service.controller_running(box, data, create_runtime=False):
-            raise Unverified(
-                "Open the same workspace normally before running guided repair."
-            )
         engine_env = None
         if data.get("devices"):
             safeguard = getattr(box, "runtime_safeguard", None)
             if safeguard is not None:
                 engine_env = safeguard.client_engine(box, path, data)
+        if not workspace_service.controller_running(box, data, create_runtime=False):
+            return interrupted_repair_jobs.guide_stopped(
+                box, path, data, engine_env=engine_env
+            )
         owner = Owner(box, path, data, engine_env=engine_env)
         with (
             _close_on_suspend(),
@@ -851,6 +883,7 @@ def guide(box, args):
             rows = owner.observe()
             recent, _ = owner.probe(connection)
             owner.recheck()
+            orphan_count = getattr(owner, "orphan_job_count", 0)
             candidates = [
                 row
                 for row in rows.values()
@@ -861,7 +894,11 @@ def guide(box, args):
                 print(
                     "No eligible interrupted subagent runs were verified. No sync was run."
                 )
+                if orphan_count > 0:
+                    _print_orphan_hint(data["id"], orphan_count)
                 return 0
+            if orphan_count > 0:
+                _print_orphan_hint(data["id"], orphan_count)
             all_resolved, _settled, discarded = _review_candidates(
                 owner, connection, candidates, box_error=box.BoxError
             )
@@ -880,7 +917,7 @@ def guide(box, args):
                 f"If exit-time sync does not complete, run once:\n  {command}"
             )
         return 0
-    except Unverified as exc:
+    except (Unverified, interrupted_repair_jobs.JobsError) as exc:
         raise box.BoxError(str(exc)) from None
     except (EOFError, KeyboardInterrupt):
         print("Guided repair review ended. No additional sync was run.")
