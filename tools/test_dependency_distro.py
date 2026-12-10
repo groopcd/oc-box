@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from oc_box import dependencies as deps
+from oc_box import backup_crypto as crypto, dependencies as deps
 
 
 def verify(distro, install=False):
@@ -59,15 +59,15 @@ def verify(distro, install=False):
         assert present, (distro, key, detail)
         print("PASS:", key, detail, flush=True)
     assert deps.probe("memfd")[0]
-    # Verify a real standard-age envelope, not just package database metadata.
+    # Verify a real classic-X25519 age envelope, not just package database metadata.
     with tempfile.TemporaryDirectory(prefix="oc-box-distro-age-") as temporary:
         root = Path(temporary)
+        private, recipient = crypto.generate_identity()
+        crypto.validate_recipients([recipient])
         key = root / "identity"
-        subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
-        key.chmod(0o600)
-        recipient = subprocess.check_output(
-            ["age-keygen", "-y", str(key)], text=True
-        ).strip()
+        descriptor = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(private)
         ciphertext = subprocess.check_output(
             ["age", "-r", recipient], input=b"synthetic-distro-fixture"
         )

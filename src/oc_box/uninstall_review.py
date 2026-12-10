@@ -23,6 +23,7 @@ _WORKSPACES = frozenset(
     {
         "container",
         "home-volume",
+        "slot-volume",
         "registry",
         "settings",
         "vault",

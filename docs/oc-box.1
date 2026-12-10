@@ -19,7 +19,7 @@ oc\-box terminal [\-\-project PATH | \-\-workspace ID] [\-\-maintenance] [LIFECY
 oc\-box share PATH [\-\-project PATH | \-\-workspace ID] [\-\-acknowledge\-risk]
 oc\-box attach PATH \-\-session ID [\-\-project PATH | \-\-workspace ID] [\-\-text TEXT] [\-\-send] [\-\-acknowledge\-risk]
 oc\-box attach \-\-broker \-\-session ID [\-\-project PATH | \-\-workspace ID]
-oc\-box preferences [\-\-project PATH | \-\-workspace ID] [\-\-host\-drop on|off] [\-\-host\-clipboard on|off] [\-\-host\-clipboard\-symlinks on|off] [\-\-host\-file\-open on|off] [\-\-image\-preview on|off] [\-\-startup\-logo ascii|graphics] [\-\-json | \-\-table]
+oc\-box preferences [\-\-project PATH | \-\-workspace ID] [\-\-host\-drop on|off] [\-\-host\-clipboard on|off] [\-\-host\-clipboard\-symlinks on|off] [\-\-host\-file\-open on|off] [\-\-image\-preview on|off] [\-\-live\-history\-sync on|off] [\-\-live\-history\-sync\-sidebar on|off] [\-\-startup\-logo ascii|graphics] [\-\-json | \-\-table]
 oc\-box purge [\-\-project PATH | \-\-workspace ID] [\-\-delete\-sessions | \-\-all] [\-y]
 oc\-box list
 oc\-box distros
@@ -27,7 +27,7 @@ oc\-box doctor [\-\-json | \-\-table] [\-\-feature FEATURE]...
 oc\-box runtime\-check VERSION
 oc\-box completion bash
 oc\-box addon [NAME [on|off]] [\-\-project PATH | \-\-workspace ID]
-oc\-box web [\-\-project PATH | \-\-workspace ID] [\-\-session ID] [\-\-port N] [\-\-no\-open] [\-\-no\-vault] [\-\-attachments] [\-\-workspace\-layout] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
+oc\-box web [\-\-project PATH | \-\-workspace ID] [\-\-session ID] [\-\-port N] [\-\-no\-open] [\-\-no\-vault] [\-\-live\-history\-sync | \-\-no\-live\-history\-sync] [\-\-live\-history\-sync\-sidebar | \-\-no\-live\-history\-sync\-sidebar] [\-\-attachments] [\-\-workspace\-layout] [LIFECYCLE\-LOG\-OPTIONS] [\-\-capture\-preparation]
 oc\-box web \-\-studio (\-\-read\-only | \-\-send\-only) [\-\-project PATH | \-\-workspace ID] \-\-session ID
 oc\-box \-\-status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
 oc\-box status [\-\-project PATH | \-\-workspace ID] [\-\-json | \-\-table]
@@ -174,6 +174,8 @@ A confirmed required\-plugin failure from guarded preflight is remembered for th
 .PP
 Guarded admission currently requires the native host executable with the same bytes as the official container artifact and a standard stopped container/home pair on a glibc\-based catalog distribution. Alpine, script shims and custom Podman arguments are not supported. Only owning \fBstart\fR admits a changed version. Guarded \fBweb\fR, \fBsync\fR and plain history\-preserving \fBpurge\fR use the already verified runtime; \fBreset\fR, maintenance and \fBstart \-\-import\-session\fR are unavailable on guarded workspaces. An existing private owner still serves additional clients without starting a preflight or refreshing its credentials.
 .PP
+An optional, opt\-in read\-only runtime\-slot layout (\fBdigest\-slot\fR, schema 2) is available for new OpenCode 2.x workspaces via \fBoc\-box start \-\-runtime\-slots\fR\&. It runs natively on stock rootless Podman and stock \fBcrun\fR without a custom OCI runtime, and never modifies or converts existing schema\-1 \fBnpm\-global\fR workspaces. Host\-side stopped slot staging requires the audited local Podman 6.2.0 overlay/SQLite store profile (matching \fBpurge \-\-discard\-guarded\fR) and fails closed before creating any workspace or Podman resources on unsupported stores. Slot\-capable containers run with \fB\-\-security\-opt=no\-new\-privileges\fR, \fB\-\-ulimit=core=0:0\fR, and a dedicated private local volume (\fBoc\-box\-slots\-<id>\fR) mounted read\-only (\fB:ro,Z,nocopy,nosuid,nodev\fR, returning \fBEROFS\fR to container root) at \fB/\:opt/\:oc\-box/\:runtime/\:.oc\-box\-native\-slots\fR, without running \fBnpm install\fR for OpenCode inside the container. Initial setup and stopped\-container upgrades copy the verified official host executable into that volume using \fBopenat2\fR and directory\-level \fBrenameat2(RENAME_NOREPLACE)\fR, verify independent readback and cleanup, recheck stopped container and mount state under \fBoc\-box\fR\&'s host workspace locks and local Podman engine checks, and publish the monotonic schema\-2 floor under the short retirement gate without starting the container or mounting its rootfs. Container startup verifies \fBST_RDONLY\fR along an \fBO_NOFOLLOW\fR root\-to\-leaf walk of the slot mount and re\-verifies \fBST_RDONLY\fR, device identity, link count, ELF header, and SHA\-256 before executing OpenCode. This layout does not provide cryptographic runtime attestation or isolation from a malicious same\-user host process bypassing \fBoc\-box\fR\&'s locks. Full backups approve the read\-only slot mount while excluding slot binary bytes; \fBpurge \-\-discard\-guarded\fR and uninstall dispose the slot volume alongside the container and private home. Guarded plain \fBpurge\fR remains restricted to verified schema\-1 \fBnpm\-global\fR workspaces.
+.PP
 Guarded startup preserves the selected local Podman environment. A forwarded setting may reuse an identical engine value, such as \fBUSER\fR, but may not override engine selectors or replace a different engine value. Those conflicts are reported before starting the workspace or advancing its runtime floor.
 .PP
 A guarded launch can keep already registered plain accelerator and render character devices (\fB/\:dev/\:accel/\:accelN\fR and \fB/\:dev/\:dri/\:renderDN\fR) and the exact \fB/\:dev/\:kvm:rw\fR binding when local rootless Podman can verify both the saved and effective bindings. It requires an overlay store and \fBpodman generate spec\fR support. The paths must be direct nodes, not aliases, directory expansions, remaps, other permission overrides, or CDI names. The isolated native preflight does not receive these devices. No device or host policy is changed. Reconnect any missing mapped device and retry with the saved settings; \fBoc\-box status \-\-table\fR lists those settings. Guarded purge and \fBsync \-\-persisted\fR do not admit these device\-backed workspaces. On a verified stopped container, Podman's own hostname, hosts, resolver, and container\-environment runtime files may already have been cleaned up. Missing files are tolerated only at that exact container's known runtime paths; a missing project mount, unknown bind source, or device node still refuses. Once the existing container and its core mounts are usable and the mapped character nodes are visible, limited read/write permission warns instead of blocking startup. A missing or unverified binding still refuses. A staged replacement must verify access before retiring the original.
@@ -211,6 +213,8 @@ oc\-box preferences \-\-project ~/devel/demo \-\-host\-clipboard\-symlinks off
 oc\-box preferences \-\-project ~/devel/demo \-\-host\-clipboard off
 oc\-box preferences \-\-project ~/devel/demo \-\-host\-file\-open on
 oc\-box preferences \-\-project ~/devel/demo \-\-image\-preview on
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync off
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync\-sidebar off
 oc\-box preferences \-\-project ~/devel/demo \-\-startup\-logo graphics
 oc\-box preferences \-\-project ~/devel/demo \-\-json
 oc\-box preferences \-\-project ~/devel/demo \-\-table
@@ -219,9 +223,9 @@ oc\-box preferences \-\-project ~/devel/demo \-\-table
 .PP
 \fB\-\-project\fR and \fB\-\-workspace\fR are mutually exclusive. With no change option this is read\-only. The independent settings accept \fBon\fR/\fBoff\fR except \fB\-\-startup\-logo\fR:
 .PP
-| Setting | Default when no choice is saved | | \-\-\- | \-\-\- | | \fB\-\-host\-drop\fR | \fBon\fR: pathname/file\-drop imports on supported clients | | \fB\-\-host\-clipboard\fR | \fBoff\fR: no clipboard shortcut | | \fB\-\-host\-clipboard\-symlinks\fR | \fBon\fR: follow ordinary links for clipboard file imports | | \fB\-\-host\-file\-open\fR | Follow the verified installation policy for Ctrl\-click host opening | | \fB\-\-image\-preview\fR | \fBoff\fR: no launcher image\-preview override; keep native settings | | \fB\-\-startup\-logo ascii\e|graphics\fR | \fBgraphics\fR: cube PNG where supported; otherwise \fB[/\:]\fR |
+| Setting | Default when no choice is saved | | \-\-\- | \-\-\- | | \fB\-\-host\-drop\fR | \fBon\fR: pathname/file\-drop imports on supported clients | | \fB\-\-host\-clipboard\fR | \fBoff\fR: no clipboard shortcut | | \fB\-\-host\-clipboard\-symlinks\fR | \fBon\fR: follow ordinary links for clipboard file imports | | \fB\-\-host\-file\-open\fR | Follow the verified installation policy for Ctrl\-click host opening | | \fB\-\-image\-preview\fR | \fBoff\fR: no launcher image\-preview override; keep native settings | | \fB\-\-live\-history\-sync\fR | \fBon\fR: run paced background history sync during owning V2 launches | | \fB\-\-live\-history\-sync\-sidebar\fR | \fBon\fR: show live history sync status in the right sidebar when live sync is enabled | | \fB\-\-startup\-logo ascii\e|graphics\fR | \fBgraphics\fR: cube PNG where supported; otherwise \fB[/\:]\fR |
 .PP
-The symlink preference can be saved independently, even while clipboard importing is off; it takes effect on a later enabled client. The strict symlink choice remains saved when clipboard importing is later disabled, so re\-enabling does not silently restore link following. This command also works without a TTY. It does not discover desktop helpers or read the clipboard, even when saving an enable choice. Host opening resolves the current launch flag first, then the saved workspace choice, then the installation policy. The preference reports the requested policy, not whether the current TUI supports it. An image\-preview preference applies only on the next owning native V2 start/reset; additional clients inherit their running owner's setting, not a preference changed after that owner started. JSON output includes the effective \fBhost_clipboard\fR and \fBhost_clipboard_symlinks\fR booleans. It includes \fBhost_file_open\fR and \fBimage_preview\fR and \fBstartup_logo\fR only when explicitly saved; absence means use their default rules. \fBsource\fR still describes the preference file, not each field. Use \fB\-\-table\fR to see the choices and which are saved, default, or inherited. These are requests for future clients, not a live availability check. The presentation does not save a preference by itself.
+The symlink preference can be saved independently, even while clipboard importing is off; it takes effect on a later enabled client. The strict symlink choice remains saved when clipboard importing is later disabled, so re\-enabling does not silently restore link following. This command also works without a TTY. It does not discover desktop helpers or read the clipboard, even when saving an enable choice. Host opening resolves the current launch flag first, then the saved workspace choice, then the installation policy. The preference reports the requested policy, not whether the current TUI supports it. An image\-preview preference applies only on the next owning native V2 start/reset; additional clients inherit their running owner's setting, not a preference changed after that owner started. A live history sync preference applies on the next owning native V2 \fBstart\fR, \fBreset\fR, or \fBweb\fR launch; setting it to \fBoff\fR disables paced background syncing while the session is open, without disabling authoritative Quit history synchronization. The \fB\-\-live\-history\-sync\-sidebar\fR preference can be saved independently, even while live history sync is off; it stays saved if live history sync is toggled off and back on, and activates only when live history sync is enabled on an owning native V2 TUI launch. JSON output includes the effective \fBhost_clipboard\fR and \fBhost_clipboard_symlinks\fR booleans. It includes \fBhost_file_open\fR, \fBimage_preview\fR, \fBlive_history_sync\fR, \fBlive_history_sync_sidebar\fR and \fBstartup_logo\fR only when explicitly saved; absence means use their default rules. \fBsource\fR still describes the preference file, not each field. Use \fB\-\-table\fR to see the choices and which are saved, default, or inherited. These are requests for future clients, not a live availability check. The presentation does not save a preference by itself.
 .PP
 Corrupt, unsafe or mismatched preferences refuse rather than silently granting access. Changes apply to future clients only. Preferences survive ordinary stop/start and reset in a private host \fBui\-preferences.json\fR beside workspace metadata, with an independent lock so an active owning launcher need not exit. Only policy booleans and the startup logo choice are saved, never clipboard contents or a helper path. They are not native CLI settings, credential policy or archived authority: backup/restore into a fresh workspace does not reactivate these host preferences. The new workspace uses the defaults above until explicitly changed.
 .SS stop
@@ -329,7 +333,7 @@ oc\-box sync \-\-persisted \-\-project ~/devel/demo
 .fi
 .SS Guided repair of an interrupted subagent
 .PP
-Run \fBoc\-box sync \-\-repair\-interrupted\fR from an interactive host terminal while the selected workspace already has a verified ordinary private OpenCode **2.4.2** owner running. The guide accepts only the usual workspace selectors. It attaches to that owner without starting or preparing the workspace, refreshing configuration or credentials, or unlocking the vault. If ordinary \fBsync\fR has stopped the workspace, the guide cannot attach. The guide does not scan the full history or touch the archives.
+Run \fBoc\-box sync \-\-repair\-interrupted\fR from an interactive host terminal while the selected workspace already has a verified private OpenCode **2.x** owner running on local Podman, including existing workspaces with saved \fB\-\-device\fR mappings (such as \fB/\:dev/\:kvm:rw\fR) or custom \fB\-\-podman\-arg\fR options (runtime\-guarded and legacy\-conversion workspaces remain excluded). The guide checks database and API capabilities rather than pinning a single patch release, and accepts only the usual workspace selectors. It attaches to that owner without starting or preparing the workspace, refreshing configuration or credentials, or unlocking the vault. If ordinary \fBsync\fR has stopped the workspace, the guide cannot attach. The guide does not scan the full history or touch the archives.
 .PP
 .nf
 .fam C
@@ -337,13 +341,11 @@ oc\-box sync \-\-repair\-interrupted \-\-project ~/devel/demo
 .fam T
 .fi
 .IP "\(bu" 2
-The guide uses job and session metadata and a targeted checked export to verify exactly one saved subagent job still marked running. Its session must have an unfinished assistant tail and be a direct child of an editable root at the exact internal workspace directory. The guide refuses activity in the child or parent, queued input, further descendants, revert state, shell work or compaction.
+The guide uses capability\-checked job and session metadata and a targeted checked export to verify eligible candidates with exactly one saved subagent job still marked running. Each child session must have an unfinished assistant tail and be a direct leaf child of an editable root at the exact internal workspace directory. The guide refuses activity in the child or parent, queued input, further descendants, revert state, shell work or compaction.
 .IP "\(bu" 2
-Confirm the exact target in the terminal. The guide then opens the existing parent conversation through the local native browser flow. In the parent, use the scoped native Full Code Mode interrupt shown by the guide, then use native \fBsubagent\fR with the exact child session ID and agent shown, so the request goes to the same child. Review and submit these actions yourself. The guide does not change configuration, schedule actions, cancel native work or submit prompts.
+All eligible candidates are listed in a numbered summary table showing the child session ID, immediate parent ID, agent name and age. From the interactive review prompt, choose how to handle remaining candidates: * \fBguide <N>\fR (or enter a child session ID directly, or \fBguide\fR when only one candidate is present): confirm the exact child in the terminal to open its parent conversation through the local native browser flow while preserving the child transcript. In the parent, run the scoped native Full Code Mode interrupt shown by the guide, then use native \fBsubagent\fR with the exact child session ID and agent shown so the request goes to the same child. Review and submit these actions yourself; the guide does not change configuration, schedule actions, or submit prompts. If Full Code Mode is unavailable, enable it for this workspace yourself only with explicit approval and restore the previous setting afterward. After your actions, the guide checks that the original assistant reply is present and complete, that the child is idle with no remaining jobs, execution claims or inbox items, and that a fresh checked export succeeds. * \fBdiscard <all|N|N,M,...>\fR: select all remaining candidates, one candidate number, or a comma\-separated list of candidate numbers to permanently delete those stalled leaf child subagent sessions and their orphaned running jobs through OpenCode's native API while leaving all parent conversations intact. The guide lists every selected child session ID, explains the deletion, and requires a fresh typed confirmation (\fBdiscard N\fR). Before deleting each confirmed child, the guide rechecks the owner lease, idle state, leaf status (zero descendant sessions), unfinished assistant tail and exact running job; after native deletion, it verifies HTTP 404 and confirms the session and its job are absent from the database. Any refusal or uncertainty stops the pass without continuing to remaining sessions. * \fBquit\fR or Enter: exit the review without modifying remaining candidates.
 .IP "\(bu" 2
-If Full Code Mode is unavailable, the guide gives separate instructions for enabling it for this workspace only with your explicit approval. Restore the previous setting afterward if you enable it. The guide never enables it for you.
-.IP "\(bu" 2
-After your actions, the guide checks that the original assistant reply is still present and complete, that the child is idle with no remaining jobs, execution claims or inbox items, and that a fresh checked export succeeds. Changed or uncertain state leaves the repair pending; the guide never replays the actions automatically.
+Changed or uncertain state leaves the repair pending; the guide never replays actions automatically. It exits \fB0\fR when no eligible candidates remain (or none exist) and \fB1\fR when any candidate remains pending, cancelled or unverified.
 .PP
 Wait for the guide to close its browser relay and release its client lease before using normal Quit in the owner. The normal owner exit handles archival. The guide shows a command for one ordinary \fBoc\-box sync\fR if exit\-time sync does not finish. Run it only after the owner has exited.
 .SS web — browser interface
@@ -594,7 +596,7 @@ exit
 .PP
 Use \fBreset \-\-plan\fR with the intended options to see which action is needed. The preview validates the registration and options without inspecting Podman, unlocking credentials, or writing state. \fBreset \-\-help\fR groups options by effect and does not resolve a workspace.
 .PP
-| Action | Options and effect | |\-\-\-|\-\-\-| | **Save only** | \fB\-\-auto\-pids\-max\fR, \fB\-\-auto\-cpus\-max\fR, \fB\-\-auto\-memory\-max\fR, and \fB\-\-auto\-swap\-max\fR set host\-only automatic ceilings. Standalone host drop and clipboard switches set future\-client preferences. These operations do not start a client or change the container. | | **Open a client using the existing container** | \fB\-\-new\fR, \fB\-\-resume\fR, \fB\-\-model\fR, \fB\-\-no\-vault\fR, and host file\-open and image\-preview switches use the corresponding \fBstart\fR semantics. Start\-only changes may require the existing owner and its clients to exit. A client\-scoped switch is never applied to a running client. | | **Apply fixed limits in place** | \fB\-\-cpus\fR, \fB\-\-memory\fR, \fB\-\-swap\fR, and \fB\-\-pids\-limit\fR apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. | | **Recreate and launch** | Plain \fBreset\fR (including selector\-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require \fB\-\-recreate\fR\&. Use that flag when you deliberately want to rebuild while changing other settings. |
+| Action | Options and effect | |\-\-\-|\-\-\-| | **Save only** | \fB\-\-auto\-pids\-max\fR, \fB\-\-auto\-cpus\-max\fR, \fB\-\-auto\-memory\-max\fR, and \fB\-\-auto\-swap\-max\fR set host\-only automatic ceilings. Standalone host drop and clipboard switches set future\-client preferences. These operations do not start a client or change the container. | | **Open a client using the existing container** | \fB\-\-new\fR, \fB\-\-resume\fR, \fB\-\-model\fR, \fB\-\-no\-vault\fR, live history sync switches, and host file\-open and image\-preview switches use the corresponding \fBstart\fR semantics. Start\-only changes may require the existing owner and its clients to exit. A client\-scoped switch is never applied to a running client. | | **Apply fixed limits in place** | \fB\-\-cpus\fR, \fB\-\-memory\fR, \fB\-\-swap\fR, and \fB\-\-pids\-limit\fR apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. | | **Recreate and launch** | Plain \fBreset\fR (including selector\-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require \fB\-\-recreate\fR\&. Use that flag when you deliberately want to rebuild while changing other settings. |
 .PP
 Save automatic ceilings separately from other reset changes. Apply fixed limits separately from client or preference switches unless deliberately rebuilding. A refused or uncertain in\-place update never falls back to recreation.
 .PP
@@ -932,11 +934,11 @@ The workspace lock requires its active OpenCode launcher or maintenance shell to
 .PP
 Full backup (default) captures the complete project including \fB\&.git\fR, untracked files and unfinished edits; the private home with the live OpenCode SQLite DB, subagent transcripts, snapshots, copied config/auth, and caches; registry/resume evidence; and a committed OCI image of the modified container OS. Mounted project and home are backed up separately, not folded into the image. Portable mode omits that OS image; system packages/SDKs must be recreated after restore. Neither mode captures running processes, kernel state, devices, host drivers, the host global database, or arbitrary paths outside those components. Without \fB\-\-host\fR, neither mode captures the host\-wide vault or host config. Env files inside the selected project are project data and are included; host env files outside it are not read. Workspace credential modes/policies are retained. A full workspace backup can include config/auth values already persisted inside the workspace, even though normal vault forwarding itself does not write them to config.
 .PP
-Default encryption asks for a new/confirmed masked backup passphrase (default minimum 8 characters), separate from the vault password. Set \fBbackup_min_passphrase_length\fR in host oc\-box config or use \fB\-\-min\-passphrase\-length N\fR for this backup. Both accept integers from 8 to 1024; longer passwords are allowed up to 1024 UTF\-8 bytes. Blank/short/mismatched input is rejected, rather than asking age to generate a password. oc\-box passes the validated password to standard age through a private, echo\-disabled terminal; no password enters argv, environment variables, or plaintext files. Age still provides the cipher/KDF and prompts directly when unlocking existing backups, which are not restricted by the current creation minimum. For unattended encryption use a native age X25519 public recipient, repeatable:
+Default encryption asks for a new/confirmed masked backup passphrase (default minimum 8 characters), separate from the vault password. Set \fBbackup_min_passphrase_length\fR in host oc\-box config or use \fB\-\-min\-passphrase\-length N\fR for this backup. Both accept integers from 8 to 1024; longer passwords are allowed up to 1024 UTF\-8 bytes. Blank/short/mismatched input is rejected, rather than asking age to generate a password. oc\-box passes the validated password to standard age through a private, echo\-disabled terminal; no password enters argv, environment variables, or plaintext files. Age still provides the cipher/KDF and prompts directly when unlocking existing backups, which are not restricted by the current creation minimum. For unattended encryption use a classic native age X25519 public recipient (\fBage1...\fR; on \fBage 1.4+\fR pass \fB\-pq=false\fR so \fBage\-keygen\fR emits a classic X25519 key instead of a post\-quantum \fBage1pq1...\fR recipient), repeatable:
 .PP
 .nf
 .fam C
-age\-keygen \-o ~/.config/backup\-age\-key.txt
+age\-keygen \-pq=false \-o ~/.config/backup\-age\-key.txt
 age\-keygen \-y ~/.config/backup\-age\-key.txt
 oc\-box backup \-\-project ~/devel/demo \-\-recipient age1PUBLIC_KEY \e
   \-\-output /backup/demo.ocbox
@@ -1394,6 +1396,15 @@ Studio web only. Select the reviewed Send milestone without other browser mutati
 .SS \-\-runtime\-guard
 .PP
 Enroll an existing stopped standard OpenCode 2.x workspace on an owning \fBstart\fR, even without a version change, or require isolated preflight when advancing an already enrolled workspace. Rechecks an isolated refusal rather than overriding it. The guard persists after runtime admission; there is no switch to delete the version fence. This option is not a request for rollback, and does not apply to attach\-only clients or \fBreset\fR\&.
+.SS \-\-runtime\-slots
+.PP
+Owning \fBstart\fR only. Create or launch a read\-only \fBdigest\-slot\fR (schema 2) OpenCode 2.x workspace on stock rootless Podman and stock \fBcrun\fR\&. Host\-side stopped slot staging requires the audited local Podman 6.2.0 overlay/SQLite store profile (matching \fBpurge \-\-discard\-guarded\fR) and fails closed before workspace creation on unsupported stores. Mounts the verified host OpenCode binary read\-only (\fB:ro,Z,nocopy,nosuid,nodev\fR, \fBEROFS\fR to container root) from a dedicated local volume (\fBoc\-box\-slots\-<id>\fR), stages binaries on the host while stopped via \fBopenat2\fR and \fBrenameat2(RENAME_NOREPLACE)\fR under \fBoc\-box\fR\&'s workspace locks, local engine checks, and retirement gate, and never runs in\-container \fBnpm install\fR for OpenCode. Does not provide cryptographic runtime attestation or isolation from a malicious same\-user host process bypassing \fBoc\-box\fR\&'s locks. Refused on attach to an active V2 workspace, on \fBweb\fR/\fBsync\fR/\fBreset\fR/\fBterminal\fR/\fBpurge\fR, on Alpine, with \fB\-\-import\-session\fR, \fB\-\-device\fR/\fB\-\-clear\-devices\fR, \fB\-\-podman\-arg\fR/\fB\-\-clear\-podman\-args\fR, or \fB\-\-convert\-legacy\-container\fR/\fB\-\-rebuild\-legacy\-container\fR, and on existing standard workspaces without a slot volume.
+.PP
+.nf
+.fam C
+oc\-box start \-\-project ~/devel/demo \-\-runtime\-slots
+.fam T
+.fi
 .SS \-\-convert\-legacy\-container
 .PP
 Owning \fBstart\fR only. Explicitly approve the one\-time stopped legacy container replacement, including continuation of a previously approved interrupted replacement. Preserve the existing project, private home and installed OS. Normal guarded runtime checks still apply. The flag is not an environment or workspace preference.
@@ -1409,6 +1420,56 @@ V2\-only, for one **owning** start (including \fB\-\-import\-session\fR), reset,
 oc\-box start \-\-project ~/devel/demo \-\-no\-vault
 oc\-box reset \-\-project ~/devel/demo \-\-no\-vault
 oc\-box web \-\-project ~/devel/demo \-\-no\-vault \-\-no\-open
+.fam T
+.fi
+.SS \-\-live\-history\-sync
+.PP
+V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \fBweb\fR launch, or with \fBon|off\fR under \fBpreferences\fR\&. Enables paced background history synchronization during the active session and saves \fBlive_history_sync: true\fR in the workspace's host\-only \fBui\-preferences.json\fR for future owning V2 launches. Background syncing is **on by default** when no choice is saved.
+.PP
+Mutually exclusive with \fB\-\-no\-live\-history\-sync\fR\&. Attached TUI and web clients reject both flags; a running owner is never live\-toggled. V1 workspaces ignore any saved preference and refuse explicit \fB\-\-live\-history\-sync\fR or \fB\-\-no\-live\-history\-sync\fR flags. Non\-owning and informational commands (\fBstop\fR, \fBsync\fR, \fBterminal\fR, \fBtui\fR, \fBstatus\fR, \fBlist\fR, etc.) reject both flags. Like other host\-only \fBui\-preferences.json\fR settings, this preference never modifies \fBworkspace.json\fR and is not transported as archive authority on backup/restore.
+.PP
+.nf
+.fam C
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync on
+oc\-box start \-\-project ~/devel/demo \-\-live\-history\-sync
+oc\-box web \-\-project ~/devel/demo \-\-live\-history\-sync \-\-no\-open
+.fam T
+.fi
+.SS \-\-no\-live\-history\-sync
+.PP
+V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \fBweb\fR launch. Disables the paced background history sync thread while the session is active and saves \fBlive_history_sync: false\fR in the workspace's host\-only \fBui\-preferences.json\fR for future owning V2 launches. Mutually exclusive with \fB\-\-live\-history\-sync\fR\&.
+.PP
+This disables **only** background on\-the\-fly syncing during the active session. Authoritative Quit history synchronization (waiting for activity to settle and running the fast serial Quit export/archive pass on exit) remains enabled either way. To save the choice without launching a workspace, use \fBoc\-box preferences \-\-live\-history\-sync off\fR\&.
+.PP
+.nf
+.fam C
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync off
+oc\-box start \-\-project ~/devel/demo \-\-no\-live\-history\-sync
+oc\-box reset \-\-project ~/devel/demo \-\-no\-live\-history\-sync
+oc\-box web \-\-project ~/devel/demo \-\-no\-live\-history\-sync \-\-no\-open
+.fam T
+.fi
+.SS \-\-live\-history\-sync\-sidebar
+.PP
+V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \fBweb\fR launch, or with \fBon|off\fR under \fBpreferences\fR\&. Enables the right\-sidebar live history sync status indicator on owning native V2 TUI launches when live history sync is enabled, and saves \fBlive_history_sync_sidebar: true\fR in host\-only \fBui\-preferences.json\fR for future owning V2 launches. Enabled **by default** when live history sync is enabled.
+.PP
+Mutually exclusive with \fB\-\-no\-live\-history\-sync\-sidebar\fR\&. On \fBstart\fR, \fBreset\fR, and \fBweb\fR, requires effective live history sync to be enabled (via \fB\-\-live\-history\-sync\fR or a saved/default enabled preference); combining with \fB\-\-no\-live\-history\-sync\fR or a saved disabled \fBlive_history_sync\fR preference is refused without modifying preferences. In \fBoc\-box preferences\fR, \fB\-\-live\-history\-sync\-sidebar on|off\fR can be saved independently even while live history sync is off, and the saved choice is preserved if live history sync is later disabled and re\-enabled. Attached TUI and web clients, V1 workspaces, and non\-owning or informational commands reject both startup flags.
+.PP
+.nf
+.fam C
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync\-sidebar on
+oc\-box start \-\-project ~/devel/demo \-\-live\-history\-sync\-sidebar
+.fam T
+.fi
+.SS \-\-no\-live\-history\-sync\-sidebar
+.PP
+V2\-only, for an **owning** \fBstart\fR (the default command), \fBreset\fR, or \fBweb\fR launch. Keeps paced background history sync running while hiding the right\-sidebar live history sync status indicator, and saves \fBlive_history_sync_sidebar: false\fR in host\-only \fBui\-preferences.json\fR for future owning V2 launches. Mutually exclusive with \fB\-\-live\-history\-sync\-sidebar\fR, and requires effective live history sync to be enabled on startup launches. To save the preference without launching a workspace (even while live history sync is off), use \fBoc\-box preferences \-\-live\-history\-sync\-sidebar off\fR\&.
+.PP
+.nf
+.fam C
+oc\-box preferences \-\-project ~/devel/demo \-\-live\-history\-sync\-sidebar off
+oc\-box start \-\-project ~/devel/demo \-\-no\-live\-history\-sync\-sidebar
+oc\-box reset \-\-project ~/devel/demo \-\-no\-live\-history\-sync\-sidebar
 .fam T
 .fi
 .SS \-\-env\-secret NAME
@@ -1446,7 +1507,7 @@ Restore/backup\-info only, repeatable. Read a native age X25519 private identity
 With \fBsync\fR only, attempt a guarded snapshot from an existing, verified stopped workspace. The Reader uses the original container and checks final stop; ordinary preparation, resource changes and native execution are not admitted. This option does not fall back to ordinary \fBsync\fR if the snapshot is refused. It cannot declare earlier unfinished work complete.
 .SS \-\-repair\-interrupted
 .PP
-With \fBsync\fR only, review one interrupted subagent through an already\-running verified ordinary private OpenCode 2.4.2 owner. Requires an interactive host terminal. Only \fB\-\-project PATH\fR or \fB\-\-workspace ID\fR may accompany the option; it cannot be combined with \fB\-\-persisted\fR or other sync options. See [Guided repair of an interrupted subagent](#guided\-repair\-of\-an\-interrupted\-subagent).
+With \fBsync\fR only, review eligible interrupted subagent sessions through an already\-running verified private OpenCode 2.x owner on local Podman (including existing workspaces with saved \fB\-\-device\fR mappings or \fB\-\-podman\-arg\fR options), with browser\-guided settling (\fBguide\fR) or explicitly confirmed native leaf\-session deletion (\fBdiscard\fR). Requires an interactive host terminal. Only \fB\-\-project PATH\fR or \fB\-\-workspace ID\fR may accompany the option; it cannot be combined with \fB\-\-persisted\fR or other sync options. See [Guided repair of an interrupted subagent](#guided\-repair\-of\-an\-interrupted\-subagent).
 .SS \-\-plan
 .PP
 With \fBreset\fR only, preview the action for the registered workspace and the requested options, including \fB\-\-recreate\fR if supplied. The preview validates the registration and options without inspecting Podman, unlocking credentials, or writing state.

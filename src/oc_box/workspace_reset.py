@@ -30,7 +30,13 @@ _AUTO_OPTIONS = {
 }
 _PREFERENCE_NAMES = ("host_drop", "host_clipboard", "host_clipboard_symlinks")
 _NATIVE_SWITCHES = ("new", "resume", "no_vault")
-_NATIVE_VALUES = ("model", "host_file_open", "image_preview")
+_NATIVE_VALUES = (
+    "model",
+    "host_file_open",
+    "image_preview",
+    "live_history_sync",
+    "live_history_sync_sidebar",
+)
 _CREATION_OPTIONS = (
     "distro",
     "device",

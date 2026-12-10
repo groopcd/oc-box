@@ -34,9 +34,11 @@ oc-box restore /backup/demo.ocbox --project ~/devel/demo-restored
 
 Backups are always encrypted with the standard age format. Project/home/registry
 archive and image bytes stream directly into encryption; only ciphertext is
-temporarily staged. Native age public recipients can replace the passphrase for
-unattended backups using `--recipient age1...`; restore/info use the matching
-private `--identity FILE`. See [passphrase creation policy](credentials.md#enter-and-protect-secret-values)
+temporarily staged. Native classic age X25519 public recipients can replace the
+passphrase for unattended backups using `--recipient age1...`; restore/info use
+the matching private `--identity FILE` (on `age 1.4+`, generate a classic X25519
+key with `age-keygen -pq=false -o FILE` because post-quantum `age1pq1...` keys
+are not accepted in backup format v1/v2). See [passphrase creation policy](credentials.md#enter-and-protect-secret-values)
 for separate vault/backup minimums and existing-password compatibility.
 Choose an output directory that supports unnamed temporary files and hard links
 on Linux. To store the archive on other media, create and verify it locally

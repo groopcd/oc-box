@@ -55,7 +55,7 @@ oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box list
 oc-box distros
@@ -63,7 +63,7 @@ oc-box doctor [--json | --table] [--feature FEATURE]...
 oc-box runtime-check VERSION
 oc-box completion bash
 oc-box addon [NAME [on|off]] [--project PATH | --workspace ID]
-oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box web --studio (--read-only | --send-only) [--project PATH | --workspace ID] --session ID
 oc-box --status [--project PATH | --workspace ID] [--json | --table]
 oc-box status [--project PATH | --workspace ID] [--json | --table]
@@ -210,6 +210,8 @@ A confirmed required-plugin failure from guarded preflight is remembered for tha
 
 Guarded admission currently requires the native host executable with the same bytes as the official container artifact and a standard stopped container/home pair on a glibc-based catalog distribution. Alpine, script shims and custom Podman arguments are not supported. Only owning @code{start} admits a changed version. Guarded @code{web}, @code{sync} and plain history-preserving @code{purge} use the already verified runtime; @code{reset}, maintenance and @code{start --import-session} are unavailable on guarded workspaces. An existing private owner still serves additional clients without starting a preflight or refreshing its credentials.
 
+An optional, opt-in read-only runtime-slot layout (@code{digest-slot}, schema 2) is available for new OpenCode 2.x workspaces via @code{oc-box start --runtime-slots}. It runs natively on stock rootless Podman and stock @code{crun} without a custom OCI runtime, and never modifies or converts existing schema-1 @code{npm-global} workspaces. Host-side stopped slot staging requires the audited local Podman 6.2.0 overlay/SQLite store profile (matching @code{purge --discard-guarded}) and fails closed before creating any workspace or Podman resources on unsupported stores. Slot-capable containers run with @code{--security-opt=no-new-privileges}, @code{--ulimit=core=0:0}, and a dedicated private local volume (@code{oc-box-slots-<id>}) mounted read-only (@code{:ro,Z,nocopy,nosuid,nodev}, returning @code{EROFS} to container root) at @code{/opt/oc-box/runtime/.oc-box-native-slots}, without running @code{npm install} for OpenCode inside the container. Initial setup and stopped-container upgrades copy the verified official host executable into that volume using @code{openat2} and directory-level @code{renameat2(RENAME_NOREPLACE)}, verify independent readback and cleanup, recheck stopped container and mount state under @code{oc-box}'s host workspace locks and local Podman engine checks, and publish the monotonic schema-2 floor under the short retirement gate without starting the container or mounting its rootfs. Container startup verifies @code{ST_RDONLY} along an @code{O_NOFOLLOW} root-to-leaf walk of the slot mount and re-verifies @code{ST_RDONLY}, device identity, link count, ELF header, and SHA-256 before executing OpenCode. This layout does not provide cryptographic runtime attestation or isolation from a malicious same-user host process bypassing @code{oc-box}'s locks. Full backups approve the read-only slot mount while excluding slot binary bytes; @code{purge --discard-guarded} and uninstall dispose the slot volume alongside the container and private home. Guarded plain @code{purge} remains restricted to verified schema-1 @code{npm-global} workspaces.
+
 Guarded startup preserves the selected local Podman environment. A forwarded setting may reuse an identical engine value, such as @code{USER}, but may not override engine selectors or replace a different engine value. Those conflicts are reported before starting the workspace or advancing its runtime floor.
 
 A guarded launch can keep already registered plain accelerator and render character devices (@code{/dev/accel/accelN} and @code{/dev/dri/renderDN}) and the exact @code{/dev/kvm:rw} binding when local rootless Podman can verify both the saved and effective bindings. It requires an overlay store and @code{podman generate spec} support. The paths must be direct nodes, not aliases, directory expansions, remaps, other permission overrides, or CDI names. The isolated native preflight does not receive these devices. No device or host policy is changed. Reconnect any missing mapped device and retry with the saved settings; @code{oc-box status --table} lists those settings. Guarded purge and @code{sync --persisted} do not admit these device-backed workspaces. On a verified stopped container, Podman's own hostname, hosts, resolver, and container-environment runtime files may already have been cleaned up. Missing files are tolerated only at that exact container's known runtime paths; a missing project mount, unknown bind source, or device node still refuses. Once the existing container and its core mounts are usable and the mapped character nodes are visible, limited read/write permission warns instead of blocking startup. A missing or unverified binding still refuses. A staged replacement must verify access before retiring the original.
@@ -247,6 +249,8 @@ oc-box preferences --project ~/devel/demo --host-clipboard-symlinks off
 oc-box preferences --project ~/devel/demo --host-clipboard off
 oc-box preferences --project ~/devel/demo --host-file-open on
 oc-box preferences --project ~/devel/demo --image-preview on
+oc-box preferences --project ~/devel/demo --live-history-sync off
+oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
 oc-box preferences --project ~/devel/demo --startup-logo graphics
 oc-box preferences --project ~/devel/demo --json
 oc-box preferences --project ~/devel/demo --table
@@ -254,9 +258,9 @@ oc-box preferences --project ~/devel/demo --table
 
 @code{--project} and @code{--workspace} are mutually exclusive. With no change option this is read-only. The independent settings accept @code{on}/@code{off} except @code{--startup-logo}:
 
-| Setting | Default when no choice is saved | | --- | --- | | @code{--host-drop} | @code{on}: pathname/file-drop imports on supported clients | | @code{--host-clipboard} | @code{off}: no clipboard shortcut | | @code{--host-clipboard-symlinks} | @code{on}: follow ordinary links for clipboard file imports | | @code{--host-file-open} | Follow the verified installation policy for Ctrl-click host opening | | @code{--image-preview} | @code{off}: no launcher image-preview override; keep native settings | | @code{--startup-logo ascii\|graphics} | @code{graphics}: cube PNG where supported; otherwise @code{[/]} |
+| Setting | Default when no choice is saved | | --- | --- | | @code{--host-drop} | @code{on}: pathname/file-drop imports on supported clients | | @code{--host-clipboard} | @code{off}: no clipboard shortcut | | @code{--host-clipboard-symlinks} | @code{on}: follow ordinary links for clipboard file imports | | @code{--host-file-open} | Follow the verified installation policy for Ctrl-click host opening | | @code{--image-preview} | @code{off}: no launcher image-preview override; keep native settings | | @code{--live-history-sync} | @code{on}: run paced background history sync during owning V2 launches | | @code{--live-history-sync-sidebar} | @code{on}: show live history sync status in the right sidebar when live sync is enabled | | @code{--startup-logo ascii\|graphics} | @code{graphics}: cube PNG where supported; otherwise @code{[/]} |
 
-The symlink preference can be saved independently, even while clipboard importing is off; it takes effect on a later enabled client. The strict symlink choice remains saved when clipboard importing is later disabled, so re-enabling does not silently restore link following. This command also works without a TTY. It does not discover desktop helpers or read the clipboard, even when saving an enable choice. Host opening resolves the current launch flag first, then the saved workspace choice, then the installation policy. The preference reports the requested policy, not whether the current TUI supports it. An image-preview preference applies only on the next owning native V2 start/reset; additional clients inherit their running owner's setting, not a preference changed after that owner started. JSON output includes the effective @code{host_clipboard} and @code{host_clipboard_symlinks} booleans. It includes @code{host_file_open} and @code{image_preview} and @code{startup_logo} only when explicitly saved; absence means use their default rules. @code{source} still describes the preference file, not each field. Use @code{--table} to see the choices and which are saved, default, or inherited. These are requests for future clients, not a live availability check. The presentation does not save a preference by itself.
+The symlink preference can be saved independently, even while clipboard importing is off; it takes effect on a later enabled client. The strict symlink choice remains saved when clipboard importing is later disabled, so re-enabling does not silently restore link following. This command also works without a TTY. It does not discover desktop helpers or read the clipboard, even when saving an enable choice. Host opening resolves the current launch flag first, then the saved workspace choice, then the installation policy. The preference reports the requested policy, not whether the current TUI supports it. An image-preview preference applies only on the next owning native V2 start/reset; additional clients inherit their running owner's setting, not a preference changed after that owner started. A live history sync preference applies on the next owning native V2 @code{start}, @code{reset}, or @code{web} launch; setting it to @code{off} disables paced background syncing while the session is open, without disabling authoritative Quit history synchronization. The @code{--live-history-sync-sidebar} preference can be saved independently, even while live history sync is off; it stays saved if live history sync is toggled off and back on, and activates only when live history sync is enabled on an owning native V2 TUI launch. JSON output includes the effective @code{host_clipboard} and @code{host_clipboard_symlinks} booleans. It includes @code{host_file_open}, @code{image_preview}, @code{live_history_sync}, @code{live_history_sync_sidebar} and @code{startup_logo} only when explicitly saved; absence means use their default rules. @code{source} still describes the preference file, not each field. Use @code{--table} to see the choices and which are saved, default, or inherited. These are requests for future clients, not a live availability check. The presentation does not save a preference by itself.
 
 Corrupt, unsafe or mismatched preferences refuse rather than silently granting access. Changes apply to future clients only. Preferences survive ordinary stop/start and reset in a private host @code{ui-preferences.json} beside workspace metadata, with an independent lock so an active owning launcher need not exit. Only policy booleans and the startup logo choice are saved, never clipboard contents or a helper path. They are not native CLI settings, credential policy or archived authority: backup/restore into a fresh workspace does not reactivate these host preferences. The new workspace uses the defaults above until explicitly changed.
 
@@ -359,7 +363,7 @@ oc-box sync --persisted --project ~/devel/demo
 
 @section Guided repair of an interrupted subagent
 
-Run @code{oc-box sync --repair-interrupted} from an interactive host terminal while the selected workspace already has a verified ordinary private OpenCode **2.4.2** owner running. The guide accepts only the usual workspace selectors. It attaches to that owner without starting or preparing the workspace, refreshing configuration or credentials, or unlocking the vault. If ordinary @code{sync} has stopped the workspace, the guide cannot attach. The guide does not scan the full history or touch the archives.
+Run @code{oc-box sync --repair-interrupted} from an interactive host terminal while the selected workspace already has a verified private OpenCode **2.x** owner running on local Podman, including existing workspaces with saved @code{--device} mappings (such as @code{/dev/kvm:rw}) or custom @code{--podman-arg} options (runtime-guarded and legacy-conversion workspaces remain excluded). The guide checks database and API capabilities rather than pinning a single patch release, and accepts only the usual workspace selectors. It attaches to that owner without starting or preparing the workspace, refreshing configuration or credentials, or unlocking the vault. If ordinary @code{sync} has stopped the workspace, the guide cannot attach. The guide does not scan the full history or touch the archives.
 
 @example
 oc-box sync --repair-interrupted --project ~/devel/demo
@@ -367,13 +371,11 @@ oc-box sync --repair-interrupted --project ~/devel/demo
 
 @itemize @bullet
 @item
-The guide uses job and session metadata and a targeted checked export to verify exactly one saved subagent job still marked running. Its session must have an unfinished assistant tail and be a direct child of an editable root at the exact internal workspace directory. The guide refuses activity in the child or parent, queued input, further descendants, revert state, shell work or compaction.
+The guide uses capability-checked job and session metadata and a targeted checked export to verify eligible candidates with exactly one saved subagent job still marked running. Each child session must have an unfinished assistant tail and be a direct leaf child of an editable root at the exact internal workspace directory. The guide refuses activity in the child or parent, queued input, further descendants, revert state, shell work or compaction.
 @item
-Confirm the exact target in the terminal. The guide then opens the existing parent conversation through the local native browser flow. In the parent, use the scoped native Full Code Mode interrupt shown by the guide, then use native @code{subagent} with the exact child session ID and agent shown, so the request goes to the same child. Review and submit these actions yourself. The guide does not change configuration, schedule actions, cancel native work or submit prompts.
+All eligible candidates are listed in a numbered summary table showing the child session ID, immediate parent ID, agent name and age. From the interactive review prompt, choose how to handle remaining candidates: * @code{guide <N>} (or enter a child session ID directly, or @code{guide} when only one candidate is present): confirm the exact child in the terminal to open its parent conversation through the local native browser flow while preserving the child transcript. In the parent, run the scoped native Full Code Mode interrupt shown by the guide, then use native @code{subagent} with the exact child session ID and agent shown so the request goes to the same child. Review and submit these actions yourself; the guide does not change configuration, schedule actions, or submit prompts. If Full Code Mode is unavailable, enable it for this workspace yourself only with explicit approval and restore the previous setting afterward. After your actions, the guide checks that the original assistant reply is present and complete, that the child is idle with no remaining jobs, execution claims or inbox items, and that a fresh checked export succeeds. * @code{discard <all|N|N,M,...>}: select all remaining candidates, one candidate number, or a comma-separated list of candidate numbers to permanently delete those stalled leaf child subagent sessions and their orphaned running jobs through OpenCode's native API while leaving all parent conversations intact. The guide lists every selected child session ID, explains the deletion, and requires a fresh typed confirmation (@code{discard N}). Before deleting each confirmed child, the guide rechecks the owner lease, idle state, leaf status (zero descendant sessions), unfinished assistant tail and exact running job; after native deletion, it verifies HTTP 404 and confirms the session and its job are absent from the database. Any refusal or uncertainty stops the pass without continuing to remaining sessions. * @code{quit} or Enter: exit the review without modifying remaining candidates.
 @item
-If Full Code Mode is unavailable, the guide gives separate instructions for enabling it for this workspace only with your explicit approval. Restore the previous setting afterward if you enable it. The guide never enables it for you.
-@item
-After your actions, the guide checks that the original assistant reply is still present and complete, that the child is idle with no remaining jobs, execution claims or inbox items, and that a fresh checked export succeeds. Changed or uncertain state leaves the repair pending; the guide never replays the actions automatically.
+Changed or uncertain state leaves the repair pending; the guide never replays actions automatically. It exits @code{0} when no eligible candidates remain (or none exist) and @code{1} when any candidate remains pending, cancelled or unverified.
 @end itemize
 
 Wait for the guide to close its browser relay and release its client lease before using normal Quit in the owner. The normal owner exit handles archival. The guide shows a command for one ordinary @code{oc-box sync} if exit-time sync does not finish. Run it only after the owner has exited.
@@ -624,7 +626,7 @@ exit
 
 Use @code{reset --plan} with the intended options to see which action is needed. The preview validates the registration and options without inspecting Podman, unlocking credentials, or writing state. @code{reset --help} groups options by effect and does not resolve a workspace.
 
-| Action | Options and effect | |---|---| | **Save only** | @code{--auto-pids-max}, @code{--auto-cpus-max}, @code{--auto-memory-max}, and @code{--auto-swap-max} set host-only automatic ceilings. Standalone host drop and clipboard switches set future-client preferences. These operations do not start a client or change the container. | | **Open a client using the existing container** | @code{--new}, @code{--resume}, @code{--model}, @code{--no-vault}, and host file-open and image-preview switches use the corresponding @code{start} semantics. Start-only changes may require the existing owner and its clients to exit. A client-scoped switch is never applied to a running client. | | **Apply fixed limits in place** | @code{--cpus}, @code{--memory}, @code{--swap}, and @code{--pids-limit} apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. | | **Recreate and launch** | Plain @code{reset} (including selector-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require @code{--recreate}. Use that flag when you deliberately want to rebuild while changing other settings. |
+| Action | Options and effect | |---|---| | **Save only** | @code{--auto-pids-max}, @code{--auto-cpus-max}, @code{--auto-memory-max}, and @code{--auto-swap-max} set host-only automatic ceilings. Standalone host drop and clipboard switches set future-client preferences. These operations do not start a client or change the container. | | **Open a client using the existing container** | @code{--new}, @code{--resume}, @code{--model}, @code{--no-vault}, live history sync switches, and host file-open and image-preview switches use the corresponding @code{start} semantics. Start-only changes may require the existing owner and its clients to exit. A client-scoped switch is never applied to a running client. | | **Apply fixed limits in place** | @code{--cpus}, @code{--memory}, @code{--swap}, and @code{--pids-limit} apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. | | **Recreate and launch** | Plain @code{reset} (including selector-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require @code{--recreate}. Use that flag when you deliberately want to rebuild while changing other settings. |
 
 Save automatic ceilings separately from other reset changes. Apply fixed limits separately from client or preference switches unless deliberately rebuilding. A refused or uncertain in-place update never falls back to recreation.
 
@@ -939,10 +941,10 @@ The workspace lock requires its active OpenCode launcher or maintenance shell to
 
 Full backup (default) captures the complete project including @code{.git}, untracked files and unfinished edits; the private home with the live OpenCode SQLite DB, subagent transcripts, snapshots, copied config/auth, and caches; registry/resume evidence; and a committed OCI image of the modified container OS. Mounted project and home are backed up separately, not folded into the image. Portable mode omits that OS image; system packages/SDKs must be recreated after restore. Neither mode captures running processes, kernel state, devices, host drivers, the host global database, or arbitrary paths outside those components. Without @code{--host}, neither mode captures the host-wide vault or host config. Env files inside the selected project are project data and are included; host env files outside it are not read. Workspace credential modes/policies are retained. A full workspace backup can include config/auth values already persisted inside the workspace, even though normal vault forwarding itself does not write them to config.
 
-Default encryption asks for a new/confirmed masked backup passphrase (default minimum 8 characters), separate from the vault password. Set @code{backup_min_passphrase_length} in host oc-box config or use @code{--min-passphrase-length N} for this backup. Both accept integers from 8 to 1024; longer passwords are allowed up to 1024 UTF-8 bytes. Blank/short/mismatched input is rejected, rather than asking age to generate a password. oc-box passes the validated password to standard age through a private, echo-disabled terminal; no password enters argv, environment variables, or plaintext files. Age still provides the cipher/KDF and prompts directly when unlocking existing backups, which are not restricted by the current creation minimum. For unattended encryption use a native age X25519 public recipient, repeatable:
+Default encryption asks for a new/confirmed masked backup passphrase (default minimum 8 characters), separate from the vault password. Set @code{backup_min_passphrase_length} in host oc-box config or use @code{--min-passphrase-length N} for this backup. Both accept integers from 8 to 1024; longer passwords are allowed up to 1024 UTF-8 bytes. Blank/short/mismatched input is rejected, rather than asking age to generate a password. oc-box passes the validated password to standard age through a private, echo-disabled terminal; no password enters argv, environment variables, or plaintext files. Age still provides the cipher/KDF and prompts directly when unlocking existing backups, which are not restricted by the current creation minimum. For unattended encryption use a classic native age X25519 public recipient (@code{age1...}; on @code{age 1.4+} pass @code{-pq=false} so @code{age-keygen} emits a classic X25519 key instead of a post-quantum @code{age1pq1...} recipient), repeatable:
 
 @example
-age-keygen -o ~/.config/backup-age-key.txt
+age-keygen -pq=false -o ~/.config/backup-age-key.txt
 age-keygen -y ~/.config/backup-age-key.txt
 oc-box backup --project ~/devel/demo --recipient age1PUBLIC_KEY \
   --output /backup/demo.ocbox
@@ -1433,6 +1435,14 @@ Studio web only. Select the reviewed Send milestone without other browser mutati
 
 Enroll an existing stopped standard OpenCode 2.x workspace on an owning @code{start}, even without a version change, or require isolated preflight when advancing an already enrolled workspace. Rechecks an isolated refusal rather than overriding it. The guard persists after runtime admission; there is no switch to delete the version fence. This option is not a request for rollback, and does not apply to attach-only clients or @code{reset}.
 
+@section --runtime-slots
+
+Owning @code{start} only. Create or launch a read-only @code{digest-slot} (schema 2) OpenCode 2.x workspace on stock rootless Podman and stock @code{crun}. Host-side stopped slot staging requires the audited local Podman 6.2.0 overlay/SQLite store profile (matching @code{purge --discard-guarded}) and fails closed before workspace creation on unsupported stores. Mounts the verified host OpenCode binary read-only (@code{:ro,Z,nocopy,nosuid,nodev}, @code{EROFS} to container root) from a dedicated local volume (@code{oc-box-slots-<id>}), stages binaries on the host while stopped via @code{openat2} and @code{renameat2(RENAME_NOREPLACE)} under @code{oc-box}'s workspace locks, local engine checks, and retirement gate, and never runs in-container @code{npm install} for OpenCode. Does not provide cryptographic runtime attestation or isolation from a malicious same-user host process bypassing @code{oc-box}'s locks. Refused on attach to an active V2 workspace, on @code{web}/@code{sync}/@code{reset}/@code{terminal}/@code{purge}, on Alpine, with @code{--import-session}, @code{--device}/@code{--clear-devices}, @code{--podman-arg}/@code{--clear-podman-args}, or @code{--convert-legacy-container}/@code{--rebuild-legacy-container}, and on existing standard workspaces without a slot volume.
+
+@example
+oc-box start --project ~/devel/demo --runtime-slots
+@end example
+
 @section --convert-legacy-container
 
 Owning @code{start} only. Explicitly approve the one-time stopped legacy container replacement, including continuation of a previously approved interrupted replacement. Preserve the existing project, private home and installed OS. Normal guarded runtime checks still apply. The flag is not an environment or workspace preference.
@@ -1449,6 +1459,52 @@ V2-only, for one **owning** start (including @code{--import-session}), reset, or
 oc-box start --project ~/devel/demo --no-vault
 oc-box reset --project ~/devel/demo --no-vault
 oc-box web --project ~/devel/demo --no-vault --no-open
+@end example
+
+@section --live-history-sync
+
+V2-only, for an **owning** @code{start} (the default command), @code{reset}, or @code{web} launch, or with @code{on|off} under @code{preferences}. Enables paced background history synchronization during the active session and saves @code{live_history_sync: true} in the workspace's host-only @code{ui-preferences.json} for future owning V2 launches. Background syncing is **on by default** when no choice is saved.
+
+Mutually exclusive with @code{--no-live-history-sync}. Attached TUI and web clients reject both flags; a running owner is never live-toggled. V1 workspaces ignore any saved preference and refuse explicit @code{--live-history-sync} or @code{--no-live-history-sync} flags. Non-owning and informational commands (@code{stop}, @code{sync}, @code{terminal}, @code{tui}, @code{status}, @code{list}, etc.) reject both flags. Like other host-only @code{ui-preferences.json} settings, this preference never modifies @code{workspace.json} and is not transported as archive authority on backup/restore.
+
+@example
+oc-box preferences --project ~/devel/demo --live-history-sync on
+oc-box start --project ~/devel/demo --live-history-sync
+oc-box web --project ~/devel/demo --live-history-sync --no-open
+@end example
+
+@section --no-live-history-sync
+
+V2-only, for an **owning** @code{start} (the default command), @code{reset}, or @code{web} launch. Disables the paced background history sync thread while the session is active and saves @code{live_history_sync: false} in the workspace's host-only @code{ui-preferences.json} for future owning V2 launches. Mutually exclusive with @code{--live-history-sync}.
+
+This disables **only** background on-the-fly syncing during the active session. Authoritative Quit history synchronization (waiting for activity to settle and running the fast serial Quit export/archive pass on exit) remains enabled either way. To save the choice without launching a workspace, use @code{oc-box preferences --live-history-sync off}.
+
+@example
+oc-box preferences --project ~/devel/demo --live-history-sync off
+oc-box start --project ~/devel/demo --no-live-history-sync
+oc-box reset --project ~/devel/demo --no-live-history-sync
+oc-box web --project ~/devel/demo --no-live-history-sync --no-open
+@end example
+
+@section --live-history-sync-sidebar
+
+V2-only, for an **owning** @code{start} (the default command), @code{reset}, or @code{web} launch, or with @code{on|off} under @code{preferences}. Enables the right-sidebar live history sync status indicator on owning native V2 TUI launches when live history sync is enabled, and saves @code{live_history_sync_sidebar: true} in host-only @code{ui-preferences.json} for future owning V2 launches. Enabled **by default** when live history sync is enabled.
+
+Mutually exclusive with @code{--no-live-history-sync-sidebar}. On @code{start}, @code{reset}, and @code{web}, requires effective live history sync to be enabled (via @code{--live-history-sync} or a saved/default enabled preference); combining with @code{--no-live-history-sync} or a saved disabled @code{live_history_sync} preference is refused without modifying preferences. In @code{oc-box preferences}, @code{--live-history-sync-sidebar on|off} can be saved independently even while live history sync is off, and the saved choice is preserved if live history sync is later disabled and re-enabled. Attached TUI and web clients, V1 workspaces, and non-owning or informational commands reject both startup flags.
+
+@example
+oc-box preferences --project ~/devel/demo --live-history-sync-sidebar on
+oc-box start --project ~/devel/demo --live-history-sync-sidebar
+@end example
+
+@section --no-live-history-sync-sidebar
+
+V2-only, for an **owning** @code{start} (the default command), @code{reset}, or @code{web} launch. Keeps paced background history sync running while hiding the right-sidebar live history sync status indicator, and saves @code{live_history_sync_sidebar: false} in host-only @code{ui-preferences.json} for future owning V2 launches. Mutually exclusive with @code{--live-history-sync-sidebar}, and requires effective live history sync to be enabled on startup launches. To save the preference without launching a workspace (even while live history sync is off), use @code{oc-box preferences --live-history-sync-sidebar off}.
+
+@example
+oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
+oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
+oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 @end example
 
 @section --env-secret NAME
@@ -1497,7 +1553,7 @@ With @code{sync} only, attempt a guarded snapshot from an existing, verified sto
 
 @section --repair-interrupted
 
-With @code{sync} only, review one interrupted subagent through an already-running verified ordinary private OpenCode 2.4.2 owner. Requires an interactive host terminal. Only @code{--project PATH} or @code{--workspace ID} may accompany the option; it cannot be combined with @code{--persisted} or other sync options. See [Guided repair of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
+With @code{sync} only, review eligible interrupted subagent sessions through an already-running verified private OpenCode 2.x owner on local Podman (including existing workspaces with saved @code{--device} mappings or @code{--podman-arg} options), with browser-guided settling (@code{guide}) or explicitly confirmed native leaf-session deletion (@code{discard}). Requires an interactive host terminal. Only @code{--project PATH} or @code{--workspace ID} may accompany the option; it cannot be combined with @code{--persisted} or other sync options. See [Guided repair of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
 @section --plan
 

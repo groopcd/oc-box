@@ -30,6 +30,7 @@ if __package__:
         backup_crypto as crypto,
         credentials,
         entrypoint_migration,
+        runtime_slot,
         workspace_identity,
     )
     from .version_info import get_version_info
@@ -38,6 +39,7 @@ else:
     import backup_crypto as crypto
     import credentials
     import entrypoint_migration
+    import runtime_slot
     import workspace_identity
     from version_info import get_version_info
 
@@ -880,35 +882,64 @@ def _make_workspace_backup(
             _require_studio_home(info, data, home_mountpoint)
         if output.is_relative_to(Path(volume["Mountpoint"]).resolve()):
             raise BackupError("Backup output cannot be inside the private home volume.")
-        recheck_source()
-        # Check filesystem support and keep the exact file and parent pinned
-        # before stopping the source or capturing any data.
-        publication = stack.enter_context(_archive_publication(output, reviewed_parent))
-        expected_parent = _entry_identity(os.fstat(publication[0]))
-        if include_host:
-            _exclude_captured_export(args, volume["Mountpoint"])
-            if interaction is not None:
-                interaction.stage("host-settings")
-            recheck_source()
-            host = _capture_host(args, output)
-        else:
-            host = None
         # External mounts and volumes are never silently captured. A full backup
         # records their requirements but is not claimed to preserve their data.
+        mounts = info.get("Mounts")
+        if not isinstance(mounts, list) or not all(
+            isinstance(mount, dict) for mount in mounts
+        ):
+            raise BackupError("Container mount metadata could not be verified.")
         approved = {
             (data["project"], box.container_project(data)),
             (volume["Mountpoint"], data["home"]),
         }
+        has_slot_volume = False
+        slot_source = None
+        slot_name = (
+            runtime_slot.slot_volume_name(data["id"])
+            if isinstance(data.get("id"), str)
+            and re.fullmatch(r"[0-9a-f]{32}", data["id"])
+            else None
+        )
+        slot_mounts = [
+            mount
+            for mount in mounts
+            if slot_name is not None
+            and runtime_slot.is_valid_slot_mount(mount, slot_name)
+        ]
+        if len(slot_mounts) == 1:
+            slot_mount = slot_mounts[0]
+            slot_inspected = json.loads(
+                command(box, "volume", "inspect", slot_name).stdout
+            )
+            if (
+                isinstance(slot_inspected, list)
+                and len(slot_inspected) == 1
+                and runtime_slot.is_valid_slot_volume_info(
+                    slot_inspected[0],
+                    box,
+                    data["id"],
+                    slot_name,
+                    mountpoint=slot_mount["Source"],
+                )
+            ):
+                if output.is_relative_to(Path(slot_mount["Source"]).resolve()):
+                    raise BackupError(
+                        "Backup output cannot be inside the protected runtime-slot volume."
+                    )
+                slot_source = slot_mount["Source"]
+                approved.add((slot_mount["Source"], runtime_slot.SLOT_ROOT))
+                has_slot_volume = True
         additional = [
             m
-            for m in info.get("Mounts", [])
+            for m in mounts
             if (m.get("Source"), m.get("Destination")) not in approved
             and m.get("Type") in ("bind", "volume")
         ]
         project_mount = next(
             (
                 mount
-                for mount in info.get("Mounts", [])
+                for mount in mounts
                 if (mount.get("Source"), mount.get("Destination"))
                 == (data["project"], box.container_project(data))
             ),
@@ -922,6 +953,24 @@ def _make_workspace_backup(
             raise BackupError(
                 "This container has additional bind mounts/volumes. Back up those separately and remove them from a dedicated backup fixture first; implicit capture of outside host data is refused."
             )
+        if include_host:
+            _exclude_captured_export(
+                args,
+                volume["Mountpoint"],
+                *((slot_source,) if slot_source is not None else ()),
+            )
+        recheck_source()
+        # Check filesystem support and keep the exact file and parent pinned
+        # before stopping the source or capturing any data.
+        publication = stack.enter_context(_archive_publication(output, reviewed_parent))
+        expected_parent = _entry_identity(os.fstat(publication[0]))
+        if include_host:
+            if interaction is not None:
+                interaction.stage("host-settings")
+            recheck_source()
+            host = _capture_host(args, output)
+        else:
+            host = None
         if info["State"]["Running"]:
             # A reviewed Studio backup has no implicit lifecycle authority.
             if reviewed_stopped is not None:
@@ -1069,6 +1118,13 @@ def _make_workspace_backup(
                         "devices and additional Podman settings require explicit reconfiguration",
                         "host project must remain idle; no recursive nested filesystem backup",
                         "no ACL/xattr/SELinux label restore",
+                        *(
+                            (
+                                "protected runtime-slot volume bytes are excluded; re-stage native slots on restore",
+                            )
+                            if has_slot_volume
+                            else ()
+                        ),
                     ],
                 }
                 if studio_scope is not None:

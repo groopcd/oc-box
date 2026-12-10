@@ -1101,7 +1101,9 @@ class HomeOwnershipHostFixtureTests(unittest.TestCase):
                 patch.object(probe, "namespace", side_effect=namespace),
                 patch.object(probe, "host_manifest", return_value=probe.EXPECTED),
                 patch.object(
-                    crypto, "small", return_value=("age1" + "a" * 58).encode()
+                    crypto,
+                    "generate_identity",
+                    return_value=(b"synthetic-private", "age1" + "a" * 58),
                 ),
                 patch.object(probe, "archive", return_value=["production-command"]),
                 patch.object(crypto, "encrypt_stream") as encrypt,
@@ -1295,10 +1297,7 @@ class HomeOwnershipHostFixtureTests(unittest.TestCase):
             patch.dict(os.environ, fixture.isolated_env(self.root), clear=True),
             patch.object(crypto, "stream_pipeline", side_effect=checked),
         ):
-            private = crypto.small(["age-keygen"])
-            recipient = (
-                crypto.small(["age-keygen", "-y"], data=private).decode().strip()
-            )
+            private, recipient = crypto.generate_identity()
             path = self.root / "home.age"
             crypto.encrypt_stream(producer, recipient, path)
             crypto.decrypt_stream(path, private, consumer)
