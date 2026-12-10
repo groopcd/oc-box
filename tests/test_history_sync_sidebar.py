@@ -507,18 +507,45 @@ class LiveBackgroundSyncStatusTests(unittest.TestCase):
             self.assertEqual(paused_job["busy"], 1)
             self.assertEqual(paused_job["percent"], 50)
 
-            # Now set foreground active -> stays paused/active preserving counts!
+            # Now set foreground active on ses_done too -> BOTH sessions are busy (0 synced, 2 busy)!
             with self.srv.lock:
                 self.srv.active = {"ses_done": {"type": "running"}}
-            time.sleep(0.1)
+            self.assertTrue(
+                self._wait_for(
+                    lambda: (
+                        (sync.last_status() or {}).get("state") == "paused"
+                        and (sync.last_status() or {}).get("busy") == 2
+                    )
+                )
+            )
             paused_fg = sync.last_status()
             self.assertEqual(paused_fg["state"], "paused")
             self.assertEqual(paused_fg["reason"], "active")
-            self.assertEqual(paused_fg["synced"], 1)
+            self.assertEqual(paused_fg["synced"], 0)
             self.assertEqual(paused_fg["total"], 2)
-            self.assertEqual(paused_fg["percent"], 50)
+            self.assertEqual(paused_fg["pending"], 0)
+            self.assertEqual(paused_fg["busy"], 2)
+            self.assertEqual(paused_fg["percent"], 0)
 
-            # Clear both -> reaches synced 100% (2/2)!
+            # Adding an unrelated idle session while ses_done is foreground-active and
+            # ses_job has a background job STILL syncs the idle session!
+            self.srv.add_session("ses_idle_sibling", title="IdleSibling", updated=150)
+            self.assertTrue(
+                self._wait_for(
+                    lambda: (
+                        (sync.last_status() or {}).get("state") == "paused"
+                        and (sync.last_status() or {}).get("synced") == 1
+                        and (sync.last_status() or {}).get("total") == 3
+                    )
+                )
+            )
+            paused_mixed = sync.last_status()
+            self.assertEqual(paused_mixed["reason"], "active")
+            self.assertEqual(paused_mixed["pending"], 0)
+            self.assertEqual(paused_mixed["busy"], 2)
+            self.assertEqual(paused_mixed["percent"], 33)
+
+            # Clear both -> reaches synced 100% (3/3)!
             with self.srv.lock:
                 self.srv.active = {}
                 self.srv.jobs = []
@@ -528,8 +555,8 @@ class LiveBackgroundSyncStatusTests(unittest.TestCase):
                 )
             )
             final = sync.last_status()
-            self.assertEqual(final["synced"], 2)
-            self.assertEqual(final["total"], 2)
+            self.assertEqual(final["synced"], 3)
+            self.assertEqual(final["total"], 3)
             self.assertEqual(final["percent"], 100)
             metrics = sync.stop(timeout=5.0)
         self.assertTrue(metrics["clean_stop"])

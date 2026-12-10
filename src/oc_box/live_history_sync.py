@@ -2082,17 +2082,6 @@ class LiveBackgroundSync:
 
         worker = self._ensure_worker()
         active, jobs = self._poll_activity(worker)
-        if active:
-            with self._lock:
-                self._skipped_busy += 1
-            self._publish_status(worker, "paused", reason="active")
-            self._record_debug(
-                outcome="success",
-                reason="holder-active",
-                metrics={"foreground": min(len(active), 9999)},
-            )
-            return
-
         sessions = worker.sessions(timeout=15.0)
         excluded = busy_session_trees(sessions, active, jobs)
         present = set()
@@ -2116,6 +2105,7 @@ class LiveBackgroundSync:
             if sid in excluded:
                 busy_sids.add(sid)
                 self._seen.pop(sid, None)
+                self._dirty_sids.add(sid)
                 continue
             if type(updated) not in (int, float):
                 self._seen.pop(sid, None)
@@ -2150,7 +2140,8 @@ class LiveBackgroundSync:
                 continue
             if watermark_clean:
                 continue
-            candidates.append((updated, sid))
+            priority = 0 if sid in pending_sids else 1
+            candidates.append((priority, updated, sid))
 
         for stale in list(self._seen):
             if stale not in present:
@@ -2181,41 +2172,58 @@ class LiveBackgroundSync:
             if not pending_sids and not busy_sids:
                 publish_counts("synced")
             elif busy_sids:
+                with self._lock:
+                    self._skipped_busy += 1
                 publish_counts("paused", reason="active")
+                self._record_debug(
+                    outcome="success",
+                    reason="holder-active",
+                    metrics={"foreground": min(len(active), 9999)},
+                )
             else:
                 publish_counts("syncing")
             return
 
-        candidates.sort(key=lambda pair: (-pair[0], pair[1]))
+        candidates.sort(key=lambda item: (item[0], -item[1], item[2]))
         archives = self._path.parent / "history"
         archives.mkdir(parents=True, exist_ok=True, mode=0o700)
         needs_summary_publish = True
+        write_budget = 1 if active else self._max_sessions_per_cycle
+        export_budget = max(
+            write_budget, min(20, max(self._max_sessions_per_cycle * 10, 20))
+        )
+        writes_done = 0
+        exports_done = 0
 
-        for updated, sid in candidates[: self._max_sessions_per_cycle]:
+        for _priority, updated, sid in candidates:
+            if writes_done >= write_budget or exports_done >= export_budget:
+                break
             if self._stop_event.is_set() or not self._stop_unchanged():
                 self._stop_event.set()
                 return
 
             active_now, jobs_now = self._poll_activity(worker)
             if active_now:
-                with self._lock:
-                    self._skipped_busy += 1
-                self._seen.pop(sid, None)
-                publish_counts("paused", reason="active")
-                return
+                write_budget = min(write_budget, 1)
             if sid in busy_session_trees(sessions, active_now, jobs_now):
                 with self._lock:
                     self._skipped_busy += 1
                 self._seen.pop(sid, None)
+                self._dirty_sids.add(sid)
                 synced_sids.discard(sid)
                 pending_sids.discard(sid)
                 busy_sids.add(sid)
-                publish_counts("paused", reason="active")
-                return
+                needs_summary_publish = True
+                if writes_done >= write_budget:
+                    break
+                continue
+            if writes_done >= write_budget:
+                break
 
             if sid in pending_sids:
                 publish_counts("syncing")
 
+            exports_done += 1
             try:
                 exported = worker.export(sid, timeout=30.0)
             except LiveWorkerError as exc:
@@ -2371,6 +2379,7 @@ class LiveBackgroundSync:
                 synced_sids.add(sid)
                 with self._lock:
                     self._synced_count += 1
+                writes_done += 1
                 if not pending_sids and not busy_sids:
                     publish_counts("synced")
                 elif not pending_sids and busy_sids:

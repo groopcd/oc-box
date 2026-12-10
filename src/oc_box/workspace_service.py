@@ -237,6 +237,53 @@ class HistorySource:
             self.box.maintenance_host_env(),
         )
 
+    def worker_command(self, data, script):
+        """One pass-local credential-free worker bound to this verified quiet lease."""
+        if __package__:
+            from .history_reader import PATH
+        else:
+            from history_reader import PATH
+        if (
+            not self.exact
+            or self.stopped_source is not True
+            or self._lifecycle_lock is None
+            or LIFECYCLE_LOCK.get() is not self._lifecycle_lock
+            or self.connection is None
+            or self.connection is not live_connection()
+            or not isinstance(script, str)
+            or not script
+            or not isinstance(data, dict)
+            or any(
+                data.get(key) != self.data.get(key)
+                for key in ("id", "container", "home", "opencode_version")
+            )
+            or self.box.container_project(data) != self.box.container_project(self.data)
+        ):
+            raise self.fail("source")
+        if self.child is None or self._poll() is not None:
+            raise self.fail("lease-ended")
+        return self.box.ContainerCommand(
+            [
+                "podman",
+                "exec",
+                "-i",
+                "--workdir",
+                "/",
+                self.data["container"],
+                "/usr/bin/env",
+                "-i",
+                "PATH=" + PATH,
+                "LANG=C.UTF-8",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                script,
+            ],
+            self.box.maintenance_host_env(),
+        )
+
     def _write(self, payload, deadline):
         descriptor = self.child.stdin.fileno()
         os.set_blocking(descriptor, False)

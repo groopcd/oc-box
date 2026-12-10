@@ -674,8 +674,15 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         self.assertNotIn("ses_tree_child", state.get("synced", {}))
 
     def test_active_session_pauses_cycles_completely(self):
-        self.srv.add_session("ses_idle_one", updated=100)
-        self.srv.active = {"ses_other": {"type": "running"}}
+        # When ALL sessions belong to an active tree, cycles pause with reason="active".
+        self.srv.add_session("ses_active_root", title="Active Root", updated=200)
+        self.srv.add_session(
+            "ses_active_child",
+            title="Active Child",
+            updated=200,
+            parent_id="ses_active_root",
+        )
+        self.srv.active = {"ses_active_root": {"type": "running"}}
         with patch.object(
             host_archive_service,
             "archive_session_direct",
@@ -685,14 +692,280 @@ class LiveBackgroundSyncTests(unittest.TestCase):
             sync.start()
             self.assertTrue(self._wait_for(lambda: sync.metrics()["skipped_busy"] >= 2))
             self.assertEqual(len(self.direct_calls), 0)
-            # Clear active -> immediately syncs!
+            paused = sync.last_status()
+            self.assertIsNotNone(paused)
+            self.assertEqual(paused["state"], "paused")
+            self.assertEqual(paused["reason"], "active")
+            self.assertEqual(paused["synced"], 0)
+            self.assertEqual(paused["total"], 2)
+            self.assertEqual(paused["pending"], 0)
+            self.assertEqual(paused["busy"], 2)
+            self.assertEqual(paused["percent"], 0)
+            # Clear active -> both sessions sync cleanly!
             with self.srv.lock:
                 self.srv.active = {}
-            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 1))
+            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 2))
+            self.assertTrue(
+                self._wait_for(
+                    lambda: (sync.last_status() or {}).get("state") == "synced"
+                )
+            )
             metrics = sync.stop(timeout=5.0)
         self.assertTrue(metrics["clean_stop"])
-        self.assertEqual(metrics["synced_count"], 1)
+        self.assertEqual(metrics["synced_count"], 2)
         self.assertGreaterEqual(metrics["skipped_busy"], 2)
+
+    def test_unrelated_active_sibling_allows_idle_tree_sync_paced_to_one_write_per_cycle(
+        self,
+    ):
+        # Active sibling tree (root + child) MUST stay untouched while unrelated idle
+        # sessions sync gently at max 1 host DB write per cycle (even with max_sessions_per_cycle=3).
+        self.srv.add_session("ses_busy_root", title="Busy Root", updated=900)
+        self.srv.add_session(
+            "ses_busy_child",
+            title="Busy Child",
+            updated=900,
+            parent_id="ses_busy_root",
+        )
+        self.srv.add_session("ses_idle_a", title="Idle A", updated=300)
+        self.srv.add_session("ses_idle_b", title="Idle B", updated=200)
+        self.srv.add_session("ses_idle_c", title="Idle C", updated=100)
+        self.srv.active = {"ses_busy_root": {"type": "running"}}
+
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=3)
+            try:
+                # Cycle 1: active sibling -> write_budget=1 -> syncs ONLY newest idle (ses_idle_a)!
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 1)
+                state = box.session_state(self.ws_path)
+                self.assertEqual(set(state["synced"]), {"ses_idle_a"})
+                self.assertEqual(sync.last_status()["state"], "syncing")
+                self.assertEqual(sync.last_status()["synced"], 1)
+                self.assertEqual(sync.last_status()["busy"], 2)
+
+                # Cycle 2: still active -> max 1 more write (ses_idle_b).
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 2)
+                state = box.session_state(self.ws_path)
+                self.assertEqual(set(state["synced"]), {"ses_idle_a", "ses_idle_b"})
+
+                # Cycle 3: syncs last idle session (ses_idle_c); remaining unsynced are busy -> paused!
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 3)
+                state = box.session_state(self.ws_path)
+                self.assertEqual(
+                    set(state["synced"]), {"ses_idle_a", "ses_idle_b", "ses_idle_c"}
+                )
+                self.assertNotIn("ses_busy_root", state["synced"])
+                self.assertNotIn("ses_busy_child", state["synced"])
+                status = sync.last_status()
+                self.assertEqual(status["state"], "paused")
+                self.assertEqual(status["reason"], "active")
+                self.assertEqual(status["synced"], 3)
+                self.assertEqual(status["total"], 5)
+                self.assertEqual(status["pending"], 0)
+                self.assertEqual(status["busy"], 2)
+                self.assertEqual(status["percent"], 60)
+
+                # Cycle 4: no idle candidates left while busy tree stays active -> increments skipped_busy!
+                before_skips = sync.metrics()["skipped_busy"]
+                sync._cycle()
+                self.assertEqual(sync.metrics()["skipped_busy"], before_skips + 1)
+                self.assertEqual(len(self.direct_calls), 3)
+
+                # Confirm neither busy session was ever exported while active!
+                exported_paths = [
+                    p for p in self.srv.request_log if p.endswith("/export")
+                ]
+                self.assertFalse(
+                    any(
+                        "ses_busy_root" in p or "ses_busy_child" in p
+                        for p in exported_paths
+                    )
+                )
+
+                # Now clear active -> remaining 2 sessions sync in 1 idle cycle (write_budget=3)!
+                with self.srv.lock:
+                    self.srv.active = {}
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 5)
+                final = sync.last_status()
+                self.assertEqual(final["state"], "synced")
+                self.assertEqual(final["synced"], 5)
+                self.assertEqual(final["total"], 5)
+                self.assertEqual(final["busy"], 0)
+                self.assertEqual(final["percent"], 100)
+            finally:
+                sync._close_worker()
+
+    def test_mid_cycle_sibling_activity_tightens_write_budget_without_aborting_idle_candidate(
+        self,
+    ):
+        self.srv.add_session("ses_sibling", title="Sibling", updated=500)
+        self.srv.add_session("ses_idle_1", title="Idle 1", updated=400)
+        self.srv.add_session("ses_idle_2", title="Idle 2", updated=300)
+        self.srv.add_session("ses_idle_3", title="Idle 3", updated=200)
+
+        # Call 1 (cycle start): idle. Call 2 (before ses_sibling): ses_sibling becomes active!
+        # ses_sibling is skipped; ses_idle_1 proceeds with tightened write_budget=1;
+        # ses_idle_2 is NOT written in this same cycle because writes_done == 1 == write_budget!
+        def flip_mid_cycle(call_n):
+            if call_n >= 2:
+                with self.srv.lock:
+                    self.srv.active = {"ses_sibling": {"type": "running"}}
+
+        self.srv.activity_hook = flip_mid_cycle
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=3)
+            try:
+                sync._cycle()
+                # ses_sibling was skipped (busy), ses_idle_1 synced (1 write), and
+                # tightened write_budget=1 stopped the cycle before ses_idle_2!
+                self.assertEqual(len(self.direct_calls), 1)
+                state = box.session_state(self.ws_path)
+                self.assertEqual(set(state["synced"]), {"ses_idle_1"})
+                self.assertEqual(sync.metrics()["skipped_busy"], 1)
+            finally:
+                sync._close_worker()
+
+    def test_unsynced_prioritized_ahead_of_checkpointed_and_unchanged_watermark_budget(
+        self,
+    ):
+        # Pre-populate 25 already-checkpointed sessions with NEWER timestamps (5000..5024).
+        synced_map = {}
+        host_sessions = {}
+        session_ids = []
+        for idx in range(25):
+            sid = f"ses_old_{idx:02d}"
+            self.srv.add_session(sid, title=f"Old {idx}", updated=5000 + idx)
+            raw = {
+                "info": self.srv.sessions[sid]["info"],
+                "messages": self.srv.sessions[sid]["messages"],
+            }
+            archived = box.archive_session(raw, self.data, copy_payload=True)
+            aid = archived["info"]["id"]
+            target = self.ws_dir / "history" / (aid + ".json")
+            digest = box._write_history_archive(target, archived, None)
+            synced_map[sid] = digest
+            host_sessions[sid] = aid
+            session_ids.append(sid)
+        box.atomic_json(
+            box.session_file(self.ws_path),
+            {
+                "sessions": session_ids,
+                "synced": synced_map,
+                "host_sessions": host_sessions,
+            },
+        )
+
+        # Add 3 genuinely unsynced sessions with OLDER timestamps (100, 200, 300).
+        self.srv.add_session("ses_new_1", title="New 1", updated=100)
+        self.srv.add_session("ses_new_2", title="New 2", updated=200)
+        self.srv.add_session("ses_new_3", title="New 3", updated=300)
+
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=2)
+            try:
+                # Cycle 1: prioritizes unsynced sessions (newest first: ses_new_3, ses_new_2),
+                # stops immediately at write_budget=2 without wasting exports on old sessions!
+                self.srv.request_log.clear()
+                sync._cycle()
+                exports_c1 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(len(self.direct_calls), 2)
+                self.assertEqual(
+                    exports_c1,
+                    [
+                        "/api/experimental/session/ses_new_3/export",
+                        "/api/experimental/session/ses_new_2/export",
+                    ],
+                )
+                state = box.session_state(self.ws_path)
+                self.assertIn("ses_new_3", state["synced"])
+                self.assertIn("ses_new_2", state["synced"])
+                self.assertNotIn("ses_new_1", state["synced"])
+
+                # Cycle 2: syncs remaining unsynced ses_new_1 FIRST (1 write < write_budget=2),
+                # then verifies 19 already-checkpointed watermarks in the SAME cycle (20 exports total)!
+                self.srv.request_log.clear()
+                sync._cycle()
+                exports_c2 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(len(self.direct_calls), 3)
+                self.assertEqual(len(exports_c2), 20)
+                self.assertEqual(
+                    exports_c2[0], "/api/experimental/session/ses_new_1/export"
+                )
+                self.assertEqual(len(sync._clean_watermarks), 22)
+
+                # Cycle 3: verifies the remaining 6 checkpointed sessions with 0 host writes -> synced 100%!
+                self.srv.request_log.clear()
+                sync._cycle()
+                exports_c3 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(len(self.direct_calls), 3)
+                self.assertEqual(len(exports_c3), 6)
+                self.assertEqual(len(sync._clean_watermarks), 28)
+                final = sync.last_status()
+                self.assertEqual(final["state"], "synced")
+                self.assertEqual(final["synced"], 28)
+                self.assertEqual(final["total"], 28)
+                self.assertEqual(final["percent"], 100)
+
+                # Cycle 4: all 28 clean -> 0 exports, 0 writes!
+                self.srv.request_log.clear()
+                sync._cycle()
+                exports_c4 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(exports_c4, [])
+                self.assertEqual(len(self.direct_calls), 3)
+            finally:
+                sync._close_worker()
+
+            # Fresh daemon over the same 28 checkpointed sessions (0 unsynced):
+            # verifies up to 20 unchanged watermarks in 1 cycle with 0 host writes,
+            # and prioritizes a dirty older session ahead of newer unverified ones!
+            fresh = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=2)
+            try:
+                self.srv.request_log.clear()
+                fresh._cycle()
+                exports_f1 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(len(exports_f1), 20)
+                self.assertEqual(len(self.direct_calls), 3)
+                self.assertEqual(len(fresh._clean_watermarks), 20)
+
+                # Mutate ses_old_00 (updated=5000 -> 5001, still older than unverified
+                # ses_old_04 at 5004!) -> dirty priority runs ses_old_00 FIRST!
+                with self.srv.lock:
+                    self.srv.sessions["ses_old_00"]["info"]["title"] = "Old 0 Dirty"
+                    self.srv.sessions["ses_old_00"]["info"]["time"]["updated"] = 5001
+                    self.srv.sessions["ses_old_00"]["messages"].append(
+                        {
+                            "id": "msg_old_00_dirty",
+                            "type": "user",
+                            "text": "updated",
+                            "time": {"created": 1700000009000},
+                        }
+                    )
+                self.srv.request_log.clear()
+                fresh._cycle()
+                exports_f2 = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertEqual(
+                    exports_f2[0], "/api/experimental/session/ses_old_00/export"
+                )
+                self.assertEqual(len(self.direct_calls), 4)
+                self.assertTrue(self.direct_calls[-1][1])  # replace=True
+            finally:
+                fresh._close_worker()
 
     def test_host_archive_lock_non_blocking_deferral(self):
         self.srv.add_session("ses_locked", updated=100)
@@ -1142,6 +1415,178 @@ class LauncherWiringTests(unittest.TestCase):
         finally:
             box.workspace_service._LIVE_WORKER_CONNECTION.reset(e_tok)
             box.workspace_service.CONNECTION.reset(c_tok)
+
+    def test_live_export_pass_routes_bound_quiet_source_wire_export_and_lease_ended(
+        self,
+    ):
+        srv = _MockLoopbackServer(str(self.project))
+        self.addCleanup(srv.close)
+        srv.add_session("ses_quiet_1", title="Quiet One", updated=500)
+
+        data = {**self.data, "container": "c" * 64, "opencode_version": "2.5.0"}
+        connection = {**srv.endpoint, "workspace": data["id"]}
+        engine_env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": "/tmp/synthetic-run"}
+        binding = box._QuietSyncBinding(data["container"], (), engine_env)
+        binding.start_verified = True
+
+        def spawn_holder():
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+
+            def cleanup():
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+                if proc.poll() is None:
+                    proc.kill()
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=5)
+
+            self.addCleanup(cleanup)
+            return proc
+
+        lock_obj = object()
+        lock_tok = workspace_service.LIFECYCLE_LOCK.set(lock_obj)
+        bind_tok = box._QUIET_SYNC_BINDING.set(binding)
+        conn_tok = workspace_service.CONNECTION.set(connection)
+        self.addCleanup(workspace_service.CONNECTION.reset, conn_tok)
+        self.addCleanup(box._QUIET_SYNC_BINDING.reset, bind_tok)
+        self.addCleanup(workspace_service.LIFECYCLE_LOCK.reset, lock_tok)
+
+        source = workspace_service.HistorySource(box, data, stopped_source=True)
+        source._lifecycle_lock = lock_obj
+        source.connection = connection
+        source.child = spawn_holder()
+        q_tok = workspace_service._QUIET_HISTORY_SOURCE.set(source)
+        self.addCleanup(workspace_service._QUIET_HISTORY_SOURCE.reset, q_tok)
+
+        # 1. Bound quiet source activates LiveExportWorker with worker_command, routes
+        #    sessions (wire=False) & export (wire=True), refuses audited disconnect, and
+        #    raises lease-ended immediately if quiet_source.child dies mid-pass!
+        wire_reply = subprocess.CompletedProcess(
+            [],
+            0,
+            json.dumps(
+                {
+                    "data": {
+                        "info": srv.sessions["ses_quiet_1"]["info"],
+                        "messages": srv.sessions["ses_quiet_1"]["messages"],
+                    }
+                }
+            ).encode("utf-8"),
+            "",
+        )
+        wire_reply.quiet_export_envelope = True
+        fake_worker = MagicMock()
+        fake_worker.run.side_effect = [
+            subprocess.CompletedProcess([], 0, "[]", ""),
+            wire_reply,
+            subprocess.CompletedProcess(
+                [], 2, "", opencode_v2_io.MARKER + opencode_v2_io.HISTORY_TRANSPORT
+            ),
+        ]
+        with patch.object(lhs, "LiveExportWorker", return_value=fake_worker) as cls:
+            with box._live_export_pass(data):
+                self.assertEqual(cls.call_count, 1)
+                kw = cls.call_args.kwargs
+                self.assertEqual(
+                    kw["command"][:8],
+                    [
+                        "podman",
+                        "exec",
+                        "-i",
+                        "--workdir",
+                        "/",
+                        data["container"],
+                        "/usr/bin/env",
+                        "-i",
+                    ],
+                )
+                self.assertEqual(kw["command"][-1], lhs.WORKER_SCRIPT)
+                self.assertEqual(kw["command_env"], engine_env)
+                self.assertNotIn(connection["password"], repr(kw["command"]))
+                self.assertNotIn(connection["password"], repr(kw["command_env"]))
+
+                inv = box.run_v2_history(data, "sessions")
+                self.assertEqual(inv.stdout, "[]")
+                self.assertEqual(fake_worker.run.call_args_list[0].args, ("sessions",))
+                self.assertFalse(fake_worker.run.call_args_list[0].kwargs["wire"])
+
+                exp = box.run_v2_history(data, "export", session="ses_quiet_1")
+                self.assertTrue(getattr(exp, "quiet_export_envelope", False))
+                self.assertEqual(fake_worker.run.call_args_list[1].args, ("export",))
+                self.assertEqual(
+                    fake_worker.run.call_args_list[1].kwargs["session"], "ses_quiet_1"
+                )
+                self.assertTrue(fake_worker.run.call_args_list[1].kwargs["wire"])
+
+                # Quiet transport error must NOT authorize post-stop Reader retry!
+                with self.assertRaises(box.BoxError) as transport_err:
+                    box.run_v2_history(data, "export", session="ses_quiet_1")
+                self.assertFalse(
+                    getattr(
+                        transport_err.exception, "history_audited_disconnect", False
+                    )
+                )
+                self.assertFalse(
+                    getattr(
+                        transport_err.exception, "history_source_read_failed", False
+                    )
+                )
+
+                # Kill the quiet lease mid-pass -> next call refuses with lease-ended
+                # BEFORE invoking worker.run!
+                source.child.stdin.close()
+                source.child.wait(timeout=5)
+                calls_before = fake_worker.run.call_count
+                with self.assertRaisesRegex(box.BoxError, r"\(lease-ended\)") as ended:
+                    box.run_v2_history(data, "export", session="ses_quiet_1")
+                self.assertEqual(
+                    getattr(ended.exception, "history_source_category", None),
+                    "lease-ended",
+                )
+                self.assertEqual(fake_worker.run.call_count, calls_before)
+        fake_worker.start.assert_called_once()
+        fake_worker.close.assert_called_once()
+
+        # 2. End-to-end with a REAL LiveExportWorker speaking to _MockLoopbackServer!
+        source.child = spawn_holder()
+        local_cmd = box.ContainerCommand(
+            [sys.executable, "-I", "-S", "-B", "-c", lhs.WORKER_SCRIPT],
+            {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+        )
+        with patch.object(source, "worker_command", return_value=local_cmd):
+            with box._live_export_pass(data):
+                listed = box.list_container_sessions(data)
+                self.assertEqual([s["id"] for s in listed], ["ses_quiet_1"])
+                exported = box.export_container_session(data, "ses_quiet_1")
+                self.assertEqual(exported["info"]["title"], "Quiet One")
+                self.assertEqual(len(exported["messages"]), 1)
+        self.assertEqual(srv.connections, 1)
+
+        # 3. Non-Popen child, unverified start, or mismatched container skips worker!
+        for case, mutate in (
+            ("mock-child", lambda: setattr(source, "child", MagicMock())),
+            ("unverified-start", lambda: setattr(binding, "start_verified", False)),
+            (
+                "wrong-container",
+                lambda: setattr(binding, "container", "d" * 64),
+            ),
+        ):
+            with self.subTest(skip_case=case):
+                source.child = spawn_holder()
+                binding.start_verified = True
+                binding.container = data["container"]
+                mutate()
+                with patch.object(lhs, "LiveExportWorker") as cls:
+                    with box._live_export_pass(data):
+                        self.assertIsNone(box._LIVE_EXPORT_WORKER.get())
+                    cls.assert_not_called()
 
     def test_check_host_service_with_none_inspects_real_host_state(self):
         host_state = self.root / "real-host-state"

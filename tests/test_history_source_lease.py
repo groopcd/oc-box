@@ -2831,6 +2831,101 @@ class LeaseTests(unittest.TestCase):
         with self.assertRaises(oc_box.BoxError):
             source.read_command(data, "sessions")
 
+    def test_exact_worker_command_enforces_same_binding_and_lease_guards_as_read_command(
+        self,
+    ):
+        data = {**DATA, "opencode_version": "2.5.0", "project": "/synthetic/project"}
+        child = self.child()
+        lock_token = service.LIFECYCLE_LOCK.set(object())
+        self.addCleanup(service.LIFECYCLE_LOCK.reset, lock_token)
+        binding = oc_box._QuietSyncBinding(data["container"], (), {"PATH": "/usr/bin"})
+        bind_token = oc_box._QUIET_SYNC_BINDING.set(binding)
+        self.addCleanup(oc_box._QUIET_SYNC_BINDING.reset, bind_token)
+        with (
+            patch.object(service.subprocess, "Popen", return_value=child),
+            patch.object(
+                service.HistorySource,
+                "_wait",
+                side_effect=lambda timeout: child.wait(timeout=timeout),
+            ),
+            patch.object(oc_box, "captured_output", new=self.box.captured_output),
+            service.history_source(oc_box, data, stopped_source=True) as connection,
+        ):
+            source = service.quiet_history_source()
+            self.assertIsNotNone(source)
+            cmd = source.worker_command(data, "print('ok')")
+            self.assertEqual(
+                list(cmd),
+                [
+                    "podman",
+                    "exec",
+                    "-i",
+                    "--workdir",
+                    "/",
+                    data["container"],
+                    "/usr/bin/env",
+                    "-i",
+                    "PATH=" + history_reader.PATH,
+                    "LANG=C.UTF-8",
+                    "/usr/bin/python3",
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    "print('ok')",
+                ],
+            )
+            self.assertEqual(cmd.environment, binding.engine_env)
+            self.assertNotIn(ENDPOINT["password"], repr(cmd))
+            self.assertNotIn(ENDPOINT["password"], repr(cmd.environment))
+
+            for key in ("id", "container", "home", "project", "opencode_version"):
+                with self.subTest(key=key), self.assertRaises(oc_box.BoxError) as err:
+                    source.worker_command({**data, key: "different"}, "print(1)")
+                self.assertEqual(err.exception.history_source_category, "source")
+
+            for bad_script in ("", None, 123):
+                with (
+                    self.subTest(bad_script=bad_script),
+                    self.assertRaises(oc_box.BoxError) as err,
+                ):
+                    source.worker_command(data, bad_script)
+                self.assertEqual(err.exception.history_source_category, "source")
+
+            changed_lock = service.LIFECYCLE_LOCK.set(object())
+            try:
+                with self.assertRaises(oc_box.BoxError) as err:
+                    source.worker_command(data, "print(1)")
+                self.assertEqual(err.exception.history_source_category, "source")
+            finally:
+                service.LIFECYCLE_LOCK.reset(changed_lock)
+
+            foreign_conn = service.CONNECTION.set(dict(connection))
+            try:
+                with self.assertRaises(oc_box.BoxError) as err:
+                    source.worker_command(data, "print(1)")
+                self.assertEqual(err.exception.history_source_category, "source")
+            finally:
+                service.CONNECTION.reset(foreign_conn)
+
+            with patch.object(source, "_poll", return_value=0):
+                with self.assertRaises(oc_box.BoxError) as err:
+                    source.worker_command(data, "print(1)")
+                self.assertEqual(err.exception.history_source_category, "lease-ended")
+
+            # Non-exact (2.3.0) or non-stopped_source refuses with source.
+            non_exact = service.HistorySource(
+                oc_box, {**data, "opencode_version": "2.3.0"}, stopped_source=True
+            )
+            with self.assertRaises(oc_box.BoxError):
+                non_exact.worker_command(
+                    {**data, "opencode_version": "2.3.0"}, "print(1)"
+                )
+
+        # After leaving context, worker_command refuses cleanly.
+        with self.assertRaises(oc_box.BoxError):
+            source.worker_command(data, "print(1)")
+
     def test_quiet_read_helper_without_endpoint_never_starts_native(self):
         for action in ("quiet-history-sessions", "quiet-history-export"):
             for payload in (

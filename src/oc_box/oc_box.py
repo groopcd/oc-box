@@ -3618,6 +3618,20 @@ def run_v2_history(data, action, **settings):
     )
     worker = _LIVE_EXPORT_WORKER.get()
     if worker is not None and action in ("sessions", "export"):
+        if quiet:
+            if (
+                not source_is_live
+                or runtime_safeguard.current() is not None
+                or history_recovery.FENCE.get() is not None
+                or not binding.start_verified
+                or data.get("container") != binding.container
+                or quiet_source.connection is not live
+                or workspace_service.LIFECYCLE_LOCK.get()
+                is not quiet_source._lifecycle_lock
+            ):
+                raise BoxError("Invalid execution target for the bound history source.")
+            if quiet_source.child is None or quiet_source._poll() is not None:
+                raise quiet_source.fail("lease-ended")
         if __package__:
             from . import live_history_sync
         else:
@@ -3626,7 +3640,7 @@ def run_v2_history(data, action, **settings):
             result = worker.run(
                 action,
                 session=settings.get("session"),
-                wire=checked_wire,
+                wire=checked_wire or (quiet and action == "export"),
                 timeout=180,
             )
         except live_history_sync.LiveWorkerError as exc:
@@ -4434,19 +4448,34 @@ def _archive_host_session_direct(
 def _live_export_pass(data):
     """Hold one pass-local persistent container worker for live V2 sync_sessions."""
     live = workspace_service.live_connection()
+    binding = _QUIET_SYNC_BINDING.get()
+    quiet_source = workspace_service.quiet_history_source()
     if (
         live is None
-        or not workspace_service.live_worker_eligible(live)
         or live.get("workspace") != data.get("id")
         or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
         or history_reader.current() is not None
         or _GUARDED_PURGE_HISTORY.get() is not None
-        or _QUIET_SYNC_BINDING.get() is not None
-        or workspace_service.quiet_history_source() is not None
         or runtime_safeguard.current() is not None
         or history_recovery.FENCE.get() is not None
         or run is not _DEFAULT_RUN
     ):
+        yield
+        return
+    ordinary_live = (
+        workspace_service.live_worker_eligible(live)
+        and binding is None
+        and quiet_source is None
+    )
+    quiet_live = (
+        binding is not None
+        and quiet_source is not None
+        and quiet_source.exact
+        and binding.start_verified
+        and data.get("container") == binding.container
+        and isinstance(quiet_source.child, subprocess.Popen)
+    )
+    if not ordinary_live and not quiet_live:
         yield
         return
     if __package__:
@@ -4454,14 +4483,24 @@ def _live_export_pass(data):
     else:
         import live_history_sync
 
-    worker = live_history_sync.LiveExportWorker(
-        {key: live[key] for key in ("url", "password")},
-        container_project(data),
-        box=sys.modules[__name__],
-        data=data,
-        connection=live,
-        version=data.get("opencode_version"),
-    )
+    if quiet_live:
+        command = quiet_source.worker_command(data, live_history_sync.WORKER_SCRIPT)
+        worker = live_history_sync.LiveExportWorker(
+            {key: live[key] for key in ("url", "password")},
+            container_project(data),
+            command=list(command),
+            command_env=command.environment,
+            version=data.get("opencode_version"),
+        )
+    else:
+        worker = live_history_sync.LiveExportWorker(
+            {key: live[key] for key in ("url", "password")},
+            container_project(data),
+            box=sys.modules[__name__],
+            data=data,
+            connection=live,
+            version=data.get("opencode_version"),
+        )
     token = _LIVE_EXPORT_WORKER.set(worker)
     caught = None
     try:
