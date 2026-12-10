@@ -1053,14 +1053,17 @@ terminals; use encrypted workspace backup for full private state.
 =============================================
 
 Run ‘oc-box sync --repair-interrupted’ from an interactive host terminal
-while the selected workspace already has a verified ordinary private
-OpenCode **2.x** owner running.  The guide checks database and API
-capabilities rather than pinning a single patch release, and accepts
-only the usual workspace selectors.  It attaches to that owner without
-starting or preparing the workspace, refreshing configuration or
-credentials, or unlocking the vault.  If ordinary ‘sync’ has stopped the
-workspace, the guide cannot attach.  The guide does not scan the full
-history or touch the archives.
+while the selected workspace already has a verified private OpenCode
+**2.x** owner running on local Podman, including existing workspaces
+with saved ‘--device’ mappings (such as ‘/dev/kvm:rw’) or custom
+‘--podman-arg’ options (runtime-guarded and legacy-conversion workspaces
+remain excluded).  The guide checks database and API capabilities rather
+than pinning a single patch release, and accepts only the usual
+workspace selectors.  It attaches to that owner without starting or
+preparing the workspace, refreshing configuration or credentials, or
+unlocking the vault.  If ordinary ‘sync’ has stopped the workspace, the
+guide cannot attach.  The guide does not scan the full history or touch
+the archives.
 
      oc-box sync --repair-interrupted --project ~/devel/demo
 
@@ -4715,12 +4718,13 @@ complete.
 ========================
 
 With ‘sync’ only, review eligible interrupted subagent sessions through
-an already-running verified ordinary private OpenCode 2.x owner, with
-browser-guided settling (‘guide’) or explicitly confirmed native
-leaf-session deletion (‘discard’).  Requires an interactive host
-terminal.  Only ‘--project PATH’ or ‘--workspace ID’ may accompany the
-option; it cannot be combined with ‘--persisted’ or other sync options.
-See [Guided repair of an interrupted
+an already-running verified private OpenCode 2.x owner on local Podman
+(including existing workspaces with saved ‘--device’ mappings or
+‘--podman-arg’ options), with browser-guided settling (‘guide’) or
+explicitly confirmed native leaf-session deletion (‘discard’).  Requires
+an interactive host terminal.  Only ‘--project PATH’ or ‘--workspace ID’
+may accompany the option; it cannot be combined with ‘--persisted’ or
+other sync options.  See [Guided repair of an interrupted
 subagent](#guided-repair-of-an-interrupted-subagent).
 
 5.82 -plan
@@ -6290,20 +6294,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5941
 Node: Commands11921
-Node: Options193160
-Node: Lifecycle and persistence270937
-Node: Distribution images273356
-Node: Sessions and recovery278433
-Node: Devices and host permissions285119
-Node: Resource reports287476
-Node: Configuration and environment289587
-Node: Files300968
-Node: Exit status311878
-Node: Examples313286
-Node: Troubleshooting315454
-Node: Installation and manuals328121
-Node: Authors and license338311
-Node: See also338918
+Node: Options193365
+Node: Lifecycle and persistence271247
+Node: Distribution images273666
+Node: Sessions and recovery278743
+Node: Devices and host permissions285429
+Node: Resource reports287786
+Node: Configuration and environment289897
+Node: Files301278
+Node: Exit status312188
+Node: Examples313596
+Node: Troubleshooting315764
+Node: Installation and manuals328431
+Node: Authors and license338621
+Node: See also339228
 
 End Tag Table
 

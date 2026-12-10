@@ -645,6 +645,65 @@ class LiveBackgroundSyncStatusTests(unittest.TestCase):
             metrics = sync.stop(timeout=5.0)
         self.assertTrue(metrics["clean_stop"])
 
+    def test_publish_status_completes_before_last_status_updates(self):
+        self.srv.add_session("ses_ordered", title="Ordered", updated=100)
+        entered_synced = threading.Event()
+        release_synced = threading.Event()
+
+        class _GatedWorkerProxy(_RecordingWorkerProxy):
+            def publish_status(self, snapshot, *, timeout=2.0):
+                if snapshot["state"] == "synced":
+                    entered_synced.set()
+                    release_synced.wait(timeout=3.0)
+                return super().publish_status(snapshot, timeout=timeout)
+
+        def factory(abort_event):
+            inner = lhs.LiveExportWorker(
+                self.srv.endpoint,
+                str(self.project_dir),
+                local=True,
+                worker_timeout=None,
+                abort_event=abort_event,
+                version="2.5.0",
+                status_dir=str(self.status_dir),
+            )
+            return _GatedWorkerProxy(inner, self.published)
+
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(
+                cooldown_polls=1, poll_interval=0.03, worker_factory=factory
+            )
+            sync.start()
+            try:
+                self.assertTrue(entered_synced.wait(timeout=4.0))
+                # While publisher("synced") is in flight, last_status() MUST NOT yet report "synced"!
+                mid = sync.last_status()
+                self.assertIsNotNone(mid)
+                self.assertNotEqual(mid["state"], "synced")
+                release_synced.set()
+                self.assertTrue(
+                    self._wait_for(
+                        lambda: (sync.last_status() or {}).get("state") == "synced"
+                    )
+                )
+                # Once last_status() reports "synced", publisher has ALREADY persisted & recorded it!
+                self.assertIn(
+                    ("synced", None),
+                    [(s["state"], s["reason"]) for s, ok in self.published if ok],
+                )
+                disk = json.loads(
+                    (self.status_dir / "status.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(disk["state"], "synced")
+            finally:
+                release_synced.set()
+                metrics = sync.stop(timeout=5.0)
+        self.assertTrue(metrics["clean_stop"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1667,19 +1667,15 @@ class LiveExportWorker:
 
 
 def busy_session_trees(sessions, active, jobs):
-    """Return every session ID in the connected component of any active/job session."""
-    adjacency = {}
+    """Return every active/job session ID and its direct ancestor chain up to root."""
+    parent_of = {}
     for item in sessions or ():
         if not isinstance(item, dict):
             continue
         sid = item.get("id")
-        if not isinstance(sid, str) or not sid:
-            continue
-        adjacency.setdefault(sid, set())
         parent = item.get("parentID")
-        if isinstance(parent, str) and parent:
-            adjacency.setdefault(parent, set()).add(sid)
-            adjacency[sid].add(parent)
+        if isinstance(sid, str) and sid and isinstance(parent, str) and parent:
+            parent_of[sid] = parent
 
     seeds = set()
     if isinstance(active, dict):
@@ -1695,14 +1691,12 @@ def busy_session_trees(sessions, active, jobs):
                 if isinstance(val, str) and val:
                     seeds.add(val)
 
-    visited = set(seeds)
-    stack = list(seeds)
-    while stack:
-        node = stack.pop()
-        for neighbor in adjacency.get(node, ()):
-            if neighbor not in visited:
-                visited.add(neighbor)
-                stack.append(neighbor)
+    visited = set()
+    for seed in seeds:
+        cur = seed
+        while cur and cur not in visited:
+            visited.add(cur)
+            cur = parent_of.get(cur)
     return frozenset(visited)
 
 
@@ -1974,19 +1968,18 @@ class LiveBackgroundSync:
         )
         with self._lock:
             self._last_counts = (s, t, p, b, pct)
+        if not self._stop_event.is_set() and worker is not None:
+            publisher = getattr(worker, "publish_status", None)
+            if callable(publisher):
+                try:
+                    publisher(snapshot, timeout=2.0)
+                except LiveWorkerError as exc:
+                    if exc.category == "aborted":
+                        raise
+                except Exception:
+                    pass
+        with self._lock:
             self._last_status = dict(snapshot)
-        if self._stop_event.is_set() or worker is None:
-            return
-        publisher = getattr(worker, "publish_status", None)
-        if not callable(publisher):
-            return
-        try:
-            publisher(snapshot, timeout=2.0)
-        except LiveWorkerError as exc:
-            if exc.category == "aborted":
-                raise
-        except Exception:
-            pass
 
     def last_status(self):
         with self._lock:
@@ -2113,6 +2106,7 @@ class LiveBackgroundSync:
             if sid in excluded:
                 busy_sids.add(sid)
                 self._seen.pop(sid, None)
+                self._clean_watermarks.pop(sid, None)
                 self._dirty_sids.add(sid)
                 continue
             if type(updated) not in (int, float):
@@ -2217,6 +2211,7 @@ class LiveBackgroundSync:
                 with self._lock:
                     self._skipped_busy += 1
                 self._seen.pop(sid, None)
+                self._clean_watermarks.pop(sid, None)
                 self._dirty_sids.add(sid)
                 synced_sids.discard(sid)
                 pending_sids.discard(sid)

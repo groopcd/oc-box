@@ -94,6 +94,7 @@ def _mock_server(
     child_descendants=None,
     delete_status=204,
     post_delete_get_status=404,
+    message_pages=1,
 ):
     requests = []
     deleted = set()
@@ -146,6 +147,27 @@ def _mock_server(
                         200, {"data": [], "cursor": {"previous": None, "next": None}}
                     )
             elif "/message?" in self.path:
+                if message_pages > 1:
+                    marker = "cursor=page_"
+                    page_idx = (
+                        int(self.path.split(marker, 1)[1].split("&", 1)[0])
+                        if marker in self.path
+                        else 0
+                    )
+                    if page_idx + 1 < message_pages:
+                        filler = {
+                            "id": f"msg_fill_{page_idx}",
+                            "type": "user",
+                            "time": {"created": page_idx + 1},
+                        }
+                        self._send_json(
+                            200,
+                            {
+                                "data": [filler],
+                                "cursor": {"next": f"page_{page_idx + 1}"},
+                            },
+                        )
+                        return
                 self._send_json(200, {"data": [message], "cursor": {}})
             elif self.path.endswith("/export"):
                 self._send_json(
@@ -1159,3 +1181,427 @@ class GuidedRepairTest(unittest.TestCase):
                 ("GET", "/api/session/active"),
             ],
         )
+
+    def test_isolated_bridge_discard_prechecks_request_budget_before_delete(self):
+        row = candidate()
+        target = {key: row[key] for key in ("session", "parent", "agent", "message")}
+        # 7 fixed pre-delete requests + P message pages:
+        # P=31 -> reads=38, reads+3=41 > 40 -> refuses BEFORE issuing DELETE!
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            _mock_server(directory, row, version="2.5.1", message_pages=31) as (
+                url,
+                state,
+            ),
+        ):
+            result = _run_probe(
+                directory,
+                {
+                    "endpoint": {"url": url, "password": "synthetic"},
+                    "directory": directory,
+                    "version": "2.5.1",
+                    "target": target,
+                    "expect": "tail",
+                    "action": "discard",
+                },
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(state["deleted"], set())
+            self.assertEqual(
+                sum(method == "DELETE" for method, _ in state["requests"]), 0
+            )
+
+        # Exact boundary P=30 -> reads=37, reads+3=40 -> DELETE + GET 404 + /api/info succeed!
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            _mock_server(directory, row, version="2.5.1", message_pages=30) as (
+                url,
+                state,
+            ),
+        ):
+            result = _run_probe(
+                directory,
+                {
+                    "endpoint": {"url": url, "password": "synthetic"},
+                    "directory": directory,
+                    "version": "2.5.1",
+                    "target": target,
+                    "expect": "tail",
+                    "action": "discard",
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(result.stdout),
+                {"pid": 42, "active": [], "check": "discarded"},
+            )
+            self.assertEqual(state["deleted"], {row["session"]})
+
+    def test_guide_allows_devices_and_podman_args_and_pins_local_engine(self):
+        ident = "a" * 64
+        base_data = {
+            "id": "88e91d73d2dd4361bfad1e3cb219f30c",
+            "project": "/demo",
+            "home": "/home/demo",
+            "home_volume": "home-demo",
+            "container": ident,
+            "opencode_version": "2.5.1",
+            "ready": True,
+        }
+        running_info = {
+            "Id": ident,
+            "State": {
+                "Running": True,
+                "Paused": False,
+                "Restarting": False,
+                "Pid": 4242,
+                "Status": "running",
+                "StartedAt": "2026-12-01T00:00:00Z",
+            },
+            "HostConfig": {
+                "Devices": [
+                    {
+                        "PathOnHost": "/dev/kvm",
+                        "PathInContainer": "/dev/kvm",
+                        "CgroupPermissions": "rwm",
+                    }
+                ]
+            },
+            "Mounts": [
+                {"Type": "bind", "Source": "/demo", "Destination": "/demo"},
+                {
+                    "Type": "volume",
+                    "Source": "/private/volumes/home-demo/_data",
+                    "Destination": "/home/demo",
+                    "Name": "home-demo",
+                },
+                {"Type": "bind", "Source": "/extra/host", "Destination": "/extra"},
+            ],
+        }
+        pinned_env = {"HOME": "/home/tester", "PATH": "/usr/bin:/bin", "X_PINNED": "1"}
+        fallback_env = {"HOME": "/home/tester", "PATH": "/usr/bin:/bin"}
+
+        # Confirm _verified_mounts passes with devices + extra bind mounts and rejects missing required mounts.
+        self.assertTrue(repair._verified_mounts(box, base_data, running_info))
+        self.assertFalse(
+            repair._verified_mounts(
+                box, base_data, {**running_info, "Mounts": running_info["Mounts"][1:]}
+            )
+        )
+        self.assertFalse(
+            repair._verified_mounts(
+                box,
+                base_data,
+                {
+                    **running_info,
+                    "Mounts": [running_info["Mounts"][0], running_info["Mounts"][2]],
+                },
+            )
+        )
+
+        # Stopped device-mapped container also passes _interrupted_repair_hint_stopped.
+        stopped_device = {
+            **running_info,
+            "State": {"Running": False, "Pid": 0, "Status": "exited"},
+        }
+        with patch.object(box, "_inspect_sync_container", return_value=stopped_device):
+            self.assertTrue(
+                box._interrupted_repair_hint_stopped(
+                    {**base_data, "devices": ["/dev/kvm:rw"]}, {"Id": ident}
+                )
+            )
+
+        cases = (
+            ("kvm-pinned-engine", {"devices": ["/dev/kvm:rw"]}, pinned_env, pinned_env),
+            ("kvm-fallback-env", {"devices": ["/dev/kvm:rw"]}, None, fallback_env),
+            (
+                "podman-args",
+                {
+                    "podman_args": [
+                        "--group-add=keep-groups",
+                        "--volume=/extra/host:/extra",
+                    ]
+                },
+                None,
+                fallback_env,
+            ),
+            (
+                "devices-and-podman-args",
+                {
+                    "devices": ["/dev/kvm:rw"],
+                    "podman_args": ["--group-add=keep-groups"],
+                },
+                pinned_env,
+                pinned_env,
+            ),
+        )
+        for label, extra, client_env, expected_env in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                ws_path = Path(tmp) / "workspace.json"
+                data = {**base_data, **extra}
+                args = Mock(project="/demo", workspace=None)
+                fake_stream = Mock(fileno=Mock(return_value=99))
+                attached = repair.workspace_service.AttachedControl(
+                    {"url": "http://127.0.0.1:12345", "password": "synthetic"},
+                    fake_stream,
+                    1234,
+                )
+                captured_envs = []
+
+                def fake_inspect(d, *, local_only=False, env=None, **_kwargs):
+                    self.assertTrue(local_only)
+                    captured_envs.append(dict(env) if env is not None else None)
+                    return running_info
+
+                clean_env = {"PATH": "/usr/bin:/bin", "HOME": "/home/tester"}
+                out = StringIO()
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(contextlib.redirect_stdout(out))
+                    stack.enter_context(
+                        patch.dict(repair.os.environ, clean_env, clear=True)
+                    )
+                    stack.enter_context(
+                        patch.object(repair.os, "geteuid", return_value=1000)
+                    )
+                    stack.enter_context(
+                        patch.object(repair.os.path, "lexists", return_value=False)
+                    )
+                    stack.enter_context(
+                        patch.object(repair.sys.stdin, "isatty", return_value=True)
+                    )
+                    stack.enter_context(
+                        patch.object(repair.sys.stdout, "isatty", return_value=True)
+                    )
+                    stack.enter_context(patch.object(repair, "_require_foreground"))
+                    stack.enter_context(
+                        patch.object(
+                            box, "find_workspace", return_value=(ws_path, data)
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(
+                            box, "_stop_guard_binding", return_value=((), None)
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(
+                            box, "maintenance_host_env", return_value=dict(fallback_env)
+                        )
+                    )
+                    client_engine_mock = stack.enter_context(
+                        patch.object(
+                            box.runtime_safeguard,
+                            "client_engine",
+                            return_value=dict(client_env)
+                            if client_env is not None
+                            else None,
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(box, "inspect_owned", side_effect=fake_inspect)
+                    )
+                    stack.enter_context(
+                        patch.object(
+                            repair.workspace_control,
+                            "disposal_observation",
+                            return_value=("tok", False),
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(
+                            repair.workspace_control, "unchanged", return_value=True
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(
+                            repair.workspace_service,
+                            "controller_running",
+                            return_value=True,
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(
+                            repair.workspace_service,
+                            "_attach_control",
+                            return_value=contextlib.nullcontext(attached),
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(repair.Owner, "lease_ok", return_value=None)
+                    )
+                    stack.enter_context(
+                        patch.object(
+                            repair.Owner, "probe", return_value=(set(), "verified")
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(repair.Owner, "observe", return_value={})
+                    )
+                    rc = repair.guide(box, args)
+                self.assertEqual(rc, 0)
+                self.assertIn("No eligible interrupted subagent runs", out.getvalue())
+                self.assertTrue(captured_envs)
+                self.assertTrue(all(env == expected_env for env in captured_envs))
+                if data.get("devices"):
+                    client_engine_mock.assert_called_once_with(box, ws_path, data)
+                else:
+                    client_engine_mock.assert_not_called()
+
+    def test_guide_reports_specific_actionable_refusals(self):
+        base_data = {
+            "id": "88e91d73d2dd4361bfad1e3cb219f30c",
+            "project": "/demo",
+            "home": "/home/demo",
+            "home_volume": "home-demo",
+            "container": "a" * 64,
+            "opencode_version": "2.5.1",
+            "ready": True,
+        }
+        args = Mock(project="/demo", workspace=None)
+        clean_env = {"PATH": "/usr/bin:/bin", "HOME": "/home/tester"}
+        cases = (
+            ("missing", None, ((), None), clean_env, "No registered workspace"),
+            (
+                "incomplete-restore",
+                {**base_data, "restore_incomplete": True, "ready": False},
+                ((), None),
+                clean_env,
+                "incomplete restore",
+            ),
+            (
+                "unready",
+                {**base_data, "ready": False},
+                ((), None),
+                clean_env,
+                "completed setup",
+            ),
+            (
+                "unsupported-v1",
+                {**base_data, "opencode_version": "1.19.5"},
+                ((), None),
+                clean_env,
+                "OpenCode 2.x",
+            ),
+            (
+                "unsupported-prerelease",
+                {**base_data, "opencode_version": "2.5.1-beta.1"},
+                ((), None),
+                clean_env,
+                "OpenCode 2.x",
+            ),
+            (
+                "stop-guard-fence",
+                base_data,
+                ((), (1, 2, 3, 4)),
+                clean_env,
+                "runtime-safeguard",
+            ),
+            (
+                "slot-volume",
+                {**base_data, "slot_volume": "oc-box-slots-" + "a" * 32},
+                ((), None),
+                clean_env,
+                "runtime-safeguard",
+            ),
+            (
+                "container-env",
+                base_data,
+                ((), None),
+                {**clean_env, "CONTAINER_HOST": "ssh://remote"},
+                "CONTAINER_\\*.*DOCKER_HOST",
+            ),
+            (
+                "podman-env",
+                base_data,
+                ((), None),
+                {**clean_env, "PODMAN_CONNECTIONS_CONF": "/tmp/conn.json"},
+                "PODMAN_\\*",
+            ),
+            (
+                "storage-env",
+                base_data,
+                ((), None),
+                {**clean_env, "STORAGE_DRIVER": "vfs"},
+                "STORAGE_\\*",
+            ),
+            (
+                "docker-host",
+                base_data,
+                ((), None),
+                {**clean_env, "DOCKER_HOST": "unix:///tmp/docker.sock"},
+                "DOCKER_HOST",
+            ),
+        )
+        for label, data, guard_binding, env, pattern in cases:
+            with (
+                self.subTest(case=label),
+                patch.dict(repair.os.environ, env, clear=True),
+                patch.object(repair.os, "geteuid", return_value=1000),
+                patch.object(repair.os.path, "lexists", return_value=False),
+                patch.object(repair.sys.stdin, "isatty", return_value=True),
+                patch.object(repair.sys.stdout, "isatty", return_value=True),
+                patch.object(
+                    box,
+                    "find_workspace",
+                    return_value=(Path("/tmp/ws/workspace.json"), data),
+                ),
+                patch.object(box, "_stop_guard_binding", return_value=guard_binding),
+                self.assertRaisesRegex(box.BoxError, pattern),
+            ):
+                repair.guide(box, args)
+
+    def test_sync_sessions_repair_hint_matches_canonical_2x_and_allows_devices(self):
+        pending_err = box.HistoryPending("unsettled")
+        pending_err.history_pending_reason = "assistant-tail"
+        cases = (
+            ("2.5.1-kvm", "2.5.1", {"devices": ["/dev/kvm:rw"]}, True),
+            (
+                "2.4.2-podman-args",
+                "2.4.2",
+                {"podman_args": ["--group-add=keep-groups"]},
+                True,
+            ),
+            ("prerelease-refused", "2.5.1-beta.1", {}, False),
+            ("v1-refused", "1.19.5", {}, False),
+        )
+        for label, version, extra, expected in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                ws_path = Path(tmp) / "workspace.json"
+                data = {
+                    "id": "88e91d73d2dd4361bfad1e3cb219f30c",
+                    "project": tmp,
+                    "home": "/home/demo",
+                    "home_volume": "home-demo",
+                    "opencode_version": version,
+                    "ready": True,
+                    **extra,
+                }
+                report = box.history_recovery.Report(manual=True)
+                token = box.history_recovery.REPORT.set(report)
+                counts = {
+                    "sessions": 0,
+                    "exported": 0,
+                    "interrupted": 0,
+                    "pending": 0,
+                    "unchanged": 0,
+                    "updated": 0,
+                }
+                try:
+                    with (
+                        patch.object(
+                            box,
+                            "refresh_sessions",
+                            return_value={"sessions": ["ses_child_1"], "synced": {}},
+                        ),
+                        patch.object(
+                            box, "export_container_session", side_effect=pending_err
+                        ),
+                        patch.object(
+                            box.runtime_safeguard, "current", return_value=None
+                        ),
+                        self.assertRaises(box.HistoryPending),
+                    ):
+                        box._sync_sessions(ws_path, data, 0.0, "live", counts)
+                finally:
+                    box.history_recovery.REPORT.reset(token)
+                self.assertEqual(report.review_interrupted, expected)

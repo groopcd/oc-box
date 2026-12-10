@@ -218,6 +218,8 @@ def interrupted_repair_probe(settings):
         if identity() != pid:
             raise FixedError(READINESS)
         if action == "discard":
+            if reads + 3 > 40:
+                raise FixedError(HISTORY)
             child_route = "/api/session/" + quote(target["session"], safe="")
             status_request("DELETE", child_route, allowed=(200, 204))
             status_request("GET", child_route, allowed=(404,))

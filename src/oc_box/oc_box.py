@@ -4879,9 +4879,12 @@ def _sync_sessions(path, data, started, source_mode, counts):
             reason = getattr(exc, "history_pending_reason", None)
             if (
                 reason == "assistant-tail"
-                and opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
+                and re.fullmatch(
+                    r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+                    str(data.get("opencode_version") or ""),
+                )
+                is not None
                 and data.get("ready") is True
-                and not (data.get("devices") or data.get("podman_args"))
                 and report is not None
                 and report.manual
                 and not report.recovery_attempted
@@ -5469,6 +5472,40 @@ def _quiet_sync_mounts(data, info):
     return None
 
 
+def _workspace_mounts_verified(data, info):
+    mounts = info.get("Mounts") if isinstance(info, dict) else None
+    host_project = data.get("project") if isinstance(data, dict) else None
+    home = data.get("home") if isinstance(data, dict) else None
+    home_volume = data.get("home_volume") if isinstance(data, dict) else None
+    if (
+        not isinstance(mounts, list)
+        or not all(isinstance(item, dict) for item in mounts)
+        or not isinstance(host_project, str)
+        or not host_project
+        or not isinstance(home, str)
+        or not home
+        or not isinstance(home_volume, str)
+        or not home_volume
+    ):
+        return False
+    project = container_project(data)
+    has_project = any(
+        item.get("Destination") == project
+        and item.get("Source") == host_project
+        and item.get("Type") == "bind"
+        for item in mounts
+    )
+    has_home = any(
+        item.get("Destination") == home
+        and item.get("Type") == "volume"
+        and item.get("Name") == home_volume
+        and isinstance(item.get("Source"), str)
+        and item["Source"].startswith("/")
+        for item in mounts
+    )
+    return has_project and has_home
+
+
 def _interrupted_repair_hint_stopped(data, initial_info):
     if runtime_safeguard.current() is not None or (
         isinstance(data, dict) and data.get("slot_volume")
@@ -5490,7 +5527,7 @@ def _interrupted_repair_hint_stopped(data, initial_info):
         return (
             history_recovery.verified_container_state(final, running=False)
             and final["Id"] == ident
-            and _quiet_sync_mounts(data, final) is not None
+            and _workspace_mounts_verified(data, final)
         )
     except (BoxError, OSError, ValueError, KeyError):
         return False

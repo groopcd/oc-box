@@ -480,7 +480,7 @@ class LiveExportWorkerTests(unittest.TestCase):
 
 
 class BusyTreeTests(unittest.TestCase):
-    def test_connected_component_exclusion(self):
+    def test_upward_ancestor_exclusion_and_cycle_guard(self):
         sessions = [
             {"id": "ses_root1"},
             {"id": "ses_child1a", "parentID": "ses_root1"},
@@ -489,7 +489,8 @@ class BusyTreeTests(unittest.TestCase):
             {"id": "ses_root2"},
             {"id": "ses_child2", "parentID": "ses_root2"},
         ]
-        # Job on grandchild excludes entire root1 component, leaves root2 untouched!
+        # Job on grandchild excludes ONLY itself + parent + grandparent up to root;
+        # finished sibling child1b and unrelated root2/child2 remain eligible!
         busy = lhs.busy_session_trees(
             sessions,
             active={},
@@ -502,14 +503,47 @@ class BusyTreeTests(unittest.TestCase):
                 }
             ],
         )
-        self.assertEqual(
-            busy, {"ses_root1", "ses_child1a", "ses_child1b", "ses_grand1"}
-        )
-        # Active root2 excludes root2 and child2!
+        self.assertEqual(busy, {"ses_root1", "ses_child1a", "ses_grand1"})
+        self.assertNotIn("ses_child1b", busy)
+        self.assertNotIn("ses_root2", busy)
+        self.assertNotIn("ses_child2", busy)
+
+        # Active root2 excludes ONLY root2, NOT its already-finished child2!
         busy2 = lhs.busy_session_trees(
             sessions, active={"ses_root2": {"type": "running"}}, jobs=[]
         )
-        self.assertEqual(busy2, {"ses_root2", "ses_child2"})
+        self.assertEqual(busy2, {"ses_root2"})
+        self.assertNotIn("ses_child2", busy2)
+
+        # Job with childSessionID / child_session_id walks up without touching siblings.
+        busy3 = lhs.busy_session_trees(
+            sessions,
+            active={},
+            jobs=[
+                {
+                    "id": "job2",
+                    "sessionID": "ses_root1",
+                    "childSessionID": "ses_child1b",
+                    "kind": "subagent",
+                    "status": "running",
+                }
+            ],
+        )
+        self.assertEqual(busy3, {"ses_root1", "ses_child1b"})
+        self.assertNotIn("ses_child1a", busy3)
+        self.assertNotIn("ses_grand1", busy3)
+
+        # Cyclic parentID links terminate cleanly without looping forever.
+        cyclic = [
+            {"id": "ses_cyc_a", "parentID": "ses_cyc_b"},
+            {"id": "ses_cyc_b", "parentID": "ses_cyc_a"},
+            {"id": "ses_cyc_child", "parentID": "ses_cyc_a"},
+        ]
+        busy_cyc = lhs.busy_session_trees(
+            cyclic, active={"ses_cyc_a": {"type": "running"}}, jobs=[]
+        )
+        self.assertEqual(busy_cyc, {"ses_cyc_a", "ses_cyc_b"})
+        self.assertNotIn("ses_cyc_child", busy_cyc)
 
 
 class LiveBackgroundSyncTests(unittest.TestCase):
@@ -674,7 +708,7 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         self.assertNotIn("ses_tree_child", state.get("synced", {}))
 
     def test_active_session_pauses_cycles_completely(self):
-        # When ALL sessions belong to an active tree, cycles pause with reason="active".
+        # Active child excludes itself AND its ancestor root -> ALL sessions busy -> paused.
         self.srv.add_session("ses_active_root", title="Active Root", updated=200)
         self.srv.add_session(
             "ses_active_child",
@@ -682,7 +716,7 @@ class LiveBackgroundSyncTests(unittest.TestCase):
             updated=200,
             parent_id="ses_active_root",
         )
-        self.srv.active = {"ses_active_root": {"type": "running"}}
+        self.srv.active = {"ses_active_child": {"type": "running"}}
         with patch.object(
             host_archive_service,
             "archive_session_direct",
@@ -718,7 +752,7 @@ class LiveBackgroundSyncTests(unittest.TestCase):
     def test_unrelated_active_sibling_allows_idle_tree_sync_paced_to_one_write_per_cycle(
         self,
     ):
-        # Active sibling tree (root + child) MUST stay untouched while unrelated idle
+        # Active child + its ancestor root MUST stay untouched while unrelated idle
         # sessions sync gently at max 1 host DB write per cycle (even with max_sessions_per_cycle=3).
         self.srv.add_session("ses_busy_root", title="Busy Root", updated=900)
         self.srv.add_session(
@@ -730,7 +764,7 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         self.srv.add_session("ses_idle_a", title="Idle A", updated=300)
         self.srv.add_session("ses_idle_b", title="Idle B", updated=200)
         self.srv.add_session("ses_idle_c", title="Idle C", updated=100)
-        self.srv.active = {"ses_busy_root": {"type": "running"}}
+        self.srv.active = {"ses_busy_child": {"type": "running"}}
 
         with patch.object(
             host_archive_service,
@@ -1163,6 +1197,114 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         target = self.ws_dir / "history" / (archived["info"]["id"] + ".json")
         digest = box._write_history_archive(target, archived, checkpoint)
         self.assertEqual(digest, checkpoint)
+
+    def test_finished_sibling_children_under_active_root_sync_while_active_and_job_skip(
+        self,
+    ):
+        # Active root with one running subagent child AND two already-finished sibling
+        # children (one with its own finished grandchild). Finished descendants MUST sync
+        # while the active root and running child stay skipped and never exported!
+        self.srv.add_session("ses_root", title="Active Root", updated=900)
+        self.srv.add_session(
+            "ses_child_run", title="Running Child", updated=850, parent_id="ses_root"
+        )
+        self.srv.add_session(
+            "ses_child_done1", title="Done Child 1", updated=300, parent_id="ses_root"
+        )
+        self.srv.add_session(
+            "ses_child_done2", title="Done Child 2", updated=200, parent_id="ses_root"
+        )
+        self.srv.add_session(
+            "ses_grand_done",
+            title="Done Grandchild",
+            updated=100,
+            parent_id="ses_child_done1",
+        )
+        self.srv.active = {"ses_root": {"type": "running"}}
+        self.srv.jobs = [
+            {
+                "id": "job_sub",
+                "sessionID": "ses_root",
+                "childSessionID": "ses_child_run",
+                "kind": "subagent",
+                "status": "running",
+            }
+        ]
+
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=3)
+            try:
+                # Active foreground paces writes to 1/cycle; 3 cycles sync all 3 finished descendants.
+                for _ in range(3):
+                    sync._cycle()
+                state = box.session_state(self.ws_path)
+                self.assertEqual(
+                    set(state["synced"]),
+                    {"ses_child_done1", "ses_child_done2", "ses_grand_done"},
+                )
+                self.assertNotIn("ses_root", state["synced"])
+                self.assertNotIn("ses_child_run", state["synced"])
+                status = sync.last_status()
+                self.assertEqual(status["state"], "paused")
+                self.assertEqual(status["reason"], "active")
+                self.assertEqual(status["synced"], 3)
+                self.assertEqual(status["total"], 5)
+                self.assertEqual(status["busy"], 2)
+                self.assertEqual(status["pending"], 0)
+
+                # Confirm neither the active root nor the running child was ever exported.
+                exported = [p for p in self.srv.request_log if p.endswith("/export")]
+                self.assertFalse(
+                    any("ses_root" in p or "ses_child_run" in p for p in exported)
+                )
+            finally:
+                sync._close_worker()
+
+    def test_excluded_session_drops_clean_watermark_and_reverifies_without_timestamp_change(
+        self,
+    ):
+        self.srv.add_session("ses_same_ts", title="Rev 1", updated=500)
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, max_sessions_per_cycle=2)
+            try:
+                # Cycle 1: syncs and sets clean watermark for (500, digest1).
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 1)
+                self.assertIn("ses_same_ts", sync._clean_watermarks)
+
+                # Cycle 2: session becomes active -> enters excluded -> clean watermark popped!
+                with self.srv.lock:
+                    self.srv.active = {"ses_same_ts": {"type": "running"}}
+                sync._cycle()
+                self.assertNotIn("ses_same_ts", sync._clean_watermarks)
+
+                # Mutate session content WITHOUT changing time.updated, then clear active.
+                with self.srv.lock:
+                    self.srv.sessions["ses_same_ts"]["info"]["title"] = "Rev 2"
+                    self.srv.sessions["ses_same_ts"]["messages"].append(
+                        {
+                            "id": "msg_same_ts_2",
+                            "type": "user",
+                            "text": "changed while busy",
+                            "time": {"created": 1700000003000},
+                        }
+                    )
+                    self.srv.active = {}
+
+                # Cycle 3: MUST re-export and replace host archive despite identical updated ts!
+                sync._cycle()
+                self.assertEqual(len(self.direct_calls), 2)
+                self.assertTrue(self.direct_calls[1][1])  # replace=True
+            finally:
+                sync._close_worker()
 
 
 class ProbeActivityWorkerTests(unittest.TestCase):

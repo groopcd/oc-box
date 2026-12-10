@@ -919,11 +919,13 @@ oc-box sync --persisted --project ~/devel/demo
 ### Guided repair of an interrupted subagent
 
 Run `oc-box sync --repair-interrupted` from an interactive host terminal while
-the selected workspace already has a verified ordinary private OpenCode
-**2.x** owner running. The guide checks database and API capabilities rather
-than pinning a single patch release, and accepts only the usual workspace
-selectors. It attaches to that owner without starting or preparing the
-workspace, refreshing configuration or credentials, or unlocking the vault. If
+the selected workspace already has a verified private OpenCode **2.x** owner
+running on local Podman, including existing workspaces with saved `--device`
+mappings (such as `/dev/kvm:rw`) or custom `--podman-arg` options (runtime-guarded
+and legacy-conversion workspaces remain excluded). The guide checks database and
+API capabilities rather than pinning a single patch release, and accepts only the
+usual workspace selectors. It attaches to that owner without starting or preparing
+the workspace, refreshing configuration or credentials, or unlocking the vault. If
 ordinary `sync` has stopped the workspace, the guide cannot attach. The guide
 does not scan the full history or touch the archives.
 
@@ -4238,9 +4240,10 @@ It cannot declare earlier unfinished work complete.
 ### --repair-interrupted
 
 With `sync` only, review eligible interrupted subagent sessions through an
-already-running verified ordinary private OpenCode 2.x owner, with
-browser-guided settling (`guide`) or explicitly confirmed native leaf-session
-deletion (`discard`). Requires an interactive host terminal. Only
+already-running verified private OpenCode 2.x owner on local Podman (including
+existing workspaces with saved `--device` mappings or `--podman-arg` options),
+with browser-guided settling (`guide`) or explicitly confirmed native
+leaf-session deletion (`discard`). Requires an interactive host terminal. Only
 `--project PATH` or `--workspace ID` may accompany the option; it cannot be
 combined with `--persisted` or other sync options. See
 [Guided repair of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).

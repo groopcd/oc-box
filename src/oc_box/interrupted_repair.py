@@ -239,18 +239,63 @@ def _worker_reply(command, settings, environment):
             process.wait(timeout=3)
 
 
-class Owner:
-    """Reuse the ordinary local owner, pinning its container and native PID."""
+_UNSET = object()
 
-    def __init__(self, box, path, data):
+
+def _verified_mounts(box, data, info):
+    mounts = info.get("Mounts") if isinstance(info, dict) else None
+    host_project = data.get("project") if isinstance(data, dict) else None
+    home = data.get("home") if isinstance(data, dict) else None
+    home_volume = data.get("home_volume") if isinstance(data, dict) else None
+    if (
+        not isinstance(mounts, list)
+        or not all(isinstance(item, dict) for item in mounts)
+        or not isinstance(host_project, str)
+        or not host_project
+        or not isinstance(home, str)
+        or not home
+        or not isinstance(home_volume, str)
+        or not home_volume
+    ):
+        return False
+    project = box.container_project(data)
+    has_project = any(
+        item.get("Destination") == project
+        and item.get("Source") == host_project
+        and item.get("Type") == "bind"
+        for item in mounts
+    )
+    has_home = any(
+        item.get("Destination") == home
+        and item.get("Type") == "volume"
+        and item.get("Name") == home_volume
+        and isinstance(item.get("Source"), str)
+        and item["Source"].startswith("/")
+        for item in mounts
+    )
+    return has_project and has_home
+
+
+class Owner:
+    """Reuse the local workspace owner, pinning its container and native PID."""
+
+    def __init__(self, box, path, data, *, engine_env=_UNSET):
         self.box, self.path, self.data = box, path, data
         self.version = data.get("opencode_version")
         if not _supported_version(self.version):
             raise Unverified(
-                "Guided repair requires an ordinary, existing OpenCode 2.x workspace on local Podman."
+                "Guided repair requires an OpenCode 2.x workspace (canonical 2.x.y release)."
             )
         self.directory = box.container_project(data)
-        self.environment = box.maintenance_host_env()
+        if engine_env is _UNSET:
+            engine_env = None
+            if data.get("devices"):
+                safeguard = getattr(box, "runtime_safeguard", None)
+                if safeguard is not None:
+                    engine_env = safeguard.client_engine(box, path, data)
+        self.environment = (
+            engine_env.copy() if engine_env is not None else box.maintenance_host_env()
+        )
         info = self.inspect(data)
         self.container, self.started = info["Id"], info["State"]["StartedAt"]
         self.pinned = {**data, "container": self.container}
@@ -286,7 +331,7 @@ class Owner:
             or not isinstance(info.get("State"), dict)
             or not info["State"].get("StartedAt")
             or not box.history_recovery.verified_container_state(info, running=True)
-            or box._quiet_sync_mounts(self.data, info) is None
+            or not _verified_mounts(box, self.data, info)
         ):
             raise Unverified(
                 "The original workspace was not verified running with its registered mounts."
@@ -775,22 +820,37 @@ def guide(box, args):
             "Run 'oc-box sync --repair-interrupted' in an interactive host terminal."
         )
     path, data = box.find_workspace(args.project, args.workspace)
-    if (
-        not data
-        or not _supported_version(data.get("opencode_version"))
-        or data.get("ready") is not True
-        or data.get("restore_incomplete")
-        or data.get("devices")
-        or data.get("podman_args")
-        or box._stop_guard_binding(path, data) != ((), None)
-        or any(
-            name.startswith(("CONTAINER_", "CONTAINERS_", "PODMAN_", "STORAGE_"))
-            or name == "DOCKER_HOST"
-            for name in os.environ
+    if not data:
+        raise box.BoxError(
+            "No registered workspace was found for this selection. "
+            "Start or select an existing OpenCode 2.x workspace first."
         )
+    if data.get("restore_incomplete"):
+        raise box.BoxError(
+            "Guided repair is unavailable because this workspace has an incomplete restore. "
+            "Preserve it and restore the original backup to a fresh destination."
+        )
+    if data.get("ready") is not True:
+        raise box.BoxError(
+            "Guided repair requires a workspace that has completed setup. "
+            "Start the workspace normally first."
+        )
+    if not _supported_version(data.get("opencode_version")):
+        raise box.BoxError(
+            "Guided repair requires an OpenCode 2.x workspace (canonical 2.x.y release)."
+        )
+    if box._stop_guard_binding(path, data) != ((), None) or data.get("slot_volume"):
+        raise box.BoxError(
+            "Guided repair is unavailable while a runtime-safeguard or legacy-conversion guard is active on this workspace."
+        )
+    if any(
+        name.startswith(("CONTAINER_", "CONTAINERS_", "PODMAN_", "STORAGE_"))
+        or name == "DOCKER_HOST"
+        for name in os.environ
     ):
         raise box.BoxError(
-            "Guided repair requires an ordinary, existing OpenCode 2.x workspace on local Podman."
+            "Guided repair requires default local Podman settings without "
+            "CONTAINER_*, CONTAINERS_*, PODMAN_*, STORAGE_*, or DOCKER_HOST environment overrides."
         )
     try:
         _require_foreground()
@@ -798,7 +858,12 @@ def guide(box, args):
             raise Unverified(
                 "Open the same workspace normally before running guided repair."
             )
-        owner = Owner(box, path, data)
+        engine_env = None
+        if data.get("devices"):
+            safeguard = getattr(box, "runtime_safeguard", None)
+            if safeguard is not None:
+                engine_env = safeguard.client_engine(box, path, data)
+        owner = Owner(box, path, data, engine_env=engine_env)
         with (
             _close_on_suspend(),
             workspace_service._attach_control(
