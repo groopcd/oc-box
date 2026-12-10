@@ -2804,7 +2804,7 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
         environment,
     )
     if interactive and sys.stdin.isatty() and sys.stdout.isatty():
-        result.append("-t")
+        result.extend(["-t", "--detach-keys="])
     result.extend(["--workdir", container_project(data)])
     # Keep container HOME/XDG/config settings from changing the host Podman
     # process's storage/config discovery. Only these non-secret settings belong
