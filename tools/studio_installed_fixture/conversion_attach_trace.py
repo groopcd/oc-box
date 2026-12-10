@@ -258,6 +258,7 @@ class _Trace:
 
     def daemon(self, fence, pasta):
         self._resume(pasta.pid, _CONT)
+        avx2_switched = False
         while True:
             tid, status = self._next(self.deadline)
             protocol.require(tid == pasta.pid and os.WIFSTOPPED(status))
@@ -270,6 +271,20 @@ class _Trace:
                 self._resume(child, _DETACH)
                 self._resume(tid, _DETACH)
                 return daemon
+            if event == _EXEC and not avx2_switched:
+                # Debian /usr/bin/pasta re-execs /usr/bin/pasta.avx2 on AVX2 CPUs
+                # before daemonizing; admit that single root-owned ELF transition.
+                proc = pasta._live()
+                protocol.require(
+                    egress._PASTA_AVX2.resolve(strict=True) == egress._PASTA_AVX2
+                    and egress._executable_stamp((proc / "exe").stat())
+                    == egress._executable_stamp(
+                        egress._PASTA_AVX2.stat(follow_symlinks=False)
+                    )
+                )
+                avx2_switched = True
+                self._resume(tid, _CONT)
+                continue
             protocol.require(event == 0)
             self._resume(tid, _CONT, self._ordinary_signal(status))
 

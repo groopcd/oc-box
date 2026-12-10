@@ -1,6 +1,7 @@
 """Keep ordered child waits with their original root carrier during approval."""
 
 from contextlib import ExitStack, suppress
+import ctypes
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -304,6 +305,60 @@ class ScopedWorkerProcess:
     returncode: int | None = None
 
 
+_CLONE_NEWNS = 0x00020000
+_MS_RDONLY = 1
+_MS_REMOUNT = 32
+_MS_BIND = 4096
+_MS_REC = 16384
+_MS_PRIVATE = 1 << 18
+
+
+def _mount_guardian_resolver():
+    """Bind-mount exact guardian resolv.conf in a private mount namespace."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    protocol.require(libc.unshare(ctypes.c_int(_CLONE_NEWNS)) == 0)
+    protocol.require(
+        libc.mount(
+            None,
+            b"/",
+            None,
+            ctypes.c_ulong(_MS_REC | _MS_PRIVATE),
+            None,
+        )
+        == 0
+    )
+    holder = Path("/run/oc-box-studio-resolv")
+    holder.mkdir(mode=0o755, exist_ok=True)
+    os.chmod(holder, 0o755)
+    target = holder / f"resolv-{os.getpid()}.conf"
+    fd = os.open(
+        target,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o444,
+    )
+    try:
+        payload = f"nameserver {registry._PEER}\n".encode("ascii")
+        protocol.require(os.write(fd, payload) == len(payload))
+        os.fchmod(fd, 0o444)
+    finally:
+        os.close(fd)
+    src = os.fsencode(target)
+    protocol.require(
+        libc.mount(src, b"/etc/resolv.conf", None, ctypes.c_ulong(_MS_BIND), None) == 0
+    )
+    protocol.require(
+        libc.mount(
+            None,
+            b"/etc/resolv.conf",
+            None,
+            ctypes.c_ulong(_MS_BIND | _MS_REMOUNT | _MS_RDONLY),
+            None,
+        )
+        == 0
+    )
+    os.unlink(target)
+
+
 class _Worker:
     def __init__(self, bridge, response, loans, retire_loans):
         self.bridge, self.response, self.loans = bridge, response, loans
@@ -334,6 +389,7 @@ class _Worker:
         def place():
             protocol.require(os.getppid() == bridge.carrier)
             guest.join_network(net)
+            _mount_guardian_resolver()
             registry._require(os.path.samestat(os.fstat(cgroup), bridge.scope.lstat()))
             with os.fdopen(
                 os.open(

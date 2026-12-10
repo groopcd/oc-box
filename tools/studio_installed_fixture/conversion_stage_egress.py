@@ -115,6 +115,28 @@ _DEBIAN_PROGRAMS = (
 )
 
 
+_PASTA_AVX2 = Path("/usr/bin/pasta.avx2")
+
+
+def _pasta_exe_matches(proc, pasta_elf):
+    observed = _executable_stamp((proc / "exe").stat())
+    if observed == _executable_stamp(os.fstat(pasta_elf)):
+        return True
+    try:
+        if _PASTA_AVX2.resolve(strict=True) != _PASTA_AVX2:
+            return False
+        info = _PASTA_AVX2.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == 0
+        and bool(info.st_mode & 0o111)
+        and not (info.st_mode & 0o7022)
+        and observed == _executable_stamp(info)
+    )
+
+
 class StageEgressUnverified(ValueError):
     """Fixed refusal; do not retain argv, raw proc data or path details."""
 
@@ -388,8 +410,7 @@ class _Binding:
             _executable_stamp((attach / "exe").stat())
             == _executable_stamp(os.fstat(self.podman_elf))
             and _argv(attach) == attach_argv
-            and _executable_stamp((pasta / "exe").stat())
-            == _executable_stamp(os.fstat(self.pasta_elf))
+            and _pasta_exe_matches(pasta, self.pasta_elf)
             and _argv(pasta) == pasta_argv
         )
         argv = _argv(stage)

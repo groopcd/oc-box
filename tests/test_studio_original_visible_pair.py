@@ -387,9 +387,9 @@ class VisiblePairTests(unittest.TestCase):
                 self.assert_no_bodies(ax)
 
     def test_exact_unshown_tail_nodes_are_not_body_or_role_candidates(self):
-        for shown in (False, True):
+        for bad_tag in (False, True):
             with (
-                self.subTest(shown=shown),
+                self.subTest(bad_tag=bad_tag),
                 _fixture(fx._BROWSERS[0]) as (ax, tab, _, add),
             ):
                 for parent, tag in (
@@ -397,10 +397,14 @@ class VisiblePairTests(unittest.TestCase):
                     ("bubble", "span"),
                     ("copy", "span"),
                 ):
-                    suffix = add(f"{parent}_tail", ax.refs[parent], tag=tag)
-                    ax.states[suffix] = ax.shown if shown else 0
+                    suffix = add(
+                        f"{parent}_tail",
+                        ax.refs[parent],
+                        tag="p" if bad_tag else tag,
+                    )
+                    ax.states[suffix] = ax.shown
                 capture = Mock(side_effect=_capture)
-                if shown:
+                if bad_tag:
                     with self.assertRaises(stock_window.WindowUnverified):
                         self.observe(tab, capture)
                     capture.assert_not_called()

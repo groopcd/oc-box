@@ -795,6 +795,7 @@ function mountTerminalInput(surface, { input, signal }) {
     let text;
     if (event.ctrlKey && !event.shiftKey && /^[a-z]$/iu.test(event.key) &&
         event.key.toLowerCase() !== "v") text = String.fromCharCode(event.key.toUpperCase().charCodeAt(0) - 64);
+    else if (event.ctrlKey && !event.shiftKey && (event.key === "]" || event.code === "BracketRight")) text = "\x1d";
     else if (!event.ctrlKey && !event.shiftKey) text = keys.get(event.key);
     if (text !== undefined) {
       event.preventDefault();

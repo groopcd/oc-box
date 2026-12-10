@@ -94,7 +94,7 @@ def _frames(read, anchors, pid, labels, count):
     return frozenset(frames)
 
 
-def _chrome(read, anchors, frame, url, title):
+def _chrome(read, anchors, frame, url, title, *, popup=False):
     """Bounded chrome-only walk, allowing the other observed frame to be active."""
     app = anchors.app
     ax._require(read.role(frame) == "frame", _SCOPE)
@@ -129,17 +129,28 @@ def _chrome(read, anchors, frame, url, title):
             tabs.append((tab_list, node))
             continue
         todo.extend((ref, depth + 1, tab_list) for ref in read.children(node))
-    ax._require(
-        len(lists) == len(tabs) == 1 and tabs[0][0] == lists[0],
-        "stock-terminal-window-tab-unverified",
-    )
+    chromeless = popup and len(lists) == len(tabs) == 0
+    if not chromeless:
+        ax._require(
+            len(lists) == len(tabs) == 1 and tabs[0][0] == lists[0],
+            "stock-terminal-window-tab-unverified",
+        )
     ax._require(len(documents) == 1, _SCOPE)
     window = ax._WindowAnchors(
-        anchors.bus_id, app, frame, lists[0], tabs[0][1], documents[0]
+        anchors.bus_id,
+        app,
+        frame,
+        frame if chromeless else lists[0],
+        documents[0] if chromeless else tabs[0][1],
+        documents[0],
     )
     ax._require(
-        _selected_document(read, window, url)
-        and ax._tab_matches(read.name(window.tab), title)
+        (
+            _shown(read, window.document) and read.document_url(window.document) == url
+            if chromeless
+            else _selected_document(read, window, url)
+            and ax._tab_matches(read.name(window.tab), title)
+        )
         and read.name(window.document) == title,
         _SCOPE,
     )
@@ -329,7 +340,7 @@ class _TerminalWindow:
             extra = None
             if popped:
                 (frame,) = frames - {anchors.frame}
-                child = _chrome(read, anchors, frame, ax._BLANK_URL, _TITLE)
+                child = _chrome(read, anchors, frame, ax._BLANK_URL, _TITLE, popup=True)
                 ax._require(
                     not {child.tab_list, child.tab, child.document, frame}
                     & {anchors.tab_list, anchors.tab, anchors.document, anchors.frame},

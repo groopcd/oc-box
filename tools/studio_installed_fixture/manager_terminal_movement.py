@@ -918,7 +918,7 @@ def observe_passive_browser_close(
         raise ax.WindowUnverified(_CATEGORY)
     witness.observe_redock(passive=True)
     result = RedockObservation(
-        True, controller.pty_id, controller.shell_pid, controller.daemon_pid
+        True, controller.pty_id, controller.shell_pid, controller.native_pid
     )
     _record_verified(result, (controller, "redock-passive"))
     return result

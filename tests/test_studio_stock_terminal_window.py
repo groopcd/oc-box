@@ -306,7 +306,7 @@ class TerminalWindowTests(unittest.TestCase):
     def test_unqualified_popup_and_original_are_refused(self):
         cases = {
             "third frame": lambda t, _: t.children[_APP].append(_ref("third")),
-            "no exposed popup tab strip": lambda t, _: t.children[_POP].remove(_TABS),
+            "hidden popup document": lambda t, _: t.states.update({_DOCUMENT: 0}),
             "extra popup tab": lambda t, _: t.children[_TABS].append(_ref("tab")),
             "hidden manager": lambda t, _: t.states.update({_FRAME: 0}),
             "unrelated document": lambda _, r: r.update(

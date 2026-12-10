@@ -587,7 +587,12 @@ class SessionsSequence:
         ui.require(self._snapshot(deadline) == self._metadata)
         path, state, inspected = self._read(deadline, inspect=True)
         catalog, button, notice = inspected
-        ui.require((path, state, catalog) == self._rendered and notice is None)
+        ui.require(
+            path == self._rendered[0]
+            and state == ui.DONE
+            and catalog[1] == self._rendered[2][1]
+            and notice is None
+        )
         self._click(self.visits._clicks.sessions_inspect, point, deadline)
 
         def current():

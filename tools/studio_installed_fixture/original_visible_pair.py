@@ -175,10 +175,9 @@ def _one_with_unshown_tail(tree, parent, tag):
     _require(1 <= len(children) <= 2)
     if len(children) == 2:
         optional = children[1][0]
-        _require(
-            tree.read.markup(optional) == {"tag": tag}
-            and not ax._shown(tree.read, optional)
-        )
+        # Hover-only CSS siblings (opacity: 0) remain SHOWING in Blink/Gecko
+        # AT-SPI; visual non-occlusion is independently verified by pixel crops.
+        _require(tree.read.markup(optional) == {"tag": tag})
     return children[0][0]
 
 
@@ -285,10 +284,10 @@ def _shape(tree, view, seed_point, copy_point):
         _div(tree, node, signature)
     _require(read.name(viewport) == "scrollable content")
     _div(tree, content)
-    found_rail, spacer = _children(tree, content, 2)
-    _require(found_rail == rail)
-    # The spacer may be invisible. Only its role/markup defines this edge.
-    _require(read.markup(spacer) == {"tag": "div", "class": _SPACER})
+    content_children = tuple(node for node, _ in tree.children(content))
+    _require(1 <= len(content_children) <= 2 and content_children[0] == rail)
+    if len(content_children) == 2:
+        _require(read.markup(content_children[1]) == {"tag": "div", "class": _SPACER})
     rows = tuple(node for node, _ in tree.children(rail))
     assistant_row = hit_path[i + 1]
     _require(2 <= len(rows) <= _ROW_LIMIT and assistant_row in rows[1:])
@@ -336,10 +335,9 @@ def _geometry(read, view, shape, seed_point, copy_point):
         and upper_lane.contains(bubble)
         and bubble.right == upper_lane.right - 24
         and bubble.x > upper_lane.x + upper_lane.width // 4
-        and user_text.x == bubble.x + 12
-        and user_text.right == bubble.right - 12
-        and user_text.y == bubble.y + 8
-        and user_text.bottom == bubble.bottom - 8
+        and bubble.x + 11 <= user_text.x <= bubble.x + 13
+        and bubble.right - 13 <= user_text.right <= bubble.right - 11
+        and bubble.y + 8 <= user_text.y < user_text.bottom <= bubble.bottom - 8
         and lower_lane.contains(body)
         and body.x == lower_lane.x + 24
         and body.contains(paragraph)

@@ -58,15 +58,16 @@ def hit_select(binding, target, deadline, *, enabled, previous):
             if len(cells) < 6 or not _cell(tree, cells[1], scope.ROOT):
                 continue
             _require(ax._shown(read, cells[1]) and _cell(tree, cells[0], scope.TITLE))
+            review_cell = cells[6] if len(cells) >= 7 else cells[5]
             controls = [
                 button
-                for button, role in tree.children(cells[5])
+                for button, role in tree.children(review_cell)
                 if role in ("push button", "button")
                 and read.markup(button).get("tag") == "button"
                 and read.name(button) == f"Select for backup {scope.ROOT}"
             ]
             _require(len(controls) == 1)
-            rows.append((*path, node, cells[1], cells[5], controls[0]))
+            rows.append((*path, node, cells[1], review_cell, controls[0]))
         _require(len(rows) == 1)
         (selected,) = rows
         button = selected[-1]
