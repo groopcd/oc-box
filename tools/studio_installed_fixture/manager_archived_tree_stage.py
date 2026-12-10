@@ -214,7 +214,6 @@ class _ArchivedInspection:
                     route,
                     {"archived": True},
                     deadline=min(deadline, monotonic() + 8),
-                    max_body=8192,
                 )
             after = inventory()
             _require(
