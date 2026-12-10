@@ -242,7 +242,9 @@ class HeldResidentOwner:
             and identity is self.identity
             and state._engine is not None
         )
-        self.run.check_live_borrow(identity, deadline=deadline)
+        self.run.check_live_borrow(
+            identity, deadline=min(deadline, monotonic() + fence._MAX_SECONDS)
+        )
         state._local(foreground=False)
         self.custody._observe_borrow(self.ready, deadline)
         state._engine()
@@ -253,7 +255,9 @@ class HeldResidentOwner:
                 state._prepared_mounts(deadline, initial=False, foreground=False)
                 == held._mounts
             )
-            self.run.check_live_borrow(identity, deadline=deadline)
+            self.run.check_live_borrow(
+                identity, deadline=min(deadline, monotonic() + fence._MAX_SECONDS)
+            )
             self.custody._observe_borrow(self.ready, deadline)
         return identity
 
