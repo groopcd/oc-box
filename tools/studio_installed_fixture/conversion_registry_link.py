@@ -470,7 +470,7 @@ def _leaf(deadline, *, approval=False):
             and row[0][row[0].index(b"-") + 1] == b"cgroup2"
             and registry._private_root_owned(os.fstat(root))
         )
-        os.mkdir(name, mode=0o700, dir_fd=root)
+        os.mkdir(name, mode=0o755 if approval else 0o700, dir_fd=root)
         fd = None
         retired = False
 
@@ -500,7 +500,7 @@ def _leaf(deadline, *, approval=False):
             protocol.require(
                 registry._private_root_owned(os.fstat(fd))
                 and os.fstat(fd).st_gid == 0
-                and not os.fstat(fd).st_mode & 0o077
+                and not os.fstat(fd).st_mode & (0o022 if approval else 0o077)
                 and registry._leaf_read(fd, "cgroup.type") == b"domain\n"
                 and not registry._leaf_read(fd, "cgroup.procs")
                 and not registry._leaf_read(fd, "cgroup.threads")
