@@ -1,6 +1,11 @@
 import type { Context } from "@opencode/plugin/tui/context"
 import { createSignal, ErrorBoundary, onCleanup, Show } from "solid-js"
-import { formatSidebarStatus, progressBar, readStatus } from "./history_sync_status.mjs"
+import {
+  collapsedSummary,
+  formatSidebarStatus,
+  progressBar,
+  readStatus,
+} from "./history_sync_status.mjs"
 
 const POLL_INTERVAL_MS = 2000
 
@@ -40,6 +45,7 @@ function HistorySyncSection(props: {
       return null
     }
   }
+  const [open, setOpen] = createSignal(true)
   const [view, setView] = createSignal<SidebarView>(load(), { equals: sameView })
   const timer = setInterval(() => {
     setView(load())
@@ -57,20 +63,37 @@ function HistorySyncSection(props: {
             ? progressBar(pct)
             : ""
         }
+        const summary = () => collapsedSummary(item())
         return (
           <box>
-            <text fg={props.context.theme?.text?.base}>
-              <b>History sync</b>
-            </text>
-            <text fg={toneColor(props.context.theme, item().tone)} wrapMode="word">
-              {item().icon} {item().label}{item().detail ? ` · ${item().detail}` : ""}
-            </text>
-            <Show when={bar()}>
-              {(text) => (
-                <text fg={toneColor(props.context.theme, item().tone)}>
-                  {text()} {item().percent}%
-                </text>
-              )}
+            <box
+              flexDirection="row"
+              gap={1}
+              onMouseDown={() => setOpen((value) => !value)}
+            >
+              <text fg={props.context.theme?.text?.base}>
+                {open() ? "▼" : "▶"}
+              </text>
+              <text fg={props.context.theme?.text?.base}>
+                <b>History sync</b>
+                <Show when={!open() && summary()}>
+                  <span style={{ fg: props.context.theme?.text?.muted ?? props.context.theme?.text?.base }}>
+                    {" "}({summary()})
+                  </span>
+                </Show>
+              </text>
+            </box>
+            <Show when={open()}>
+              <text fg={toneColor(props.context.theme, item().tone)} wrapMode="word">
+                {item().icon} {item().label}{item().detail ? ` · ${item().detail}` : ""}
+              </text>
+              <Show when={bar()}>
+                {(text) => (
+                  <text fg={toneColor(props.context.theme, item().tone)}>
+                    {text()} {item().percent}%
+                  </text>
+                )}
+              </Show>
             </Show>
           </box>
         )

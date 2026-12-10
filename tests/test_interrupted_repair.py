@@ -95,6 +95,7 @@ def _mock_server(
     delete_status=204,
     post_delete_get_status=404,
     message_pages=1,
+    message_pad_bytes=0,
 ):
     requests = []
     deleted = set()
@@ -168,6 +169,15 @@ def _mock_server(
                             },
                         )
                         return
+                if message_pad_bytes > 0:
+                    padded = {
+                        "id": "msg_pad_0",
+                        "type": "user",
+                        "time": {"created": 1},
+                        "content": [{"type": "text", "text": "x" * message_pad_bytes}],
+                    }
+                    self._send_json(200, {"data": [padded, message], "cursor": {}})
+                    return
                 self._send_json(200, {"data": [message], "cursor": {}})
             elif self.path.endswith("/export"):
                 self._send_json(
@@ -1218,6 +1228,34 @@ class GuidedRepairTest(unittest.TestCase):
                 url,
                 state,
             ),
+        ):
+            result = _run_probe(
+                directory,
+                {
+                    "endpoint": {"url": url, "password": "synthetic"},
+                    "directory": directory,
+                    "version": "2.5.1",
+                    "target": target,
+                    "expect": "tail",
+                    "action": "discard",
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(result.stdout),
+                {"pid": 42, "active": [], "check": "discarded"},
+            )
+            self.assertEqual(state["deleted"], {row["session"]})
+
+        # Long subagent transcripts whose 100-message page exceeds 2 MiB still verify & discard cleanly.
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            _mock_server(
+                directory,
+                row,
+                version="2.5.1",
+                message_pad_bytes=3 * 1024 * 1024,
+            ) as (url, state),
         ):
             result = _run_probe(
                 directory,

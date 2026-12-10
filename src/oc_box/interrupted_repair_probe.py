@@ -47,7 +47,11 @@ def interrupted_repair_probe(settings):
             method,
             route,
             deadline=deadline,
-            max_body=16 * 1024 * 1024 if route.endswith("/export") else 2 * 1024 * 1024,
+            max_body=(
+                32 * 1024 * 1024
+                if (route.endswith("/export") or "/message?" in route)
+                else 2 * 1024 * 1024
+            ),
         )
 
     def status_request(method, route, *, allowed):

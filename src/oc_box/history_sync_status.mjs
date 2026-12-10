@@ -241,3 +241,11 @@ export function progressBar(percent, width = 10) {
   else filled = Math.min(width - 1, Math.round((percent * width) / 100))
   return "█".repeat(filled) + "░".repeat(width - filled)
 }
+
+export function collapsedSummary(view) {
+  if (!object(view) || typeof view.label !== "string" || !view.label) return ""
+  if (Number.isInteger(view.percent) && view.percent >= 0 && view.percent <= 100) {
+    return `${view.percent}%`
+  }
+  return view.label
+}

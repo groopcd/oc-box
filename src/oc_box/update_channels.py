@@ -101,13 +101,22 @@ def available_releases():
         }
 
 
-def _release_inventory():
-    """Return the highest published release per channel, not API date ordering."""
+def select_release_pages(pages):
+    """Select the highest published release per channel from paginated API pages."""
+    if isinstance(pages, (list, tuple)) and len(pages) > 10:
+        raise ChannelError("GitHub release inventory exceeded its pagination limit.")
     selected = {"stable": None, "devel": None}
-    for page in range(1, 11):
-        records = fetch_json(GITHUB_RELEASES + f"?per_page=100&page={page}")
+    seen_pages = 0
+    last_len = 0
+    for records in pages:
+        seen_pages += 1
+        if seen_pages > 10:
+            raise ChannelError(
+                "GitHub release inventory exceeded its pagination limit."
+            )
         if not isinstance(records, list) or len(records) > 100:
             raise ChannelError("Unexpected GitHub release response.")
+        last_len = len(records)
         for record in records:
             if not isinstance(record, dict):
                 raise ChannelError("Unexpected GitHub release response.")
@@ -129,9 +138,21 @@ def _release_inventory():
             previous = selected[channel]
             if previous is None or ordering > parse_version(previous["version"]):
                 selected[channel] = {"version": version, "tag": tag, "channel": channel}
-        if len(records) < 100:
+        if last_len < 100:
             return selected
-    raise ChannelError("GitHub release inventory exceeded its pagination limit.")
+    if seen_pages == 0:
+        raise ChannelError("Unexpected GitHub release response.")
+    if seen_pages == 10 and last_len == 100:
+        raise ChannelError("GitHub release inventory exceeded its pagination limit.")
+    return selected
+
+
+def _release_inventory():
+    """Return the highest published release per channel, not API date ordering."""
+    return select_release_pages(
+        fetch_json(GITHUB_RELEASES + f"?per_page=100&page={page}")
+        for page in range(1, 11)
+    )
 
 
 def config_path():
