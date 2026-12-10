@@ -295,10 +295,15 @@ def observe_earlier(handoff, wire, browser, *, grant_fd, container_id, workspace
         publish_ready(deadline)
         return True
 
-    with socket.socket(fileno=grant_fd) as grant_sock:
-        channel = merge_grant.EarlierGrantChannel(
-            grant_sock, scope, parent=handoff.parent, deadline=deadline
-        )
+    _require(
+        os.getppid() == handoff.parent
+        and type(grant_fd) is int
+        and grant_fd >= 3
+        and not os.get_inheritable(grant_fd)
+    )
+    os.set_inheritable(grant_fd, True)
+    channel = merge_grant.EarlierGrantChannel(grant_fd, scope, deadline=deadline)
+    try:
         with installed._observe_installed_workspace(
             handoff.args.oc_box, path, root, deadline=deadline, service=capture
         ) as observation:
@@ -313,4 +318,6 @@ def observe_earlier(handoff, wire, browser, *, grant_fd, container_id, workspace
                     channel.publish(earlier, observation)
                     wire.shutdown(socket.SHUT_WR)
                 raise
+    finally:
+        channel._sock.close()
     raise ArchiveForegroundUnverified()
