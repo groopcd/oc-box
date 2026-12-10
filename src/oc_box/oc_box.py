@@ -5505,8 +5505,6 @@ def _workspace_mounts_verified(data, info):
         if not isinstance(dest, str) or not dest.startswith("/"):
             return False
         norm_dest = os.path.normpath(dest)
-        if norm_dest.startswith(home_prefix):
-            return False
         if norm_dest == norm_project:
             if item.get("Source") != host_project or item.get("Type") != "bind":
                 return False
@@ -5521,6 +5519,8 @@ def _workspace_mounts_verified(data, info):
             ):
                 return False
             home_matches += 1
+        elif norm_dest.startswith(home_prefix):
+            return False
     return project_matches == 1 and home_matches == 1
 
 
