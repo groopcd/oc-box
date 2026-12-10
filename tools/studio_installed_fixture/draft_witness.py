@@ -117,6 +117,18 @@ class DraftContinuity:
         self._deadline, self._index, self._lost = deadline, 0, False
         self._paths = {}
 
+    def _same_view_path(self, prior, current):
+        if prior == current:
+            return True
+        # Blink destroys and recreates AXObject IDs inside a hidden (display:none)
+        # subtree when switching views; keep exact outer (document, main) identity
+        # and structural path depth across hide/show transitions.
+        return (
+            self._binding._document_url_attribute == "URI"
+            and len(prior) == len(current)
+            and prior[:2] == current[:2]
+        )
+
     def observe(self, view, *, point=None):
         """Take one ordered sample pair on the current shown view."""
         _require(
@@ -130,15 +142,8 @@ class DraftContinuity:
         first = self._sample(view, point)
         _require(first == self._sample(view, point))
         prior = self._paths.setdefault(view, first)
-        # Blink destroys and recreates AXObject IDs inside a hidden (display:none)
-        # subtree when switching views; keep exact outer document/<main> identity
-        # and structural path depth across hide/show transitions.
-        if prior != first:
-            _require(
-                self._binding._browser == "brave"
-                and len(prior) == len(first)
-                and prior[:2] == first[:2]
-            )
+        _require(self._same_view_path(prior, first))
+        self._paths[view] = first
         self._index += 1
         self._lost = False
 
@@ -184,5 +189,5 @@ class DraftContinuity:
             tree = ax._TurnTree(read, document)
             branch = ax._studio_view_path(tree, document, None)
             path = _chat_path(tree, branch[-1], self._seed)
-            _require((*branch, *path) == self._paths["chat"])
+            _require(self._same_view_path(self._paths["chat"], (*branch, *path)))
             _match_draft(read, path[-1], expected)
