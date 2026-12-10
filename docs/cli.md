@@ -18,7 +18,7 @@ oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box list
 oc-box distros
@@ -26,7 +26,7 @@ oc-box doctor [--json | --table] [--feature FEATURE]...
 oc-box runtime-check VERSION
 oc-box completion bash
 oc-box addon [NAME [on|off]] [--project PATH | --workspace ID]
-oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
+oc-box web [--project PATH | --workspace ID] [--session ID] [--port N] [--no-open] [--no-vault] [--live-history-sync | --no-live-history-sync] [--live-history-sync-sidebar | --no-live-history-sync-sidebar] [--attachments] [--workspace-layout] [LIFECYCLE-LOG-OPTIONS] [--capture-preparation]
 oc-box --status [--project PATH | --workspace ID] [--json | --table]
 oc-box status [--project PATH | --workspace ID] [--json | --table]
 oc-box logs [--log-dir PATH] [--project PATH | --workspace ID] [--level LEVEL | --verbose[=LEVEL]] [--limit N] [--tail [--details]] [-f | --follow] [--json | --table]
@@ -543,6 +543,8 @@ oc-box preferences --project ~/devel/demo --host-clipboard-symlinks off
 oc-box preferences --project ~/devel/demo --host-clipboard off
 oc-box preferences --project ~/devel/demo --host-file-open on
 oc-box preferences --project ~/devel/demo --image-preview on
+oc-box preferences --project ~/devel/demo --live-history-sync off
+oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
 oc-box preferences --project ~/devel/demo --startup-logo graphics
 oc-box preferences --project ~/devel/demo --json
 oc-box preferences --project ~/devel/demo --table
@@ -558,6 +560,8 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--host-clipboard-symlinks` | `on`: follow ordinary links for clipboard file imports |
 | `--host-file-open` | Follow the verified installation policy for Ctrl-click host opening |
 | `--image-preview` | `off`: no launcher image-preview override; keep native settings |
+| `--live-history-sync` | `on`: run paced background history sync during owning V2 launches |
+| `--live-history-sync-sidebar` | `on`: show live history sync status in the right sidebar when live sync is enabled |
 | `--startup-logo ascii\|graphics` | `graphics`: cube PNG where supported; otherwise `[/]` |
 
 The symlink preference can be saved independently, even while clipboard
@@ -570,10 +574,17 @@ the current launch flag first, then the saved workspace choice, then the
 installation policy. The preference reports the requested policy, not whether
 the current TUI supports it. An image-preview preference applies only on the next
 owning native V2 start/reset; additional clients inherit their running owner's
-setting, not a preference changed after that owner started.
+setting, not a preference changed after that owner started. A live history sync
+preference applies on the next owning native V2 `start`, `reset`, or `web`
+launch; setting it to `off` disables paced background syncing while the session
+is open, without disabling authoritative Quit history synchronization. The
+`--live-history-sync-sidebar` preference can be saved independently, even while
+live history sync is off; it stays saved if live history sync is toggled off and
+back on, and activates only when live history sync is enabled on an owning
+native V2 TUI launch.
 JSON output includes the effective `host_clipboard` and
-`host_clipboard_symlinks` booleans. It includes `host_file_open` and
-`image_preview` and `startup_logo` only when explicitly saved; absence means use their default
+`host_clipboard_symlinks` booleans. It includes `host_file_open`,
+`image_preview`, `live_history_sync`, `live_history_sync_sidebar` and `startup_logo` only when explicitly saved; absence means use their default
 rules. `source` still describes the preference file, not each field. Use
 `--table` to see the choices and which are saved, default, or inherited.
 These are requests for future clients, not a live availability check. The
@@ -1911,7 +1922,7 @@ effect and does not resolve a workspace.
 | Action | Options and effect |
 |---|---|
 | **Save only** | `--auto-pids-max`, `--auto-cpus-max`, `--auto-memory-max`, and `--auto-swap-max` set host-only automatic ceilings. Standalone host drop and clipboard switches set future-client preferences. These operations do not start a client or change the container. |
-| **Open a client using the existing container** | `--new`, `--resume`, `--model`, `--no-vault`, and host file-open and image-preview switches use the corresponding `start` semantics. Start-only changes may require the existing owner and its clients to exit. A client-scoped switch is never applied to a running client. |
+| **Open a client using the existing container** | `--new`, `--resume`, `--model`, `--no-vault`, live history sync switches, and host file-open and image-preview switches use the corresponding `start` semantics. Start-only changes may require the existing owner and its clients to exit. A client-scoped switch is never applied to a running client. |
 | **Apply fixed limits in place** | `--cpus`, `--memory`, `--swap`, and `--pids-limit` apply supported settings to the verified **stopped** container and save them for future recreation. No automatic start, rebuild, or vault unlock. If the engine cannot prove the stopped settings, the command refuses. After an interrupted update, the same options verify the exact stopped container and complete a pending registry write only if all limits match the intended result. They do not dispatch the update again. |
 | **Recreate and launch** | Plain `reset` (including selector-only reset) keeps its rebuild behavior. Changed distro, device, and additional Podman create options require `--recreate`. Use that flag when you deliberately want to rebuild while changing other settings. |
 
@@ -3994,6 +4005,90 @@ already persisted config/auth or hide secrets from existing container processes.
 oc-box start --project ~/devel/demo --no-vault
 oc-box reset --project ~/devel/demo --no-vault
 oc-box web --project ~/devel/demo --no-vault --no-open
+```
+
+### --live-history-sync
+
+V2-only, for an **owning** `start` (the default command), `reset`, or `web`
+launch, or with `on|off` under `preferences`. Enables paced background history
+synchronization during the active session and saves `live_history_sync: true` in
+the workspace's host-only `ui-preferences.json` for future owning V2 launches.
+Background syncing is **on by default** when no choice is saved.
+
+Mutually exclusive with `--no-live-history-sync`. Attached TUI and web clients
+reject both flags; a running owner is never live-toggled. V1 workspaces ignore
+any saved preference and refuse explicit `--live-history-sync` or
+`--no-live-history-sync` flags. Non-owning and informational commands (`stop`,
+`sync`, `terminal`, `tui`, `status`, `list`, etc.) reject both flags. Like other
+host-only `ui-preferences.json` settings, this preference never modifies
+`workspace.json` and is not transported as archive authority on backup/restore.
+
+```sh
+oc-box preferences --project ~/devel/demo --live-history-sync on
+oc-box start --project ~/devel/demo --live-history-sync
+oc-box web --project ~/devel/demo --live-history-sync --no-open
+```
+
+### --no-live-history-sync
+
+V2-only, for an **owning** `start` (the default command), `reset`, or `web`
+launch. Disables the paced background history sync thread while the session is
+active and saves `live_history_sync: false` in the workspace's host-only
+`ui-preferences.json` for future owning V2 launches. Mutually exclusive with
+`--live-history-sync`.
+
+This disables **only** background on-the-fly syncing during the active session.
+Authoritative Quit history synchronization (waiting for activity to settle and
+running the fast serial Quit export/archive pass on exit) remains enabled either
+way. To save the choice without launching a workspace, use
+`oc-box preferences --live-history-sync off`.
+
+```sh
+oc-box preferences --project ~/devel/demo --live-history-sync off
+oc-box start --project ~/devel/demo --no-live-history-sync
+oc-box reset --project ~/devel/demo --no-live-history-sync
+oc-box web --project ~/devel/demo --no-live-history-sync --no-open
+```
+
+### --live-history-sync-sidebar
+
+V2-only, for an **owning** `start` (the default command), `reset`, or `web`
+launch, or with `on|off` under `preferences`. Enables the right-sidebar live
+history sync status indicator on owning native V2 TUI launches when live history
+sync is enabled, and saves `live_history_sync_sidebar: true` in host-only
+`ui-preferences.json` for future owning V2 launches. Enabled **by default** when
+live history sync is enabled.
+
+Mutually exclusive with `--no-live-history-sync-sidebar`. On `start`, `reset`,
+and `web`, requires effective live history sync to be enabled (via
+`--live-history-sync` or a saved/default enabled preference); combining with
+`--no-live-history-sync` or a saved disabled `live_history_sync` preference is
+refused without modifying preferences. In `oc-box preferences`,
+`--live-history-sync-sidebar on|off` can be saved independently even while live
+history sync is off, and the saved choice is preserved if live history sync is
+later disabled and re-enabled. Attached TUI and web clients, V1 workspaces, and
+non-owning or informational commands reject both startup flags.
+
+```sh
+oc-box preferences --project ~/devel/demo --live-history-sync-sidebar on
+oc-box start --project ~/devel/demo --live-history-sync-sidebar
+```
+
+### --no-live-history-sync-sidebar
+
+V2-only, for an **owning** `start` (the default command), `reset`, or `web`
+launch. Keeps paced background history sync running while hiding the
+right-sidebar live history sync status indicator, and saves
+`live_history_sync_sidebar: false` in host-only `ui-preferences.json` for future
+owning V2 launches. Mutually exclusive with `--live-history-sync-sidebar`, and
+requires effective live history sync to be enabled on startup launches. To save
+the preference without launching a workspace (even while live history sync is
+off), use `oc-box preferences --live-history-sync-sidebar off`.
+
+```sh
+oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
+oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
+oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
 ```
 
 ### --env-secret NAME

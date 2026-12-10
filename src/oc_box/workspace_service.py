@@ -792,6 +792,7 @@ def client_command(
     file_preview=False,
     activity_timeline=False,
     inline_timestamps=False,
+    live_history_sync_sidebar=False,
     engine_env=None,
 ):
     """No host pass_env, auth refresh, profiles, or vault unlock on attach.
@@ -904,6 +905,8 @@ def client_command(
                 "oc-box: Inline timestamps requested (matched transcript rows only).",
                 flush=True,
             )
+        if live_history_sync_sidebar:
+            names["OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR"] = "1"
         if file_preview:
             if __package__:
                 from . import file_preview as preview, file_preview_host
@@ -2720,6 +2723,38 @@ def web_parser():
         "--no-vault",
         action="store_true",
         help="owning V2 launch only: skip vault use once; refused when attaching",
+    )
+    live_history_sync_choice = result.add_mutually_exclusive_group()
+    live_history_sync_choice.add_argument(
+        "--live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=True,
+        default=None,
+        help="owning V2 launch only: save and enable paced background history sync during the session (default: on); refused when attaching",
+    )
+    live_history_sync_choice.add_argument(
+        "--no-live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=False,
+        help="owning V2 launch only: save and disable paced background history sync during the session; refused when attaching",
+    )
+    live_history_sync_sidebar_choice = result.add_mutually_exclusive_group()
+    live_history_sync_sidebar_choice.add_argument(
+        "--live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=True,
+        default=None,
+        help="owning V2 launch only: save and show live history sync status in the right sidebar when live sync is enabled (default: on); refused when attaching",
+    )
+    live_history_sync_sidebar_choice.add_argument(
+        "--no-live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=False,
+        help="owning V2 launch only: save and hide live history sync status in the right sidebar (requires live history sync); refused when attaching",
     )
     add_launch_arguments(result)
     return result

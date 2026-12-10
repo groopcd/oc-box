@@ -642,6 +642,131 @@ def effective_image_preview(args):
     return getattr(args, "_image_preview_enabled", False) is True
 
 
+def effective_live_history_sync(args):
+    """Return whether an owning V2 launch should run paced background history sync."""
+    resolved = getattr(args, "_live_history_sync_enabled", None)
+    if resolved is not None:
+        return resolved is True
+    requested = getattr(args, "live_history_sync", None)
+    if requested is not None:
+        return requested is True
+    return True
+
+
+def effective_live_history_sync_sidebar(args):
+    """Return whether an owning V2 TUI should show live history sync status in the sidebar."""
+    if not effective_live_history_sync(args):
+        return False
+    resolved = getattr(args, "_live_history_sync_sidebar_enabled", None)
+    if resolved is not None:
+        return resolved is True
+    requested = getattr(args, "live_history_sync_sidebar", None)
+    if requested is not None:
+        return requested is True
+    return True
+
+
+def _persist_live_history_sync(
+    path, data, *, live_history_sync=None, live_history_sync_sidebar=None
+):
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    try:
+        workspace_preferences.set_preferences(
+            path,
+            data["id"],
+            live_history_sync=live_history_sync,
+            live_history_sync_sidebar=live_history_sync_sidebar,
+        )
+    except workspace_preferences.PreferenceError as error:
+        raise BoxError(str(error)) from None
+    if live_history_sync is not None:
+        startup_output.line(
+            "oc-box: Saved workspace live history sync: "
+            + ("enabled." if live_history_sync else "disabled.")
+            + " Final Quit sync remains enabled.",
+            flush=True,
+        )
+    if live_history_sync_sidebar is not None:
+        startup_output.line(
+            "oc-box: Saved workspace live history sync sidebar: "
+            + ("enabled." if live_history_sync_sidebar else "disabled."),
+            flush=True,
+        )
+
+
+def configure_live_history_sync(path, data, args, version, *, saved=None, persist=True):
+    """Resolve host-only live background history sync and sidebar policy for an owning V2 launch."""
+    if getattr(args, "_live_history_sync_resolved", False):
+        return
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    requested = getattr(args, "live_history_sync", None)
+    sidebar = getattr(args, "live_history_sync_sidebar", None)
+    if requested is not None and type(requested) is not bool:
+        raise BoxError("Invalid live history sync preference.")
+    if sidebar is not None and type(sidebar) is not bool:
+        raise BoxError("Invalid live history sync sidebar preference.")
+    if requested is not None or sidebar is not None:
+        if version is None:
+            version = (
+                getattr(args, "_opencode_release", None) or detect_opencode_release()
+            )
+            args._opencode_release = version
+        if opencode_compat.major(version) != 2:
+            if requested is not None:
+                raise BoxError(
+                    "--live-history-sync/--no-live-history-sync require native OpenCode 2.x."
+                )
+            raise BoxError(
+                "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
+            )
+    elif version is not None and opencode_compat.major(version) != 2:
+        args._live_history_sync_enabled = False
+        args._live_history_sync_sidebar_enabled = False
+        args._live_history_sync_resolved = True
+        return
+    try:
+        if saved is None:
+            saved = workspace_ui_preferences(path, data)
+        wanted = (
+            saved.get(
+                "live_history_sync",
+                workspace_preferences.DEFAULT_LIVE_HISTORY_SYNC,
+            )
+            if requested is None
+            else requested
+        )
+        if sidebar is not None and not wanted:
+            raise BoxError(
+                "Live history sync sidebar options require --live-history-sync or a saved enabled preference."
+            )
+        wanted_sidebar = (
+            saved.get(
+                "live_history_sync_sidebar",
+                workspace_preferences.DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR,
+            )
+            if sidebar is None
+            else sidebar
+        )
+        if persist and (requested is not None or sidebar is not None):
+            _persist_live_history_sync(
+                path,
+                data,
+                live_history_sync=requested,
+                live_history_sync_sidebar=sidebar,
+            )
+    except workspace_preferences.PreferenceError as error:
+        raise BoxError(str(error)) from None
+    args._live_history_sync_enabled = wanted
+    args._live_history_sync_sidebar_enabled = wanted_sidebar
+    args._live_history_sync_resolved = True
+
+
 def validate_host_file_open(args, version=None, data=None):
     if getattr(args, "host_file_open", None) is not True:
         return
@@ -5919,6 +6044,7 @@ def launch_client(path, data, args, version, exported, owner=None):
         owner is not None
         and type(owner) is workspace_service.Owner
         and args.command in ("start", "reset", "web")
+        and effective_live_history_sync(args)
         and owner.ready is True
         and workspace_service.live_worker_eligible(owner.connection)
         and owner._named_stop_token is None
@@ -5982,6 +6108,9 @@ def launch_client(path, data, args, version, exported, owner=None):
                     if file_preview.supports(version)
                     else "native-version-unsupported"
                 )
+            live_history_sidebar = (
+                live_sync is not None and effective_live_history_sync_sidebar(args)
+            )
             code = run_native_tui(
                 data,
                 workspace_service.client_command(
@@ -5994,6 +6123,11 @@ def launch_client(path, data, args, version, exported, owner=None):
                     file_preview=file_open,
                     **({"activity_timeline": True} if activity_timeline else {}),
                     **({"inline_timestamps": True} if inline_timestamps else {}),
+                    **(
+                        {"live_history_sync_sidebar": True}
+                        if live_history_sidebar
+                        else {}
+                    ),
                 )
                 if owner
                 else exec_command(data, command, interactive=True),
@@ -6578,6 +6712,38 @@ def parser():
         action="store_true",
         help="V2 owning start/reset/web only: skip vault use for this launch without changing saved policy",
     )
+    live_history_sync_choice = result.add_mutually_exclusive_group()
+    live_history_sync_choice.add_argument(
+        "--live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=True,
+        default=None,
+        help="V2 owning start/reset/web only: save and enable paced background history sync during the session (default: on); Quit sync stays enabled",
+    )
+    live_history_sync_choice.add_argument(
+        "--no-live-history-sync",
+        dest="live_history_sync",
+        action="store_const",
+        const=False,
+        help="V2 owning start/reset/web only: save and disable paced background history sync during the session; Quit sync stays enabled",
+    )
+    live_history_sync_sidebar_choice = result.add_mutually_exclusive_group()
+    live_history_sync_sidebar_choice.add_argument(
+        "--live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=True,
+        default=None,
+        help="V2 owning start/reset/web only: save and show live history sync status in the right sidebar when live sync is enabled (default: on)",
+    )
+    live_history_sync_sidebar_choice.add_argument(
+        "--no-live-history-sync-sidebar",
+        dest="live_history_sync_sidebar",
+        action="store_const",
+        const=False,
+        help="V2 owning start/reset/web only: save and hide live history sync status in the right sidebar (requires live history sync)",
+    )
     result.add_argument(
         "--runtime-guard",
         action="store_true",
@@ -7061,6 +7227,8 @@ def main(argv=None):
         args.command, args.port, args.no_open = "web", web.port, web.no_open
         args.web_session = web.session
         args.no_vault = web.no_vault
+        args.live_history_sync = web.live_history_sync
+        args.live_history_sync_sidebar = web.live_history_sync_sidebar
         args.attachments = web.attachments
         args.log_dir = web.log_dir
         args.journald = web.journald
@@ -7258,6 +7426,24 @@ def _reset_request(path, data, args):
         ):
             raise BoxError(
                 "Clipboard symlink options require --host-clipboard or a saved enabled preference on a native launch."
+            )
+    if getattr(args, "live_history_sync_sidebar", None) is not None:
+        if __package__:
+            from . import workspace_preferences
+        else:
+            import workspace_preferences
+        saved = workspace_ui_preferences(path, data)
+        effective = (
+            saved.get(
+                "live_history_sync",
+                workspace_preferences.DEFAULT_LIVE_HISTORY_SYNC,
+            )
+            if args.live_history_sync is None
+            else args.live_history_sync
+        )
+        if not effective:
+            raise BoxError(
+                "Live history sync sidebar options require --live-history-sync or a saved enabled preference."
             )
     if args.host_file_open is True and request.settings.get(
         "podman_args", data.get("podman_args")
@@ -7480,6 +7666,26 @@ def _main_command(args, argv):
     ):
         raise BoxError(
             "--no-vault applies only to an owning OpenCode 2.x start/reset/web launch."
+        )
+    if (
+        getattr(args, "live_history_sync", None) is not None
+        or getattr(args, "live_history_sync_sidebar", None) is not None
+    ) and (
+        args.command not in ("start", "reset", "web")
+        or args.status
+        or args.about
+        or args.version
+        or args.json
+    ):
+        raise BoxError(
+            "--live-history-sync/--no-live-history-sync and sidebar options apply only to an owning OpenCode 2.x start/reset/web launch."
+        )
+    if (
+        getattr(args, "live_history_sync", None) is False
+        and getattr(args, "live_history_sync_sidebar", None) is not None
+    ):
+        raise BoxError(
+            "Live history sync sidebar options require --live-history-sync or a saved enabled preference."
         )
     if args.command == "completion":
         raise BoxError("Use 'oc-box completion bash' with no workspace options.")
@@ -7923,6 +8129,17 @@ def _main_command(args, argv):
             _validate_web_release(args, version)
         if args.no_vault and opencode_compat.major(version) != 2:
             raise BoxError("--no-vault requires native OpenCode 2.x.")
+        if args.live_history_sync is not None and opencode_compat.major(version) != 2:
+            raise BoxError(
+                "--live-history-sync/--no-live-history-sync require native OpenCode 2.x."
+            )
+        if (
+            args.live_history_sync_sidebar is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
+            )
         if args.image_preview:
             image_preview_snapshot = validate_image_preview(version)
         validate_host_file_open(args, version)
@@ -8018,6 +8235,8 @@ def _main_command(args, argv):
                     args.clear_podman_args if reset_selection is None else False,
                     args.no_vault,
                     args.image_preview is not None,
+                    args.live_history_sync is not None,
+                    args.live_history_sync_sidebar is not None,
                     getattr(args, "runtime_guard", False),
                     getattr(args, "convert_legacy_container", False),
                     getattr(args, "rebuild_legacy_container", False),
@@ -8107,6 +8326,13 @@ def _main_command(args, argv):
             if args.no_vault:
                 raise BoxError(
                     "An attached web client cannot change vault use; exit the owning launcher before a --no-vault launch."
+                )
+            if (
+                args.live_history_sync is not None
+                or args.live_history_sync_sidebar is not None
+            ):
+                raise BoxError(
+                    "An attached web client cannot change live history sync; exit the owning launcher before using --live-history-sync/--no-live-history-sync or sidebar options."
                 )
             with workspace_service.attach(
                 sys.modules[__name__], path, data
@@ -8226,10 +8452,26 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         or getattr(args, "host_file_open", None) is True
         or args.host_drop is True
         or effective_host_clipboard(args)
+        or getattr(args, "live_history_sync", None) is not None
+        or getattr(args, "live_history_sync_sidebar", None) is not None
     ):
         version = getattr(args, "_opencode_release", None) or detect_opencode_release()
         if args.image_preview and image_preview_snapshot is None:
             image_preview_snapshot = validate_image_preview(version)
+        if (
+            getattr(args, "live_history_sync", None) is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--live-history-sync/--no-live-history-sync require native OpenCode 2.x."
+            )
+        if (
+            getattr(args, "live_history_sync_sidebar", None) is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
+            )
         validate_host_file_open(args, version, data)
         args._opencode_release = version
         configure_host_clipboard(args, version)
@@ -8270,6 +8512,21 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         )
         configure_host_clipboard_preferences(
             path, data, args, getattr(args, "_opencode_release", None), **defer
+        )
+        configure_live_history_sync(
+            path,
+            data,
+            args,
+            getattr(args, "_opencode_release", None),
+            saved=saved,
+            **defer,
+        )
+    elif args.command == "web":
+        configure_live_history_sync(
+            path,
+            data,
+            args,
+            args._opencode_release,
         )
     if reset is not None and reset.mode == "client":
         if args.no_vault:
@@ -8335,11 +8592,31 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             desired = workspace_reset.settings_for_recreation(data, reset, DISTROS)
             check_resource_controllers(desired)
             workspace_reset.save_preferences(sys.modules[__name__], path, data, reset)
+            if (
+                args.live_history_sync is not None
+                or args.live_history_sync_sidebar is not None
+            ):
+                _persist_live_history_sync(
+                    path,
+                    data,
+                    live_history_sync=args.live_history_sync,
+                    live_history_sync_sidebar=args.live_history_sync_sidebar,
+                )
             remove_resources(data, keep_home=True)
             data = desired
             atomic_json(path, data)
         elif reset.mode == "client":
             workspace_reset.save_preferences(sys.modules[__name__], path, data, reset)
+            if (
+                args.live_history_sync is not None
+                or args.live_history_sync_sidebar is not None
+            ):
+                _persist_live_history_sync(
+                    path,
+                    data,
+                    live_history_sync=args.live_history_sync,
+                    live_history_sync_sidebar=args.live_history_sync_sidebar,
+                )
         else:
             raise BoxError(
                 "Reset action changed before launch; retry 'oc-box reset --plan'."

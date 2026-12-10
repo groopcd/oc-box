@@ -415,6 +415,78 @@ fi
             ["--host-clipboard=off"],
         )
         self.assertEqual(self.complete("preferences", "--no-host-c"), [])
+        self.assertEqual(
+            self.complete("preferences", "--live-history-sync", ""), ["on", "off"]
+        )
+        self.assertEqual(
+            self.complete("preferences", "--live-history-sync=of", breaks=" "),
+            ["--live-history-sync=off"],
+        )
+        self.assertEqual(
+            self.complete("preferences", "--live-history-sync", "off", "--j"),
+            ["--json"],
+        )
+        self.assertEqual(
+            self.complete("preferences", "--live-history-sync-sidebar", ""),
+            ["on", "off"],
+        )
+        self.assertEqual(
+            self.complete("preferences", "--live-history-sync-sidebar=of", breaks=" "),
+            ["--live-history-sync-sidebar=off"],
+        )
+        self.assertEqual(
+            self.complete("preferences", "--live-history-sync-sidebar", "off", "--j"),
+            ["--json"],
+        )
+        self.assertEqual(self.complete("preferences", "--no-live-h"), [])
+
+    def test_live_history_sync_is_offered_only_for_owning_launches_and_preferences(
+        self,
+    ):
+        self.assertEqual(
+            self.complete("--live-h"),
+            ["--live-history-sync", "--live-history-sync-sidebar"],
+        )
+        self.assertEqual(
+            self.complete("--no-live-h"),
+            ["--no-live-history-sync", "--no-live-history-sync-sidebar"],
+        )
+        for command in ("start", "reset", "web"):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.complete(command, "--live-h"),
+                    ["--live-history-sync", "--live-history-sync-sidebar"],
+                )
+                self.assertEqual(
+                    self.complete(command, "--no-live-h"),
+                    ["--no-live-history-sync", "--no-live-history-sync-sidebar"],
+                )
+        for command in (
+            "stop",
+            "sync",
+            "repair",
+            "terminal",
+            "tui",
+            "share",
+            "attach",
+            "upgrade",
+            "secrets",
+            "credentials",
+            "backup",
+            "backup-info",
+            "restore",
+            "purge",
+            "list",
+            "distros",
+            "status",
+            "logs",
+            "doctor",
+            "completion",
+            "--status",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.complete(command, "--live-h"), [])
+                self.assertEqual(self.complete(command, "--no-live-h"), [])
 
     def test_vault_mode_completes_with_separate_and_equals_values(self):
         self.assertEqual(
