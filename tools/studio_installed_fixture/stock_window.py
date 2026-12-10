@@ -390,6 +390,12 @@ def _markup(raw):
     return markup
 
 
+_ROLE_ALIASES = {
+    "button": "push button",
+    "statusbar": "status bar",
+}
+
+
 class _Read:
     def __init__(self, path, document_url_attribute, deadline=float("inf")):
         self.address = "unix:path=" + str(path)
@@ -489,7 +495,8 @@ class _Read:
         return _text(self._query("get-property", ref, _AX, "Name", b"s"))
 
     def role(self, ref):
-        return _text(self._query("call", ref, _AX, "GetRoleName", b"s"))
+        name = _text(self._query("call", ref, _AX, "GetRoleName", b"s"))
+        return _ROLE_ALIASES.get(name, name)
 
     def markup(self, ref):
         return _markup(self._query("call", ref, _AX, "GetAttributes", b"a{ss}"))
