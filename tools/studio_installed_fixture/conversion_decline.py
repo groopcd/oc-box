@@ -956,7 +956,13 @@ def _observe(handoff, context, disk_mount, deadline):
         project.mkdir(mode=0o700)
         _new_file(project / _PROJECT_MARKER, b"Synthetic Studio decline project\n")
         path, data = box.create_workspace(box.validate_project(project), "tumbleweed")
-        data.update(image=image, ready=True, opencode_version=_VERSION)
+        data.update(
+            image=image,
+            ready=True,
+            opencode_version=_VERSION,
+            devices=[],
+            podman_args=[],
+        )
         with box.workspace_lock(path):
             ident, upper = _provision(
                 store, engine, data, project, binary, digest, cutoff

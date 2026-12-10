@@ -222,7 +222,13 @@ def prepare(handoff, *, disk_mount, context, nursery, warm_sdk, deadline):
             project / donor._PROJECT_MARKER, b"Synthetic Studio approval project\n"
         )
         path, data = box.create_workspace(box.validate_project(project), "tumbleweed")
-        data.update(image=image, ready=True, opencode_version=donor._VERSION)
+        data.update(
+            image=image,
+            ready=True,
+            opencode_version=donor._VERSION,
+            devices=[],
+            podman_args=[],
+        )
         with box.workspace_lock(path):
             # This donor expects one base image throughout the separate seed.
             original, upper = donor._provision(
