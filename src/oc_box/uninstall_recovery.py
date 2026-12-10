@@ -26,7 +26,7 @@ else:
 
 JOURNAL = "full-uninstall-v1.jsonl"
 _LINE_LIMIT = 1024
-_MAX_BYTES = (1 + 4 * model.MAX_WORKSPACES) * _LINE_LIMIT
+_MAX_BYTES = (1 + 6 * model.MAX_WORKSPACES) * _LINE_LIMIT
 _HEX = re.compile(r"[a-f0-9]{64}")
 _ENTRY = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -140,6 +140,15 @@ def _projection(plan):
             ):
                 _fail("invalid-recovery-review")
             created = None
+        elif (
+            workspace.slot_volume is not None
+            and resource.name == "oc-box-slots-" + registration.workspace_id
+        ):
+            expected = "oc-box-slots-" + registration.workspace_id
+            slot = workspace.slot_volume
+            created, paths = slot.created_at, (slot.mountpoint,)
+            if not model._valid_created(created) or not model._storage(paths[0]):
+                _fail("invalid-recovery-review")
         else:
             expected = registration.home_volume
             home = workspace.home_volume
@@ -434,7 +443,9 @@ class _Attempt:
         if ack is not model.RemovalAck.ACKNOWLEDGED:
             _fail("recovery-removal-unconfirmed")
         index, resource, _ = self._targets[self._position]
-        expected = model._without_resource(self._expected, index, resource.kind)
+        expected = model._without_resource(
+            self._expected, index, resource.kind, resource.name
+        )
         retired = self._retired
         if resource.container_id is not None:
             retired = retired.union((resource.container_id,))

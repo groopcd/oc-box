@@ -47,6 +47,10 @@ INLINE_TIMESTAMP_RESOURCES = (
     "activity_timeline_events.mjs",
 )
 RESOURCE_PRESSURE_RESOURCES = ("resource_pressure_tui.js",)
+HISTORY_SYNC_RESOURCES = (
+    "history_sync_tui.tsx",
+    "history_sync_status.mjs",
+)
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,7 @@ def package_sources(package, *, include_addons=False, inline_timestamps=False):
         (include_addons, ACTIVITY_TIMELINE_RESOURCES),
         (inline_timestamps, INLINE_TIMESTAMP_RESOURCES),
         (True, RESOURCE_PRESSURE_RESOURCES),
+        (True, HISTORY_SYNC_RESOURCES),
     ):
         if not selected:
             continue

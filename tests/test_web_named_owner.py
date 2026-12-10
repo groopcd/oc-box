@@ -295,7 +295,8 @@ class NamedOwnerTests(unittest.TestCase):
 
     def test_unverified_handles_and_unaudited_versions_refuse(self):
         for changes in (
-            {"version": "2.3.3"},
+            {"version": "1.19.5"},
+            {"version": "3.0.0"},
             {"version": "2.3.2-pre.0"},
             {"container_id": "mutable-name"},
             {"endpoint": "http://127.0.0.2:50100"},

@@ -252,6 +252,7 @@ _AUDITED_2X_TABLES = frozenset(
         "codemode_repl_session",
         "control_account",
         "credential",
+        "env_secret",
         "event",
         "event_sequence",
         "instruction_blob",
@@ -317,7 +318,7 @@ def audited_disconnect(version):
 _CODEMODE_REPL_TABLES = frozenset(
     ("codemode_repl_session", "codemode_repl_blob", "codemode_repl_blob_ref")
 )
-_LEGACY_TABLES = frozenset(("session", "message", "part"))
+_LEGACY_TABLES = frozenset(("session", "message", "part", "session_share", "todo"))
 _SQLITE_INTERNAL_TABLES = frozenset(
     (
         "sqlite_sequence",
@@ -360,6 +361,16 @@ def _check_2x_capability_tables(connection):
         names.add(name)
     if not names <= (_AUDITED_2X_TABLES | _LEGACY_TABLES):
         raise Refusal("database-schema")
+    if names & _LEGACY_TABLES:
+        marker = connection.execute(
+            "SELECT CASE WHEN typeof(kv.value)='text' "
+            "AND length(CAST(kv.value AS BLOB)) <= 256 "
+            "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
+            "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END "
+            "FROM kv WHERE key COLLATE BINARY='migration.v1-v2'"
+        ).fetchone()
+        if marker != (1,):
+            raise Refusal("migration-state")
     listed = connection.execute("PRAGMA main.table_list").fetchall()
     if len(listed) > 128:
         raise Refusal("database-schema")
@@ -540,6 +551,22 @@ def _check_2x_capability_tables(connection):
         }
         if ref_pks.get("session_id") != 1 or ref_pks.get("hash") != 2:
             raise Refusal("database-schema")
+    if "env_secret" in names:
+        _table_schema(
+            connection,
+            "env_secret",
+            {
+                "id": ("TEXT", None, True),
+                "name": ("TEXT", True, False),
+                "scope": ("TEXT", True, False),
+                "scope_key": ("TEXT", True, False),
+                "project_id": ("TEXT", False, False),
+                "value": ("TEXT", True, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
     return names
 
 
@@ -620,7 +647,8 @@ def _startup_state_refusal(
         bool(names & _LEGACY_TABLES)
         if names is not None
         else connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name IN ('session', 'message', 'part', 'session_share', 'todo') LIMIT 1"
         ).fetchone()
         is not None
     )
@@ -1049,7 +1077,7 @@ def _check_jobs(connection, deadline):
     budget()
 
 
-def _check_24_state(connection, *, profile=SNAPSHOT_24):
+def _check_24_state(connection):
     """Refuse new startup work outside the native job/automation tables."""
     # An unregistered server also starts the video poller and workspace idle
     # suspension sweep. They can remove malformed/expired rows, acquire a
@@ -1407,7 +1435,7 @@ def _check_database(
             if strict:
                 _check_jobs(connection, deadline)
             if profile in SNAPSHOT_24_PLUS:
-                _check_24_state(connection, profile=profile)
+                _check_24_state(connection)
             if capability_2x or profile == SNAPSHOT_25:
                 names = _check_2x_capability_tables(connection)
                 if profile == SNAPSHOT_25 and "blob_v2" not in names:
@@ -1513,7 +1541,7 @@ def fence_environment(env, *, version=None):
     if snapshot_profile(version) in SNAPSHOT_24_PLUS or _is_history_source_2x(version):
         result["OPENCODE_FLAGS"] = (
             "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
-            "-artifacts,-console_watches,-home_memory,-project_overlay"
+            "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets"
         )
         config = json.loads(result["OPENCODE_CONFIG_CONTENT"])
         config["automations"] = False
@@ -2280,11 +2308,13 @@ class Reader:
         *,
         remaining,
         runtime_digest=None,
+        runtime_layout="npm-global",
         engine_env=None,
         audited_host=None,
     ):
         self.box, self.data, self.remaining = box, dict(data), remaining
         self._runtime_digest = runtime_digest
+        self._runtime_layout = runtime_layout
         self._engine_env = None if engine_env is None else dict(engine_env)
         self.audited_startup = audited_host is not None
         self.audited_host = audited_host
@@ -2414,6 +2444,7 @@ class Reader:
             if (
                 type(self._runtime_digest) is not str
                 or re.fullmatch(r"[a-f0-9]{64}", self._runtime_digest) is None
+                or self._runtime_layout not in ("npm-global", "digest-slot")
                 or self.box.CONTAINER_OPENCODE
                 != runtime_safeguard.PREFIX + "/bin/opencode"
                 or self.box.CONTAINER_OPENCODE not in arguments
@@ -2422,7 +2453,9 @@ class Reader:
             # The command action may itself invoke a second launcher-authored
             # Python bridge. Pin both levels, not just the first interpreter.
             command[-len(arguments) :] = runtime_safeguard.private_python(arguments)
-            command = runtime_safeguard.bound_command(command, self._runtime_digest)
+            command = runtime_safeguard.bound_command(
+                command, self._runtime_digest, layout=self._runtime_layout
+            )
         return self._container_command(command)
 
     def _startup_category(self):

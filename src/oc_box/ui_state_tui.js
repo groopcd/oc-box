@@ -10,6 +10,11 @@ export default Plugin.define({
     const stopPressure = process.env.OC_BOX_CONTAINER === "1" && typeof context.ui?.toast?.show === "function"
       ? setupAddon(context, () => import("./resource_pressure_tui.js"))
       : undefined
+    const stopHistorySync = process.env.OC_BOX_CONTAINER === "1" &&
+      process.env.OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR === "1" &&
+      typeof context.ui?.slot === "function"
+      ? setupAddon(context, () => import("./history_sync_tui.tsx"))
+      : undefined
     const stopActivity = process.env.OC_BOX_ACTIVITY_TIMELINE === "1"
       ? setupAddon(context, () => import("./activity_timeline_tui.tsx"), "Activity timeline could not load; continuing without it.")
       : undefined
@@ -17,10 +22,11 @@ export default Plugin.define({
       ? setupAddon(context, () => import("./inline_timestamps_tui.mjs"), "Inline timestamps unavailable; continuing without them.")
       : undefined
     if (!process.env.OC_BOX_FILE_PREVIEW_ROOTS) {
-      return stopActivity || stopInline || stopPressure ? async () => {
+      return stopActivity || stopInline || stopPressure || stopHistorySync ? async () => {
         stopActivity?.()
         stopInline?.()
         stopPressure?.()
+        stopHistorySync?.()
         await stopReporter?.()
       } : stopReporter
     }
@@ -51,6 +57,7 @@ export default Plugin.define({
       stopActivity?.()
       stopInline?.()
       stopPressure?.()
+      stopHistorySync?.()
       await stopReporter?.()
     }
   },

@@ -803,11 +803,8 @@ class NativeAgeProbeTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.private = crypto.small(["age-keygen"])
-        cls.recipient = (
-            crypto.small(["age-keygen", "-y"], data=cls.private).decode().strip()
-        )
-        cls.wrong_private = crypto.small(["age-keygen"])
+        cls.private, cls.recipient = crypto.generate_identity()
+        cls.wrong_private, _ = crypto.generate_identity()
 
     def setUp(self):
         preferred = Path("/tmp/opencode")

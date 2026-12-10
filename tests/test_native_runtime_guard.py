@@ -577,3 +577,126 @@ class NativeRuntimeGuardTests(unittest.TestCase):
         self.assertEqual(
             set(self.directory.iterdir()), {self.path, self.sidecar, self.receipt}
         )
+
+    def test_schema2_digest_slot_roundtrip_and_strict_transitions(self):
+        # Schema 1 stays byte-for-byte free of layout/slot_volume keys.
+        guard.publish(self.path, None, _PENDING)
+        raw_v1 = json.loads(self.sidecar.read_bytes())
+        self.assertEqual(raw_v1["schema"], 1)
+        self.assertNotIn("layout", raw_v1)
+        self.assertNotIn("slot_volume", raw_v1)
+
+        # Schema 2 on a fresh workspace.
+        slot_path = self.workspace()
+        ident = slot_path.parent.name
+        slot_vol = "oc-box-slots-" + ident
+        slot_pending = guard.Record(
+            "a" * 64,
+            "oc-box-home-" + ident,
+            "2.4.0",
+            "b" * 64,
+            False,
+            guard.SLOT_LAYOUT,
+            slot_vol,
+        )
+        slot_ready = replace(slot_pending, ready=True)
+        slot_next = replace(slot_pending, version="2.4.1", digest="c" * 64)
+        slot_next_ready = replace(slot_next, ready=True)
+
+        # Cannot enroll directly as ready.
+        self.assert_refusal(
+            "invalid-transition", guard.publish, slot_path, None, slot_ready
+        )
+        # Wrong workspace slot_volume refused as invalid-record.
+        wrong_slot = replace(slot_pending, slot_volume="oc-box-slots-" + "f" * 32)
+        self.assert_refusal(
+            "invalid-record", guard.publish, slot_path, None, wrong_slot
+        )
+        # LEGACY_LAYOUT with non-empty slot_volume refused.
+        self.assert_refusal(
+            "invalid-record",
+            guard.publish,
+            slot_path,
+            None,
+            replace(slot_pending, layout=guard.LEGACY_LAYOUT),
+        )
+
+        # Enroll pending schema-2 record.
+        guard.publish(slot_path, None, slot_pending)
+        raw_v2 = json.loads(slot_path.with_name(_NAME).read_bytes())
+        self.assertEqual(raw_v2["schema"], 2)
+        self.assertEqual(raw_v2["layout"], guard.SLOT_LAYOUT)
+        self.assertEqual(raw_v2["slot_volume"], slot_vol)
+        self.assertEqual(guard.load(slot_path), slot_pending)
+
+        # Schema-2 with layout=npm-global on disk is refused.
+        tampered = (
+            slot_path.with_name(_NAME)
+            .read_bytes()
+            .replace(b'"digest-slot"', b'"npm-global"')
+        )
+        self.write(slot_path.with_name(_NAME), tampered)
+        self.assert_refusal("invalid-record", guard.load, slot_path)
+        self.write(
+            slot_path.with_name(_NAME),
+            json.dumps(raw_v2, separators=(",", ":")).encode("ascii") + b"\n",
+        )
+
+        # Cannot raise version from non-ready pending slot record!
+        self.assert_refusal(
+            "invalid-transition", guard.publish, slot_path, slot_pending, slot_next
+        )
+        # Idempotent pending redo works.
+        guard.publish(slot_path, slot_pending, slot_pending)
+        # Complete readiness on exact tuple.
+        guard.publish(slot_path, slot_pending, slot_ready)
+        self.assertEqual(guard.load(slot_path), slot_ready)
+        # Now monotonic upgrade from ready -> pending works.
+        guard.publish(slot_path, slot_ready, slot_next)
+        guard.publish(slot_path, slot_next, slot_next_ready)
+        self.assertEqual(guard.load(slot_path), slot_next_ready)
+
+        # Downgrade refused.
+        self.assert_refusal(
+            "invalid-transition",
+            guard.publish,
+            slot_path,
+            slot_next_ready,
+            slot_pending,
+        )
+        # Same-version digest change refused.
+        self.assert_refusal(
+            "invalid-transition",
+            guard.publish,
+            slot_path,
+            slot_next_ready,
+            replace(slot_next, digest="e" * 64),
+        )
+        # Layout switch SLOT -> LEGACY and LEGACY -> SLOT on same container refused!
+        legacy_same = guard.Record(
+            slot_next_ready.container,
+            slot_next_ready.volume,
+            "2.4.2",
+            "f" * 64,
+            False,
+        )
+        self.assert_refusal(
+            "invalid-transition",
+            guard.publish,
+            slot_path,
+            slot_next_ready,
+            legacy_same,
+        )
+        # Legacy -> slot on self.path (which already holds _PENDING).
+        slot_on_legacy = guard.Record(
+            _PENDING.container,
+            _PENDING.volume,
+            "2.4.0",
+            "f" * 64,
+            False,
+            guard.SLOT_LAYOUT,
+            "oc-box-slots-" + self.directory.name,
+        )
+        self.assert_refusal(
+            "invalid-transition", guard.publish, self.path, _PENDING, slot_on_legacy
+        )

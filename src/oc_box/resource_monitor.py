@@ -17,13 +17,13 @@ import time
 if __package__:
     from . import (
         guarded_devices,
-        history_overlap_domains,
+        process_identity,
         workspace_control,
         workspace_preferences,
     )
 else:
     import guarded_devices
-    import history_overlap_domains
+    import process_identity
     import workspace_control
     import workspace_preferences
 
@@ -739,7 +739,7 @@ def start(box, path, data, initial_info, *, stop_token=None):
             or not isinstance(state.get("StartedAt"), str)
         ):
             return None
-        ticks = history_overlap_domains.observe_process_start(state["Pid"])
+        ticks = process_identity.observe_process_start(state["Pid"])
         run_lock, _ = workspace_control._acquire_workspace_gate(path, _RUN_LOCK, 0.1)
         try:
             monitor = Monitor(

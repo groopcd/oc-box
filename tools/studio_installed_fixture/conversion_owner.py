@@ -38,8 +38,11 @@ from oc_box import (
     ui_state,
 )
 from oc_box import history_overlap_remote as process
-from oc_box import history_overlap_writer
-from oc_box import web_named_native_profile as native, workspace_service
+from oc_box import (
+    web_named_native_profile as native,
+    web_studio_guest_startup_inputs as startup_inputs,
+    workspace_service,
+)
 
 
 _QUESTION = b"Convert now? [y/N] "
@@ -440,7 +443,7 @@ def _pin_server_file(stack, server, worker, inherited_fd, expected, deadline):
 
 def _pin_native_lease(stack, box, ready, output, deadline):
     mapping = process._top(output)
-    expected = history_overlap_writer._STOCK["2.4.1"]
+    expected = startup_inputs._SEND_NATIVE_SHA256
     _require(
         mapping.get(1) == ready.init_pid
         and ready.service_pid in mapping

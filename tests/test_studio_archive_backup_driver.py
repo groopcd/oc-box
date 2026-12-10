@@ -269,25 +269,7 @@ class ArchiveArtifactTests(unittest.TestCase):
                 "expanded_byte_limit": 1024**3,
                 "sessions": {"host_hints": "not-captured"},
             }
-            private = subprocess.run(
-                ["age-keygen"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=True,
-            ).stdout
-            public = (
-                subprocess.run(
-                    ["age-keygen", "-y"],
-                    input=private,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=True,
-                )
-                .stdout.decode("ascii")
-                .strip()
-            )
+            private, public = backup_crypto.generate_identity()
 
             def encrypt(name, value):
                 subprocess.run(
