@@ -19,6 +19,7 @@ import { test } from "node:test"
 import {
   DEFAULT_DIR_NAME,
   FRESH_SECONDS,
+  collapsedSummary,
   formatSidebarStatus,
   progressBar,
   readStatus,
@@ -238,4 +239,13 @@ test("progressBar renders compact bounded bars and never shows full before 100%"
   assert.equal(progressBar(50.5), "")
   assert.equal(progressBar(null), "")
   assert.equal(progressBar(50, 0), "")
+})
+
+test("collapsedSummary returns percentage when numeric or label otherwise", () => {
+  assert.equal(collapsedSummary(formatSidebarStatus({ ...baseSnapshot, state: "syncing", synced: 11, total: 14, percent: 78 })), "78%")
+  assert.equal(collapsedSummary(formatSidebarStatus({ ...baseSnapshot, state: "synced", synced: 14, total: 14, percent: 100 })), "100%")
+  assert.equal(collapsedSummary(formatSidebarStatus({ ...baseSnapshot, state: "starting", synced: 0, total: 0, percent: 0 })), "Starting")
+  assert.equal(collapsedSummary(formatSidebarStatus(null, { liveEnabled: false })), "Off")
+  assert.equal(collapsedSummary(null), "")
+  assert.equal(collapsedSummary({}), "")
 })
