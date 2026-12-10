@@ -134,11 +134,12 @@ def _open(stack, name, flags, parent=None):
 
 
 def _absolute(stack, path, deadline, *, mounted=False):
+    ancestor = _PATH | os.O_DIRECTORY
     with ExitStack() as parents:
-        fd = _open(parents, "/", _DIR)
+        fd = _open(parents, "/", ancestor)
         for part in path.parts[1:-1]:
             _budget(deadline)
-            fd = _open(parents, part, _DIR, fd)
+            fd = _open(parents, part, ancestor, fd)
         leaf = _open(stack, path.name, _DIR, fd)
         if mounted:
             _require(_mount(leaf) != _mount(fd))
