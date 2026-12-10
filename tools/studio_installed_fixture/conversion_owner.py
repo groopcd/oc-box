@@ -71,6 +71,8 @@ _MAX_NATIVE_BYTES = 512 * 1024 * 1024
 _MAX_WORKER_SOURCE = 128 * 1024
 _ROWS, _COLUMNS = 32, 120
 _SYNC_START, _SYNC_END = b"\x1b[?2026h", b"\x1b[?2026l"
+_OSC_TITLE_PREFIXES = (b"\x1b]0;", b"\x1b]2;")
+_OSC_TITLE_LIMIT = 256
 _ANSI = re.compile(r"\x1b\[([?0-9;]{0,40})([Hhlm])")
 _PALETTE_LIMIT = 256 * 1024
 _QUIT_FILTER = b"Exit the ap"
@@ -566,6 +568,32 @@ class _QuitScreen:
         _require(self.total <= _PALETTE_LIMIT, _PALETTE_REFUSED)
         self.pending.extend(chunk)
         while self.pending:
+            if any(prefix.startswith(self.pending) for prefix in _OSC_TITLE_PREFIXES):
+                return
+            if any(self.pending.startswith(prefix) for prefix in _OSC_TITLE_PREFIXES):
+                bel = self.pending.find(b"\x07", 4)
+                st = self.pending.find(b"\x1b\\", 4)
+                if bel < 0 and st < 0:
+                    _require(
+                        len(self.pending) <= 4 + _OSC_TITLE_LIMIT + 1, _PALETTE_REFUSED
+                    )
+                    return
+                if bel >= 0 and (st < 0 or bel < st):
+                    end, step = bel, 1
+                else:
+                    end, step = st, 2
+                title = bytes(self.pending[4:end])
+                _require(
+                    len(title) <= _OSC_TITLE_LIMIT
+                    and all(byte >= 0x20 and byte != 0x7F for byte in title),
+                    _PALETTE_REFUSED,
+                )
+                try:
+                    title.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ConversionRefused(_PALETTE_REFUSED) from None
+                del self.pending[: end + step]
+                continue
             if len(self.pending) < len(_SYNC_START):
                 _require(_SYNC_START.startswith(self.pending), _PALETTE_REFUSED)
                 return

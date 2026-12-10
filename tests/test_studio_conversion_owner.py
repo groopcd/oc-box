@@ -60,6 +60,11 @@ class QuitScreenTest(unittest.TestCase):
                 self.assertFalse(filtered.selected_exit(position))
                 filtered.feed(conversion._SYNC_END)
                 self.assertTrue(filtered.selected_exit(position))
+                filtered.feed(
+                    b"\x1b]0;OC | Synthetic Studio browser fixture\x07"
+                    + _frame(_row(1, 2, muted, dialog, "•"))
+                )
+                self.assertTrue(filtered.selected_exit(position))
                 filtered.feed(_frame(_row(12, 32, white, dialog, "   Exit the app ")))
                 self.assertFalse(filtered.selected_exit(position))
 
