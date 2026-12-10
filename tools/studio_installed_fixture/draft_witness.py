@@ -129,7 +129,16 @@ class DraftContinuity:
         self._lost = True
         first = self._sample(view, point)
         _require(first == self._sample(view, point))
-        _require(self._paths.setdefault(view, first) == first)
+        prior = self._paths.setdefault(view, first)
+        # Blink destroys and recreates AXObject IDs inside a hidden (display:none)
+        # subtree when switching views; keep exact outer document/<main> identity
+        # and structural path depth across hide/show transitions.
+        if prior != first:
+            _require(
+                self._binding._browser == "brave"
+                and len(prior) == len(first)
+                and prior[:2] == first[:2]
+            )
         self._index += 1
         self._lost = False
 
