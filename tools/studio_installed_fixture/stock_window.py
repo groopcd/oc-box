@@ -993,6 +993,28 @@ def _frame_active(read, state):
     )
 
 
+def _is_chromium_status_overlay(read, ref):
+    """Identify Chromium's transient unnamed StatusBubbleViews/tooltip frame."""
+    if read._document_url_attribute != "URI":
+        return False
+    try:
+        if read.role(ref) != "frame" or read.name(ref) != "":
+            return False
+        _, _, _, height = read.extents(ref)
+    except Exception:
+        return False
+    return 0 < height <= 40
+
+
+def _app_frames(read, app, *, expected=1):
+    frames = read.children(app)
+    if len(frames) > expected and read._document_url_attribute == "URI":
+        frames = tuple(
+            ref for ref in frames if not _is_chromium_status_overlay(read, ref)
+        )
+    return frames
+
+
 def _window(read, child, labels, expected_url):
     blank = expected_url == _BLANK_URL
     bus_id = read.bus_id()
@@ -1011,7 +1033,7 @@ def _window(read, child, labels, expected_url):
         and read.name(app) in labels[0],
         "stock-application-unverified",
     )
-    frames = read.children(app)
+    frames = _app_frames(read, app, expected=1)
     _require(len(frames) == 1 and frames[0][0] == app[0], "stock-frame-unverified")
     frame = frames[0]
     _require(

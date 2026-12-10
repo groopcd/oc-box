@@ -909,7 +909,7 @@ def observe_passive_browser_close(
     while monotonic() < until:
         with witness._binding._pinned_read(deadline=until) as read:
             _require(read.bus_id() == witness._anchors.bus_id)
-            frames = read.children(witness._anchors.app)
+            frames = ax._app_frames(read, witness._anchors.app, expected=1)
             _require(witness._anchors.frame in frames and len(frames) in (1, 2))
             if len(frames) == 1:
                 break

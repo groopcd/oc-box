@@ -84,7 +84,7 @@ def _frames(read, anchors, pid, labels, count):
         and read.name(app) in labels[0],
         _SCOPE,
     )
-    frames = read.children(app)
+    frames = ax._app_frames(read, app, expected=count)
     ax._require(
         len(frames) == len(set(frames)) == count
         and anchors.frame in frames
