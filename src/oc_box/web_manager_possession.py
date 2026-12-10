@@ -636,13 +636,9 @@ class _Possession:
                 return self._apply_mount(request)
             if op is ingress.Operation.STOCK_ASSET:
                 entry, path = self._stock_entry, request.stock_path
-                pinned = compat.is_pinned_241(self._stock_version)
                 profile = (
                     self._selected_session
-                    if (
-                        path in ingress.SESSION_ASSETS
-                        or (not pinned and self._session_project is not None)
-                    )
+                    if self._session_project is not None
                     else None
                 )
                 if (
@@ -652,9 +648,6 @@ class _Possession:
                         path, profile, version=self._stock_version
                     )
                     is None
-                    or (
-                        pinned and profile is not None and self._session_project is None
-                    )
                     or path in self._assets_used
                     or path in self._asset_attempts
                     or len(self._asset_attempts) >= _ASSET_PARALLEL

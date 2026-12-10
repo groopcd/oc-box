@@ -166,7 +166,7 @@ class ManagedGuestCookieTests(unittest.TestCase):
 
     def test_exact_native_scope_and_header_block_refuse_before_launch(self):
         for fields in (
-            {"version": "2.3.2"},
+            {"version": "1.19.5"},
             {"version": "2.4.1-rc.1"},
             {"native_pid": True},
             {"native_pid": 0},

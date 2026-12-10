@@ -16,7 +16,6 @@ if __package__:
     from . import web_manager_stock_send as stock_send
     from . import web_manager_terminal_browser as terminal_wire
     from .web_manager_reads import ReadKind, ReadQuery
-    from .web_manager_stock_manifest import ASSETS, SESSION_ASSETS
     from .web_manager_stock_session import SelectedSession
     from . import web_native_pair as native
     from . import web_studio_compat as compat
@@ -30,7 +29,6 @@ else:
     import web_native_pair as native
     import web_studio_compat as compat
     from web_manager_reads import ReadKind, ReadQuery
-    from web_manager_stock_manifest import ASSETS, SESSION_ASSETS
     from web_manager_stock_session import SelectedSession
 
 
@@ -80,6 +78,7 @@ _READ_RESULT_LIMITS = {
     ReadKind.MEASURE: 2048,
 }
 _REQUEST_SECONDS = 5.0
+_STOCK_ASSET_SECONDS = 15.0
 _TREE_REVIEW_SECONDS = 30.0
 _HEAD_END = b"\r\n\r\n"
 _NAME = re.compile(rb"[A-Za-z0-9-]{1,64}")
@@ -390,125 +389,111 @@ class IngressError(ValueError):
 # Fixed method, role, target, phase and form schema. No manager application traffic.
 _RULES = (
     (
-        (
-            ports.Role.MANAGER,
-            b"GET",
-            MANAGER_PATH,
-            Operation.MANAGER_DOCUMENT,
-            (Phase.INVITED,),
-            (),
-        ),
-        (
-            ports.Role.MANAGER,
-            b"POST",
-            MANAGER_PATH,
-            Operation.ENROLL,
-            (Phase.INVITED,),
-            (b"invite", b"key"),
-        ),
-        (
-            ports.Role.MANAGER,
-            b"POST",
-            MANAGER_PATH,
-            Operation.PIN,
-            (Phase.REGISTERED,),
-            (b"slot", b"commitment", b"proof"),
-        ),
-        (
-            ports.Role.NATIVE,
-            b"GET",
-            NATIVE_PATH,
-            Operation.NATIVE_DOCUMENT,
-            (Phase.REGISTERED, Phase.PINNED),
-            (),
-        ),
-        (
-            ports.Role.NATIVE,
-            b"POST",
-            NATIVE_PATH,
-            Operation.REDEEM,
-            (Phase.PINNED,),
-            (b"binding", b"opening"),
-        ),
-        (
-            ports.Role.NATIVE,
-            b"POST",
-            MOUNT_CHALLENGE_PATH,
-            Operation.MOUNT_CHALLENGE,
-            (Phase.MOUNT_READY,),
-            (b"slot",),
-        ),
-        (
-            ports.Role.NATIVE,
-            b"POST",
-            MOUNT_CONFIRM_PATH,
-            Operation.MOUNT_CONFIRM,
-            (Phase.MOUNT_CHALLENGE,),
-            (b"challenge", b"proof"),
-        ),
-        (
-            ports.Role.NATIVE,
-            b"GET",
-            b"/api/event",
-            Operation.STOCK_EVENTS,
-            (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
-            (),
-        ),
-        (
-            ports.Role.NATIVE,
-            b"POST",
-            b"/",
-            Operation.STOCK_MOUNT,
-            (Phase.MOUNT_CHALLENGE,),
-            (b"challenge", b"proof"),
-        ),
-        (
-            ports.Role.MANAGER,
-            b"POST",
-            DOCUMENT_PATH,
-            Operation.DOCUMENT_CHALLENGE,
-            (Phase.DOCUMENT_READY,),
-            (b"slot",),
-        ),
-        (
-            ports.Role.MANAGER,
-            b"POST",
-            DOCUMENT_PATH,
-            Operation.DOCUMENT_PROOF,
-            (Phase.DOCUMENT_CHALLENGE,),
-            (b"challenge", b"proof"),
-        ),
-        (
-            ports.Role.NATIVE,
-            b"GET",
-            b"/",
-            Operation.NATIVE_RETURN,
-            (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
-            (),
-        ),
+        ports.Role.MANAGER,
+        b"GET",
+        MANAGER_PATH,
+        Operation.MANAGER_DOCUMENT,
+        (Phase.INVITED,),
+        (),
+    ),
+    (
+        ports.Role.MANAGER,
+        b"POST",
+        MANAGER_PATH,
+        Operation.ENROLL,
+        (Phase.INVITED,),
+        (b"invite", b"key"),
+    ),
+    (
+        ports.Role.MANAGER,
+        b"POST",
+        MANAGER_PATH,
+        Operation.PIN,
+        (Phase.REGISTERED,),
+        (b"slot", b"commitment", b"proof"),
+    ),
+    (
+        ports.Role.NATIVE,
+        b"GET",
+        NATIVE_PATH,
+        Operation.NATIVE_DOCUMENT,
+        (Phase.REGISTERED, Phase.PINNED),
+        (),
+    ),
+    (
+        ports.Role.NATIVE,
+        b"POST",
+        NATIVE_PATH,
+        Operation.REDEEM,
+        (Phase.PINNED,),
+        (b"binding", b"opening"),
+    ),
+    (
+        ports.Role.NATIVE,
+        b"POST",
+        MOUNT_CHALLENGE_PATH,
+        Operation.MOUNT_CHALLENGE,
+        (Phase.MOUNT_READY,),
+        (b"slot",),
+    ),
+    (
+        ports.Role.NATIVE,
+        b"POST",
+        MOUNT_CONFIRM_PATH,
+        Operation.MOUNT_CONFIRM,
+        (Phase.MOUNT_CHALLENGE,),
+        (b"challenge", b"proof"),
+    ),
+    (
+        ports.Role.NATIVE,
+        b"GET",
+        b"/api/event",
+        Operation.STOCK_EVENTS,
+        (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
+        (),
+    ),
+    (
+        ports.Role.NATIVE,
+        b"POST",
+        b"/",
+        Operation.STOCK_MOUNT,
+        (Phase.MOUNT_CHALLENGE,),
+        (b"challenge", b"proof"),
+    ),
+    (
+        ports.Role.MANAGER,
+        b"POST",
+        DOCUMENT_PATH,
+        Operation.DOCUMENT_CHALLENGE,
+        (Phase.DOCUMENT_READY,),
+        (b"slot",),
+    ),
+    (
+        ports.Role.MANAGER,
+        b"POST",
+        DOCUMENT_PATH,
+        Operation.DOCUMENT_PROOF,
+        (Phase.DOCUMENT_CHALLENGE,),
+        (b"challenge", b"proof"),
+    ),
+    (
+        ports.Role.NATIVE,
+        b"GET",
+        b"/",
+        Operation.NATIVE_RETURN,
+        (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
+        (),
+    ),
+) + tuple(
+    (
+        ports.Role.NATIVE,
+        b"GET",
+        path,
+        Operation.STOCK_READ,
+        (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
+        (),
     )
-    + tuple(
-        (
-            ports.Role.NATIVE,
-            b"GET",
-            path,
-            Operation.STOCK_READ,
-            (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
-            (),
-        )
-        for path in STOCK_STARTUP_READS
-    )
-    + tuple(
-        (
-            ports.Role.NATIVE,
-            b"GET",
-            path,
-            Operation.STOCK_ASSET,
-            (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
-            (),
-        )
-        for path in ASSETS
-    )
+    for path in STOCK_STARTUP_READS
 )
 _PAGE_RULES = (
     tuple(
@@ -558,26 +543,9 @@ _ORIGINAL_OPERATIONS = (
     Operation.ORIGINAL_BOOTSTRAP,
     Operation.ORIGINAL_MOUNT,
 )
-_SESSION_ASSET_RULES = MappingProxyType(
-    {
-        b"GET " + path + b" HTTP/1.1": (
-            ports.Role.NATIVE,
-            b"GET",
-            path,
-            Operation.STOCK_ASSET,
-            (Phase.DOCUMENT_READY, Phase.DOCUMENT_CHALLENGE, Phase.DOCUMENT_PROVED),
-            (),
-        )
-        for path in SESSION_ASSETS
-    }
-)
 
 
 def _stock_asset_spec(path, selected, *, version=compat.PINNED_241_VERSION):
-    if compat.is_pinned_241(version):
-        if path in ASSETS:
-            return ASSETS[path]
-        return SESSION_ASSETS.get(path) if type(selected) is SelectedSession else None
     if compat.is_supported_studio_version(
         version
     ) and compat.is_canonical_stock_asset_path(path):
@@ -816,11 +784,8 @@ def _head(
             for path in selected.reads
             if path != b"/api/project" or session_ready
         )
-        if (preload := _SESSION_ASSET_RULES.get(start)) is not None:
-            selected_rules += (preload,)
     if (
         site.role is ports.Role.NATIVE
-        and not compat.is_pinned_241(stock_version)
         and compat.is_supported_studio_version(stock_version)
         and start.startswith(b"GET ")
         and start.endswith(b" HTTP/1.1")
@@ -881,11 +846,10 @@ def _head(
                 b"x-opencode-workspace",
             }:
                 raise IngressError()
-            if (
-                operation is Operation.STOCK_ASSET
-                and (path in SESSION_ASSETS or not compat.is_pinned_241(stock_version))
-                and fields.keys() & {b"range", b"if-range"}
-            ):
+            if operation is Operation.STOCK_ASSET and fields.keys() & {
+                b"range",
+                b"if-range",
+            }:
                 raise IngressError()
             observed_cookie = _issued_cookie(site, cookie)
         elif cookie is not None:
@@ -1113,6 +1077,8 @@ def _exchange(
             else compat.PINNED_241_VERSION
         ),
     )
+    if operation is Operation.STOCK_ASSET:
+        deadline = max(deadline, monotonic() + _STOCK_ASSET_SECONDS)
     if manager_page is None and (
         operation in _PAGE_ASSETS
         or operation is Operation.NATIVE_BOOTSTRAP
@@ -1279,11 +1245,7 @@ def _exchange(
             if operation is Operation.STOCK_COMPOSER
             else composer.MAX_REPLY
             if operation is Operation.STOCK_CHOICE
-            else (
-                (_STOCK_ENTRY_WIRE_SIZE if selected is not None else _STOCK_ENTRY_SIZE)
-                if compat.is_pinned_241(version)
-                else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
-            )
+            else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
             if operation in (Operation.STOCK_MOUNT, Operation.ORIGINAL_MOUNT)
             else native._MAX_BODY
         )

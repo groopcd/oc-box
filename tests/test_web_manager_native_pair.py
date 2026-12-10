@@ -1626,9 +1626,9 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
                     b"Transfer-Encoding: chunked\r\nContent-Length: 9401\r\n",
                 ),
                 entry_reply[:-2] + b"Trailer: x\r\n\r\n",
-                entry_reply.replace(b"  \r\n0", b" !\r\n0"),
+                entry_reply.replace(b"24b9\r\n", b"24b9;ext=1\r\n"),
                 entry_reply.replace(
-                    b"media-src 'self' data:;", b"media-src 'self' data: blob:;"
+                    b"media-src 'self' data:;", b"media-src 'self' https:;"
                 ),
             ):
                 with self.assertRaises(native.NativePairError):
@@ -2121,8 +2121,8 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
         root = Path(folder)
         with (root / "index.html").open("rb") as stream:
             entry = stream.read(9402)
-        wrong = b"/sw.js"  # A real embedded file, not in this reviewed graph.
-        self.assertNotIn(wrong, ingress.ASSETS)
+        wrong = b"/sw.js"  # A real embedded file, not a canonical local stock asset.
+        self.assertIsNone(ingress._stock_asset_spec(wrong, None))
 
         def raw(body, mime, cache, csp, *, vary=None):
             return (
@@ -2142,7 +2142,7 @@ class OriginalPairTransportTests(GuestOwnerFixture, unittest.TestCase):
             (b"/_assets/index-CZjWBClF.js", "text/javascript"),
         ):
             self.assertIn(path, entry)
-            size, _ = ingress.ASSETS[path]
+            size, _ = ingress._stock_asset_spec(path, None)
             with (root / Path(path.decode("ascii")).name).open("rb") as stream:
                 body = stream.read(size + 1)
             assets["GET " + path.decode("ascii") + " HTTP/1.1"] = (

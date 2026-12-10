@@ -16,18 +16,25 @@ from oc_box import (
 
 
 class StudioCompatTests(unittest.TestCase):
-    def test_version_admission_accepts_241_and_newer_stable_v2_only(self):
-        for ok in ("2.4.1", "2.4.2", "2.4.6", "2.5.0", "2.5.1", "2.10.0"):
+    def test_version_admission_accepts_any_canonical_stable_v2_only(self):
+        for ok in (
+            "2.0.0",
+            "2.2.6",
+            "2.3.2",
+            "2.4.0",
+            "2.4.1",
+            "2.4.2",
+            "2.4.6",
+            "2.5.0",
+            "2.5.1",
+            "2.10.0",
+        ):
             self.assertTrue(compat.is_supported_studio_version(ok), ok)
             self.assertTrue(compat.is_supported_named_native_version(ok), ok)
-        self.assertTrue(compat.is_supported_named_native_version("2.3.2"))
-        self.assertFalse(compat.is_supported_studio_version("2.3.2"))
         for bad in (
             None,
             "",
             "1.19.5",
-            "2.3.0",
-            "2.4.0",
             "2.4.1-dev",
             "2.5.0-rc1",
             "v2.5.0",
@@ -108,21 +115,20 @@ class StudioCompatTests(unittest.TestCase):
             )
         )
 
-    def test_dynamic_250_stock_reply_and_asset_spec(self):
-        spec = ingress._stock_asset_spec(
-            b"/_assets/index-NewHash250.js", None, version="2.5.0"
-        )
-        self.assertEqual(spec, (compat.MAX_DYNAMIC_ASSET_BYTES, None))
-        self.assertIsNone(
-            ingress._stock_asset_spec(
-                b"/_assets/../etc/passwd.js", None, version="2.5.0"
+    def test_dynamic_stock_reply_and_asset_spec_across_2x(self):
+        for version in ("2.2.6", "2.4.1", "2.5.0"):
+            spec = ingress._stock_asset_spec(
+                b"/_assets/index-NewHash250.js", None, version=version
             )
-        )
-        self.assertIsNone(
-            ingress._stock_asset_spec(
-                b"/_assets/index-NewHash250.js", None, version="2.4.1"
+            self.assertEqual(spec, (compat.MAX_DYNAMIC_ASSET_BYTES, None))
+            self.assertIsNone(
+                ingress._stock_asset_spec(
+                    b"/_assets/../etc/passwd.js", None, version=version
+                )
             )
-        )
+            self.assertIsNone(
+                ingress._stock_asset_spec(b"/sw.js", None, version=version)
+            )
 
     def test_session_inbox_columns_allow_250_wake_on_restart_and_refuse_unknown(self):
         base = {

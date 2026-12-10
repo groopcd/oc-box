@@ -160,7 +160,7 @@ class GuestWorkerTests(unittest.TestCase):
         self.assertEqual(worker._guest_owner_record(request, monotonic() + 2), frame())
         self.assertEqual(request.call_args.args, ("GET", "/api/info"))
         self.assertEqual(request.call_args.kwargs["max_body"], 8192)
-        for change in ({"pid": _PID + 1}, {"version": "2.4.0"}):
+        for change in ({"pid": _PID + 1}, {"version": "1.19.5"}):
             request.return_value = native | change
             with self.subTest(change=change), self.assertRaises(worker.FixedError):
                 worker._guest_owner_record(request, monotonic() + 2)

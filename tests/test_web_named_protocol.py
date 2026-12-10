@@ -906,7 +906,7 @@ class NamedNativeWorkerTests(unittest.TestCase):
         for extra in (
             [],
             ["2.4.1-dev"],
-            ["2.4.0"],
+            ["3.0.0"],
             ["1.19.5"],
             ["v2.4.1"],
             ["2.3.2", "2.4.1"],

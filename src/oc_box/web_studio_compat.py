@@ -14,7 +14,7 @@ import re
 import struct
 
 
-STUDIO_MIN_VERSION = (2, 4, 1)
+STUDIO_MIN_VERSION = (2, 0, 0)
 PINNED_241_VERSION = "2.4.1"
 PINNED_241_SHA256 = "ec93043f18f8a6b4d8e71ec9260e292ba6f91b66b142782135d40f0b58b0c152"
 PINNED_241_SIZE = 275163312
@@ -98,7 +98,7 @@ _OPTIONAL_INBOX_COLUMNS = {
 
 COMPAT_WARNINGS = {
     "unsupported-version": (
-        "Studio requires a canonical stable OpenCode 2.4.1 or newer 2.x release. "
+        "Studio requires a canonical stable OpenCode 2.x release. "
         "Ordinary 'oc-box start' remains available."
     ),
     "native-api-info": (
@@ -153,19 +153,19 @@ def parse_studio_version(version):
 
 
 def is_supported_studio_version(version):
-    """Return True for any canonical stable OpenCode 2.x release >= 2.4.1."""
+    """Return True for any canonical stable OpenCode 2.x release."""
     parsed = parse_studio_version(version)
     return parsed is not None and parsed >= STUDIO_MIN_VERSION
 
 
 def is_pinned_241(version):
-    """Return True only for the strictly pinned 2.4.1 acceptance profile."""
+    """Return True only for the 2.4.1 binary-offset fast path."""
     return version == PINNED_241_VERSION
 
 
 def is_supported_named_native_version(version):
-    """Return True for audited 2.3.2 or any canonical stable 2.x >= 2.4.1."""
-    return version == "2.3.2" or is_supported_studio_version(version)
+    """Return True for any canonical stable OpenCode 2.x release."""
+    return is_supported_studio_version(version)
 
 
 def compat_warning(category, version=None):

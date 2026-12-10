@@ -308,7 +308,7 @@ class _DuplexProcess:
             command = _command(binding) if channel is None else None
             owner = binding.owner.owner
             with workspace_control.admission(
-                owner.path, timeout=min(4.0, max(0.0, deadline - monotonic()))
+                owner.path, timeout=min(10.0, max(0.0, deadline - monotonic()))
             ):
                 if not current(deadline):
                     raise GuestExecError()

@@ -194,24 +194,14 @@ def _checked_stock_reply(
     session_limit=None,
     version=compat.PINNED_241_VERSION,
 ):
-    pinned = compat.is_pinned_241(version)
-    manifest_size = manifest_digest = None
+    manifest_size = None
     if asset is not None:
         spec = ingress._stock_asset_spec(asset, selected, version=version)
         if spec is None:
             native._refuse()
-        manifest_size, manifest_digest = spec
-    selected_entry = html and selected is not None
+        manifest_size, _ = spec
     limit = (
-        (
-            (
-                ingress._STOCK_ENTRY_WIRE_SIZE
-                if selected_entry
-                else ingress._STOCK_ENTRY_SIZE
-            )
-            if pinned
-            else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
-        )
+        compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
         if html
         else (manifest_size + _STOCK_ASSET_CHUNK_OVERHEAD)
         if asset is not None
@@ -220,55 +210,33 @@ def _checked_stock_reply(
         else ingress.STOCK_STARTUP_READS.get(startup_path, native._MAX_BODY)
     )
     status, headers, body = native._reply(raw, max_body=limit)
-    chunked = (
-        selected_entry or asset is not None or (not pinned and html)
-    ) and headers.get("transfer-encoding") == ["chunked"]
+    chunked = (html or asset is not None) and headers.get("transfer-encoding") == [
+        "chunked"
+    ]
     if chunked:
         if "content-length" in headers:
             native._refuse()
-        if pinned and asset is None:
-            # Exact stock entry framing only: a single known-size chunk, no
-            # extensions, trailers, content coding or ambiguous CL/TE pair.
-            prefix, suffix = ingress._STOCK_ENTRY_CHUNK
-            if (
-                len(body) != ingress._STOCK_ENTRY_WIRE_SIZE
-                or not body.startswith(prefix)
-                or not body.endswith(suffix)
-            ):
-                native._refuse()
-            body = body[len(prefix) : -len(suffix)]
-        else:
-            decoded = compat.decode_chunked_body(
-                body,
-                max_body=(
-                    manifest_size
-                    if asset is not None
-                    else compat.MAX_DYNAMIC_ENTRY_BYTES
-                ),
-            )
-            if decoded is None:
-                native._refuse()
-            body = decoded
-    pinned_entry = (
-        (
-            html
-            and len(body) == ingress._STOCK_ENTRY_SIZE
-            and sha256(body).hexdigest() == _ENTRY_SHA256
+        decoded = compat.decode_chunked_body(
+            body,
+            max_body=(
+                manifest_size if asset is not None else compat.MAX_DYNAMIC_ENTRY_BYTES
+            ),
         )
-        if pinned
-        else (
-            html
-            and 0 < len(body) <= compat.MAX_DYNAMIC_ENTRY_BYTES
-            and "content-security-policy" in headers
-        )
+        if decoded is None:
+            native._refuse()
+        body = decoded
+    stock_entry = (
+        html
+        and 0 < len(body) <= compat.MAX_DYNAMIC_ENTRY_BYTES
+        and "content-security-policy" in headers
     )
     extra_headers = (
         {"content-security-policy", "x-content-type-options"}
-        if (pinned_entry or asset is not None)
+        if (stock_entry or asset is not None)
         else set()
     )
     if chunked:
-        if html and not pinned_entry:
+        if html and not stock_entry:
             native._refuse()
         extra_headers.add("transfer-encoding")
     cache = headers.get("cache-control", ["no-store"])
@@ -310,21 +278,11 @@ def _checked_stock_reply(
             )
         csp_values = headers.get("content-security-policy")
         csp_ok = (
-            csp_values == [_CHUNKED_ASSET_CSP if chunked else _ASSET_CSP]
-            if pinned
-            else (
-                isinstance(csp_values, list)
-                and len(csp_values) == 1
-                and compat.validate_stock_csp(
-                    csp_values[0], allow_inline_script_hash=False
-                )
-            )
+            isinstance(csp_values, list)
+            and len(csp_values) == 1
+            and compat.validate_stock_csp(csp_values[0], allow_inline_script_hash=False)
         )
-        body_ok = (
-            (len(body) == manifest_size and sha256(body).hexdigest() == manifest_digest)
-            if pinned
-            else (0 < len(body) <= manifest_size)
-        )
+        body_ok = 0 < len(body) <= manifest_size
         if (
             mime not in mimes
             or not body_ok
@@ -340,16 +298,7 @@ def _checked_stock_reply(
         ):
             native._refuse()
         return False
-    # Native 2.4+ also varies selected-session replies by Accept-Encoding,
-    # even with the fixed identity request and no Content-Encoding.
-    accepted_vary = (
-        (["Origin"], ["Origin, Accept-Encoding"])
-        if selected_entry
-        or session_limit is not None
-        or startup_path is not None
-        or not pinned
-        else (["Origin"],)
-    )
+    accepted_vary = (["Origin"], ["Origin, Accept-Encoding"])
     if headers.get("vary", ["Origin"]) not in accepted_vary or cache not in (
         ["no-store"],
         ["no-cache"],
@@ -358,23 +307,19 @@ def _checked_stock_reply(
     if html:
         csp_values = headers.get("content-security-policy")
         entry_csp_ok = (
-            csp_values == [_CHUNKED_ENTRY_CSP if chunked else _ENTRY_CSP]
-            if pinned
-            else (
-                isinstance(csp_values, list)
-                and len(csp_values) == 1
-                and compat.validate_stock_csp(
-                    csp_values[0], allow_inline_script_hash=True, entry_body=body
-                )
+            isinstance(csp_values, list)
+            and len(csp_values) == 1
+            and compat.validate_stock_csp(
+                csp_values[0], allow_inline_script_hash=True, entry_body=body
             )
         )
         if (
             mime
             not in ("text/html", "text/html; charset=utf-8", "text/html;charset=utf-8")
             or not body.lstrip().lower().startswith((b"<!doctype html", b"<html"))
-            or (not pinned_entry and len(body) > native._MAX_BODY)
+            or (not stock_entry and len(body) > native._MAX_BODY)
             or (
-                pinned_entry
+                stock_entry
                 and (
                     not entry_csp_ok
                     or headers.get("x-content-type-options") != ["nosniff"]
@@ -385,7 +330,7 @@ def _checked_stock_reply(
             native._refuse()
     elif mime != "application/json":
         native._refuse()
-    return pinned_entry
+    return stock_entry
 
 
 _PROJECT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -1349,15 +1294,7 @@ class OriginalPairTransport:
                 )
             mount = "/" if profile is None else profile.mount.decode("ascii")
             ver = scope.identity.version
-            limit = (
-                (
-                    ingress._STOCK_ENTRY_WIRE_SIZE
-                    if profile is not None
-                    else ingress._STOCK_ENTRY_SIZE
-                )
-                if compat.is_pinned_241(ver)
-                else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
-            )
+            limit = compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
             raw = fetch(mount, max_body=limit, accept="text/html")
             pinned_entry = _checked_stock_reply(
                 raw, site, html=True, selected=profile, version=ver

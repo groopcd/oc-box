@@ -86,7 +86,6 @@ _WEB_RUNTIME_FILES = (
     "web_manager_possession.py",
     "web_manager_native_pair.py",
     "web_manager_native_events.py",
-    "web_manager_stock_manifest.py",
     "web_manager_stock_session.py",
     "web_manager_stock_send.py",
     "web_manager_stock_composer.py",
