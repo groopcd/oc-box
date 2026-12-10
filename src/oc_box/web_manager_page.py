@@ -48,7 +48,7 @@ _HTML = (
     b'<meta name="viewport" content="width=device-width, initial-scale=1">\n'
     b"<main><h1>Studio manager</h1>:mode:\n"
     b'<p id="studio-launch" role="status">Starting the Studio launch.</p>\n'
-    b'<div id="studio-frame" data-native-origin=":native:"></div>:chat:\n'
+    b':chat:<div id="studio-frame" data-native-origin=":native:"></div>\n'
     b'<button id="studio-approval-check" type="button" hidden>Show approved panels</button>\n'
     b'<nav id="studio-approved-panels" aria-label="Approved workspace panels" hidden></nav>\n'
     b'<div id="studio-status" hidden></div>'

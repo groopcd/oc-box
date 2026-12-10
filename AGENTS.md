@@ -654,6 +654,13 @@ without modifying the parent environment. Verify `gh api user` reports
 `groopcd` before publishing. Pass Git credential helpers per command rather
 than storing tokens or changing global authentication settings.
 
+GitHub Immutable Releases are enabled on `groopcd/oc-box` and required by the
+Studio release pipeline (`tools/studio_release.py` / `.github/workflows/publish.yml`).
+Always create GitHub releases as **drafts**, upload all release assets (`wheel`,
+`sdist`, `SHA256SUMS`, `validated-identity.json`, and any other attachments) to
+the draft first, and **then** publish the draft. Once published, GitHub locks
+the tag and assets so post-publish asset uploads or tag moves will fail.
+
 Starting with 1.8, stable series use an even minor and development series use an
 odd minor (1.8/1.9, 2.0/2.1, 2.2/2.3). The development identity is
 `1.9.N.dev0+gHASH`, with N derived from the full Git commit count minus the 1.0.0

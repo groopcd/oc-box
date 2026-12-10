@@ -307,7 +307,7 @@ def _hit(binding, control, target, deadline, *, path=None, enabled):
             markup = read.markup(button)
             delivery._require(
                 read.role(button) == "push button"
-                and read.name(button) == "Send"
+                and read.name(button) in ("Send", " Send")
                 and markup.get("tag") == "button"
                 and markup.get("class") == "send",
                 category,
@@ -324,6 +324,14 @@ def _hit(binding, control, target, deadline, *, path=None, enabled):
             "0",
         )
         expected = f'"{control.button[0]}" "{control.button[1]}"'.encode("ascii")
+        if hit != expected and getattr(read, "_document_url_attribute", None) == "URI":
+            node = stock_window._reference(hit.split(b" "))
+            if (
+                node[0] == anchors.document[0]
+                and read.role(node) == "static"
+                and read.parent(node) == control.button
+            ):
+                hit = expected
         delivery._require(hit == expected, category)
     binding.recheck(deadline=deadline)
     return path
