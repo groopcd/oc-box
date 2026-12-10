@@ -1159,6 +1159,378 @@ def api(box, data, connection, method, target, value=None, *, timeout=60):
 
 _DEFAULT_API = api
 
+_EXIT_JOB_CANCEL_WORKER = r"""import base64, http.client, json, math, os, re, socket, sys, time
+from urllib.parse import quote, urlparse
+
+os.environ.clear()
+os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+os.umask(0o077)
+
+MAX_STDIN = 16384
+MAX_JOBS_BODY = 4 * 1024 * 1024
+MAX_CANCEL_BODY = 65536
+MAX_JOBS = 128
+ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
+def emit(supported, cancelled):
+    sys.stdout.write(
+        json.dumps(
+            {"supported": bool(supported), "cancelled": int(cancelled)},
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+
+
+def read_bounded(resp, sock, limit, deadline):
+    if resp.length is not None and resp.length > limit:
+        raise ValueError("oversized")
+    chunks = []
+    total = 0
+    while not resp.isclosed():
+        left = deadline - time.monotonic()
+        if not math.isfinite(left) or left <= 0:
+            raise TimeoutError("deadline")
+        if sock is not None:
+            sock.settimeout(min(5.0, left))
+        chunk = resp.read(min(65536, limit + 1 - total))
+        if not chunk:
+            if resp.length:
+                raise http.client.IncompleteRead(b"".join(chunks), resp.length)
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ValueError("oversized")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def main():
+    raw = sys.stdin.buffer.read(MAX_STDIN + 1)
+    if not raw or len(raw) > MAX_STDIN:
+        emit(False, 0)
+        return
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except Exception:
+        emit(False, 0)
+        return
+    if not isinstance(cfg, dict):
+        emit(False, 0)
+        return
+    url = cfg.get("url")
+    password = cfg.get("password")
+    timeout = cfg.get("timeout", 8.0)
+    if (
+        not isinstance(url, str)
+        or not isinstance(password, str)
+        or not password
+        or len(password) > 4096
+        or "\0" in password
+        or isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        emit(False, 0)
+        return
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        emit(False, 0)
+        return
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or not port
+        or not (1 <= port <= 65535)
+        or parsed.netloc != f"127.0.0.1:{port}"
+        or parsed.path not in ("", "/")
+        or parsed.params
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        emit(False, 0)
+        return
+
+    auth = "Basic " + base64.b64encode(
+        ("opencode:" + password).encode("utf-8")
+    ).decode("ascii")
+    del cfg, password, raw
+
+    deadline = time.monotonic() + min(float(timeout), 30.0)
+    conn = None
+
+    def close_conn():
+        nonlocal conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+
+    def request(method, path, limit):
+        nonlocal conn
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("deadline")
+        headers = {
+            "Authorization": auth,
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+        }
+        try:
+            if conn is None:
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", port, timeout=min(5.0, left)
+                )
+                conn.connect()
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            elif conn.sock is not None:
+                conn.sock.settimeout(min(5.0, left))
+            body_out = b"" if method == "POST" else None
+            conn.request(method, path, body=body_out, headers=headers)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("deadline")
+            if conn.sock is not None:
+                conn.sock.settimeout(min(5.0, left))
+            resp = conn.getresponse()
+            status = resp.status
+            if (method == "GET" and status != 200) or (
+                method == "POST" and status not in (200, 204)
+            ):
+                close_conn()
+                return status, b""
+            data = read_bounded(resp, conn.sock, limit, deadline)
+            if (
+                resp.will_close
+                or (resp.getheader("connection") or "").lower() == "close"
+            ):
+                close_conn()
+            return status, data
+        except Exception:
+            close_conn()
+            raise
+
+    try:
+        try:
+            status, body = request("GET", "/api/experimental/job", MAX_JOBS_BODY)
+        except Exception:
+            emit(False, 0)
+            return
+        if status != 200:
+            emit(False, 0)
+            return
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else None
+        except Exception:
+            emit(False, 0)
+            return
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            emit(False, 0)
+            return
+
+        job_ids = []
+        seen = set()
+        for item in payload["data"]:
+            if len(job_ids) >= MAX_JOBS:
+                break
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") != "running":
+                continue
+            jid = item.get("id")
+            if (
+                not isinstance(jid, str)
+                or jid in (".", "..")
+                or ID_RE.fullmatch(jid) is None
+                or jid in seen
+            ):
+                continue
+            seen.add(jid)
+            job_ids.append(jid)
+
+        cancelled = 0
+        supported = True
+        for jid in job_ids:
+            if time.monotonic() >= deadline:
+                break
+            path = "/api/experimental/job/" + quote(jid, safe="") + "/cancel"
+            reused = conn is not None
+            try:
+                status, _ = request("POST", path, MAX_CANCEL_BODY)
+            except (
+                http.client.RemoteDisconnected,
+                http.client.CannotSendRequest,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+            ):
+                if not reused or time.monotonic() >= deadline:
+                    break
+                try:
+                    status, _ = request("POST", path, MAX_CANCEL_BODY)
+                except Exception:
+                    break
+            except Exception:
+                break
+            if status in (404, 405, 501):
+                if cancelled == 0:
+                    supported = False
+                break
+            if status in (401, 403):
+                break
+            if status in (200, 204):
+                cancelled += 1
+        emit(supported, cancelled)
+    finally:
+        close_conn()
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def cancel_background_jobs_on_exit(box, data, connection, *, timeout=8.0):
+    """Best-effort capability-checked cancellation of live V2 background jobs on exit.
+
+    Only called by the owning shutdown path after all attached clients have
+    detached and right before ``wait_history``. Never raises or blocks shutdown.
+    """
+    if __package__:
+        from . import opencode_compat
+    else:
+        import opencode_compat
+
+    try:
+        if not isinstance(data, dict) or not isinstance(connection, dict):
+            return 0
+        release = data.get("opencode_version")
+        if not isinstance(release, str) or opencode_compat.major(release) != 2:
+            return 0
+        container = data.get("container")
+        if not isinstance(container, str) or not container:
+            return 0
+        url = connection.get("url")
+        password = connection.get("password")
+        if (
+            not isinstance(url, str)
+            or not isinstance(password, str)
+            or not password
+            or len(password) > 4096
+            or "\0" in password
+        ):
+            return 0
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            return 0
+        parsed = urlparse(url)
+        port = parsed.port
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname != "127.0.0.1"
+            or not port
+            or not (1 <= port <= 65535)
+            or parsed.netloc != f"127.0.0.1:{port}"
+            or parsed.path not in ("", "/")
+            or parsed.params
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            return 0
+
+        safeguard = getattr(box, "runtime_safeguard", None)
+        guarded = safeguard.current() if safeguard else None
+        guarded_container = (
+            guarded.record.container
+            if guarded and getattr(guarded, "record", None) is not None
+            else connection.get("_runtime_container")
+        )
+        pinned = getattr(guarded, "engine_env", None)
+        if pinned is None and "id" in data:
+            pinned = _borrowed_device_engine(data, guarded_container)
+        if data.get("devices") and guarded_container and pinned is None:
+            return 0
+        target_container = (
+            guarded_container
+            if isinstance(guarded_container, str) and guarded_container
+            else container
+        )
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", target_container):
+            return 0
+        env = dict(pinned) if pinned is not None else box.maintenance_host_env()
+        command = [
+            "podman",
+            *(("--remote=false",) if pinned is not None else ()),
+            "exec",
+            "-i",
+            "--workdir",
+            "/",
+            target_container,
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "LANG=C.UTF-8",
+            "python3",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            _EXIT_JOB_CANCEL_WORKER,
+        ]
+        bounded_timeout = min(float(timeout), 30.0)
+        worker_timeout = max(0.05, bounded_timeout - min(1.0, bounded_timeout * 0.15))
+        payload = json.dumps(
+            {"url": url, "password": password, "timeout": worker_timeout},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(payload) > MAX_CONTROL:
+            return 0
+        result = subprocess.run(
+            command,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=bounded_timeout,
+            check=False,
+        )
+        if (
+            result.returncode != 0
+            or not result.stdout
+            or len(result.stdout) > MAX_CONTROL
+        ):
+            return 0
+        parsed_reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
+        if (
+            not isinstance(parsed_reply, dict)
+            or set(parsed_reply) != {"supported", "cancelled"}
+            or type(parsed_reply["supported"]) is not bool
+            or type(parsed_reply["cancelled"]) is not int
+            or not 0 <= parsed_reply["cancelled"] <= 128
+        ):
+            return 0
+        return parsed_reply["cancelled"] if parsed_reply["supported"] else 0
+    except Exception:
+        return 0
+
 
 def confirm_guarded_owner(box, data, connection, expected, deadline):
     """A fresh lease frame carries credentials, not the native release."""

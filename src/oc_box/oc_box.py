@@ -6322,6 +6322,15 @@ def launch_client(path, data, args, version, exported, owner=None):
                 outcome="failure",
             )
         if owner:
+            if (
+                getattr(owner, "closing", False) is True
+                and type(getattr(owner, "clients", None)) is int
+                and owner.clients == 0
+                and opencode_compat.major(version) == 2
+            ):
+                workspace_service.cancel_background_jobs_on_exit(
+                    sys.modules[__name__], data, owner.connection
+                )
             with loading_stage(
                 "Waiting for OpenCode activity to settle", stage="history-wait"
             ):
