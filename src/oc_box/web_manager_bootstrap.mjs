@@ -359,7 +359,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
     const wait = new AbortController();
     const cancel = () => wait.abort();
     controller.signal.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(cancel, 12000);
+    const timer = setTimeout(cancel, 30000);
     try {
       const frame = stockFrame = document.createElement("iframe");
       frame.title = "Original OpenCode";

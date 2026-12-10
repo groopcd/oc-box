@@ -294,7 +294,7 @@ class _DuplexProcess:
             start_new_session=True,
         )
 
-    def start(self, binding, *, deadline, current, running=None):
+    def start(self, binding, *, deadline, current, running=None, inspect=True):
         self._begin(deadline)
         try:
             resident = _resident_lease(binding)
@@ -308,12 +308,12 @@ class _DuplexProcess:
             command = _command(binding) if channel is None else None
             owner = binding.owner.owner
             with workspace_control.admission(
-                owner.path, timeout=min(2.0, max(0.0, deadline - monotonic()))
+                owner.path, timeout=min(4.0, max(0.0, deadline - monotonic()))
             ):
                 if not current(deadline):
                     raise GuestExecError()
                 if resident is not None and (
-                    resident.current(deadline, inspect=True) is not binding.identity
+                    resident.current(deadline, inspect=inspect) is not binding.identity
                     or _bound_socket_client(resident.owner, resident.identity)
                     is not channel
                     or not current(deadline)

@@ -1258,7 +1258,7 @@ class OriginalPairTransport:
 
         scope = self._relay_scope(self._listening._scope)
 
-        def fetch(path, *, max_body=native._MAX_BODY, accept=None):
+        def fetch(path, *, max_body=native._MAX_BODY, accept=None, inspect=True):
             return self._exchange(
                 scope,
                 _wire(site, "GET", path, cookie=cookie, accept=accept),
@@ -1268,6 +1268,7 @@ class OriginalPairTransport:
                 workers=coordinator._workers,
                 use=use,
                 reply_limit=native._MAX_HEAD + 4 + max_body,
+                inspect=inspect,
             )
 
         def checked_output(raw, *, assets_linked=False, session_project=None):
@@ -1292,6 +1293,7 @@ class OriginalPairTransport:
                 path.decode("ascii"),
                 max_body=size + _STOCK_ASSET_CHUNK_OVERHEAD,
                 accept=_ASSET_MIME[path.rsplit(b".", 1)[1]][0],
+                inspect=False,
             )
             _checked_stock_reply(
                 raw, site, html=False, asset=path, selected=attempt.profile, version=ver
@@ -2581,6 +2583,7 @@ class OriginalPairTransport:
         dispatched=None,
         admit_effect=False,
         pre_pair_selection=False,
+        inspect=True,
     ):
         counted = _Counted()
         if workers is None:
@@ -2605,6 +2608,7 @@ class OriginalPairTransport:
                 scope,
                 deadline=deadline,
                 current=current,
+                inspect=inspect,
                 **({"running": left} if resident is not None else {}),
             )
             left()
