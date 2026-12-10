@@ -1185,8 +1185,9 @@ class InstalledForeground:
             )
             and (
                 (archive_operation == "earlier-grant")
-                == (earlier_grant_fd is not None and earlier_container is not None)
+                == (earlier_container is not None)
             )
+            and (earlier_grant_fd is None or archive_operation == "earlier-grant")
         )
         environment = dict(os.environ)
         if archive_browser is not None:
@@ -1208,8 +1209,10 @@ class InstalledForeground:
             self._permit = b"OSFA" + self._permit[4:] + browser_code
             if archive_operation == "earlier-grant":
                 require(
-                    type(earlier_grant_fd) is int
-                    and earlier_grant_fd >= 3
+                    (
+                        earlier_grant_fd is None
+                        or (type(earlier_grant_fd) is int and earlier_grant_fd >= 3)
+                    )
                     and type(earlier_container) is str
                     and re.fullmatch(r"[a-f0-9]{64}", earlier_container)
                 )
@@ -1309,13 +1312,25 @@ class InstalledForeground:
     def process(self):
         return self._process
 
-    def authorize(self):
+    def authorize(self, *, earlier_grant_fd=None):
         """Release one attempt; the Popen and PTY stay with the caller."""
+        grant_fd = (
+            earlier_grant_fd if earlier_grant_fd is not None else self._earlier_grant_fd
+        )
         require(
             os.getpid() == self._parent
             and threading.current_thread() is threading.main_thread()
             and not self._authorization_spent
             and self._permission.fileno() >= 3
+            and (
+                (
+                    self._archive_operation == "earlier-grant"
+                    and type(grant_fd) is int
+                    and grant_fd >= 3
+                )
+                if grant_fd is not None or self._archive_operation == "earlier-grant"
+                else True
+            )
         )
         self._authorization_spent = True
         wire = self._permission
@@ -1360,12 +1375,12 @@ class InstalledForeground:
                     process, wire, self._archive_browser, self._archive_operation
                 )
             if self._controls is None:
-                if self._earlier_grant_fd is not None:
+                if grant_fd is not None:
                     ancillary = [
                         (
                             socket.SOL_SOCKET,
                             socket.SCM_RIGHTS,
-                            struct.pack("=i", self._earlier_grant_fd),
+                            struct.pack("=i", grant_fd),
                         )
                     ]
                     require(
@@ -3662,7 +3677,6 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                                 original.root,
                                 archive_browser=name,
                                 archive_operation="earlier-grant",
-                                earlier_grant_fd=grant_relay.primary_fd(),
                                 earlier_container=original.container_id,
                             )
                             try:

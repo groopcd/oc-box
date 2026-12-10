@@ -767,7 +767,8 @@ def run_earlier(
         )
         browser.start(deadline=_until(deadline))
         operator.prepare("blank", deadline=_until(deadline))
-        owner.authorize()
+        with grant_relay.primary_fd() as earlier_fd:
+            owner.authorize(earlier_grant_fd=earlier_fd)
         held = owner._archive_result.held
         foreground_invitation.review_owner(
             owner.master,
