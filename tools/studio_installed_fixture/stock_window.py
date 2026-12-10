@@ -552,6 +552,32 @@ class SendControl:
     button: _Ref
 
 
+_MEMORY_SUFFIX = re.compile(r" - Memory usage - [0-9]+(?:\.[0-9]+)? [KMG]?B")
+
+
+def _tab_matches(name, title):
+    if name == title:
+        return True
+    return (
+        isinstance(name, str)
+        and name.startswith(title)
+        and _MEMORY_SUFFIX.fullmatch(name[len(title) :]) is not None
+    )
+
+
+def _frame_active(read, state):
+    if _has(state, _ACTIVE, _SHOWING, _VISIBLE) and not _has(state, _ICONIFIED):
+        return True
+    # Stock Chromium 157 / Brave 157 on Linux X11 exposes ENABLED/SENSITIVE/
+    # SHOWING/VISIBLE on its top-level frame without ATK_STATE_ACTIVE; Xorg
+    # focus is independently enforced by xorg_click_scope/x11_collect.
+    return (
+        read._document_url_attribute == "URI"
+        and _has(state, _SHOWING, _VISIBLE, _ENABLED, _SENSITIVE)
+        and not _has(state, _ICONIFIED)
+    )
+
+
 def _window(read, child, labels, expected_url):
     blank = expected_url == _BLANK_URL
     bus_id = read.bus_id()
@@ -578,10 +604,7 @@ def _window(read, child, labels, expected_url):
         "stock-frame-unverified",
     )
     state = read.state(frame)
-    _require(
-        _has(state, _ACTIVE, _SHOWING, _VISIBLE) and not _has(state, _ICONIFIED),
-        "stock-frame-not-active",
-    )
+    _require(_frame_active(read, state), "stock-frame-not-active")
 
     # Traverse only the browser chrome; never enter a page, native iframe or
     # foreign object tree. The one shown outer web document is identified below.
@@ -606,6 +629,12 @@ def _window(read, child, labels, expected_url):
                 documents.append(node)
             continue
         if role == "page tab list":
+            if (
+                read._document_url_attribute == "URI"
+                and not _has(read.state(node), _SHOWING, _VISIBLE)
+                and not read.children(node)
+            ):
+                continue
             lists.append(node)
             in_tabs = True
         elif role == "page tab":
@@ -618,7 +647,7 @@ def _window(read, child, labels, expected_url):
     _require(
         _has(read.state(tab_list), _SHOWING, _VISIBLE)
         and _has(read.state(tab), _SELECTED, _SHOWING, _VISIBLE)
-        and (blank or read.name(tab) == _STUDIO),
+        and (blank or _tab_matches(read.name(tab), _STUDIO)),
         "stock-tab-unverified",
     )
     _require(
@@ -631,8 +660,7 @@ def _window(read, child, labels, expected_url):
     # Reread the critical state at the end of the bounded chrome walk.
     state = read.state(frame)
     _require(
-        _has(state, _ACTIVE, _SHOWING, _VISIBLE)
-        and not _has(state, _ICONIFIED)
+        _frame_active(read, state)
         and _has(read.state(tab_list), _SHOWING, _VISIBLE)
         and _has(read.state(tab), _SELECTED, _SHOWING, _VISIBLE)
         and _has(read.state(document), _SHOWING, _VISIBLE)

@@ -120,6 +120,12 @@ def _chrome(read, anchors, frame, url, title):
         if role in ("dialog", "alert", "file chooser"):
             ax._require(not _shown(read, node), _SCOPE)
         if role == "page tab list":
+            if (
+                read._document_url_attribute == "URI"
+                and not _shown(read, node)
+                and not read.children(node)
+            ):
+                continue
             lists.append(node)
             tab_list = node
         elif role == "page tab":
@@ -136,7 +142,7 @@ def _chrome(read, anchors, frame, url, title):
     )
     ax._require(
         _selected_document(read, window, url)
-        and read.name(window.tab) == title
+        and ax._tab_matches(read.name(window.tab), title)
         and read.name(window.document) == title,
         _SCOPE,
     )
@@ -345,7 +351,17 @@ class _TerminalWindow:
                     ax._has(state, *_SHOWN) and not ax._has(state, ax._ICONIFIED)
                     for state in states
                 )
-                and sum(ax._has(state, ax._ACTIVE) for state in states) == 1
+                and (
+                    sum(ax._has(state, ax._ACTIVE) for state in states) == 1
+                    or (
+                        read._document_url_attribute == "URI"
+                        and not any(ax._has(state, ax._ACTIVE) for state in states)
+                        and all(
+                            ax._has(state, ax._ENABLED, ax._SENSITIVE)
+                            for state in states
+                        )
+                    )
+                )
                 and _selected_document(read, anchors, binding._url)
                 and (extra is None or _selected_document(read, extra[0], ax._BLANK_URL))
                 and _frames(read, anchors, pid, binding._labels, count) == frames,
