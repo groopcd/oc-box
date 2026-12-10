@@ -135,7 +135,8 @@ class ResidentExecCustody:
 
     def _check_outer(self, deadline):
         retirement._remaining(deadline)
-        _require(self._on_owner_thread() and self._current(deadline) is self._scope)
+        fence_until = min(deadline, monotonic() + fence._MAX_SECONDS)
+        _require(self._on_owner_thread() and self._current(fence_until) is self._scope)
         self._check_handles(deadline)
 
     def _check_handles(self, deadline):

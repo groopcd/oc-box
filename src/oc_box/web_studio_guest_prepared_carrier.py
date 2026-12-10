@@ -540,7 +540,8 @@ class Custody(host.ResidentExecCustody):
         # grant, and READY adoption all recheck the full original workspace.
         _require(self._on_owner_thread())
         self._check_handles(deadline)
-        self._run.check_exec_custody(deadline=deadline)
+        fence_until = min(deadline, monotonic() + host.fence._MAX_SECONDS)
+        self._run.check_exec_custody(deadline=fence_until)
 
     def _check_retirement_query_read(self, deadline, ticket):
         # A query fragment conveys no authority. Keep the original pipes and

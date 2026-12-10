@@ -13,8 +13,8 @@ from . import (
 
 _CATEGORY = "installed-stock-tab-enrollment-unverified"
 _OWNERS = {
-    "brave": ("primary", "repeat", "backup", "restore", "session-backup"),
-    "firefox": ("primary", "backup", "restore", "session-backup"),
+    "brave": ("earlier", "primary", "repeat", "backup", "restore", "session-backup"),
+    "firefox": ("earlier", "primary", "backup", "restore", "session-backup"),
 }
 
 
