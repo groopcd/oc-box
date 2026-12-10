@@ -2086,11 +2086,12 @@ def _approval_modules(source, commit, pins, *, deadline_ns):
     """Load approval code from exact root Git bytes, with no checkout on sys.path."""
     fixture = "_studio_ordered_conversion_fixture"
     roots = {"oc_box": "src/oc_box", fixture: _FIXTURES}
+    donors = {Path(leaf).stem: leaf for leaf in _PROVIDER_DONORS}
     require(
         not any(
             name == package or name.startswith(package + ".")
             for name in sys.modules
-            for package in roots
+            for package in (*roots, *donors)
         )
     )
     git = clean_git(
@@ -2102,6 +2103,8 @@ def _approval_modules(source, commit, pins, *, deadline_ns):
             self.loaded = []
 
         def find_spec(self, name, _path=None, _target=None):
+            if name in donors:
+                return spec_from_loader(name, self, is_package=False)
             root, _, child = name.partition(".")
             if root not in roots:
                 return None
@@ -2112,14 +2115,20 @@ def _approval_modules(source, commit, pins, *, deadline_ns):
             return None
 
         def exec_module(self, module):
-            root, _, member = module.__name__.partition(".")
-            self.loaded.append(module.__name__)
+            name = module.__name__
+            self.loaded.append(name)
             require(len(self.loaded) <= 256)
-            if root == fixture and not member:
-                return
-            leaf = (member or "__init__") + ".py"
-            relative = roots[root] + "/" + leaf
-            expected = pins[leaf] if root == fixture else None
+            if name in donors:
+                leaf = donors[name]
+                relative = "tests/" + leaf
+                expected = None
+            else:
+                root, _, member = name.partition(".")
+                if root == fixture and not member:
+                    return
+                leaf = (member or "__init__") + ".py"
+                relative = roots[root] + "/" + leaf
+                expected = pins[leaf] if root == fixture else None
             path = _guest_root_path(source / relative)
             _, code = read_pin(
                 path,
