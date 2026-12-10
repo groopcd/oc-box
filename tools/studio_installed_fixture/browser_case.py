@@ -826,7 +826,6 @@ def run_earlier(
         operator.prepare("close-browser", deadline=close_deadline)
         result = browser.observe_exit(deadline=close_deadline)
         _require(type(result) is stock_browser.BrowserExit and result.ordinary_exit)
-        operator.finish_workflow(deadline=_until(deadline))
         foreground_invitation.disconnect_reviewed_owner(
             owner.master, held, deadline=_until(deadline)
         )
@@ -835,6 +834,7 @@ def run_earlier(
             held.exit_code == owner.process.returncode == 0 and not held.custody_lost
         )
         _verify_stopped(original, deadline)
+        operator.finish_workflow(deadline=_until(deadline))
     finally:
         if owner is not None:
             owner.refuse()
