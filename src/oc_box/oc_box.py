@@ -2663,6 +2663,7 @@ def maintenance_command(data):
             "exec",
             "-i",
             "-t",
+            "--detach-keys=",
             "--workdir",
             container_project(data),
             data["container"],

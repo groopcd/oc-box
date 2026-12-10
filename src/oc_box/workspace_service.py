@@ -931,7 +931,7 @@ def client_command(
     # An embedded client has its own local PTY even when the dashboard's
     # Python stdio isn't a TTY (e.g. headless terminal protocol fixtures).
     if force_tty or (interactive and sys.stdin.isatty() and sys.stdout.isatty()):
-        command.append("-t")
+        command.extend(["-t", "--detach-keys="])
     command.extend(
         [
             "--workdir",
