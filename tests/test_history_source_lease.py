@@ -2471,6 +2471,113 @@ class Database24Tests(unittest.TestCase):
                     self.check()
                 self.assertEqual(self.database.read_bytes(), before)
 
+    def test_r24_plus_admits_done_automation_history_and_refuses_other_rows(self):
+        insert = (
+            "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
+            "status,time_created,time_updated) VALUES (?,'p','/p','a','{}',"
+            "'UTC','{}',?,1,1)"
+        )
+        self.create()
+        self.update(insert, ("done_main", "done"))
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(insert, ("done_wal", "done"))
+            writer.commit()
+            wal = self.database.with_name(self.database.name + "-wal")
+            self.assertTrue(wal.is_file())
+            before = (self.database.read_bytes(), wal.read_bytes())
+            for version in ("2.4.0", "2.4.1", "2.4.5", "2.5.0", "2.5.1", "2.6.0"):
+                for preflight in (True, False):
+                    with self.subTest(version=version, preflight=preflight):
+                        self.assertIsNone(self.check(version, preflight=preflight))
+            self.assertEqual((self.database.read_bytes(), wal.read_bytes()), before)
+
+            # Mixing non-done status (including WAL-only) refuses with schedule-present.
+            for status in (
+                "active",
+                "paused",
+                "cancelled",
+                "unknown",
+                "",
+                "DONE",
+                b"done",
+            ):
+                with self.subTest(mixed_status=status):
+                    writer.execute("DELETE FROM automation WHERE id = 'mixed'")
+                    writer.execute(insert, ("mixed", status))
+                    writer.commit()
+                    snap = (self.database.read_bytes(), wal.read_bytes())
+                    for version in ("2.4.1", "2.5.1", "2.6.0"):
+                        for preflight in (True, False):
+                            with self.assertRaisesRegex(
+                                bridge.HistorySourceError, "^schedule-present$"
+                            ):
+                                self.check(version, preflight=preflight)
+                    self.assertEqual(
+                        (self.database.read_bytes(), wal.read_bytes()), snap
+                    )
+            writer.execute("DELETE FROM automation WHERE id = 'mixed'")
+            writer.commit()
+            self.assertIsNone(self.check("2.5.1", preflight=False))
+
+        # Audited 2.4.3 disconnect startup path admits done history and refuses others.
+        self.create_243()
+        self.update(insert, ("done_243", "done"))
+        self.inspect_243()
+        for status in ("active", "paused", "unknown", ""):
+            with self.subTest(audited_243_status=status):
+                self.update("DELETE FROM automation WHERE id = 'bad_243'")
+                self.update(insert, ("bad_243", status))
+                self.assert_243_refused("schedule-present")
+
+        # Crafted NULL and integer storage in automation.status refuse.
+        for label, column_type, value in (
+            ("null", "TEXT", None),
+            ("integer", "INTEGER", 1),
+        ):
+            with self.subTest(crafted_type=label):
+                self.create()
+                relaxed = AUTOMATION_SCHEMA.replace(
+                    "status TEXT NOT NULL DEFAULT 'active'",
+                    f"status {column_type}",
+                )
+                with (
+                    contextlib.closing(sqlite3.connect(self.database)) as connection,
+                    connection,
+                ):
+                    connection.execute("DROP TABLE automation")
+                    connection.execute(relaxed)
+                    connection.execute(insert, ("done_row", "done"))
+                    connection.execute(insert, ("bad_row", value))
+                    connection.execute("PRAGMA writable_schema=ON")
+                    connection.execute(
+                        "UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'automation'",
+                        (AUTOMATION_SCHEMA,),
+                    )
+                with self.assertRaisesRegex(
+                    bridge.HistorySourceError, "^schedule-present$"
+                ):
+                    self.check("2.5.1", preflight=False)
+
+        # Exceeding MAX_DONE_AUTOMATIONS refuses with schedule-present.
+        self.create()
+        with (
+            contextlib.closing(sqlite3.connect(self.database)) as connection,
+            connection,
+        ):
+            connection.executemany(
+                insert,
+                [
+                    (f"a_{i}", "done")
+                    for i in range(history_reader.MAX_DONE_AUTOMATIONS)
+                ],
+            )
+        self.assertIsNone(self.check("2.5.1", preflight=False))
+        self.update(insert, (f"a_{history_reader.MAX_DONE_AUTOMATIONS}", "done"))
+        with self.assertRaisesRegex(bridge.HistorySourceError, "^schedule-present$"):
+            self.check("2.5.1", preflight=False)
+
     def test_malformed_sidecars_legacy_journal_and_expired_blobs_are_not_opened(self):
         self.create()
         for suffix in ("-wal", "-shm", "-journal"):
@@ -2563,6 +2670,16 @@ class Database24Tests(unittest.TestCase):
     def test_detached_snapshot_classifies_work_only_in_committed_wal(self):
         cases = (
             (
+                "active-automation",
+                "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
+                "status,time_created,time_updated) VALUES ('a','p','/p','a','{}',"
+                "'UTC','{}','active',1,1)",
+                "SELECT status FROM main.automation",
+                [("active",)],
+                history_reader.Refusal,
+                "schedule-present",
+            ),
+            (
                 "paused-automation",
                 "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
                 "status,time_created,time_updated) VALUES ('a','p','/p','a','{}',"
@@ -2571,6 +2688,16 @@ class Database24Tests(unittest.TestCase):
                 [("paused",)],
                 history_reader.Refusal,
                 "schedule-present",
+            ),
+            (
+                "done-automation",
+                "INSERT INTO automation (id,project_id,directory,name,trigger,tz,action,"
+                "status,time_created,time_updated) VALUES ('a','p','/p','a','{}',"
+                "'UTC','{}','done',1,1)",
+                "SELECT status FROM main.automation",
+                [("done",)],
+                None,
+                None,
             ),
             (
                 "execution-claim",

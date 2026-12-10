@@ -6420,6 +6420,17 @@ def launch_client(path, data, args, version, exported, owner=None):
                 outcome="failure",
             )
         if owner:
+            owner_child = getattr(owner, "child", None)
+            if (
+                getattr(owner, "closing", False) is True
+                and type(getattr(owner, "clients", None)) is int
+                and owner.clients == 0
+                and (owner_child is None or owner_child.poll() is None)
+                and opencode_compat.major(version) == 2
+            ):
+                workspace_service.cancel_background_jobs_on_exit(
+                    sys.modules[__name__], data, owner.connection
+                )
             with loading_stage(
                 "Waiting for OpenCode activity to settle", stage="history-wait"
             ):
@@ -7196,6 +7207,7 @@ def secrets_parser():
             "Actions:\n"
             "  init     Create a new encrypted vault; never replace an existing one.\n"
             "  set      Add or replace the named secret using a masked prompt.\n"
+            "  get      Verify the named secret in a masked interactive host viewer.\n"
             "  list     Unlock the vault and show credential names only.\n"
             "  remove   Remove the named secret from the vault.\n"
             "  passwd   Unlock the vault and re-encrypt it with a new passphrase."
@@ -7203,11 +7215,11 @@ def secrets_parser():
     )
     parser.add_argument(
         "action",
-        choices=("init", "set", "list", "remove", "passwd"),
+        choices=("init", "set", "get", "list", "remove", "passwd"),
         help="vault operation; see action details below",
     )
     parser.add_argument(
-        "name", nargs="?", help="credential environment name for set/remove"
+        "name", nargs="?", help="credential environment name for set/get/remove"
     )
     parser.add_argument(
         "--min-passphrase-length",
@@ -7219,8 +7231,8 @@ def secrets_parser():
 
 def secrets_command(argv):
     args = secrets_parser().parse_args(argv)
-    if (args.action in ("set", "remove")) != (args.name is not None):
-        raise BoxError("Use a credential NAME only with secrets set/remove.")
+    if (args.action in ("set", "get", "remove")) != (args.name is not None):
+        raise BoxError("Use a credential NAME only with secrets set/get/remove.")
     if args.min_passphrase_length is not None and args.action not in ("init", "passwd"):
         raise BoxError("--min-passphrase-length applies only to secrets init/passwd.")
     if os.environ.get("OC_BOX_CONTAINER") == "1":

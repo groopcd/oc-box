@@ -487,6 +487,12 @@ class JobMetadataGuardTests(unittest.TestCase):
                         "cancelled",
                         "expired",
                         "unknown",
+                        "",
+                        "DONE",
+                        "Done",
+                        "done ",
+                        "done\0",
+                        b"done",
                     )
                 ):
                     with self.subTest(table=table, status=status):
@@ -530,10 +536,17 @@ class JobMetadataGuardTests(unittest.TestCase):
                             if table == "schedule"
                             else ("2.3.2", "2.3.9999")[index % 2]
                         )
-                        self.refusal("schedule-present", version=version)
-                        self.assert_pre_native_refusal(
-                            "schedule-present", version=version
-                        )
+                        if table == "automation" and status == "done":
+                            for admitted in ("2.3.1", "2.3.2", "2.3.9999"):
+                                reader._check_database(self.database, version=admitted)
+                            self.assert_pre_native_refusal(
+                                "schedule-schema", version="2.3.0"
+                            )
+                        else:
+                            self.refusal("schedule-present", version=version)
+                            self.assert_pre_native_refusal(
+                                "schedule-present", version=version
+                            )
                         self.assertEqual(
                             (self.database.read_bytes(), wal.read_bytes()), before
                         )
@@ -570,6 +583,155 @@ class JobMetadataGuardTests(unittest.TestCase):
                 layout(*schemas)
                 self.refusal("schedule-schema", version="2.3.9999")
                 self.assert_pre_native_refusal("schedule-schema", version="2.3.9999")
+
+    def test_automation_done_history_admission_mixed_types_and_bounds(self):
+        self.assertEqual(reader.MAX_DONE_AUTOMATIONS, 10000)
+        insert = (
+            "INSERT INTO automation (id, project_id, session_id, directory, name, "
+            '"trigger", tz, action, status, time_created, time_updated) '
+            "VALUES (?, 'proj_1', 'ses_parent', '/p', 'done-history', '{}', 'UTC', "
+            "'{}', ?, 1, 2)"
+        )
+        self.audited_250_database()
+        with self.connect() as connection:
+            connection.execute(insert, ("auto_done_main", "done"))
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(insert, ("auto_done_wal", "done"))
+            writer.commit()
+            wal = Path(str(self.database) + "-wal")
+            self.assertTrue(wal.is_file())
+            before = (self.database.read_bytes(), wal.read_bytes())
+            for version in (
+                "2.3.1",
+                "2.3.2",
+                "2.3.9999",
+                *STABLE_24_VERSIONS,
+                *STABLE_25_VERSIONS,
+            ):
+                with self.subTest(admitted_version=version):
+                    reader._check_database(self.database, version=version)
+            reader._check_database(self.database, version="2.6.0", capability_2x=True)
+            for version in ("2.4.1", "2.5.1"):
+                box = fake_box()
+                box.run.side_effect = lambda command, v=version, **_kw: SimpleNamespace(
+                    stdout=v + "\n"
+                    if command[1:] == ["--version"]
+                    else str(self.database) + "\n"
+                )
+                with (
+                    patch.object(reader, "_check_system_config"),
+                    patch.dict(
+                        os.environ, {"XDG_STATE_HOME": str(self.root / "host-state")}
+                    ),
+                ):
+                    reader.assert_host_safe(
+                        box,
+                        None,
+                        {**DATA, "opencode_version": version},
+                        {"XDG_DATA_HOME": str(self.database.parent.parent)},
+                        lambda: 5,
+                    )
+            self.assertEqual((self.database.read_bytes(), wal.read_bytes()), before)
+
+            # Mixing any non-done row (including WAL-only) with done history refuses.
+            for status in (
+                "active",
+                "paused",
+                "cancelled",
+                "unknown",
+                "",
+                "DONE",
+                "Done",
+                "done ",
+                "done\0",
+                b"done",
+            ):
+                with self.subTest(mixed_status=status):
+                    writer.execute("DELETE FROM automation WHERE id = 'auto_mixed'")
+                    writer.execute(insert, ("auto_mixed", status))
+                    writer.commit()
+                    snap = (self.database.read_bytes(), wal.read_bytes())
+                    for version in ("2.3.2", "2.4.1", "2.5.1"):
+                        self.refusal("schedule-present", version=version)
+                    self.assert_pre_native_refusal("schedule-present", version="2.5.1")
+                    self.assertEqual(
+                        (self.database.read_bytes(), wal.read_bytes()), snap
+                    )
+            writer.execute("DELETE FROM automation WHERE id = 'auto_mixed'")
+            writer.commit()
+            reader._check_database(self.database, version="2.5.1")
+
+        # Non-text storage classes (NULL, integer, real, blob) under the audited
+        # TEXT NOT NULL schema refuse via typeof(status) = 'text'.
+        for label, column_type, value in (
+            ("null", "TEXT", None),
+            ("integer", "INTEGER", 1),
+            ("real", "REAL", 1.5),
+            ("blob", "BLOB", b"done"),
+        ):
+            with self.subTest(crafted_type=label):
+                self.database.unlink(missing_ok=True)
+                for suffix in ("-wal", "-shm"):
+                    self.database.with_name(self.database.name + suffix).unlink(
+                        missing_ok=True
+                    )
+                with self.connect() as connection:
+                    for schema in (SCHEDULE_SCHEMA, JOB_SCHEMA, KV_SCHEMA):
+                        connection.execute(schema)
+                self.audited_250_database()
+                relaxed = AUTOMATION_SCHEMA.replace(
+                    "status TEXT NOT NULL DEFAULT 'active'",
+                    f"status {column_type}",
+                )
+                with self.connect() as connection:
+                    connection.execute("DROP TABLE automation")
+                    connection.execute(relaxed)
+                    connection.execute(insert, ("auto_done", "done"))
+                    connection.execute(insert, ("auto_bad", value))
+                    connection.execute("PRAGMA writable_schema=ON")
+                    connection.execute(
+                        "UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'automation'",
+                        (AUTOMATION_SCHEMA,),
+                    )
+                with self.connect() as connection:
+                    stored = connection.execute(
+                        "SELECT typeof(status) FROM automation WHERE id = 'auto_bad'"
+                    ).fetchone()
+                    self.assertEqual(stored, (label,))
+                for version in ("2.3.2", "2.4.1", "2.5.1"):
+                    self.refusal("schedule-present", version=version)
+                self.assert_pre_native_refusal("schedule-present", version="2.5.1")
+
+        # Binary collation is enforced even if a column declares COLLATE NOCASE.
+        with self.connect() as connection:
+            connection.execute("DROP TABLE automation")
+            connection.execute(
+                AUTOMATION_SCHEMA.replace(
+                    "status TEXT NOT NULL DEFAULT 'active'",
+                    "status TEXT NOT NULL COLLATE NOCASE DEFAULT 'active'",
+                )
+            )
+            connection.execute(insert, ("auto_nocase", "DONE"))
+        self.refusal("schedule-present", version="2.5.1")
+        self.assert_pre_native_refusal("schedule-present", version="2.5.1")
+
+        # Historical done rows are bounded by MAX_DONE_AUTOMATIONS.
+        with self.connect() as connection:
+            connection.execute("DROP TABLE automation")
+            connection.execute(AUTOMATION_SCHEMA)
+            connection.executemany(
+                insert,
+                [(f"auto_{i}", "done") for i in range(reader.MAX_DONE_AUTOMATIONS)],
+            )
+        for version in ("2.3.2", "2.4.1", "2.5.1"):
+            reader._check_database(self.database, version=version)
+        with self.connect() as connection:
+            connection.execute(insert, (f"auto_{reader.MAX_DONE_AUTOMATIONS}", "done"))
+        for version in ("2.3.2", "2.4.1", "2.5.1"):
+            self.refusal("schedule-present", version=version)
+        self.assert_pre_native_refusal("schedule-present", version="2.5.1")
 
     def test_known_shell_subagent_statuses_are_read_only_not_execution_claim_waivers(
         self,

@@ -230,6 +230,7 @@ RUNTIME_FILES = (
     "history_recovery.py",
     "history_write_intent.py",
     "interrupted_repair.py",
+    "interrupted_repair_jobs.py",
     "interrupted_repair_observer.py",
     "interrupted_repair_probe.py",
     "native_tabs.py",

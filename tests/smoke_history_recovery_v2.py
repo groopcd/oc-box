@@ -441,6 +441,40 @@ SCHEDULE_CASES = (
     ("unknown", True),
 )
 
+AUTOMATION_REFUSED_CASES = (
+    ("active", False),
+    ("paused", False),
+    ("error", False),
+    ("cancelled", False),
+    ("unknown", False),
+    ("active", True),
+    ("paused", True),
+    ("unknown", True),
+)
+
+AUTOMATION_ADMITTED_CASES = (
+    ("done", False),
+    ("done", True),
+)
+
+
+def refused_schedule_cases(database):
+    with contextlib.closing(sqlite3.connect(database, timeout=1)) as connection:
+        return (
+            AUTOMATION_REFUSED_CASES
+            if scheduler_layout(connection) == "automation"
+            else SCHEDULE_CASES
+        )
+
+
+def admitted_schedule_cases(database):
+    with contextlib.closing(sqlite3.connect(database, timeout=1)) as connection:
+        return (
+            AUTOMATION_ADMITTED_CASES
+            if scheduler_layout(connection) == "automation"
+            else ()
+        )
+
 
 def expect_schedule_refusal(callback):
     try:
@@ -825,7 +859,7 @@ def exercise(binary, root):
                 "Destination escaped its private store.",
             )
             host_scheduler_layout = persisted_history(host_db)["scheduler_layout"]
-            for status, wal in SCHEDULE_CASES:
+            for status, wal in refused_schedule_cases(host_db):
                 with durable_schedule(
                     host_db, state["host_sessions"][ident], status, wal=wal
                 ) as scheduled:
@@ -843,6 +877,15 @@ def exercise(binary, root):
                     require(
                         rows(host_db, "schedule") == scheduled,
                         "Destination guard deleted scheduler state.",
+                    )
+            for status, wal in admitted_schedule_cases(host_db):
+                with durable_schedule(
+                    host_db, state["host_sessions"][ident], status, wal=wal
+                ) as scheduled:
+                    box.private_host_env(path, data)
+                    require(
+                        rows(host_db, "schedule") == scheduled,
+                        "Destination guard changed completed automation history.",
                     )
         require(history_reader.current() is None, "Reader context survived shutdown.")
         require(
@@ -868,12 +911,21 @@ def exercise(binary, root):
             patch.dict(os.environ, host_env, clear=True),
             patch.object(box, "CONTAINER_OPENCODE", str(observed_binary)),
         ):
-            for status, wal in SCHEDULE_CASES:
+            for status, wal in refused_schedule_cases(source_db):
                 with durable_schedule(source_db, ident, status, wal=wal) as scheduled:
                     expect_schedule_refusal(refused_reader)
                     require(
                         rows(source_db, "schedule") == scheduled,
                         "Source guard deleted scheduler state.",
+                    )
+            for status, wal in admitted_schedule_cases(source_db):
+                with durable_schedule(source_db, ident, status, wal=wal) as scheduled:
+                    history_reader._check_database(
+                        source_db, version=release, timeout=1
+                    )
+                    require(
+                        rows(source_db, "schedule") == scheduled,
+                        "Source guard changed completed automation history.",
                     )
         require(
             not marker.exists(), "Source guard booted native before schedule refusal."

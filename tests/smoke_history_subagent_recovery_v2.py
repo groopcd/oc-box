@@ -43,9 +43,11 @@ from smoke_history_recovery_v2 import (
     CANARY,
     LocalExec,
     SCHEDULE_CASES,
+    admitted_schedule_cases,
     durable_schedule,
     environment,
     expect_schedule_refusal,
+    refused_schedule_cases,
     history_reader,
     history_recovery,
     persisted_history,
@@ -1200,7 +1202,7 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                 destination_snapshot(host_db, destination_ids) == destination_persisted,
                 "Host imports/verification changed retained jobs, claims or inbox.",
             )
-            for status, wal in SCHEDULE_CASES:
+            for status, wal in refused_schedule_cases(host_db):
                 with durable_schedule(
                     host_db, state["host_sessions"][parent], status, wal=wal
                 ) as scheduled:
@@ -1215,6 +1217,15 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                         )
                         and rows(host_db, "schedule") == scheduled,
                         "Destination guard projected native data or changed a schedule.",
+                    )
+            for status, wal in admitted_schedule_cases(host_db):
+                with durable_schedule(
+                    host_db, state["host_sessions"][parent], status, wal=wal
+                ) as scheduled:
+                    box.private_host_env(path, data)
+                    require(
+                        rows(host_db, "schedule") == scheduled,
+                        "Destination guard changed completed automation history.",
                     )
             no_execution()
         require(
@@ -1255,13 +1266,23 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
             patch.dict(os.environ, host_env, clear=True),
             patch.object(box, "CONTAINER_OPENCODE", str(observed_binary)),
         ):
-            for status, wal in SCHEDULE_CASES:
+            for status, wal in refused_schedule_cases(source_db):
                 with durable_schedule(source_db, parent, status, wal=wal) as scheduled:
                     expect_schedule_refusal(refused_reader)
                     require(
                         not marker.exists()
                         and rows(source_db, "schedule") == scheduled,
                         "Source guard booted native or changed a retained schedule.",
+                    )
+            for status, wal in admitted_schedule_cases(source_db):
+                with durable_schedule(source_db, parent, status, wal=wal) as scheduled:
+                    history_reader._check_database(
+                        source_db, version=release, timeout=1
+                    )
+                    require(
+                        not marker.exists()
+                        and rows(source_db, "schedule") == scheduled,
+                        "Source guard booted native or changed completed automation history.",
                     )
         require(
             execution_snapshot(source_db)[0] == persisted
