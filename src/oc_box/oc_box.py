@@ -4879,7 +4879,7 @@ def _sync_sessions(path, data, started, source_mode, counts):
             reason = getattr(exc, "history_pending_reason", None)
             if (
                 reason == "assistant-tail"
-                and data.get("opencode_version") == "2.4.2"
+                and opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
                 and data.get("ready") is True
                 and not (data.get("devices") or data.get("podman_args"))
                 and report is not None

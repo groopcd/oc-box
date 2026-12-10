@@ -107,7 +107,7 @@ WORKER_CATEGORIES = frozenset(
 # Compact stdlib-only worker executed via ``python3 -I -S -B -c``.
 # Never receives provider secrets; only the ephemeral loopback endpoint travels
 # over the private stdin pipe, and os.environ is cleared immediately.
-WORKER_SCRIPT = r"""import base64, ctypes, http.client, json, math, os, re, select, socket, stat, sys, time
+WORKER_SCRIPT = r"""import base64, http.client, json, math, os, re, select, socket, stat, sys, time
 from urllib.parse import quote, urlparse
 
 os.environ.clear()
@@ -405,6 +405,7 @@ def _activity_probe(client, deadline):
 
 
 def _on_fs(fd, magic):
+    import ctypes
     result = (ctypes.c_long * 32)()
     libc = ctypes.CDLL(None)
     return libc.fstatfs(ctypes.c_int(fd), ctypes.byref(result)) == 0 and result[0] == magic
@@ -448,10 +449,10 @@ def _validate_status(snap):
         return None
     if type(snap["version"]) is not int or snap["version"] != 1:
         return None
-    if snap["state"] not in STATUS_STATES:
+    if not isinstance(snap["state"], str) or snap["state"] not in STATUS_STATES:
         return None
     reason = snap["reason"]
-    if reason is not None and reason not in STATUS_REASONS:
+    if reason is not None and (not isinstance(reason, str) or reason not in STATUS_REASONS):
         return None
     for key in ("synced", "total", "pending", "busy"):
         val = snap[key]
@@ -562,7 +563,7 @@ class _StatusStore:
         if cur is not None and not _private_reg(cur, self.uid):
             return False
         self._counter += 1
-        tmp = f".status-{self.writer['pid']}-{self._counter}.tmp"
+        tmp = f".status-{self.writer['pid']}-{self.generation[:8]}-{self._counter}.tmp"
         created = False
         try:
             tfd = os.open(
@@ -725,7 +726,7 @@ def main():
         if status_dir is not None:
             try:
                 status_store = _StatusStore(status_dir)
-            except (OSError, ValueError):
+            except Exception:
                 status_store = None
         del init, ep, password, status_dir
         write_reply({"protocol": PROTOCOL}, end=worker_deadline)
@@ -771,7 +772,7 @@ def main():
                     if status_store is not None:
                         try:
                             ok = bool(status_store.write(msg.get("status")))
-                        except (OSError, ValueError):
+                        except Exception:
                             ok = False
                     write_reply({"id": seq, "status_ok": ok}, end=reply_deadline())
                     seq += 1
@@ -967,10 +968,12 @@ def validate_status_snapshot(snapshot):
     if type(snapshot["version"]) is not int or snapshot["version"] != 1:
         raise LiveWorkerError("binding")
     state = snapshot["state"]
-    if state not in STATUS_STATES:
+    if not isinstance(state, str) or state not in STATUS_STATES:
         raise LiveWorkerError("binding")
     reason = snapshot["reason"]
-    if reason is not None and reason not in STATUS_REASONS:
+    if reason is not None and (
+        not isinstance(reason, str) or reason not in STATUS_REASONS
+    ):
         raise LiveWorkerError("binding")
     counts = {}
     for key in ("synced", "total", "pending", "busy"):
@@ -1995,6 +1998,11 @@ class LiveBackgroundSync:
         if callable(self._worker_factory):
             worker = self._worker_factory(self._stop_event)
         else:
+            default_exec = getattr(self._box, "_DEFAULT_EXEC_COMMAND", None)
+            in_container = (
+                default_exec is None
+                or getattr(self._box, "exec_command", None) is default_exec
+            )
             worker = LiveExportWorker(
                 {key: self._connection[key] for key in ("url", "password")},
                 self._box.container_project(self._data),
@@ -2009,7 +2017,7 @@ class LiveBackgroundSync:
                 status_dir=(
                     self._status_dir
                     if self._status_dir is not None
-                    else STATUS_DEFAULT_DIR
+                    else (STATUS_DEFAULT_DIR if in_container else None)
                 ),
             )
         try:

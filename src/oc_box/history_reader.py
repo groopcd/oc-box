@@ -252,6 +252,7 @@ _AUDITED_2X_TABLES = frozenset(
         "codemode_repl_session",
         "control_account",
         "credential",
+        "env_secret",
         "event",
         "event_sequence",
         "instruction_blob",
@@ -550,6 +551,22 @@ def _check_2x_capability_tables(connection):
         }
         if ref_pks.get("session_id") != 1 or ref_pks.get("hash") != 2:
             raise Refusal("database-schema")
+    if "env_secret" in names:
+        _table_schema(
+            connection,
+            "env_secret",
+            {
+                "id": ("TEXT", None, True),
+                "name": ("TEXT", True, False),
+                "scope": ("TEXT", True, False),
+                "scope_key": ("TEXT", True, False),
+                "project_id": ("TEXT", False, False),
+                "value": ("TEXT", True, False),
+                "time_created": ("INTEGER", True, False),
+                "time_updated": ("INTEGER", True, False),
+            },
+            "database-schema",
+        )
     return names
 
 
@@ -1509,7 +1526,7 @@ def fence_environment(env, *, version=None):
     if snapshot_profile(version) in SNAPSHOT_24_PLUS or _is_history_source_2x(version):
         result["OPENCODE_FLAGS"] = (
             "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
-            "-artifacts,-console_watches,-home_memory,-project_overlay"
+            "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets"
         )
         config = json.loads(result["OPENCODE_CONFIG_CONTENT"])
         config["automations"] = False

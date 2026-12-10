@@ -61,7 +61,7 @@ STABLE_24_VERSIONS = ("2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.9999")
 STABLE_25_VERSIONS = ("2.5.0", "2.5.1", "2.5.9999")
 FENCED_24_PLUS_FLAGS = (
     "-machines,-sqlite_fts,-full_codemode,-codemode_repl,"
-    "-artifacts,-console_watches,-home_memory,-project_overlay"
+    "-artifacts,-console_watches,-home_memory,-project_overlay,-env_secrets"
 )
 WORKSPACE_SCHEMA = """CREATE TABLE workspace (
 id TEXT PRIMARY KEY, provider TEXT NOT NULL, binding TEXT,
@@ -1875,6 +1875,23 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertIsNone(
                     reader._history_source_2x_refusal(con, str(project_dir))
                 )
+                # Audited v2.5.1 env_secret table is admitted with exact schema and
+                # disabled via -env_secrets; wrong schema still fails closed.
+                con.execute(
+                    "CREATE TABLE env_secret ("
+                    "id TEXT PRIMARY KEY, name TEXT NOT NULL, scope TEXT NOT NULL, "
+                    "scope_key TEXT NOT NULL, project_id TEXT, value TEXT NOT NULL, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
+                )
+                self.assertIn("env_secret", reader._check_2x_capability_tables(con))
+                self.assertIsNone(
+                    reader._history_source_2x_refusal(con, str(project_dir))
+                )
+                con.execute("DROP TABLE env_secret")
+                con.execute("CREATE TABLE env_secret (id TEXT PRIMARY KEY)")
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+                con.execute("DROP TABLE env_secret")
                 # Unknown tables still fail closed with database-schema.
                 con.execute("CREATE TABLE future_legacy_extra (id TEXT PRIMARY KEY)")
                 with self.assertRaisesRegex(reader.Refusal, "database-schema"):

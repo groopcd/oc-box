@@ -225,7 +225,7 @@ export function formatSidebarStatus(status, options = {}) {
       return {
         icon: "!",
         label: "Retry pending",
-        detail: ratio,
+        detail: total > 0 ? ratio : "waiting",
         tone: "warning",
         percent,
       }
