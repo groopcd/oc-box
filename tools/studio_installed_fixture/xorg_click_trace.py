@@ -36,7 +36,7 @@ _RESULT = Struct("<16sIIII")
 _EVENT = Struct("<QIIIIiiiiHHHH")
 SNAPSHOT_SIZE = _RESULT.size + _EVENT.size * 2
 _NS = 1_000_000_000
-_MAX_SECONDS = 5
+_MAX_SECONDS = 15
 
 
 def _stock_elf(executable_fd):
