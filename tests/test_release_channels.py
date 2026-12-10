@@ -584,8 +584,8 @@ class ReleaseChannelTests(unittest.TestCase):
         self,
     ):
         tag, draft = self.release(draft=True, release_id=55)
-        secret_body = "SECRET_RELEASE_BODY_MARKER_DO_NOT_ECHO"
-        draft["body"] = secret_body
+        body_marker = "RELEASE_BODY_MARKER_DO_NOT_ECHO"
+        draft["body"] = body_marker
         draft_file = self.root.parent / "draft-release.json"
         draft_file.write_text(json.dumps(draft))
         releases_file = self.root.parent / "releases.json"
@@ -633,7 +633,7 @@ class ReleaseChannelTests(unittest.TestCase):
         for payload in (
             json.dumps([[draft]]),
             json.dumps([[draft, {**draft, "id": 56}]]),
-            '{"broken": "' + secret_body,
+            '{"broken": "' + body_marker,
         ):
             releases_file.write_text(payload)
             refused = subprocess.run(
@@ -652,7 +652,7 @@ class ReleaseChannelTests(unittest.TestCase):
             )
             self.assertEqual(refused.returncode, 1)
             self.assertIn("Release validation refused:", refused.stderr)
-            self.assertNotIn(secret_body, refused.stderr)
+            self.assertNotIn(body_marker, refused.stderr)
             self.assertNotIn("Traceback", refused.stderr)
 
         # Illegal CLI flag combinations refuse cleanly.

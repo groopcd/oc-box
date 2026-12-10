@@ -1376,7 +1376,10 @@ class ImmutableReleaseBranchTests(unittest.TestCase):
         self.assertEqual(sleeps, [2])
         # Never call uploads.github.com.
         self.assertFalse(
-            any("uploads.github.com" in url for _, url, _, _ in self.opener.calls)
+            any(
+                urlsplit(url).hostname == "uploads.github.com"
+                for _, url, _, _ in self.opener.calls
+            )
         )
         # Orphan branch initialized cleanly once on 404.
         methods_and_paths = [
