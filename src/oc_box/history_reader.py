@@ -40,6 +40,7 @@ SNAPSHOT_JOB_KINDS = {
     SNAPSHOT_25: _SHELL_SUBAGENT,
 }
 MAX_JOB_ROWS = 10000
+MAX_DONE_AUTOMATIONS = 10000
 MAX_JOB_RECOVERY_BYTES = 65536
 MAX_JOB_METADATA_BYTES = 8 * 1024 * 1024
 MAX_BLOB_ENTRIES = 10000
@@ -866,7 +867,24 @@ def _check_scheduler(connection, profile):
             or not columns["id"][5]
         ):
             raise Refusal("schedule-schema")
-    if (
+    if table == "automation":
+        # OpenCode 2.3.1+ indexes active automations only; completed one-shot
+        # and ended timers remain as inert historical status='done' rows.
+        if (
+            connection.execute(
+                'SELECT 1 FROM "automation" LIMIT 1 OFFSET ?',
+                (MAX_DONE_AUTOMATIONS,),
+            ).fetchone()
+            is not None
+            or connection.execute(
+                'SELECT 1 FROM "automation" WHERE NOT ('
+                "typeof(status) = 'text' AND status COLLATE BINARY = 'done'"
+                ") LIMIT 1"
+            ).fetchone()
+            is not None
+        ):
+            raise Refusal("schedule-present")
+    elif (
         connection.execute('SELECT 1 FROM "' + table + '" LIMIT 1').fetchone()
         is not None
     ):
@@ -1329,11 +1347,14 @@ def _check_database(
 ):
     """Inspect scheduler and explicitly selected job metadata without mutation.
 
-    Disabled schedules/automations flags do NOT disable native startup rewake. All rows,
-    including terminal/unknown statuses, therefore refuse service construction.
-    Missing schemas are not evidence of an empty scheduler. Never use immutable
-    SQLite mode here: it can hide committed schedule rows in an existing WAL.
-    The default remains scheduler-only for the independent quiet-source guard.
+    Disabled schedules/automations flags do NOT disable native startup rewake.
+    Legacy schedule rows of any status and non-done or unbounded automation
+    rows therefore refuse service construction; only bounded strictly
+    ``status = 'done'`` historical rows in the audited automation table are
+    admitted. Missing schemas are not evidence of an empty scheduler. Never use
+    immutable SQLite mode here: it can hide committed schedule rows in an
+    existing WAL. The default remains scheduler-only for the independent
+    quiet-source guard.
     """
     profile = snapshot_profile(version)
     if profile is None and capability_2x and _is_history_source_2x(version):
