@@ -772,7 +772,9 @@ class ResidentOwnerProducer:
                     raise KeyboardInterrupt
                 self._custody = carrier.Custody(self, held, candidate)
             ready_deadline = (
-                monotonic() + 25.0 if protected_scope is not None else deadline
+                max(deadline, monotonic() + 25.0)
+                if protected_scope is not None or deadline - monotonic() >= 5.0
+                else deadline
             )
             self._ready = self._custody.ready(deadline=ready_deadline)
             _require(type(self._ready) is host.Ready)
