@@ -3671,28 +3671,24 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                             operator, repeat_ws, deadline=deadline
                         )
                         with e_broker, e_operator:
-                            e_owner = InstalledForeground(
+                            browser_case.run_earlier(
                                 handoff,
-                                original.workspace_id,
-                                original.root,
-                                archive_browser=name,
-                                archive_operation="earlier-grant",
-                                earlier_container=original.container_id,
-                            )
-                            try:
-                                browser_case.run_earlier(
+                                original,
+                                lambda: InstalledForeground(
                                     handoff,
-                                    original,
-                                    e_owner,
-                                    grant_relay,
-                                    desktop,
-                                    e_broker,
-                                    e_operator,
-                                    deadline=deadline,
-                                    cleanup_deadline=cleanup_deadline,
-                                )
-                            finally:
-                                e_owner.refuse()
+                                    original.workspace_id,
+                                    original.root,
+                                    archive_browser=name,
+                                    archive_operation="earlier-grant",
+                                    earlier_container=original.container_id,
+                                ),
+                                grant_relay,
+                                desktop,
+                                e_broker,
+                                e_operator,
+                                deadline=deadline,
+                                cleanup_deadline=cleanup_deadline,
+                            )
                     result = browser_case.run_primary(
                         handoff,
                         original,

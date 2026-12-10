@@ -735,7 +735,7 @@ def run_primary(
 def run_earlier(
     handoff,
     original,
-    owner,
+    spawn_owner,
     grant_relay,
     desktop,
     broker,
@@ -755,7 +755,7 @@ def run_earlier(
         and operator._scope.browser == name == broker._case.name
         and monotonic() < deadline < cleanup_deadline
     )
-    browser = invitation = None
+    owner = browser = invitation = None
     try:
         home, environment = desktop.browser_environment(deadline=_until(deadline))
         browser = stock_browser.StockBrowser(
@@ -767,6 +767,7 @@ def run_earlier(
         )
         browser.start(deadline=_until(deadline))
         operator.prepare("blank", deadline=_until(deadline))
+        owner = spawn_owner()
         with grant_relay.primary_fd() as earlier_fd:
             owner.authorize(earlier_grant_fd=earlier_fd)
         held = owner._archive_result.held
@@ -835,7 +836,9 @@ def run_earlier(
         )
         _verify_stopped(original, deadline)
     finally:
-        _close_reaped_pty(owner)
+        if owner is not None:
+            owner.refuse()
+            _close_reaped_pty(owner)
 
 
 def run_archive_owner(
