@@ -39,6 +39,9 @@ else:
     import startup_output
 
 CONNECTION = contextvars.ContextVar("oc_box_v2_connection")
+_LIVE_WORKER_CONNECTION = contextvars.ContextVar(
+    "oc_box_live_worker_connection", default=None
+)
 _DEVICE_LEASE = contextvars.ContextVar("oc_box_device_lease_engine", default=None)
 _QUIET_HISTORY_SOURCE = contextvars.ContextVar(
     "oc_box_quiet_history_source", default=None
@@ -102,16 +105,7 @@ class HistorySource:
     identified, clean preflight opt-outs can return to ordinary sync.
     """
 
-    def __init__(
-        self,
-        box,
-        data,
-        *,
-        stopped_source=False,
-        scratch_binding=None,
-        engine_spawn=None,
-        spawn_admission=None,
-    ):
+    def __init__(self, box, data, *, stopped_source=False):
         if __package__:
             from .opencode_v2_io import history_source_2x
         else:
@@ -121,15 +115,10 @@ class HistorySource:
         release = self.data.get("opencode_version")
         self.exact = history_source_2x(release)
         self.stopped_source = stopped_source
-        self._scratch_binding = scratch_binding
-        self._engine_spawn = engine_spawn
-        self._spawn_admission = spawn_admission
-        self.source_scope = None
         self.child = self.errors = self.error_file = self.token = None
         self.connection = None
         self._source_code = None
         self._lifecycle_lock = None
-        self._spawning = False
         self.started = False
         self.fallback = False
 
@@ -158,14 +147,7 @@ class HistorySource:
         return self.child.returncode
 
     def _poll(self):
-        if self._scratch_binding is None:
-            return self.child.poll()
-        # Popen.poll() can cache a synthetic zero on ECHILD. The scoped
-        # protocol must carry a real wait status, including on early exit.
-        try:
-            return self._wait(0)
-        except subprocess.TimeoutExpired:
-            return None
+        return self.child.poll()
 
     def command(self):
         if __package__:
@@ -255,44 +237,6 @@ class HistorySource:
             self.box.maintenance_host_env(),
         )
 
-    def overlap_command(self, data, attempt):
-        """One READY/GO export worker, after independently bound scratch admission."""
-        if __package__:
-            from .history_overlap_io import SourceAttempt
-        else:
-            from history_overlap_io import SourceAttempt
-        if (
-            self._scratch_binding is None
-            or self.source_scope is None
-            or type(attempt) is not SourceAttempt
-            or attempt.container_id != self.data["container"]
-        ):
-            raise self.fail("source")
-        command = self.read_command(data, "export")
-        # Both texts are trusted launcher resources, not settings sent from
-        # the container. The attempt token binds the protocol, not the native
-        # endpoint credential (which still arrives only via private stdin).
-        launcher = (
-            "import sys, types\n"
-            "bridge = types.ModuleType('oc_box_overlap_bridge')\n"
-            "guest = types.ModuleType('oc_box_overlap_guest')\n"
-            "sys.modules[bridge.__name__] = bridge\n"
-            "sys.modules[guest.__name__] = guest\n"
-            "exec(sys.argv[2], bridge.__dict__)\n"
-            "exec(sys.argv[3], guest.__dict__)\n"
-            "try:\n"
-            "    guest.supervise(sys.argv[1], bridge)\n"
-            "except Exception:\n"
-            "    sys.exit(2)\n"
-        )
-        command[-3:] = [
-            launcher,
-            attempt.token,
-            self._source_code,
-            (self.box.PACKAGE / "history_overlap_guest.py").read_text(),
-        ]
-        return command
-
     def _write(self, payload, deadline):
         descriptor = self.child.stdin.fileno()
         os.set_blocking(descriptor, False)
@@ -345,18 +289,12 @@ class HistorySource:
         report = self.error_file.read(MAX_CONTROL + 1)
         marker = bridge.HISTORY_SOURCE_MARKER.encode()
         if code == 0:
-            if (
-                # The scoped guest returns zero only after a normal readiness
-                # or fallback path and successful scratch removal. Zero alone
-                # after an unrecognized/missing startup record is not proof.
-                self._scratch_binding is not None and (startup_failed or report)
-            ) or marker + b"cleanup-failed" in report.splitlines():
+            if marker + b"cleanup-failed" in report.splitlines():
                 raise self.fail("cleanup-failed")
             return None
         if startup_failed and preflight:
-            # The trusted guest emits exactly this terminal status and fixed
-            # refusal only after unwinding the scratch context (if entered).
-            # ScratchCleanupUncertain replaces the original category there.
+            # The trusted guest emits this terminal status and fixed refusal
+            # only after unwinding its local context.
             for category in bridge.HISTORY_SOURCE_ERRORS - {
                 "cleanup-failed",
                 "control",
@@ -410,43 +348,20 @@ class HistorySource:
             }
             if self.exact:
                 settings["project"] = self.box.container_project(self.data)
-            if self._scratch_binding is not None:
-                if (
-                    settings["version"] not in bridge.HISTORY_SOURCE_SCRATCH_RELEASES
-                    or type(self._scratch_binding) is not dict
-                    or self._scratch_binding.get("home") != settings["home"]
-                    or self._scratch_binding.get("version") != settings["version"]
-                ):
-                    raise self.fail("scratch-unverified")
-                settings["scratch_binding"] = self._scratch_binding
-                settings["scratch_source"] = (
-                    self.box.PACKAGE / "history_volume_scratch.py"
-                ).read_text()
             payload = json.dumps(settings).encode() + b"\n"
             if len(payload) > bridge.HISTORY_SOURCE_MAX_PAYLOAD:
                 raise self.fail("payload")
             command = self.command()
             self.errors = self.box.captured_output(private=True)
             self.error_file = self.errors.__enter__()
-            spawn_options = (
-                self._engine_spawn(command) if self._engine_spawn is not None else {}
+            self.child = subprocess.Popen(
+                command,
+                env=command.environment,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self.error_file,
+                start_new_session=True,
             )
-            with (
-                self._spawn_admission()
-                if self._spawn_admission is not None
-                else contextlib.nullcontext()
-            ):
-                self._spawning = True
-                self.child = subprocess.Popen(
-                    command,
-                    env=command.environment,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=self.error_file,
-                    start_new_session=True,
-                    **spawn_options,
-                )
-                self._spawning = False
             # Child startup alarm is 45s, leaving time for its native cleanup
             # before this wrapper's independent hard deadline.
             deadline = time.monotonic() + 60
@@ -491,37 +406,12 @@ class HistorySource:
                 self.shutdown()
                 self.fallback = True
                 return None
-            expected = (
-                {"endpoint"}
-                if self._scratch_binding is None
-                else {"endpoint", "source"}
-            )
-            if set(response) != expected or set(response["endpoint"]) != {
+            if set(response) != {"endpoint"} or set(response["endpoint"]) != {
                 "url",
                 "password",
             }:
                 raise self.fail("startup-response")
             endpoint = validate_endpoint(response["endpoint"])
-            if self._scratch_binding is not None:
-                source = response["source"]
-                if (
-                    type(source) is not dict
-                    or set(source) != {"pid", "cwd"}
-                    or type(source["pid"]) is not int
-                    or not 1 <= source["pid"] < 2**31
-                    or type(source["cwd"]) is not str
-                    or source["cwd"].rsplit("/", 2)[0] != self.data["home"]
-                    or not source["cwd"].endswith("/work")
-                    or re.fullmatch(
-                        r"\.oc-box-quiet-history-[a-f0-9]{32}",
-                        source["cwd"].rsplit("/", 2)[-2],
-                    )
-                    is None
-                ):
-                    raise self.fail("scratch-unverified")
-                # Not authority: host-side acquisition must independently
-                # match this PID/cwd to the original engine and volume.
-                self.source_scope = source
             ready = True
             if self._poll() is not None:
                 raise self.fail("startup-failed" if self.exact else self._category())
@@ -567,11 +457,7 @@ class HistorySource:
             error.code = 1
 
     def shutdown(self, *, startup_failed=False, preflight=False):
-        # An interruption during Popen can prevent receiving a handle even
-        # though the scoped guest may have been launched.
-        failed = (
-            self._scratch_binding is not None and self._spawning and self.child is None
-        )
+        failed = False
         interruption = None
         refusal = None
 
@@ -625,7 +511,6 @@ class HistorySource:
                             caught(error)
                     self.child = None
         finally:
-            self._spawning = False
             if self.token is not None:
                 try:
                     CONNECTION.reset(self.token)
@@ -633,7 +518,6 @@ class HistorySource:
                     caught(error)
                 self.token = None
             self.connection = None
-            self.source_scope = None
             self._source_code = self._lifecycle_lock = None
             if self.error_file is not None:
                 try:
@@ -666,15 +550,7 @@ class HistorySource:
 
 
 @contextlib.contextmanager
-def history_source(
-    box,
-    data,
-    *,
-    stopped_source=False,
-    scratch_binding=None,
-    engine_spawn=None,
-    spawn_admission=None,
-):
+def history_source(box, data, *, stopped_source=False):
     """Lease an ordinary source; 2.4 requires the caller's verified pre-start stop."""
     if __package__:
         from . import history_reader, history_recovery, opencode_v2_io
@@ -685,21 +561,12 @@ def history_source(
 
     live = live_connection()
     version = data.get("opencode_version")
-    scoped = any(
-        option is not None
-        for option in (scratch_binding, engine_spawn, spawn_admission)
-    )
     if (
         live is not None
         or history_reader.current() is not None
         or history_recovery.FENCE.get() is not None
         or not opencode_v2_io.history_source_supported(version)
-        or (scoped and version not in opencode_v2_io.HISTORY_SOURCE_SCRATCH_RELEASES)
     ):
-        if scoped:
-            raise box.BoxError(
-                "Private history source lease failed (scratch-unverified)."
-            )
         yield live
         return
     if opencode_v2_io.history_source_2x(version):
@@ -707,20 +574,9 @@ def history_source(
         if stopped_source is not True or (
             safeguard is not None and safeguard.current() is not None
         ):
-            if scoped:
-                raise box.BoxError(
-                    "Private history source lease failed (scratch-unverified)."
-                )
             yield None
             return
-    source = HistorySource(
-        box,
-        data,
-        stopped_source=stopped_source,
-        scratch_binding=scratch_binding,
-        engine_spawn=engine_spawn,
-        spawn_admission=spawn_admission,
-    )
+    source = HistorySource(box, data, stopped_source=stopped_source)
     with source as connection:
         token = _QUIET_HISTORY_SOURCE.set(
             source if source.exact and connection is not None else None
@@ -729,6 +585,70 @@ def history_source(
             yield connection
         finally:
             _QUIET_HISTORY_SOURCE.reset(token)
+
+
+def live_worker_eligible(connection):
+    return connection is not None and _LIVE_WORKER_CONNECTION.get() is connection
+
+
+def history_worker_command(box, data, connection, script, *, engine_env=None):
+    """Minimal credential-free exec command for a pass-local live history worker.
+
+    Endpoint credentials travel only via private stdin, never in argv or
+    container environment variables. If ``box.exec_command`` has been replaced
+    (e.g., local native offline smokes without Podman), delegate cleanly to it.
+    """
+    default_exec = getattr(box, "_DEFAULT_EXEC_COMMAND", None)
+    if (
+        default_exec is not None
+        and getattr(box, "exec_command", None) is not default_exec
+    ):
+        return box.exec_command(data, ["python3", "-I", "-S", "-B", "-c", script])
+    safeguard = getattr(box, "runtime_safeguard", None)
+    guarded = safeguard.current() if safeguard else None
+    guarded_container = (
+        guarded.record.container if guarded else connection.get("_runtime_container")
+    )
+    guarded_digest = (
+        guarded.record.digest if guarded else connection.get("_runtime_digest")
+    )
+    active_engine = getattr(guarded, "engine_env", None)
+    if active_engine is None:
+        active_engine = _borrowed_device_engine(data, guarded_container)
+    if engine_env is not None and (
+        not guarded_container
+        or not guarded_digest
+        or (active_engine is not None and engine_env != active_engine)
+    ):
+        raise box.BoxError("Private workspace worker lost its local engine binding.")
+    pinned = active_engine if active_engine is not None else engine_env
+    if data.get("devices") and guarded_container and pinned is None:
+        raise box.BoxError(
+            "Private workspace worker lost its local device engine binding."
+        )
+    env = pinned.copy() if pinned is not None else box.maintenance_host_env()
+    return box.ContainerCommand(
+        [
+            "podman",
+            *(("--remote=false",) if pinned is not None else ()),
+            "exec",
+            "-i",
+            "--workdir",
+            "/",
+            guarded_container or data["container"],
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "LANG=C.UTF-8",
+            "python3",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            script,
+        ],
+        env,
+    )
 
 
 def quiet_history_source():
@@ -1187,6 +1107,9 @@ def api(box, data, connection, method, target, value=None, *, timeout=60):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
+_DEFAULT_API = api
+
+
 def confirm_guarded_owner(box, data, connection, expected, deadline):
     """A fresh lease frame carries credentials, not the native release."""
     remaining = deadline - time.monotonic()
@@ -1221,6 +1144,21 @@ def wait_history(box, data, connection, *, timeout=30, interval=0.2):
         from . import history_reader
     else:
         import history_reader
+
+    default_run = getattr(box, "_DEFAULT_RUN", None)
+    if (
+        live_worker_eligible(connection)
+        and api is _DEFAULT_API
+        and (default_run is None or getattr(box, "run", None) is default_run)
+    ):
+        if __package__:
+            from . import live_history_sync
+        else:
+            import live_history_sync
+        live_history_sync.probe_activity_worker(
+            box, data, connection, timeout=timeout, interval=interval
+        )
+        return
 
     phase = "foreground-query"
     observation = "unavailable"
@@ -1570,6 +1508,7 @@ class Owner:
         self._guest_stop_token = guest_stop_token
         self._guest_proof = None
         self._engine_env = None
+        self._live_worker_token = None
 
     def __enter__(self):
         box = self.box
@@ -1790,6 +1729,13 @@ class Owner:
                 else {"available": False}
             )
             self.token = CONNECTION.set(self.connection)
+            if (
+                not named
+                and not guest
+                and not guarded
+                and isinstance(self.child, subprocess.Popen)
+            ):
+                self._live_worker_token = _LIVE_WORKER_CONNECTION.set(self.connection)
             self.listener = socket.socket(socket.AF_UNIX)
             self.listener.bind(str(self.address))
             self.bound = True
@@ -2009,6 +1955,9 @@ class Owner:
                     self.child.wait(timeout=5)
             if self.child.stdout:
                 self.child.stdout.close()
+        if getattr(self, "_live_worker_token", None) is not None:
+            _LIVE_WORKER_CONNECTION.reset(self._live_worker_token)
+            self._live_worker_token = None
         if hasattr(self, "token"):
             CONNECTION.reset(self.token)
         if hasattr(self, "errors"):

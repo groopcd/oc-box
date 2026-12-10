@@ -171,10 +171,7 @@ class GatesTests(unittest.TestCase):
 class SessionBackupsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.private = crypto.small(["age-keygen"])
-        cls.recipient = (
-            crypto.small(["age-keygen", "-y"], data=cls.private).decode().strip()
-        )
+        cls.private, cls.recipient = crypto.generate_identity()
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="oc-box-session-test-")

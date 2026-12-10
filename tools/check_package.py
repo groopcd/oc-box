@@ -44,24 +44,13 @@ _NAMED_STATIC_FILES = (
 )
 
 
-_HISTORY_OVERLAP_RUNTIME = (
+_HISTORY_RUNTIME = (
     "guarded_devices.py",
     "workspace_podman.py",
-    "history_overlap_archive.py",
-    "history_overlap_binding.py",
-    "history_overlap_domains.py",
-    "history_overlap_engine.py",
-    "history_overlap_engine_config.py",
-    "history_overlap_guest.py",
-    "history_overlap_host_env.py",
-    "history_overlap_host_scratch.py",
-    "history_overlap_io.py",
-    "history_overlap_order.py",
-    "history_overlap_pass.py",
-    "history_overlap_remote.py",
-    "history_overlap_transaction.py",
+    "process_identity.py",
     "history_overlap_writer.py",
-    "history_volume_scratch.py",
+    "host_archive_service.py",
+    "live_history_sync.py",
     "history_write_intent.py",
 )
 
@@ -210,7 +199,7 @@ def check_archives(directory):
             "interrupted_repair_probe.py",
             "podman_config_layers.py",
             "stale_cleanup.py",
-            *_HISTORY_OVERLAP_RUNTIME,
+            *_HISTORY_RUNTIME,
             "history_reader.py",
             "history_recovery.py",
             "native_tabs.py",
@@ -460,7 +449,7 @@ def check_archives(directory):
             "src/oc_box/oc_box.py",
             "src/oc_box/private_memory.py",
             "src/oc_box/workspace_control.py",
-            *("src/oc_box/" + name for name in _HISTORY_OVERLAP_RUNTIME),
+            *("src/oc_box/" + name for name in _HISTORY_RUNTIME),
             "src/oc_box/history_reader.py",
             "src/oc_box/history_recovery.py",
             "src/oc_box/interrupted_repair_probe.py",

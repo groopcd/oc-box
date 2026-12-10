@@ -3055,9 +3055,11 @@ age through a private, echo-disabled terminal; no password enters argv,
 environment variables, or plaintext files.  Age still provides the
 cipher/KDF and prompts directly when unlocking existing backups, which
 are not restricted by the current creation minimum.  For unattended
-encryption use a native age X25519 public recipient, repeatable:
+encryption use a classic native age X25519 public recipient (‘age1...’;
+on ‘age 1.4+’ pass ‘-pq=false’ so ‘age-keygen’ emits a classic X25519
+key instead of a post-quantum ‘age1pq1...’ recipient), repeatable:
 
-     age-keygen -o ~/.config/backup-age-key.txt
+     age-keygen -pq=false -o ~/.config/backup-age-key.txt
      age-keygen -y ~/.config/backup-age-key.txt
      oc-box backup --project ~/devel/demo --recipient age1PUBLIC_KEY \
        --output /backup/demo.ocbox
@@ -6133,20 +6135,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5765
 Node: Commands11745
-Node: Options189677
-Node: Lifecycle and persistence261387
-Node: Distribution images263806
-Node: Sessions and recovery268883
-Node: Devices and host permissions275569
-Node: Resource reports277926
-Node: Configuration and environment280037
-Node: Files291418
-Node: Exit status302328
-Node: Examples303736
-Node: Troubleshooting305904
-Node: Installation and manuals318571
-Node: Authors and license328761
-Node: See also329368
+Node: Options189851
+Node: Lifecycle and persistence261561
+Node: Distribution images263980
+Node: Sessions and recovery269057
+Node: Devices and host permissions275743
+Node: Resource reports278100
+Node: Configuration and environment280211
+Node: Files291592
+Node: Exit status302502
+Node: Examples303910
+Node: Troubleshooting306078
+Node: Installation and manuals318745
+Node: Authors and license328935
+Node: See also329542
 
 End Tag Table
 

@@ -467,7 +467,8 @@ def exercise(binary, root):
     )
     profile = (
         "producer-sigkill"
-        if history_reader.snapshot_profile(release) == "2.3"
+        if history_reader.snapshot_profile(release)
+        in history_reader.SUBAGENT_SNAPSHOT_PROFILES
         else "reload-retained-cancelled"
     )
     bounded(["git", "init", "--quiet"], source_env, project)

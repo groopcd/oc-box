@@ -201,8 +201,8 @@ class HostBackupTests(unittest.TestCase):
         self,
     ):
         key = self.root / "identity"
-        self.write(key, crypto.small(["age-keygen"]))
-        recipient = crypto.small(["age-keygen", "-y", str(key)]).decode().strip()
+        private, recipient = crypto.generate_identity()
+        self.write(key, private)
         archive = self.root / "dashboard-host.ocbox"
         config = b'{"value":"synthetic-private-host-marker"}\n'
         plugin = b"// synthetic native plugin"
@@ -318,8 +318,8 @@ class HostBackupTests(unittest.TestCase):
     )
     def test_dashboard_host_backup_output_replacement_during_key_prompt(self):
         key = self.root / "identity"
-        self.write(key, crypto.small(["age-keygen"]))
-        recipient = crypto.small(["age-keygen", "-y", str(key)]).decode().strip()
+        private, recipient = crypto.generate_identity()
+        self.write(key, private)
         parent = self.root / "output"
         parent.mkdir()
         archive = parent / "host.ocbox"
@@ -581,8 +581,8 @@ class HostBackupTests(unittest.TestCase):
     )
     def test_native_export_is_a_separately_encrypted_opt_in_component(self):
         key = self.root / "identity"
-        self.write(key, crypto.small(["age-keygen"]))
-        recipient = crypto.small(["age-keygen", "-y", str(key)]).decode().strip()
+        private, recipient = crypto.generate_identity()
+        self.write(key, private)
         source = self.root / "native-export.json"
         private_export = [
             {
@@ -647,8 +647,8 @@ class HostBackupTests(unittest.TestCase):
     )
     def test_real_host_archive_is_encrypted_and_restore_needs_no_workspace(self):
         key = self.root / "identity"
-        self.write(key, crypto.small(["age-keygen"]))
-        recipient = crypto.small(["age-keygen", "-y", str(key)]).decode().strip()
+        private, recipient = crypto.generate_identity()
+        self.write(key, private)
         archive = self.root / "host.ocbox"
         config = (
             b'{  "pass_env": ["SYNTHETIC_KEY"], "notes": "host-private-sentinel" }\n'

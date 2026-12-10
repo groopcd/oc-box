@@ -317,7 +317,7 @@ def audited_disconnect(version):
 _CODEMODE_REPL_TABLES = frozenset(
     ("codemode_repl_session", "codemode_repl_blob", "codemode_repl_blob_ref")
 )
-_LEGACY_TABLES = frozenset(("session", "message", "part"))
+_LEGACY_TABLES = frozenset(("session", "message", "part", "session_share", "todo"))
 _SQLITE_INTERNAL_TABLES = frozenset(
     (
         "sqlite_sequence",
@@ -360,6 +360,16 @@ def _check_2x_capability_tables(connection):
         names.add(name)
     if not names <= (_AUDITED_2X_TABLES | _LEGACY_TABLES):
         raise Refusal("database-schema")
+    if names & _LEGACY_TABLES:
+        marker = connection.execute(
+            "SELECT CASE WHEN typeof(kv.value)='text' "
+            "AND length(CAST(kv.value AS BLOB)) <= 256 "
+            "AND json_valid(kv.value) THEN json_extract(kv.value,'$.phase')='completed' "
+            "AND (SELECT count(*) FROM json_each(kv.value))=1 ELSE 0 END "
+            "FROM kv WHERE key COLLATE BINARY='migration.v1-v2'"
+        ).fetchone()
+        if marker != (1,):
+            raise Refusal("migration-state")
     listed = connection.execute("PRAGMA main.table_list").fetchall()
     if len(listed) > 128:
         raise Refusal("database-schema")
@@ -620,7 +630,8 @@ def _startup_state_refusal(
         bool(names & _LEGACY_TABLES)
         if names is not None
         else connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name IN ('session', 'message', 'part', 'session_share', 'todo') LIMIT 1"
         ).fetchone()
         is not None
     )
@@ -1045,7 +1056,7 @@ def _check_jobs(connection, deadline):
     budget()
 
 
-def _check_24_state(connection, *, profile=SNAPSHOT_24):
+def _check_24_state(connection):
     """Refuse new startup work outside the native job/automation tables."""
     # An unregistered server also starts the video poller and workspace idle
     # suspension sweep. They can remove malformed/expired rows, acquire a
@@ -1392,7 +1403,7 @@ def _check_database(
             if strict:
                 _check_jobs(connection, deadline)
             if profile in SNAPSHOT_24_PLUS:
-                _check_24_state(connection, profile=profile)
+                _check_24_state(connection)
             if capability_2x or profile == SNAPSHOT_25:
                 names = _check_2x_capability_tables(connection)
                 if profile == SNAPSHOT_25 and "blob_v2" not in names:
