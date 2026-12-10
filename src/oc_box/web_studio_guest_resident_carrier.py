@@ -118,6 +118,7 @@ _HISTORY_STORE = (
     "SNAPSHOT_25",
     "SNAPSHOT_24_PLUS",
     "SUBAGENT_SNAPSHOT_PROFILES",
+    "MAX_DONE_AUTOMATIONS",
     "_table_schema",
     "_check_scheduler",
     "_check_job_tables",
