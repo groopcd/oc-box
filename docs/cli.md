@@ -911,38 +911,55 @@ oc-box sync --persisted --project ~/devel/demo
 
 Run `oc-box sync --repair-interrupted` from an interactive host terminal while
 the selected workspace already has a verified ordinary private OpenCode
-**2.4.2** owner running. The guide accepts only the usual workspace selectors.
-It attaches to that owner without starting or preparing the workspace,
-refreshing configuration or credentials, or unlocking the vault. If ordinary
-`sync` has stopped the workspace, the guide cannot attach. The guide does not
-scan the full history or touch the archives.
+**2.x** owner running. The guide checks database and API capabilities rather
+than pinning a single patch release, and accepts only the usual workspace
+selectors. It attaches to that owner without starting or preparing the
+workspace, refreshing configuration or credentials, or unlocking the vault. If
+ordinary `sync` has stopped the workspace, the guide cannot attach. The guide
+does not scan the full history or touch the archives.
 
 ```sh
 oc-box sync --repair-interrupted --project ~/devel/demo
 ```
 
-* The guide uses job and session metadata and a targeted checked export to
-  verify exactly one saved subagent job still marked running. Its session must
-  have an unfinished assistant tail and be a direct child of an editable root
-  at the exact internal workspace directory. The guide refuses activity in
-  the child or parent, queued input, further descendants, revert state, shell
-  work or compaction.
-* Confirm the exact target in the terminal. The guide then opens the existing
-  parent conversation through the local native browser flow. In the parent, use
-  the scoped native Full Code Mode interrupt shown by the guide, then use
-  native `subagent` with the exact child session ID and agent shown, so the
-  request goes to the same child. Review and submit these actions yourself.
-  The guide does not change configuration, schedule actions, cancel native
-  work or submit prompts.
-* If Full Code Mode is unavailable, the guide gives separate instructions for
-  enabling it for this workspace only with your explicit approval. Restore
-  the previous setting afterward if you enable it. The guide never enables
-  it for you.
-* After your actions, the guide checks that the original assistant reply is still
-  present and complete, that the child is idle with no remaining jobs,
-  execution claims or inbox items, and that a fresh checked export succeeds.
-  Changed or uncertain state leaves the repair pending; the guide never
-  replays the actions automatically.
+* The guide uses capability-checked job and session metadata and a targeted
+  checked export to verify eligible candidates with exactly one saved subagent
+  job still marked running. Each child session must have an unfinished assistant
+  tail and be a direct leaf child of an editable root at the exact internal
+  workspace directory. The guide refuses activity in the child or parent, queued
+  input, further descendants, revert state, shell work or compaction.
+* All eligible candidates are listed in a numbered summary table showing the
+  child session ID, immediate parent ID, agent name and age. From the
+  interactive review prompt, choose how to handle remaining candidates:
+  * `guide <N>` (or enter a child session ID directly, or `guide` when only one
+    candidate is present): confirm the exact child in the terminal to open its
+    parent conversation through the local native browser flow while preserving
+    the child transcript. In the parent, run the scoped native Full Code Mode
+    interrupt shown by the guide, then use native `subagent` with the exact
+    child session ID and agent shown so the request goes to the same child.
+    Review and submit these actions yourself; the guide does not change
+    configuration, schedule actions, or submit prompts. If Full Code Mode is
+    unavailable, enable it for this workspace yourself only with explicit
+    approval and restore the previous setting afterward. After your actions,
+    the guide checks that the original assistant reply is present and complete,
+    that the child is idle with no remaining jobs, execution claims or inbox
+    items, and that a fresh checked export succeeds.
+  * `discard <all|N|N,M,...>`: select all remaining candidates, one candidate
+    number, or a comma-separated list of candidate numbers to permanently delete
+    those stalled leaf child subagent sessions and their orphaned running jobs
+    through OpenCode's native API while leaving all parent conversations
+    intact. The guide lists every selected child session ID, explains the
+    deletion, and requires a fresh typed confirmation (`discard N`). Before
+    deleting each confirmed child, the guide rechecks the owner lease, idle
+    state, leaf status (zero descendant sessions), unfinished assistant tail
+    and exact running job; after native deletion, it verifies HTTP 404 and
+    confirms the session and its job are absent from the database. Any refusal
+    or uncertainty stops the pass without continuing to remaining sessions.
+  * `quit` or Enter: exit the review without modifying remaining candidates.
+* Changed or uncertain state leaves the repair pending; the guide never replays
+  actions automatically. It exits `0` when no eligible candidates remain (or
+  none exist) and `1` when any candidate remains pending, cancelled or
+  unverified.
 
 Wait for the guide to close its browser relay and release its client lease
 before using normal Quit in the owner. The normal owner exit handles archival.
@@ -4187,10 +4204,12 @@ It cannot declare earlier unfinished work complete.
 
 ### --repair-interrupted
 
-With `sync` only, review one interrupted subagent through an already-running
-verified ordinary private OpenCode 2.4.2 owner. Requires an interactive host
-terminal. Only `--project PATH` or `--workspace ID` may accompany the option;
-it cannot be combined with `--persisted` or other sync options. See
+With `sync` only, review eligible interrupted subagent sessions through an
+already-running verified ordinary private OpenCode 2.x owner, with
+browser-guided settling (`guide`) or explicitly confirmed native leaf-session
+deletion (`discard`). Requires an interactive host terminal. Only
+`--project PATH` or `--workspace ID` may accompany the option; it cannot be
+combined with `--persisted` or other sync options. See
 [Guided repair of an interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
 ### --plan

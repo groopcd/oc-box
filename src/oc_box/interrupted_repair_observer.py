@@ -1,4 +1,4 @@
-"""One-shot private WAL metadata observer for stock OpenCode 2.4.2.
+"""One-shot private WAL metadata observer for stock OpenCode 2.x.
 
 Run this source with ``python3 -I -S -B -c`` in the already verified live
 container, with three private stdio pipes, the project cwd and a request on
@@ -21,16 +21,18 @@ import signal
 import stat
 import sys
 import time
+from typing import NamedTuple
 
 
-VERSION = "2.4.2"
-MAX_TARGETS = 16
+_V2_VERSION = re.compile(r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+MAX_TARGETS = 64
 _MAX_INPUT = 65536
 _MAX_PATH = 4095
 _MAX_COMPONENTS = 32
 _DEADLINE = 8
 _MAX_DISCOVERY = 64
 _MAX_COUNTS = 256
+_MAX_SCHEMA_COLUMNS = 256
 _MAX_FDINFO = 4096
 _MAX_NATIVE_FDS = 4096
 _MAX_SELF_FDS = 128
@@ -42,8 +44,10 @@ _DB = "oc-box-v2.db"
 _FILES = (_DB, _DB + "-wal", _DB + "-shm")
 _SESSION_ID = re.compile(r"ses_[0-9a-f]{12}[0-9A-Za-z]{14}")
 _MESSAGE_ID = re.compile(r"msg_[0-9a-f]{12}[0-9A-Za-z]{14}")
+_AGENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # Native stores the agent ID on the session, but the display name on jobs
-# made by the subagent tool. Accept only the known built-in pairs.
+# made by the subagent tool. Match known built-in display labels and valid
+# custom agent IDs case-insensitively.
 _AGENT_LABELS = {"general": "General", "explore": "Explore"}
 _JOB_STATUSES = ("running", "completed", "error", "cancelled")
 _KINDS = (
@@ -107,7 +111,11 @@ def _request():
             and request["pid"] != os.getpid(),
             "request",
         )
-        _require(request["version"] == VERSION, "version")
+        _require(
+            type(request["version"]) is str
+            and _V2_VERSION.fullmatch(request["version"]) is not None,
+            "version",
+        )
         directory = _path(request["directory"])
         db = _path(str(_path(request["home"]) / ".local/share/opencode" / _DB))
         targets = request["targets"]
@@ -454,41 +462,63 @@ class _Source:
         return opened
 
 
-# The 2.4.2 migrations and SQL definitions describe ordinary main tables. Check
-# their columns, affinities and primary keys before projecting any native rows.
-_SCHEMA = {
+# Capability-based OpenCode 2.x schema probe: require ordinary main tables with
+# exact required columns, affinities, and primary keys while allowing additive
+# columns (such as session_inbox.wake_on_restart or future 2.x additions) and
+# optional capabilities across 2.2/2.3/2.4/2.5/future 2.x releases.
+class Capabilities(NamedTuple):
+    workspace_id: bool
+    time_suspended: bool
+    time_busy: bool
+    time_idle: bool
+    session_inbox: bool
+
+
+_REQUIRED_COLUMNS = {
     "session_v2": {
-        "TEXT": (
-            "id project_id workspace_id parent_id fork_session_id fork_boundary slug "
-            "directory path title version share_url summary_diffs metadata revert "
-            "permission agent model idle_outcome"
-        ),
-        "INTEGER": (
-            "summary_additions summary_deletions summary_files tokens_input tokens_output "
-            "tokens_reasoning tokens_cache_read tokens_cache_write time_created time_updated "
-            "time_compacting time_archived time_suspended resume_attempts time_idle time_viewed time_busy"
-        ),
-        "REAL": "cost",
+        "id": "TEXT",
+        "project_id": "TEXT",
+        "parent_id": "TEXT",
+        "directory": "TEXT",
+        "agent": "TEXT",
+        "revert": "TEXT",
+        "time_archived": "INTEGER",
+        "time_compacting": "INTEGER",
     },
     "session_message": {
-        "TEXT": "id session_id type data",
-        "INTEGER": "seq time_created time_updated",
-    },
-    "session_inbox": {
-        "TEXT": "id session_id type payload delivery",
-        "INTEGER": "enqueued_seq time_created",
+        "id": "TEXT",
+        "session_id": "TEXT",
+        "type": "TEXT",
+        "seq": "INTEGER",
+        "time_created": "INTEGER",
+        "data": "TEXT",
     },
     "job": {
-        "TEXT": "notification_id id session_id child_session_id kind title status output error recovery",
-        "INTEGER": "time_created time_updated",
+        "notification_id": "TEXT",
+        "id": "TEXT",
+        "session_id": "TEXT",
+        "child_session_id": "TEXT",
+        "kind": "TEXT",
+        "status": "TEXT",
+        "recovery": "TEXT",
     },
+}
+_OPTIONAL_SESSION_COLUMNS = {
+    "workspace_id": "TEXT",
+    "time_suspended": "INTEGER",
+    "time_busy": "INTEGER",
+    "time_idle": "INTEGER",
+}
+_OPTIONAL_INBOX_COLUMNS = {
+    "id": "TEXT",
+    "session_id": "TEXT",
 }
 _COLUMNS = {
     "session_v2": (
         "id project_id workspace_id parent_id directory agent revert time_suspended "
         "time_archived time_compacting time_busy time_idle"
     ).split(),
-    "session_message": ("id", "session_id", "type", "seq", "data"),
+    "session_message": ("id", "session_id", "type", "seq", "time_created", "data"),
     "session_inbox": ("session_id",),
     "job": (
         "notification_id",
@@ -502,25 +532,76 @@ _COLUMNS = {
 }
 
 
+def _probe_table(connection, table, required, primary, *, optional=False):
+    catalog = connection.execute(f"PRAGMA main.table_list('{table}')").fetchmany(2)
+    if optional and not catalog:
+        return None
+    _require(len(catalog) == 1, "sqlite-schema")
+    schema, name, kind, ncol, wr, strict = catalog[0]
+    _require(
+        schema == "main"
+        and name == table
+        and kind == "table"
+        and wr == 0
+        and strict == 0
+        and len(required) <= ncol <= _MAX_SCHEMA_COLUMNS,
+        "sqlite-schema",
+    )
+    columns = connection.execute(f"PRAGMA main.table_xinfo('{table}')").fetchmany(
+        _MAX_SCHEMA_COLUMNS + 1
+    )
+    _require(len(required) <= len(columns) <= _MAX_SCHEMA_COLUMNS, "sqlite-schema")
+    by_name = {}
+    for row in columns:
+        col_name = row[1]
+        _require(col_name not in by_name, "sqlite-schema")
+        by_name[col_name] = (row[2].upper(), row[5], row[6])
+    _require(
+        primary in by_name
+        and by_name[primary] == (required[primary], 1, 0)
+        and all(
+            pk == int(col_name == primary) for col_name, (_, pk, _) in by_name.items()
+        )
+        and all(
+            col_name in by_name
+            and by_name[col_name][0] == expected_kind
+            and by_name[col_name][2] == 0
+            for col_name, expected_kind in required.items()
+        ),
+        "sqlite-schema",
+    )
+    return by_name
+
+
 def _probe_schema(connection):
-    for table, by_type in _SCHEMA.items():
-        expected = {
-            name: kind for kind, names in by_type.items() for name in names.split()
-        }
-        key = "notification_id" if table == "job" else "id"
-        catalog = connection.execute(f"PRAGMA main.table_list('{table}')").fetchmany(2)
-        _require(
-            catalog == [("main", table, "table", len(expected), 0, 0)], "sqlite-schema"
-        )
-        columns = connection.execute(f"PRAGMA main.table_xinfo('{table}')").fetchmany(
-            len(expected) + 1
-        )
-        _require(
-            len(columns) == len(expected)
-            and {row[1]: row[2].upper() for row in columns} == expected
-            and all(row[5] == int(row[1] == key) and row[6] == 0 for row in columns),
-            "sqlite-schema",
-        )
+    session_cols = _probe_table(
+        connection, "session_v2", _REQUIRED_COLUMNS["session_v2"], "id"
+    )
+    _probe_table(
+        connection, "session_message", _REQUIRED_COLUMNS["session_message"], "id"
+    )
+    _probe_table(connection, "job", _REQUIRED_COLUMNS["job"], "notification_id")
+    inbox_cols = _probe_table(
+        connection,
+        "session_inbox",
+        _OPTIONAL_INBOX_COLUMNS,
+        "id",
+        optional=True,
+    )
+    for col_name, expected_kind in _OPTIONAL_SESSION_COLUMNS.items():
+        if col_name in session_cols:
+            _require(
+                session_cols[col_name][0] == expected_kind
+                and session_cols[col_name][2] == 0,
+                "sqlite-schema",
+            )
+    return Capabilities(
+        workspace_id="workspace_id" in session_cols,
+        time_suspended="time_suspended" in session_cols,
+        time_busy="time_busy" in session_cols,
+        time_idle="time_idle" in session_cols,
+        session_inbox=inbox_cols is not None,
+    )
 
 
 def _authorizer(sqlite):
@@ -546,6 +627,7 @@ def _authorizer(sqlite):
                 in (
                     "count",
                     "length",
+                    "lower",
                     "max",
                     "typeof",
                     "json_type",
@@ -559,21 +641,29 @@ def _authorizer(sqlite):
     return authorize
 
 
-_RELATION = """
-FROM main.session_v2 AS s
-JOIN main.session_v2 AS p ON p.id = s.parent_id AND p.directory = s.directory
-  AND p.project_id = s.project_id AND p.workspace_id IS s.workspace_id
-"""
-_DISCOVERY_SQL = f"""
+def _relation_sql(capabilities):
+    workspace = (
+        " AND p.workspace_id IS s.workspace_id" if capabilities.workspace_id else ""
+    )
+    return (
+        "FROM main.session_v2 AS s\n"
+        "JOIN main.session_v2 AS p ON p.id = s.parent_id AND p.directory = s.directory\n"
+        f"  AND p.project_id = s.project_id{workspace}"
+    )
+
+
+def _discovery_sql(capabilities):
+    return f"""
 SELECT DISTINCT CASE WHEN length(s.id) = 30 THEN s.id END
-{_RELATION}
+{_relation_sql(capabilities)}
 JOIN main.job AS j ON j.child_session_id = s.id AND j.session_id = p.id AND j.id = s.id
 JOIN main.session_message AS m ON m.session_id = s.id AND m.seq = (
   SELECT max(tail.seq) FROM main.session_message AS tail WHERE tail.session_id = s.id
 )
 WHERE s.directory = ? AND s.id != p.id AND p.parent_id IS NULL
   AND s.time_archived IS NULL AND p.time_archived IS NULL
-  AND s.revert IS NULL AND p.revert IS NULL AND s.agent IN ('general', 'explore')
+  AND s.revert IS NULL AND p.revert IS NULL
+  AND typeof(s.agent) = 'text' AND length(s.agent) BETWEEN 1 AND 64
   AND j.kind = 'subagent' AND j.status = 'running'
   AND m.type = 'assistant' AND json_type(m.data, '$.time.completed') IS NULL
 ORDER BY 1 LIMIT ?
@@ -588,40 +678,51 @@ def _defined_times(columns):
     )
 
 
-_SESSION_SQL = f"""
+def _session_sql(capabilities):
+    claim = "s.time_suspended IS NOT NULL" if capabilities.time_suspended else "0"
+    if capabilities.time_busy and capabilities.time_idle:
+        busy = (
+            "s.time_busy IS NOT NULL"
+            " AND (s.time_idle IS NULL OR s.time_busy > s.time_idle)"
+        )
+    elif capabilities.time_busy:
+        busy = "s.time_busy IS NOT NULL"
+    else:
+        busy = "0"
+    time_columns = ["s.time_compacting", "s.time_archived", "p.time_archived"]
+    if capabilities.time_suspended:
+        time_columns.append("s.time_suspended")
+    if capabilities.time_busy:
+        time_columns.append("s.time_busy")
+    if capabilities.time_idle:
+        time_columns.append("s.time_idle")
+    inbox = (
+        "(SELECT count(*) FROM ("
+        " SELECT 1 FROM main.session_inbox AS entry WHERE entry.session_id = s.id"
+        f" LIMIT {_MAX_COUNTS + 1}"
+        "))"
+        if capabilities.session_inbox
+        else "0"
+    )
+    return f"""
 SELECT CASE WHEN length(p.id) = 30 THEN p.id END,
-       CASE WHEN s.agent IN ('general', 'explore') THEN s.agent END,
-       s.time_suspended IS NOT NULL,
-       s.time_busy IS NOT NULL AND (s.time_idle IS NULL OR s.time_busy > s.time_idle),
+       CASE WHEN typeof(s.agent) = 'text' AND length(s.agent) BETWEEN 1 AND 64 THEN s.agent END,
+       {claim},
+       {busy},
        s.time_compacting IS NOT NULL, s.time_archived IS NOT NULL,
        s.revert IS NOT NULL, p.revert IS NOT NULL,
        p.parent_id IS NOT NULL, p.time_archived IS NOT NULL,
-       {
-    _defined_times(
-        (
-            "s.time_suspended",
-            "s.time_busy",
-            "s.time_idle",
-            "s.time_compacting",
-            "s.time_archived",
-            "p.time_archived",
-        )
-    )
-},
+       {_defined_times(time_columns)},
        (SELECT count(*) FROM (
-          SELECT 1 FROM main.session_v2 AS child WHERE child.parent_id = s.id LIMIT {
-    _MAX_COUNTS + 1
-}
+          SELECT 1 FROM main.session_v2 AS child WHERE child.parent_id = s.id LIMIT {_MAX_COUNTS + 1}
        )),
-       (SELECT count(*) FROM (
-          SELECT 1 FROM main.session_inbox AS entry WHERE entry.session_id = s.id LIMIT {
-    _MAX_COUNTS + 1
-}
-       ))
-{_RELATION}
+       {inbox}
+{_relation_sql(capabilities)}
 WHERE s.directory = ? AND s.id = ? AND s.id != p.id
 LIMIT 2
 """
+
+
 _COMPLETION = f"""
 CASE
   WHEN m.type != 'assistant' THEN 0
@@ -632,15 +733,29 @@ CASE
     AND json_extract(m.data, '$.time.completed') BETWEEN 0 AND {_MAX_NATIVE_TIME} THEN 1
 END
 """
+_CREATED_AT = f"""
+CASE
+  WHEN m.time_created IS NOT NULL THEN
+    CASE
+      WHEN typeof(m.time_created) = 'integer'
+        AND m.time_created BETWEEN 0 AND {_MAX_NATIVE_TIME}
+      THEN m.time_created
+    END
+  WHEN json_type(m.data, '$.time.created') = 'integer'
+    AND json_extract(m.data, '$.time.created') BETWEEN 0 AND {_MAX_NATIVE_TIME}
+  THEN json_extract(m.data, '$.time.created')
+END
+"""
 _TAIL_SQL = f"""
 SELECT m.seq, CASE WHEN length(m.id) = 30 THEN m.id END,
        CASE WHEN m.type IN ({", ".join(repr(kind) for kind in _KINDS)}) THEN m.type END,
-       {_COMPLETION}
+       {_COMPLETION},
+       {_CREATED_AT}
 FROM main.session_message AS m WHERE m.session_id = ?
 ORDER BY m.seq DESC LIMIT 2
 """
 _ORIGINAL_SQL = f"""
-SELECT m.seq, {_COMPLETION}
+SELECT m.seq, {_COMPLETION}, {_CREATED_AT}
 FROM main.session_message AS m WHERE m.session_id = ? AND m.id = ? AND m.type = 'assistant'
 LIMIT 2
 """
@@ -662,7 +777,12 @@ SELECT CASE WHEN j.kind = 'subagent' AND j.session_id = :parent
         AND json_extract(j.recovery, '$.kind') = 'subagent'
         AND json_extract(j.recovery, '$.childSessionID') = j.child_session_id
         AND json_extract(j.recovery, '$.parentSessionID') = j.session_id
-        AND json_extract(j.recovery, '$.agent') IN (:agent, :agent_label)
+        AND json_type(j.recovery, '$.agent') = 'text'
+        AND length(json_extract(j.recovery, '$.agent')) BETWEEN 1 AND 64
+        AND (
+          json_extract(j.recovery, '$.agent') IN (:agent, :agent_label)
+          OR lower(json_extract(j.recovery, '$.agent')) = lower(:agent)
+        )
         AND (
           json_type(j.recovery, '$.outstanding') IS NULL
           OR (json_type(j.recovery, '$.outstanding') = 'array'
@@ -687,8 +807,37 @@ def _count(value):
     return value
 
 
-def _row(connection, directory, session, original):
-    sessions = connection.execute(_SESSION_SQL, (directory, session)).fetchall()
+def _session_absent(connection, session, capabilities):
+    if connection.execute(
+        "SELECT 1 FROM main.session_v2 WHERE id = ? LIMIT 1", (session,)
+    ).fetchone():
+        return False
+    if connection.execute(
+        "SELECT 1 FROM main.session_message WHERE session_id = ? LIMIT 1", (session,)
+    ).fetchone():
+        return False
+    if connection.execute(
+        "SELECT 1 FROM main.job"
+        " WHERE session_id = :child OR child_session_id = :child OR id = :child"
+        " LIMIT 1",
+        {"child": session},
+    ).fetchone():
+        return False
+    if (
+        capabilities.session_inbox
+        and connection.execute(
+            "SELECT 1 FROM main.session_inbox WHERE session_id = ? LIMIT 1",
+            (session,),
+        ).fetchone()
+    ):
+        return False
+    return True
+
+
+def _row(connection, directory, session, original, capabilities):
+    sessions = connection.execute(
+        _session_sql(capabilities), (directory, session)
+    ).fetchall()
     if not sessions:
         return None
     _require(len(sessions) == 1, "metadata-shape")
@@ -696,10 +845,10 @@ def _row(connection, directory, session, original):
     tail = connection.execute(_TAIL_SQL, (session,)).fetchall()
     if not tail:
         return None
-    sequence, last_id, last_kind, last_completed = tail[0]
+    sequence, last_id, last_kind, last_completed, last_created = tail[0]
     _require(
         _id(_SESSION_ID, parent)
-        and agent in _AGENT_LABELS
+        and _id(_AGENT_ID, agent)
         and _id(_MESSAGE_ID, last_id)
         and last_kind in _KINDS
         and type(sequence) is int
@@ -712,15 +861,19 @@ def _row(connection, directory, session, original):
     if original is None:
         if not unfinished:
             return None
-        original, original_completed = last_id, False
+        original, original_completed, created_at = last_id, False, last_created
     else:
         originals = connection.execute(_ORIGINAL_SQL, (session, original)).fetchall()
         if not originals:
             return None
         _require(len(originals) == 1, "metadata-shape")
-        earlier, completed = originals[0]
+        earlier, completed, created_at = originals[0]
         _require(type(earlier) is int and 0 <= earlier <= sequence, "metadata-shape")
         original_completed = _boolean(completed)
+    _require(
+        type(created_at) is int and 0 <= created_at <= _MAX_NATIVE_TIME,
+        "metadata-shape",
+    )
     work_count, work = connection.execute(_WORK_SQL, (session,)).fetchone()
     _count(work_count)
     running_work = _boolean(work) if work_count else False
@@ -730,7 +883,7 @@ def _row(connection, directory, session, original):
             "parent": parent,
             "child": session,
             "agent": agent,
-            "agent_label": _AGENT_LABELS[agent],
+            "agent_label": _AGENT_LABELS.get(agent, agent),
         },
     ).fetchall()
     job_count = _count(len(jobs))
@@ -756,6 +909,7 @@ def _row(connection, directory, session, original):
         "message": original,
         "tail_message": last_id,
         "last_kind": last_kind,
+        "created_at": created_at,
         "unfinished": unfinished,
         "original_completed": original_completed,
         "claim": claim,
@@ -776,23 +930,36 @@ def _row(connection, directory, session, original):
     }
 
 
-def _rows(connection, directory, targets):
+def _rows(connection, directory, targets, capabilities=None):
+    if capabilities is None:
+        capabilities = Capabilities(True, True, True, True, True)
     directory = str(directory)
     if targets is not None:
-        rows = [
-            _row(connection, directory, target["session"], target["message"])
-            for target in targets
-        ]
-        _require(all(row is not None for row in rows), "target-unavailable")
+        rows = []
+        for target in targets:
+            row = _row(
+                connection,
+                directory,
+                target["session"],
+                target["message"],
+                capabilities,
+            )
+            if row is not None:
+                rows.append(row)
+            else:
+                _require(
+                    _session_absent(connection, target["session"], capabilities),
+                    "target-unavailable",
+                )
         return rows
     candidates = connection.execute(
-        _DISCOVERY_SQL, (directory, _MAX_DISCOVERY + 1)
+        _discovery_sql(capabilities), (directory, _MAX_DISCOVERY + 1)
     ).fetchall()
     _require(len(candidates) <= _MAX_DISCOVERY, "metadata-bound")
     rows = []
     for (session,) in candidates:
         _require(_id(_SESSION_ID, session), "metadata-shape")
-        row = _row(connection, directory, session, None)
+        row = _row(connection, directory, session, None, capabilities)
         if (
             row is not None
             and row["job_status"] == "running"
@@ -844,14 +1011,14 @@ def _snapshot(sqlite, source, directory, targets, deadline):
         _require(before is not None and type(before[0]) is int, "sqlite-state")
         connection.execute("BEGIN")
         try:
-            _probe_schema(connection)
+            capabilities = _probe_schema(connection)
             _require(
                 connection.in_transaction
                 and connection.execute(generation).fetchone() == before,
                 "generation-changed",
             )
             connection.set_authorizer(_authorizer(sqlite))
-            rows = _rows(connection, directory, targets)
+            rows = _rows(connection, directory, targets, capabilities)
         finally:
             # Keep the query fence in place through retirement. Python 3.10
             # does not support disabling an authorizer with None.

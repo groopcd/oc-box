@@ -14,20 +14,22 @@ import time
 from types import SimpleNamespace
 
 if __package__:
-    from . import workspace_control, workspace_service
+    from . import opencode_compat, workspace_control, workspace_service
     from .web_named_native_profile import named_native_worker_source
 else:
+    import opencode_compat
     import workspace_control
     import workspace_service
     from web_named_native_profile import named_native_worker_source
 
 
-VERSION = "2.4.2"
+_V2_VERSION = re.compile(r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 SESSION = re.compile(r"ses[A-Za-z0-9_-]{1,125}")
 MESSAGE = re.compile(r"msg[A-Za-z0-9_-]{1,125}")
 AGENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 CONTAINER = re.compile(r"[a-f0-9]{64}")
-LIMIT = 32
+LIMIT = 64
+_MAX_NATIVE_TIME = 2**53 - 1
 FLAGS = {
     "unfinished",
     "original_completed",
@@ -52,12 +54,22 @@ ROW_KEYS = (
         "message",
         "tail_message",
         "last_kind",
+        "created_at",
         "job",
         "job_status",
         "job_kind",
     }
 )
 WORKER_LIMIT = 128 * 1024
+
+
+def _supported_version(value):
+    if type(value) is not str or _V2_VERSION.fullmatch(value) is None:
+        return False
+    try:
+        return opencode_compat.major(value) == 2
+    except ValueError:
+        return False
 
 
 class Unverified(ValueError):
@@ -109,6 +121,8 @@ def _rows(reply):
                 "location-switched",
                 "skill",
             )
+            or type(row["created_at"]) is not int
+            or not 0 <= row["created_at"] <= _MAX_NATIVE_TIME
             or any(type(row[key]) is not bool for key in FLAGS)
             or any(
                 type(row[key]) is not int or not 0 <= row[key] <= 10000
@@ -147,7 +161,6 @@ def _unfinished(row):
         and row["tail_message"] == row["message"]
         and row["unfinished"]
         and not row["original_completed"]
-        and row["claim"]
     )
 
 
@@ -231,6 +244,11 @@ class Owner:
 
     def __init__(self, box, path, data):
         self.box, self.path, self.data = box, path, data
+        self.version = data.get("opencode_version")
+        if not _supported_version(self.version):
+            raise Unverified(
+                "Guided repair requires an ordinary, existing OpenCode 2.x workspace on local Podman."
+            )
         self.directory = box.container_project(data)
         self.environment = box.maintenance_host_env()
         info = self.inspect(data)
@@ -327,22 +345,32 @@ class Owner:
                 "The private interrupted-history check did not complete."
             ) from None
 
-    def probe(self, connection, target=None, expect=None):
+    def probe(self, connection, target=None, expect=None, *, action=None):
+        if action not in (None, "discard") or (
+            action == "discard" and (target is None or expect != "tail")
+        ):
+            raise Unverified("Invalid interrupted-history probe action.")
+        settings = {
+            "endpoint": {key: connection[key] for key in ("url", "password")},
+            "directory": self.directory,
+            "version": self.version,
+            "target": None
+            if target is None
+            else {
+                key: target[key] for key in ("session", "parent", "agent", "message")
+            },
+            "expect": expect,
+        }
+        if action is not None:
+            settings["action"] = action
         reply = self.worker(
             "opencode_v2_io.py",
-            {
-                "endpoint": {key: connection[key] for key in ("url", "password")},
-                "directory": self.directory,
-                "target": None
-                if target is None
-                else {
-                    key: target[key]
-                    for key in ("session", "parent", "agent", "message")
-                },
-                "expect": expect,
-            },
+            settings,
             "interrupted-repair-probe",
             self.box.CONTAINER_OPENCODE,
+        )
+        allowed_checks = (
+            ("active", "discarded") if action == "discard" else ("active", "verified")
         )
         if (
             type(reply) is not dict
@@ -353,7 +381,7 @@ class Owner:
             or type(reply["active"]) is not list
             or len(reply["active"]) > 1024
             or any(not _matches(SESSION, item) for item in reply["active"])
-            or reply["check"] not in ("active", "verified")
+            or reply["check"] not in allowed_checks
         ):
             raise Unverified(
                 "The original private OpenCode service could not be verified."
@@ -371,7 +399,7 @@ class Owner:
             self.worker(
                 "interrupted_repair_observer.py",
                 {
-                    "version": VERSION,
+                    "version": self.version,
                     "directory": self.directory,
                     "home": self.data["home"],
                     "pid": self.pid,
@@ -380,8 +408,30 @@ class Owner:
             )
         )
 
+    def discard(self, connection, reviewed):
+        self.recheck()
+        _, native = self.probe(connection, reviewed, "tail", action="discard")
+        if native == "active":
+            raise Unverified(
+                "The child or its parent is active; wait until both are idle."
+            )
+        if native != "discarded":
+            raise Unverified(
+                "The interrupted child session could not be verified discarded."
+            )
+        self.recheck()
+
     def check(self, connection, reviewed, stage):
         self.recheck()
+        if stage == "discarded":
+            observed = self.observe(reviewed)
+            if observed:
+                raise Unverified(
+                    "The discarded child session still appears in OpenCode."
+                )
+            self.probe(connection)
+            self.recheck()
+            return
         expect = "settled" if stage == "settled" else "tail"
         _, native = self.probe(connection, reviewed, expect)
         if native != "verified":
@@ -416,6 +466,104 @@ class Owner:
         self.recheck()
         if native != "verified":
             raise Unverified("The child or its parent became active.")
+
+
+def _format_age(created_at, *, now_ms=None):
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    delta = (now - created_at) // 1000
+    if delta < 60:
+        return "now"
+    if delta < 3600:
+        return f"{delta // 60}m"
+    if delta < 86400:
+        return f"{delta // 3600}h"
+    return f"{delta // 86400}d"
+
+
+def _format_table(candidates, *, now_ms=None):
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    rows = [
+        (
+            str(index),
+            row["session"],
+            row["parent"],
+            row["agent"],
+            _format_age(row["created_at"], now_ms=now),
+        )
+        for index, row in enumerate(candidates, 1)
+    ]
+    num_w = max(1, *(len(item[0]) for item in rows))
+    child_w = max(len("Child"), *(len(item[1]) for item in rows))
+    parent_w = max(len("Parent"), *(len(item[2]) for item in rows))
+    agent_w = max(len("Agent"), *(len(item[3]) for item in rows))
+    lines = [
+        f"\nEligible interrupted subagent sessions ({len(candidates)}):",
+        f"  {'#':>{num_w}}  {'Child':<{child_w}}  {'Parent':<{parent_w}}  {'Agent':<{agent_w}}  Age",
+    ]
+    for number, child, parent, agent, age in rows:
+        lines.append(
+            f"  {number:>{num_w}}  {child:<{child_w}}  {parent:<{parent_w}}  {agent:<{agent_w}}  {age}"
+        )
+    return "\n".join(lines)
+
+
+def _parse_selection(spec, count):
+    spec = spec.strip()
+    if not spec or count <= 0:
+        return None
+    if spec == "all":
+        return list(range(count))
+    indices = []
+    seen = set()
+    for raw in spec.split(","):
+        token = raw.strip()
+        if re.fullmatch(r"[1-9][0-9]*", token) is None:
+            return None
+        number = int(token)
+        if not 1 <= number <= count or number in seen:
+            return None
+        seen.add(number)
+        indices.append(number - 1)
+    return indices
+
+
+def _parse_command(text, remaining):
+    text = text.strip()
+    count = len(remaining)
+    if not text or text == "quit":
+        return "quit", []
+    by_session = {row["session"]: index for index, row in enumerate(remaining)}
+    if text in by_session:
+        return "guide", [by_session[text]]
+    if text == "guide":
+        if count == 1:
+            return "guide", [0]
+        return "invalid", f"Specify a candidate number from 1 to {count}: guide <N>."
+    if text.startswith("guide "):
+        rest = text[len("guide ") :].strip()
+        if rest in by_session:
+            return "guide", [by_session[rest]]
+        if re.fullmatch(r"[1-9][0-9]*", rest) and 1 <= int(rest) <= count:
+            return "guide", [int(rest) - 1]
+        return "invalid", f"Specify a candidate number from 1 to {count}: guide <N>."
+    if text == "discard":
+        return (
+            "invalid",
+            f"Specify what to discard: discard all, discard <N>, or discard 1,3 (1..{count}).",
+        )
+    if text.startswith("discard "):
+        rest = text[len("discard ") :].strip()
+        indices = _parse_selection(rest, count)
+        if indices is None:
+            return (
+                "invalid",
+                f"Specify 'all', a number 1..{count}, or comma-separated numbers (e.g. 1,3).",
+            )
+        return "discard", indices
+    return (
+        "invalid",
+        "Unknown action. Use 'guide <N>', 'discard <all|N|N,M,...>', or 'quit'.",
+    )
 
 
 def _wait_for_verification(owner, connection, row, stage):
@@ -483,6 +631,96 @@ def _guide_child(owner, connection, row):
         return _wait_for_verification(owner, connection, row, "settled")
 
 
+def _discard_children(owner, connection, selected):
+    count = len(selected)
+    print(f"\nSelected leaf child session(s) to permanently discard ({count}):")
+    for row in selected:
+        print(f"  {row['session']}  (parent: {row['parent']}, agent: {row['agent']})")
+    print(
+        "Warning: Discarding permanently deletes these leaf child subagent sessions "
+        "and their orphaned running jobs via OpenCode's native API. "
+        "All parent conversations remain intact."
+    )
+    expected = f"discard {count}"
+    answer = _prompt(
+        owner,
+        f"Type '{expected}' to delete {count} stalled leaf child session(s), "
+        "or press Enter to cancel: ",
+    )
+    if answer != expected:
+        print("Discard cancelled. No sessions were deleted.")
+        return [], False
+    discarded = []
+    for row in selected:
+        owner.check(connection, row, "reviewed")
+        owner.discard(connection, row)
+        owner.check(connection, row, "discarded")
+        print("Discarded: " + row["session"])
+        discarded.append(row["session"])
+    return discarded, True
+
+
+def _review_candidates(owner, connection, candidates, *, box_error=(), now_ms=None):
+    errors = (Unverified, OSError, ValueError, subprocess.SubprocessError) + (
+        box_error if isinstance(box_error, tuple) else (box_error,)
+    )
+    remaining = list(candidates)
+    settled = 0
+    discarded = 0
+    show_table = True
+    while remaining:
+        if show_table:
+            print(_format_table(remaining, now_ms=now_ms))
+            print("Actions: guide <N> | discard <all|N|N,M,...> | quit (or Enter)")
+            show_table = False
+        answer = _prompt(owner, "Action: ")
+        action, payload = _parse_command(answer, remaining)
+        if action == "quit":
+            break
+        if action == "invalid":
+            print(payload)
+            continue
+        if action == "guide":
+            row = remaining[payload[0]]
+            try:
+                verified = _guide_child(owner, connection, row)
+            except OwnerLost:
+                raise
+            except errors:
+                print(
+                    "Could not verify this repair step. "
+                    "Inspect the child in its parent before retrying."
+                )
+                return False, settled, discarded
+            if verified:
+                print("Settled: " + row["session"])
+                remaining.pop(payload[0])
+                settled += 1
+            else:
+                print("Still pending: " + row["session"])
+            show_table = True
+        elif action == "discard":
+            selected = [remaining[index] for index in payload]
+            try:
+                removed, confirmed = _discard_children(owner, connection, selected)
+            except OwnerLost:
+                raise
+            except errors:
+                print(
+                    "Could not verify this discard step. "
+                    "Inspect the workspace before retrying."
+                )
+                return False, settled, discarded
+            if confirmed:
+                removed_set = set(removed)
+                remaining = [
+                    row for row in remaining if row["session"] not in removed_set
+                ]
+                discarded += len(removed)
+                show_table = True
+    return not remaining, settled, discarded
+
+
 def _require_foreground():
     try:
         if (
@@ -539,7 +777,7 @@ def guide(box, args):
     path, data = box.find_workspace(args.project, args.workspace)
     if (
         not data
-        or data.get("opencode_version") != VERSION
+        or not _supported_version(data.get("opencode_version"))
         or data.get("ready") is not True
         or data.get("restore_incomplete")
         or data.get("devices")
@@ -552,7 +790,7 @@ def guide(box, args):
         )
     ):
         raise box.BoxError(
-            "Guided repair requires an ordinary, existing OpenCode 2.4.2 workspace on local Podman."
+            "Guided repair requires an ordinary, existing OpenCode 2.x workspace on local Podman."
         )
     try:
         _require_foreground()
@@ -589,34 +827,23 @@ def guide(box, args):
                     "No eligible interrupted subagent runs were verified. No sync was run."
                 )
                 return 0
-            settled = 0
-            for row in candidates:
-                try:
-                    verified = _guide_child(owner, connection, row)
-                except (
-                    Unverified,
-                    box.BoxError,
-                    OSError,
-                    ValueError,
-                    subprocess.SubprocessError,
-                ):
-                    print(
-                        "Could not verify this repair step. Inspect the child in its parent before retrying."
-                    )
-                    return 1
-                print(
-                    "Settled: " + row["session"]
-                    if verified
-                    else "Still pending: " + row["session"]
-                )
-                settled += verified
-        if settled != len(candidates):
+            all_resolved, _settled, discarded = _review_candidates(
+                owner, connection, candidates, box_error=box.BoxError
+            )
+        if not all_resolved:
             return 1
         command = shlex.join(("oc-box", "sync", "--workspace", data["id"]))
-        print(
-            "The reviewed children are settled in OpenCode. Quit the workspace normally. "
-            f"If exit-time sync does not complete, run once:\n  {command}"
-        )
+        if discarded:
+            print(
+                "All reviewed interrupted subagent sessions have been resolved in OpenCode. "
+                "Quit the workspace normally. "
+                f"If exit-time sync does not complete, run once:\n  {command}"
+            )
+        else:
+            print(
+                "The reviewed children are settled in OpenCode. Quit the workspace normally. "
+                f"If exit-time sync does not complete, run once:\n  {command}"
+            )
         return 0
     except Unverified as exc:
         raise box.BoxError(str(exc)) from None
