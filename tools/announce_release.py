@@ -7,6 +7,8 @@ never retried. Release notes are data, never shell commands or model prompts.
 """
 
 import argparse
+import base64
+import binascii
 import hashlib
 import html
 import json
@@ -15,11 +17,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 if __package__:
@@ -32,7 +35,12 @@ else:
 
 REPOSITORY = "groopcd/oc-box"
 API = "https://api.github.com/repos/" + REPOSITORY
+ANNOUNCEMENT_BRANCH = "linkedin-announcements"
+ANNOUNCEMENT_REF = "refs/heads/" + ANNOUNCEMENT_BRANCH
+ANNOUNCEMENT_ROOT = "announcements"
 TAG = re.compile(r"v\d+\.\d+\.\d+(?:\.dev0)?")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+ASSET_NAME = re.compile(r"linkedin-[A-Za-z0-9_.-]+")
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}")
 MAX_JSON = 4 * 1024 * 1024
 MAX_IMAGE = 8 * 1024 * 1024
@@ -81,19 +89,32 @@ class PublicRedirect(HTTPRedirectHandler):
     max_repeats = 2
 
     def redirect_request(self, request, response, code, message, headers, new_url):
-        require(public_url(new_url), "public-download-origin")
+        require(
+            isinstance(new_url, str)
+            and urlsplit(new_url).hostname
+            in {
+                "github.com",
+                "release-assets.githubusercontent.com",
+                "objects.githubusercontent.com",
+            }
+            and public_url(new_url),
+            "public-download-origin",
+        )
         return super().redirect_request(
             request, response, code, message, headers, new_url
         )
 
 
 def public_url(url):
+    if not isinstance(url, str):
+        return False
     parsed = urlsplit(url)
-    return (
+    if not (
         parsed.scheme == "https"
         and parsed.hostname
         in {
             "github.com",
+            "raw.githubusercontent.com",
             "release-assets.githubusercontent.com",
             "objects.githubusercontent.com",
             "pypi.org",
@@ -103,7 +124,19 @@ def public_url(url):
         and parsed.username is None
         and parsed.password is None
         and not parsed.fragment
-    )
+    ):
+        return False
+    if parsed.hostname in {"github.com", "raw.githubusercontent.com"}:
+        if not parsed.path.startswith(f"/{REPOSITORY}/"):
+            return False
+        if any(seg in (".", "..") for seg in parsed.path.split("/")):
+            return False
+        if any(
+            seg in (".", "..")
+            for seg in unquote(parsed.path).replace("\\", "/").split("/")
+        ):
+            return False
+    return True
 
 
 def request(
@@ -114,16 +147,25 @@ def request(
     data=None,
     limit=MAX_JSON,
     content_type="application/json",
+    accept="application/json",
     public=False,
+    allow_not_found=False,
 ):
+    require(not allow_not_found or (method == "GET" and not public), "invalid-request")
+    require(
+        isinstance(accept, str)
+        and bool(accept)
+        and "\n" not in accept
+        and "\r" not in accept,
+        "invalid-request",
+    )
     if public:
         require(token is None and method == "GET" and public_url(url), "public-request")
     else:
         parsed = urlsplit(url)
         require(
             parsed.scheme == "https"
-            and parsed.hostname
-            in {"api.github.com", "uploads.github.com", "api.buffer.com"}
+            and parsed.hostname in {"api.github.com", "api.buffer.com"}
             and parsed.port is None
             and parsed.username is None
             and parsed.password is None
@@ -132,7 +174,7 @@ def request(
         )
     headers = {
         "User-Agent": "oc-box-release-announcements",
-        "Accept": "application/json",
+        "Accept": accept,
     }
     if token:
         require(
@@ -142,9 +184,12 @@ def request(
         headers["Authorization"] = "Bearer " + token
     if data is not None:
         headers["Content-Type"] = content_type
-    opener = build_opener(
-        ProxyHandler({}), PublicRedirect() if public else NoRedirect()
+    redirect_handler = (
+        PublicRedirect()
+        if public and urlsplit(url).hostname == "github.com"
+        else NoRedirect()
     )
+    opener = build_opener(ProxyHandler({}), redirect_handler)
     try:
         with opener.open(
             Request(url, data=data, headers=headers, method=method), timeout=30
@@ -153,9 +198,38 @@ def request(
             body = reply.read(limit + 1)
             require(len(body) <= limit, "response-size")
             return body
-    except (HTTPError, URLError, OSError, HTTPException):
+    except HTTPError as error:
+        code = error.code
+        error.close()
+        if allow_not_found and method == "GET" and not public and code == 404:
+            return None
+        if not public and code == 422:
+            raise Refusal("http-unprocessable") from None
         # A mutation might already have succeeded. Never retry here.
         raise Refusal("network-or-http-failure") from None
+    except (URLError, OSError, HTTPException):
+        # A mutation might already have succeeded. Never retry here.
+        raise Refusal("network-or-http-failure") from None
+
+
+def decode_content(item, limit):
+    require(
+        item.get("encoding") == "base64"
+        and isinstance(item.get("content"), str)
+        and type(item.get("size")) is int,
+        "asset-metadata",
+    )
+    compact = item["content"].replace("\n", "")
+    require(len(compact) <= ((limit + 2) // 3) * 4, "asset-size")
+    try:
+        decoded = base64.b64decode(compact.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error):
+        raise Refusal("asset-metadata") from None
+    require(
+        0 < len(decoded) <= limit and len(decoded) == item["size"],
+        "asset-size",
+    )
+    return decoded
 
 
 class GitHub:
@@ -181,13 +255,138 @@ class GitHub:
         )
         return value
 
-    def asset(self, release, name):
+    def _branch_ref(self):
+        body = request(
+            API + "/git/ref/heads/" + ANNOUNCEMENT_BRANCH,
+            token=self.token,
+            allow_not_found=True,
+        )
+        if body is None:
+            return None
+        value = load(body)
+        expected = ANNOUNCEMENT_REF
+        if type(value) is list:
+            require(
+                len(value) <= 100 and all(type(item) is dict for item in value),
+                "announcement-branch-metadata",
+            )
+            matches = [item for item in value if item.get("ref") == expected]
+            require(len(matches) <= 1, "announcement-branch-metadata")
+            if not matches:
+                return None
+            value = matches[0]
+        require(
+            type(value) is dict
+            and value.get("ref") == expected
+            and type(value.get("object")) is dict
+            and value["object"].get("type") == "commit"
+            and isinstance(value["object"].get("sha"), str)
+            and COMMIT.fullmatch(value["object"]["sha"]),
+            "announcement-branch-metadata",
+        )
+        return value
+
+    def _ensure_branch(self):
+        require(self.token, "github-write-token-required")
+        existing = self._branch_ref()
+        if existing is not None:
+            return existing
+        blob = load(
+            request(
+                API + "/git/blobs",
+                method="POST",
+                token=self.token,
+                data=encoded({"content": "", "encoding": "utf-8"}),
+            )
+        )
+        require(
+            type(blob) is dict
+            and isinstance(blob.get("sha"), str)
+            and COMMIT.fullmatch(blob["sha"]),
+            "announcement-branch-init",
+        )
+        tree = load(
+            request(
+                API + "/git/trees",
+                method="POST",
+                token=self.token,
+                data=encoded(
+                    {
+                        "tree": [
+                            {
+                                "path": ".gitkeep",
+                                "mode": "100644",
+                                "type": "blob",
+                                "sha": blob["sha"],
+                            }
+                        ]
+                    }
+                ),
+            )
+        )
+        require(
+            type(tree) is dict
+            and isinstance(tree.get("sha"), str)
+            and COMMIT.fullmatch(tree["sha"]),
+            "announcement-branch-init",
+        )
+        commit = load(
+            request(
+                API + "/git/commits",
+                method="POST",
+                token=self.token,
+                data=encoded(
+                    {
+                        "message": "Initialize LinkedIn announcement records",
+                        "tree": tree["sha"],
+                        "parents": [],
+                    }
+                ),
+            )
+        )
+        require(
+            type(commit) is dict
+            and isinstance(commit.get("sha"), str)
+            and COMMIT.fullmatch(commit["sha"]),
+            "announcement-branch-init",
+        )
+        try:
+            ref = load(
+                request(
+                    API + "/git/refs",
+                    method="POST",
+                    token=self.token,
+                    data=encoded(
+                        {
+                            "ref": ANNOUNCEMENT_REF,
+                            "sha": commit["sha"],
+                        }
+                    ),
+                )
+            )
+        except Refusal as error:
+            if str(error) != "http-unprocessable":
+                raise
+            existing = self._branch_ref()
+            require(existing is not None, "announcement-branch-init")
+            return existing
+        require(
+            type(ref) is dict
+            and ref.get("ref") == ANNOUNCEMENT_REF
+            and type(ref.get("object")) is dict
+            and ref["object"].get("type") == "commit"
+            and ref["object"].get("sha") == commit["sha"],
+            "announcement-branch-init",
+        )
+        return ref
+
+    def _legacy_asset(self, release, name):
         matches = [item for item in release["assets"] if item.get("name") == name]
         require(len(matches) <= 1, "duplicate-asset")
         return matches[0] if matches else None
 
-    def read_asset(self, release, name):
-        item = self.asset(release, name)
+    def _read_legacy_asset(self, release, name):
+        item = self._legacy_asset(release, name)
         if item is None:
             return None
         require(
@@ -202,35 +401,173 @@ class GitHub:
             require(item["digest"] == "sha256:" + sha(body), "asset-digest")
         return load(body)
 
+    def _read_branch_asset(self, release, name):
+        path = branch_path(release["tag_name"], name)
+        raw = request(
+            f"{API}/contents/{path}?ref={ANNOUNCEMENT_REF}",
+            token=self.token,
+            allow_not_found=True,
+        )
+        if raw is None:
+            return None
+        item = load(raw)
+        require(
+            type(item) is dict
+            and item.get("type") == "file"
+            and item.get("path") == path
+            and item.get("name") in (None, name)
+            and type(item.get("size")) is int
+            and 0 < item["size"] <= MAX_JSON,
+            "asset-metadata",
+        )
+        return load(decode_content(item, MAX_JSON))
+
+    def asset(self, release, name):
+        path = branch_path(release["tag_name"], name)
+        legacy = self._legacy_asset(release, name)
+        if legacy is not None:
+            return {**legacy, "url": asset_url(release["tag_name"], name)}
+        commits_raw = request(
+            f"{API}/commits?sha={ANNOUNCEMENT_REF}&path={quote(path, safe='/')}&per_page=1",
+            token=self.token,
+            allow_not_found=True,
+        )
+        if commits_raw is None:
+            return None
+        commits = load(commits_raw)
+        require(type(commits) is list and len(commits) <= 1, "asset-metadata")
+        if not commits:
+            return None
+        commit = commits[0]
+        require(
+            type(commit) is dict
+            and isinstance(commit.get("sha"), str)
+            and COMMIT.fullmatch(commit["sha"]),
+            "asset-metadata",
+        )
+        commit_sha = commit["sha"]
+        content_raw = request(
+            f"{API}/contents/{path}?ref={commit_sha}",
+            token=self.token,
+            accept="application/vnd.github.object+json",
+            allow_not_found=True,
+        )
+        if content_raw is None:
+            return None
+        item = load(content_raw)
+        require(
+            type(item) is dict
+            and item.get("type") == "file"
+            and item.get("path") == path
+            and item.get("name") in (None, name)
+            and type(item.get("size")) is int
+            and 0 < item["size"] <= MAX_IMAGE,
+            "asset-metadata",
+        )
+        digest = None
+        if item.get("content"):
+            decoded = decode_content(item, MAX_IMAGE)
+            digest = "sha256:" + sha(decoded)
+        else:
+            require(
+                item.get("content") in (None, "")
+                and item.get("encoding") in (None, "none"),
+                "asset-metadata",
+            )
+        return {
+            "name": name,
+            "state": "uploaded",
+            "size": item["size"],
+            "digest": digest,
+            "url": raw_asset_url(commit_sha, release["tag_name"], name),
+        }
+
+    def read_asset(self, release, name):
+        branch_path(release["tag_name"], name)
+        legacy = self._read_legacy_asset(release, name)
+        branch = self._read_branch_asset(release, name)
+        if legacy is not None and branch is not None:
+            require(encoded(legacy) == encoded(branch), "conflicting-record")
+            return branch
+        return branch if branch is not None else legacy
+
     def upload(self, release, name, data, content_type="application/json"):
         require(self.token, "github-write-token-required")
-        require(re.fullmatch(r"linkedin-[A-Za-z0-9_.-]+", name), "asset-name")
-        require(0 < len(data) <= MAX_IMAGE, "asset-size")
-        # GitHub refuses a duplicate name atomically; never delete/overwrite it.
+        require(isinstance(name, str) and ASSET_NAME.fullmatch(name), "asset-name")
+        require(
+            isinstance(data, (bytes, bytearray)) and 0 < len(data) <= MAX_IMAGE,
+            "asset-size",
+        )
+        path = branch_path(release["tag_name"], name)
+        self._ensure_branch()
+        # Create-only Contents API write (no "sha"): GitHub refuses duplicates
+        # atomically with HTTP 422 and never overwrites existing records.
         result = load(
             request(
-                f"https://uploads.github.com/repos/{REPOSITORY}/releases/{release['id']}"
-                "/assets?name=" + quote(name),
-                method="POST",
+                f"{API}/contents/{path}",
+                method="PUT",
                 token=self.token,
-                data=data,
-                content_type=content_type,
+                data=encoded(
+                    {
+                        "message": f"Record {release['tag_name']} {name}",
+                        "content": base64.b64encode(data).decode("ascii"),
+                        "branch": ANNOUNCEMENT_BRANCH,
+                    }
+                ),
             )
         )
         require(
-            result.get("name") == name
-            and result.get("state") == "uploaded"
-            and result.get("size") == len(data),
+            type(result) is dict
+            and type(result.get("commit")) is dict
+            and isinstance(result["commit"].get("sha"), str)
+            and COMMIT.fullmatch(result["commit"]["sha"])
+            and type(result.get("content")) is dict
+            and result["content"].get("type") in (None, "file")
+            and result["content"].get("name") in (None, name)
+            and result["content"].get("path") == path
+            and type(result["content"].get("size")) is int
+            and result["content"]["size"] == len(data),
             "asset-upload-unverified",
         )
+        return raw_asset_url(result["commit"]["sha"], release["tag_name"], name)
+
+
+def branch_path(tag, name):
+    require(
+        isinstance(tag, str)
+        and TAG.fullmatch(tag)
+        and isinstance(name, str)
+        and ASSET_NAME.fullmatch(name),
+        "asset-selector",
+    )
+    return f"{ANNOUNCEMENT_ROOT}/{tag}/{name}"
 
 
 def asset_url(tag, name):
     require(
-        TAG.fullmatch(tag) and re.fullmatch(r"linkedin-[A-Za-z0-9_.-]+", name),
+        isinstance(tag, str)
+        and TAG.fullmatch(tag)
+        and isinstance(name, str)
+        and ASSET_NAME.fullmatch(name),
         "asset-selector",
     )
     return f"https://github.com/{REPOSITORY}/releases/download/{tag}/{name}"
+
+
+def raw_asset_url(commit, tag, name):
+    require(
+        isinstance(commit, str)
+        and COMMIT.fullmatch(commit)
+        and isinstance(tag, str)
+        and TAG.fullmatch(tag)
+        and isinstance(name, str)
+        and ASSET_NAME.fullmatch(name),
+        "asset-selector",
+    )
+    return (
+        f"https://raw.githubusercontent.com/{REPOSITORY}/{commit}/"
+        f"{ANNOUNCEMENT_ROOT}/{tag}/{name}"
+    )
 
 
 class Buffer:
@@ -553,6 +890,27 @@ def valid_post(post, channel_id, text_sha, post_id=None):
     )
 
 
+def _verify_public_card(
+    card_url, expected_data, *, fresh_upload=False, sleep=time.sleep
+):
+    """Verify anonymous public card bytes with bounded read-only retry."""
+    if fresh_upload and urlsplit(card_url).hostname == "raw.githubusercontent.com":
+        sleep(2)
+    retry_delays = (2, 3, 5)
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            body = request(card_url, public=True, limit=MAX_IMAGE)
+        except Refusal as error:
+            if str(error) != "network-or-http-failure":
+                raise
+            if attempt == len(retry_delays):
+                raise Refusal("public-card-unavailable") from None
+            sleep(retry_delays[attempt])
+            continue
+        require(body == expected_data, "public-card-unavailable")
+        return
+
+
 def announce(
     github,
     buffer,
@@ -564,6 +922,7 @@ def announce(
     post_id=None,
     expected_text_sha256=None,
     expected_image_sha256=None,
+    sleep=time.sleep,
 ):
     """Durable claim BEFORE createPost; a missing receipt always stops a rerun."""
     bound = binding(identity, release, channel_id)
@@ -607,26 +966,35 @@ def announce(
         }
         image_name = stem + "-" + sha(data)[:16] + ".png"
         existing = github.asset(release, image_name)
-        if existing is None:
-            github.upload(release, image_name, data, "image/png")
+        fresh_upload = existing is None
+        if fresh_upload:
+            uploaded_url = github.upload(release, image_name, data, "image/png")
+            card_url = uploaded_url or asset_url(identity["tag"], image_name)
         else:
             require(
                 existing.get("state") == "uploaded"
+                and type(existing.get("size")) is int
                 and existing.get("size") == len(data)
                 and existing.get("digest") in (None, "", "sha256:" + sha(data)),
                 "existing-card",
             )
-        # Buffer fetches media anonymously; verify public bytes before claiming
-        # the one permitted createPost attempt.
+            card_url = existing.get("url") or asset_url(identity["tag"], image_name)
         require(
-            request(
-                asset_url(identity["tag"], image_name), public=True, limit=MAX_IMAGE
-            )
-            == data,
+            isinstance(card_url, str)
+            and public_url(card_url)
+            and card_url.startswith(
+                (
+                    f"https://raw.githubusercontent.com/{REPOSITORY}/",
+                    f"https://github.com/{REPOSITORY}/releases/download/",
+                )
+            ),
             "public-card-unavailable",
         )
+        # Buffer fetches media anonymously; verify public bytes before claiming
+        # the one permitted createPost attempt.
+        _verify_public_card(card_url, data, fresh_upload=fresh_upload, sleep=sleep)
         github.upload(release, claim_name, encoded(claim))
-        post = buffer.create(channel_id, text, asset_url(identity["tag"], image_name))
+        post = buffer.create(channel_id, text, card_url)
         valid_post(post, channel_id, claim["text_sha256"])
     result = {
         **claim,
