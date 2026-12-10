@@ -70,6 +70,8 @@ oc_box = [
   "ui_state_rpc.js",
   "ui_state_memory.js",
   "resource_pressure_tui.js",
+  "history_sync_tui.tsx",
+  "history_sync_status.mjs",
   "file_preview_tui.tsx",
   "activity_timeline_tui.tsx",
   "activity_timeline_events.mjs",
