@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import re
 import select
+import socket
 import stat
+import struct
 import subprocess
 from time import monotonic
 
@@ -394,14 +396,404 @@ _ROLE_ALIASES = {
     "button": "push button",
     "statusbar": "status bar",
 }
+_DBUS_MAX_BODY = 64 * 1024
+_DBUS_CRED = struct.Struct("=iII")
+
+
+def _dbus_pad(buf, align):
+    rem = len(buf) % align
+    if rem:
+        buf.extend(b"\x00" * (align - rem))
+
+
+def _dbus_align(pos, align):
+    rem = pos % align
+    return pos + (align - rem) if rem else pos
+
+
+def _dbus_quote(raw):
+    out = bytearray(b'"')
+    for byte in raw:
+        if byte == 0x22:
+            out.extend(b'\\"')
+        elif byte == 0x5C:
+            out.extend(b"\\\\")
+        elif byte == 0x0A:
+            out.extend(b"\\n")
+        elif byte == 0x0D:
+            out.extend(b"\\r")
+        elif byte == 0x09:
+            out.extend(b"\\t")
+        elif byte < 0x20 or byte == 0x7F:
+            out.extend(f"\\x{byte:02x}".encode("ascii"))
+        else:
+            out.append(byte)
+    out.append(0x22)
+    return bytes(out)
+
+
+def _dbus_put_str(buf, text):
+    raw = text.encode("utf-8") if isinstance(text, str) else bytes(text)
+    _dbus_pad(buf, 4)
+    buf.extend(struct.pack("<I", len(raw)))
+    buf.extend(raw)
+    buf.append(0)
+
+
+def _dbus_put_sig(buf, sig):
+    raw = sig.encode("ascii") if isinstance(sig, str) else bytes(sig)
+    buf.append(len(raw))
+    buf.extend(raw)
+    buf.append(0)
+
+
+def _dbus_get_str(data, pos, endian):
+    pos = _dbus_align(pos, 4)
+    _require(pos + 4 <= len(data), "stock-accessibility-reply-unverified")
+    (length,) = struct.unpack_from(endian + "I", data, pos)
+    pos += 4
+    _require(
+        pos + length + 1 <= len(data) and data[pos + length] == 0,
+        "stock-accessibility-reply-unverified",
+    )
+    return data[pos : pos + length], pos + length + 1
+
+
+def _dbus_get_sig(data, pos):
+    _require(pos < len(data), "stock-accessibility-reply-unverified")
+    length = data[pos]
+    pos += 1
+    _require(
+        pos + length + 1 <= len(data) and data[pos + length] == 0,
+        "stock-accessibility-reply-unverified",
+    )
+    return data[pos : pos + length], pos + length + 1
+
+
+def _dbus_format_terse(sig, body, pos, endian):
+    if sig == b"s":
+        raw, pos = _dbus_get_str(body, pos, endian)
+        return _dbus_quote(raw), pos
+    if sig == b"u":
+        pos = _dbus_align(pos, 4)
+        _require(pos + 4 <= len(body), "stock-accessibility-reply-unverified")
+        (val,) = struct.unpack_from(endian + "I", body, pos)
+        return str(val).encode("ascii"), pos + 4
+    if sig == b"i":
+        pos = _dbus_align(pos, 4)
+        _require(pos + 4 <= len(body), "stock-accessibility-reply-unverified")
+        (val,) = struct.unpack_from(endian + "i", body, pos)
+        return str(val).encode("ascii"), pos + 4
+    if sig == b"(so)":
+        pos = _dbus_align(pos, 8)
+        s_raw, pos = _dbus_get_str(body, pos, endian)
+        o_raw, pos = _dbus_get_str(body, pos, endian)
+        return _dbus_quote(s_raw) + b" " + _dbus_quote(o_raw), pos
+    if sig == b"(iiii)":
+        pos = _dbus_align(pos, 8)
+        _require(pos + 16 <= len(body), "stock-accessibility-reply-unverified")
+        vals = struct.unpack_from(endian + "iiii", body, pos)
+        return f"{vals[0]} {vals[1]} {vals[2]} {vals[3]}".encode("ascii"), pos + 16
+    if sig == b"au":
+        pos = _dbus_align(pos, 4)
+        _require(pos + 4 <= len(body), "stock-accessibility-reply-unverified")
+        (byte_len,) = struct.unpack_from(endian + "I", body, pos)
+        pos += 4
+        _require(
+            byte_len % 4 == 0 and pos + byte_len <= len(body),
+            "stock-accessibility-reply-unverified",
+        )
+        count = byte_len // 4
+        vals = struct.unpack_from(endian + f"{count}I", body, pos) if count else ()
+        out = [str(count).encode("ascii")]
+        out.extend(str(v).encode("ascii") for v in vals)
+        return b" ".join(out), pos + byte_len
+    if sig == b"a(so)":
+        pos = _dbus_align(pos, 4)
+        _require(pos + 4 <= len(body), "stock-accessibility-reply-unverified")
+        (byte_len,) = struct.unpack_from(endian + "I", body, pos)
+        if byte_len == 0:
+            pad_end = _dbus_align(pos + 4, 8)
+            return b"0", pad_end if pad_end <= len(body) else pos + 4
+        pos = _dbus_align(pos + 4, 8)
+        end = pos + byte_len
+        _require(end <= len(body), "stock-accessibility-reply-unverified")
+        pairs = []
+        while pos < end:
+            pos = _dbus_align(pos, 8)
+            s_raw, pos = _dbus_get_str(body, pos, endian)
+            o_raw, pos = _dbus_get_str(body, pos, endian)
+            pairs.append(_dbus_quote(s_raw) + b" " + _dbus_quote(o_raw))
+        _require(pos == end, "stock-accessibility-reply-unverified")
+        return b" ".join([str(len(pairs)).encode("ascii"), *pairs]), end
+    if sig == b"a{ss}":
+        pos = _dbus_align(pos, 4)
+        _require(pos + 4 <= len(body), "stock-accessibility-reply-unverified")
+        (byte_len,) = struct.unpack_from(endian + "I", body, pos)
+        if byte_len == 0:
+            pad_end = _dbus_align(pos + 4, 8)
+            return b"0", pad_end if pad_end <= len(body) else pos + 4
+        pos = _dbus_align(pos + 4, 8)
+        end = pos + byte_len
+        _require(end <= len(body), "stock-accessibility-reply-unverified")
+        items = []
+        while pos < end:
+            pos = _dbus_align(pos, 8)
+            k_raw, pos = _dbus_get_str(body, pos, endian)
+            v_raw, pos = _dbus_get_str(body, pos, endian)
+            items.append(_dbus_quote(k_raw) + b" " + _dbus_quote(v_raw))
+        _require(pos == end, "stock-accessibility-reply-unverified")
+        return b" ".join([str(len(items)).encode("ascii"), *items]), end
+    raise WindowUnverified("stock-accessibility-reply-unverified")
+
+
+class _DBusWire:
+    """Direct persistent local Unix-socket D-Bus client for read-only AT-SPI calls."""
+
+    def __init__(self, path, deadline):
+        self._sock = None
+        self._buf = bytearray()
+        self._serial = 0
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        try:
+            sock.setblocking(False)
+            try:
+                sock.connect(str(path))
+            except BlockingIOError:
+                remaining = deadline - monotonic()
+                _require(remaining > 0, "stock-accessibility-read-timeout")
+                _, writable, _ = select.select([], [sock], [], remaining)
+                _require(bool(writable), "stock-accessibility-read-timeout")
+                _require(
+                    sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0,
+                    "stock-accessibility-read-failed",
+                )
+            _, peer_uid, _ = _DBUS_CRED.unpack(
+                sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _DBUS_CRED.size)
+            )
+            _require(
+                peer_uid == os.getuid(), "stock-local-accessibility-bus-unverified"
+            )
+            self._sock = sock
+            uid_hex = str(os.getuid()).encode("ascii").hex().encode("ascii")
+            self._send_all(b"\x00AUTH EXTERNAL " + uid_hex + b"\r\n", deadline)
+            line = self._recv_line(deadline)
+            _require(
+                line.startswith(b"OK ") and line.endswith(b"\r\n"),
+                "stock-local-accessibility-bus-unverified",
+            )
+            self._send_all(b"BEGIN\r\n", deadline)
+            self.call(
+                _DBUS,
+                "/org/freedesktop/DBus",
+                _DBUS,
+                "Hello",
+                b"s",
+                (),
+                deadline,
+            )
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _send_all(self, data, deadline):
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            remaining = deadline - monotonic()
+            _require(remaining > 0, "stock-accessibility-read-timeout")
+            _, writable, _ = select.select([], [self._sock], [], remaining)
+            _require(bool(writable), "stock-accessibility-read-timeout")
+            try:
+                n = self._sock.send(view[sent:])
+            except BlockingIOError:
+                continue
+            _require(n > 0, "stock-accessibility-read-failed")
+            sent += n
+
+    def _fill(self, needed, deadline):
+        while len(self._buf) < needed:
+            remaining = deadline - monotonic()
+            _require(remaining > 0, "stock-accessibility-read-timeout")
+            readable, _, _ = select.select([self._sock], [], [], remaining)
+            _require(bool(readable), "stock-accessibility-read-timeout")
+            try:
+                chunk = self._sock.recv(max(4096, needed - len(self._buf)))
+            except BlockingIOError:
+                continue
+            _require(chunk, "stock-accessibility-read-failed")
+            self._buf.extend(chunk)
+
+    def _recv_exact(self, count, deadline):
+        self._fill(count, deadline)
+        out = bytes(self._buf[:count])
+        del self._buf[:count]
+        return out
+
+    def _recv_line(self, deadline):
+        while True:
+            idx = self._buf.find(b"\r\n")
+            if idx >= 0:
+                out = bytes(self._buf[: idx + 2])
+                del self._buf[: idx + 2]
+                return out
+            _require(len(self._buf) < 1024, "stock-local-accessibility-bus-unverified")
+            self._fill(len(self._buf) + 1, deadline)
+
+    def _encode_body(self, args):
+        if not args:
+            return "", b""
+        arg_sig = args[0]
+        values = args[1:]
+        _require(len(arg_sig) == len(values), "stock-accessibility-read-failed")
+        body = bytearray()
+        for kind, val in zip(arg_sig, values, strict=True):
+            if kind == "s":
+                _dbus_put_str(body, val)
+            elif kind == "u":
+                _dbus_pad(body, 4)
+                body.extend(struct.pack("<I", int(val)))
+            elif kind == "i":
+                _dbus_pad(body, 4)
+                body.extend(struct.pack("<i", int(val)))
+            else:
+                raise WindowUnverified("stock-accessibility-read-failed")
+        return arg_sig, bytes(body)
+
+    def _build_call(self, dest, path, interface, member, args):
+        self._serial += 1
+        serial = self._serial
+        arg_sig, body = self._encode_body(args)
+        fields = bytearray()
+        entries = [
+            (1, "o", path),
+            (2, "s", interface),
+            (3, "s", member),
+            (6, "s", dest),
+        ]
+        if arg_sig:
+            entries.append((8, "g", arg_sig))
+        for code, sig, val in entries:
+            _dbus_pad(fields, 8)
+            fields.append(code)
+            _dbus_put_sig(fields, sig)
+            if sig == "g":
+                _dbus_put_sig(fields, val)
+            else:
+                _dbus_put_str(fields, val)
+        # Flag 0x02 = NO_AUTO_START (matches busctl --auto-start=no).
+        header = bytearray(
+            struct.pack(
+                "<BBBBIII", ord("l"), 1, 0x02, 1, len(body), serial, len(fields)
+            )
+        )
+        header.extend(fields)
+        _dbus_pad(header, 8)
+        header.extend(body)
+        return serial, bytes(header)
+
+    def _read_message(self, deadline):
+        fixed = self._recv_exact(16, deadline)
+        endian_byte = fixed[0]
+        _require(
+            endian_byte in (ord("l"), ord("B")), "stock-accessibility-reply-unverified"
+        )
+        endian = "<" if endian_byte == ord("l") else ">"
+        msg_type, _flags, proto, body_len, _serial, fields_len = struct.unpack_from(
+            endian + "BBBIII", fixed, 1
+        )
+        _require(
+            proto == 1 and body_len <= _DBUS_MAX_BODY and fields_len <= 16384,
+            "stock-accessibility-reply-unverified",
+        )
+        pad = (8 - (fields_len % 8)) % 8
+        fields_raw = self._recv_exact(fields_len + pad, deadline)[:fields_len]
+        body = self._recv_exact(body_len, deadline) if body_len else b""
+        reply_serial = None
+        reply_sig = b""
+        pos = 0
+        while pos < fields_len:
+            pos = _dbus_align(pos, 8)
+            _require(pos < fields_len, "stock-accessibility-reply-unverified")
+            code = fields_raw[pos]
+            pos += 1
+            vsig, pos = _dbus_get_sig(fields_raw, pos)
+            if vsig in (b"s", b"o"):
+                _, pos = _dbus_get_str(fields_raw, pos, endian)
+            elif vsig == b"g":
+                val, pos = _dbus_get_sig(fields_raw, pos)
+                if code == 8:
+                    reply_sig = val
+            elif vsig == b"u":
+                pos = _dbus_align(pos, 4)
+                _require(pos + 4 <= fields_len, "stock-accessibility-reply-unverified")
+                (val,) = struct.unpack_from(endian + "I", fields_raw, pos)
+                pos += 4
+                if code == 5:
+                    reply_serial = val
+            else:
+                raise WindowUnverified("stock-accessibility-reply-unverified")
+        return msg_type, reply_serial, reply_sig, body, endian
+
+    def call(
+        self,
+        dest,
+        path,
+        interface,
+        member,
+        expected_sig,
+        args,
+        deadline,
+        *,
+        unwrap_variant=False,
+    ):
+        serial, frame = self._build_call(dest, path, interface, member, args)
+        self._send_all(frame, deadline)
+        while True:
+            msg_type, reply_serial, reply_sig, body, endian = self._read_message(
+                deadline
+            )
+            if msg_type == 4:  # SIGNAL
+                continue
+            if reply_serial != serial:
+                continue
+            _require(msg_type == 2, "stock-accessibility-read-failed")
+            if unwrap_variant:
+                _require(reply_sig == b"v", "stock-accessibility-reply-unverified")
+                inner_sig, pos = _dbus_get_sig(body, 0)
+                _require(
+                    inner_sig == expected_sig, "stock-accessibility-reply-unverified"
+                )
+                terse, end = _dbus_format_terse(inner_sig, body, pos, endian)
+                _require(end == len(body), "stock-accessibility-reply-unverified")
+                return terse
+            _require(reply_sig == expected_sig, "stock-accessibility-reply-unverified")
+            terse, end = _dbus_format_terse(reply_sig, body, 0, endian)
+            _require(end == len(body), "stock-accessibility-reply-unverified")
+            return terse
 
 
 class _Read:
     def __init__(self, path, document_url_attribute, deadline=float("inf")):
+        self._path = path
         self.address = "unix:path=" + str(path)
         self.deadline = min(deadline, monotonic() + _SNAPSHOT_SECONDS)
         self.left = _CALLS
         self._document_url_attribute = document_url_attribute
+        self._wire = None
+
+    def close(self):
+        wire, self._wire = self._wire, None
+        if wire is not None:
+            wire.close()
 
     def _query(self, operation, ref, interface, name, signature, *args):
         deadline = min(self.deadline, monotonic() + _CALL_SECONDS)
@@ -409,24 +801,23 @@ class _Read:
         _require(
             self.left >= 0 and monotonic() < deadline, "stock-accessibility-read-limit"
         )
-        raw = _output(
-            [
-                _BUSCTL,
-                "--address=" + self.address,
-                "--no-pager",
-                "--auto-start=no",
-                "--timeout=600ms",
-                operation,
-                *ref,
-                interface,
-                name,
-                *args,
-            ],
-            deadline,
+        if self._wire is None:
+            self._wire = _DBusWire(self._path, deadline)
+        if operation == "get-property":
+            return self._wire.call(
+                ref[0],
+                ref[1],
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                signature,
+                ("ss", interface, name),
+                deadline,
+                unwrap_variant=True,
+            )
+        _require(operation == "call", "stock-accessibility-read-failed")
+        return self._wire.call(
+            ref[0], ref[1], interface, name, signature, args, deadline
         )
-        actual, sep, body = raw.partition(b" ")
-        _require(sep and actual == signature, "stock-accessibility-reply-unverified")
-        return body
 
     def children(self, ref):
         pieces = self._query("call", ref, _AX, "GetChildren", b"a(so)").split(b" ")
@@ -1211,7 +1602,11 @@ class _WindowBinding:
                 _socket_path() == self._bus, "stock-local-accessibility-bus-changed"
             )
             self._child.check()
-            yield _Read(self._bus[0], self._document_url_attribute, deadline)
+            reader = _Read(self._bus[0], self._document_url_attribute, deadline)
+            try:
+                yield reader
+            finally:
+                reader.close()
             _require(
                 _socket_path() == self._bus, "stock-local-accessibility-bus-changed"
             )
