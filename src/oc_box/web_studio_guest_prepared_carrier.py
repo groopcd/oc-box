@@ -39,9 +39,9 @@ else:
     from web_guest_worker_drain import _PendingTerminal
 
 
-_PAYLOAD_SHA256 = "1c56734863b1e94b75a80578b34f51dfa1d7f308578c5ed835e51722ed956f74"
+_PAYLOAD_SHA256 = "ff1e77aacab1d415f987fd339ab5fbabf392d5f1ee84411d384987a8ca9f4b73"
 _FIXTURE_PAYLOAD_SHA256 = (
-    "0ccd764a1366bd3159bf7e5d0f8f1f2f46947434e1cb0547f6e9be42320bcaba"
+    "251f15b4112d5e2a03d794519ecf230cc6eea00f666c2187d3280f1e5782c833"
 )
 _PACKED_LOADER = """\
 def _prepared_code():

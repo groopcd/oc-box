@@ -11,7 +11,7 @@ from threading import current_thread
 from time import monotonic
 
 
-_MAX_SECONDS = 5
+_MAX_SECONDS = 10
 _POLL_MS = 25
 _WAIT = os.WEXITED | os.WNOHANG
 _CLAIM = "_oc_box_guest_native_retirement_claim"
