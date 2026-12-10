@@ -80,6 +80,10 @@ _CHUNKED_ENTRY_CSP = _ENTRY_CSP.replace(
     "media-src 'self' data: blob:", "media-src 'self' data:"
 )
 _ASSET_CSP = _CSP_PREFIX + _CSP_SUFFIX
+_CHUNKED_ASSET_CSP = _ASSET_CSP.replace(
+    "media-src 'self' data: blob:", "media-src 'self' data:"
+)
+_STOCK_ASSET_CHUNK_OVERHEAD = 4096
 _STOCK_MODEL_NOOP = (
     b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
 )
@@ -209,7 +213,7 @@ def _checked_stock_reply(
             else compat.MAX_DYNAMIC_ENTRY_WIRE_BYTES
         )
         if html
-        else (manifest_size if pinned else manifest_size + 4096)
+        else (manifest_size + _STOCK_ASSET_CHUNK_OVERHEAD)
         if asset is not None
         else session_limit
         if session_limit is not None
@@ -217,12 +221,12 @@ def _checked_stock_reply(
     )
     status, headers, body = native._reply(raw, max_body=limit)
     chunked = (
-        selected_entry or (not pinned and (html or asset is not None))
+        selected_entry or asset is not None or (not pinned and html)
     ) and headers.get("transfer-encoding") == ["chunked"]
     if chunked:
         if "content-length" in headers:
             native._refuse()
-        if pinned:
+        if pinned and asset is None:
             # Exact stock entry framing only: a single known-size chunk, no
             # extensions, trailers, content coding or ambiguous CL/TE pair.
             prefix, suffix = ingress._STOCK_ENTRY_CHUNK
@@ -237,9 +241,9 @@ def _checked_stock_reply(
             decoded = compat.decode_chunked_body(
                 body,
                 max_body=(
-                    compat.MAX_DYNAMIC_ENTRY_BYTES
-                    if html
-                    else compat.MAX_DYNAMIC_ASSET_BYTES
+                    manifest_size
+                    if asset is not None
+                    else compat.MAX_DYNAMIC_ENTRY_BYTES
                 ),
             )
             if decoded is None:
@@ -306,7 +310,7 @@ def _checked_stock_reply(
             )
         csp_values = headers.get("content-security-policy")
         csp_ok = (
-            csp_values == [_ASSET_CSP]
+            csp_values == [_CHUNKED_ASSET_CSP if chunked else _ASSET_CSP]
             if pinned
             else (
                 isinstance(csp_values, list)
@@ -340,7 +344,10 @@ def _checked_stock_reply(
     # even with the fixed identity request and no Content-Encoding.
     accepted_vary = (
         (["Origin"], ["Origin, Accept-Encoding"])
-        if selected_entry or session_limit is not None or not pinned
+        if selected_entry
+        or session_limit is not None
+        or startup_path is not None
+        or not pinned
         else (["Origin"],)
     )
     if headers.get("vary", ["Origin"]) not in accepted_vary or cache not in (
@@ -1283,7 +1290,7 @@ class OriginalPairTransport:
             size, _ = ingress._stock_asset_spec(path, attempt.profile, version=ver)
             raw = fetch(
                 path.decode("ascii"),
-                max_body=size,
+                max_body=size + _STOCK_ASSET_CHUNK_OVERHEAD,
                 accept=_ASSET_MIME[path.rsplit(b".", 1)[1]][0],
             )
             _checked_stock_reply(

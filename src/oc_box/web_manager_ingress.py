@@ -1249,10 +1249,7 @@ def _exchange(
     def write_stock_reply(candidate, raw, effect_deadline):
         version = snapshot.stock_version
         body_limit = (
-            (
-                _stock_asset_spec(stock_path, selected, version=version)[0]
-                + (0 if compat.is_pinned_241(version) else 4096)
-            )
+            (_stock_asset_spec(stock_path, selected, version=version)[0] + 4096)
             if operation is Operation.STOCK_ASSET
             else STOCK_STARTUP_READS[stock_path]
             if operation is Operation.STOCK_READ
