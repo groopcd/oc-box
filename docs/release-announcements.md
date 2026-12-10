@@ -147,19 +147,22 @@ refuse; arbitrary file paths and remote image URLs are not accepted. The same
 exact-image approval hashes and durable claim/receipt checks still apply.
 Without a selector, generic card behavior is unchanged.
 
-The text includes the immutable release URL. The PNG is uploaded as a public
-release asset because Buffer fetches images from a public URL. Keep that asset
-available while Buffer delivers the post. Public release text/artwork and
-posting metadata go to GitHub, Buffer and LinkedIn; no private host reports or
-credentials belong in the highlights.
+The text includes the immutable release URL. The PNG is committed to the
+dedicated orphan `linkedin-announcements` branch (under `announcements/<tag>/`)
+and passed to Buffer as its commit-pinned public `raw.githubusercontent.com` URL
+because Buffer fetches images from a public URL and GitHub Immutable Releases do
+not allow post-publication asset uploads. Keep that branch intact while Buffer
+delivers the post and permanently for duplicate protection. Public release
+text/artwork and posting metadata go to GitHub, Buffer and LinkedIn; no private
+host reports or credentials belong in the highlights.
 
 Choose **preview** with a published release tag to download a `linkedin-preview`
 artifact containing exact UTF-8/LF `linkedin-post.txt` (no extra trailing newline),
 `linkedin-card.png`, and public `linkedin-approval.json`. The manifest identifies
 the release/tag/commit and contains `text_sha256`, `image_sha256`, and the UTF-16
 length. The hashes cover the actual post text and PNG bytes. Preview does not
-call Buffer, upload release
-assets or create a post. The chosen tag must contain the integration; old tags
+call Buffer, write to the `linkedin-announcements` branch, upload release assets
+or create a post. The chosen tag must contain the integration; old tags
 are not modified to add it. Preview needs a published GitHub release but not a
 published PyPI version; it is not acceptance or permission to publish software.
 
@@ -177,12 +180,11 @@ immutable release tag, not moving branch HEAD.
 To skip the entire LinkedIn job for one release (including its devel preview),
 put the exact standalone line `<!-- linkedin:skip -->` in the release body
 **before publishing**. The earlier stable marker `<!-- oc-box: skip-linkedin -->`
-is also honored. For a manual existing-release `publish=true` dispatch,
-select **skip_linkedin** instead; it defaults to `false`. Neither opt-out changes
-PyPI publication or the separate manual announcement approval requirements.
-Manual publication does not receive the release-event body, so use its explicit
-input rather than relying on the marker. Do not repeat a PyPI upload to change
-announcement behavior.
+is also honored. Both `release` events and manual existing-release `publish=true`
+`workflow_dispatch` runs honor these release-body markers; manual dispatches
+also accept the explicit **skip_linkedin** input (default `false`). Neither
+opt-out changes PyPI publication or the separate manual announcement approval
+requirements. Do not repeat a PyPI upload to change announcement behavior.
 
 The reusable workflow's `workflow_call` interface accepts `action` (default
 `announce` for older stable callers) and `release_tag`. It does not interpret
@@ -251,8 +253,10 @@ Before creating a post, the bridge:
 - Downloads the public PyPI wheel/sdist anonymously, verifies sizes/digests and
   their embedded exact source identity without importing downloaded code.
 - Validates the selected connected LinkedIn profile.
-- Uploads the generated card and checks its public bytes before asking Buffer
-  to fetch it.
+- Records the generated card on the `linkedin-announcements` branch (reusing an
+  existing matching card when already present) and checks its public bytes via
+  its commit-pinned `raw.githubusercontent.com` URL before asking Buffer to
+  fetch it.
 
 This hook is **after PyPI upload**, not a claim that the separate release-owner
 checklist's package-asset attachment and final public-download audit have been
@@ -268,15 +272,29 @@ can prevent delivery after submission.
 
 ## Durable duplicate protection and recovery
 
-Each release/profile/channel has immutable `linkedin-…-claim.json` and
-`linkedin-…-receipt.json` release assets. Their binding includes the repository,
-release ID, tag, commit, channel and SHA-256 of the Buffer profile ID. Records
-contain text/image hashes and, after success, the Buffer post ID/status—not the
-API key or full account ID. They are public metadata and deliberately survive
-Actions artifact/cache expiry. **Do not remove them during release housekeeping.**
+Each release/profile/channel records `linkedin-…-claim.json`,
+`linkedin-…-receipt.json`, and the card PNG on the dedicated orphan branch
+`linkedin-announcements` under `announcements/<tag>/`. Because nothing is
+uploaded to the GitHub Release itself, GitHub Immutable Releases remain
+untouched. Writes use GitHub's create-only Contents API without a `sha` field,
+so duplicate paths fail atomically with HTTP 422 and existing records are never
+overwritten.
 
-The claim is uploaded **before** the only `createPost` request. Duplicate asset
-names fail atomically. A receipt makes later attempts skip; an existing claim
+Reads remain backwards-compatible with historical mutable releases that stored
+`linkedin-…-claim.json`, `linkedin-…-receipt.json`, or card PNGs as GitHub
+Release assets: both locations are checked for claims and receipts, and if both
+exist for the same name they must match or the bridge fails closed
+(`conflicting-record`), preventing double-posts on older releases.
+
+Record bindings include the repository, release ID, tag, commit, channel and
+SHA-256 of the Buffer profile ID. Records contain text/image hashes and, after
+success, the Buffer post ID/status—not the API key or full account ID. They are
+public metadata and deliberately survive Actions artifact/cache expiry. **Do not
+delete or rewrite the `linkedin-announcements` branch or historical release
+assets during housekeeping.**
+
+The claim is recorded **before** the only `createPost` request. Duplicate record
+paths fail atomically. A receipt makes later attempts skip; an existing claim
 without a receipt stops with `pending-claim-reconcile-in-buffer`. Network errors,
 GraphQL errors, uncertain acknowledgements and lost receipts never trigger an
 automatic second post.
@@ -305,9 +323,11 @@ never creates a new Buffer post, and can only write the missing GitHub receipt.
 
 ## Credentials and checks
 
-Only the announcement job has `contents: write`, to add the public card and
-claim/receipt assets. It has no PyPI OIDC permission. Discovery/preview jobs have
-`contents: read`; preview receives no Buffer key. Authenticated API requests
+Only the announcement job has `contents: write`, to record the public card and
+create-only claim/receipt files on the `linkedin-announcements` orphan branch
+without modifying release tags or immutable release assets. It has no PyPI OIDC
+permission. Discovery/preview jobs have `contents: read`; preview receives no
+Buffer key. Authenticated API requests
 refuse redirects; anonymous downloads have bounded allowlisted HTTPS origins
 and no ambient proxy credentials. Raw API errors, signed URLs and credentials
 are never logged. Mutations are not retried.

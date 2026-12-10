@@ -108,7 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write # Add card + immutable claim/receipt assets; never change tags.
+      contents: write # Record card + create-only claim/receipt files on linkedin-announcements branch (compatible with immutable releases); never change tags.
     steps:
       - name: Validate tag and approval before selecting source
         env:

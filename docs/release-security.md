@@ -6,7 +6,7 @@ Both `master` (stable) and `devel` (prerelease) use the same policy:
 | --- | --- |
 | Ordinary changes | Run focused local tests for the changed behavior. Existing GitHub push/PR CI remains available as feedback. Security scans and the full matrix are not required merge checks. GitHub secret scanning and push protection remain separate. |
 | Weekly or on demand | Run **Scheduled security reports** from `master`. It snapshots both branch tips, records their exact commits, uploads CodeQL results to GitHub Code Scanning and summarizes Python dependency advisories. Findings are advisory. A failed or missing scan is unknown, not clean. Dependabot security alerts track the default branch; weekly Actions/Python version-update PRs target both branches. Neither auto-merges. |
-| Release candidate | From the appropriate channel branch, run **Build and publish Python package** with `publish=false` and no tag for the selected branch commit. Review the candidate SHA and all jobs before creating/publishing a GitHub release. If the branch advanced, publish only the reviewed commit, not the moving tip. After the GitHub release is published, its event reruns the gates against the exact tagged commit before the PyPI job can receive OIDC. |
+| Release candidate | From the appropriate channel branch, run **Build and publish Python package** with `publish=false` and no tag for the selected branch commit. Review the candidate SHA and all jobs before creating a GitHub release. If the branch advanced, publish only the reviewed commit, not the moving tip. With GitHub Immutable Releases, create the GitHub release as a **draft** targeting the reviewed tag and dispatch **Build and publish Python package** with `publish=true` and `release_tag=<tag>` from the matching channel branch: `build` produces deterministic wheel and sdist archives using `SOURCE_DATE_EPOCH` from the candidate commit timestamp while running strictly read-only (`contents: read`), and after all gates pass, `github_release` re-fetches the live draft, rechecks PyPI absence and channel-head/pagination eligibility, attaches the exact verified wheel, sdist, `validated-identity.json`, and `SHA256SUMS` to the draft, publishes it atomically, and checks the public updater catalogue before the OIDC-only `publish` job uploads to PyPI. Already-published releases (`on: release: types: [published]` or manual `publish=true` retries) skip `github_release` and run the published-release verification path unchanged. |
 
 The release workflow runs the full per-branch source and package CI matrix
 (including native smoke tests), the seven distro dependency checks, CodeQL
@@ -14,14 +14,32 @@ The release workflow runs the full per-branch source and package CI matrix
 Python 3.13 release build and test environment. The audit includes build backend
 requirements, publishing validation tools and the extras present in that branch's
 `pyproject.toml`. Build uses that environment without resolving a second set of
-build dependencies. Package installation checks may resolve independently; this
+build dependencies and exports `SOURCE_DATE_EPOCH` from the pinned candidate
+commit timestamp so `src/_oc_box_build.py` emits deterministic `.whl` and
+`.tar.gz` archives (normalized timestamps, permissions, ownership, sorted
+members, and zeroed gzip header metadata). Package installation checks may
+resolve independently; this
 is not a lockfile for end-user installs. The regular source matrix still checks
 Python 3.10; release-card rendering tests use Pillow 13 only on Python 3.13.
-Pillow is not an oc-box runtime dependency. Scanners and builds have no PyPI OIDC
-permission. The upload job rechecks candidate identity and checksums and receives
-only the validated distributions. It anonymously rechecks the live public tag
-immediately before uploading, including annotated tag peeling. This narrows but
-cannot eliminate races with an administrator moving a mutable release tag.
+Pillow is not an oc-box runtime dependency. Workflow top-level permissions stay
+`contents: read` so scanners, test matrices, and the package build (`source`,
+`distros`, `codeql`, and `build`) all run strictly read-only — no third-party
+PyPI installation or `sudo` ever runs with `contents: write`. Because GitHub's
+REST API hides draft releases from `contents: read` tokens, only the stdlib-only
+`candidate` job and the `github_release` job use `contents: write` without PyPI
+OIDC (`id-token: write`); `candidate` passes a minimal, body-stripped
+`draft-release-metadata` artifact to `build`, while `github_release` re-fetches
+the live draft, re-verifies PyPI absence and channel-head/pagination eligibility
+before attaching assets or flipping `draft=false`, and polls the public updater
+catalogue (up to five attempts) after publication. `publish` receives only
+`id-token: write` (no `contents: write`). The upload job rechecks bundle entry
+types, candidate identity, release tag, and checksums and receives only the
+validated distributions. Both `github_release` and `publish`
+anonymously recheck the live public tag immediately before mutating GitHub or
+uploading to PyPI, including annotated tag peeling. GitHub Immutable Releases
+lock the tag and assets once published; pre-publication tag checks narrow but
+cannot eliminate races with an administrator moving a mutable tag before
+publication.
 
 **Release policy:** CodeQL high and critical findings (security score at least
 7.0), findings without a trusted score, and any unresolved Python advisory block
@@ -30,13 +48,18 @@ metadata. Failed, skipped, or invalid scans also block. Lower scored source
 findings remain visible for review. There is no flag to bypass a failed gate.
 Fix or upgrade and rerun on the new commit. For source finding details use the
 scheduled Code Scanning results; the release jobs themselves do not upload SARIF
-under a tag. The GitHub release is still a maintainer action: its **pre-publication**
-review is procedural, while the subsequent PyPI upload is technically gated.
-For a manual `publish=true` retry, select the matching channel branch and the
-existing release tag. The tag must identify the commit that triggered the run,
-not select different code to execute. If the channel has moved on, rerun the
-original release event instead of dispatching from a different commit.
-These gates apply to candidates containing this policy, not to historical tags.
+under a tag. In the draft-first immutable release flow, creating the draft tag
+and notes is a maintainer action, while asset attachment, draft publication, and
+PyPI upload are all technically gated; for already-published releases, GitHub
+publication remains procedural while PyPI upload is gated.
+For a manual `publish=true` dispatch (draft or published retry), select the
+matching channel branch and the existing release tag. Exactly one release must
+match the tag (duplicate draft/published records fail closed), and a draft whose
+version already exists on PyPI is refused. The tag must identify the commit that
+triggered the run, not select different code to execute. If the channel has moved
+on, rerun the original release event instead of dispatching from a different
+commit. These gates apply to candidates containing this policy, not to historical
+tags.
 
 Scheduled CodeQL analysis treats the branch snapshot as data; a separate
 read-only job parses the SARIF using the event checkout. The Python audit

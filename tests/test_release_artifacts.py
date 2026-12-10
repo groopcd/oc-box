@@ -88,19 +88,24 @@ class ReleaseArtifactFixture:
         for path in self.dist.iterdir():
             path.unlink()
 
-    def publication(self):
+    def publication(self, *, draft=False, release_id=42):
         branch = check_release.CHANNEL_BRANCHES[self.identity["release_channel"]]
         self.git("update-ref", f"refs/remotes/origin/{branch}", "HEAD")
         self.git("tag", self.identity["tag"])
         release = {
+            "id": release_id,
             "tag_name": self.identity["tag"],
-            "draft": False,
+            "draft": draft,
             "prerelease": self.identity["release_channel"] == "devel",
-            "published_at": "2026-11-13T00:00:00Z",
+            "published_at": None if draft else "2026-11-13T00:00:00Z",
             "assets": [],
         }
         self.identity = check_release.validate(
-            self.root, publish=True, tag=self.identity["tag"], release=release
+            self.root,
+            publish=True,
+            tag=self.identity["tag"],
+            release=release,
+            allow_draft=draft,
         )
         return release
 
@@ -539,6 +544,8 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         self.write_archives()
         with self.assertRaisesRegex(ValueError, "Build-only"):
             self.check(release={"assets": []})
+        with self.assertRaisesRegex(ValueError, "Build-only"):
+            self.check(allow_draft=True)
         for identity in (
             None,
             {},
@@ -547,6 +554,86 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         ):
             with self.subTest(identity=identity), self.assertRaises(ValueError):
                 artifacts.check(self.root, self.dist, identity)
+
+    def test_draft_release_accepts_empty_or_digest_verified_assets_and_refuses_missing_digests(
+        self,
+    ):
+        for channel in ("stable", "devel"):
+            with self.subTest(channel=channel):
+                self.select_channel(channel)
+                release = self.publication(draft=True, release_id=88)
+                paths = self.write_archives()
+                # Default allow_draft=False refuses draft releases.
+                with self.assertRaisesRegex(ValueError, "tag/draft state"):
+                    self.check(release=release)
+                # Fresh draft (empty assets) and matching sha256 assets succeed offline.
+                with patch.object(
+                    artifacts, "build_opener", side_effect=AssertionError
+                ):
+                    self.check(release=release, allow_draft=True)
+                    for subset in (paths[:1], paths[1:], paths):
+                        release["assets"] = [self.asset(path) for path in subset]
+                        self.check(release=release, allow_draft=True)
+                # Missing/empty digest on a draft package asset refuses without attempting download.
+                for missing in (None, ""):
+                    for path in paths:
+                        with self.subTest(missing=missing, name=path.name):
+                            release["assets"] = [self.asset(path, digest=missing)]
+                            with self.assertRaisesRegex(
+                                ValueError,
+                                "Draft GitHub package asset requires a sha256 digest",
+                            ):
+                                self.check(
+                                    release=release,
+                                    allow_draft=True,
+                                    downloader=lambda *_: self.fail(
+                                        "unexpected anonymous draft download"
+                                    ),
+                                )
+        # CLI --allow-draft works for valid drafts and refuses missing --release-json or disallowed drafts.
+        identity_path = self.work / "draft-identity.json"
+        release_path = self.work / "draft-release.json"
+        release["assets"] = [self.asset(path) for path in paths]
+        identity_path.write_text(json.dumps(self.identity))
+        release_path.write_text(json.dumps(release))
+        tool = APP / "tools/check_release_artifacts.py"
+        base = [
+            sys.executable,
+            "-B",
+            str(tool),
+            str(self.dist),
+            "--root",
+            str(self.root),
+            "--identity",
+            str(identity_path),
+        ]
+        ok = subprocess.run(
+            [*base, "--release-json", str(release_path), "--allow-draft"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        no_flag = subprocess.run(
+            [*base, "--release-json", str(release_path)],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(no_flag.returncode, 1)
+        no_release = subprocess.run(
+            [*base, "--allow-draft"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(no_release.returncode, 2)
 
     def test_cli_build_and_manual_publication_save_bundles_and_fail_closed_offline(
         self,
@@ -657,10 +744,15 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "corrupt-wheel",
             "corrupt-identity",
             "different-candidate",
+            "wrong-release-tag",
             "duplicate-checksum",
             "checksum-traversal",
             "extra-file",
             "missing-sdist",
+            "symlink-identity",
+            "symlink-checksums",
+            "symlink-wheel",
+            "subdir-entry",
         ):
             with self.subTest(mutation=mutation):
                 destination = self.work / mutation
@@ -685,11 +777,34 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                     (bundle / "unexpected.json").write_text("{}")
                 elif mutation == "missing-sdist":
                     next(bundle.glob("*.tar.gz")).unlink()
+                elif mutation == "symlink-identity":
+                    outside = destination / "outside-identity.json"
+                    outside.write_bytes((bundle / artifacts.IDENTITY_NAME).read_bytes())
+                    (bundle / artifacts.IDENTITY_NAME).unlink()
+                    (bundle / artifacts.IDENTITY_NAME).symlink_to(outside)
+                elif mutation == "symlink-checksums":
+                    outside = destination / "outside-sums"
+                    outside.write_bytes((bundle / artifacts.CHECKSUM_NAME).read_bytes())
+                    (bundle / artifacts.CHECKSUM_NAME).unlink()
+                    (bundle / artifacts.CHECKSUM_NAME).symlink_to(outside)
+                elif mutation == "symlink-wheel":
+                    outside = destination / "outside.whl"
+                    outside.write_bytes(wheel.read_bytes())
+                    wheel.unlink()
+                    wheel.symlink_to(outside)
+                elif mutation == "subdir-entry":
+                    (bundle / artifacts.IDENTITY_NAME).unlink()
+                    (bundle / artifacts.IDENTITY_NAME).mkdir()
                 result = subprocess.run(
                     [sys.executable, "-B", "-c", script],
                     cwd=destination,
                     env={
                         **self.env,
+                        "RELEASE_TAG": (
+                            "v9.9.9"
+                            if mutation == "wrong-release-tag"
+                            else self.identity["tag"]
+                        ),
                         "VERIFIED_CANDIDATE": (
                             "0" * 40
                             if mutation == "different-candidate"
@@ -712,24 +827,131 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse((destination / "dist").exists())
 
+        # github_release bundle verification also rejects symlinks before reading and tag mismatches.
+        gh_section = workflow.split(
+            "name: Verify release bundle and live public tag before publishing GitHub release",
+            1,
+        )[1]
+        gh_script = textwrap.dedent(
+            gh_section.split("python - <<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+        )
+        for mutation in ("none", "symlink-identity", "wrong-release-tag"):
+            with self.subTest(github_release_mutation=mutation):
+                destination = self.work / f"gh-verify-{mutation}"
+                destination.mkdir()
+                bundle = destination / "release-artifacts"
+                shutil.copytree(self.dist, bundle)
+                if mutation == "symlink-identity":
+                    outside = destination / "outside-identity.json"
+                    outside.write_bytes((bundle / artifacts.IDENTITY_NAME).read_bytes())
+                    (bundle / artifacts.IDENTITY_NAME).unlink()
+                    (bundle / artifacts.IDENTITY_NAME).symlink_to(outside)
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", gh_script],
+                    cwd=destination,
+                    env={
+                        **self.env,
+                        "RUNNER_TEMP": str(destination),
+                        "RELEASE_TAG": (
+                            "v9.9.9"
+                            if mutation == "wrong-release-tag"
+                            else self.identity["tag"]
+                        ),
+                        "VERIFIED_CANDIDATE": self.identity["commit"],
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(
+                    result.returncode == 0, mutation == "none", result.stderr
+                )
+
     def test_workflow_final_gate_is_after_tests_build_and_package_checks_and_before_upload(
         self,
     ):
         workflow = (APP / ".github/workflows/publish.yml").read_text()
-        gate = workflow.index("python tools/check_release_artifacts.py")
+        candidate_job = workflow.split("\n  candidate:\n", 1)[1].split(
+            "\n  source:\n", 1
+        )[0]
+        build_job = workflow.split("\n  build:\n", 1)[1].split(
+            "\n  github_release:\n", 1
+        )[0]
+        gate = build_job.index("python tools/check_release_artifacts.py")
         for step in ("unittest discover", 'python" -m build', "tools/check_package.py"):
-            self.assertLess(workflow.index(step), gate)
-        self.assertLess(workflow.index("tools/audit_release_python.sh"), gate)
+            self.assertLess(build_job.index(step), gate)
+        self.assertLess(build_job.index("tools/audit_release_python.sh"), gate)
         for name in ("ci.yml", "distros.yml", "security-codeql.yml"):
             self.assertIn(f"uses: ./.github/workflows/{name}", workflow)
+        self.assertIn("permissions:\n  contents: read\n", workflow)
+        self.assertIn("name: draft-release-metadata", candidate_job)
+        # build runs strictly read-only (no contents: write, no draft API fetch) with deterministic SOURCE_DATE_EPOCH.
+        self.assertNotIn("contents: write", build_job)
+        self.assertNotIn("permissions:", build_job)
+        self.assertNotIn("releases/$RELEASE_ID", build_job)
+        self.assertIn("name: draft-release-metadata", build_job)
+        self.assertIn(
+            'SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$CANDIDATE")', build_job
+        )
+        self.assertIn("export SOURCE_DATE_EPOCH", build_job)
+        self.assertEqual(
+            build_job.count(
+                '[[ "$RELEASE_TAG" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+(\\.dev0)?$ ]]'
+            ),
+            2,
+        )
         self.assertIn("needs: [candidate, source, distros, codeql, build]", workflow)
-        publish_job = workflow.split("\n  publish:\n", 1)[1]
-        self.assertIn("success() &&", publish_job)
+        github_release_job = workflow.split("\n  github_release:\n", 1)[1].split(
+            "\n  publish:\n", 1
+        )[0]
+        self.assertIn("success() &&", github_release_job)
+        self.assertIn(
+            "needs.candidate.outputs.release_draft == 'true'", github_release_job
+        )
+        self.assertIn("contents: write", github_release_job)
+        self.assertNotIn("id-token: write", github_release_job)
+        self.assertIn("check_published_release.py --allow-draft", github_release_job)
+        self.assertIn("--check-draft-publishable", github_release_job)
+        self.assertIn(
+            "https://uploads.github.com/repos/groopcd/oc-box/releases/",
+            github_release_job,
+        )
+        self.assertIn("-F draft=false", github_release_job)
+        self.assertIn("--require-listed", github_release_job)
+        self.assertIn("sleeps=(2 3 5 5)", github_release_job)
+        self.assertIn("for attempt in 1 2 3 4 5; do", github_release_job)
+        # Early symlink check must happen before reading validated-identity.json in both jobs.
+        self.assertLess(
+            github_release_job.index("not path.is_symlink()"),
+            github_release_job.index('validated-identity.json").read_text()'),
+        )
+        publish_job = workflow.split("\n  publish:\n", 1)[1].split(
+            "\n  linkedin:\n", 1
+        )[0]
+        self.assertIn(
+            "needs: [candidate, source, distros, codeql, build, github_release]",
+            publish_job,
+        )
+        self.assertIn("always() &&", publish_job)
+        self.assertIn("!cancelled() &&", publish_job)
+        self.assertIn("needs.github_release.result == 'success'", publish_job)
+        self.assertIn("needs.github_release.result == 'skipped'", publish_job)
         self.assertIn("(github.event_name == 'release' || inputs.publish)", publish_job)
+        self.assertIn("id-token: write", publish_job)
+        self.assertNotIn("contents: write", publish_job)
+        self.assertIn(
+            'assert identity["tag"] == os.environ["RELEASE_TAG"] == "v" + version',
+            publish_job,
+        )
+        self.assertLess(
+            publish_job.index("not path.is_symlink()"),
+            publish_job.index('validated-identity.json").read_text()'),
+        )
         self.assertIn('refs/tags/$RELEASE_TAG^{commit}")" = "$EVENT_SHA"', workflow)
         self.assertNotIn("ref: ${{ needs.candidate.outputs.commit }}", workflow)
-        self.assertLess(gate, workflow.index("echo 'publish_validated=true'"))
-        self.assertLess(gate, workflow.index("actions/upload-artifact@"))
+        self.assertLess(gate, build_job.index("echo 'publish_validated=true'"))
+        self.assertLess(gate, build_job.index("actions/upload-artifact@"))
         self.assertIn("steps.artifacts.outputs.publish_validated", workflow)
         self.assertEqual(
             workflow.count(
@@ -758,7 +980,7 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         )[1]
         steps = {
             "candidate": textwrap.dedent(
-                early.split("run: |\n", 1)[1].split("\n  source:", 1)[0]
+                early.split("run: |\n", 1)[1].split("\n      - uses:", 1)[0]
             ),
             "artifacts": textwrap.dedent(
                 late.split("run: |\n", 1)[1].split("\n      - uses:", 1)[0]
@@ -767,15 +989,27 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         fake_bin = self.work / "publication-bin"
         fake_bin.mkdir()
         scripts = {
-            "gh": '#!/bin/sh\nprintf "{}\\n"\n',
+            "gh": (
+                "#!/bin/sh\n"
+                'printf "gh %s\\n" "$*" >> "$GH_CALLS"\n'
+                'printf "%s\\n" "$RELEASE_PAYLOAD"\n'
+            ),
             "python": (
-                '#!/bin/sh\nprintf "%s\\n" "$1" >> "$CALLS"\n'
+                f"#!/bin/sh\n"
+                'if [ "$1" = "-" ]; then\n'
+                f'  exec "{sys.executable}" "$@"\n'
+                "fi\n"
+                'printf "%s\\n" "$1" >> "$CALLS"\n'
                 'case "$1" in\n'
                 "  tools/check_published_release.py)\n"
                 '    printf "%s\\n" "$VERDICT"\n'
                 '    test "$VERIFIER_FAIL" = 0 ;;\n'
                 "  tools/check_release_artifacts.py) exit 0 ;;\n"
-                '  tools/check_release.py) test "$CATALOGUED" = true ;;\n'
+                "  tools/check_release.py)\n"
+                '    case " $* " in\n'
+                '      *" --select-release "*) printf "%s\\n" "$SELECTED_PAYLOAD" ;;\n'
+                '      *) test "$CATALOGUED" = true ;;\n'
+                "    esac ;;\n"
                 "  *) exit 99 ;;\nesac\n"
             ),
         }
@@ -784,28 +1018,90 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             path.write_text(script)
             path.chmod(0o700)
 
+        published_payload = json.dumps(
+            {"id": 101, "draft": False, "body": "## Notes\n"}
+        )
+        draft_payload = json.dumps(
+            {
+                "id": 202,
+                "tag_name": "v1.7.123.dev0",
+                "draft": True,
+                "prerelease": True,
+                "published_at": None,
+                "body": "## Draft\n<!-- linkedin:skip -->\n",
+                "url": "https://api.github.com/private/release",
+                "assets": [
+                    {
+                        "name": "SHA256SUMS",
+                        "state": "uploaded",
+                        "size": 100,
+                        "digest": "sha256:" + "a" * 64,
+                        "browser_download_url": "https://private.invalid/asset",
+                    }
+                ],
+            }
+        )
+
         for step, script in steps.items():
-            cases = [
-                ("true", "0", "true"),
-                ("false", "0", "true"),
-                ("unexpected", "0", "true"),
-                ("true", "1", "true"),
-            ]
-            if step == "artifacts":
-                cases.append(("false", "0", "false"))
-            for verdict, failure, listed in cases:
+            if step == "candidate":
+                cases = [
+                    ("release", published_payload, "false", "true", "0", "true"),
+                    ("release", published_payload, "false", "false", "0", "true"),
+                    ("release", published_payload, "false", "unexpected", "0", "true"),
+                    ("release", published_payload, "false", "true", "1", "true"),
+                    ("workflow_dispatch", draft_payload, "true", "false", "0", "true"),
+                    (
+                        "workflow_dispatch",
+                        published_payload,
+                        "false",
+                        "true",
+                        "0",
+                        "true",
+                    ),
+                ]
+            else:
+                cases = [
+                    ("release", published_payload, "false", "true", "0", "true"),
+                    ("release", published_payload, "false", "false", "0", "true"),
+                    ("release", published_payload, "false", "unexpected", "0", "true"),
+                    ("release", published_payload, "false", "true", "1", "true"),
+                    ("release", published_payload, "false", "false", "0", "false"),
+                    ("workflow_dispatch", draft_payload, "true", "false", "0", "false"),
+                    ("workflow_dispatch", draft_payload, "true", "true", "0", "true"),
+                ]
+            for index, (event, payload, draft, verdict, failure, listed) in enumerate(
+                cases
+            ):
                 with self.subTest(
-                    step=step, verdict=verdict, failure=failure, listed=listed
+                    step=step,
+                    event=event,
+                    draft=draft,
+                    verdict=verdict,
+                    failure=failure,
+                    listed=listed,
                 ):
-                    work = self.work / f"{step}-{verdict}-{failure}-{listed}"
+                    work = self.work / f"{step}-{index}"
                     work.mkdir()
-                    output, calls = work / "output", work / "calls"
+                    if step == "artifacts" and draft == "true":
+                        meta_dir = work / "draft-release-meta"
+                        meta_dir.mkdir()
+                        (meta_dir / "release.json").write_text(payload)
+                    output, calls, gh_calls = (
+                        work / "output",
+                        work / "calls",
+                        work / "gh-calls",
+                    )
                     result = subprocess.run(
                         ["bash", "-e", "-o", "pipefail", "-c", script],
                         cwd=work,
                         env={
                             "PATH": f"{fake_bin}:/usr/bin:/bin",
+                            "EVENT": event,
                             "RELEASE_TAG": "v1.7.123.dev0",
+                            "RELEASE_ID": "202" if draft == "true" else "101",
+                            "RELEASE_DRAFT": draft,
+                            "RELEASE_PAYLOAD": payload,
+                            "SELECTED_PAYLOAD": payload,
                             "RUNNER_TEMP": str(work),
                             "GITHUB_OUTPUT": str(output),
                             "GITHUB_STEP_SUMMARY": str(work / "summary"),
@@ -814,26 +1110,60 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                             "VERIFIER_FAIL": failure,
                             "CATALOGUED": listed,
                             "CALLS": str(calls),
+                            "GH_CALLS": str(gh_calls),
                         },
                         capture_output=True,
                         text=True,
                         timeout=10,
                     )
-                    expected = ["tools/check_published_release.py"]
-                    new_artifacts = step == "artifacts" and verdict == "false"
-                    if new_artifacts:
-                        expected.extend(
-                            (
-                                "tools/check_release_artifacts.py",
+                    if step == "candidate":
+                        expected = (
+                            [
                                 "tools/check_release.py",
-                            )
+                                "tools/check_published_release.py",
+                            ]
+                            if event == "workflow_dispatch"
+                            else ["tools/check_published_release.py"]
                         )
-                    if verdict == "unexpected" or failure == "1" or listed == "false":
+                    else:
+                        expected = ["tools/check_published_release.py"]
+                        if verdict == "false":
+                            expected.append("tools/check_release_artifacts.py")
+                            if draft != "true":
+                                expected.append("tools/check_release.py")
+                    should_fail = (
+                        verdict == "unexpected"
+                        or failure == "1"
+                        or (
+                            step == "artifacts"
+                            and draft != "true"
+                            and listed == "false"
+                        )
+                    )
+                    if should_fail:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertFalse(output.exists())
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        if new_artifacts:
+                        if step == "candidate":
+                            expected_id = "202" if draft == "true" else "101"
+                            expected_skip = "true" if draft == "true" else "false"
+                            self.assertEqual(
+                                output.read_text(),
+                                f"already_published={verdict}\n"
+                                f"release_id={expected_id}\n"
+                                f"release_draft={draft}\n"
+                                f"release_skip_linkedin={expected_skip}\n",
+                            )
+                            meta_path = work / "draft-release-meta/release.json"
+                            if draft == "true" and verdict != "true":
+                                meta = json.loads(meta_path.read_text())
+                                self.assertNotIn("body", meta)
+                                self.assertNotIn("url", meta)
+                                self.assertEqual(meta["id"], 202)
+                            else:
+                                self.assertFalse(meta_path.exists())
+                        elif verdict == "false":
                             self.assertEqual(
                                 output.read_text(), "publish_validated=true\n"
                             )
@@ -841,7 +1171,325 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
                             self.assertEqual(
                                 output.read_text(), f"already_published={verdict}\n"
                             )
+                    if step == "artifacts" and draft == "true":
+                        self.assertFalse(gh_calls.exists())
                     self.assertEqual(calls.read_text().splitlines(), expected)
+
+    def test_github_release_asset_upload_and_publish_script_fails_closed(self):
+        release = self.publication(draft=True, release_id=91)
+        self.write_archives()
+        artifacts.write_bundle(
+            self.dist,
+            self.identity,
+            self.check(release=release, allow_draft=True),
+        )
+        workflow = (APP / ".github/workflows/publish.yml").read_text()
+        section = workflow.split(
+            "name: Attach validated assets and publish the GitHub release", 1
+        )[1]
+        script = textwrap.dedent(
+            section.split("run: |\n", 1)[1].split("\n  publish:", 1)[0]
+        )
+        version = self.identity["distribution_version"]
+        all_names = [
+            f"oc_box-{version}-py3-none-any.whl",
+            f"oc_box-{version}.tar.gz",
+            "validated-identity.json",
+            "SHA256SUMS",
+        ]
+
+        def asset_record(path, **changes):
+            data = path.read_bytes()
+            return {
+                "name": path.name,
+                "state": "uploaded",
+                "size": len(data),
+                "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                **changes,
+            }
+
+        fake_bin = self.work / "gh-release-bin"
+        fake_bin.mkdir()
+        fake_gh = fake_bin / "gh"
+        fake_gh.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, json, os, sys\n"
+            "from pathlib import Path\n"
+            "from urllib.parse import parse_qs, urlsplit\n"
+            "args = sys.argv[1:]\n"
+            "log = Path(os.environ['GH_LOG'])\n"
+            "state_path = Path(os.environ['GH_STATE'])\n"
+            "state = json.loads(state_path.read_text())\n"
+            "method = 'GET'\n"
+            "if '-X' in args:\n"
+            "    method = args[args.index('-X') + 1]\n"
+            "endpoint = next(a for a in args if a.startswith(('repos/', 'https://')))\n"
+            "with log.open('a') as f:\n"
+            "    f.write(f'{method} {endpoint}\\n')\n"
+            "if method == 'GET' and endpoint.endswith('/releases?per_page=100'):\n"
+            "    if state['release']['draft'] is False:\n"
+            "        state['post_list_calls'] = state.get('post_list_calls', 0) + 1\n"
+            "        state_path.write_text(json.dumps(state))\n"
+            "        delay = state.get('delay_listing_until', 1)\n"
+            "        if state['post_list_calls'] < delay:\n"
+            "            print(json.dumps([[]]))\n"
+            "        else:\n"
+            "            print(json.dumps([[state['release'], *state.get('extra_releases', [])]]))\n"
+            "    else:\n"
+            "        print(json.dumps([[state['release'], *state.get('extra_releases', [])]]))\n"
+            "elif method == 'GET':\n"
+            "    print(json.dumps(state['release']))\n"
+            "elif method == 'POST':\n"
+            "    name = parse_qs(urlsplit(endpoint).query)['name'][0]\n"
+            "    data = Path(args[args.index('--input') + 1]).read_bytes()\n"
+            "    asset = {\n"
+            "        'name': name,\n"
+            "        'state': 'uploaded',\n"
+            "        'size': len(data),\n"
+            "        'digest': 'sha256:' + hashlib.sha256(data).hexdigest(),\n"
+            "    }\n"
+            "    state['release']['assets'].append(asset)\n"
+            "    state_path.write_text(json.dumps(state))\n"
+            "    print(json.dumps(asset))\n"
+            "elif method == 'PATCH':\n"
+            "    state['release']['draft'] = False\n"
+            "    state['release']['published_at'] = '2026-11-13T00:00:00Z'\n"
+            "    if state.get('drop_asset_on_patch'):\n"
+            "        state['release']['assets'] = state['release']['assets'][:-1]\n"
+            "    state_path.write_text(json.dumps(state))\n"
+            "    print(json.dumps(state['release']))\n"
+            "else:\n"
+            "    raise SystemExit(99)\n"
+        )
+        fake_gh.chmod(0o700)
+
+        newer_published = {
+            "id": 999,
+            "tag_name": "v1.6.999",
+            "draft": False,
+            "prerelease": False,
+        }
+        cases = (
+            ("fresh-draft", [], False, False, False, [], 1, True, all_names, []),
+            (
+                "partial-matching-draft",
+                [asset_record(self.dist / "SHA256SUMS")],
+                False,
+                False,
+                False,
+                [],
+                1,
+                True,
+                [name for name in all_names if name != "SHA256SUMS"],
+                [],
+            ),
+            (
+                "listing-recovers-fifth-attempt",
+                [],
+                False,
+                False,
+                False,
+                [],
+                5,
+                True,
+                all_names,
+                ["2", "3", "5", "5"],
+            ),
+            (
+                "listing-never-appears",
+                [],
+                False,
+                False,
+                False,
+                [],
+                99,
+                False,
+                all_names,
+                ["2", "3", "5", "5"],
+            ),
+            (
+                "pypi-already-exists",
+                [],
+                False,
+                False,
+                True,
+                [],
+                1,
+                False,
+                [],
+                [],
+            ),
+            (
+                "superseded-channel-head",
+                [],
+                False,
+                False,
+                False,
+                [newer_published],
+                1,
+                False,
+                [],
+                [],
+            ),
+            (
+                "mismatched-existing-digest",
+                [asset_record(self.dist / "SHA256SUMS", digest="sha256:" + "0" * 64)],
+                False,
+                False,
+                False,
+                [],
+                1,
+                False,
+                [],
+                [],
+            ),
+            (
+                "unexpected-existing-wheel",
+                [
+                    asset_record(
+                        self.dist / f"oc_box-{version}-py3-none-any.whl",
+                        name="oc_box-9.9.9-py3-none-any.whl",
+                    )
+                ],
+                False,
+                False,
+                False,
+                [],
+                1,
+                False,
+                [],
+                [],
+            ),
+            (
+                "already-published-draft-flag",
+                [],
+                True,
+                False,
+                False,
+                [],
+                1,
+                False,
+                [],
+                [],
+            ),
+            (
+                "missing-asset-after-patch",
+                [],
+                False,
+                True,
+                False,
+                [],
+                1,
+                False,
+                all_names,
+                [],
+            ),
+        )
+        for (
+            label,
+            initial_assets,
+            already_published,
+            drop_on_patch,
+            pypi_exists,
+            extra_releases,
+            delay_listing_until,
+            ok,
+            expected_uploads,
+            expected_sleeps,
+        ) in cases:
+            with self.subTest(label=label):
+                work = self.work / f"gh-release-{label}"
+                work.mkdir()
+                shutil.copytree(self.dist, work / "release-artifacts")
+                rel = {
+                    **release,
+                    "draft": not already_published,
+                    "published_at": "2026-11-13T00:00:00Z"
+                    if already_published
+                    else None,
+                    "assets": list(initial_assets),
+                }
+                state_file = work / "state.json"
+                state_file.write_text(
+                    json.dumps(
+                        {
+                            "release": rel,
+                            "drop_asset_on_patch": drop_on_patch,
+                            "extra_releases": extra_releases,
+                            "delay_listing_until": delay_listing_until,
+                        }
+                    )
+                )
+                gh_log = work / "gh.log"
+                sleep_log = work / "sleep.log"
+                # Map tools/check_release.py through a shim so self.root stays clean.
+                shim_bin = work / "bin"
+                shim_bin.mkdir()
+                shutil.copy2(fake_gh, shim_bin / "gh")
+                sleep_shim = shim_bin / "sleep"
+                sleep_shim.write_text(
+                    '#!/bin/sh\nprintf "%s\\n" "$1" >> "$SLEEP_LOG"\n'
+                )
+                sleep_shim.chmod(0o700)
+                py_shim = shim_bin / "python"
+                py_shim.write_text(
+                    f"#!/bin/sh\n"
+                    'if [ "$1" = "tools/check_release.py" ]; then\n'
+                    "  shift\n"
+                    f'  exec "{sys.executable}" -B "{APP / "tools/check_release.py"}" "$@"\n'
+                    "fi\n"
+                    'if [ "$1" = "tools/check_published_release.py" ]; then\n'
+                    '  if [ "$PYPI_EXISTS" = true ]; then\n'
+                    "    exit 1\n"
+                    "  fi\n"
+                    '  printf "false\\n"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    f'exec "{sys.executable}" -B "$@"\n'
+                )
+                py_shim.chmod(0o700)
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", script],
+                    cwd=self.root,
+                    env={
+                        **self.env,
+                        "PATH": f"{shim_bin}:/usr/bin:/bin",
+                        "PYTHONPATH": str(APP / "src"),
+                        "RELEASE_TAG": self.identity["tag"],
+                        "RELEASE_ID": "91",
+                        "RUNNER_TEMP": str(work),
+                        "GITHUB_STEP_SUMMARY": str(work / "summary"),
+                        "GH_TOKEN": "synthetic-only",
+                        "GH_STATE": str(state_file),
+                        "GH_LOG": str(gh_log),
+                        "SLEEP_LOG": str(sleep_log),
+                        "PYPI_EXISTS": "true" if pypi_exists else "false",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                calls = gh_log.read_text().splitlines() if gh_log.exists() else []
+                uploads = [
+                    line.split("name=", 1)[1]
+                    for line in calls
+                    if line.startswith("POST https://uploads.github.com/")
+                ]
+                self.assertEqual(uploads, expected_uploads)
+                sleeps = (
+                    sleep_log.read_text().splitlines() if sleep_log.exists() else []
+                )
+                self.assertEqual(sleeps, expected_sleeps)
+                patched = any(line.startswith("PATCH ") for line in calls)
+                if ok:
+                    self.assertTrue(patched)
+                    self.assertEqual(
+                        json.loads(state_file.read_text())["release"]["draft"], False
+                    )
+                elif not drop_on_patch and delay_listing_until <= 5:
+                    self.assertFalse(patched)
 
     def test_live_tag_recheck_refuses_missing_moved_or_ambiguous_tags(self):
         workflow = (APP / ".github/workflows/publish.yml").read_text()
@@ -1078,7 +1726,7 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
     def error(self, url, code):
         return HTTPError(url, code, "private-server-detail", Message(), io.BytesIO())
 
-    def run_cli(self, routes, *, expected, tag=None):
+    def run_cli(self, routes, *, expected, tag=None, allow_draft=False):
         self.release_path.write_text(json.dumps(self.release))
         observed = []
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -1105,6 +1753,8 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
                 "--release-json",
                 str(self.release_path),
             ]
+            if allow_draft:
+                arguments.append("--allow-draft")
             if expected is None:
                 with self.assertRaises(SystemExit) as exit_context:
                     published.main(arguments)
@@ -1295,6 +1945,83 @@ class PublishedReleaseTests(ReleaseArtifactFixture, unittest.TestCase):
             with self.subTest(response=response):
                 self.assertEqual(
                     len(self.run_cli({self.endpoint: response}, expected=None)), 1
+                )
+
+    def test_draft_release_returns_false_on_404_and_refuses_existing_pypi_version(self):
+        # Published releases remain accepted identically when --allow-draft is passed.
+        self.assertEqual(
+            len(
+                self.run_cli(
+                    self.routes(self.metadata()), expected="true", allow_draft=True
+                )
+            ),
+            3,
+        )
+        self.release = {
+            **self.release,
+            "id": 77,
+            "draft": True,
+            "published_at": None,
+            "assets": [],
+        }
+        # Without --allow-draft, draft release refuses before any network request.
+        self.assertEqual(self.run_cli({}, expected=None, allow_draft=False), [])
+        # With --allow-draft and PyPI 404, reports false (ready to publish).
+        observed = self.run_cli(
+            {self.endpoint: self.error(self.endpoint, 404)},
+            expected="false",
+            allow_draft=True,
+        )
+        self.assertEqual(
+            [request.full_url for _, request, _ in observed], [self.endpoint]
+        )
+        # With --allow-draft when version already exists on PyPI, refuses (never returns true).
+        metadata = self.metadata()
+        self.assertEqual(
+            len(
+                self.run_cli(
+                    {
+                        self.endpoint: self.response(
+                            self.endpoint,
+                            json.dumps(metadata).encode(),
+                            Content_Type="application/json",
+                        )
+                    },
+                    expected=None,
+                    allow_draft=True,
+                )
+            ),
+            1,
+        )
+        with (
+            patch(
+                "urllib.request.OpenerDirector.open",
+                autospec=True,
+                return_value=self.response(
+                    self.endpoint,
+                    json.dumps(metadata).encode(),
+                    Content_Type="application/json",
+                ),
+            ),
+            self.assertRaisesRegex(
+                ValueError, "Draft release version already exists on PyPI"
+            ),
+        ):
+            published.verify(
+                self.root, self.identity["tag"], self.release, allow_draft=True
+            )
+        # Transient PyPI errors on drafts still refuse.
+        for code in (429, 503):
+            with self.subTest(code=code):
+                self.assertEqual(
+                    len(
+                        self.run_cli(
+                            {self.endpoint: self.error(self.endpoint, code)},
+                            expected=None,
+                            allow_draft=True,
+                        )
+                    ),
+                    1,
                 )
 
 

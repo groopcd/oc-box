@@ -640,6 +640,141 @@ class PackagingTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertNotIn(requirement, result.stdout + result.stderr)
 
+    def test_deterministic_build_backend_normalizes_sdist_and_build_lib_timestamps(
+        self,
+    ):
+        runner = """import gzip, hashlib, json, os, runpy, struct, sys, tarfile, tempfile, types
+from pathlib import Path
+
+captured = {}
+setuptools = types.ModuleType('setuptools')
+def setup(**kwargs):
+    captured.update(kwargs)
+setuptools.setup = setup
+sys.modules['setuptools'] = setuptools
+
+delegated = []
+for module, name in (('setuptools.command.build_py', 'build_py'), ('setuptools.command.sdist', 'sdist')):
+    stub = types.ModuleType(module)
+    class Command:
+        def run(self):
+            pass
+        def make_release_tree(self, base_dir, files):
+            Path(base_dir).mkdir(exist_ok=True)
+        def make_archive(self, base_name, format, root_dir=None, base_dir=None, owner=None, group=None):
+            delegated.append((base_name, format, root_dir, base_dir))
+            return f"{base_name}.{format}"
+    setattr(stub, name, Command)
+    sys.modules[module] = stub
+
+ns = runpy.run_path('src/_oc_box_build.py', run_name='_build_test')
+source_date_epoch = ns['_source_date_epoch']
+BuildPackage = captured['cmdclass']['build_py']
+SourceDistribution = captured['cmdclass']['sdist']
+
+# _source_date_epoch validation
+os.environ.pop('SOURCE_DATE_EPOCH', None)
+assert source_date_epoch() is None
+os.environ['SOURCE_DATE_EPOCH'] = ''
+assert source_date_epoch() is None
+os.environ['SOURCE_DATE_EPOCH'] = '1700000000'
+assert source_date_epoch() == 1700000000
+for bad in ('-1', '12.3', 'abc', ' 100', '100 '):
+    os.environ['SOURCE_DATE_EPOCH'] = bad
+    try:
+        source_date_epoch()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f'accepted invalid SOURCE_DATE_EPOCH={bad!r}')
+
+with tempfile.TemporaryDirectory(prefix='oc-box-det-unit-') as work:
+    work = Path(work)
+    epoch = 1700000000
+    os.environ['SOURCE_DATE_EPOCH'] = str(epoch)
+
+    # BuildPackage.run normalizes all file and directory mtimes in build_lib.
+    bp = BuildPackage()
+    bp.build_lib = str(work / 'build-lib')
+    (Path(bp.build_lib) / 'oc_box').mkdir(parents=True)
+    bp.run()
+    for path in [Path(bp.build_lib), *Path(bp.build_lib).rglob('*')]:
+        assert int(path.stat().st_mtime) == epoch, (path, path.stat().st_mtime)
+
+    # SourceDistribution.make_archive produces byte-identical .tar.gz regardless of tree mtimes/order.
+    sd = SourceDistribution()
+    digests = []
+    archives = []
+    for index, (order, mtime) in enumerate(((('b.txt', 'a.sh'), 1600000000), (('a.sh', 'b.txt'), 1750000000))):
+        root = work / f'tree-{index}'
+        base = root / 'oc_box-1.9.1.dev0'
+        (base / 'sub').mkdir(parents=True)
+        for name in order:
+            target = base / ('sub/' + name if name == 'b.txt' else name)
+            target.write_bytes(b'#!/bin/sh\\n' if name.endswith('.sh') else b'hello\\n')
+            target.chmod(0o750 if name.endswith('.sh') else 0o600)
+            os.utime(target, (mtime, mtime))
+        os.utime(base / 'sub', (mtime, mtime))
+        os.utime(base, (mtime, mtime))
+        out = Path(sd.make_archive(str(work / f'out-{index}'), 'gztar', root_dir=str(root), base_dir='./oc_box-1.9.1.dev0'))
+        assert out == work / f'out-{index}.tar.gz'
+        raw = out.read_bytes()
+        digests.append(hashlib.sha256(raw).hexdigest())
+        archives.append(out)
+        # Gzip header: magic, method=8, flags without FNAME (0x08), mtime=0.
+        assert raw[:3] == b'\\x1f\\x8b\\x08'
+        assert (raw[3] & 0x08) == 0
+        assert struct.unpack('<I', raw[4:8])[0] == 0
+
+    assert digests[0] == digests[1], digests
+    with tarfile.open(archives[0], 'r:gz') as tar:
+        members = tar.getmembers()
+        names = [m.name for m in members]
+        assert names == [
+            'oc_box-1.9.1.dev0',
+            'oc_box-1.9.1.dev0/a.sh',
+            'oc_box-1.9.1.dev0/sub',
+            'oc_box-1.9.1.dev0/sub/b.txt',
+        ], names
+        by_name = {m.name: m for m in members}
+        for m in members:
+            assert (m.uid, m.gid, m.uname, m.gname, m.mtime) == (0, 0, '', '', epoch)
+        assert by_name['oc_box-1.9.1.dev0'].mode == 0o755
+        assert by_name['oc_box-1.9.1.dev0/sub'].mode == 0o755
+        assert by_name['oc_box-1.9.1.dev0/a.sh'].mode == 0o755
+        assert by_name['oc_box-1.9.1.dev0/sub/b.txt'].mode == 0o644
+
+    # Symlinks and FIFOs in the sdist tree are refused.
+    for kind in ('symlink', 'fifo'):
+        bad_root = work / f'bad-{kind}'
+        bad_base = bad_root / 'oc_box-1.9.1.dev0'
+        bad_base.mkdir(parents=True)
+        if kind == 'symlink':
+            (bad_base / 'link').symlink_to('/etc/hosts')
+        else:
+            os.mkfifo(bad_base / 'pipe')
+        try:
+            sd.make_archive(str(work / f'bad-{kind}'), 'gztar', root_dir=str(bad_root), base_dir='oc_box-1.9.1.dev0')
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'accepted {kind} in deterministic sdist')
+
+    # Delegates to super() for non-gztar format or unset SOURCE_DATE_EPOCH.
+    assert sd.make_archive(str(work / 'zip-out'), 'zip', root_dir=str(work), base_dir='oc_box-1.9.1.dev0').endswith('.zip')
+    os.environ.pop('SOURCE_DATE_EPOCH', None)
+    assert sd.make_archive(str(work / 'no-epoch'), 'gztar', root_dir=str(work), base_dir='oc_box-1.9.1.dev0').endswith('.gztar')
+    assert len(delegated) == 2
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", runner],
+            cwd=APP,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
