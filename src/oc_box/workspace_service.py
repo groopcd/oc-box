@@ -1384,10 +1384,15 @@ def main():
                     break
             except Exception:
                 break
-            if status in (404, 405, 501):
+            if status in (405, 501):
                 if cancelled == 0:
                     supported = False
                 break
+            if status == 404:
+                if cancelled == 0:
+                    supported = False
+                    break
+                continue
             if status in (401, 403):
                 break
             if status in (200, 204):

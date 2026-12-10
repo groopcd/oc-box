@@ -639,6 +639,7 @@ def _authorizer(sqlite):
                     "lower",
                     "max",
                     "typeof",
+                    "json_valid",
                     "json_type",
                     "json_extract",
                     "json_array_length",
@@ -996,17 +997,9 @@ def _rows(connection, directory, targets, capabilities=None):
     return rows
 
 
-def _effective_orphan_child(child_session_id, job_id, recovery):
-    recovery_child = None
-    if type(recovery) is str and recovery:
-        try:
-            parsed = json.loads(recovery)
-        except (ValueError, RecursionError):
-            parsed = None
-        if isinstance(parsed, dict):
-            raw_child = parsed.get("childSessionID")
-            if type(raw_child) is str and raw_child:
-                recovery_child = raw_child
+def _effective_orphan_child(child_session_id, job_id, recovery_child):
+    if not (type(recovery_child) is str and recovery_child):
+        recovery_child = None
     if type(child_session_id) is str and child_session_id:
         if recovery_child is not None and recovery_child != child_session_id:
             return None, True
@@ -1020,7 +1013,7 @@ def _effective_orphan_child(child_session_id, job_id, recovery):
 
 def _subagent_child_settled_or_missing(connection, child_id):
     if not child_id or type(child_id) is not str:
-        return True
+        return False
     if (
         connection.execute(
             "SELECT 1 FROM main.session_v2 WHERE id = ? LIMIT 1", (child_id,)
@@ -1029,29 +1022,21 @@ def _subagent_child_settled_or_missing(connection, child_id):
     ):
         return True
     tail = connection.execute(
-        "SELECT seq, type, data FROM main.session_message "
+        "SELECT seq, type, "
+        "CASE WHEN typeof(data) = 'text' AND json_valid(data) "
+        "  AND json_type(data, '$.time.completed') = 'integer' "
+        "THEN json_extract(data, '$.time.completed') END "
+        "FROM main.session_message "
         "WHERE session_id = ? ORDER BY seq DESC LIMIT 2",
         (child_id,),
     ).fetchall()
     if not tail:
         return True
-    seq, msg_type, msg_data = tail[0]
+    seq, msg_type, completed = tail[0]
     if type(seq) is not int or (len(tail) > 1 and tail[1][0] == seq):
         return False
     if msg_type != "assistant":
         return True
-    if type(msg_data) is not str:
-        return False
-    try:
-        parsed = json.loads(msg_data)
-    except (ValueError, RecursionError):
-        return False
-    if not isinstance(parsed, dict):
-        return False
-    time_obj = parsed.get("time")
-    if not isinstance(time_obj, dict):
-        return False
-    completed = time_obj.get("completed")
     return type(completed) is int and 0 <= completed <= _MAX_NATIVE_TIME
 
 
@@ -1067,12 +1052,19 @@ def _orphan_job_count(connection, capabilities=None):
     ).fetchone()
     count = shell_row[0] if shell_row and type(shell_row[0]) is int else 0
     subagents = connection.execute(
-        "SELECT child_session_id, id, recovery FROM main.job "
+        "SELECT child_session_id, id, "
+        "CASE WHEN typeof(recovery) = 'text' AND json_valid(recovery) "
+        "  AND json_type(recovery, '$.childSessionID') = 'text' "
+        "  AND length(json_extract(recovery, '$.childSessionID')) BETWEEN 1 AND 256 "
+        "THEN json_extract(recovery, '$.childSessionID') END "
+        "FROM main.job "
         "WHERE status = 'running' AND kind = 'subagent' LIMIT ?",
         (_MAX_COUNTS,),
     ).fetchall()
-    for child_session_id, job_id, recovery in subagents:
-        child_id, mismatch = _effective_orphan_child(child_session_id, job_id, recovery)
+    for child_session_id, job_id, recovery_child in subagents:
+        child_id, mismatch = _effective_orphan_child(
+            child_session_id, job_id, recovery_child
+        )
         if mismatch:
             continue
         if _subagent_child_settled_or_missing(connection, child_id):

@@ -318,6 +318,14 @@ def _make_authorizer(sqlite, *, allow_delete_job=False):
             and target in ("BEGIN", "COMMIT", "ROLLBACK")
         ):
             return sqlite.SQLITE_OK
+        if action == sqlite.SQLITE_FUNCTION and arg in (
+            "typeof",
+            "length",
+            "json_valid",
+            "json_type",
+            "json_extract",
+        ):
+            return sqlite.SQLITE_OK
         if action == sqlite.SQLITE_PRAGMA and target in allowed_pragmas:
             return sqlite.SQLITE_OK
         return sqlite.SQLITE_DENY
@@ -336,10 +344,8 @@ def _probe_table_columns(connection, table, required, optional, *, primary=None)
     _require(
         len(rows) == 1
         and rows[0][0] == "table"
-        and (
-            rows[0][1] is None
-            or not rows[0][1].lstrip().upper().startswith("CREATE VIRTUAL TABLE")
-        ),
+        and isinstance(rows[0][1], str)
+        and not rows[0][1].lstrip().upper().startswith("CREATE VIRTUAL TABLE"),
         "job-schema",
     )
     columns = connection.execute(f"PRAGMA main.table_info('{table}')").fetchall()
@@ -381,7 +387,8 @@ def _probe_job_schema(connection, *, check_triggers=False):
         return None
     if check_triggers:
         triggers = connection.execute(
-            "SELECT 1 FROM main.sqlite_master WHERE type = 'trigger' AND tbl_name = 'job' LIMIT 1"
+            "SELECT 1 FROM main.sqlite_master "
+            "WHERE type = 'trigger' AND tbl_name COLLATE NOCASE = 'job' LIMIT 1"
         ).fetchone()
         _require(triggers is None, "job-schema")
     session_cols = _probe_table_columns(
@@ -422,7 +429,7 @@ def _classify_subagent_child(connection, schema, child_id):
     if not schema["has_session_v2"]:
         return "unverifiable"
     if not child_id or type(child_id) is not str:
-        return "missing-child"
+        return "unverifiable"
     exists = connection.execute(
         "SELECT 1 FROM main.session_v2 WHERE id = ? LIMIT 1", (child_id,)
     ).fetchone()
@@ -431,45 +438,29 @@ def _classify_subagent_child(connection, schema, child_id):
     if not schema["has_session_message"]:
         return "unverifiable"
     tail = connection.execute(
-        "SELECT seq, type, data FROM main.session_message "
+        "SELECT seq, type, "
+        "CASE WHEN typeof(data) = 'text' AND json_valid(data) "
+        "  AND json_type(data, '$.time.completed') = 'integer' "
+        "THEN json_extract(data, '$.time.completed') END "
+        "FROM main.session_message "
         "WHERE session_id = ? ORDER BY seq DESC LIMIT 2",
         (child_id,),
     ).fetchall()
     if not tail:
         return "settled"
-    seq, msg_type, msg_data = tail[0]
+    seq, msg_type, completed = tail[0]
     if type(seq) is not int or (len(tail) > 1 and tail[1][0] == seq):
         return "unfinished-tail"
     if msg_type != "assistant":
         return "settled"
-    if type(msg_data) is not str:
-        return "unfinished-tail"
-    try:
-        parsed = json.loads(msg_data)
-    except (ValueError, RecursionError):
-        return "unfinished-tail"
-    if not isinstance(parsed, dict):
-        return "unfinished-tail"
-    time_obj = parsed.get("time")
-    if not isinstance(time_obj, dict):
-        return "unfinished-tail"
-    completed = time_obj.get("completed")
     if type(completed) is int and 0 <= completed <= _MAX_NATIVE_TIME:
         return "settled"
     return "unfinished-tail"
 
 
-def _effective_child_id(child_session_id, job_id, recovery=None):
-    recovery_child = None
-    if type(recovery) is str and recovery:
-        try:
-            parsed = json.loads(recovery)
-        except (ValueError, RecursionError):
-            parsed = None
-        if isinstance(parsed, dict):
-            raw_child = parsed.get("childSessionID")
-            if type(raw_child) is str and raw_child:
-                recovery_child = raw_child
+def _effective_child_id(child_session_id, job_id, recovery_child=None):
+    if not (type(recovery_child) is str and recovery_child):
+        recovery_child = None
     if type(child_session_id) is str and child_session_id:
         if recovery_child is not None and recovery_child != child_session_id:
             return None, True
@@ -504,7 +495,11 @@ def _inspect_db_connection(connection, container_project):
     child_expr = "child_session_id" if schema["has_child_session_id"] else "NULL"
     title_expr = "title" if schema["has_title"] else "NULL"
     recovery_expr = (
-        "CASE WHEN kind = 'subagent' THEN recovery END"
+        "CASE WHEN kind = 'subagent' AND typeof(recovery) = 'text' "
+        "  AND json_valid(recovery) "
+        "  AND json_type(recovery, '$.childSessionID') = 'text' "
+        f"  AND length(json_extract(recovery, '$.childSessionID')) BETWEEN 1 AND {_MAX_ID_LEN} "
+        "THEN json_extract(recovery, '$.childSessionID') END"
         if schema["has_recovery"]
         else "NULL"
     )
@@ -622,17 +617,20 @@ def _delete_db_connection(connection, targets):
         seen.add(target["notification_id"])
         validated.append(target)
 
-    schema = _probe_job_schema(connection, check_triggers=True)
-    _require(schema is not None, "job-unsupported")
-    child_expr = "child_session_id" if schema["has_child_session_id"] else "NULL"
-    recovery_expr = (
-        "CASE WHEN kind = 'subagent' THEN recovery END"
-        if schema["has_recovery"]
-        else "NULL"
-    )
-
     connection.execute("BEGIN IMMEDIATE")
     try:
+        schema = _probe_job_schema(connection, check_triggers=True)
+        _require(schema is not None, "job-unsupported")
+        child_expr = "child_session_id" if schema["has_child_session_id"] else "NULL"
+        recovery_expr = (
+            "CASE WHEN kind = 'subagent' AND typeof(recovery) = 'text' "
+            "  AND json_valid(recovery) "
+            "  AND json_type(recovery, '$.childSessionID') = 'text' "
+            f"  AND length(json_extract(recovery, '$.childSessionID')) BETWEEN 1 AND {_MAX_ID_LEN} "
+            "THEN json_extract(recovery, '$.childSessionID') END"
+            if schema["has_recovery"]
+            else "NULL"
+        )
         for target in validated:
             row = connection.execute(
                 f"SELECT id, kind, status, {child_expr}, {recovery_expr} FROM main.job "
@@ -820,6 +818,7 @@ def _expired(_signum, _frame):
 
 
 def _worker_main():
+    os.umask(0o077)
     deadline = time.monotonic() + _WORKER_DEADLINE
     try:
         signal.signal(signal.SIGALRM, _expired)
@@ -1224,6 +1223,7 @@ def _verify_stopped_state(
             "--remote=false",
             "volume",
             "inspect",
+            "--",
             data["home_volume"],
             capture=True,
             check=False,
@@ -1247,7 +1247,7 @@ def _verify_stopped_state(
         not isinstance(volumes, list)
         or len(volumes) != 1
         or not isinstance(volumes[0], dict)
-        or volumes[0].get("Name") not in (None, data["home_volume"])
+        or volumes[0].get("Name") != data["home_volume"]
         or not isinstance(volumes[0].get("Labels"), dict)
         or volumes[0]["Labels"].get(box.LABEL) != data["id"]
         or not isinstance(volumes[0].get("Mountpoint"), str)

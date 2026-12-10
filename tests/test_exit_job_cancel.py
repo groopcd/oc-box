@@ -363,10 +363,35 @@ class ExitJobCancelWorkerTests(unittest.TestCase):
                     posts = [p for m, p, *_ in srv.requests if m == "POST"]
                     self.assertEqual(posts, ["/api/experimental/job/sh_1/cancel"])
 
-        # Stopping on 404 after a prior cancel preserves the already-cancelled count.
+        # A 404 after a prior cancel means that single job already disappeared —
+        # continue cancelling remaining running jobs instead of aborting early.
         with _MockJobServer(
             get_body=json.dumps({"data": jobs}).encode("utf-8"),
             cancel_statuses={"sh_1": 204, "sh_2": 404, "sh_3": 204},
+        ) as srv:
+            with patch.object(
+                service.subprocess,
+                "run",
+                side_effect=_run_podman_worker_locally(),
+            ):
+                cancelled = service.cancel_background_jobs_on_exit(
+                    box, self.data, srv.connection(), timeout=5.0
+                )
+            self.assertEqual(cancelled, 2)
+            posts = [p for m, p, *_ in srv.requests if m == "POST"]
+            self.assertEqual(
+                posts,
+                [
+                    "/api/experimental/job/sh_1/cancel",
+                    "/api/experimental/job/sh_2/cancel",
+                    "/api/experimental/job/sh_3/cancel",
+                ],
+            )
+
+        # 405/501 after a prior cancel still stops immediately.
+        with _MockJobServer(
+            get_body=json.dumps({"data": jobs}).encode("utf-8"),
+            cancel_statuses={"sh_1": 204, "sh_2": 405, "sh_3": 204},
         ) as srv:
             with patch.object(
                 service.subprocess,

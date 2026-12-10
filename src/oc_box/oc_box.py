@@ -6322,10 +6322,12 @@ def launch_client(path, data, args, version, exported, owner=None):
                 outcome="failure",
             )
         if owner:
+            owner_child = getattr(owner, "child", None)
             if (
                 getattr(owner, "closing", False) is True
                 and type(getattr(owner, "clients", None)) is int
                 and owner.clients == 0
+                and (owner_child is None or owner_child.poll() is None)
                 and opencode_compat.major(version) == 2
             ):
                 workspace_service.cancel_background_jobs_on_exit(

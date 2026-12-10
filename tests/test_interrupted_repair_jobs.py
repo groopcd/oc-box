@@ -1350,6 +1350,54 @@ class InterruptedRepairJobsHostTests(unittest.TestCase):
             )
             self.assertEqual(output.returncode, 0, output.stderr)
 
+    def test_unresolvable_subagent_child_fails_closed_and_mixed_case_trigger_refuses(
+        self,
+    ):
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            _make_full_schema(db)
+            db.execute(
+                "INSERT INTO session_v2 (id, parent_id, directory, title) "
+                "VALUES ('ses_root', NULL, '/demo', 'Root')"
+            )
+            # Subagent row with NULL child_session_id, non-ses job id, and malformed recovery:
+            # must fail closed (excluded from stopped deletion AND observer orphan count).
+            db.execute(
+                "INSERT INTO job (notification_id, id, session_id, child_session_id, "
+                "kind, title, status, recovery, time_created, time_updated) VALUES ("
+                "'msg_unres', 'job_not_ses', 'ses_root', NULL, 'subagent', "
+                "'Unresolvable', 'running', '{not-json', 1700000000000, 1700000000000)"
+            )
+            db.commit()
+            res = jobs._inspect_db_connection(db, "/demo")
+            self.assertEqual(res["rows"], [])
+            with self.assertRaises(jobs._Refusal) as exc:
+                jobs._delete_db_connection(
+                    db,
+                    [
+                        {
+                            "notification_id": "msg_unres",
+                            "id": "job_not_ses",
+                            "kind": "subagent",
+                        }
+                    ],
+                )
+            self.assertEqual(str(exc.exception), "targets-changed")
+
+            caps = observer._probe_schema(db)
+            db.set_authorizer(observer._authorizer(sqlite3))
+            self.assertEqual(observer._orphan_job_count(db, caps), 0)
+
+        # Mixed-case trigger target ON JOB must be rejected by trigger precheck.
+        with contextlib.closing(sqlite3.connect(":memory:")) as trig_db:
+            _make_full_schema(trig_db)
+            trig_db.execute(
+                "CREATE TRIGGER trig_mixed AFTER DELETE ON JOB BEGIN SELECT 1; END"
+            )
+            trig_db.commit()
+            with self.assertRaises(jobs._Refusal) as trig_exc:
+                jobs._probe_job_schema(trig_db, check_triggers=True)
+            self.assertEqual(str(trig_exc.exception), "job-schema")
+
 
 class ObserverOrphanJobCountTests(unittest.TestCase):
     def test_observer_orphan_job_count_and_absent_job_table(self):
