@@ -216,7 +216,7 @@ def main():
         original = tuple((os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in (0, 1))
         os.set_blocking(1, False)
         if role == "primary":
-            os.write(1, legacy._READY)
+            legacy._frame("ready", port=legacy.GUEST_PORT)
             completed = None
             finish = b""
             while True:
@@ -230,7 +230,12 @@ def main():
                     if not part:
                         if finish != legacy._FINISH:
                             raise ValueError
-                        break
+                        try:
+                            extra, _ = listener.accept()
+                        except BlockingIOError:
+                            break
+                        with extra:
+                            raise ValueError
                     finish += part
                     if not legacy._FINISH.startswith(finish):
                         raise ValueError
@@ -240,11 +245,14 @@ def main():
                         if completed is not None or finish or addr[0] != legacy._HOST:
                             raise ValueError
                         _verify_native_tcp_peer(native_host_pid, addr[1], legacy.GUEST_PORT)
-                        parsed = legacy._read_request(peer, f"{legacy._HOST}:{legacy.GUEST_PORT}", min(deadline, monotonic() + 3))
-                        legacy._check_request(parsed)
-                        legacy._send_reply(peer, min(deadline, monotonic() + 3))
+                        legacy.answer(
+                            peer,
+                            f"{legacy._HOST}:{legacy.GUEST_PORT}",
+                            "SYNTHETIC_" + legacy.GUEST_SESSION,
+                            deadline,
+                        )
                         completed = True
-            os.write(1, legacy._COMPLETE)
+            legacy._frame("result", status="complete", requests=1, completed=1)
             return 0
         scope = wire.profile(role)
         child._report(wire.ready_frame(scope), original, deadline)
