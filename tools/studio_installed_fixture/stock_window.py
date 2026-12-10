@@ -1128,7 +1128,7 @@ def _chat_send_path(read, document):
             if role == "push button":
                 # Only read names/states on controls, not on editable text or
                 # transcript content. Never ask for Accessible Text or Value.
-                if read.name(node) == "Send":
+                if read.name(node) in ("Send", " Send"):
                     state = read.state(node)
                     if _has(state, _SHOWING, _VISIBLE):
                         visible.append((*path, node))
@@ -1150,7 +1150,7 @@ def _chat_send_path(read, document):
     _require(
         markup.get("tag") == "button"
         and markup.get("class") == "send"
-        and read.name(path[-1]) == "Send",
+        and read.name(path[-1]) in ("Send", " Send"),
         "stock-chat-send-unverified",
     )
     _require(
