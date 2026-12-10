@@ -6,6 +6,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import sys
 from time import monotonic
 from unittest.mock import patch
 from urllib.parse import quote
@@ -287,17 +288,28 @@ def prepare_archived_inspection(handoff, original, stage, *, deadline):
 
 @contextmanager
 def _seed_server(pinned, directory, environment, exit_info, deadline):
-    with (
-        _working_project(directory),
-        patch.dict(os.environ, environment, clear=True),
-        native.server(
+    saved = os.environ.copy()
+    with _working_project(directory):
+        os.environ.clear()
+        os.environ.update(environment)
+        cm = native.server(
             pinned,
             exact_history_source=True,
             exit_info=exit_info,
             startup_deadline=min(deadline, monotonic() + 25),
-        ) as request,
-    ):
-        yield request
+        )
+        try:
+            request = cm.__enter__()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        try:
+            yield request
+        except BaseException:
+            if not cm.__exit__(*sys.exc_info()):
+                raise
+        else:
+            cm.__exit__(None, None, None)
 
 
 def _prepare(
