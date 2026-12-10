@@ -242,23 +242,21 @@ class HeldResidentOwner:
             and identity is self.identity
             and state._engine is not None
         )
-        self.run.check_live_borrow(
-            identity, deadline=min(deadline, monotonic() + fence._MAX_SECONDS)
-        )
+        check_until = min(deadline, monotonic() + fence._MAX_SECONDS)
+        self.run.check_live_borrow(identity, deadline=check_until)
         state._local(foreground=False)
-        self.custody._observe_borrow(self.ready, deadline)
+        self.custody._observe_borrow(self.ready, check_until)
         state._engine()
         if inspect:
             held = self.custody._held
-            held._pins.check_roots(deadline)
+            held._pins.check_roots(check_until)
             _require(
-                state._prepared_mounts(deadline, initial=False, foreground=False)
+                state._prepared_mounts(check_until, initial=False, foreground=False)
                 == held._mounts
             )
-            self.run.check_live_borrow(
-                identity, deadline=min(deadline, monotonic() + fence._MAX_SECONDS)
-            )
-            self.custody._observe_borrow(self.ready, deadline)
+            check_until = min(deadline, monotonic() + fence._MAX_SECONDS)
+            self.run.check_live_borrow(identity, deadline=check_until)
+            self.custody._observe_borrow(self.ready, check_until)
         return identity
 
 
