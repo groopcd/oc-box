@@ -356,7 +356,11 @@ def _review_terminal_intent(held, selected_root, *, deadline):
         )
         profile._budget(deadline)
         intent = profile.TerminalIntent(selected_root)
-        _require(held.current(deadline) is scope and not cancelled())
+        _require(
+            held.current(min(deadline, monotonic() + min(host.fence._MAX_SECONDS, 8)))
+            is scope
+            and not cancelled()
+        )
         with studio_init_offer.terminal() as terminal:
             if terminal is None:
                 return None
@@ -379,7 +383,13 @@ def _review_terminal_intent(held, selected_root, *, deadline):
                 b"CREATE TERMINAL\r\n",
             ):
                 return None
-            _require(held.current(deadline) is scope and not cancelled())
+            _require(
+                held.current(
+                    min(deadline, monotonic() + min(host.fence._MAX_SECONDS, 8))
+                )
+                is scope
+                and not cancelled()
+            )
             terminal.check()
             profile._budget(deadline)
             if answer in (b"\n", b"\r\n"):
