@@ -364,7 +364,7 @@ function offerChat(modules, key, sessionID, nativeOrigin, currentPage, readOnly 
       const frame = stockFrame = document.createElement("iframe");
       frame.title = "Original OpenCode";
       frame.width = "100%";
-      frame.height = "540";
+      frame.height = "460";
       const ready = once(window, "message", e =>
         e.origin === nativeOrigin && e.source === frame.contentWindow &&
         typeof e.data?.originalNonce === "string" && word32.exec(e.data.originalNonce)?.[0] === e.data.originalNonce,
