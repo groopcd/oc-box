@@ -455,8 +455,15 @@ def _inspect(
             history_recovery.verified_container_state(info, running=running)
             and info["State"].get("Dead", False) is False
         )
+        fresh_slot = (
+            not running
+            and slotted
+            and data.get("ready") is False
+            and entrypoint_migration._stopped(info, ("created", "configured"))
+        )
         if not state_ok and not (
-            not running and entrypoint_migration.fresh_replacement(data, info)
+            (not running and entrypoint_migration.fresh_replacement(data, info))
+            or fresh_slot
         ):
             raise ValueError
         if staged and running and not entrypoint_migration.running_replacement(info):
@@ -789,8 +796,52 @@ class Admission:
         except native_runtime_guard.GuardError as exc:
             raise box.BoxError(str(exc)) from None
 
+    def _begin_slot(self, box, data):
+        if __package__:
+            from . import guarded_discard
+        else:
+            import guarded_discard
+        try:
+            with workspace_control.admission(self.path):
+                self._unchanged(box)
+                self.require_live(box, data, running=False)
+                self.host.command(box)
+                if not self.record.ready:
+                    with guarded_discard.Engine(box) as engine:
+                        runtime_slot.stage_stopped_slot(
+                            box,
+                            self.path,
+                            data,
+                            self.host,
+                            self.record.version,
+                            engine=engine,
+                            recheck_current=lambda: self.require_live(
+                                box, data, running=False
+                            ),
+                            previous_guard=self.previous,
+                            new_guard=self.record,
+                            stop_token=self.stop_token,
+                        )
+                elif load(box, self.path) != self.record:
+                    raise box.BoxError(
+                        "The guarded runtime record changed before admission."
+                    )
+                self._unchanged(box)
+        except (
+            workspace_control.ControlError,
+            runtime_slot.SlotError,
+            guarded_discard.Refused,
+        ) as exc:
+            raise box.BoxError(str(exc)) from None
+
     def begin(self, box, data):
         """Publish the may-write floor before import or any normal preparation."""
+        if (
+            getattr(self.record, "layout", native_runtime_guard.LEGACY_LAYOUT)
+            == native_runtime_guard.SLOT_LAYOUT
+        ):
+            self._begin_slot(box, data)
+            return
         try:
             with workspace_control.admission(self.path):
                 self._unchanged(box)
@@ -839,6 +890,36 @@ class Admission:
         updated = {**data, migration.HOME_IDENTITY: stable}
         box.atomic_json(self.path, updated, durable=True)
         data.update(updated)
+
+    def verify_slot_mount(self, box, data):
+        staged = entrypoint_migration.RETIRE in data
+        saved = guarded_devices.paths(data)
+        local = staged or bool(saved) or self.engine_env is not None
+        prefix = ("--remote=false",) if local else ()
+        mount_env = (
+            self.engine_env
+            if self.engine_env is not None
+            else (entrypoint_migration.engine_environment(box))
+        )
+        slot_check = box.ContainerCommand(
+            [
+                "podman",
+                *prefix,
+                "exec",
+                "--workdir",
+                "/",
+                "--user",
+                "0:0",
+                self.record.container,
+                *SYSTEM_HELPER,
+                "-c",
+                _SLOT_MOUNT_PROBE,
+                runtime_slot.SLOT_ROOT,
+            ],
+            mount_env,
+        )
+        slot_check.guarded_spawn = True
+        box.run(slot_check, capture=True, private=True, timeout=30)
 
     def start(self, box, data, *, verify_transition=None):
         try:
@@ -934,25 +1015,31 @@ class Admission:
                 getattr(self.record, "layout", native_runtime_guard.LEGACY_LAYOUT)
                 == native_runtime_guard.SLOT_LAYOUT
             ):
-                slot_check = box.ContainerCommand(
-                    [
-                        "podman",
-                        *prefix,
-                        "exec",
-                        "--workdir",
-                        "/",
-                        "--user",
-                        "0:0",
-                        self.record.container,
-                        *SYSTEM_HELPER,
-                        "-c",
-                        _SLOT_MOUNT_PROBE,
-                        runtime_slot.SLOT_ROOT,
-                    ],
-                    mount_env,
-                )
-                slot_check.guarded_spawn = True
-                box.run(slot_check, capture=True, private=True, timeout=30)
+                if data.get("ready") is True:
+                    self.verify_slot_mount(box, data)
+                else:
+                    # Fresh base images may not have /usr/bin/python3 before
+                    # install_baseline; verify_slot_mount runs right after it.
+                    slot_dir_check = box.ContainerCommand(
+                        [
+                            "podman",
+                            *prefix,
+                            "exec",
+                            "--workdir",
+                            "/",
+                            "--user",
+                            "0:0",
+                            self.record.container,
+                            "/bin/sh",
+                            "-c",
+                            'test -d "$1" && test -r "$1" && /bin/ls -A "$1" >/dev/null',
+                            "oc-box",
+                            runtime_slot.SLOT_ROOT,
+                        ],
+                        mount_env,
+                    )
+                    slot_dir_check.guarded_spawn = True
+                    box.run(slot_dir_check, capture=True, private=True, timeout=30)
             if saved:
                 # Check the passive runtime identity can see and access the
                 # nodes, without opening them or asking the driver for I/O.
@@ -1177,7 +1264,13 @@ def admit(
             "This workspace has an incomplete restore. Preserve it and restore the "
             "original backup to a fresh destination before using the guarded runtime."
         )
-    if data.get("ready") is not True:
+    fresh_slot_bootstrap = (
+        bool(data.get("slot_volume"))
+        and data.get("ready") is False
+        and (previous is None or not previous.ready)
+        and command == "start"
+    )
+    if data.get("ready") is not True and not fresh_slot_bootstrap:
         raise box.BoxError(
             "Guarded startup requires a workspace that completed setup. Inspect "
             "'oc-box status --table' and preserve the existing workspace before retrying."
@@ -1245,6 +1338,14 @@ def admit(
         )
     )
     if target_layout == native_runtime_guard.SLOT_LAYOUT:
+        if saved:
+            raise box.BoxError(
+                "Protected runtime slots do not support custom device mappings."
+            )
+        if requested or rebuild or pending:
+            raise box.BoxError(
+                "Protected runtime slots cannot be combined with legacy container conversion or rebuild."
+            )
         try:
             expected_slot = runtime_slot.slot_volume_name(data.get("id"))
         except runtime_slot.SlotError:

@@ -261,7 +261,7 @@ class CliHelpTests(unittest.TestCase):
             with self.subTest(command=command):
                 output = self.help(command, "--help", command=command)
                 show, hide = scope.get(command, ("", ""))
-                conversion = "--convert-legacy-container --rebuild-legacy-container"
+                conversion = "--runtime-slots --convert-legacy-container --rebuild-legacy-container"
                 if command == "start":
                     show = f"{show} {conversion}"
                 else:

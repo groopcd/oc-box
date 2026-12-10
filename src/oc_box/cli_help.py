@@ -122,7 +122,12 @@ _OPTION_GROUPS = {
     "vault": ("Credential delivery", ("no_vault",)),
     "runtime-guard": (
         "Native runtime safeguard",
-        ("runtime_guard", "convert_legacy_container", "rebuild_legacy_container"),
+        (
+            "runtime_guard",
+            "runtime_slots",
+            "convert_legacy_container",
+            "rebuild_legacy_container",
+        ),
     ),
     "logging": (
         "Lifecycle logging",

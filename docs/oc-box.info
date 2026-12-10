@@ -480,26 +480,32 @@ maintenance and ‘start --import-session’ are unavailable on guarded
 workspaces.  An existing private owner still serves additional clients
 without starting a preflight or refreshing its credentials.
 
-An optional, disabled-by-default protected runtime-slot layout
-(‘digest-slot’, schema 2) is also available when the host explicitly
-configures a trusted ‘crun-attest-v1’ runtime provider under
-‘runtime_attestation’ in host configuration (pinning the exact runtime
-executable SHA-256, private socket, and key file).  Without a configured
-and verified provider, slot activation fails closed on stock ‘crun’
-without modifying existing schema-1 ‘npm-global’ workspaces.
-Slot-capable containers run with ‘--security-opt=no-new-privileges’,
-‘--ulimit=core=0:0’, and a dedicated private local volume
-(‘oc-box-slots-<id>’) mounted read-only (‘:ro,Z,nocopy,nosuid,nodev’) at
-‘/opt/oc-box/runtime/.oc-box-native-slots’.  Stopped-container upgrades
-copy the verified official host executable into that volume using
-‘openat2’ and directory-level ‘renameat2(RENAME_NOREPLACE)’, verify
-independent readback and cleanup, recheck attested currentness, and
-publish the monotonic schema-2 floor under the short retirement gate
-without starting the container or mounting its rootfs.  Full backups
-approve the read-only slot mount while excluding slot binary bytes;
-‘purge --discard-guarded’ and uninstall dispose the slot volume
-alongside the container and private home.  Guarded plain ‘purge’ remains
-restricted to verified schema-1 ‘npm-global’ workspaces.
+An optional, opt-in read-only runtime-slot layout (‘digest-slot’, schema
+2) is available for new OpenCode 2.x workspaces via ‘oc-box start
+--runtime-slots’.  It runs natively on stock rootless Podman and stock
+‘crun’ without a custom OCI runtime, and never modifies or converts
+existing schema-1 ‘npm-global’ workspaces.  Slot-capable containers run
+with ‘--security-opt=no-new-privileges’, ‘--ulimit=core=0:0’, and a
+dedicated private local volume (‘oc-box-slots-<id>’) mounted read-only
+(‘:ro,Z,nocopy,nosuid,nodev’, returning ‘EROFS’ to container root) at
+‘/opt/oc-box/runtime/.oc-box-native-slots’, without running ‘npm
+install’ for OpenCode inside the container.  Initial setup and
+stopped-container upgrades copy the verified official host executable
+into that volume using ‘openat2’ and directory-level
+‘renameat2(RENAME_NOREPLACE)’, verify independent readback and cleanup,
+recheck stopped container and mount state under ‘oc-box’'s host
+workspace locks and local Podman engine checks, and publish the
+monotonic schema-2 floor under the short retirement gate without
+starting the container or mounting its rootfs.  Container startup
+verifies ‘ST_RDONLY’ along an ‘O_NOFOLLOW’ root-to-leaf walk of the slot
+mount and re-verifies ‘ST_RDONLY’, device identity, link count, ELF
+header, and SHA-256 before executing OpenCode.  This layout does not
+provide cryptographic runtime attestation or isolation from a malicious
+same-user host process bypassing ‘oc-box’'s locks.  Full backups approve
+the read-only slot mount while excluding slot binary bytes; ‘purge
+--discard-guarded’ and uninstall dispose the slot volume alongside the
+container and private home.  Guarded plain ‘purge’ remains restricted to
+verified schema-1 ‘npm-global’ workspaces.
 
 Guarded startup preserves the selected local Podman environment.  A
 forwarded setting may reuse an identical engine value, such as ‘USER’,
@@ -4405,7 +4411,28 @@ admission; there is no switch to delete the version fence.  This option
 is not a request for rollback, and does not apply to attach-only clients
 or ‘reset’.
 
-5.62 -convert-legacy-container
+5.62 -runtime-slots
+===================
+
+Owning ‘start’ only.  Create or launch a read-only ‘digest-slot’ (schema
+2) OpenCode 2.x workspace on stock rootless Podman and stock ‘crun’.
+Mounts the verified host OpenCode binary read-only
+(‘:ro,Z,nocopy,nosuid,nodev’, ‘EROFS’ to container root) from a
+dedicated local volume (‘oc-box-slots-<id>’), stages binaries on the
+host while stopped via ‘openat2’ and ‘renameat2(RENAME_NOREPLACE)’ under
+‘oc-box’'s workspace locks, local engine checks, and retirement gate,
+and never runs in-container ‘npm install’ for OpenCode.  Does not
+provide cryptographic runtime attestation or isolation from a malicious
+same-user host process bypassing ‘oc-box’'s locks.  Refused on attach to
+an active V2 workspace, on ‘web’/‘sync’/‘reset’/‘terminal’/‘purge’, on
+Alpine, with ‘--import-session’, ‘--device’/‘--clear-devices’,
+‘--podman-arg’/‘--clear-podman-args’, or
+‘--convert-legacy-container’/‘--rebuild-legacy-container’, and on
+existing standard workspaces without a slot volume.
+
+     oc-box start --project ~/devel/demo --runtime-slots
+
+5.63 -convert-legacy-container
 ==============================
 
 Owning ‘start’ only.  Explicitly approve the one-time stopped legacy
@@ -4414,7 +4441,7 @@ interrupted replacement.  Preserve the existing project, private home
 and installed OS. Normal guarded runtime checks still apply.  The flag
 is not an environment or workspace preference.
 
-5.63 -rebuild-legacy-container
+5.64 -rebuild-legacy-container
 ==============================
 
 Owning ‘start’ only.  After a confirmed OS snapshot failure, approve
@@ -4423,7 +4450,7 @@ conversation volume.  This discards changes to the old writable OS layer
 and reinstalls baseline tools.  It is mutually exclusive with
 ‘--convert-legacy-container’.
 
-5.64 -no-vault
+5.65 -no-vault
 ==============
 
 V2-only, for one **owning** start (including ‘--import-session’), reset,
@@ -4442,7 +4469,7 @@ processes.
      oc-box reset --project ~/devel/demo --no-vault
      oc-box web --project ~/devel/demo --no-vault --no-open
 
-5.65 -env-secret NAME
+5.66 -env-secret NAME
 =====================
 
 With ‘credentials’, append an uppercase environment credential name to
@@ -4455,7 +4482,7 @@ per-name selections are refused in vault mode; choose an explicit
 env/selected mode to use them.  Example: ‘oc-box credentials
 --credential-mode selected --env-secret PERSONAL_GITHUB_TOKEN’.
 
-5.66 -vault-secret NAME
+5.67 -vault-secret NAME
 =======================
 
 With ‘credentials’, select an existing encrypted vault entry name to
@@ -4467,7 +4494,7 @@ selected with -env-secret.  Example: ‘oc-box credentials
 --credential-mode selected --vault-secret BRAVE_API_KEY’.  Vault mode
 instead uses every current entry and refuses nonempty per-name lists.
 
-5.67 -clear-credentials
+5.68 -clear-credentials
 =======================
 
 With ‘credentials’, clear both saved env-name and vault-name lists
@@ -4479,7 +4506,7 @@ workflow without deleting encrypted vault entries.  Use
 ‘--credential-mode vault --clear-credentials’ to replace selections with
 dynamic global V2 use.  Clearing alone does not change the mode.
 
-5.68 -output FILE
+5.69 -output FILE
 =================
 
 Backup-only.  Required new encrypted backup output pathname.  Its parent
@@ -4489,7 +4516,7 @@ destination created during capture.  Example: ‘oc-box backup --project
 ~/devel/demo --output /backup/demo.ocbox’.  The archive suffix is
 conventional; the versioned format is checked on restore.
 
-5.69 -portable
+5.70 -portable
 ==============
 
 Backup-only.  Omit the container OS image while retaining project,
@@ -4500,7 +4527,7 @@ packages and native-cache compatibility are the user's responsibility.
 Example: ‘oc-box backup --project ~/devel/demo --portable --output
 /backup/demo.ocbox’.
 
-5.70 -recipient AGE_KEY
+5.71 -recipient AGE_KEY
 =======================
 
 Backup-only, repeatable (up to 16).  Encrypt the backup key envelope to
@@ -4511,7 +4538,7 @@ recipients are not secret; private identities must be stored
 independently of the archive and project.  Example: ‘oc-box backup
 --recipient age1PUBLIC_KEY --output /backup/demo.ocbox’.
 
-5.71 -host
+5.72 -host
 ==========
 
 For ‘backup’, include the [host migration
@@ -4522,14 +4549,14 @@ vault; omit ‘--project’ for a host-only restore from either type of
 host-containing archive.  A host-only archive cannot be used with
 ‘--project’.
 
-5.72 -opencode-auth-export FILE
+5.73 -opencode-auth-export FILE
 ===============================
 
 For ‘backup --host’, include a native V2 credential export from a
 private file, or use ‘-’ for a binary stdin stream.  The export is
 encrypted separately and is never printed by ‘oc-box backup-info’.
 
-5.73 -include-opencode
+5.74 -include-opencode
 ======================
 
 For ‘restore --host’, additionally install the native OpenCode profile
@@ -4537,7 +4564,7 @@ and saved credentials when present.  Requires separate typed
 confirmation and fresh destination paths.  It does not activate or start
 OpenCode.
 
-5.74 -identity FILE
+5.75 -identity FILE
 ===================
 
 Restore/backup-info only, repeatable.  Read a native age X25519 private
@@ -4548,7 +4575,7 @@ backups instead use age's terminal prompt.  No identity text or
 passphrase is accepted through argv/environment.  Example: ‘oc-box
 backup-info /backup/demo.ocbox --identity ~/.config/backup-age-key.txt’.
 
-5.75 -persisted
+5.76 -persisted
 ===============
 
 With ‘sync’ only, attempt a guarded snapshot from an existing, verified
@@ -4558,7 +4585,7 @@ are not admitted.  This option does not fall back to ordinary ‘sync’ if
 the snapshot is refused.  It cannot declare earlier unfinished work
 complete.
 
-5.76 -repair-interrupted
+5.77 -repair-interrupted
 ========================
 
 With ‘sync’ only, review one interrupted subagent through an
@@ -4568,7 +4595,7 @@ Requires an interactive host terminal.  Only ‘--project PATH’ or
 ‘--persisted’ or other sync options.  See [Guided repair of an
 interrupted subagent](#guided-repair-of-an-interrupted-subagent).
 
-5.77 -plan
+5.78 -plan
 ==========
 
 With ‘reset’ only, preview the action for the registered workspace and
@@ -4576,7 +4603,7 @@ the requested options, including ‘--recreate’ if supplied.  The preview
 validates the registration and options without inspecting Podman,
 unlocking credentials, or writing state.
 
-5.78 -recreate
+5.79 -recreate
 ==============
 
 With ‘reset’ only, explicitly rebuild the container OS and launch
@@ -4585,7 +4612,7 @@ additional Podman create options, or to apply fixed limits as part of a
 rebuild.  The project, private home, and session history are retained;
 OS-layer changes are discarded.
 
-5.79 -cpus NUMBER
+5.80 -cpus NUMBER
 =================
 
 Set the CPU quota in core units; fractions such as ‘2.5’ are accepted by
@@ -4597,7 +4624,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --cpus 8
 
-5.80 -memory SIZE
+5.81 -memory SIZE
 =================
 
 Set the memory limit using Podman size syntax, such as ‘512m’, ‘8g’, or
@@ -4611,7 +4638,7 @@ registered workspace.
 
      oc-box reset --project ~/devel/demo --memory 16g
 
-5.81 -pids-limit NUMBER
+5.82 -pids-limit NUMBER
 =======================
 
 Set the container's task limit (threads included); default ‘2048’.
@@ -4621,7 +4648,7 @@ new value when recreating a missing container for a registered
 workspace.  Example: ‘oc-box reset --project ~/devel/demo --pids-limit
 4096’.
 
-5.82 -swap SIZE
+5.83 -swap SIZE
 ===============
 
 Reset-only.  Set the swap allowance independently of RAM. Use a
@@ -4630,7 +4657,7 @@ workspace needs a finite RAM limit, and the host must already support
 swap accounting.  Use ‘--auto-swap-max SIZE|off’ to control automatic
 increases separately.
 
-5.83 -auto-pids-max N|off
+5.84 -auto-pids-max N|off
 =========================
 
 With ‘reset’ only, save a host-side ceiling for automatic task
@@ -4639,21 +4666,21 @@ threads), or ‘off’ to disable automatic task increases.  Automatic
 ceilings can be saved together, separately from other reset changes,
 without starting a client or changing the container.
 
-5.84 -auto-cpus-max N|off
+5.85 -auto-cpus-max N|off
 =========================
 
 With ‘reset’ only, save a host-side ceiling for automatic CPU quota
 increases.  Use a positive number of cores up to 1024, with up to three
 decimal places, or ‘off’ to disable automatic CPU increases.
 
-5.85 -auto-memory-max SIZE|off
+5.86 -auto-memory-max SIZE|off
 ==============================
 
 With ‘reset’ only, save a host-side ceiling for automatic RAM increases.
 Use a positive binary size such as ‘16g’ that resolves to whole bytes,
 up to 1 PiB, or ‘off’ to disable automatic RAM increases.
 
-5.86 -auto-swap-max SIZE|off
+5.87 -auto-swap-max SIZE|off
 ============================
 
 With ‘reset’ only, save a host-side ceiling for automatic swap increases
@@ -4661,7 +4688,7 @@ independently of RAM. Use a positive binary size such as ‘4g’ that
 resolves to whole bytes, up to 1 PiB, or ‘off’ to disable automatic swap
 increases.
 
-5.87 -device MAPPING
+5.88 -device MAPPING
 ====================
 
 Add a persistent Podman mapping, repeatable.  Supports
@@ -4675,7 +4702,7 @@ does not install an NPU/GPU SDK.
      oc-box reset --project ~/devel/demo --recreate --device /dev/accel/accel0
      oc-box --project ~/devel/gpu --device /dev/dri/renderD128:rw
 
-5.88 -podman-arg=-OPTION[=VALUE]
+5.89 -podman-arg=-OPTION[=VALUE]
 ================================
 
 Append one literal long-option token to the Podman create command before
@@ -4702,7 +4729,7 @@ options extend the default boundary as requested by the host operator.
 Podman and the host's rootless permissions determine which settings are
 available.
 
-5.89 -clear-devices
+5.90 -clear-devices
 ===================
 
 Clear all saved ‘--device’ mappings before adding any new ones on this
@@ -4713,7 +4740,7 @@ does not remove a device passed as a raw Podman option; use
      oc-box reset --project ~/devel/demo --recreate --clear-devices
      oc-box reset --project ~/devel/demo --recreate --clear-devices --device /dev/accel/accel1
 
-5.90 -clear-podman-args
+5.91 -clear-podman-args
 =======================
 
 Clear saved additional Podman options before appending replacements.
@@ -4723,7 +4750,7 @@ dedicated device list unchanged.
      oc-box reset --project ~/devel/demo --recreate --clear-podman-args \
        --podman-arg=--shm-size=2g
 
-5.91 -delete-sessions
+5.92 -delete-sessions
 =====================
 
 Purge-only.  Delete recorded host archive session copies as well as
@@ -4732,7 +4759,7 @@ never deletes an original host source conversation merely because that
 conversation was imported into this workspace.  Example: ‘oc-box purge
 --workspace WORKSPACE_ID --delete-sessions’.
 
-5.92 -all
+5.93 -all
 =========
 
 Purge-only.  Remove environment resources, recorded host session
@@ -4740,14 +4767,14 @@ archives, metadata, and the entire original project directory, including
 untracked files.  The directory identity and marker must still match.
 Example: ‘oc-box purge --project ~/devel/disposable --all’.
 
-5.93 -y, -yes
+5.94 -y, -yes
 =============
 
 Skip purge's ID-prefix confirmation.  Purge-only; it does not answer
 OpenCode questions or bypass permissions on other commands.  Example:
 ‘oc-box purge --workspace WORKSPACE_ID --all --yes’.
 
-5.94 -discard-guarded
+5.95 -discard-guarded
 =====================
 
 Purge-only.  With ‘--workspace WORKSPACE_ID’ and no other options,
@@ -4758,7 +4785,7 @@ may contain unsynced conversations; the project, host archives,
 registration and original fence are preserved.  See [purge](#purge) for
 the supported host profile and refusal conditions.
 
-5.95 -cleanup
+5.96 -cleanup
 =============
 
 Purge-only.  Review all registered workspaces with missing project
@@ -6135,20 +6162,20 @@ Node: Name769
 Node: Synopsis930
 Node: Description5765
 Node: Commands11745
-Node: Options189851
-Node: Lifecycle and persistence261561
-Node: Distribution images263980
-Node: Sessions and recovery269057
-Node: Devices and host permissions275743
-Node: Resource reports278100
-Node: Configuration and environment280211
-Node: Files291592
-Node: Exit status302502
-Node: Examples303910
-Node: Troubleshooting306078
-Node: Installation and manuals318745
-Node: Authors and license328935
-Node: See also329542
+Node: Options190285
+Node: Lifecycle and persistence263160
+Node: Distribution images265579
+Node: Sessions and recovery270656
+Node: Devices and host permissions277342
+Node: Resource reports279699
+Node: Configuration and environment281810
+Node: Files293191
+Node: Exit status304101
+Node: Examples305509
+Node: Troubleshooting307677
+Node: Installation and manuals320344
+Node: Authors and license330534
+Node: See also331141
 
 End Tag Table
 

@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -2055,6 +2056,27 @@ class RuntimeSafeguardTests(unittest.TestCase):
             self.assertEqual(len(ran), 2)
             self.assertIn("/opt/oc-box/runtime/.oc-box-native-slots", ran[1])
             self.assertTrue(any("ST_RDONLY" in part for part in ran[1]))
+
+            # Initial bootstrap (data["ready"] is False) runs /bin/sh slot-dir check in
+            # start() (no /usr/bin/python3 yet) and verify_slot_mount() runs ST_RDONLY probe.
+            fresh_slot = {**slot_data, "ready": False}
+            ran.clear()
+            with (
+                patch.object(scope, "require_live"),
+                patch.object(box, "check_resource_controllers"),
+                patch.object(box, "podman"),
+                patch.object(box, "inspect_owned", return_value=info),
+                patch.object(
+                    box, "run", side_effect=lambda cmd, **kw: ran.append(list(cmd))
+                ),
+            ):
+                scope.start(box, fresh_slot)
+                scope.verify_slot_mount(box, fresh_slot)
+            self.assertEqual(len(ran), 3)
+            self.assertIn("/bin/sh", ran[1])
+            self.assertIn("/opt/oc-box/runtime/.oc-box-native-slots", ran[1])
+            self.assertIn("/usr/bin/python3", ran[2])
+            self.assertTrue(any("ST_RDONLY" in part for part in ran[2]))
         finally:
             guard._ACTIVE.reset(marker)
 
@@ -2077,3 +2099,451 @@ class RuntimeSafeguardTests(unittest.TestCase):
             box, slot_data, connection, [box.CONTAINER_OPENCODE, "--version"]
         )
         self.assertIn("--slot", client_cmd)
+
+    def test_runtime_slots_cli_refusals_and_existing_schema1_protection(self):
+        # Non-start commands and incompatible flags must fail closed before backend/workspace work.
+        bad_invocations = [
+            ["sync", "--runtime-slots"],
+            ["reset", "--runtime-slots"],
+            ["terminal", "--runtime-slots"],
+            ["purge", "--runtime-slots"],
+            ["stop", "--runtime-slots"],
+            ["--runtime-slots", "web"],
+            ["start", "--runtime-slots", "--status"],
+            ["start", "--runtime-slots", "--version"],
+            ["start", "--runtime-slots", "--distro", "alpine"],
+            ["start", "--runtime-slots", "--import-session", "ses_abc123"],
+            ["start", "--runtime-slots", "--device", "/dev/kvm:rw"],
+            ["start", "--runtime-slots", "--clear-devices"],
+            ["start", "--runtime-slots", "--podman-arg=--cpus=2"],
+            ["start", "--runtime-slots", "--clear-podman-args"],
+            ["start", "--runtime-slots", "--convert-legacy-container"],
+            ["start", "--runtime-slots", "--rebuild-legacy-container"],
+        ]
+        for argv in bad_invocations:
+            with (
+                self.subTest(argv=argv),
+                patch.object(box, "check_backend") as backend,
+                patch.object(box, "find_workspace") as lookup,
+                self.assertRaises(box.BoxError),
+            ):
+                box.main(argv)
+            backend.assert_not_called()
+            lookup.assert_not_called()
+
+        # Refused on attach to an active V2 workspace (both standard and slotted).
+        for slot_vol in (None, guard.runtime_slot.slot_volume_name(self.data["id"])):
+            data = {**self.data, **({"slot_volume": slot_vol} if slot_vol else {})}
+            with (
+                self.subTest(attach_slot=slot_vol is not None),
+                patch.object(box, "check_backend"),
+                patch.object(box, "state_root", return_value=self.root),
+                patch.object(box, "find_workspace", return_value=(self.path, data)),
+                patch.object(
+                    workspace_service, "controller_running", return_value=True
+                ),
+                patch.object(workspace_service, "attach") as attach,
+                self.assertRaisesRegex(box.BoxError, "active V2 workspace"),
+            ):
+                box.main(["start", "--project", str(self.project), "--runtime-slots"])
+            attach.assert_not_called()
+
+        # Refused on an already-created existing schema-1 workspace without slot_volume.
+        before = self.path.read_bytes()
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "find_workspace", return_value=(self.path, self.data)),
+            patch.object(workspace_service, "controller_running", return_value=False),
+            patch.object(guard, "admit") as admit,
+            patch.object(box, "create_container") as create,
+            patch.object(box, "launch") as launch,
+            self.assertRaisesRegex(box.BoxError, "existing standard workspace"),
+        ):
+            box.main(["start", "--project", str(self.project), "--runtime-slots"])
+        admit.assert_not_called()
+        create.assert_not_called()
+        launch.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+
+        # Refused on a brand-new workspace when host OpenCode is V1 (before create_workspace!).
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "find_workspace", return_value=(None, None)),
+            patch.object(box, "detect_opencode_release", return_value="1.19.5"),
+            patch.object(box, "create_workspace") as create_ws,
+            self.assertRaisesRegex(box.BoxError, "OpenCode 2.x"),
+        ):
+            box.main(["start", "--project", str(self.project), "--runtime-slots"])
+        create_ws.assert_not_called()
+
+        # Refused on a brand-new workspace when host_default() resolves to Alpine.
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "find_workspace", return_value=(None, None)),
+            patch.object(box, "detect_opencode_release", return_value=OLD),
+            patch.object(box, "host_default", return_value="alpine"),
+            patch.object(box, "create_workspace") as create_ws,
+            self.assertRaisesRegex(box.BoxError, "Alpine"),
+        ):
+            box.main(["start", "--project", str(self.project), "--runtime-slots"])
+        create_ws.assert_not_called()
+
+    def test_fresh_slot_workspace_bootstrap_admits_start_and_refuses_web_sync_and_legacy_unready(
+        self,
+    ):
+        ident = self.data["id"]
+        slot_name = guard.runtime_slot.slot_volume_name(ident)
+        project = str(self.project)
+        home_source = str(self.root / "vol-home")
+        slot_source = str(self.root / "vol-slot")
+        fresh_slot_data = {
+            **self.data,
+            "ready": False,
+            "slot_volume": slot_name,
+        }
+        box.atomic_json(self.path, fresh_slot_data)
+
+        created_info = {
+            "Id": CONTAINER,
+            "Name": fresh_slot_data["container"],
+            "State": {
+                "Running": False,
+                "Paused": False,
+                "Restarting": False,
+                "Dead": False,
+                "Pid": 0,
+                "ConmonPid": 0,
+                "Status": "created",
+            },
+            "Config": {
+                "Labels": {box.LABEL: ident, "io.oc-box.managed": "true"},
+                "Entrypoint": ["/bin/sh"],
+                "Cmd": ["-c", "exec /bin/sleep infinity"],
+                "User": "0:0",
+                "WorkingDir": project,
+                "Env": [f"HOME={fresh_slot_data['home']}"],
+            },
+            "HostConfig": {"Devices": []},
+            "Mounts": [
+                {
+                    "Type": "bind",
+                    "Source": project,
+                    "Destination": project,
+                    "RW": True,
+                },
+                {
+                    "Type": "volume",
+                    "Name": VOLUME,
+                    "Source": home_source,
+                    "Destination": fresh_slot_data["home"],
+                    "RW": True,
+                },
+                {
+                    "Type": "volume",
+                    "Name": slot_name,
+                    "Source": slot_source,
+                    "Destination": guard.runtime_slot.SLOT_ROOT,
+                    "RW": False,
+                    "Mode": "ro,Z,nocopy,nosuid,nodev",
+                    "Options": ["ro", "Z", "nocopy", "nosuid", "nodev"],
+                },
+            ],
+        }
+
+        def fake_podman(*args, **kwargs):
+            if "volume" in args and "inspect" in args:
+                vol = args[-1]
+                if vol == VOLUME:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps(
+                            [
+                                {
+                                    "Name": VOLUME,
+                                    "Driver": "local",
+                                    "Labels": {box.LABEL: ident},
+                                    "Mountpoint": home_source,
+                                }
+                            ]
+                        ),
+                    )
+                if vol == slot_name:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps(
+                            [
+                                {
+                                    "Name": slot_name,
+                                    "Driver": "local",
+                                    "Scope": "local",
+                                    "Anonymous": False,
+                                    "Options": {},
+                                    "Labels": {
+                                        box.LABEL: ident,
+                                        guard.runtime_slot.ROLE_LABEL: guard.runtime_slot.SLOT_ROLE,
+                                    },
+                                    "Mountpoint": slot_source,
+                                }
+                            ]
+                        ),
+                    )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        # 1. Fresh digest-slot workspace (ready=False, previous=None, command="start") IS admitted cleanly!
+        with (
+            self.synthetic_admission(OLD),
+            patch.object(
+                box, "find_workspace", return_value=(self.path, fresh_slot_data)
+            ),
+            patch.object(box, "inspect_owned", return_value=created_info),
+            patch.object(box, "podman", side_effect=fake_podman),
+            patch.object(native_preflight, "check", return_value=DIGEST),
+        ):
+            with guard.admit(
+                box, self.path, fresh_slot_data, self.args(command="start"), None
+            ) as scope:
+                self.assertEqual(scope.record.layout, native_runtime_guard.SLOT_LAYOUT)
+                self.assertEqual(scope.record.slot_volume, slot_name)
+                self.assertFalse(scope.record.ready)
+                self.assertTrue(scope.transition)
+
+        # 2. web and sync MUST still refuse ready=False on a slot workspace!
+        for cmd in ("web", "sync"):
+            with (
+                self.subTest(command=cmd),
+                self.assertRaisesRegex(box.BoxError, "completed setup"),
+            ):
+                with guard.admit(
+                    box, self.path, fresh_slot_data, self.args(command=cmd), None
+                ):
+                    self.fail(f"{cmd} unexpectedly admitted unready slot workspace")
+
+        # 3. Schema-1 workspace (no slot_volume) MUST still refuse ready=False on start!
+        unready_legacy = {**self.data, "ready": False}
+        box.atomic_json(self.path, unready_legacy)
+        with self.assertRaisesRegex(box.BoxError, "completed setup"):
+            with guard.admit(
+                box, self.path, unready_legacy, self.args(command="start"), None
+            ):
+                self.fail("unready schema-1 workspace was unexpectedly admitted")
+
+        # 4. Brand-new `oc-box start --runtime-slots` creates workspace + slot container,
+        #    admits SLOT_LAYOUT, and invokes launch on stock Podman without --runtime!
+        box.atomic_json(self.path, self.data)
+        new_project = self.root / "fresh-slot-project"
+        new_project.mkdir()
+        ws_dir = self.root / "workspaces" / ident
+        ws_path = ws_dir / "workspace.json"
+        created_state = {}
+
+        def fake_create_workspace(project_path, distro):
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            data = {
+                "version": 2,
+                "id": ident,
+                "project": str(project_path),
+                "distro": distro,
+                "image": box.DISTROS[distro][0],
+                "container": "oc-box-" + ident,
+                "home_volume": VOLUME,
+                "home": str(self.root / "home"),
+                "created": 1700000000,
+                "cpus": "4",
+                "memory": "8g",
+                "pids": 2048,
+            }
+            box.atomic_json(ws_path, data)
+            created_state["path"] = ws_path
+            created_state["data"] = data
+            return ws_path, data
+
+        def fake_find_workspace(project_arg=None, workspace_arg=None, **_):
+            if workspace_arg == ident and ws_path.is_file():
+                return ws_path, box.read_json(ws_path)
+            return None, None
+
+        create_calls = []
+
+        def fake_create_container(
+            path_arg, data_arg, *, environment=None, slot_volume=None
+        ):
+            create_calls.append((path_arg, slot_volume, dict(data_arg)))
+            data_arg["slot_volume"] = slot_volume
+            data_arg["ready"] = False
+            box.atomic_json(path_arg, data_arg)
+
+        admit_calls = []
+
+        @contextlib.contextmanager
+        def fake_admit(module, path_arg, data_arg, args_arg, prev_arg, **_):
+            admit_calls.append(
+                (path_arg, data_arg.get("slot_volume"), data_arg.get("ready"), prev_arg)
+            )
+            yield
+
+        with (
+            patch.object(box, "check_backend"),
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(box, "find_workspace", side_effect=fake_find_workspace),
+            patch.object(box, "detect_opencode_release", return_value=OLD),
+            patch.object(box, "check_private_output"),
+            patch.object(box, "host_default", return_value="tumbleweed"),
+            patch.object(box, "create_workspace", side_effect=fake_create_workspace),
+            patch.object(box, "inspect_owned", return_value=None),
+            patch.object(box, "create_container", side_effect=fake_create_container),
+            patch.object(guard, "admit", side_effect=fake_admit),
+            patch.object(
+                box, "launch_credentials", return_value=contextlib.nullcontext()
+            ),
+            patch.object(box, "refresh_workspace_identity"),
+            patch.object(
+                box, "workspace_ui_preferences", return_value={"host_drop": False}
+            ),
+            patch.object(box, "launch", return_value=0) as launched,
+        ):
+            code = box.main(
+                [
+                    "start",
+                    "--project",
+                    str(new_project),
+                    "--runtime-slots",
+                    "--cpus",
+                    "2",
+                    "--memory",
+                    "4g",
+                    "--pids-limit",
+                    "512",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(create_calls[0][1], slot_name)
+        self.assertEqual(create_calls[0][2]["cpus"], "2")
+        self.assertEqual(create_calls[0][2]["memory"], "4g")
+        self.assertEqual(create_calls[0][2]["pids"], 512)
+        self.assertEqual(admit_calls, [(ws_path, slot_name, False, None)])
+        launched.assert_called_once()
+
+    def test_launch_environment_bootstraps_fresh_slot_workspace_without_npm_install(
+        self,
+    ):
+        ident = self.data["id"]
+        slot_name = guard.runtime_slot.slot_volume_name(ident)
+        slot_data = {**self.data, "ready": False, "slot_volume": slot_name}
+        box.atomic_json(self.path, slot_data)
+        pending_rec = native_runtime_guard.Record(
+            CONTAINER,
+            VOLUME,
+            OLD,
+            DIGEST,
+            False,
+            native_runtime_guard.SLOT_LAYOUT,
+            slot_name,
+        )
+        token = workspace_control.capture(self.path)
+        scope = guard.Admission(
+            self.path,
+            self.binary,
+            None,
+            pending_rec,
+            (CONTAINER, ("mounts",)),
+            token,
+            True,
+            engine_env={"PATH": "/usr/bin"},
+        )
+        order = []
+
+        class _FakeOwner:
+            def __init__(self, *_, **__):
+                self.clients = 0
+                self.child = SimpleNamespace(returncode=0)
+
+            def __enter__(self):
+                order.append("owner-enter")
+                return self
+
+            def __exit__(self, *_):
+                order.append("owner-exit")
+
+        def fake_begin(module, data_arg):
+            order.append("begin")
+            native_runtime_guard.publish(self.path, None, pending_rec)
+
+        def fake_start(module, data_arg):
+            order.append("start")
+            return {"Id": CONTAINER, "State": {"Running": True, "Pid": 42}}
+
+        def fake_baseline(data_arg, *, guarded=None):
+            self.assertIs(guarded, scope)
+            order.append("install_baseline")
+
+        def fake_verify_slot_mount(module, data_arg):
+            order.append("verify_slot_mount")
+
+        def fake_prepare(path_arg, data_arg, version, **_):
+            # data["ready"] must already be True before prepare_runtime runs!
+            self.assertTrue(data_arg["ready"])
+            order.append("prepare_runtime")
+
+        def fake_ready(module, data_arg):
+            order.append("guarded_ready")
+            ready_rec = replace(pending_rec, ready=True)
+            native_runtime_guard.publish(self.path, pending_rec, ready_rec)
+            scope.record = ready_rec
+
+        marker = guard._ACTIVE.set(scope)
+        try:
+            with (
+                patch.object(box, "check_private_output"),
+                patch.object(box, "check_guarded_exec_environment"),
+                patch.object(scope, "begin", side_effect=fake_begin),
+                patch.object(scope, "start", side_effect=fake_start),
+                patch.object(scope, "require_live"),
+                patch.object(
+                    scope, "verify_slot_mount", side_effect=fake_verify_slot_mount
+                ),
+                patch.object(scope, "ready", side_effect=fake_ready),
+                patch.object(box, "install_baseline", side_effect=fake_baseline),
+                patch.object(box, "prepare_runtime", side_effect=fake_prepare),
+                patch.object(box, "launch_client", return_value=0),
+                patch.object(
+                    box,
+                    "stop_container",
+                    side_effect=lambda *_, **__: order.append("stop"),
+                ),
+                patch.object(workspace_service, "Owner", _FakeOwner),
+                patch("oc_box.resource_monitor.start", return_value=None),
+                patch("oc_box.resource_monitor.read_policy", return_value=None),
+            ):
+                args = self.args(command="start")
+                args._opencode_release = OLD
+                args.import_session = None
+                args.host_drop = None
+                args.host_clipboard = None
+                args.host_clipboard_symlinks = None
+                args.host_file_open = None
+                args.image_preview = None
+                code = box.launch_environment(self.path, slot_data, args)
+        finally:
+            guard._ACTIVE.reset(marker)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(box.read_json(self.path)["ready"])
+        self.assertTrue(native_runtime_guard.load(self.path).ready)
+        self.assertEqual(
+            order,
+            [
+                "begin",
+                "start",
+                "install_baseline",
+                "verify_slot_mount",
+                "prepare_runtime",
+                "owner-enter",
+                "guarded_ready",
+                "owner-exit",
+                "stop",
+            ],
+        )

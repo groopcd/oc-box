@@ -25,7 +25,6 @@ RUNTIME_FILES = (
     "opencode_v2_io.py",
     "native_preflight.py",
     "native_runtime_guard.py",
-    "runtime_attestation.py",
     "runtime_safeguard.py",
     "runtime_slot.py",
     "entrypoint_migration.py",

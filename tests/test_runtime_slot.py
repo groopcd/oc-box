@@ -495,7 +495,10 @@ class RuntimeSlotTests(unittest.TestCase):
         self.assertEqual(err.exception.category, "container-changed")
         self.assertIsNone(nrg.load(self.path))
 
-        # 7. attestation_checker refusal prevents guard publish.
+        # 7. recheck_current raising an exception prevents guard publish.
+        def raise_recheck():
+            raise box.BoxError("workspace changed")
+
         with self.assertRaises(runtime_slot.SlotError) as err:
             runtime_slot.stage_stopped_slot(
                 box,
@@ -504,8 +507,7 @@ class RuntimeSlotTests(unittest.TestCase):
                 bin1,
                 "2.4.0",
                 engine=self.engine,
-                recheck_current=lambda: True,
-                attestation_checker=lambda: False,
+                recheck_current=raise_recheck,
                 previous_guard=None,
                 new_guard=rec1,
             )
@@ -750,11 +752,11 @@ class RuntimeSlotTests(unittest.TestCase):
         slotted = box.container_create_args(
             self.data,
             self.project,
-            runtime_path="/usr/bin/crun",
             slot_volume=self.slot_name,
         )
-        # --runtime is a global podman option and MUST precede "create".
-        self.assertEqual(slotted[:3], ("--runtime", "/usr/bin/crun", "create"))
+        # Runs on stock Podman + stock crun without any custom --runtime flag.
+        self.assertEqual(slotted[0], "create")
+        self.assertNotIn("--runtime", slotted)
         self.assertIn("--security-opt=no-new-privileges", slotted)
         self.assertIn("--ulimit=core=0:0", slotted)
         self.assertEqual(slotted.count("--volume"), 3)
@@ -763,20 +765,9 @@ class RuntimeSlotTests(unittest.TestCase):
             slotted,
         )
 
-        # slot_volume without runtime_path still begins with "create".
-        slot_only = box.container_create_args(
-            self.data, self.project, slot_volume=self.slot_name
-        )
-        self.assertEqual(slot_only[0], "create")
-        self.assertNotIn("--runtime", slot_only)
-
         with self.assertRaises(box.BoxError):
             box.container_create_args(
                 self.data, self.project, slot_volume="oc-box-slots-" + "f" * 32
-            )
-        with self.assertRaises(box.BoxError):
-            box.container_create_args(
-                self.data, self.project, runtime_path="relative/crun"
             )
 
     def test_interrupted_repair_hint_excludes_guarded_and_slot_workspaces(self):
@@ -1179,6 +1170,223 @@ class RuntimeSlotTests(unittest.TestCase):
             self.assertRaises(OSError),
         ):
             exec(safeguard._SLOT_MOUNT_PROBE, {"__name__": "__main__"})
+
+    def test_create_container_slot_volume_and_legacy_default(self):
+        calls = []
+
+        def fake_podman(*args, **kwargs):
+            calls.append((args, kwargs))
+            if "exists" in args:
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            if "inspect" in args:
+                vol = args[-1]
+                labels = {box.LABEL: self.ident}
+                if vol == self.slot_name:
+                    labels[runtime_slot.ROLE_LABEL] = runtime_slot.SLOT_ROLE
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "Name": vol,
+                                "Driver": "local",
+                                "Scope": "local",
+                                "Anonymous": False,
+                                "Options": {},
+                                "Labels": labels,
+                                "Mountpoint": str(
+                                    self.slot_data
+                                    if vol == self.slot_name
+                                    else self.home_data
+                                ),
+                            }
+                        ]
+                    ),
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        # 1. Default 2-mount create_container leaves slot_volume absent and behavior identical.
+        legacy_data = {k: v for k, v in self.data.items() if k != "slot_volume"}
+        box.atomic_json(self.path, legacy_data)
+        with patch.object(box, "podman", side_effect=fake_podman):
+            box.create_container(self.path, legacy_data)
+        self.assertNotIn("slot_volume", legacy_data)
+        self.assertNotIn("slot_volume", box.read_json(self.path))
+        create_call = next(
+            args for args, _ in calls if "create" in args and "volume" not in args
+        )
+        self.assertEqual(create_call[0], "create")
+        self.assertEqual(create_call.count("--volume"), 2)
+        self.assertNotIn("--runtime", create_call)
+
+        # 2. Slotted create_container creates slot volume, records data["slot_volume"],
+        #    passes 3 mounts + hardening flags without custom --runtime.
+        calls.clear()
+        slot_data = {k: v for k, v in self.data.items() if k != "slot_volume"}
+        engine_env = {"PATH": "/usr/bin"}
+        with patch.object(box, "podman", side_effect=fake_podman):
+            box.create_container(
+                self.path,
+                slot_data,
+                environment=engine_env,
+                slot_volume=self.slot_name,
+            )
+        self.assertEqual(slot_data["slot_volume"], self.slot_name)
+        self.assertEqual(box.read_json(self.path)["slot_volume"], self.slot_name)
+        self.assertFalse(box.read_json(self.path)["ready"])
+        slot_create = next(
+            args for args, _ in calls if "create" in args and "volume" not in args
+        )
+        self.assertEqual(slot_create[:2], ("--remote=false", "create"))
+        self.assertNotIn("--runtime", slot_create)
+        self.assertIn("--security-opt=no-new-privileges", slot_create)
+        self.assertIn("--ulimit=core=0:0", slot_create)
+        self.assertEqual(slot_create.count("--volume"), 3)
+        self.assertIn(
+            f"{self.slot_name}:{runtime_slot.SLOT_ROOT}:ro,Z,nocopy,nosuid,nodev",
+            slot_create,
+        )
+
+        # 3. Slotted create_container refuses Alpine, custom devices, custom podman_args, and bad slot names.
+        for bad_overrides, bad_slot in (
+            ({"distro": "alpine"}, self.slot_name),
+            ({"devices": ["/dev/kvm:rw"]}, self.slot_name),
+            ({"podman_args": ["--cpus=2"]}, self.slot_name),
+            ({}, "oc-box-slots-" + "f" * 32),
+        ):
+            bad_data = {**legacy_data, **bad_overrides}
+            with (
+                patch.object(box, "podman") as mocked_podman,
+                self.assertRaises(box.BoxError),
+            ):
+                box.create_container(self.path, bad_data, slot_volume=bad_slot)
+            mocked_podman.assert_not_called()
+
+    def test_admission_begin_stages_slot_on_stock_engine_and_skips_when_ready(self):
+        _, bin1 = self.make_binary("opencode-240", b"slot-begin-240")
+        _, bin2 = self.make_binary("opencode-241", b"slot-begin-241")
+        rec1 = self.make_guard("2.4.0", bin1.digest, ready=False)
+        token = workspace_control.capture(self.path)
+        resources = (self.container_id, ("mounts",))
+
+        class _CtxEngine:
+            def __init__(self, inner):
+                self.inner = inner
+                self.entered = 0
+
+            def __enter__(self):
+                self.entered += 1
+                return self.inner
+
+            def __exit__(self, *_):
+                pass
+
+        ctx_engine = _CtxEngine(self.engine)
+        scope = safeguard.Admission(
+            self.path,
+            bin1,
+            None,
+            rec1,
+            resources,
+            token,
+            True,
+            engine_env={"PATH": "/usr/bin"},
+        )
+        # 1. Initial enrollment stages slot + publishes schema-2 guard once.
+        rechecks = []
+        with (
+            patch.object(discard, "Engine", return_value=ctx_engine),
+            patch.object(
+                scope,
+                "require_live",
+                side_effect=lambda b, d, *, running: rechecks.append(running),
+            ),
+            patch.object(nrg, "publish", wraps=nrg.publish) as publish_spy,
+        ):
+            scope.begin(box, self.data)
+        self.assertEqual(ctx_engine.entered, 1)
+        self.assertEqual(publish_spy.call_count, 1)
+        # 1 initial require_live + 3 rechecks inside stage_stopped_slot.
+        self.assertEqual(rechecks, [False, False, False, False])
+        self.assertEqual(nrg.load(self.path), rec1)
+        self.assertTrue((self.slot_data / bin1.digest / "opencode").is_file())
+
+        # Mark ready and verify unchanged ready launch skips Engine & staging!
+        rec1_ready = self.make_guard("2.4.0", bin1.digest, ready=True)
+        nrg.publish(self.path, rec1, rec1_ready)
+        ready_scope = safeguard.Admission(
+            self.path,
+            bin1,
+            rec1_ready,
+            rec1_ready,
+            resources,
+            token,
+            False,
+            engine_env={"PATH": "/usr/bin"},
+        )
+        with (
+            patch.object(discard, "Engine") as unused_engine,
+            patch.object(runtime_slot, "stage_stopped_slot") as unused_stage,
+            patch.object(ready_scope, "require_live"),
+        ):
+            ready_scope.begin(box, self.data)
+        unused_engine.assert_not_called()
+        unused_stage.assert_not_called()
+
+        # 2. Upgrade V1 -> V2 stages new digest alongside old and publishes V2 floor.
+        rec2 = self.make_guard("2.4.1", bin2.digest, ready=False)
+        upgrade_scope = safeguard.Admission(
+            self.path,
+            bin2,
+            rec1_ready,
+            rec2,
+            resources,
+            token,
+            True,
+            engine_env={"PATH": "/usr/bin"},
+        )
+        with (
+            patch.object(discard, "Engine", return_value=ctx_engine),
+            patch.object(upgrade_scope, "require_live"),
+        ):
+            upgrade_scope.begin(box, self.data)
+        self.assertEqual(ctx_engine.entered, 2)
+        self.assertEqual(nrg.load(self.path), rec2)
+        self.assertTrue((self.slot_data / bin1.digest / "opencode").is_file())
+        self.assertTrue((self.slot_data / bin2.digest / "opencode").is_file())
+
+        # 3. Container state change caught by recheck_current fails closed before publish.
+        _, bin3 = self.make_binary("opencode-242", b"slot-begin-242")
+        rec2_ready = self.make_guard("2.4.1", bin2.digest, ready=True)
+        nrg.publish(self.path, rec2, rec2_ready)
+        rec3 = self.make_guard("2.4.2", bin3.digest, ready=False)
+        failing_scope = safeguard.Admission(
+            self.path,
+            bin3,
+            rec2_ready,
+            rec3,
+            resources,
+            token,
+            True,
+            engine_env={"PATH": "/usr/bin"},
+        )
+        check_calls = [0]
+
+        def fail_on_recheck(b, d, *, running):
+            check_calls[0] += 1
+            if check_calls[0] >= 2:
+                raise box.BoxError(
+                    "Workspace resources changed during guarded preparation."
+                )
+
+        with (
+            patch.object(discard, "Engine", return_value=ctx_engine),
+            patch.object(failing_scope, "require_live", side_effect=fail_on_recheck),
+            self.assertRaisesRegex(box.BoxError, "changed during slot staging"),
+        ):
+            failing_scope.begin(box, self.data)
+        self.assertEqual(nrg.load(self.path), rec2_ready)
 
 
 if __name__ == "__main__":

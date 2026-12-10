@@ -1762,9 +1762,33 @@ def container_project(data):
     return data.get("container_project", data["project"])
 
 
-def create_container(path, data, *, environment=None):
+def create_container(path, data, *, environment=None, slot_volume=None):
+    effective_slot = slot_volume if slot_volume is not None else data.get("slot_volume")
+    if effective_slot is not None:
+        try:
+            expected_slot = runtime_slot.slot_volume_name(data.get("id"))
+        except runtime_slot.SlotError:
+            raise BoxError("Invalid workspace ID for runtime slot volume.") from None
+        if effective_slot != expected_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+        if data.get("distro") == "alpine":
+            raise BoxError("--runtime-slots does not support Alpine.")
+        if data.get("devices"):
+            raise BoxError(
+                "--runtime-slots cannot be used with custom device mappings."
+            )
+        if data.get("podman_args"):
+            raise BoxError(
+                "--runtime-slots cannot be used with custom Podman arguments."
+            )
+
     def create_podman(*args, **kwargs):
         return podman(
+            *(
+                ("--remote=false",)
+                if effective_slot is not None and environment is not None
+                else ()
+            ),
             *args,
             **kwargs,
             **({"env": environment} if environment is not None else {}),
@@ -1809,26 +1833,31 @@ def create_container(path, data, *, environment=None):
     )[0]
     if (volume_info.get("Labels") or {}).get(LABEL) != data["id"]:
         raise BoxError("Private home volume ownership mismatch.")
-    create_podman(*container_create_args(data, project), preparation="container-image")
+    if effective_slot is not None:
+        try:
+            created_slot = runtime_slot.create_slot_volume(
+                sys.modules[__name__], data, engine_env=environment
+            )
+        except runtime_slot.SlotError as exc:
+            raise BoxError(str(exc)) from None
+        if created_slot != effective_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+        data["slot_volume"] = effective_slot
+        create_podman(
+            *container_create_args(data, project, slot_volume=effective_slot),
+            preparation="container-image",
+        )
+    else:
+        create_podman(
+            *container_create_args(data, project), preparation="container-image"
+        )
     data["ready"] = False
     atomic_json(path, data)
 
 
-def container_create_args(
-    data, project, *, conversion=None, runtime_path=None, slot_volume=None
-):
+def container_create_args(data, project, *, conversion=None, slot_volume=None):
     # Conversion uses only this argument builder: it must neither create a
     # home volume nor publish workspace state on the ordinary create path.
-    if runtime_path is not None:
-        if (
-            type(runtime_path) is not str
-            or not runtime_path.startswith("/")
-            or runtime_path == "/"
-            or "\0" in runtime_path
-            or "\n" in runtime_path
-            or os.path.normpath(runtime_path) != runtime_path
-        ):
-            raise BoxError("Invalid container runtime path.")
     if slot_volume is not None:
         try:
             expected_slot = runtime_slot.slot_volume_name(data.get("id"))
@@ -1836,9 +1865,8 @@ def container_create_args(
             raise BoxError("Invalid workspace ID for runtime slot volume.") from None
         if slot_volume != expected_slot:
             raise BoxError("Runtime slot volume does not match the workspace ID.")
-    protected = runtime_path is not None or slot_volume is not None
+    protected = slot_volume is not None
     return (
-        *(("--runtime", runtime_path) if runtime_path is not None else ()),
         "create",
         "--name",
         data["container"],
@@ -5478,15 +5506,30 @@ def launch_environment(path, data, args, *, image_preview_snapshot=None):
                         file=sys.stderr,
                     )
         migration = runtime_safeguard.entrypoint_migration
-        if guarded and migration.needs_bootstrap(data):
+        slot_bootstrap = bool(
+            guarded
+            and getattr(
+                guarded.record,
+                "layout",
+                runtime_safeguard.native_runtime_guard.LEGACY_LAYOUT,
+            )
+            == runtime_safeguard.native_runtime_guard.SLOT_LAYOUT
+            and data.get("ready") is not True
+        )
+        if guarded and (migration.needs_bootstrap(data) or slot_bootstrap):
             install_baseline(data, guarded=guarded)
+            if slot_bootstrap:
+                guarded.verify_slot_mount(sys.modules[__name__], data)
             with workspace_control.admission(path):
                 guarded._unchanged(sys.modules[__name__])
                 guarded.require_live(sys.modules[__name__], data, running=True)
-                data[migration.RECEIPT] = {
-                    **data[migration.RECEIPT],
-                    "bootstrap": False,
-                }
+                if migration.needs_bootstrap(data):
+                    data[migration.RECEIPT] = {
+                        **data[migration.RECEIPT],
+                        "bootstrap": False,
+                    }
+                if slot_bootstrap:
+                    data["ready"] = True
                 atomic_json(path, data, durable=True)
         with loading_stage(
             "Preparing OpenCode and syncing configuration", stage="configuration"
@@ -6583,6 +6626,11 @@ def parser():
         action="store_true",
         help="enroll an existing stopped V2 workspace in isolated runtime preflight",
     )
+    result.add_argument(
+        "--runtime-slots",
+        action="store_true",
+        help="create or launch a read-only digest-slot V2 workspace on stock Podman",
+    )
     conversion = result.add_mutually_exclusive_group()
     conversion.add_argument(
         "--convert-legacy-container",
@@ -7230,7 +7278,11 @@ def _reset_request(path, data, args):
         raise BoxError(migration.PENDING)
     if migration.RETIRE in data:
         raise BoxError(migration.RETIRE_PENDING)
-    if migration.RECEIPT in data or runtime_safeguard.load(box, path) is not None:
+    if (
+        migration.RECEIPT in data
+        or runtime_safeguard.load(box, path) is not None
+        or data.get("slot_volume")
+    ):
         raise BoxError(
             "Reset is unavailable on a runtime-guarded workspace. Use guarded start or sync with the admitted version, or back up the workspace."
         )
@@ -7395,6 +7447,35 @@ def _main_command(args, argv):
         raise BoxError(
             f"--{owning_start_option.replace('_', '-')} applies only to owning start on a registered workspace."
         )
+    if getattr(args, "runtime_slots", False):
+        if (
+            args.command != "start"
+            or args.status
+            or args.about
+            or args.version
+            or args.json
+        ):
+            raise BoxError("--runtime-slots applies only to owning start.")
+        if getattr(args, "convert_legacy_container", False) or getattr(
+            args, "rebuild_legacy_container", False
+        ):
+            raise BoxError(
+                "--runtime-slots cannot be combined with legacy container conversion or rebuild."
+            )
+        if getattr(args, "import_session", None):
+            raise BoxError("--runtime-slots cannot be used with --import-session.")
+        if getattr(args, "device", None) or getattr(args, "clear_devices", False):
+            raise BoxError(
+                "--runtime-slots cannot be used with --device or --clear-devices."
+            )
+        if getattr(args, "podman_arg", None) or getattr(
+            args, "clear_podman_args", False
+        ):
+            raise BoxError(
+                "--runtime-slots cannot be used with --podman-arg or --clear-podman-args."
+            )
+        if args.distro and distro_name(args.distro) == "alpine":
+            raise BoxError("--runtime-slots does not support Alpine.")
     if args.command == "runtime-check":
         raise BoxError("Use 'oc-box runtime-check VERSION' with no workspace options.")
     _validate_table_options(args)
@@ -7931,10 +8012,32 @@ def _main_command(args, argv):
         configure_host_clipboard(args, version)
         if opencode_compat.major(version) == 2:
             check_private_output()
+        chosen_distro = distro_name(args.distro or host_default())
+        if getattr(args, "runtime_slots", False):
+            if chosen_distro == "alpine":
+                raise BoxError("--runtime-slots does not support Alpine.")
+            if (
+                opencode_compat.major(version) != 2
+                or runtime_safeguard.release_key(version) is None
+            ):
+                raise BoxError(
+                    "--runtime-slots requires a stable native OpenCode 2.x release."
+                )
+            runtime_safeguard.entrypoint_migration.engine_environment(
+                sys.modules[__name__]
+            )
         args._opencode_release = version
-        path, data = create_workspace(
-            project, distro_name(args.distro or host_default())
-        )
+        path, data = create_workspace(project, chosen_distro)
+        if getattr(args, "runtime_slots", False):
+            data["slot_volume"] = runtime_slot.slot_volume_name(data["id"])
+            data["opencode_version"] = version
+            data["ready"] = False
+            for name in ("cpus", "memory"):
+                if getattr(args, name):
+                    data[name] = getattr(args, name)
+            if args.pids_limit is not None:
+                data["pids"] = args.pids_limit
+            atomic_json(path, data)
     if data.get("version") != 2:
         raise BoxError(
             "This workspace uses the retired experimental tool-routing design. Purge it with the older launcher before creating a new environment."
@@ -8019,6 +8122,7 @@ def _main_command(args, argv):
                     args.no_vault,
                     args.image_preview is not None,
                     getattr(args, "runtime_guard", False),
+                    getattr(args, "runtime_slots", False),
                     getattr(args, "convert_legacy_container", False),
                     getattr(args, "rebuild_legacy_container", False),
                 )
@@ -8183,8 +8287,71 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             isolated=True
         )
         return _launch_persisted_sync(path, data, version)
+    if getattr(args, "runtime_slots", False) and not data.get("slot_volume"):
+        raise BoxError(
+            "--runtime-slots cannot be enabled on an existing standard workspace; "
+            "create a new workspace with --runtime-slots instead."
+        )
+    created_slot_container = False
+    if (
+        args.command == "start"
+        and data.get("slot_volume")
+        and record is None
+        and data.get("ready") is False
+    ):
+        try:
+            expected_slot = runtime_slot.slot_volume_name(data.get("id"))
+        except runtime_slot.SlotError:
+            raise BoxError("Invalid workspace ID for runtime slot volume.") from None
+        if data.get("slot_volume") != expected_slot:
+            raise BoxError("Runtime slot volume does not match the workspace ID.")
+        if data.get("distro") == "alpine":
+            raise BoxError("--runtime-slots does not support Alpine.")
+        if args.distro and distro_name(args.distro) != data["distro"]:
+            raise BoxError(
+                f"Existing workspace uses {data['distro']}. Use 'oc-box reset --recreate --distro {args.distro}' to switch."
+            )
+        if data.get("devices") or args.device or args.clear_devices:
+            raise BoxError(
+                "--runtime-slots cannot be used with custom device mappings."
+            )
+        if data.get("podman_args") or args.podman_arg or args.clear_podman_args:
+            raise BoxError(
+                "--runtime-slots cannot be used with custom Podman arguments."
+            )
+        engine_env = migration.engine_environment(sys.modules[__name__])
+        if inspect_owned(data, local_only=True, env=engine_env) is None:
+            slot_version = (
+                data.get("opencode_version")
+                or getattr(args, "_opencode_release", None)
+                or detect_opencode_release()
+            )
+            if (
+                opencode_compat.major(slot_version) != 2
+                or runtime_safeguard.release_key(slot_version) is None
+            ):
+                raise BoxError(
+                    "--runtime-slots requires a stable native OpenCode 2.x release."
+                )
+            data["opencode_version"] = slot_version
+            for name in ("cpus", "memory"):
+                if getattr(args, name):
+                    data[name] = getattr(args, name)
+            if args.pids_limit is not None:
+                if args.pids_limit < 32:
+                    raise BoxError("--pids-limit must be at least 32.")
+                data["pids"] = args.pids_limit
+            create_container(
+                path,
+                data,
+                environment=engine_env,
+                slot_volume=expected_slot,
+            )
+            created_slot_container = True
     guard = (
         record is not None
+        or bool(data.get("slot_volume"))
+        or getattr(args, "runtime_slots", False)
         or migration.RETIRE in data
         or getattr(args, "runtime_guard", False)
         or explicit
@@ -8347,13 +8514,13 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         if reset is None:
             for name in ("cpus", "memory"):
                 if getattr(args, name):
-                    if inspect_owned(data):
+                    if not created_slot_container and inspect_owned(data):
                         raise BoxError("Change resource limits using 'oc-box reset'.")
                     data[name] = getattr(args, name)
             if args.pids_limit is not None:
                 if args.pids_limit < 32:
                     raise BoxError("--pids-limit must be at least 32.")
-                if inspect_owned(data):
+                if not created_slot_container and inspect_owned(data):
                     raise BoxError("Change resource limits using 'oc-box reset'.")
                 data["pids"] = args.pids_limit
             atomic_json(path, data)

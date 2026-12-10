@@ -398,24 +398,30 @@ admits a changed version. Guarded `web`,
 workspaces. An existing private owner still serves additional clients without
 starting a preflight or refreshing its credentials.
 
-An optional, disabled-by-default protected runtime-slot layout (`digest-slot`,
-schema 2) is also available when the host explicitly configures a trusted
-`crun-attest-v1` runtime provider under `runtime_attestation` in host
-configuration (pinning the exact runtime executable SHA-256, private socket, and
-key file). Without a configured and verified provider, slot activation fails
-closed on stock `crun` without modifying existing schema-1 `npm-global`
-workspaces. Slot-capable containers run with `--security-opt=no-new-privileges`,
-`--ulimit=core=0:0`, and a dedicated private local volume (`oc-box-slots-<id>`)
-mounted read-only (`:ro,Z,nocopy,nosuid,nodev`) at
-`/opt/oc-box/runtime/.oc-box-native-slots`. Stopped-container upgrades copy the
-verified official host executable into that volume using `openat2` and
+An optional, opt-in read-only runtime-slot layout (`digest-slot`, schema 2) is
+available for new OpenCode 2.x workspaces via `oc-box start --runtime-slots`.
+It runs natively on stock rootless Podman and stock `crun` without a custom OCI
+runtime, and never modifies or converts existing schema-1 `npm-global`
+workspaces. Slot-capable containers run with
+`--security-opt=no-new-privileges`, `--ulimit=core=0:0`, and a dedicated
+private local volume (`oc-box-slots-<id>`) mounted read-only
+(`:ro,Z,nocopy,nosuid,nodev`, returning `EROFS` to container root) at
+`/opt/oc-box/runtime/.oc-box-native-slots`, without running `npm install` for
+OpenCode inside the container. Initial setup and stopped-container upgrades
+copy the verified official host executable into that volume using `openat2` and
 directory-level `renameat2(RENAME_NOREPLACE)`, verify independent readback and
-cleanup, recheck attested currentness, and publish the monotonic schema-2 floor
-under the short retirement gate without starting the container or mounting its
-rootfs. Full backups approve the read-only slot mount while excluding slot
-binary bytes; `purge --discard-guarded` and uninstall dispose the slot volume
-alongside the container and private home. Guarded plain `purge` remains
-restricted to verified schema-1 `npm-global` workspaces.
+cleanup, recheck stopped container and mount state under `oc-box`'s host
+workspace locks and local Podman engine checks, and publish the monotonic
+schema-2 floor under the short retirement gate without starting the container
+or mounting its rootfs. Container startup verifies `ST_RDONLY` along an
+`O_NOFOLLOW` root-to-leaf walk of the slot mount and re-verifies `ST_RDONLY`,
+device identity, link count, ELF header, and SHA-256 before executing OpenCode.
+This layout does not provide cryptographic runtime attestation or isolation
+from a malicious same-user host process bypassing `oc-box`'s locks. Full
+backups approve the read-only slot mount while excluding slot binary bytes;
+`purge --discard-guarded` and uninstall dispose the slot volume alongside the
+container and private home. Guarded plain `purge` remains restricted to
+verified schema-1 `npm-global` workspaces.
 
 Guarded startup preserves the selected local Podman environment. A forwarded
 setting may reuse an identical engine value, such as `USER`, but may not
@@ -3962,6 +3968,27 @@ advancing an already enrolled workspace. Rechecks an isolated refusal rather
 than overriding it. The guard persists after runtime admission; there is no
 switch to delete the version fence. This option is not a request for rollback,
 and does not apply to attach-only clients or `reset`.
+
+### --runtime-slots
+
+Owning `start` only. Create or launch a read-only `digest-slot` (schema 2)
+OpenCode 2.x workspace on stock rootless Podman and stock `crun`. Mounts the
+verified host OpenCode binary read-only (`:ro,Z,nocopy,nosuid,nodev`, `EROFS`
+to container root) from a dedicated local volume (`oc-box-slots-<id>`), stages
+binaries on the host while stopped via `openat2` and
+`renameat2(RENAME_NOREPLACE)` under `oc-box`'s workspace locks, local engine
+checks, and retirement gate, and never runs in-container `npm install` for
+OpenCode. Does not provide cryptographic runtime attestation or isolation from
+a malicious same-user host process bypassing `oc-box`'s locks. Refused on
+attach to an active V2 workspace, on `web`/`sync`/`reset`/`terminal`/`purge`,
+on Alpine, with `--import-session`, `--device`/`--clear-devices`,
+`--podman-arg`/`--clear-podman-args`, or
+`--convert-legacy-container`/`--rebuild-legacy-container`, and on existing
+standard workspaces without a slot volume.
+
+```sh
+oc-box start --project ~/devel/demo --runtime-slots
+```
 
 ### --convert-legacy-container
 

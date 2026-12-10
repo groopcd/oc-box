@@ -60,7 +60,7 @@ _MESSAGES = {
     "stage-failed": "Runtime slot staging failed before atomic publication.",
     "publish-failed": "Runtime slot atomic publication failed.",
     "readback-failed": "Independent runtime slot readback verification failed.",
-    "container-changed": "Workspace container or attestation state changed during slot staging.",
+    "container-changed": "Workspace container or mount state changed during slot staging.",
     "stop-requested": "Stop was requested during runtime slot staging.",
     "guard-publish-failed": "Could not durably publish the digest-slot runtime guard record.",
 }
@@ -547,7 +547,6 @@ def stage_stopped_slot(
     previous_guard: native_runtime_guard.Record | None,
     new_guard: native_runtime_guard.Record,
     stop_token: str | None = None,
-    attestation_checker=None,
 ) -> native_runtime_guard.Record:
     """Stage one digest slot into the stopped workspace's slot volume and publish."""
     if __package__:
@@ -568,7 +567,6 @@ def stage_stopped_slot(
         or new_guard.ready is not False
         or new_guard.volume != data.get("home_volume")
         or not callable(recheck_current)
-        or (attestation_checker is not None and not callable(attestation_checker))
     ):
         raise SlotError("invalid-guard")
     try:
@@ -585,8 +583,6 @@ def stage_stopped_slot(
     def invoke_recheck() -> None:
         try:
             if recheck_current() is False:
-                raise SlotError("container-changed")
-            if attestation_checker is not None and attestation_checker() is False:
                 raise SlotError("container-changed")
         except SlotError:
             raise
