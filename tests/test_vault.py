@@ -331,6 +331,135 @@ class EncryptedVaultTests(VaultFixture):
         self.assertNotIn(VALUE, saved.read_text())
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
 
+    def test_manage_get_verifies_stored_secret_without_stdout_or_vault_mutation(self):
+        self.encrypted({"EXAMPLE_TOKEN": VALUE, "OTHER_TOKEN": "other-secret"})
+        before = self.path.read_bytes()
+        viewed = []
+        with (
+            patch.object(vault, "hidden", return_value=PASSPHRASE),
+            patch.object(
+                vault,
+                "inspect_value",
+                side_effect=lambda prompt, val: viewed.append((prompt, val)),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            vault.manage("get", "EXAMPLE_TOKEN", path=self.path)
+        self.assertEqual(viewed, [("EXAMPLE_TOKEN: ", VALUE)])
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(self.path.read_bytes(), before)
+
+        with (
+            patch.object(vault, "hidden", return_value=PASSPHRASE),
+            patch.object(vault, "inspect_value") as viewer,
+            self.assertRaisesRegex(vault.VaultError, "not present"),
+        ):
+            vault.manage("get", "MISSING_TOKEN", path=self.path)
+        viewer.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+
+        with (
+            patch.object(vault, "hidden", return_value="wrong passphrase"),
+            patch.object(vault, "inspect_value") as viewer,
+            self.assertRaisesRegex(vault.VaultError, "incorrect passphrase"),
+        ):
+            vault.manage("get", "EXAMPLE_TOKEN", path=self.path)
+        viewer.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_real_controlling_terminal_get_starts_masked_and_reveals_only_on_ctrl_r(
+        self,
+    ):
+        self.tty_command(
+            ["secrets", "init"],
+            [
+                ("New vault passphrase", PASSPHRASE),
+                ("Confirm vault passphrase", PASSPHRASE),
+            ],
+        )
+        self.tty_command(
+            ["secrets", "set", "EXAMPLE_TOKEN"],
+            [
+                ("Vault passphrase", PASSPHRASE),
+                ("Secret value:", VALUE),
+                ("Confirm secret value", VALUE),
+            ],
+        )
+        saved = self.root / "tty-data/oc-box/credentials/vault.json"
+        before = saved.read_bytes()
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.root),
+            "XDG_DATA_HOME": str(self.root / "tty-data"),
+            "OC_BOX_CONTAINER": "0",
+            "PYTHONNOUSERSITE": "1",
+        }
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.execve(
+                sys.executable,
+                [
+                    sys.executable,
+                    "-B",
+                    str(box.PACKAGE / "oc_box.py"),
+                    "secrets",
+                    "get",
+                    "EXAMPLE_TOKEN",
+                ],
+                env,
+            )
+        import fcntl, struct, termios
+
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+        output = bytearray()
+        status = None
+        try:
+            deadline = time.monotonic() + 10
+            sent_pass = False
+            revealed = False
+            closed = False
+            while time.monotonic() < deadline:
+                if select.select([terminal], [], [], 0.1)[0]:
+                    try:
+                        chunk = os.read(terminal, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if not sent_pass and b"Vault passphrase:" in output:
+                        os.write(terminal, PASSPHRASE.encode() + b"\n")
+                        sent_pass = True
+                    elif (
+                        sent_pass
+                        and not revealed
+                        and b"EXAMPLE_TOKEN:" in output
+                        and b"masked" in output
+                    ):
+                        self.assertNotIn(VALUE.encode(), output)
+                        os.write(terminal, b"\x12")
+                        revealed = True
+                    elif revealed and not closed and VALUE.encode() in output:
+                        os.write(terminal, b"\n")
+                        closed = True
+                waited = os.waitpid(pid, os.WNOHANG)
+                if waited[0]:
+                    status = waited[1]
+                    break
+            if status is None:
+                if time.monotonic() >= deadline:
+                    os.kill(pid, signal.SIGKILL)
+                _, status = os.waitpid(pid, 0)
+            self.assertEqual(status, 0, bytes(output))
+            self.assertTrue(sent_pass and revealed and closed, bytes(output))
+            self.assertNotIn(PASSPHRASE.encode(), output)
+            self.assertIn(b"\r\x1b[2KEXAMPLE_TOKEN: [closed]", output)
+        finally:
+            os.close(terminal)
+        self.assertEqual(saved.read_bytes(), before)
+
 
 class VaultPolicyTests(VaultFixture):
     def test_passphrase_cli_override_and_invalid_policy_are_checked_before_unlock(self):
@@ -535,6 +664,8 @@ class VaultPolicyTests(VaultFixture):
         backend.assert_not_called()
         for arguments in (
             ["secrets", "set"],
+            ["secrets", "get"],
+            ["secrets", "get", "EXAMPLE_TOKEN", "--min-passphrase-length", "8"],
             ["secrets", "list", "EXAMPLE_TOKEN"],
             ["--vault-secret=EXAMPLE_TOKEN"],
             ["credentials", "--new"],

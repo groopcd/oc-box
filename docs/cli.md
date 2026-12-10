@@ -39,7 +39,7 @@ oc-box --uninstall [--dry-run]
 oc-box --uninstall --full [--dry-run]  # reports incomplete cleanup
 oc-box secrets init|passwd [--min-passphrase-length N]
 oc-box secrets list
-oc-box secrets set|remove NAME
+oc-box secrets set|get|remove NAME
 oc-box credentials [--project PATH | --workspace ID] [CREDENTIAL-OPTIONS]
 oc-box backup [--project PATH | --workspace ID] --output FILE [--portable] [--host [--opencode-auth-export FILE|-]] [--recipient AGE_KEY]...
 oc-box backup [--project PATH | --workspace ID] --output FILE [--portable] [--host [--opencode-auth-export FILE|-]] [--min-passphrase-length N]
@@ -2517,15 +2517,17 @@ starts Podman or copies secrets into the development environment. V1's legacy
 env-file default is unchanged. V2 workspaces without an explicit credential
 policy use this global vault first: all current entries are delivered on each
 normal owning start/reset/import/web, including the first project launch.
-Use the literal `secrets` command first, followed by one action and, for set or
-remove, an uppercase environment name. Values and passphrases are accepted only
-through masked controlling-terminal prompts, never argv, stdin, or environment
-password settings. Host-only; do not run it inside a development container.
+Use the literal `secrets` command first, followed by one action and, for `set`,
+`get`, or `remove`, an uppercase environment name. Values and passphrases are
+accepted only through masked controlling-terminal prompts, never argv, stdin, or
+environment password settings. Host-only; do not run it inside a development
+container.
 
 ```sh
 oc-box secrets init
 oc-box secrets set PERSONAL_GITHUB_TOKEN
 oc-box secrets set BRAVE_API_KEY
+oc-box secrets get BRAVE_API_KEY
 oc-box secrets list
 oc-box secrets remove OLD_TOKEN
 oc-box secrets passwd
@@ -2535,12 +2537,17 @@ oc-box secrets passwd --min-passphrase-length 8
 
 Actions: `init` creates an empty vault after entering/confirming a passphrase;
 it never overwrites an existing vault. `set NAME` unlocks, then enters/confirms
-the secret value and creates or replaces that entry. `list` unlocks and prints
-only sorted names, never values. `remove NAME` unlocks and deletes the named
-entry; a missing entry causes a clear error without changes. `passwd` unlocks
-with the old passphrase and asks for a new confirmed passphrase. No `get`,
-plaintext dump, insecure batch password option, or automated env-file import
-is provided. `oc-box secrets --help` describes the action syntax.
+the secret value and creates or replaces that entry. `get NAME` unlocks and
+opens a read-only controlling-terminal viewer for that entry starting masked;
+press **Ctrl+R** to reveal or re-hide it, **Left**/**Right**/**Home**/**End**
+(or **Ctrl+A**/**Ctrl+E**) to scroll long values, and **Enter**, **Esc**, or
+**q** to erase the line and exit without writing to stdout, stderr, pipes, or
+files. `list` unlocks and prints only sorted names, never values. `remove NAME`
+unlocks and deletes the named entry; a missing entry causes a clear error
+without changes. `passwd` unlocks with the old passphrase and asks for a new
+confirmed passphrase. No plaintext stdout dump, clipboard export, insecure batch
+password option, or automated env-file import is provided.
+`oc-box secrets --help` describes the action syntax.
 
 Input feedback shows a mask and character count for typing and pasting. Secret
 value and confirmation prompts start masked and offer **Ctrl+R** to toggle

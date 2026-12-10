@@ -179,16 +179,20 @@ def crypto():
     return AESGCM, Scrypt, InvalidTag
 
 
+def _disable_core_dumps():
+    # Reduce accidental plaintext disclosure through launcher core dumps.
+    # This is not memory zeroization or protection against same-user/root
+    # debugging, swap, or crash collection outside normal rlimit behavior.
+    try:
+        _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
+    except (OSError, ValueError):
+        pass
+
+
 def hidden(prompt, *, allow_reveal=False, maximum=1024):
     try:
-        # Reduce accidental plaintext disclosure through launcher core dumps.
-        # This is not memory zeroization or protection against same-user/root
-        # debugging, swap, or crash collection outside normal rlimit behavior.
-        try:
-            _, hard = resource.getrlimit(resource.RLIMIT_CORE)
-            resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
-        except (OSError, ValueError):
-            pass
+        _disable_core_dumps()
         if __package__:
             from .secret_prompt import read_secret
         else:
@@ -197,6 +201,20 @@ def hidden(prompt, *, allow_reveal=False, maximum=1024):
     except (OSError, EOFError) as exc:
         raise VaultError(
             "Secret input requires a controlling host terminal with hidden input."
+        ) from exc
+
+
+def inspect_value(prompt, value):
+    try:
+        _disable_core_dumps()
+        if __package__:
+            from .secret_prompt import view_secret
+        else:
+            from secret_prompt import view_secret
+        view_secret(prompt, value)
+    except (OSError, EOFError) as exc:
+        raise VaultError(
+            "Secret verification requires a controlling host terminal."
         ) from exc
 
 
@@ -475,7 +493,7 @@ def manage(action, name=None, *, path=None, min_passphrase_length=None):
             raise VaultError(str(exc)) from exc
     elif min_passphrase_length is not None:
         raise VaultError("--min-passphrase-length applies only to secrets init/passwd.")
-    if action in ("set", "remove"):
+    if action in ("set", "get", "remove"):
         validate_name(name)
     target = vault_path() if path is None else Path(path)
     with locked(target, create=action == "init"):
@@ -500,6 +518,15 @@ def manage(action, name=None, *, path=None, min_passphrase_length=None):
                 print(entry)
             return
         values = unlock(envelope, passphrase)
+        if action == "get":
+            if name not in values:
+                raise VaultError(
+                    "Credential name is not present; vault was not changed."
+                )
+            selected = values[name]
+            values.clear()
+            inspect_value(f"{name}: ", selected)
+            return
         if action == "set":
             value = hidden("Secret value: ", allow_reveal=True, maximum=MAX_SECRET)
             validate_value(value)

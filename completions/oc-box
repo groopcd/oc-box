@@ -157,7 +157,7 @@ _oc_box()
         secrets)
             options=$help
             if [[ -z $action ]]; then
-                options+=' init set list remove passwd'
+                options+=' init set get list remove passwd'
             elif [[ $action == init || $action == passwd ]]; then
                 options+=' --min-passphrase-length'
             fi ;;
