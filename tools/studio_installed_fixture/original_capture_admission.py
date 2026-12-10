@@ -760,20 +760,36 @@ class _Process:
         for field, value in ((b"Uid", self.uid), (b"Gid", self.gid)):
             expected = field + b":" + (b"\t" + str(value).encode("ascii")) * 4
             _require(status.count(expected) == 1)
+        nondumpable_systemd = os.geteuid() != 0 and self.executable == _SYSTEMD
         for namespace in ("pid", "net", "user"):
+            try:
+                peer_ns = os.stat("ns/" + namespace, dir_fd=self.proc)
+            except PermissionError:
+                _require(nondumpable_systemd)
+                continue
             _require(
                 os.path.samestat(
-                    os.stat("ns/" + namespace, dir_fd=self.proc),
+                    peer_ns,
                     os.stat("/proc/self/ns/" + namespace),
                 )
             )
-        _require(
-            os.readlink("exe", dir_fd=self.proc) == str(self.executable)
-            and stock_window._file_stamp(os.stat("exe", dir_fd=self.proc))
-            == stock_window._file_stamp(self.executable.lstat())
-            == self.stamp
-            and not self.watch.poll(0)
-        )
+        try:
+            exe_link = os.readlink("exe", dir_fd=self.proc)
+            exe_stat = os.stat("exe", dir_fd=self.proc)
+        except PermissionError:
+            _require(nondumpable_systemd and status.count(b"Name:\tsystemd") == 1)
+            _require(
+                stock_window._file_stamp(self.executable.lstat()) == self.stamp
+                and not self.watch.poll(0)
+            )
+        else:
+            _require(
+                exe_link == str(self.executable)
+                and stock_window._file_stamp(exe_stat)
+                == stock_window._file_stamp(self.executable.lstat())
+                == self.stamp
+                and not self.watch.poll(0)
+            )
 
 
 def _mapped_mutter(process):
