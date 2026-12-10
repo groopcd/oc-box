@@ -2579,6 +2579,23 @@ class ContainerCommand(list):
                 raise BoxError("Guarded Podman command lost its reviewed engine.")
             arguments = self.reviewed_engine.command(sys.modules[__name__], arguments)
         super().__init__(arguments)
+        if (
+            self.reviewed_engine is None
+            and os.geteuid() != 0
+            and not any(arg.startswith("--root=") for arg in arguments[1:])
+            and isinstance(environment, dict)
+            and environment.get("CONTAINERS_STORAGE_CONF")
+        ):
+            xdg = environment.get("XDG_CONFIG_HOME") or (
+                os.path.join(environment["HOME"], ".config")
+                if environment.get("HOME")
+                else ""
+            )
+            if xdg and environment["CONTAINERS_STORAGE_CONF"] == os.path.join(
+                xdg, "containers", "storage.conf"
+            ):
+                environment = dict(environment)
+                environment.pop("CONTAINERS_STORAGE_CONF", None)
         self.environment = environment
 
     @property
@@ -2813,7 +2830,7 @@ def exec_command(data, command, *, interactive=False, isolated_owner_env=None):
         if key in _CONTAINER_ONLY_EXEC_ENV:
             result.extend(["--env", f"{key}={value}"])
         else:
-            environment[key] = value
+            result.environment[key] = value
             result.extend(["--env", key])
     if command and command[0] == CONTAINER_OPENCODE:
         command = (
