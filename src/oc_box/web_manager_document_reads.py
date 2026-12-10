@@ -29,7 +29,7 @@ else:
 
 
 _REVIEW_SECONDS = 60
-_GRANT_SECONDS = 300
+_GRANT_SECONDS = 600
 _CHALLENGE_SECONDS = 8
 _KEY_DOMAIN = b"oc-box/studio-manager/read-key/v1\0"
 _PROOF_DOMAIN = b"oc-box/studio-manager/read-proof/v1\0"
