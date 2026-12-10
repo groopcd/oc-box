@@ -1333,6 +1333,79 @@ class GuidedRepairTest(unittest.TestCase):
             )
         )
 
+        # Typical Linux layout: project directory inside $HOME (/home/demo/devel/project under /home/demo).
+        home_project_data = {
+            **base_data,
+            "project": "/home/demo/devel/project",
+            "devices": ["/dev/kvm:rw"],
+        }
+        home_project_mounts = [
+            {
+                "Type": "volume",
+                "Source": "/private/volumes/home-demo/_data",
+                "Destination": "/home/demo",
+                "Name": "home-demo",
+            },
+            {
+                "Type": "bind",
+                "Source": "/home/demo/devel/project",
+                "Destination": "/home/demo/devel/project",
+            },
+        ]
+        self.assertTrue(
+            repair._verified_mounts(
+                box, home_project_data, {**running_info, "Mounts": home_project_mounts}
+            )
+        )
+        home_project_podman = {
+            **home_project_data,
+            "podman_args": ["--volume=/extra/host:/extra"],
+        }
+        self.assertTrue(
+            repair._verified_mounts(
+                box,
+                home_project_podman,
+                {
+                    **running_info,
+                    "Mounts": [
+                        *home_project_mounts,
+                        {
+                            "Type": "bind",
+                            "Source": "/extra/host",
+                            "Destination": "/extra",
+                        },
+                    ],
+                },
+            )
+        )
+        self.assertFalse(
+            repair._verified_mounts(
+                box,
+                home_project_podman,
+                {
+                    **running_info,
+                    "Mounts": [
+                        *home_project_mounts,
+                        {
+                            "Type": "bind",
+                            "Source": "/other",
+                            "Destination": "/home/demo/.local/share/opencode",
+                        },
+                    ],
+                },
+            )
+        )
+        self.assertFalse(
+            repair._verified_mounts(
+                box,
+                home_project_podman,
+                {
+                    **running_info,
+                    "Mounts": [*home_project_mounts, home_project_mounts[1]],
+                },
+            )
+        )
+
         # Stopped device-mapped container also passes _interrupted_repair_hint_stopped.
         stopped_device = {
             **device_only_info,
