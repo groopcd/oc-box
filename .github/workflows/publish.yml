@@ -204,8 +204,11 @@ jobs:
           fi
           python tools/check_release_artifacts.py "${args[@]}"
           if [[ "$PUBLISH_REQUESTED" == true ]]; then
+            gh api --hostname github.com --paginate --slurp "repos/groopcd/oc-box/releases?per_page=100" \
+              > "$RUNNER_TEMP/oc-box-releases-final.json"
             python tools/check_release.py --publish --tag "$RELEASE_TAG" \
-              --release-json "$RUNNER_TEMP/oc-box-release-final.json" --require-listed > /dev/null
+              --release-json "$RUNNER_TEMP/oc-box-release-final.json" \
+              --require-listed --releases-json "$RUNNER_TEMP/oc-box-releases-final.json" > /dev/null
             echo 'publish_validated=true' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
