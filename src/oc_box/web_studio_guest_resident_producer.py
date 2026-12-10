@@ -776,6 +776,7 @@ class ResidentOwnerProducer:
             )
             self._ready = self._custody.ready(deadline=ready_deadline)
             _require(type(self._ready) is host.Ready)
+            channel = None
             if protected_scope is not None:
                 if __package__:
                     from . import web_studio_guest_terminal_loan as terminal_loan
@@ -792,13 +793,14 @@ class ResidentOwnerProducer:
                     port=host.named_native_port(self._ready.identity.endpoint),
                     deadline=monotonic() + terminal_loan._WINDOW,
                 )
-                self._custody.hold_terminal_socket_client(channel)
             active_deadline = (
                 monotonic() + min(fence._MAX_SECONDS, 8)
                 if protected_scope is not None
                 else deadline
             )
             self._run.review_active(self._ready.identity, deadline=active_deadline)
+            if channel is not None:
+                self._custody.hold_terminal_socket_client(channel)
             _require(self._owner._guest_control_withheld(self._proof))
             self._gateway_connection = MappingProxyType(
                 {"url": self._ready.identity.endpoint}
