@@ -917,7 +917,10 @@ def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
             and row["executable_sha256"] == opts[f"--expect-{name}-sha256"]
         )
         prefix, suffix = {
-            "brave": ("Brave Browser", r"(?: Chromium: [0-9]+(?:\.[0-9]+){1,4})?"),
+            "brave": (
+                "Brave Browser",
+                r"(?: Chromium: [0-9]+(?:\.[0-9]+){1,4})?(?: unknown)?",
+            ),
             "firefox": ("Mozilla Firefox", r"(?:esr)?"),
         }[name]
         require(
