@@ -455,7 +455,22 @@ class _Read:
             str(point[1]),
             "0",  # Screen coordinates.
         )
-        return _reference(body.split(b" "))
+        hit = _reference(body.split(b" "))
+        # Chromium 157's async Blink HitTest can return a button's inner
+        # static text label leaf on recheck; step up one level only when the
+        # direct parent on the same bus peer is a push/toggle button.
+        if (
+            self._document_url_attribute == "URI"
+            and hit[0] == ref[0]
+            and self.role(hit) == "static"
+        ):
+            parent = self.parent(hit)
+            if parent[0] == ref[0] and self.role(parent) in (
+                "push button",
+                "toggle button",
+            ):
+                return parent
+        return hit
 
     def extents(self, ref):
         body = self._query(
