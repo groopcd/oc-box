@@ -450,7 +450,11 @@ def _legacy_row(store, engine, data, ident, deadline, *, approval=False):
         and host["PublishAllPorts"] is False
         and not host.get("PortBindings")
         and net.get("Ports") in (None, {})
-        and (approval or net.get("Networks") in (None, {}))
+        and (
+            approval
+            or net.get("Networks") in (None, {})
+            or (type(net.get("Networks")) is dict and set(net["Networks"]) == {"none"})
+        )
         and not any(host.get(key) for key in ("AutoRemove", "Devices", "VolumesFrom")),
         "decline-legacy-mount-or-network-unverified",
     )
