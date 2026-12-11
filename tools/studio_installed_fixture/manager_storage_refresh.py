@@ -742,12 +742,16 @@ def verify_removal_no_effect(
             seen = {card}
             while todo:
                 node, depth = todo.pop()
-                _require(depth <= 10 and len(seen) <= 128)
+                _require(depth <= 10 and len(seen) <= 256)
                 for child, role in tree.children(node):
                     if child in seen:
                         continue
                     seen.add(child)
-                    if not ax._shown(read, child):
+                    if (
+                        role in ("entry", "text")
+                        or read.markup(child).get("tag") in ("input", "textarea")
+                        or not ax._shown(read, child)
+                    ):
                         continue
                     if role in ("push button", "toggle button", "button"):
                         buttons.append(read.name(child))

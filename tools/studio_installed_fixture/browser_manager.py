@@ -32,9 +32,9 @@ _PANEL_ROLES = operator_coordination._MANAGER_NAVIGATION
 # The donor's closed role/point order is independently compared before dispatch.
 _PANEL_DONORS = {
     "manager_panel_exercise.py": "caa7a97c5cd94621b0407bb8dd802c98a11d51ce4dc8ed94501126dd11bad1c1",
-    "manager_storage_refresh.py": "18e8d51f2f6e1a5ca5978766df106f6f0bd21758d01de11baab845d4ad56bf10",
+    "manager_storage_refresh.py": "6f32357ad8a7942f4b95764edb4ea5f8053cbb4570ef867ed14befac05348b1b",
     "manager_sessions_actions.py": "aab4fc4fa85b92d8ca5fbb209516b98ec69996ed305e1b224ec4b180e9e64e69",
-    "manager_sessions_exercise.py": "e75ece42ebfdbc9411903834929e9403af199a9e1367372a847f91b9bc5a9bec",
+    "manager_sessions_exercise.py": "1806568b961ab31305584427f1c6c4348d531bd9f403a681e10104377ee7fa31",
     "manager_session_metadata.py": "16faeb7f2c473fab99d49bb16397b069556bb7cb48b48da607c499ff2dae10aa",
     "manager_session_tree.py": "4b81e4aee7cb9f5c2b1614c999b7676534d47fcda24a83e9e58880db9328050a",
     "session_tree_target.py": "0754daa8bdf6a0d33267ff09fc55490ca107e60bbdf181d693a5562e9d14628e",

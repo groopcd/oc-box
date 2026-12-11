@@ -289,19 +289,20 @@ def _find_archive_select(tree, section):
     read = tree.read
     matches = []
     for node, role in tree.children(section):
-        if not ax._shown(read, node):
-            continue
         markup = read.markup(node)
         if markup == {"tag": "select"} and read.name(node) == _ARCHIVE_SELECT_LABEL:
-            matches.append(node)
+            if ax._shown(read, node):
+                matches.append(node)
         elif markup == {"tag": "label"} and (
             read.name(node) == "" or read.name(node).startswith(_ARCHIVE_SELECT_LABEL)
         ):
+            if not ax._shown(read, node):
+                continue
             label_named = read.name(node).startswith(_ARCHIVE_SELECT_LABEL)
             for child, _ in tree.children(node):
                 if (
-                    ax._shown(read, child)
-                    and read.markup(child) == {"tag": "select"}
+                    read.markup(child) == {"tag": "select"}
+                    and ax._shown(read, child)
                     and (label_named or read.name(child) == _ARCHIVE_SELECT_LABEL)
                 ):
                     matches.append(child)
@@ -391,7 +392,11 @@ def _collect_shown_button_labels(tree, root):
             if child in seen:
                 continue
             seen.add(child)
-            if not ax._shown(read, child):
+            if (
+                role in ("entry", "text")
+                or read.markup(child).get("tag") in ("input", "textarea")
+                or not ax._shown(read, child)
+            ):
                 continue
             if role in ("push button", "toggle button", "button"):
                 labels.append(read.name(child))
