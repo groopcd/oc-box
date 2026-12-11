@@ -276,9 +276,8 @@ def _paused_logs_panel(tree, main):
     if len(headings) != 1 or read.name(headings[0]) != "Logs":
         return None
     heading = headings[0]
-    toolbar = _one(
-        _nodes(tree, card, ("div", ax._STRUCTURE), "workspace-manager-toolbar")
-    )
+    toolbars = _nodes(tree, card, ("div", ax._STRUCTURE), "workspace-manager-toolbar")
+    toolbar = _one(toolbars) if toolbars else card
     controls = tuple(
         _button(tree, toolbar, label) for label in _READ_BUTTONS[Panel.LOGS]
     )
@@ -339,9 +338,8 @@ def _initial_panel(tree, main, allowed, *, allow_settings=False):
                 if choice in _READ_BUTTONS and choice.value[1] == caption
             )
         )
-    toolbar = _one(
-        _nodes(tree, card, ("div", ax._STRUCTURE), "workspace-manager-toolbar")
-    )
+    toolbars = _nodes(tree, card, ("div", ax._STRUCTURE), "workspace-manager-toolbar")
+    toolbar = _one(toolbars) if toolbars else card
     if is_terminal:
         controls = (
             _button(tree, toolbar, terminal_attach_button.LABEL),

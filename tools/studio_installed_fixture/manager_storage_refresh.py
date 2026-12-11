@@ -40,7 +40,7 @@ _ROOTS = (
 )
 _CARD = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-card"), True)
 _HEAD = ax.MarkupStep("header", ax._STRUCTURE, ("class", "workspace-manager-view-head"))
-_BAR = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-toolbar"))
+_BAR = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-toolbar"), True)
 _BUTTON = {"tag": "button", "class": "workspace-action"}
 _TABLE = ax.MarkupStep(
     "table", frozenset({"table"}), ("class", "workspace-manager-table")

@@ -31,8 +31,8 @@ _PANEL_ROLES = operator_coordination._MANAGER_NAVIGATION
 # Exact SHA-256 digests of the reviewed panel/storage/sessions/Xorg fixture donors.
 # The donor's closed role/point order is independently compared before dispatch.
 _PANEL_DONORS = {
-    "manager_panel_exercise.py": "caa7a97c5cd94621b0407bb8dd802c98a11d51ce4dc8ed94501126dd11bad1c1",
-    "manager_storage_refresh.py": "6f32357ad8a7942f4b95764edb4ea5f8053cbb4570ef867ed14befac05348b1b",
+    "manager_panel_exercise.py": "820ef9d63ce129ccd411fc370bc6c95cad3f4bebdf2e7438e7c6aa65a3c1072e",
+    "manager_storage_refresh.py": "a8b06827b521a25309ce3ec59f2aaff39b4151538410719e5870e7f74a516130",
     "manager_sessions_actions.py": "c1916e370515bab63691ad2580286218019232783fc091a16360a003031f4ade",
     "manager_sessions_exercise.py": "460dd89a9b6e45491dfd10d85964fc55e515afcf4032331ba1d160dfa7c1bfb6",
     "manager_session_metadata.py": "16faeb7f2c473fab99d49bb16397b069556bb7cb48b48da607c499ff2dae10aa",

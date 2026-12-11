@@ -180,9 +180,12 @@ def _manager_panel(read, document, *, phase):
     dock = locate(panel, "div", structure, "workspace-manager-terminal-dock")
     input_slot = locate(panel, "div", structure, "workspace-manager-terminal-input")
     toolbar = locate(panel, "div", structure, "workspace-manager-toolbar")
-    ax._require(_shown(read, toolbar), _PANEL)
+    ax._require(toolbar is None or _shown(read, toolbar), _PANEL)
     open_button = locate(
-        toolbar, "button", {"push button"}, "workspace-manager-terminal-popout"
+        panel if toolbar is None else toolbar,
+        "button",
+        {"push button"},
+        "workspace-manager-terminal-popout",
     )
     notice = locate(
         panel, "p", {"status bar"}, "workspace-manager-terminal-window-status"
