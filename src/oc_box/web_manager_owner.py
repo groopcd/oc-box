@@ -17,7 +17,7 @@ else:
     from web_studio_guest_resident_producer import HeldResidentOwner
 
 
-_OBSERVE_SECONDS = 3.0
+_OBSERVE_SECONDS = 15.0
 
 
 def _foreground(owner):

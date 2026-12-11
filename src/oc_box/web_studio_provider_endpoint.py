@@ -37,7 +37,7 @@ else:
     )
 
 
-_WINDOW = 3.0
+_WINDOW = 15.0
 _PROVIDER = "studio-reviewed-openai"
 _MODEL = "gpt-4.1-mini"
 _ADAPTER = "@opencode/ai/providers/openai-compatible"

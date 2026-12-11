@@ -78,6 +78,7 @@ _READ_RESULT_LIMITS = {
     ReadKind.MEASURE: 2048,
 }
 _REQUEST_SECONDS = 5.0
+_STOCK_REQUEST_SECONDS = 20.0
 _STOCK_ASSET_SECONDS = 15.0
 _TREE_REVIEW_SECONDS = 30.0
 _HEAD_END = b"\r\n\r\n"
@@ -945,7 +946,11 @@ def _exchange(
     stock_session=False,
     terminal_broker=None,
 ):
-    deadline = monotonic() + _REQUEST_SECONDS
+    deadline = monotonic() + (
+        _STOCK_REQUEST_SECONDS
+        if stock_session and site.role is ports.Role.NATIVE
+        else _REQUEST_SECONDS
+    )
 
     def live():
         return monotonic() < deadline and coordinator._worker_current(site, use)

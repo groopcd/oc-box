@@ -15,7 +15,7 @@ else:
 
 _ACCEPT_SLICE = 0.1
 _OBSERVE_INTERVAL = 1.0
-_OBSERVE_SECONDS = 3.0
+_OBSERVE_SECONDS = 15.0
 _Review = workers.DrainReview
 
 

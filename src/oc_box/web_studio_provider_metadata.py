@@ -29,7 +29,7 @@ else:
     from web_studio_guest_resident_producer import HeldResidentOwner
 
 
-_WINDOW = 3.0
+_WINDOW = 15.0
 _PROVIDER_FIELDS = frozenset({"id", "name", "package", "activation"})
 _MODEL_FIELDS = frozenset(
     {
