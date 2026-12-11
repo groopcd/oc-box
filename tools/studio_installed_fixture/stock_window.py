@@ -1566,50 +1566,87 @@ def _original_send_path(read, outer, url, point):
         _ORIGINAL_SEND_UNVERIFIED,
     )
     form_index = scopes[-1][1]
-    _require(form_index + 3 < len(path), _ORIGINAL_SEND_UNVERIFIED)
-    form, toolbar, actions = path[form_index : form_index + 3]
-    toolbar_children = tree.children(toolbar)
-    _require(
-        tree.locate(form, _ORIGINAL_TOOLBAR) == toolbar
-        and toolbar_children
-        and toolbar_children[-1][0] == actions
-        and read.markup(actions) == {"tag": "div", "class": _ORIGINAL_ACTIONS},
-        _ORIGINAL_SEND_UNVERIFIED,
-    )
-    controls = tree.children(actions)
-    _require(len(controls) in (1, 2), "stock-original-send-normal-mode-unverified")
-    if len(controls) == 2:
-        # Busy normal mode: td inserts the alternate-delivery button before Send.
-        # Shell mode's Exit-shell sibling has a different class and is rejected.
-        normal = _original_button(tree, *controls[0], _ORIGINAL_ALTERNATE)
-        send = _original_button(tree, *controls[1], _ORIGINAL_SEND)
+    form = path[form_index]
+    if form_index + 3 < len(path):
+        toolbar, actions = path[form_index + 1 : form_index + 3]
+        toolbar_children = tree.children(toolbar)
+        _require(
+            tree.locate(form, _ORIGINAL_TOOLBAR) == toolbar
+            and toolbar_children
+            and toolbar_children[-1][0] == actions
+            and read.markup(actions) == {"tag": "div", "class": _ORIGINAL_ACTIONS},
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        controls = tree.children(actions)
+        _require(len(controls) in (1, 2), "stock-original-send-normal-mode-unverified")
+        if len(controls) == 2:
+            # Busy normal mode: td inserts the alternate-delivery button before Send.
+            # Shell mode's Exit-shell sibling has a different class and is rejected.
+            normal = _original_button(tree, *controls[0], _ORIGINAL_ALTERNATE)
+            send = _original_button(tree, *controls[1], _ORIGINAL_SEND)
+        else:
+            # Idle normal mode: td renders nothing, leaving only Send in actions.
+            # Positively prove normal mode via the left toolbar's "Add images and
+            # files" button, which dropzone marks aria-hidden/inert in shell mode.
+            send = _original_button(tree, *controls[0], _ORIGINAL_SEND)
+            normal = None
+            if len(toolbar_children) >= 2:
+                todo = [toolbar_children[0][0]]
+                seen = {toolbar_children[0][0]}
+                while todo and len(seen) < 24:
+                    cur = todo.pop()
+                    if (
+                        read.role(cur) == "push button"
+                        and read.name(cur) == "Add images and files"
+                        and _has(
+                            read.state(cur), _SHOWING, _VISIBLE, _ENABLED, _SENSITIVE
+                        )
+                    ):
+                        normal = (cur,)
+                        break
+                    for child, _ in tree.children(cur):
+                        if child not in seen:
+                            seen.add(child)
+                            todo.append(child)
+            _require(normal is not None, "stock-original-send-normal-mode-unverified")
+        _require(
+            send == path[form_index + 3 :] and read.name(target) == "Send",
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
     else:
-        # Idle normal mode: td renders nothing, leaving only Send in actions.
-        # Positively prove normal mode via the left toolbar's "Add images and
-        # files" button, which dropzone marks aria-hidden/inert in shell mode.
-        send = _original_button(tree, *controls[0], _ORIGINAL_SEND)
+        # Blink prunes layout-only toolbar/actions wrapper <div>s inside the
+        # composer <form>, exposing Send directly under <form>.
+        _require(form_index + 1 == len(path) - 1, _ORIGINAL_SEND_UNVERIFIED)
+        form_children = tree.children(form)
+        _require(
+            form_children and form_children[-1][0] == target,
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
+        send = _original_button(tree, target, read.role(target), _ORIGINAL_SEND)
         normal = None
-        if len(toolbar_children) >= 2:
-            todo = [toolbar_children[0][0]]
-            seen = {toolbar_children[0][0]}
-            while todo and len(seen) < 24:
-                cur = todo.pop()
-                if (
-                    read.role(cur) == "push button"
-                    and read.name(cur) == "Add images and files"
-                    and _has(read.state(cur), _SHOWING, _VISIBLE, _ENABLED, _SENSITIVE)
+        todo = [child for child, _ in form_children[:-1]]
+        seen = set(todo)
+        while todo and len(seen) < 48:
+            cur = todo.pop()
+            if read.role(cur) == "push button":
+                nm = read.name(cur)
+                _require(
+                    nm != "Exit shell",
+                    "stock-original-send-normal-mode-unverified",
+                )
+                if nm == "Add images and files" and _has(
+                    read.state(cur), _SHOWING, _VISIBLE, _ENABLED, _SENSITIVE
                 ):
                     normal = (cur,)
-                    break
-                for child, _ in tree.children(cur):
-                    if child not in seen:
-                        seen.add(child)
-                        todo.append(child)
+            for child, _ in tree.children(cur):
+                if child not in seen:
+                    seen.add(child)
+                    todo.append(child)
         _require(normal is not None, "stock-original-send-normal-mode-unverified")
-    _require(
-        send == path[form_index + 3 :] and read.name(target) == "Send",
-        _ORIGINAL_SEND_UNVERIFIED,
-    )
+        _require(
+            send == (target,) and read.name(target) == "Send",
+            _ORIGINAL_SEND_UNVERIFIED,
+        )
     _require(
         _studio_view_path(_TurnTree(read, outer), outer, url) == view,
         "stock-original-send-binding-changed",
