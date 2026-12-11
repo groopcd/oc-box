@@ -43,6 +43,7 @@ _RETIRED_NOTICE = (
 _MAX_SECONDS = 240
 _SHOWN = (ax._SHOWING, ax._VISIBLE)
 _ENABLED = (*_SHOWN, ax._ENABLED, ax._SENSITIVE)
+_VIEWPORT_ROLES = frozenset({"landmark", "region", "panel", "scroll pane"})
 _SCOPE = "stock-terminal-window-scope-unverified"
 _PANEL = "stock-terminal-panel-unverified"
 _POPUP = "stock-terminal-popup-unverified"
@@ -208,7 +209,7 @@ def _manager_panel(read, document, *, phase):
     if phase == "popup":
         direct_input = locate(panel, "textarea", {"entry", "text"})
         direct_viewport = locate(
-            panel, "div", {"landmark", "region"}, "workspace-manager-terminal-viewport"
+            panel, "div", _VIEWPORT_ROLES, "workspace-manager-terminal-viewport"
         )
         ax._require(
             not any(
@@ -241,23 +242,32 @@ def _manager_panel(read, document, *, phase):
     input_ = locate(
         panel if input_slot is None else input_slot, "textarea", {"entry", "text"}
     )
-    # The anonymous screen slot and the adopted mount are direct DOM divs
-    # that Chromium may flatten. Require the known chain; don't look through
-    # unrelated layout subtrees.
+    # The anonymous screen slot and the adopted mount are direct unclassed DOM
+    # divs that Chromium may flatten. Require the exact known chain without
+    # consuming the classed viewport itself; don't walk unrelated subtrees.
     dock_parent = panel if dock is None else dock
+    viewport_step = ax.MarkupStep(
+        "div",
+        _VIEWPORT_ROLES,
+        ("class", "workspace-manager-terminal-viewport"),
+    )
+    viewport = None
+    current = dock_parent
     try:
-        viewport = tree.path(
-            dock_parent,
-            (
-                ax.MarkupStep("div", structure, may_flatten=True),
-                ax.MarkupStep("div", structure, may_flatten=True),
-                ax.MarkupStep(
-                    "div",
-                    {"landmark", "region"},
-                    ("class", "workspace-manager-terminal-viewport"),
-                ),
-            ),
-        )[-1]
+        for _ in range(3):
+            found = tree.locate(current, viewport_step)
+            if found is not None:
+                ax._require(_shown(read, found), _PANEL)
+                viewport = found
+                break
+            wrappers = [
+                node
+                for node, role in tree.children(current)
+                if role in structure and read.markup(node) == {"tag": "div"}
+            ]
+            ax._require(len(wrappers) == 1 and _shown(read, wrappers[0]), _PANEL)
+            current = wrappers[0]
+        ax._require(viewport is not None, _PANEL)
     except ax.WindowUnverified:
         raise ax.WindowUnverified(_PANEL) from None
     ax._require(
@@ -311,7 +321,7 @@ def _popup_controls(read, document):
                 label, state = _RETURN, _ENABLED
             elif role in ("entry", "text") and markup == {"tag": "textarea"}:
                 label, state = _INPUT, (*_ENABLED, ax._EDITABLE)
-            elif role in ("landmark", "region") and markup == {
+            elif role in _VIEWPORT_ROLES and markup == {
                 "tag": "div",
                 "class": "workspace-manager-terminal-viewport",
             }:
