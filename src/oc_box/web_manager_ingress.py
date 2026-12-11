@@ -1092,6 +1092,11 @@ def _exchange(
         Operation.STOCK_READ,
         Operation.STOCK_SESSION,
         Operation.STOCK_COMPOSER,
+        Operation.STOCK_EVENTS,
+        Operation.STOCK_SEND,
+        Operation.STOCK_CHOICE,
+        Operation.ORIGINAL_MOUNT,
+        Operation.STOCK_MOUNT,
     ):
         deadline = max(deadline, monotonic() + _STOCK_ASSET_SECONDS)
     if manager_page is None and (

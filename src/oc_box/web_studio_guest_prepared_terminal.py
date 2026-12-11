@@ -178,16 +178,41 @@ class _LivePreparedFiles:
         with ExitStack() as pins:
             fd = prepared._absolute(pins, self.store, deadline)
             _require(supervisor._same_fd(held.store, fd))
-            stamps = []
-            for name, original in zip(prepared._SQLITE, self._sqlite, strict=True):
-                now = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                _require(
-                    os.path.samestat(original, now) and original.st_mode == now.st_mode
-                )
-                stamps.append(prepared._file_stamp(now))
-            supervisor._native_files(
-                held, self._child, self._identity.pid, self._native, stamps, deadline
-            )
+            for attempt in range(4):
+                stamps = []
+                for name, original in zip(prepared._SQLITE, self._sqlite, strict=True):
+                    now = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    _require(
+                        os.path.samestat(original, now)
+                        and original.st_mode == now.st_mode
+                    )
+                    stamps.append(prepared._file_stamp(now))
+                try:
+                    supervisor._native_files(
+                        held,
+                        self._child,
+                        self._identity.pid,
+                        self._native,
+                        stamps,
+                        deadline,
+                    )
+                    break
+                except prepared.PreparedProfileError:
+                    if attempt == 3:
+                        raise
+                    changed = False
+                    for name, original, before in zip(
+                        prepared._SQLITE, self._sqlite, stamps, strict=True
+                    ):
+                        after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        _require(
+                            os.path.samestat(original, after)
+                            and original.st_mode == after.st_mode
+                        )
+                        if prepared._file_stamp(after) != before:
+                            changed = True
+                    if not changed:
+                        raise
         _require(not self._output.poll(0))
         return self
 

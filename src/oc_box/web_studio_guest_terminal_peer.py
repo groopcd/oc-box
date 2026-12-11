@@ -172,7 +172,15 @@ class _OriginalTerminalPeer:
         )
 
     def _selected(self, deadline, client_port=None):
-        return duplex._tcp_socket_path(self._proc, self._port, client_port, deadline)
+        # Linux /proc/<pid>/net/tcp seq_file pagination can skip an entry when
+        # concurrent sockets leave ehash across 4 KiB pages; retry boundedly.
+        for _ in range(4):
+            selected = duplex._tcp_socket_path(
+                self._proc, self._port, client_port, deadline
+            )
+            if selected is not None:
+                return selected
+        return None
 
     def _check_socket(self, stamp, deadline, client_port=None):
         selected = self._selected(deadline, client_port)

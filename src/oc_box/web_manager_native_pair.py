@@ -2502,6 +2502,7 @@ class OriginalPairTransport:
                 current,
                 workers=workers,
                 use=use,
+                inspect=False,
             ),
             scope,
         )
