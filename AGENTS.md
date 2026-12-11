@@ -712,6 +712,23 @@ Update `docs/cli.md` when command-line behavior changes, then regenerate with
 `python3 tools/build_docs.py` (requires GNU makeinfo). Prebuilt manuals ship in
 the repository; installing oc-box must not require documentation build tools.
 
+## WordPress publication defaults
+
+Every WordPress release/editorial article must follow these layout defaults:
+
+- **Mandatory featured title image:** upload and attach a dedicated cover image
+  via `featured_media` (e.g. a `1500×650` editorial cover matching the series
+  style). Do not omit `featured_media` and do not duplicate the cover inside the
+  article body when the theme renders it in the post header.
+- **Inline body images (not floating):** keep every body image inline in the
+  centered article flow, never floating in a sticky side rail. On the default
+  `single` template, `scroll-story.js` pulls any direct-child `.wp-block-image`
+  block followed by text into a floating sticky panel. Wrap every body
+  `<!-- wp:image -->` block inside a Gutenberg constrained group
+  (`<!-- wp:group {"layout":{"type":"constrained"}} --><div class="wp-block-group">...</div><!-- /wp:group -->`)
+  with `"linkDestination":"media"` so the image stays inline, clickable for full
+  resolution, and the featured title image remains uncropped.
+
 ## Disposable VM cleanup
 
 Use a private per-run directory and a fresh writable disk for any disposable
