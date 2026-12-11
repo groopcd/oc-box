@@ -46,15 +46,26 @@ def require(ok):
     ax._require(ok, _CATEGORY)
 
 
-def cell(tree, ref):
+def _visible_or_shown(read, node, *, allow_offscreen=False):
+    if not allow_offscreen:
+        return ax._shown(read, node)
+    state = read.state(node)
+    ax._require(not ax._has(state, ax._EDITABLE), "stock-transcript-editable-node")
+    return ax._has(state, ax._VISIBLE)
+
+
+def cell(tree, ref, *, allow_offscreen=False):
     read = tree.read
-    require(ax._shown(read, ref))
+    require(_visible_or_shown(read, ref, allow_offscreen=allow_offscreen))
     leaves = tree.children(ref)
     if not leaves:
         return read.name(ref)
     require(len(leaves) == 1 and leaves[0][1] in ("static", "text"))
     ((leaf, _),) = leaves
-    require(ax._shown(read, leaf) and not tree.children(leaf))
+    require(
+        _visible_or_shown(read, leaf, allow_offscreen=allow_offscreen)
+        and not tree.children(leaf)
+    )
     return read.name(leaf)
 
 
@@ -210,11 +221,11 @@ def catalog(
     for node, role in tree.children(section):
         if (
             role in ("paragraph", "status bar")
-            and ax._shown(read, node)
             and read.markup(node) == {"tag": "p"}
+            and _visible_or_shown(read, node, allow_offscreen=True)
         ):
             if tree.children(node):
-                summaries.append(cell(tree, node))
+                summaries.append(cell(tree, node, allow_offscreen=True))
     extra = [text for text in summaries if text not in copies]
     require(sum(text in copies for text in summaries) == 3 and copies <= set(summaries))
     result = (
