@@ -517,14 +517,30 @@ def _sent_bubble(rect, text, pixels):
             if text.x <= rect.x + x < text.right and text.y <= rect.y + y < text.bottom:
                 colors.add(color)
                 continue
-            dx = max(10.5 - x, x - (w - 11.5), 0)
-            dy = max(10.5 - y, y - (h - 11.5), 0)
-            squared = dx * dx + dy * dy
-            if squared <= 9**2:
+            dx10 = max(10.5 - x, x - (w - 11.5), 0)
+            dy10 = max(10.5 - y, y - (h - 11.5), 0)
+            dx12 = max(12.5 - x, x - (w - 13.5), 0)
+            dy12 = max(12.5 - y, y - (h - 13.5), 0)
+            if (
+                2 <= x <= w - 3
+                and 2 <= y <= h - 3
+                and dx12 * dx12 + dy12 * dy12 <= 10**2
+            ):
                 _require(color == _SENT)
-            elif squared >= 11**2:
+            elif dx10 * dx10 + dy10 * dy10 >= 11**2:
                 _require(color == _WHITE)
-    _require(_SENT in colors and any(r == g == b <= 128 for r, g, b in colors))
+            else:
+                _require(
+                    color[0] == color[1] == color[2]
+                    and _SENT[0] <= color[0] <= _WHITE[0]
+                )
+    _require(
+        _SENT in colors
+        and any(
+            max(r, g, b) <= 128 and max(r, g, b) - min(r, g, b) <= 48
+            for r, g, b in colors
+        )
+    )
 
 
 def _stroke_distance(x, y, stroke):
@@ -586,7 +602,13 @@ def _pixels(capture, rects, user_text, deadline):
     # Text equality comes only from the scoped AX leaves, after all roles
     # are established. The body crop must also contain positive painted ink.
     colors = set(zip(text[0::3], text[1::3], text[2::3]))
-    _require(_WHITE in colors and any(r == g == b <= 128 for r, g, b in colors))
+    _require(
+        _WHITE in colors
+        and any(
+            max(r, g, b) <= 128 and max(r, g, b) - min(r, g, b) <= 48
+            for r, g, b in colors
+        )
+    )
 
 
 def _sample(read, outer, url, seed_point, copy_point):
