@@ -49,7 +49,12 @@ _BROWSERS = {
         "URI",
         (
             ("Brave", "Brave Browser", "brave", "brave-browser"),
-            ("Studio manager - Brave", "Studio manager - Brave Browser"),
+            (
+                "Studio manager - Brave",
+                "Studio manager - Brave Browser",
+                "Studio manager - Audio playing - Brave",
+                "Studio manager - Audio playing - Brave Browser",
+            ),
         ),
     ),
     "firefox": (
@@ -967,7 +972,9 @@ class SendControl:
     button: _Ref
 
 
-_MEMORY_SUFFIX = re.compile(r" - Memory usage - [0-9]+(?:\.[0-9]+)? [KMG]?B")
+_MEMORY_SUFFIX = re.compile(
+    r"(?: - Audio playing)?(?: - Memory usage - [0-9]+(?:\.[0-9]+)? [KMG]?B)?"
+)
 
 
 def _tab_matches(name, title):
