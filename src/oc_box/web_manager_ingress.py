@@ -340,6 +340,33 @@ class PhaseSnapshot:
     stock_version: str = compat.PINNED_241_VERSION
 
 
+def _same_stock_phase(before, now, operation):
+    if now is before:
+        return True
+    # An in-flight read-only stock asset/read request remains valid when
+    # GET /api/event latches session_ready False -> True on the exact same
+    # listening pair and phase without altering any other permission.
+    return (
+        operation in (Operation.STOCK_ASSET, Operation.STOCK_READ)
+        and type(before) is PhaseSnapshot
+        and type(now) is PhaseSnapshot
+        and before.session_ready is False
+        and now.session_ready is True
+        and now.listening is before.listening
+        and now.phase is before.phase
+        and now.native_return is before.native_return
+        and now.before_mount is before.before_mount
+        and now.stock_mount is before.stock_mount
+        and now.stock_assets is before.stock_assets
+        and now.stock_events is before.stock_events
+        and now.selected_session is before.selected_session
+        and now.stock_send is before.stock_send
+        and now.stock_composer is before.stock_composer
+        and now.chat is before.chat
+        and now.stock_version == before.stock_version
+    )
+
+
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _RequestExchange:
     snapshot: PhaseSnapshot
@@ -1172,38 +1199,19 @@ def _exchange(
         except native.NativePairError:
             raise IngressError() from None
 
-    def _same_phase(now):
-        if now is snapshot:
-            return True
-        # An in-flight read-only stock asset/read request remains valid when
-        # GET /api/event latches session_ready False -> True on the exact same
-        # listening pair and phase without altering any other permission.
-        return (
-            operation in (Operation.STOCK_ASSET, Operation.STOCK_READ)
-            and type(now) is PhaseSnapshot
-            and snapshot.session_ready is False
-            and now.session_ready is True
-            and now.listening is snapshot.listening
-            and now.phase is snapshot.phase
-            and now.native_return is snapshot.native_return
-            and now.before_mount is snapshot.before_mount
-            and now.stock_mount is snapshot.stock_mount
-            and now.stock_assets is snapshot.stock_assets
-            and now.stock_events is snapshot.stock_events
-            and now.selected_session is snapshot.selected_session
-            and now.stock_send is snapshot.stock_send
-            and now.stock_composer is snapshot.stock_composer
-            and now.chat is snapshot.chat
-            and now.stock_version == snapshot.stock_version
-        )
-
     def current():
-        if not live() or not _same_phase(phase()) or not live():
+        if (
+            not live()
+            or not _same_stock_phase(snapshot, phase(), operation)
+            or not live()
+        ):
             return False
         if not coordinator._scope_current(deadline=deadline):
             coordinator.fence()
             return False
-        return _same_phase(phase()) and no_surplus() and live()
+        return (
+            _same_stock_phase(snapshot, phase(), operation) and no_surplus() and live()
+        )
 
     if operation is Operation.TERMINAL_CHALLENGE:
         broker = terminal_broker()

@@ -551,7 +551,7 @@ class _Possession:
             if (
                 not self._live()
                 or not self._announced
-                or exchange.snapshot is not self._snapshot
+                or not ingress._same_stock_phase(exchange.snapshot, self._snapshot, op)
                 or not exchange.local(request)
             ):
                 return None
