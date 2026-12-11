@@ -840,18 +840,39 @@ class _Read:
         return _reference(body.split(b" "))
 
     def at_point(self, ref, point):
-        body = self._query(
-            "call",
-            ref,
-            "org.a11y.atspi.Component",
-            "GetAccessibleAtPoint",
-            b"(so)",
-            "iiu",
-            str(point[0]),
-            str(point[1]),
-            "0",  # Screen coordinates.
-        )
-        hit = _reference(body.split(b" "))
+        def query():
+            return self._query(
+                "call",
+                ref,
+                "org.a11y.atspi.Component",
+                "GetAccessibleAtPoint",
+                b"(so)",
+                "iiu",
+                str(point[0]),
+                str(point[1]),
+                "0",  # Screen coordinates.
+            )
+
+        body = query()
+        try:
+            hit = _reference(body.split(b" "))
+        except WindowUnverified:
+            if self._document_url_attribute != "DocURL":
+                raise
+            # Firefox's CacheTheWorld activates CacheDomain::Bounds
+            # asynchronously on the first hit-test; re-read once warmed.
+            hit = None
+            for _ in range(5):
+                if monotonic() >= self.deadline:
+                    break
+                sleep(0.05)
+                try:
+                    hit = _reference(query().split(b" "))
+                    break
+                except WindowUnverified:
+                    continue
+            if hit is None:
+                raise
         # Chromium 157's async Blink HitTest can return a button's inner
         # static text label leaf on recheck; step up one level only when the
         # direct parent on the same bus peer is a push/toggle button.
@@ -871,21 +892,34 @@ class _Read:
         return hit
 
     def extents(self, ref):
-        body = self._query(
-            "call",
-            ref,
-            "org.a11y.atspi.Component",
-            "GetExtents",
-            b"(iiii)",
-            "u",
-            "0",
-        )
-        values = body.split(b" ")
-        _require(
-            len(values) == 4 and all(re.fullmatch(rb"-?[0-9]{1,6}", v) for v in values),
-            "stock-accessibility-geometry-unverified",
-        )
-        return tuple(map(int, values))
+        def query():
+            body = self._query(
+                "call",
+                ref,
+                "org.a11y.atspi.Component",
+                "GetExtents",
+                b"(iiii)",
+                "u",
+                "0",
+            )
+            values = body.split(b" ")
+            _require(
+                len(values) == 4
+                and all(re.fullmatch(rb"-?[0-9]{1,6}", v) for v in values),
+                "stock-accessibility-geometry-unverified",
+            )
+            return tuple(map(int, values))
+
+        rect = query()
+        if rect == (0, 0, 0, 0) and self._document_url_attribute == "DocURL":
+            for _ in range(5):
+                if monotonic() >= self.deadline:
+                    break
+                sleep(0.05)
+                rect = query()
+                if rect != (0, 0, 0, 0):
+                    break
+        return rect
 
     def peer(self, method, name):
         return _number(
@@ -1473,6 +1507,14 @@ class _TurnTree:
             node = path[-1]
             _require(_shown(self.read, node), "stock-transcript-body-unverified")
             observed = self.read.text(node)
+            if not observed:
+                for _ in range(3):
+                    if monotonic() >= self.read.deadline:
+                        break
+                    sleep(0.05)
+                    observed = self.read.text(node)
+                    if observed:
+                        break
             _require(bool(observed), "stock-transcript-body-unverified")
             return path, _digest(observed) if observed == expected else None
         _require(len(children) == 1, "stock-transcript-body-unverified")
