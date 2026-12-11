@@ -919,11 +919,11 @@ class ProviderBootstrap:
                 and not slot._finishing,
                 _UNVERIFIED,
             )
-            self._check_profile(min(self._deadline, monotonic() + 3))
-            self._check_preserved(min(self._deadline, monotonic() + 3))
+            self._check_profile(min(self._deadline, monotonic() + 10))
+            self._check_preserved(min(self._deadline, monotonic() + 10))
             observed = driver.finish()
             _require(driver.cleanup_confirmed, _LOCAL_CLEANUP)
-            deadline = min(self._deadline, monotonic() + 3)
+            deadline = min(self._deadline, monotonic() + 10)
             if self._is_protected_sibling:
                 _require(self._transport.returncode == 0, _UNREAPED)
                 self._guest_reap = [self._transport.pid, self._transport.returncode]

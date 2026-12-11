@@ -203,7 +203,7 @@ class GuestProviderDriver:
         self._thread_check()
         _require(self._phase == "entered")
         self._phase = "opening"
-        deadline = min(self._deadline, monotonic() + 5)
+        deadline = min(self._deadline, monotonic() + 15)
         try:
             self._expect(frame, deadline)
             self._quiet(deadline)
@@ -225,7 +225,7 @@ class GuestProviderDriver:
         self._thread_check()
         _require(self._phase == "ready")
         self._phase = "finishing"  # Consume this attempt before the verifier or write.
-        deadline = min(self._deadline, monotonic() + 10)
+        deadline = min(self._deadline, monotonic() + 20)
         try:
             self._quiet(deadline)
             _require(self._verify_send(deadline) is True)

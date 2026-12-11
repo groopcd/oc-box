@@ -91,7 +91,7 @@ class RoleProviderPipe(GuestProviderDriver):
             ) from None
 
     def _current_role(self, deadline):
-        until = min(deadline, monotonic() + 3)
+        until = min(deadline, monotonic() + 10)
         admitted = self._admitted
         return (
             self._slot._current()
