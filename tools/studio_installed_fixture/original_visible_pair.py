@@ -220,16 +220,18 @@ def _seed_path(tree, document, point, timeline):
 def _row_part(tree, row, *, assistant):
     suffix = " pt-4" if assistant else ""
     _div(tree, row)
-    return _div_chain(
-        tree,
-        row,
-        (),
-        (_ROW + suffix, _ROW + _CENTERED + suffix),
-        (_TURN,),
-        (_BODY,),
-        (),
-        (),
-    )
+    # Gecko exposes mC's empty unstyled inner <div>; Blink prunes that
+    # attribute-free wrapper from the AX tree.
+    (child,) = _children(tree, row, 1)
+    if tree.read.markup(child).get("class", "") == "":
+        wrapper = _div(tree, child)
+        (row_node,) = _children(tree, wrapper, 1)
+    else:
+        wrapper = row
+        row_node = child
+    row_box = _div(tree, row_node, _ROW + suffix, _ROW + _CENTERED + suffix)
+    tail = _div_chain(tree, row_box, (_TURN,), (_BODY,), (), ())
+    return (row, wrapper, *tail)
 
 
 def _user(tree, row):
