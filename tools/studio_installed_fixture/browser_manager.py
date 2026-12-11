@@ -717,10 +717,16 @@ class PrimaryManager:
                 and expected_url is not None
                 and separate_drafts._url == expected_url
             )
-            try:
-                _require(separate_drafts.complete() is True)
-            except stock_window.WindowUnverified:
-                raise ValueError(_CATEGORY) from None
+            if not getattr(separate_drafts, "_completed", False):
+                try:
+                    _require(separate_drafts.complete() is True)
+                except stock_window.WindowUnverified:
+                    raise ValueError(_CATEGORY) from None
+            else:
+                _require(
+                    not separate_drafts._lost
+                    and separate_drafts._index == len(draft_witness._ORDER)
+                )
             pending.append("same-root-separate-drafts")
         self._mark(*pending)
 

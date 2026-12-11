@@ -166,6 +166,7 @@ def _drive_tab(
     original_turn("primary_original_open_code", "original", original)
     click("return-chat")
     chat_turn("primary_original_open_code")
+    v3_enrollment = None
     if manager is not None:
         manager.observe_primary_tab(
             clicks,
@@ -177,7 +178,7 @@ def _drive_tab(
         if is_v3:
             from . import browser_manager as bm
 
-            manager.record_enrollment_and_sends(
+            v3_enrollment = (
                 bm.DocumentEnrollmentEvidence(
                     owner_tab_sha256=chat.owner_tab_sha256,
                     manager_url=tab._url,
@@ -189,7 +190,7 @@ def _drive_tab(
                     approved_on_host=True,
                     early_access_refused=True,
                 ),
-                separate_drafts=drafts,
+                drafts,
             )
             manager.record_status_and_settings(
                 status=status_evidence,
@@ -219,6 +220,7 @@ def _drive_tab(
                     window=window,
                     deadline=deadline,
                 )
+    return v3_enrollment
 
 
 def _observe_v3_status_and_settings(case, owner, tab, operator, *, deadline):
@@ -690,7 +692,7 @@ def run_primary(
             owner_role="primary",
             deadline=_until(deadline),
         ) as tab:
-            _drive_tab(
+            v3_enrollment = _drive_tab(
                 case,
                 owner,
                 browser,
@@ -719,6 +721,10 @@ def run_primary(
             held.exit_code == owner.process.returncode == 0 and not held.custody_lost
         )
         _verify_stopped(original, deadline)
+        if v3_enrollment is not None and manager is not None:
+            manager.record_enrollment_and_sends(
+                v3_enrollment[0], separate_drafts=v3_enrollment[1]
+            )
         sends = case.primary_send_attempts()
         return PrimaryObservation(original.store, held.exit_code, sends)
     except BrowserCustodyUnverified:

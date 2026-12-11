@@ -115,6 +115,7 @@ class DraftContinuity:
         self._tab, self._binding = tab, tab._manager
         self._seed, self._drafts = seed_title, {"chat": chat, "original": original}
         self._deadline, self._index, self._lost = deadline, 0, False
+        self._completed = False
         self._paths = {}
 
     def _same_view_path(self, prior, current):
@@ -177,6 +178,7 @@ class DraftContinuity:
         """Report only the positive result of all four same-document observations."""
         _require(not self._lost and self._index == len(_ORDER))
         self._binding.recheck(deadline=self._deadline)
+        self._completed = True
         return True
 
     def require_chat_prompt(self, expected):
