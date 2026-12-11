@@ -99,7 +99,9 @@ def panel(tree, document, original):
     return (view, mount, card, heading, buttons[0], notice), state
 
 
-def catalog(tree, card, chat, *, seed_title, inspect=False):
+def catalog(
+    tree, card, chat, *, seed_title, inspect=False, allow_pending_disable=False
+):
     read = tree.read
     wrappers = [
         node
@@ -238,9 +240,14 @@ def catalog(tree, card, chat, *, seed_title, inspect=False):
         )
     )
     state = read.state(inspection[-1])
+    enabled_pair = tuple(ax._has(state, bit) for bit in (ax._ENABLED, ax._SENSITIVE))
     require(
-        tuple(ax._has(state, bit) for bit in (ax._ENABLED, ax._SENSITIVE))
-        == (not extra,) * 2
+        enabled_pair == ((False, False) if extra else (True, True))
+        or (
+            allow_pending_disable
+            and extra in ([], [TREE_PENDING])
+            and enabled_pair in ((False, False), (True, True))
+        )
     )
     return result, inspection, extra[0] if extra else None
 
@@ -296,6 +303,7 @@ def hit_inspect(binding, target, deadline, *, original_url, enabled, previous=No
             _FIXTURE_ROOT,
             seed_title=_FIXTURE_TITLE,
             inspect=True,
+            allow_pending_disable=not enabled,
         )
         result = path, base, inspection
         require(
