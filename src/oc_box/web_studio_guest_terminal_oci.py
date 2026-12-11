@@ -29,6 +29,7 @@ else:
 
 _MAX_CONFIG_BYTES = 256 * 1024
 _MAX_THREADS = 256  # Bound one complete native thread census.
+_THREAD_CENSUS_ATTEMPTS = 12  # Retry boundedly only on transient thread churn.
 _INSTRUCTION = Struct("<HBBI")  # Linux amd64 struct sock_filter
 _MAX_FILTER_BYTES = 4096 * _INSTRUCTION.size
 _ARCHITECTURES = ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"]
@@ -393,26 +394,40 @@ def _verify_process_threads(
             _require(group in seen)
             return seen
 
-        members = census()
-        count = str(len(members)).encode("ascii")
-        for tid in sorted(members, key=int):
-            prepared._budget(deadline)
-            with ExitStack() as threads:
-                thread = prepared._open(threads, tid, _TASK_DIRECTORY, tasks)
-                _require(prepared._mount(thread) == proc_mount)
-                status = _read_status(thread)
-                _require(
-                    _status_fields(status, (b"Pid", b"Tgid", b"Threads"))
-                    == {
-                        b"Pid": tid.encode("ascii"),
-                        b"Tgid": group.encode("ascii"),
-                        b"Threads": count,
-                    }
-                )
-                _verify_restrictions(status, 0, parked=False)
-                _require(_status_speculation(status) == speculation)
-                _lsm_task(thread, names)
-        _require(census() == members)
+        for attempt in range(_THREAD_CENSUS_ATTEMPTS):
+            members = census()
+            count = str(len(members)).encode("ascii")
+            settled = True
+            for tid in sorted(members, key=int):
+                prepared._budget(deadline)
+                with ExitStack() as threads:
+                    try:
+                        thread = prepared._open(threads, tid, _TASK_DIRECTORY, tasks)
+                        _require(prepared._mount(thread) == proc_mount)
+                        status = _read_status(thread)
+                    except (FileNotFoundError, ProcessLookupError):
+                        _require(tid != group and tid not in census())
+                        settled = False
+                        break
+                    fields = _status_fields(status, (b"Pid", b"Tgid", b"Threads"))
+                    _require(
+                        fields.get(b"Pid") == tid.encode("ascii")
+                        and fields.get(b"Tgid") == group.encode("ascii")
+                    )
+                    if fields.get(b"Threads") != count:
+                        settled = False
+                        break
+                    _verify_restrictions(status, 0, parked=False)
+                    _require(_status_speculation(status) == speculation)
+                    try:
+                        _lsm_task(thread, names)
+                    except (FileNotFoundError, ProcessLookupError):
+                        _require(tid != group and tid not in census())
+                        settled = False
+                        break
+            if settled and census() == members:
+                return
+            _require(attempt + 1 < _THREAD_CENSUS_ATTEMPTS)
 
 
 def verify_placed_restrictions(sibling, active_lsms, *children, speculation, deadline):

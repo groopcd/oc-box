@@ -357,6 +357,85 @@ class ParkedOCIReadbackTests(unittest.TestCase):
             with self.assertRaises(oci.TerminalOCIError):
                 check()
 
+    def test_placed_recheck_retries_boundedly_only_on_transient_thread_churn(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        local = object.__new__(oci._LocalSibling)
+        label = b"unconfined\n"
+        active_lsms = ("capability", "apparmor")
+        two_threads = _STATUS.replace(b"Threads:\t1", b"Threads:\t2")
+        one_thread = _STATUS
+        leader = root / "17/task/17"
+        worker = root / "17/task/18"
+        for directory, status in (
+            (root / "1", _STATUS),
+            (leader, two_threads + b"Pid:\t17\nTgid:\t17\n"),
+            (worker, two_threads + b"Pid:\t18\nTgid:\t17\n"),
+        ):
+            (directory / "attr/apparmor").mkdir(parents=True)
+            (directory / "attr/apparmor/current").write_bytes(label)
+            (directory / "attr/apparmor/exec").write_bytes(b"")
+            (directory / "status").write_bytes(status)
+        local._proc = os.open(root, oci._TASK_DIRECTORY)
+        self.addCleanup(os.close, local._proc)
+        local._task = os.open(root / "1", oci._TASK_DIRECTORY)
+        self.addCleanup(os.close, local._task)
+        local.census = Mock(return_value=local)
+        deadline = monotonic() + 3
+
+        read = oci._kernel_attr
+
+        def apparmor(directory, name, limit, *, read_errno=None):
+            value = read(directory, name, limit)
+            if name == b"attr/apparmor/exec" and value == b"":
+                return None
+            return value
+
+        # Worker thread 18 exits mid-scan right as its status is read, leaving
+        # only leader 17 with Threads: 1 on the next census.
+        orig_read_status = oci._read_status
+        churned = False
+
+        def read_with_worker_exit(task):
+            nonlocal churned
+            raw = orig_read_status(task)
+            if not churned and b"Pid:\t18\n" in raw:
+                churned = True
+                for item in (
+                    worker / "attr/apparmor/current",
+                    worker / "attr/apparmor/exec",
+                    worker / "status",
+                ):
+                    item.unlink()
+                (worker / "attr/apparmor").rmdir()
+                (worker / "attr").rmdir()
+                worker.rmdir()
+                (leader / "status").write_bytes(one_thread + b"Pid:\t17\nTgid:\t17\n")
+                raise ProcessLookupError(errno.ESRCH, "No such process")
+            return raw
+
+        with (
+            patch.object(oci, "_dumpable", return_value=0),
+            patch.object(oci, "_self_speculation", return_value=(9, 3)),
+            patch.object(oci, "_kernel_attr", side_effect=apparmor),
+            patch.object(oci, "_read_status", side_effect=read_with_worker_exit),
+        ):
+            oci.verify_placed_restrictions(
+                local, active_lsms, 17, speculation=(9, 3), deadline=deadline
+            )
+            self.assertTrue(churned)
+
+        # A missing LSM leaf on a live thread must still refuse without retrying.
+        (leader / "attr/apparmor/exec").unlink()
+        with (
+            patch.object(oci, "_dumpable", return_value=0),
+            patch.object(oci, "_self_speculation", return_value=(9, 3)),
+            patch.object(oci, "_kernel_attr", side_effect=apparmor),
+        ):
+            with self.assertRaises(oci.TerminalOCIError):
+                oci.verify_placed_restrictions(
+                    local, active_lsms, 17, speculation=(9, 3), deadline=deadline
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
