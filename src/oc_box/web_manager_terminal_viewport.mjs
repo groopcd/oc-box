@@ -149,7 +149,7 @@ export function createManagerTerminalViewport(mount) {
   screen.style.whiteSpace = "pre";
   screen.style.userSelect = "none";
   screen.style.overflow = "auto";
-  screen.style.maxBlockSize = "min(60vh, 72px)";
+  screen.style.maxBlockSize = "min(60vh, 54px)";
   screen.hidden = true;
   mount.append(screen);
   mounted.add(mount);
