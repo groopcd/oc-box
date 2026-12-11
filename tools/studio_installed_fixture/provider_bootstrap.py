@@ -721,7 +721,7 @@ class ProviderBootstrap:
         slot, identity = self._slot, self._identity
         producer = self._owner._producer
         with workspace_control.admission(
-            producer._path, timeout=max(0, min(1, until - monotonic()))
+            producer._path, timeout=max(0, min(5, until - monotonic()))
         ):
             _require(
                 monotonic() < until
@@ -760,7 +760,7 @@ class ProviderBootstrap:
         slot, identity = self._slot, self._identity
         producer = self._owner._producer
         with workspace_control.admission(
-            producer._path, timeout=max(0, min(1, until - monotonic()))
+            producer._path, timeout=max(0, min(5, until - monotonic()))
         ):
             _require(
                 monotonic() < until

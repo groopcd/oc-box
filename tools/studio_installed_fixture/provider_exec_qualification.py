@@ -537,7 +537,7 @@ class PreservedFDQualification:
         with CredentialHandoff(role) as handoff:
             argv = _argv(handoff, code)
             with workspace_control.admission(
-                self.producer._path, timeout=min(1, _before(deadline))
+                self.producer._path, timeout=min(5, _before(deadline))
             ):
                 self._local()
                 fd = handoff.launch_fd()
