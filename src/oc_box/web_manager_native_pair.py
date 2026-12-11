@@ -2522,6 +2522,7 @@ class OriginalPairTransport:
                 scope,
                 deadline=setup_deadline,
                 current=streaming_current,
+                inspect=False,
                 **(
                     {"running": lambda: streaming_alive(setup_deadline)}
                     if self._resident_lease is not None
