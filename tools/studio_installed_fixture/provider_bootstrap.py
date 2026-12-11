@@ -688,7 +688,7 @@ class ProviderBootstrap:
         )
 
     def _spawn(self):
-        until = min(self._deadline, monotonic() + 5)
+        until = min(self._deadline, monotonic() + 15)
         self._check(until)
         if self._is_protected_sibling:
             self._check_profile(until)
