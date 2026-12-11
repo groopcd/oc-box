@@ -521,7 +521,7 @@ def _popup_xid(browser, main_xid, deadline):
             files, Path(auth), display_num, deadline=deadline
         )
         wire = collect._Wire(raw, cookie, deadline)
-        focused = collect._focus(wire, deadline)
+        focused = collect._focus_owner(wire, collect._focus(wire, deadline), deadline)
         _require(
             type(focused) is int and 3 < focused <= 0x1FFFFFFF and focused != main_xid
         )

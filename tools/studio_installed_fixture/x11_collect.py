@@ -547,6 +547,37 @@ def _focus(control, deadline):
     return unpack_from("<I", reply, 8)[0]
 
 
+def _focus_owner(control, focus, deadline):
+    """Return focus itself, or its parent if focus is an InputOnly GTK3 focus proxy."""
+    if focus <= 3 or focus == control.root:
+        return focus
+    try:
+        attr = control.exchange(pack("<BBHI", 3, 0, 2, focus), deadline).reply
+        if len(attr) != 44 or unpack_from("<H", attr, 12)[0] != 2:
+            return focus
+        reply = control.exchange(pack("<BBHI", 15, 0, 2, focus), deadline).reply
+        if len(reply) < 32:
+            return focus
+        root, parent, _ = unpack_from("<IIH", reply, 8)
+        if root == control.root and parent > 3 and parent != control.root:
+            return parent
+    except (delivery.DeliveryUnverified, OSError):
+        pass
+    return focus
+
+
+def _focus_matches(control, focus, window, deadline):
+    """True when X11 InputFocus is window itself or an InputOnly child of window."""
+    if window == control.root or focus <= 3:
+        return False
+    if focus == window:
+        return True
+    mask = getattr(control, "mask", None)
+    if type(mask) is not int or (focus & ~mask) != (window & ~mask):
+        return False
+    return _focus_owner(control, focus, deadline) == window
+
+
 def _pointer_leaf(control, root, point, deadline):
     """Follow only the reviewed pointer point down the one X11 root."""
     category = "x11-pointer-target-unverified"
@@ -571,7 +602,10 @@ def _pointer_leaf(control, root, point, deadline):
 def _pointer(control, target, deadline):
     """Require the exact pointer leaf and focus, with no modifiers or drag."""
     category = "x11-pointer-target-unverified"
-    _require(_focus(control, deadline) == target.window, category)
+    _require(
+        _focus_matches(control, _focus(control, deadline), target.window, deadline),
+        category,
+    )
     leaf = _pointer_leaf(control, target.root, (target.root_x, target.root_y), deadline)
     _require(leaf == target.window, category)
 

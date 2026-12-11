@@ -338,7 +338,8 @@ def _control_sample(control, case, seat, action, claimed, deadline):
     collect._xtest_version(control, xtest, until)
     window = collect._pointer_leaf(control, control.root, action.point, until)
     _require(
-        collect._focus(control, until) == window and window != control.root,
+        collect._focus_matches(control, collect._focus(control, until), window, until)
+        and window != control.root,
         _NO_PLACEMENT,
     )
     base = collect._recipient(

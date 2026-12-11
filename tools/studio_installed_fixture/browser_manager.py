@@ -39,7 +39,7 @@ _PANEL_DONORS = {
     "manager_session_tree.py": "4b81e4aee7cb9f5c2b1614c999b7676534d47fcda24a83e9e58880db9328050a",
     "session_tree_target.py": "0754daa8bdf6a0d33267ff09fc55490ca107e60bbdf181d693a5562e9d14628e",
     "foreground_clicks.py": "24a5b8fcf5ec1ee991de6eb8d41123fcd0e280cd6448d9b584d3a0fe553230f8",
-    "xorg_click_scope.py": "47a283f3f8d6fd37f201e882050f74ec920dde8da1f48fe269d82ca9a84cd038",
+    "xorg_click_scope.py": "d65e49774af0f0eacb20a58fd754607af34bd63ff0c724198e4788a1e6570e5f",
     "xorg_click_supervisor.py": "761d13372fdf02c44d979951d86e09b2a0f0ebaef09d6586268764801e3276cb",
     "x11_input.py": "d138e12d2115d7c2e4b2ee5286688a4977376b72379bccf029ea3c67f7aadb27",
 }

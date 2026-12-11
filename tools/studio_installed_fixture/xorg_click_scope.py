@@ -267,7 +267,11 @@ def _measure(
     actor._xtest_version(control, xtest, deadline)
     focus = collect._focus(control, deadline)
     window = collect._pointer_leaf(control, control.root, point, deadline)
-    _require(focus == window and window != control.root, _POINTER)
+    _require(
+        collect._focus_matches(control, focus, window, deadline)
+        and window != control.root,
+        _POINTER,
+    )
     base = collect._recipient(
         control, xres, window, pid, deadline, expected_mask=control.mask
     )

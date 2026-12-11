@@ -360,7 +360,7 @@ class _X11Window:
             and self.tab._child.pid == self.browser.check_current() == self.pid
             and _geometry(wire, wire.root, deadline) == self.stage
             and window != wire.root
-            and x11._focus(wire, deadline) == window
+            and x11._focus_matches(wire, x11._focus(wire, deadline), window, deadline)
             and _attributes(wire, window, deadline) == (1, 2)
             and x11._recipient(wire, self.xres, window, self.pid, deadline)
             == self.base,
