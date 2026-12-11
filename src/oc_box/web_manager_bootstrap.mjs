@@ -76,8 +76,8 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved) {
           if (settingsView) {
             settingsView.hide();
             settingsMount.hidden = true;
-            status.hidden = false;
           }
+          status.hidden = kind === "terminals" || kind === "backups";
           view.show(kind);
         });
         return button;

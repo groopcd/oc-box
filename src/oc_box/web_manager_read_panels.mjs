@@ -943,7 +943,9 @@ async function mountApprovedReads(mount, {
   function show(kind) {
     if (!currentDocument()) return;
     terminal?.show(kind === "terminals");
-    panel.show(presentApproval && !canShow(kind) ? null : kind);
+    const hideRead = presentApproval && !canShow(kind);
+    panel.show(hideRead ? null : kind);
+    mount.hidden = hideRead;
     if (workspace) {
       const target = kind === "backups" || kind === "storage" ? kind : null;
       workspace.show(target);
