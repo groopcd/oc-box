@@ -31,8 +31,8 @@ _FORK, _VFORK, _CLONE, _EXEC, _STOP = 1, 2, 3, 4, 128
 _EXITKILL = 1 << 20
 _OPTIONS = (1 << _FORK) | (1 << _VFORK) | (1 << _CLONE) | (1 << _EXEC) | _EXITKILL
 _WALL = 0x40000000
-_MAX_TASKS = 192
-_MAX_EVENTS = 2048
+_MAX_TASKS = 512
+_MAX_EVENTS = 65536
 _QUIET_SIGNALS = frozenset(
     (signal.SIGURG, signal.SIGCHLD, signal.SIGWINCH, signal.SIGPIPE)
 )
