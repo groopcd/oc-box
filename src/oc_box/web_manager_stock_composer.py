@@ -19,9 +19,16 @@ MAX_REPLY = 1024
 READ_USES = 2
 CHOICE_USES = 12
 LIMITS = MappingProxyType(
-    {"provider": 128 * 1024, "model": 512 * 1024, "agent": 256 * 1024}
+    {
+        "provider": 128 * 1024,
+        "model": 512 * 1024,
+        "agent": 256 * 1024,
+        "config": 128 * 1024,
+    }
 )
-_MAX_ROWS = MappingProxyType({"provider": 128, "model": 1024, "agent": 128})
+_MAX_ROWS = MappingProxyType(
+    {"provider": 128, "model": 1024, "agent": 128, "config": 64}
+)
 _CHOICES = ("agent", "model")
 _TOKEN = re.compile(r"[A-Za-z0-9@][A-Za-z0-9@._:/+-]{0,127}")
 _SIZE = re.compile(rb"[1-9][0-9]{0,3}")
@@ -269,8 +276,36 @@ def _model(row):
     return result
 
 
+def _config_rows(value):
+    rows = _rows(value, _MAX_ROWS["config"])
+    data = []
+    for row in rows:
+        if type(row) is not dict or type(row.get("type")) is not str:
+            native._refuse()
+        if row["type"] != "document" or type(info := row.get("info")) is not dict:
+            continue
+        model = info.get("model")
+        if type(model) is str and "/" in model:
+            provider, _, ident = model.partition("/")
+            if _TOKEN.fullmatch(provider) and _TOKEN.fullmatch(ident):
+                data.append({"type": "document", "info": {"model": model}})
+        elif (
+            type(model) is dict
+            and {"providerID", "model"}
+            <= model.keys()
+            <= {"providerID", "model", "variant"}
+            and all(
+                type(part) is str and _TOKEN.fullmatch(part) for part in model.values()
+            )
+        ):
+            data.append({"type": "document", "info": {"model": dict(model)}})
+    return data
+
+
 def catalog(raw, profile, kind):
     _, _, body = native._reply(raw, max_body=LIMITS[kind])
+    if kind == "config":
+        return _config_rows(native.named_native_json(body))
     value = _mapping(native.named_native_json(body), {"location", "data"})
     location = {"directory": profile.directory}
     if value["location"] != location:

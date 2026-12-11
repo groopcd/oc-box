@@ -319,3 +319,73 @@ class ComposerTests(fixture.GuestOwnerFixture, unittest.TestCase):
             self.assertIs(
                 state.coordinator.drain_review().verdict, DrainReview.VERIFIED
             )
+
+    def test_config_catalog_projects_only_model_selection_and_rejects_mutation(self):
+        from oc_box import web_manager_stock_session as session_view
+
+        profile = session_view.selected_session(
+            "http://native.0123456789abcdef0123456789abcdef.localhost:41001",
+            "ses_config_fixture",
+            "/project",
+        )
+        path = composer.target(profile, "config")
+        self.assertEqual(
+            composer.match(b"GET " + path + b" HTTP/1.1", profile),
+            (path, "config", False),
+        )
+        self.assertIsNone(
+            composer.match(b"POST " + profile.detail + b"/config HTTP/1.1", profile)
+        )
+        raw_body = json.dumps(
+            [
+                {"type": "directory", "path": "/private/host/config"},
+                {
+                    "type": "document",
+                    "path": "/private/host/opencode.json",
+                    "info": {
+                        "model": "fixture/gpt-studio-browser-fixture",
+                        "provider": {"fixture": {"apiKey": "secret-token"}},
+                    },
+                },
+                {
+                    "type": "document",
+                    "path": "/private/other.json",
+                    "info": {
+                        "model": {
+                            "providerID": "fixture",
+                            "model": "gpt-studio-browser-fixture",
+                            "variant": "default",
+                        },
+                        "mcp": {"srv": {"env": {"SECRET": "nope"}}},
+                    },
+                },
+            ]
+        ).encode("utf-8")
+        raw = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n".encode()
+            + raw_body
+        )
+        projected = composer.catalog(raw, profile, "config")
+        self.assertEqual(
+            projected,
+            [
+                {
+                    "type": "document",
+                    "info": {"model": "fixture/gpt-studio-browser-fixture"},
+                },
+                {
+                    "type": "document",
+                    "info": {
+                        "model": {
+                            "providerID": "fixture",
+                            "model": "gpt-studio-browser-fixture",
+                            "variant": "default",
+                        }
+                    },
+                },
+            ],
+        )
+        reply = composer.catalog_reply(projected)
+        for leaked in (b"/private/host", b"secret-token", b"SECRET", b"nope"):
+            self.assertNotIn(leaked, reply)
