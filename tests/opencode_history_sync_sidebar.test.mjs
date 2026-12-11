@@ -198,12 +198,16 @@ test("formatSidebarStatus covers every state, reason, zero-session, disabled, an
     { icon: "◐", label: "Syncing", detail: "11/14", tone: "info", percent: 78 },
   )
   assert.deepEqual(
-    formatSidebarStatus({ ...baseSnapshot, state: "paused", reason: "active", synced: 12, total: 14, busy: 2, percent: 85 }),
-    { icon: "◌", label: "Paused", detail: "12/14 · active", tone: "muted", percent: 85 },
+    formatSidebarStatus({ ...baseSnapshot, state: "paused", reason: "active", synced: 12, total: 14, pending: 0, busy: 2, percent: 85 }),
+    { icon: "●", label: "Synced", detail: "12/14 (2 active)", tone: "success", percent: 85 },
   )
   assert.deepEqual(
-    formatSidebarStatus({ ...baseSnapshot, state: "paused", reason: "active", synced: 0, total: 0, percent: 0 }),
-    { icon: "◌", label: "Paused", detail: "active", tone: "muted", percent: null },
+    formatSidebarStatus({ ...baseSnapshot, state: "paused", reason: "active", synced: 10, total: 14, pending: 2, busy: 2, percent: 71 }),
+    { icon: "◐", label: "Waiting", detail: "10/14 (2 active)", tone: "info", percent: 71 },
+  )
+  assert.deepEqual(
+    formatSidebarStatus({ ...baseSnapshot, state: "paused", reason: "active", synced: 0, total: 0, pending: 0, busy: 0, percent: 0 }),
+    { icon: "●", label: "Synced", detail: "active", tone: "success", percent: null },
   )
   assert.deepEqual(
     formatSidebarStatus({ ...baseSnapshot, state: "deferred", reason: "host-service", synced: 13, total: 14, pending: 1, percent: 92 }),
