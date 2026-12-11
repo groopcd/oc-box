@@ -556,7 +556,7 @@ def open_dock_sizing(reviewed, *, deadline):
                 _SIZING[sizing] = scope
                 _record_verified(sizing, (scope.controller(), "dock-sizing"))
                 return sizing
-            sleep(min(0.025, max(0, until - monotonic())))
+            sleep(min(0.1, max(0, until - monotonic())))
         raise ax.WindowUnverified(_CATEGORY)
     except BaseException:
         witness._phase = "closed"
@@ -612,7 +612,7 @@ def resize_dock(sizing, *, before, sample_after, route=None, deadline):
             while monotonic() < until:
                 if _has_resize_notice(witness, (cols, rows), until):
                     break
-                sleep(min(0.025, max(0, until - monotonic())))
+                sleep(min(0.1, max(0, until - monotonic())))
             else:
                 raise ax.WindowUnverified(_CATEGORY)
         observed = pending.confirm(sample_after())
@@ -686,7 +686,7 @@ def verify_dock_grip_resize(
         while monotonic() < until:
             if _has_resize_notice(witness, (columns, rows), until):
                 break
-            sleep(min(0.025, max(0, until - monotonic())))
+            sleep(min(0.1, max(0, until - monotonic())))
         else:
             raise ax.WindowUnverified(_CATEGORY)
         # Double-settle the exact resize notice on the same dock panel.
@@ -774,7 +774,7 @@ def open_popout(dock_token, *, allow_blocked=False, route=None, deadline):
                 outcome = PopoutOutcome("blocked", None)
                 _record_verified(outcome, (scope.controller(), "blocked"))
                 return outcome
-            sleep(min(0.025, max(0, until - monotonic())))
+            sleep(min(0.1, max(0, until - monotonic())))
         raise ax.WindowUnverified(_CATEGORY)
     except BaseException:
         witness._phase = "closed"
@@ -815,7 +815,7 @@ def verify_popup_fit(popped, *, before, sample_after, deadline):
         while monotonic() < until:
             if _has_resize_notice(witness, scope.plan.fit_size, until, popup=True):
                 break
-            sleep(min(0.025, max(0, until - monotonic())))
+            sleep(min(0.1, max(0, until - monotonic())))
         else:
             raise ax.WindowUnverified(_CATEGORY)
         observe_popup_fit(witness, scope.plan)
@@ -871,7 +871,7 @@ def redock_popup(popup_token, *, popup_xid=None, passive=False, route=None, dead
                         break
                     except ax.WindowUnverified:
                         pass
-            sleep(min(0.025, max(0, until - monotonic())))
+            sleep(min(0.1, max(0, until - monotonic())))
         else:
             raise ax.WindowUnverified(_CATEGORY)
         witness.observe_redock(passive=passive)

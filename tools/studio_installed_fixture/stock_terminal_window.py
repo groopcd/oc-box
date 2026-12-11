@@ -101,7 +101,7 @@ def _chrome(read, anchors, frame, url, title, *, popup=False):
     ax._require(read.role(frame) == "frame", _SCOPE)
     seen = {app, frame}
     todo = [(node, 1, None) for node in read.children(frame)]
-    lists, tabs, documents = [], [], []
+    lists, tabs, hidden_tabs, documents = [], [], [], []
     while todo:
         node, depth, tab_list = todo.pop()
         ax._require(
@@ -122,15 +122,19 @@ def _chrome(read, anchors, frame, url, title, *, popup=False):
             ax._require(not _shown(read, node), _SCOPE)
         if role == "page tab list":
             if read._document_url_attribute == "URI" and not _shown(read, node):
-                pass
+                if popup:
+                    tab_list = False
             else:
                 lists.append(node)
                 tab_list = node
         elif role == "page tab":
+            if popup and tab_list is False and not _shown(read, node):
+                hidden_tabs.append(node)
+                continue
             tabs.append((tab_list, node))
             continue
         todo.extend((ref, depth + 1, tab_list) for ref in read.children(node))
-    chromeless = popup and len(lists) == len(tabs) == 0
+    chromeless = popup and len(lists) == len(tabs) == 0 and len(hidden_tabs) <= 1
     if not chromeless:
         ax._require(
             len(lists) == len(tabs) == 1 and tabs[0][0] == lists[0],
