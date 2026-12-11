@@ -408,9 +408,10 @@ class _Trace:
                 self._resume(child, _DETACH)
                 self._resume(tid, _DETACH)
                 return daemon
-            if event == _CLONE and clone_count < 4:
-                # pasta's do_clone() runs short-lived non-exec'ing netns setup
-                # helpers (CLONE_FILES|SIGCHLD) that exit 0 before daemonizing.
+            if event in (_VFORK, _CLONE) and clone_count < 16:
+                # pasta's NS_CALL / do_clone() runs short-lived non-exec'ing
+                # netns setup helpers (CLONE_VM|CLONE_VFORK|SIGCHLD) that exit
+                # 0 before daemonizing.
                 child, process = self._birth(tid)
                 protocol.require(process)
                 clones.add(child)
