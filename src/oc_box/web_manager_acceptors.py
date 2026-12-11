@@ -2,6 +2,7 @@
 
 from contextvars import Context
 from dataclasses import dataclass, field
+import errno
 import socket
 from threading import Event, Thread, current_thread, local
 from time import monotonic
@@ -254,14 +255,26 @@ class PairedAcceptors:
         stream = pending.stream
         try:
             pending.stamp = workers._stamp(stream)
-            if not self._site_current(row) or not self._peer_current(row.site, pending):
+            try:
+                peer_ok = self._peer_current(row.site, pending)
+            except OSError as error:
+                if error.errno == errno.ENOTCONN:
+                    return
+                raise
+            if not self._site_current(row) or not peer_ok:
                 raise AcceptorError()
             if row.handle is None:
                 return
             if not self._scope_current():
                 self.fence()
                 return
-            if not self._site_current(row) or not self._peer_current(row.site, pending):
+            try:
+                peer_ok = self._peer_current(row.site, pending)
+            except OSError as error:
+                if error.errno == errno.ENOTCONN:
+                    return
+                raise
+            if not self._site_current(row) or not peer_ok:
                 raise AcceptorError()
             try:
                 tracked = self._workers.dispatch(
@@ -289,10 +302,16 @@ class PairedAcceptors:
                 return
             if not self._workers.current(use):
                 return
+            try:
+                peer_ok = self._peer_current(row.site, pending)
+            except OSError as error:
+                if error.errno == errno.ENOTCONN:
+                    return
+                raise
             if (
                 not self._site_current(row)
                 or use.stream is not pending.stream
-                or not self._peer_current(row.site, pending)
+                or not peer_ok
             ):
                 raise AcceptorError()
         except BaseException:
