@@ -972,6 +972,8 @@ def _exchange(
             raise IngressError()
         return data
 
+    written = False
+
     def no_surplus(*, allow_eof=True):
         if not live():
             return False
@@ -983,15 +985,18 @@ def _exchange(
             return (
                 allow_eof
                 and eof
-                and operation
-                not in (
-                    Operation.STOCK_SEND,
-                    Operation.STOCK_CHOICE,
-                    Operation.CHAT,
-                    Operation.SESSION_ACTION_PROPOSE,
-                    Operation.SESSION_TREE_INSPECT,
-                    Operation.WORKSPACE_ACTION_PROPOSE,
-                    Operation.TERMINAL_CHALLENGE,
+                and (
+                    written
+                    or operation
+                    not in (
+                        Operation.STOCK_SEND,
+                        Operation.STOCK_CHOICE,
+                        Operation.CHAT,
+                        Operation.SESSION_ACTION_PROPOSE,
+                        Operation.SESSION_TREE_INSPECT,
+                        Operation.WORKSPACE_ACTION_PROPOSE,
+                        Operation.TERMINAL_CHALLENGE,
+                    )
                 )
             )
         except BlockingIOError:
@@ -1195,8 +1200,6 @@ def _exchange(
             coordinator.fence()
             return False
         return local(candidate) and no_surplus() and monotonic() < effect_deadline
-
-    written = False
 
     def write(candidate, raw, effect_deadline):
         nonlocal written
