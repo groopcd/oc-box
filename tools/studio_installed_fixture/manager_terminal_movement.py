@@ -269,23 +269,62 @@ def hit_dock_resize(binding, target, deadline, *, original_url, enabled, previou
     _require(type(original_url) is str and type(enabled) is bool)
     document = binding._anchors.document
     with binding._observation(deadline=deadline) as read:
-        path, expanded = terminal_size_controls._sample(read, document, original_url)
-        _require(expanded)
+        try:
+            path, expanded = terminal_size_controls._sample(
+                read, document, original_url
+            )
+            _require(expanded)
+            tree = ax._TurnTree(read, document)
+            details = path[3]
+            resize = tree.path(
+                details,
+                (terminal_size_controls._TOOLBAR, terminal_size_controls._RESIZE),
+            )[-1]
+            state = read.state(resize)
+            _require(
+                read.name(resize) == TerminalStep.DOCK_RESIZE.value[1]
+                and ax._shown(read, resize)
+                and (not enabled or ax._has(state, ax._ENABLED, ax._SENSITIVE))
+                and read.at_point(document, (target.root_x, target.root_y)) == resize
+            )
+            result = (*path, resize)
+            _require(previous is None or result == previous)
+            return result
+        except ax.WindowUnverified:
+            if enabled or previous is None:
+                raise
+        # Clicking Resize local client immediately enters an in-flight resize
+        # operation (disabling Open/Resize and hiding Terminal input until the
+        # host ack and resized frame arrive). Recheck the exact panel, expanded
+        # disclosure, and button anchors on the same original document.
         tree = ax._TurnTree(read, document)
-        details = path[3]
+        root = ax._studio_view_path(tree, document, original_url)
+        mount = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-terminal"))
+        card = ax.MarkupStep(
+            "section", ax._STRUCTURE, ("class", "workspace-manager-card")
+        )
+        panel = tree.path(document, (ax._MAIN, mount, card))
+        details, summary = tree.path(
+            panel[-1],
+            (terminal_size_controls._DETAILS, terminal_size_controls._SUMMARY),
+        )[1:]
+        sum_state = read.state(summary)
+        _require(
+            read.name(summary) == terminal_size_controls.LABEL
+            and ax._has(sum_state, terminal_size_controls._EXPANDED)
+        )
         resize = tree.path(
-            details, (terminal_size_controls._TOOLBAR, terminal_size_controls._RESIZE)
+            details,
+            (terminal_size_controls._TOOLBAR, terminal_size_controls._RESIZE),
         )[-1]
-        state = read.state(resize)
         _require(
             read.name(resize) == TerminalStep.DOCK_RESIZE.value[1]
             and ax._shown(read, resize)
-            and (not enabled or ax._has(state, ax._ENABLED, ax._SENSITIVE))
             and read.at_point(document, (target.root_x, target.root_y)) == resize
+            and (root, panel, details, summary, resize)
+            == (previous[0], previous[1], previous[3], previous[4], previous[5])
         )
-        result = (*path, resize)
-        _require(previous is None or result == previous)
-        return result
+        return previous
 
 
 def hit_popout(binding, target, deadline, *, original_url, enabled, previous=None):
@@ -307,11 +346,14 @@ def hit_popout(binding, target, deadline, *, original_url, enabled, previous=Non
                 _require((root, panel) == previous[:2])
                 return previous
             window._frames(read, anchors, binding._child.pid, binding._labels, 1)
-            for phase in ("dock", "blocked"):
+            for phase in ("popup", "dock", "blocked"):
                 try:
                     panel, controls = window._manager_panel(read, document, phase=phase)
                 except ax.WindowUnverified:
                     continue
+                if phase == "popup":
+                    _require((root, panel) == previous[:2])
+                    return previous
                 result = (root, panel, controls[0])
                 _require(
                     result == previous
@@ -346,6 +388,14 @@ def hit_redock(binding, target, deadline, *, original_url, enabled, previous=Non
             panel, _ = window._manager_panel(read, anchors.document, phase="dock")
             _require((root, panel) == previous[:2])
             return previous
+        if not enabled and len(frames) == 2:
+            try:
+                panel, _ = window._manager_panel(read, anchors.document, phase="dock")
+            except ax.WindowUnverified:
+                panel = None
+            if panel is not None:
+                _require(previous is not None and (root, panel) == previous[:2])
+                return previous
         frame_set = window._frames(read, anchors, pid, binding._labels, 2)
         (popup_frame,) = frame_set - {anchors.frame}
         popup = window._chrome(
