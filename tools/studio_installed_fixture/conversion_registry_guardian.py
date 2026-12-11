@@ -260,11 +260,17 @@ def _resolve(uplink, resolver, closed, deadline):
     )
     with _device_socket(socket.SOCK_DGRAM, uplink) as upstream:
         upstream.connect((resolver, 53))
-        _require(monotonic_ns() < deadline and not select.select(closed, [], [], 0)[0])
-        _require(upstream.send(question) == len(question))
-        ready, _ = _readable([upstream, *closed], [], deadline)
-        _require(ready == [upstream] and monotonic_ns() < deadline)
-        return _public_addresses(question, upstream.recv(513))
+        for _ in range(3):
+            _require(
+                monotonic_ns() < deadline and not select.select(closed, [], [], 0)[0]
+            )
+            _require(upstream.send(question) == len(question))
+            attempt = min(deadline, monotonic_ns() + int(1.2 * _NS))
+            ready, _ = _readable([upstream, *closed], [], attempt)
+            if ready == [upstream] and monotonic_ns() < deadline:
+                return _public_addresses(question, upstream.recv(513))
+            _require(not ready and monotonic_ns() < deadline)
+        raise GuardianUnverified(_REFUSAL)
 
 
 def _wait_for_commit(control, parent, closed, token, until):
