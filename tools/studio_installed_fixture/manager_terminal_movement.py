@@ -39,9 +39,9 @@ class TerminalStep(Enum):
 
 
 _CATEGORY = "installed-stock-terminal-movement-unverified"
-_DISCLOSURE_SECONDS = 3
-_RESIZE_SECONDS = 4
-_POPUP_SECONDS = 4
+_DISCLOSURE_SECONDS = 6
+_RESIZE_SECONDS = 8
+_POPUP_SECONDS = 10
 _CTRL_BRACKET_REFUSED = "Terminal input was not sent: Ctrl-] would detach this client."
 _DETACH_LABELS = frozenset({"Detach local client", "Withdraw attachment request"})
 _GRIP = ax.MarkupStep(
@@ -667,7 +667,16 @@ def _peek_popout_state(witness, deadline, *, allow_blocked):
         frames = ax._app_frames(read, anchors.app, expected=1)
         _require(anchors.frame in frames and len(frames) in (1, 2))
         if len(frames) == 2:
-            return "popup"
+            try:
+                (popup_frame,) = frozenset(frames) - {anchors.frame}
+                child = window._chrome(
+                    read, anchors, popup_frame, ax._BLANK_URL, window._TITLE, popup=True
+                )
+                window._popup_controls(read, child.document)
+                window._manager_panel(read, anchors.document, phase="popup")
+                return "popup"
+            except ax.WindowUnverified:
+                return "opening"
         if allow_blocked:
             try:
                 window._manager_panel(read, anchors.document, phase="blocked")
@@ -798,13 +807,20 @@ def redock_popup(popup_token, *, popup_xid=None, passive=False, route=None, dead
             delivered = dispatch(action.point, window=popup_xid, deadline=deadline)
             _routed(delivered, witness, popup_xid, action.point)
         until = min(deadline, monotonic() + _POPUP_SECONDS)
+        redock_phase = "passive" if passive else "dock"
         while monotonic() < until:
             with witness._binding._pinned_read(deadline=until) as read:
                 _require(read.bus_id() == witness._anchors.bus_id)
                 frames = ax._app_frames(read, witness._anchors.app, expected=1)
                 _require(witness._anchors.frame in frames and len(frames) in (1, 2))
                 if len(frames) == 1:
-                    break
+                    try:
+                        window._manager_panel(
+                            read, witness._anchors.document, phase=redock_phase
+                        )
+                        break
+                    except ax.WindowUnverified:
+                        pass
             sleep(min(0.025, max(0, until - monotonic())))
         else:
             raise ax.WindowUnverified(_CATEGORY)
@@ -914,7 +930,13 @@ def observe_passive_browser_close(
             frames = ax._app_frames(read, witness._anchors.app, expected=1)
             _require(witness._anchors.frame in frames and len(frames) in (1, 2))
             if len(frames) == 1:
-                break
+                try:
+                    window._manager_panel(
+                        read, witness._anchors.document, phase="passive"
+                    )
+                    break
+                except ax.WindowUnverified:
+                    pass
         sleep(min(0.025, max(0, until - monotonic())))
     else:
         raise ax.WindowUnverified(_CATEGORY)

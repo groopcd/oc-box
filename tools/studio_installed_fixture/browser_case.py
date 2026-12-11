@@ -390,15 +390,17 @@ def _drive_v3_terminal(
             prepared=prepared,
             deadline=term_deadline,
         )
-        dock_until = _until(term_deadline, 8)
-        while True:
+        dock_until = _until(term_deadline, 15)
+        while monotonic() < dock_until:
             try:
-                witness.observe_dock()
+                with witness._binding._observation(deadline=dock_until) as read:
+                    term_window._manager_panel(
+                        read, witness._anchors.document, phase="dock"
+                    )
                 break
             except stock_window.WindowUnverified:
-                if monotonic() >= dock_until:
-                    raise
                 sleep(0.05)
+        witness.observe_dock()
         controller = movement.controller_identity(reviewed)
         with studio_terminal_size.open_shell_size(
             controller.shell_pid,
