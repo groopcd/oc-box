@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import re
 from struct import pack, unpack_from
-from time import monotonic
+from time import monotonic, sleep
 from weakref import WeakSet
 
 from . import archive_session_button, archive_workspace_button, manager_panel_navigation
@@ -1363,6 +1363,8 @@ def _arm_button(
                         with window:
                             attempted = True
                             _press_release(wire, xtest, bound)
+                            if observed is not None:
+                                sleep(min(0.05, max(0, bound - monotonic())))
                         sample(bound, expected=initial, enabled=False)
                     return None if observed is None else observed.receipt
                 except (
