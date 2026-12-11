@@ -372,13 +372,14 @@ const word32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u;
 const archiveProtocol = "oc-box.archive-result.v1";
 const archiveResult = Object.freeze({ s: "completed", n: "refused", u: "uncertain" });
 
-function receiveArchiveResult(window, origin, key, currentDocument, signal, mayProve, onProof) {
+function receiveArchiveResult(window, origin, key, currentDocument, signal, mayProve, onProof, loopbackOffline = false) {
   const { subtle } = window.crypto;
   const encoder = new TextEncoder();
+  const online = () => loopbackOffline || window.navigator?.onLine !== false;
   const input = (stage, ...parts) => new Uint8Array([
     ...encoder.encode(`oc-box/studio-manager/archive-receiver-${stage}/v1\0`), ...parts.flatMap(part => [...part]),
   ]);
-  if (signal.aborted || !currentDocument() || window.navigator?.onLine === false) return null;
+  if (signal.aborted || !currentDocument() || !online()) return null;
   const socket = new window.WebSocket(`${origin}/oc-box/studio/archive-result`, archiveProtocol);
   socket.binaryType = "arraybuffer";
   return new Promise(resolve => {
@@ -390,7 +391,7 @@ function receiveArchiveResult(window, origin, key, currentDocument, signal, mayP
     const timer = window.setTimeout(fail, 420_000);
     const proofTimer = window.setTimeout(fail, 12_000);
     const live = () => !done && !signal.aborted && currentDocument() &&
-      window.navigator?.onLine !== false && window.performance.now() < deadline;
+      online() && window.performance.now() < deadline;
     function finish(state) {
       if (done) return;
       done = true;
@@ -444,6 +445,7 @@ function receiveArchiveResult(window, origin, key, currentDocument, signal, mayP
  */
 export async function mountWorkspaceProposals(mount, window, readKey, currentDocument, originalDocument, session = null) {
   const { subtle } = window.crypto;
+  const loopbackOffline = window.navigator?.onLine === false;
   const origin = window.location.origin;
   const archiveOrigin = session?.archiveOrigin ?? mount.dataset?.archiveResult;
   const sibling = /^http:\/\/manager\.([0-9a-f]{32})\.localhost:([1-9][0-9]{0,4})$/u.exec(origin);
@@ -576,7 +578,7 @@ export async function mountWorkspaceProposals(mount, window, readKey, currentDoc
       } finally { secret.fill(0); }
       if (!currentDocument() || signal.aborted) return null;
       return receiveArchiveResult(window, archiveOrigin, resultKey, originalDocument, signal,
-        session === null ? null : currentDocument, onProof);
+        session === null ? null : currentDocument, onProof, loopbackOffline);
     } : undefined,
   });
   if (session === null) return panels;

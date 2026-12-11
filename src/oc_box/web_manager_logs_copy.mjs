@@ -62,6 +62,8 @@ export function mountLogsCopy(window, toolbar, panel, visible, approved) {
     }
   });
 
+  const loopbackOffline = window.navigator?.onLine === false;
+  const online = () => loopbackOffline || window.navigator?.onLine !== false;
   return {
     clear() {
       view = null;
@@ -74,9 +76,9 @@ export function mountLogsCopy(window, toolbar, panel, visible, approved) {
       until = 0;
       status.textContent = "";
     },
-    capture() { return window.navigator?.onLine === false ? null : connection; },
+    capture() { return !online() ? null : connection; },
     verified(witness) {
-      if (witness === connection && window.navigator?.onLine !== false) {
+      if (witness === connection && online()) {
         until = window.performance.now() + snapshotLifetime;
       }
     },

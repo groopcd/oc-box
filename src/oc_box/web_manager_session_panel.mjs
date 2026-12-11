@@ -254,6 +254,8 @@ export function checkedSessions(raw) {
 export function createSessionFavorites(window, currentDocument) {
   const ids = new Set();
   const deadline = window.performance.now() + favoriteLifetime;
+  const loopbackOffline = window.navigator?.onLine === false;
+  const online = () => loopbackOffline || window.navigator?.onLine !== false;
   let closed = false, onClose = null, timer = null;
 
   function close() {
@@ -269,7 +271,7 @@ export function createSessionFavorites(window, currentDocument) {
 
   function available() {
     if (!closed && (window.performance.now() >= deadline ||
-        window.navigator?.onLine === false || !currentDocument())) close();
+        !online() || !currentDocument())) close();
     return !closed;
   }
 

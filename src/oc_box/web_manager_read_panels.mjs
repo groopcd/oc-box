@@ -351,7 +351,9 @@ export function createManagerReadPanels(mount, {
     sync();
   }
 
-  const pageVisible = () => !document.hidden && !mount.hidden && window.navigator?.onLine !== false;
+  const loopbackOffline = window.navigator?.onLine === false;
+  const online = () => loopbackOffline || window.navigator?.onLine !== false;
+  const pageVisible = () => !document.hidden && !mount.hidden && online();
   const followVisible = panel => active === panel && mount.contains(panel.root) &&
     pageVisible() && permits("logs") && ownsMount();
 
