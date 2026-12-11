@@ -197,7 +197,7 @@ class Result:
 _OBSERVATION_SPENT = object()
 _observation = None
 _OBSERVATION_SECONDS = 600
-_OBSERVATION_STEP_SECONDS = 90
+_OBSERVATION_STEP_SECONDS = 180
 
 
 def _observation_tty():
