@@ -248,7 +248,7 @@ test("Copy visible logs needs freshness even after reconnect without issuing a r
   f.click("Copy visible logs");
   assert.equal(writes.length, 1);
   assert.match(f.mount.textContent, /Refresh logs first/);
-  clock.advance(241_000);
+  clock.advance(541_000);
   f.click("Refresh logs");
   await f.respond(logs(activity)); // Fresh retained bytes cannot extend the document cutoff.
   f.click("Copy visible logs");
@@ -400,7 +400,7 @@ test("Logs follow stops on selection, view and document hide, offline and the ti
 
   f.click("Follow logs");
   await f.respond(logs(activity));
-  clock.advance(300_000);
+  clock.advance(600_000);
   assert.match(f.mount.textContent, /Follow stopped at this view’s time limit/);
   f.click("Follow logs");
   assert.equal(f.calls.length, 5);
@@ -1221,7 +1221,7 @@ test("Document Favorites are bounded and clear on expiry, disconnect or lost doc
       assert.equal(favorites.has("ses_fixture_63"), true);
       assert.equal(favorites.has("ses_fixture_64"), false);
       assert.equal(other.has("ses_fixture_63"), false);
-      if (loss === "expiry") clock.advance(300_000);
+      if (loss === "expiry") clock.advance(600_000);
       if (loss === "offline") {
         clock.window.navigator.onLine = false;
         clock.window.dispatchEvent(new Event("offline"));

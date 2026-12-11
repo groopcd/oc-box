@@ -19,7 +19,7 @@ const readChallenge = "/oc-box/studio/read/challenge/";
 const readConfirm = "/oc-box/studio/read/confirm/";
 const readTimeout = 8000;
 const followDelay = 2500;
-const followWindow = 300_000;
+const followWindow = 600_000;
 const operations = {
   status: { capability: "status", limit: 2048 },
   sessions: { capability: "sessions", limit: 16 * 1024 },
