@@ -435,8 +435,10 @@ def _geometry(read, view, shape, seed_point, copy_point):
     _require(
         upper.bottom <= lower.y + 1
         and header.bottom <= upper.y
-        and visible.contains(upper, 1)
-        and visible.contains(lower, 1)
+        and visible.contains(upper)
+        and visible.y + 1 <= upper.y < upper.bottom <= visible.bottom - 1
+        and visible.contains(lower)
+        and visible.y + 1 <= lower.y < lower.bottom <= visible.bottom - 1
         # MC permits a 5px overflow-clip margin on the mounted row wrapper.
         and all(row.bottom <= upper.y + 5 for row in row_rects[: index - 1])
         and all(lower.bottom <= row.y + 5 for row in row_rects[index + 1 :])
