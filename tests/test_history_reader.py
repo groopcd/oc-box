@@ -2063,6 +2063,130 @@ class EnvironmentTests(unittest.TestCase):
                     "database-schema",
                 )
 
+    def test_2x_capability_tables_admit_inert_legacy_drizzle_migrations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp) / "project"
+            project_dir.mkdir()
+            db_path = Path(tmp) / "host-v251.db"
+
+            def seed_db(con):
+                for statement in (
+                    AUTOMATION_SCHEMA,
+                    JOB_SCHEMA,
+                    KV_SCHEMA,
+                    "CREATE TABLE machine (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL, key TEXT)",
+                    "CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)",
+                    "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1)",
+                    "INSERT INTO migration VALUES ('20261209143635_add_env_secret', 2)",
+                    "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, name TEXT, "
+                    "icon_url TEXT, icon_url_override TEXT, icon_color TEXT, time_created INTEGER NOT NULL, "
+                    "time_updated INTEGER NOT NULL, time_initialized INTEGER, time_active INTEGER NOT NULL, "
+                    "time_archived INTEGER, sandboxes TEXT NOT NULL, commands TEXT)",
+                    "CREATE TABLE worktree (project_id TEXT NOT NULL, directory TEXT NOT NULL, "
+                    "strategy TEXT, time_created INTEGER NOT NULL, PRIMARY KEY (project_id, directory))",
+                    "CREATE TABLE space (space TEXT NOT NULL, key TEXT NOT NULL, value TEXT, revision INTEGER NOT NULL, PRIMARY KEY (space, key))",
+                    "INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0)",
+                    "CREATE TABLE blob_v2 (id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL, "
+                    "mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, width INTEGER, "
+                    "height INTEGER, duration_ms INTEGER, metadata TEXT, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                    "CREATE TABLE session_v2 (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session_message (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE session_part (id TEXT PRIMARY KEY)",
+                    "CREATE TABLE env_secret (id TEXT PRIMARY KEY, name TEXT NOT NULL, scope TEXT NOT NULL, "
+                    "scope_key TEXT NOT NULL, project_id TEXT, value TEXT NOT NULL, "
+                    "time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+                ):
+                    con.execute(statement)
+
+            # Classic Drizzle schema (with AUTOINCREMENT -> sqlite_sequence) on early-2.x upgraded host DB.
+            with contextlib.closing(sqlite3.connect(db_path)) as con:
+                seed_db(con)
+                con.execute(
+                    "CREATE TABLE __drizzle_migrations ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, created_at NUMERIC)"
+                )
+                con.execute(
+                    "INSERT INTO __drizzle_migrations (hash, created_at) VALUES ('abc', 1770000000000)"
+                )
+                con.commit()
+                self.assertIn(
+                    "__drizzle_migrations", reader._check_2x_capability_tables(con)
+                )
+                self.assertIsNone(
+                    reader._history_source_2x_refusal(con, str(project_dir))
+                )
+            db_path.chmod(0o600)
+            reader._check_database(db_path, version="2.5.1", capability_2x=False)
+
+            # Named Drizzle schema variant is also admitted.
+            with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                seed_db(con)
+                con.execute(
+                    "CREATE TABLE __drizzle_migrations ("
+                    "id INTEGER PRIMARY KEY, hash TEXT, created_at INTEGER, name TEXT)"
+                )
+                self.assertIn(
+                    "__drizzle_migrations", reader._check_2x_capability_tables(con)
+                )
+
+                # V1 tables alongside __drizzle_migrations still require completed v1-v2 marker.
+                con.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
+                with self.assertRaisesRegex(reader.Refusal, "migration-state"):
+                    reader._check_2x_capability_tables(con)
+                con.execute(
+                    "INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}', 1, 1)"
+                )
+                self.assertIn(
+                    "__drizzle_migrations", reader._check_2x_capability_tables(con)
+                )
+
+                # Empty, corrupt, or missing native migration table fails closed.
+                con.execute("DELETE FROM migration")
+                with self.assertRaisesRegex(reader.Refusal, "migration-state"):
+                    reader._check_2x_capability_tables(con)
+                con.execute(
+                    "INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 0)"
+                )
+                with self.assertRaisesRegex(reader.Refusal, "migration-state"):
+                    reader._check_2x_capability_tables(con)
+                con.execute("DROP TABLE migration")
+                with self.assertRaisesRegex(reader.Refusal, "migration-state"):
+                    reader._check_2x_capability_tables(con)
+
+            # Unexpected/non-Drizzle columns, wrong types, generated columns, views,
+            # and triggers fail closed.
+            for bad_ddl in (
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, created_at NUMERIC, extra TEXT)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT)",
+                "CREATE TABLE __drizzle_migrations (created_at NUMERIC)",
+                "CREATE TABLE __drizzle_migrations (name TEXT)",
+                "CREATE TABLE __drizzle_migrations (id TEXT, hash TEXT, created_at NUMERIC)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash BLOB, created_at NUMERIC)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, created_at BLOB)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, created_at NUMERIC, name INTEGER)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, name TEXT GENERATED ALWAYS AS (hash) STORED)",
+                "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT, name TEXT GENERATED ALWAYS AS (hash) VIRTUAL)",
+                "CREATE VIEW __drizzle_migrations AS SELECT 1 AS created_at",
+            ):
+                with self.subTest(ddl=bad_ddl):
+                    with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                        seed_db(con)
+                        con.execute(bad_ddl)
+                        with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                            reader._check_2x_capability_tables(con)
+
+            with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                seed_db(con)
+                con.execute(
+                    "CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC)"
+                )
+                con.execute(
+                    "CREATE TRIGGER trg_drizzle AFTER INSERT ON __drizzle_migrations BEGIN SELECT 1; END"
+                )
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+
     def test_guarded_purge_requires_completed_legacy_auth_migration_evidence(self):
         with contextlib.closing(sqlite3.connect(":memory:")) as connection:
             connection.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
