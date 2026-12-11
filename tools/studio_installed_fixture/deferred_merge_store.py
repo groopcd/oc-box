@@ -35,6 +35,9 @@ _require = merge._require
 _DB_DIR = (".local", "share", "opencode")
 _SQLITE = frozenset((*delta.live._FILES, prepared._DB + "-journal"))
 _ACCESS_OR_CHANGE = 0x00000FFF  # access, open, writes, closes, moves, create/delete
+_SELECTIVE_CHANGE = (
+    0x00000FCE  # writes, moves, create/delete/attrib (no read-only churn)
+)
 _WATCH_FAILURE = 0x0000E000  # unmount, overflow, ignored
 _EVENT = struct.Struct("=iIII")
 _REGISTRY_MIRROR = frozenset(
@@ -356,9 +359,8 @@ class MirrorWatch:
         self._fd, add = _watch_fd(stack)
         self._watches = {}
         for pin, selective in (*roots, *((pin, None) for pin in leaves)):
-            watch = add(
-                self._fd, os.fsencode(f"/proc/self/fd/{pin.fd}"), _ACCESS_OR_CHANGE
-            )
+            mask = _ACCESS_OR_CHANGE if selective is None else _SELECTIVE_CHANGE
+            watch = add(self._fd, os.fsencode(f"/proc/self/fd/{pin.fd}"), mask)
             _require(watch >= 0 and watch not in self._watches)
             self._watches[watch] = selective
         self.sample(deadline)
@@ -377,23 +379,26 @@ class MirrorWatch:
         return _digest(b"studio-synthetic-host-mirror-v1", rows)
 
     def _idle(self):
-        try:
-            raw = os.read(self._fd, 64 * 1024)
-        except BlockingIOError:
-            return
-        _require(bool(raw))
-        offset = 0
-        while offset < len(raw):
-            watch, mask, _, size = _EVENT.unpack_from(raw, offset)
-            offset += _EVENT.size
-            end = offset + size
-            _require(
-                end <= len(raw) and not mask & _WATCH_FAILURE and watch in self._watches
-            )
-            name = os.fsdecode(raw[offset:end].split(b"\0", 1)[0])
-            selective = self._watches[watch]
-            _require(selective is not None and name not in selective)
-            offset = end
+        for _ in range(16):
+            try:
+                raw = os.read(self._fd, 64 * 1024)
+            except BlockingIOError:
+                return
+            _require(bool(raw))
+            offset = 0
+            while offset < len(raw):
+                watch, mask, _, size = _EVENT.unpack_from(raw, offset)
+                offset += _EVENT.size
+                end = offset + size
+                _require(
+                    end <= len(raw)
+                    and not mask & _WATCH_FAILURE
+                    and watch in self._watches
+                )
+                name = os.fsdecode(raw[offset:end].split(b"\0", 1)[0])
+                selective = self._watches[watch]
+                _require(selective is not None and name not in selective)
+                offset = end
         # No unlimited drain in the face of unrelated registry churn.
         _require(not select.select([self._fd], [], [], 0)[0])
 
