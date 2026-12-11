@@ -653,8 +653,39 @@ def _browser_point(browser, binding, target, deadline, *, document=None):
         and binding._child.pid == browser.check_current() == target.pid,
         category,
     )
-    binding.recheck(deadline=deadline)
     anchors = binding._anchors
+
+    def check_frames():
+        if document is None:
+            binding.recheck(deadline=deadline)
+            return
+        from . import stock_terminal_window as term_window
+        from . import stock_window
+
+        with binding._pinned_read(deadline=deadline) as read:
+            _require(read.bus_id() == anchors.bus_id, category)
+            frames = term_window._frames(
+                read, anchors, binding._child.pid, binding._labels, 2
+            )
+            _require(
+                term_window._chrome(
+                    read, anchors, anchors.frame, binding._url, stock_window._STUDIO
+                )
+                == anchors,
+                category,
+            )
+            (popup_frame,) = frames - {anchors.frame}
+            popup = term_window._chrome(
+                read,
+                anchors,
+                popup_frame,
+                stock_window._BLANK_URL,
+                term_window._TITLE,
+                popup=True,
+            )
+            _require(popup.document == document, category)
+
+    check_frames()
     target_doc = anchors.document if document is None else document
     with binding._pinned_read(deadline=deadline) as read:
         _require(read.bus_id() == anchors.bus_id, category)
@@ -680,7 +711,7 @@ def _browser_point(browser, binding, target, deadline, *, document=None):
         and y <= target.root_y < y + height,
         category,
     )
-    binding.recheck(deadline=deadline)
+    check_frames()
     return rect
 
 

@@ -450,6 +450,7 @@ def _drive_v3_terminal(
                 browser,
                 window,
                 _until(term_deadline, 10),
+                session=clicks._session,
                 point=plan.point("terminal-redock"),
             )
             redocked = movement.redock_popup(
@@ -508,8 +509,11 @@ def _drive_v3_terminal(
     )
 
 
-def _popup_xid(browser, main_xid, deadline, *, point=None):
+def _popup_xid(browser, main_xid, deadline, *, session, point=None):
     """Find the single focused browser popup X11 window distinct from main_xid."""
+    from contextlib import ExitStack
+    from pathlib import Path
+
     from . import x11_collect as collect
 
     env = stock_browser._environment(browser._home, browser._desktop)
@@ -517,15 +521,23 @@ def _popup_xid(browser, main_xid, deadline, *, point=None):
     _require(isinstance(display, str) and display.startswith(":") and auth is not None)
     display_num = display[1:]
     socket_path = collect._X_SOCKETS / ("X" + display_num)
-    from contextlib import ExitStack
-    from pathlib import Path
 
     with ExitStack() as files:
         raw = collect._connect(files, socket_path, deadline)
+        server = collect._Server(files, socket_path, raw)
+        seat = collect._login_session(
+            session, display, deadline, server_pid=server.peer[0]
+        )
         cookie, _ = collect._authority(
-            files, Path(auth), display_num, deadline=deadline
+            files,
+            Path(auth),
+            display_num,
+            server=server,
+            vt=seat[1],
+            deadline=deadline,
         )
         wire = collect._Wire(raw, cookie, deadline)
+        del cookie
         focused = collect._focus(wire, deadline)
         candidate = (
             collect._pointer_leaf(wire, wire.root, point, deadline)
