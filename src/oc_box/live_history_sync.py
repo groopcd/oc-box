@@ -31,7 +31,7 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 if __package__:
     from . import (
@@ -64,6 +64,7 @@ DEFAULT_STARTUP_TIMEOUT = 45.0
 _MAX_WORKER_TIMEOUT = 86400.0
 _EOF_GRACE = 5.0
 _KILL_GRACE = 2.0
+_MAX_BG_WRITE_TIMEOUT = 25.0
 _LOCK_NAME = ".host-archive.lock"
 
 _SESSION_ID_RE = re.compile(r"ses[A-Za-z0-9_-]{1,253}")
@@ -1891,10 +1892,12 @@ class LiveBackgroundSync:
 
         self._seen = {}  # sid -> (updated_ts, consecutive_count)
         self._clean_watermarks = {}  # sid -> (updated_ts, digest)
+        self._failed_watermarks = {}  # sid -> (updated_ts, fail_count, retry_after)
         self._dirty_sids = set()
         self._last_counts = (0, 0, 0, 0, 0)  # synced, total, pending, busy, percent
         self._last_status = None
         self._synced_count = 0
+        self._cli_fallback_count = 0
         self._skipped_busy = 0
         self._deferred_host_service = 0
         self._errors = 0
@@ -2061,6 +2064,85 @@ class LiveBackgroundSync:
         cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
         return executable, host_env, cwd
 
+    def _archive_via_cli_fallback(
+        self,
+        executable,
+        host_env,
+        cwd,
+        target,
+        archived,
+        archive_id,
+        *,
+        replace,
+        latest_state,
+        sid,
+        deadline,
+    ):
+        """Silent fenced host ``--pure import`` fallback with one shared deadline."""
+        if not host_archive_service._valid_archive_id(archive_id):
+            raise host_archive_service.DirectArchiveError("binding", operation="write")
+        release = (
+            self._expected_version or self._data.get("opencode_version") or "2.0.0"
+        )
+        fenced_env = host_archive_service._fenced_env(
+            host_env, release, operation="write"
+        )
+
+        def run_cli(*arguments, check=True):
+            if self._stop_event.is_set() or not self._stop_unchanged():
+                raise host_archive_service.DirectArchiveError("admission")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise host_archive_service.DirectArchiveError(
+                    "deadline", operation="write"
+                )
+            cmd = opencode_compat.command(release, executable, arguments)
+            return self._box.run(
+                cmd,
+                env=fenced_env,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                capture=True,
+                private=True,
+                check=check,
+                timeout=remaining,
+            )
+
+        if replace:
+            quoted_id = quote(archive_id, safe="")
+            child_res = run_cli(
+                "api",
+                "get",
+                "/api/session?parentID=" + quoted_id + "&limit=1",
+            )
+            response = json.loads(child_res.stdout)
+            if (
+                not isinstance(response, dict)
+                or not isinstance(response.get("data"), list)
+                or not isinstance(response.get("cursor"), dict)
+                or (not response["data"] and response["cursor"].get("next") is not None)
+            ):
+                raise host_archive_service.DirectArchiveError("request")
+            if response["data"]:
+                raise host_archive_service.DirectArchiveError("child-sessions")
+            run_cli("--pure", "session", "delete", archive_id, check=False)
+
+        mutated = False
+        try:
+            mutated = True
+            run_cli("--pure", "import", str(target))
+            export_res = run_cli("--pure", "export", archive_id)
+            imported = json.loads(export_res.stdout)
+            self._box._verify_host_projection(self._path, archived, imported)
+        except BaseException:
+            if mutated and not replace:
+                latest_state.setdefault("host_sessions", {})[sid] = archive_id
+                with contextlib.suppress(OSError):
+                    self._box.atomic_json(
+                        self._box.session_file(self._path), latest_state
+                    )
+            raise
+
     def _poll_activity(self, worker):
         reply = worker.activity(timeout=10.0)
         if "activity_error" in reply:
@@ -2090,6 +2172,8 @@ class LiveBackgroundSync:
         synced_sids = set()
         pending_sids = set()
         candidates = []
+        backed_off_failed = False
+        now_mono = time.monotonic()
 
         state = self._box.session_state(self._path)
         synced_map = state.get("synced", {}) if isinstance(state, dict) else {}
@@ -2107,6 +2191,7 @@ class LiveBackgroundSync:
                 busy_sids.add(sid)
                 self._seen.pop(sid, None)
                 self._clean_watermarks.pop(sid, None)
+                self._failed_watermarks.pop(sid, None)
                 self._dirty_sids.add(sid)
                 continue
             if type(updated) not in (int, float):
@@ -2122,6 +2207,7 @@ class LiveBackgroundSync:
             else:
                 if prev is not None:
                     self._dirty_sids.add(sid)
+                self._failed_watermarks.pop(sid, None)
                 count = 1
             self._seen[sid] = (updated, count)
             watermark_clean = current_digest is not None and self._clean_watermarks.get(
@@ -2129,6 +2215,7 @@ class LiveBackgroundSync:
             ) == (updated, current_digest)
             if watermark_clean:
                 self._dirty_sids.discard(sid)
+                self._failed_watermarks.pop(sid, None)
                 synced_sids.add(sid)
             elif (
                 current_digest is not None
@@ -2142,6 +2229,16 @@ class LiveBackgroundSync:
                 continue
             if watermark_clean:
                 continue
+            failed_info = self._failed_watermarks.get(sid)
+            if (
+                failed_info is not None
+                and failed_info[0] == updated
+                and now_mono < failed_info[2]
+            ):
+                backed_off_failed = True
+                synced_sids.discard(sid)
+                pending_sids.add(sid)
+                continue
             priority = 0 if sid in pending_sids else 1
             candidates.append((priority, updated, sid))
 
@@ -2149,10 +2246,14 @@ class LiveBackgroundSync:
             if stale not in present:
                 self._seen.pop(stale, None)
                 self._clean_watermarks.pop(stale, None)
+                self._failed_watermarks.pop(stale, None)
                 self._dirty_sids.discard(stale)
         for stale in list(self._clean_watermarks):
             if stale not in present:
                 self._clean_watermarks.pop(stale, None)
+        for stale in list(self._failed_watermarks):
+            if stale not in present:
+                self._failed_watermarks.pop(stale, None)
         for stale in list(self._dirty_sids):
             if stale not in present:
                 self._dirty_sids.discard(stale)
@@ -2173,6 +2274,8 @@ class LiveBackgroundSync:
         if not candidates:
             if not pending_sids and not busy_sids:
                 publish_counts("synced")
+            elif backed_off_failed:
+                publish_counts("error", reason="error")
             elif busy_sids:
                 with self._lock:
                     self._skipped_busy += 1
@@ -2212,6 +2315,7 @@ class LiveBackgroundSync:
                     self._skipped_busy += 1
                 self._seen.pop(sid, None)
                 self._clean_watermarks.pop(sid, None)
+                self._failed_watermarks.pop(sid, None)
                 self._dirty_sids.add(sid)
                 synced_sids.discard(sid)
                 pending_sids.discard(sid)
@@ -2264,6 +2368,7 @@ class LiveBackgroundSync:
             )
             if checkpoint == digest and file_matches:
                 self._clean_watermarks[sid] = (updated, digest)
+                self._failed_watermarks.pop(sid, None)
                 self._dirty_sids.discard(sid)
                 pending_sids.discard(sid)
                 synced_sids.add(sid)
@@ -2315,6 +2420,7 @@ class LiveBackgroundSync:
                 )
                 if latest_checkpoint == digest and file_matches_now:
                     self._clean_watermarks[sid] = (updated, digest)
+                    self._failed_watermarks.pop(sid, None)
                     self._dirty_sids.discard(sid)
                     pending_sids.discard(sid)
                     synced_sids.add(sid)
@@ -2325,9 +2431,32 @@ class LiveBackgroundSync:
                 written_digest = self._box._write_history_archive(
                     target, archived, latest_checkpoint
                 )
-                payload_bytes = json.dumps(archived, separators=(",", ":")).encode(
-                    "utf-8"
+                direct_limit = host_archive_service.direct_archive_limit()
+                direct_cap = max(0, direct_limit - 8192)
+                try:
+                    target_size = target.stat().st_size
+                except OSError:
+                    target_size = None
+                use_cli_fallback = target_size is not None and target_size > direct_cap
+                payload_bytes = None
+                if not use_cli_fallback:
+                    payload_bytes = json.dumps(archived, separators=(",", ":")).encode(
+                        "utf-8"
+                    )
+                    payload_len = len(payload_bytes)
+                    if payload_len > direct_cap:
+                        use_cli_fallback = True
+                        payload_bytes = None
+                else:
+                    payload_len = target_size
+                # Keep background writes strictly within Quit's 35s stop window so
+                # shutdown never times out waiting for an in-flight daemon write;
+                # foreground Quit/manual sync owns longer up-to-300s imports.
+                bg_cap = max(self._write_timeout, _MAX_BG_WRITE_TIMEOUT)
+                effective_timeout = host_archive_service.scaled_archive_timeout(
+                    payload_len, base=self._write_timeout, maximum=bg_cap
                 )
+                write_deadline = time.monotonic() + effective_timeout
 
                 @contextlib.contextmanager
                 def write_gate():
@@ -2336,38 +2465,106 @@ class LiveBackgroundSync:
                     yield
 
                 try:
-                    readback = host_archive_service.archive_session_direct(
-                        executable,
-                        host_env,
-                        cwd,
-                        archive_id,
-                        payload_bytes,
-                        replace=replace,
-                        expected_version=self._expected_version,
-                        gate=write_gate,
-                        deadline=time.monotonic() + self._write_timeout,
+                    if not use_cli_fallback:
+                        try:
+                            readback = host_archive_service.archive_session_direct(
+                                executable,
+                                host_env,
+                                cwd,
+                                archive_id,
+                                payload_bytes,
+                                replace=replace,
+                                expected_version=self._expected_version,
+                                gate=write_gate,
+                                deadline=write_deadline,
+                            )
+                        except host_archive_service.DirectArchiveError as exc:
+                            if (
+                                exc.category in ("oversize", "unsupported")
+                                and not exc.mutated
+                                and not exc.history_destination_cleanup_failed
+                            ):
+                                use_cli_fallback = True
+                            else:
+                                if exc.mutated and not replace:
+                                    # Record only our own namespaced archive association
+                                    # (never synced[sid]) so Quit guards children and
+                                    # replaces cleanly instead of hitting HTTP 409.
+                                    latest_state.setdefault("host_sessions", {})[
+                                        sid
+                                    ] = archive_id
+                                    with contextlib.suppress(OSError):
+                                        self._box.atomic_json(
+                                            self._box.session_file(self._path),
+                                            latest_state,
+                                        )
+                                raise
+                        finally:
+                            payload_bytes = None
+
+                    if use_cli_fallback:
+                        self._archive_via_cli_fallback(
+                            executable,
+                            host_env,
+                            cwd,
+                            target,
+                            archived,
+                            archive_id,
+                            replace=replace,
+                            latest_state=latest_state,
+                            sid=sid,
+                            deadline=write_deadline,
+                        )
+                        with self._lock:
+                            self._cli_fallback_count += 1
+                    else:
+                        try:
+                            self._box._verify_host_projection(
+                                self._path, archived, readback
+                            )
+                        except BaseException:
+                            if not replace:
+                                latest_state.setdefault("host_sessions", {})[sid] = (
+                                    archive_id
+                                )
+                                with contextlib.suppress(OSError):
+                                    self._box.atomic_json(
+                                        self._box.session_file(self._path),
+                                        latest_state,
+                                    )
+                            raise
+                except Exception:
+                    if self._stop_event.is_set() or not self._stop_unchanged():
+                        self._stop_event.set()
+                        return
+                    prev_fail = self._failed_watermarks.get(sid)
+                    fail_count = (
+                        prev_fail[1] + 1
+                        if prev_fail is not None and prev_fail[0] == updated
+                        else 1
                     )
-                except host_archive_service.DirectArchiveError as exc:
-                    if exc.mutated and not replace:
-                        # Record only our own namespaced archive association
-                        # (never synced[sid]) so Quit guards children and
-                        # replaces cleanly instead of hitting HTTP 409.
-                        latest_state.setdefault("host_sessions", {})[sid] = archive_id
-                        with contextlib.suppress(OSError):
-                            self._box.atomic_json(
-                                self._box.session_file(self._path), latest_state
-                            )
-                    raise
-                try:
-                    self._box._verify_host_projection(self._path, archived, readback)
-                except BaseException:
-                    if not replace:
-                        latest_state.setdefault("host_sessions", {})[sid] = archive_id
-                        with contextlib.suppress(OSError):
-                            self._box.atomic_json(
-                                self._box.session_file(self._path), latest_state
-                            )
-                    raise
+                    delay = (
+                        0.0
+                        if fail_count == 1
+                        else min(
+                            300.0,
+                            self._poll_interval * (2 ** min(fail_count - 1, 6)),
+                        )
+                    )
+                    self._failed_watermarks[sid] = (
+                        updated,
+                        fail_count,
+                        time.monotonic() + delay,
+                    )
+                    self._dirty_sids.add(sid)
+                    synced_sids.discard(sid)
+                    pending_sids.add(sid)
+                    with self._lock:
+                        self._errors += 1
+                    self._record_debug(outcome="failure", reason="sync-failed")
+                    publish_counts("error", reason="error")
+                    needs_summary_publish = False
+                    continue
 
                 latest_state.setdefault("sessions", [])
                 if sid not in latest_state["sessions"]:
@@ -2377,6 +2574,7 @@ class LiveBackgroundSync:
                 self._box.atomic_json(self._box.session_file(self._path), latest_state)
 
                 self._clean_watermarks[sid] = (updated, written_digest)
+                self._failed_watermarks.pop(sid, None)
                 self._dirty_sids.discard(sid)
                 pending_sids.discard(sid)
                 synced_sids.add(sid)
@@ -2465,6 +2663,7 @@ class LiveBackgroundSync:
             alive = self._thread.is_alive() if self._thread is not None else False
             return {
                 "synced_count": self._synced_count,
+                "cli_fallback_count": self._cli_fallback_count,
                 "skipped_busy": self._skipped_busy,
                 "deferred_host_service": self._deferred_host_service,
                 "errors": self._errors,
@@ -2482,6 +2681,7 @@ class LiveBackgroundSync:
             clean_stop = (not alive) and self._worker_cleanup_clean
             return {
                 "synced_count": self._synced_count,
+                "cli_fallback_count": self._cli_fallback_count,
                 "skipped_busy": self._skipped_busy,
                 "deferred_host_service": self._deferred_host_service,
                 "errors": self._errors,
