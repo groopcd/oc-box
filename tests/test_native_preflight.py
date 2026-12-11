@@ -547,7 +547,13 @@ class PreflightTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def studio(
-        self, *, admission=b"T", receipts=(b"K", b"G"), stage_clean=True, finish=b"F"
+        self,
+        *,
+        admission=b"T",
+        receipts=(b"K", b"G"),
+        stage_clean=True,
+        finish=b"F",
+        extra_env=(),
     ):
         sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with sender, receiver, open(sys.executable, "rb") as elf:
@@ -574,7 +580,7 @@ class PreflightTests(unittest.TestCase):
                 row = path.lstat()
                 store.append((path, row.st_dev, row.st_ino))
             engine = runtime_safeguard.ReviewedEngine(
-                (("HOME", "/example/home"),),
+                (("HOME", "/example/home"), *extra_env),
                 lambda: (f"/proc/{pid}/fd/{elf.fileno()}", "--remote=false"),
                 tuple(store),
             )
@@ -715,6 +721,22 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(len(create), 2)
         self.assertIn("--network=none", create[1])
         self.assertFalse(self.engine.objects or self.scratch.exists())
+
+    def test_studio_preserves_reviewed_containers_conf_via_override(self):
+        reviewed_conf = "/example/store/containers.conf"
+        with self.studio(extra_env=(("CONTAINERS_CONF", reviewed_conf),)) as (
+            check,
+            observed,
+            _,
+        ):
+            self.assertEqual(check(), PROOF)
+        self.assertEqual(observed, ["admission", "removal", "probe-cleanup"])
+        for _, env, _, _ in self.engine.calls:
+            self.assertEqual(env["CONTAINERS_CONF"], reviewed_conf)
+            self.assertEqual(
+                env["CONTAINERS_CONF_OVERRIDE"],
+                str(self.scratch / "home/.config/containers/containers.conf"),
+            )
 
     def test_studio_wrong_admission_never_attaches(self):
         with self.studio(admission=b"X", stage_clean=False) as (check, observed, _):

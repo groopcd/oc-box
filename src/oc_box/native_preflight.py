@@ -1636,6 +1636,9 @@ def _backend(root, reference, *, studio=None, engine=None, still_accepted=None):
         env = _private_env(root, reviewed)
         if "CONTAINERS_STORAGE_CONF" in reviewed:
             env["CONTAINERS_STORAGE_CONF"] = reviewed["CONTAINERS_STORAGE_CONF"]
+        if "CONTAINERS_CONF" in reviewed:
+            env["CONTAINERS_CONF_OVERRIDE"] = env["CONTAINERS_CONF"]
+            env["CONTAINERS_CONF"] = reviewed["CONTAINERS_CONF"]
         prefix = podman()
         template = (
             "{{.Host.Security.Rootless}}\n{{.Host.ServiceIsRemote}}\n"
