@@ -162,6 +162,39 @@ class _Trace:
     def _event(status):
         return status >> 16 if os.WIFSTOPPED(status) else 0
 
+    def _reap_dying_threads(self):
+        """Reap orphaned zombie sibling threads whose PTRACE_EVENT_CLONE raced exit_group."""
+        reaped = False
+        for tid, group in tuple(self.tasks.items()):
+            if tid != group or tid == self.owner.pid or tid in self.stopped:
+                continue
+            try:
+                status = egress._read(Path(f"/proc/{tid}/status"), 16384)
+            except (OSError, ValueError):
+                continue
+            if b"\nState:\tZ " not in status and not status.startswith(b"State:\tZ "):
+                continue
+            try:
+                entries = os.listdir(f"/proc/{tid}/task")
+            except OSError:
+                continue
+            for name in entries:
+                if not name.isdecimal():
+                    continue
+                sub = int(name)
+                if sub == tid or sub in self.tasks:
+                    continue
+                try:
+                    if _task_group(sub) != tid:
+                        continue
+                    found, sub_status = os.waitpid(sub, _WALL | os.WNOHANG)
+                except (OSError, ValueError):
+                    continue
+                if found == sub:
+                    protocol.require(not os.WIFSTOPPED(sub_status))
+                    reaped = True
+        return reaped
+
     def _next(self, deadline, *, selected=None, draining=False):
         # Exact TIDs only: there is also a direct guardian child in this process.
         while monotonic_ns() < deadline:
@@ -185,6 +218,8 @@ class _Trace:
                     else:
                         self.tasks.pop(tid, None)
                     return found, status
+            if selected is None and self._reap_dying_threads():
+                continue
             if draining and not self.tasks:
                 break
             select.select(
