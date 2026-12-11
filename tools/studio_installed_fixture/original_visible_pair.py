@@ -13,7 +13,7 @@ from . import stock_window as ax
 
 
 _UNVERIFIED = "stock-original-visible-pair-unverified"
-_PARENT_LIMIT = 24
+_PARENT_LIMIT = 36
 _ROW_LIMIT = 12
 _SCREEN_LIMIT = 32767
 _CROP_WIDTH = 512
@@ -289,6 +289,36 @@ def _row_part(tree, row, *, assistant):
     return False, (row, wrapper, row_box, turn, lane, branch, part)
 
 
+def _bubble_leaf(tree, bubble):
+    read = tree.read
+    children = tree.children(bubble)
+    _require(1 <= len(children) <= 2)
+    if len(children) == 2:
+        opt = children[1][0]
+        opt_markup = read.markup(opt)
+        _require(
+            (opt_markup == {"tag": "span"} and read.role(opt) in (_REGION | _STATIC))
+            or (
+                opt_markup.get("tag") == "button"
+                and opt_markup.get("class", "") == ""
+                and read.role(opt) == "push button"
+                and read.name(opt) == "More actions"
+            )
+        )
+    node = children[0][0]
+    spans = []
+    # Yu (ru) -> Zu wraps user prompt text in up to two unclassed <span>s;
+    # Zu's click listener forces an AX node in both Blink and Gecko.
+    while len(spans) < 2 and read.markup(node) == {"tag": "span"}:
+        _require(read.role(node) in (_REGION | _STATIC) and ax._shown(read, node))
+        spans.append(node)
+        (node,) = _children(tree, node, 1)
+    _require(
+        read.role(node) in _STATIC and ax._shown(read, node) and not tree.children(node)
+    )
+    return (*spans, node)
+
+
 def _user(tree, row):
     pruned, path = _row_part(tree, row, assistant=False)
     if pruned:
@@ -302,33 +332,30 @@ def _user(tree, row):
             _require(tree.read.role(node) in _STATIC and not tree.children(node))
         body = _div(tree, children[0][0])
         (_, bubble) = _div_chain(tree, body, ())
-        b_children = tree.children(bubble)
-        _require(1 <= len(b_children) <= 2)
-        if len(b_children) == 2:
-            opt = b_children[1][0]
-            opt_tag = tree.read.markup(opt).get("tag")
-            _require(
-                opt_tag == "span"
-                or (
-                    opt_tag == "button"
-                    and tree.read.role(opt) == "push button"
-                    and tree.read.name(opt) == "More actions"
-                )
-            )
-        first = b_children[0][0]
-        if tree.read.markup(first).get("tag") == "span":
-            leaf = _leaf(tree, first)
-            return turn, (*path, body, bubble, first, leaf), (bubble, first, leaf)
-        leaf = _leaf(tree, bubble, tail="span")
-        return turn, (*path, body, bubble, leaf), (bubble, leaf)
+        tail = _bubble_leaf(tree, bubble)
+        return turn, (*path, body, bubble, *tail), (bubble, *tail)
     # The last singleton is the user-message component. Its first branch
     # is the plain text bubble; an exposed second metadata branch must be
     # unshown. Attachments, /goal, folds and mixed leaves are unsupported.
-    body = _div(tree, _one_with_unshown_tail(tree, path[-1], "div"))
+    part = path[-1]
+    children = tree.children(part)
+    _require(1 <= len(children) <= 4)
+    if not (
+        len(children) == 2
+        and tree.read.markup(children[1][0]) == {"tag": "div"}
+        and tree.read.role(children[1][0]) in _REGION
+    ):
+        for node, _ in children[1:]:
+            _require(
+                tree.read.role(node) in _STATIC
+                and not tree.read.markup(node).get("tag")
+                and not tree.children(node)
+            )
+    body = _div(tree, children[0][0])
     (_, bubble) = _div_chain(tree, body, ())
-    # Wu may retain the unshown More actions span after the text.
-    leaf = _leaf(tree, bubble, tail="span")
-    return path[4], (*path, body, bubble, leaf), (bubble, leaf)
+    # Wu may retain the unshown More actions span/button after the text.
+    tail = _bubble_leaf(tree, bubble)
+    return path[4], (*path, body, bubble, *tail), (bubble, *tail)
 
 
 def _assistant(tree, row, hit):
@@ -357,9 +384,24 @@ def _assistant(tree, row, hit):
     (_, markdown) = _div_chain(tree, body, ())
     (paragraph,) = _children(tree, markdown, 1)
     _markup(tree, paragraph, "p", {"paragraph"})
-    # Mu may retain an unshown text-part-meta span after the tooltip.
-    tip = _one_with_unshown_tail(tree, copy, "span")
-    _div(tree, tip)
+    # Mu may retain text-part-meta after the tooltip as one <span>,
+    # blockified item <span>s, or flattened static hover-meta leaves.
+    copy_children = tree.children(copy)
+    _require(1 <= len(copy_children) <= 7)
+    for node, _ in copy_children[1:]:
+        node_markup = tree.read.markup(node)
+        _require(
+            (
+                node_markup == {"tag": "span"}
+                and tree.read.role(node) in (_REGION | _STATIC)
+            )
+            or (
+                tree.read.role(node) in _STATIC
+                and not node_markup.get("tag")
+                and not tree.children(node)
+            )
+        )
+    tip = _div(tree, copy_children[0][0])
     (button,) = _children(tree, tip, 1)
     _markup(tree, button, "button", {"push button"})
     _require(button == hit and tree.read.name(button) == "Copy response")
