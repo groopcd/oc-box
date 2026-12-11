@@ -17,7 +17,7 @@ import socket
 import stat
 import struct
 import subprocess
-from time import monotonic
+from time import monotonic, sleep
 
 
 _BUSCTL = Path("/usr/bin/busctl")
@@ -912,7 +912,20 @@ class _Read:
         return _ROLE_ALIASES.get(name, name)
 
     def markup(self, ref):
-        return _markup(self._query("call", ref, _AX, "GetAttributes", b"a{ss}"))
+        attrs = _markup(self._query("call", ref, _AX, "GetAttributes", b"a{ss}"))
+        if not attrs and self._document_url_attribute == "DocURL":
+            # Firefox's CacheTheWorld activates CacheDomain::DOMNodeIDAndClass
+            # asynchronously on the first GetAttributes call; re-read once warmed.
+            for _ in range(5):
+                if monotonic() >= self.deadline:
+                    break
+                sleep(0.05)
+                attrs = _markup(
+                    self._query("call", ref, _AX, "GetAttributes", b"a{ss}")
+                )
+                if attrs:
+                    break
+        return attrs
 
     def state(self, ref):
         data = self._query("call", ref, _AX, "GetState", b"au").split(b" ")
