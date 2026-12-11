@@ -873,6 +873,16 @@ class _Read:
                     continue
             if hit is None:
                 raise
+        # Chromium 157's CachingAsyncHitTest returns the document root itself
+        # while dispatching an async Blink HitTest after DOM/scroll changes.
+        if self._document_url_attribute == "URI" and hit == ref:
+            for _ in range(5):
+                if monotonic() >= self.deadline:
+                    break
+                sleep(0.05)
+                hit = _reference(query().split(b" "))
+                if hit != ref:
+                    break
         # Chromium 157's async Blink HitTest can return a button's inner
         # static text label leaf on recheck; step up one level only when the
         # direct parent on the same bus peer is a push/toggle button.
