@@ -199,12 +199,52 @@ def _seed_path(tree, document, point, timeline):
     read = tree.read
     start = path.index(timeline) + 1
     _require(len(path) > start)
-    _div(tree, path[start], _HEADER)
-    headings = [
-        node for node in path[start + 1 :] if read.markup(node).get("class") == _TITLE
+    if read.markup(path[start]).get("class") == _HEADER:
+        _div(tree, path[start], _HEADER)
+        headings = [
+            node
+            for node in path[start + 1 :]
+            if read.markup(node).get("class") == _TITLE
+        ]
+        _require(len(headings) == 1)
+        heading = _markup(tree, headings[0], "h1", {"heading"}, (_TITLE,))
+        (title_button,) = _children(tree, heading, 1)
+        _markup(
+            tree,
+            title_button,
+            "button",
+            {"push button"},
+            ("truncate hover:bg-v2-overlay-simple-overlay-hover",),
+        )
+        _require(path[-1] in (heading, title_button) or title_button in path)
+        return path, heading, title_button
+    # Blink AT-SPI GetAccessibleAtPoint does not honor z-30 over a later
+    # full-bleed scroll-view sibling when header carries pointer-events-none.
+    # Only when point lands on the timeline's scroll-view, resolve the exact
+    # sibling _HEADER child of timeline and locate its single _TITLE heading.
+    _div(tree, path[start], _SCROLL)
+    headers = [
+        node
+        for node, _ in tree.children(timeline)
+        if read.markup(node).get("class") == _HEADER
     ]
-    _require(len(headings) == 1)
-    heading = _markup(tree, headings[0], "h1", {"heading"}, (_TITLE,))
+    _require(len(headers) == 1)
+    header = _div(tree, headers[0], _HEADER)
+    found = []
+    stack = [(header, (header,))]
+    visited = 0
+    while stack:
+        node, trail = stack.pop()
+        visited += 1
+        _require(visited <= 64)
+        if read.markup(node).get("class") == _TITLE:
+            found.append(trail)
+            continue
+        for child, _ in reversed(tree.children(node)):
+            stack.append((child, (*trail, child)))
+    _require(len(found) == 1)
+    heading_trail = found[0]
+    heading = _markup(tree, heading_trail[-1], "h1", {"heading"}, (_TITLE,))
     (title_button,) = _children(tree, heading, 1)
     _markup(
         tree,
@@ -213,8 +253,7 @@ def _seed_path(tree, document, point, timeline):
         {"push button"},
         ("truncate hover:bg-v2-overlay-simple-overlay-hover",),
     )
-    _require(path[-1] in (heading, title_button) or title_button in path)
-    return path, heading, title_button
+    return (*path[:start], *heading_trail, title_button), heading, title_button
 
 
 def _row_part(tree, row, *, assistant):
