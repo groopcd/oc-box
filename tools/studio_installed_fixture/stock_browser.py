@@ -207,14 +207,15 @@ def _reviewed_images(browser, executable, executable_sha256):
 
 
 def verify_reviewed_inputs(browsers, *, deadline):
-    """Check both deployed launch profiles before either case can provision."""
+    """Check the deployed launch profiles before any case can provision."""
     _require(
-        type(browsers) is dict and browsers.keys() == {"brave", "firefox"},
+        type(browsers) is dict and browsers.keys() in ({"brave", "firefox"}, {"brave"}),
         "stock-browser-selection-unverified",
     )
     specs = tuple(
         _reviewed_images(browser, *browsers[browser])
         for browser in ("brave", "firefox")
+        if browser in browsers
     )
     with ExitStack() as files:
         pins = tuple(_pin(files, *item, deadline) for spec in specs for item in spec)

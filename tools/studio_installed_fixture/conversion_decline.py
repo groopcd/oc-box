@@ -845,7 +845,8 @@ def _admit(handoff, context, disk_mount, deadline, *, approval_check=None):
         and __name__ in __spec__.loader.fixtures
         and type(disk_mount) is FunctionType
         and type(__spec__.loader).load.__globals__["disk_mount"] is disk_mount
-        and handoff.profile == "studio-workspace-only-v2"
+        and handoff.profile
+        in ("studio-workspace-only-v2", "studio-workspace-only-v2-brave")
         and (
             type(context) is SimpleNamespace
             or type(context).__name__ == "_CaseExerciseContext"

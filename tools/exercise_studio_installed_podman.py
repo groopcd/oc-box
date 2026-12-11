@@ -67,6 +67,7 @@ _CASE_RUNNER = "--ordered-case-runner-fd"
 _CASE_EXERCISE = "--ordered-case-exercise-fd"
 _ORIGINAL_LIVE_CAPTURE = _FIXTURE_PACKAGE + ".original_live_capture"
 _BROWSERS = ("brave", "firefox")
+_V2_PROFILES = ("studio-workspace-only-v2", "studio-workspace-only-v2-brave")
 _ORIGINAL_CAPTURE_ADMISSION = _FIXTURE_PACKAGE + ".original_capture_admission"
 _XORG_CLICK_BROKER = _FIXTURE_PACKAGE + ".xorg_click_broker"
 _BROWSER_CASE = _FIXTURE_PACKAGE + ".browser_case"
@@ -705,7 +706,7 @@ def admission(args, runner, contract, opts, runner_pins, *, profile=None):
             for name in ("wheel", "sdist", "test_deps", "security")
         },
     }
-    workspace_v2 = profile == contract.WORKSPACE_ONLY_V2_PROFILE
+    workspace_v2 = profile in contract.WORKSPACE_ONLY_V2_PROFILES
     operator_original = "--allow-operator-original-send" in opts
     require(
         (args.preflight_image_archive is not None) == workspace_v2
@@ -845,7 +846,7 @@ def installed_identity(args, runner, source_git, identity, receipt, contract):
         launcher.startswith(b"#!" + os.fsencode(python) + b"\n")
         and os.access(args.oc_box, os.X_OK)
     )
-    if receipt.get("profile") == contract.WORKSPACE_ONLY_V2_PROFILE:
+    if receipt.get("profile") in contract.WORKSPACE_ONLY_V2_PROFILES:
         _, _, dependencies = runner.viewport_dependencies(
             contract, args.batch, receipt["test_deps_sha256"]
         )
@@ -902,12 +903,17 @@ def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
         receipt["exercise_provider_donors_sha256"],
     )
 
+    active_browsers = (
+        ("brave",)
+        if receipt.get("profile") == "studio-workspace-only-v2-brave"
+        else _BROWSERS
+    )
     require(
         type(receipt["browsers"]) is dict
-        and receipt["browsers"].keys() == set(_BROWSERS)
+        and receipt["browsers"].keys() == set(active_browsers)
     )
     browser_ids = set()
-    for name in _BROWSERS:
+    for name in active_browsers:
         path = getattr(args, name)
         row = receipt["browsers"][name]
         require(
@@ -929,7 +935,7 @@ def pinned_inputs(args, runner, prerequisite, opts, receipt, source_git):
         runner.system_elf(path, row["executable_sha256"])
         info = path.stat()
         browser_ids.add((info.st_dev, info.st_ino))
-    require(len(browser_ids) == len(_BROWSERS))
+    require(len(browser_ids) == len(active_browsers))
 
 
 class _FixtureImports:
@@ -1194,7 +1200,7 @@ class InstalledForeground:
             require(
                 type(archive_browser) is str
                 and archive_browser in _BROWSERS
-                and handoff.profile == "studio-workspace-only-v2"
+                and handoff.profile in _V2_PROFILES
                 and controls is None
                 and not case_plan
                 and environment
@@ -1224,7 +1230,7 @@ class InstalledForeground:
                     "session-backup": b"S",
                 }[archive_operation]
         if controls is not None:
-            require(handoff.profile == "studio-workspace-only-v2")
+            require(handoff.profile in _V2_PROFILES)
             (loader,) = sys.meta_path
             require(type(loader) is _FixtureImports and loader.handoff is handoff)
             control_module = loader.load(_FOREGROUND_CONTROLS)
@@ -1478,7 +1484,7 @@ class InstalledSendCase:
         _require_installed_send_driver(handoff, browser)
         (loader,) = sys.meta_path
         require(
-            handoff.profile == "studio-workspace-only-v2"
+            handoff.profile in _V2_PROFILES
             and type(loader) is _FixtureImports
             and loader.handoff is handoff
             and os.getppid() == handoff.parent
@@ -2119,7 +2125,7 @@ def prepare_installed_send_case(
     require(
         handoff is not None
         and handoff is _admitted_handoff
-        and handoff.profile == "studio-workspace-only-v2"
+        and handoff.profile in _V2_PROFILES
         and threading.current_thread() is threading.main_thread()
         and threading.active_count() == 1
         and os.getppid() == handoff.parent
@@ -2209,7 +2215,7 @@ class _InstalledWorkspaceArchive:
         require(
             type(loader) is _FixtureImports
             and loader.handoff is handoff
-            and handoff.profile == "studio-workspace-only-v2"
+            and handoff.profile in _V2_PROFILES
             and browser in _BROWSERS
             and original.store.browser == browser
             and type(deadline) in (float, int)
@@ -2645,7 +2651,7 @@ def prepare_installed_workspace_backup(handoff, browser, *, deadline):
     require(
         handoff is not None
         and handoff is _admitted_handoff
-        and handoff.profile == "studio-workspace-only-v2"
+        and handoff.profile in _V2_PROFILES
         and threading.current_thread() is threading.main_thread()
         and threading.active_count() == 1
         and os.getppid() == handoff.parent
@@ -2750,7 +2756,7 @@ def prepare_installed_workspace_restore(handoff, source, *, deadline):
     require(
         handoff is not None
         and handoff is _admitted_handoff
-        and handoff.profile == "studio-workspace-only-v2"
+        and handoff.profile in _V2_PROFILES
         and threading.current_thread() is threading.main_thread()
         and threading.active_count() == 1
         and os.getppid() == handoff.parent
@@ -2887,7 +2893,7 @@ def prepare_installed_session_backup(handoff, browser, *, deadline):
     require(
         handoff is not None
         and handoff is _admitted_handoff
-        and handoff.profile == "studio-workspace-only-v2"
+        and handoff.profile in _V2_PROFILES
         and threading.current_thread() is threading.main_thread()
         and threading.active_count() == 1
         and os.getppid() == handoff.parent
@@ -3012,7 +3018,7 @@ def _installed_child(
             and os.path.samefile(sys.executable, "/proc/self/exe")
         )
         if frame is not None:
-            require(handoff.profile == "studio-workspace-only-v2" and case_plan)
+            require(handoff.profile in _V2_PROFILES and case_plan)
             control_module = load(_FOREGROUND_CONTROLS)
             with control_module.child_controls(
                 frame,
@@ -3042,7 +3048,7 @@ def _installed_child(
                 )
             return
         if archive_browser is not None:
-            require(handoff.profile == "studio-workspace-only-v2")
+            require(handoff.profile in _V2_PROFILES)
             archive = load(_ARCHIVE_FOREGROUND)
             if archive_operation == "earlier-grant":
                 obs = archive.observe_earlier(
@@ -3139,7 +3145,7 @@ def require_live_drivers(handoff):
         handoff is not None
         and handoff is _admitted_handoff
         and handoff is _ordered_case_active
-        and getattr(handoff, "profile", None) == "studio-workspace-only-v2"
+        and getattr(handoff, "profile", None) in _V2_PROFILES
     ):
         raise LiveDriversUnavailable()
 
@@ -3352,7 +3358,7 @@ def admit_exercise(
     profile = runner.source_profile(initial_source, contract)
     require(
         not (stock_send or archive_browser is not None or ordered)
-        or profile == contract.WORKSPACE_ONLY_V2_PROFILE
+        or profile in contract.WORKSPACE_ONLY_V2_PROFILES
     )
     phase("admission-pin")
     receipt_sha, receipt = admission(
@@ -3449,7 +3455,7 @@ def run_workspace_only_v2_case(name, *, argv, deadline, context, ordered_runner=
     handoff, contract = admit_exercise(args, ordered_context=context)
     require(
         _admitted_handoff is None
-        and handoff.profile == contract.WORKSPACE_ONLY_V2_PROFILE
+        and handoff.profile in contract.WORKSPACE_ONLY_V2_PROFILES
         and type(deadline) in (int, float)
         and monotonic() < deadline < float("inf")
     )
@@ -4302,6 +4308,7 @@ def report_refusal(handoff, contract, receipt_sha):
         None: _BLOCKERS,
         contract.WORKSPACE_ONLY_PROFILE: _WORKSPACE_ONLY_BLOCKERS,
         contract.WORKSPACE_ONLY_V2_PROFILE: _WORKSPACE_ONLY_V2_BLOCKERS,
+        contract.WORKSPACE_ONLY_V2_BRAVE_PROFILE: _WORKSPACE_ONLY_V2_BLOCKERS,
     }[profile]
     runner.read_pin(args.admission, maximum=runner._ADMISSION_MAX, expected=receipt_sha)
     require(os.getppid() == handoff.parent and disk_mount(args.batch) == handoff.mount)

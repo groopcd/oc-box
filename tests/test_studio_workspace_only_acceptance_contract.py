@@ -21,11 +21,13 @@ from tools.studio_installed_fixture import case_worker_coordination as workers
 
 _PROFILE = contract.WORKSPACE_ONLY_PROFILE
 _V2_PROFILE = contract.WORKSPACE_ONLY_V2_PROFILE
+_V2_BRAVE_PROFILE = contract.WORKSPACE_ONLY_V2_BRAVE_PROFILE
 _ADMISSION_SHA = sha("synthetic admission")
 _RUNNER = "b" * 40
 
 
 def admission(profile=_PROFILE):
+    active_browsers = contract.profile_browsers(profile)
     source = {
         **_ADMISSION["source"],
         "version": "1.9.123.dev0+g2222222",
@@ -44,13 +46,13 @@ def admission(profile=_PROFILE):
         },
         **{key: sha(key) for key in contract._HANDOFF_HASHES},
         **{key: {"synthetic": sha(key)} for key in contract._HANDOFF_PIN_TABLES},
-        "browser_order": ["brave", "firefox"],
+        "browser_order": list(active_browsers),
         "browsers": {
-            key: {**value, "executable_sha256": sha(key)}
-            for key, value in _ADMISSION["browsers"].items()
+            key: {**_ADMISSION["browsers"][key], "executable_sha256": sha(key)}
+            for key in active_browsers
         },
     }
-    if profile == _V2_PROFILE:
+    if profile in contract.WORKSPACE_ONLY_V2_PROFILES:
         receipt[contract.VIEWPORT_DEPENDENCY_PINS] = {
             f"{name}/__init__.py": sha(name) for name in contract.VIEWPORT_DEPENDENCIES
         }
@@ -60,12 +62,13 @@ def admission(profile=_PROFILE):
 
 def synthetic_records(handoff):
     profile = handoff["profile"]
-    cases, manager_checks = (
-        (contract.WORKSPACE_ONLY_V2_CASES, oracle.WORKSPACE_ONLY_V2_CHECKS)
-        if profile == _V2_PROFILE
-        else (contract.WORKSPACE_ONLY_CASES, oracle.WORKSPACE_ONLY_CHECKS)
+    is_v2 = profile in contract.WORKSPACE_ONLY_V2_PROFILES
+    cases = contract._CASES_BY_PROFILE[profile]
+    manager_checks = (
+        oracle.WORKSPACE_ONLY_V2_CHECKS if is_v2 else oracle.WORKSPACE_ONLY_CHECKS
     )
     evidence = report()
+    evidence["cases"] = [case for case in evidence["cases"] if case["name"] in cases]
     evidence.update(
         format=contract.WORKSPACE_ONLY_FORMATS[profile]["observations"],
         profile=profile,
@@ -102,7 +105,7 @@ def synthetic_records(handoff):
                 repeat_stopped_turns_sha256=contract.workspace_only_turns_digest(turns),
             )
         scope = contract.workspace_only_scope_digest(fixture)
-        if profile == _V2_PROFILE:
+        if is_v2:
             snapshot = {
                 "scope_sha256": scope,
                 "workspace_state_sha256": sha(f"{name} workspace state"),
@@ -977,6 +980,35 @@ class RevisedWorkspaceOnlyEvidenceTests(unittest.TestCase):
         self.assertTrue(all(summary["cases"][0]["repeat_owner"].values()))
         self.assertNotIn(sha("repeat owner"), json.dumps(summary))
         self.assertNotIn("repeat_owner", summary["cases"][1])
+
+    def test_brave_only_v2_profile_accepts_three_ordered_cases_and_stays_distinct(self):
+        handoff = admission(_V2_BRAVE_PROFILE)
+        evidence = synthetic_records(handoff)
+        summary, complete = contract.workspace_only_observations(
+            json.dumps(evidence).encode(),
+            handoff,
+            _ADMISSION_SHA,
+            oracle,
+            profile=_V2_BRAVE_PROFILE,
+        )
+        self.assertTrue(complete)
+        self.assertEqual(handoff["browser_order"], ["brave"])
+        self.assertEqual(set(handoff["browsers"]), {"brave"})
+        self.assertEqual(
+            [row["name"] for row in summary["cases"]],
+            ["brave", "conversion-decline", "conversion-approve"],
+        )
+        self.assertEqual(
+            [row["provider_requests"] for row in summary["cases"]], [3, 0, 0]
+        )
+        with self.assertRaises(ValueError):
+            contract.workspace_only_observations(
+                json.dumps(evidence).encode(),
+                handoff,
+                _ADMISSION_SHA,
+                oracle,
+                profile=_V2_PROFILE,
+            )
 
     def test_operator_receipt_is_read_only_evidence_for_the_original_gesture(self):
         role = "primary_original_open_code"

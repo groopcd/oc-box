@@ -15,6 +15,11 @@ WORKSPACE_ONLY_FINAL_FORMAT = (
     "oc-box-installed-studio-workspace-only-external-result-v1"
 )
 WORKSPACE_ONLY_V2_PROFILE = "studio-workspace-only-v2"
+WORKSPACE_ONLY_V2_BRAVE_PROFILE = "studio-workspace-only-v2-brave"
+WORKSPACE_ONLY_V2_PROFILES = (
+    WORKSPACE_ONLY_V2_PROFILE,
+    WORKSPACE_ONLY_V2_BRAVE_PROFILE,
+)
 WORKSPACE_ONLY_V2_HANDOFF_FORMAT = "oc-box-installed-studio-workspace-only-handoff-v2"
 WORKSPACE_ONLY_V2_LIVE_FORMAT = "oc-box-installed-studio-workspace-only-observations-v2"
 WORKSPACE_ONLY_V2_FINAL_FORMAT = (
@@ -27,6 +32,11 @@ WORKSPACE_ONLY_FORMATS = {
         "result": WORKSPACE_ONLY_FINAL_FORMAT,
     },
     WORKSPACE_ONLY_V2_PROFILE: {
+        "handoff": WORKSPACE_ONLY_V2_HANDOFF_FORMAT,
+        "observations": WORKSPACE_ONLY_V2_LIVE_FORMAT,
+        "result": WORKSPACE_ONLY_V2_FINAL_FORMAT,
+    },
+    WORKSPACE_ONLY_V2_BRAVE_PROFILE: {
         "handoff": WORKSPACE_ONLY_V2_HANDOFF_FORMAT,
         "observations": WORKSPACE_ONLY_V2_LIVE_FORMAT,
         "result": WORKSPACE_ONLY_V2_FINAL_FORMAT,
@@ -206,10 +216,14 @@ WORKSPACE_ONLY_V2_CASES = {
         *CASES["conversion-approve"][1:],
     ),
 }
+WORKSPACE_ONLY_V2_BRAVE_CASES = {
+    name: row for name, row in WORKSPACE_ONLY_V2_CASES.items() if name != "firefox"
+}
 _CASES_BY_PROFILE = {
     None: CASES,
     WORKSPACE_ONLY_PROFILE: WORKSPACE_ONLY_CASES,
     WORKSPACE_ONLY_V2_PROFILE: WORKSPACE_ONLY_V2_CASES,
+    WORKSPACE_ONLY_V2_BRAVE_PROFILE: WORKSPACE_ONLY_V2_BRAVE_CASES,
 }
 _WORKSPACE_ONLY_BROWSER_CASE_FIELDS = _BROWSER_CASE_FIELDS | {
     "history",
@@ -221,10 +235,17 @@ _WORKSPACE_ONLY_V2_BROWSER_CASE_FIELDS = _BROWSER_CASE_FIELDS | {
 }
 
 
+def profile_browsers(profile=None):
+    """Return the exact ordered browser set admitted by this profile."""
+    if profile == WORKSPACE_ONLY_V2_BRAVE_PROFILE:
+        return ("brave",)
+    return tuple(_WORKSPACE_ONLY_BROWSERS)
+
+
 def _case_fields(name, profile):
     if name not in _SEND_ROLES:
         return _CASE_FIELDS
-    if profile == WORKSPACE_ONLY_V2_PROFILE:
+    if profile in WORKSPACE_ONLY_V2_PROFILES:
         repeat = {"repeat_owner"} if name == "brave" else set()
         return _WORKSPACE_ONLY_V2_BROWSER_CASE_FIELDS | repeat
     if profile == WORKSPACE_ONLY_PROFILE:
@@ -374,8 +395,10 @@ def _require_workspace_only_source(source):
 def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
     """Validate the selected closed admission shape; callers verify every pin."""
     require(type(profile) is str and profile in WORKSPACE_ONLY_FORMATS)
+    is_v2 = profile in WORKSPACE_ONLY_V2_PROFILES
+    expected_browsers = profile_browsers(profile)
     fields = WORKSPACE_ONLY_HANDOFF_FIELDS
-    if profile == WORKSPACE_ONLY_V2_PROFILE:
+    if is_v2:
         fields = fields | {VIEWPORT_DEPENDENCY_PINS, PREFLIGHT_IMAGE_PIN}
         if type(receipt) is dict and OPERATOR_ORIGINAL_POLICY in receipt:
             require(type(receipt[OPERATOR_ORIGINAL_POLICY]) is bool)
@@ -387,7 +410,7 @@ def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
         and receipt["profile"] == profile
         and receipt["scope"] == "admission-only"
         and receipt["external_acceptance_established"] is False
-        and receipt["browser_order"] == list(_WORKSPACE_ONLY_BROWSERS)
+        and receipt["browser_order"] == list(expected_browsers)
         and all(_sha(receipt[key]) for key in _HANDOFF_HASHES)
     )
     _require_workspace_only_source(receipt["source"])
@@ -404,7 +427,7 @@ def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
     for key in _HANDOFF_PIN_TABLES:
         pins = receipt[key]
         require(type(pins) is dict and all(_sha(digest) for digest in pins.values()))
-    if profile == WORKSPACE_ONLY_V2_PROFILE:
+    if is_v2:
         pins = receipt[VIEWPORT_DEPENDENCY_PINS]
         require(
             _sha(receipt[PREFLIGHT_IMAGE_PIN])
@@ -421,10 +444,9 @@ def require_workspace_only_handoff(receipt, *, profile=WORKSPACE_ONLY_PROFILE):
             )
         )
     browsers = receipt["browsers"]
-    require(
-        type(browsers) is dict and browsers.keys() == _WORKSPACE_ONLY_BROWSERS.keys()
-    )
-    for name, pattern in _WORKSPACE_ONLY_BROWSERS.items():
+    require(type(browsers) is dict and browsers.keys() == set(expected_browsers))
+    for name in expected_browsers:
+        pattern = _WORKSPACE_ONLY_BROWSERS[name]
         browser = browsers[name]
         require(
             type(browser) is dict
@@ -860,6 +882,10 @@ def workspace_only_oracle(oracle, profile):
         require(getattr(oracle, "WORKSPACE_ONLY_PROFILE", None) == profile)
         gap_check = getattr(oracle, "workspace_only_gaps", None)
         checks = getattr(oracle, "WORKSPACE_ONLY_CHECKS", None)
+    elif profile == WORKSPACE_ONLY_V2_BRAVE_PROFILE:
+        require(getattr(oracle, "WORKSPACE_ONLY_V2_BRAVE_PROFILE", None) == profile)
+        gap_check = getattr(oracle, "workspace_only_v2_brave_gaps", None)
+        checks = getattr(oracle, "WORKSPACE_ONLY_V2_CHECKS", None)
     else:
         require(
             profile == WORKSPACE_ONLY_V2_PROFILE
@@ -923,8 +949,10 @@ def workspace_only_observations(
     require_workspace_only_handoff(admission, profile=profile)
     require(_sha(admission_sha256))
     allowed = (
-        _ORIGINAL_SEND_SLOTS
-        if profile == WORKSPACE_ONLY_V2_PROFILE
+        frozenset(
+            (name, "primary_original_open_code") for name in profile_browsers(profile)
+        )
+        if profile in WORKSPACE_ONLY_V2_PROFILES
         and admission.get(OPERATOR_ORIGINAL_POLICY) is True
         else ()
     )
@@ -957,7 +985,20 @@ def require_workspace_only_v2_worker_prefix(
 
 
 def _worker_observations(inputs, snapshots, oracle, batch_admission, *, final):
-    profile = WORKSPACE_ONLY_V2_PROFILE
+    if batch_admission is not None:
+        profile = batch_admission.get("profile")
+    elif snapshots:
+        first_receipt, first_handoff, _ = snapshots[0]
+        first_admission = _worker_snapshot(
+            first_handoff, first_receipt.admission_sha256, _WORKER_ADMISSION_MAX
+        )
+        profile = first_admission.get("profile")
+    else:
+        profile = WORKSPACE_ONLY_V2_PROFILE
+    require(profile in WORKSPACE_ONLY_V2_PROFILES)
+    original_slots = frozenset(
+        (name, "primary_original_open_code") for name in profile_browsers(profile)
+    )
     common_admission = (
         None
         if batch_admission is None
@@ -1004,18 +1045,14 @@ def _worker_observations(inputs, snapshots, oracle, batch_admission, *, final):
             and case.get("store_sha256") == receipt.store_sha256
         )
         allowed = (
-            _ORIGINAL_SEND_SLOTS
-            if admission.get(OPERATOR_ORIGINAL_POLICY) is True
-            else ()
+            original_slots if admission.get(OPERATOR_ORIGINAL_POLICY) is True else ()
         )
         if (operator := receipt.operator_original_receipt_sha256) is not None:
             slot = (receipt.name, "primary_original_open_code")
             require(slot in allowed)
             operator_receipts[slot] = operator
         cases.append((case, admission, receipt.admission_sha256, allowed))
-    operator_receipts = _operator_receipts(
-        operator_receipts or None, _ORIGINAL_SEND_SLOTS
-    )
+    operator_receipts = _operator_receipts(operator_receipts or None, original_slots)
     sanitized, complete = _case_observations(
         cases,
         oracle,
@@ -1037,7 +1074,9 @@ def workspace_only_v2_worker_summary(
     result. The private worker receipts and raw snapshots stay in the runner.
     """
     require(_sha(admission_sha256))
-    require_workspace_only_handoff(admission, profile=WORKSPACE_ONLY_V2_PROFILE)
+    profile = admission.get("profile") if type(admission) is dict else None
+    require(profile in WORKSPACE_ONLY_V2_PROFILES)
+    require_workspace_only_handoff(admission, profile=profile)
     pairs = workspace_only_v2_worker_observations(
         coordinator,
         oracle,
@@ -1045,8 +1084,8 @@ def workspace_only_v2_worker_summary(
         batch_admission=admission,
     )
     return {
-        "format": WORKSPACE_ONLY_V2_LIVE_FORMAT,
-        "profile": WORKSPACE_ONLY_V2_PROFILE,
+        "format": WORKSPACE_ONLY_FORMATS[profile]["observations"],
+        "profile": profile,
         "admission_sha256": admission_sha256,
         "browser_control": _BROWSER_CONTROL,
         "podman_version": pairs[0][0].podman_version,
@@ -1212,7 +1251,7 @@ def _case_observations(cases, oracle, receipts, profile, *, expected_count=None)
                     row["send_attempts"],
                 )
                 proofs = ["history"]
-                if profile == WORKSPACE_ONLY_V2_PROFILE:
+                if profile in WORKSPACE_ONLY_V2_PROFILES:
                     history = case["history"]
                     mirror = (
                         history["host_mirror"]["before"]
@@ -1272,7 +1311,7 @@ def _require_pass_sends(attempts, roles, *, profile=None):
         attempt = attempts[role]
         gesture = attempt.get("gesture") if type(attempt) is dict else None
         operator_original = (
-            profile == WORKSPACE_ONLY_V2_PROFILE
+            profile in WORKSPACE_ONLY_V2_PROFILES
             and role == "primary_original_open_code"
             and type(gesture) is dict
             and gesture.keys()
@@ -1358,7 +1397,7 @@ def _require_pass_observations(
                         ("repeat_before_send_turns_match", "repeat_stopped_turns_match")
                     )
                 require(_checks_match(case["history"], history_checks, True))
-                if profile == WORKSPACE_ONLY_V2_PROFILE:
+                if profile in WORKSPACE_ONLY_V2_PROFILES:
                     require(
                         _checks_match(
                             case["deferred_session_merge"],

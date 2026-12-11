@@ -648,8 +648,10 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
         result = self.studio_result(wheel, sdist)
         admission = {**workspace_only_admission(profile), "source": result["source"]}
         live = synthetic_records(admission)
-        for case in live["cases"][:2]:
-            manager = case["manager"]
+        for case in live["cases"]:
+            manager = case.get("manager")
+            if manager is None:
+                continue
             manager["fixture"]["source"] = result["source"]["commit"]
             manager["observation"]["binding"]["source"] = result["source"]["commit"]
         admission_digest = live["admission_sha256"]
@@ -685,6 +687,11 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
 
     def test_workspace_only_v2_handoff_binds_profile_and_rechecks_actual_bytes(self):
         self.check_studio_handoff(studio_contract.WORKSPACE_ONLY_V2_PROFILE)
+
+    def test_workspace_only_v2_brave_handoff_binds_profile_and_rechecks_actual_bytes(
+        self,
+    ):
+        self.check_studio_handoff(studio_contract.WORKSPACE_ONLY_V2_BRAVE_PROFILE)
 
     def check_studio_handoff(self, profile):
         self.select_studio_profile(profile)

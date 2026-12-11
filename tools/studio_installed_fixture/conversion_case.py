@@ -299,7 +299,7 @@ def collect(
         warm_sdk=warm_sdk,
     )
     _require(
-        handoff.profile == contract.WORKSPACE_ONLY_V2_PROFILE
+        handoff.profile in contract.WORKSPACE_ONLY_V2_PROFILES
         and result.store_sha256 == context.store_sha256
     )
     observation = {

@@ -67,7 +67,8 @@ def _admit(handoff, browser, disk_mount):
         loader is __spec__.loader
         and __name__ in loader.fixtures
         and loader.handoff is handoff
-        and handoff.profile == "studio-workspace-only-v2"
+        and handoff.profile
+        in ("studio-workspace-only-v2", "studio-workspace-only-v2-brave")
         and current_thread() is main_thread()
         and active_count() == 1
         and os.getppid() == handoff.parent
@@ -555,7 +556,8 @@ def admit_manager_seed(handoff, original):
         sys.meta_path == [loader]
         and __name__ in loader.fixtures
         and loader.handoff is handoff
-        and handoff.profile == "studio-workspace-only-v2"
+        and handoff.profile
+        in ("studio-workspace-only-v2", "studio-workspace-only-v2-brave")
         and current_thread() is main_thread()
         and active_count() == 1
         and os.getppid() == handoff.parent

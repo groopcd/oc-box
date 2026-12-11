@@ -189,6 +189,7 @@ def gaps(fixture, observation):
 
 WORKSPACE_ONLY_PROFILE = "studio-workspace-only-v1"
 WORKSPACE_ONLY_V2_PROFILE = "studio-workspace-only-v2"
+WORKSPACE_ONLY_V2_BRAVE_PROFILE = "studio-workspace-only-v2-brave"
 _WORKSPACE_ONLY_SCOPE = {
     **_BINDING,
     "project_sha256": r"[0-9a-f]{64}",
@@ -264,6 +265,17 @@ def workspace_only_v2_gaps(fixture, observation):
         fixture,
         observation,
         WORKSPACE_ONLY_V2_PROFILE,
+        WORKSPACE_ONLY_V2_CHECKS,
+        _WORKSPACE_ONLY_V2_WRITERS,
+    )
+
+
+def workspace_only_v2_brave_gaps(fixture, observation):
+    """Check the Brave-only v2 prerelease browser scope."""
+    return _workspace_only_gaps(
+        fixture,
+        observation,
+        WORKSPACE_ONLY_V2_BRAVE_PROFILE,
         WORKSPACE_ONLY_V2_CHECKS,
         _WORKSPACE_ONLY_V2_WRITERS,
     )

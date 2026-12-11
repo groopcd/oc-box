@@ -35,6 +35,7 @@ from types import ModuleType
 
 
 _ORDER = ("brave", "firefox", "conversion-decline", "conversion-approve")
+_BRAVE_ORDER = ("brave", "conversion-decline", "conversion-approve")
 _BROWSERS = _ORDER[:2]
 _BOOT = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n")
 _SHA = re.compile(r"[a-f0-9]{64}")
@@ -980,22 +981,30 @@ class OrderedCaseWorkers:
 
     def __init__(self, inputs, cases, *, boot, deadline):
         _deadline(deadline)
+        names = tuple(case.name for case in cases) if type(cases) is tuple else ()
         _require(
             current_thread() is main_thread()
             and type(inputs) is BatchInputs
             and _boot_id(boot)
             and type(cases) is tuple
-            and len(cases) == len(_ORDER)
             and all(type(case) is CaseBinding for case in cases)
-            and tuple(case.name for case in cases) == _ORDER
-            and cases[0].uid != cases[1].uid,
+            and names in (_ORDER, _BRAVE_ORDER),
             "case-worker-plan-unverified",
         )
-        accounts = {(case.uid, case.gid) for case in cases[:2]}
-        _require(
-            all((case.uid, case.gid) in accounts for case in cases[2:]),
-            "case-worker-plan-unverified",
-        )
+        if names == _ORDER:
+            _require(cases[0].uid != cases[1].uid, "case-worker-plan-unverified")
+            accounts = {(case.uid, case.gid) for case in cases[:2]}
+            _require(
+                all((case.uid, case.gid) in accounts for case in cases[2:]),
+                "case-worker-plan-unverified",
+            )
+        else:
+            _require(
+                (cases[0].uid, cases[0].gid) == (cases[1].uid, cases[1].gid)
+                and cases[0].uid != cases[2].uid
+                and cases[0].gid != cases[2].gid,
+                "case-worker-plan-unverified",
+            )
         self._inputs, self._cases, self._boot = inputs, cases, boot
         self._pid, self._deadline = os.getpid(), deadline
         self._receipts = []

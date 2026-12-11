@@ -203,7 +203,7 @@ class PrimaryManager:
         self._validate, rows = contract.workspace_only_oracle(oracle, self._profile)
         _require(
             type(files) is ExitStack
-            and self._profile == contract.WORKSPACE_ONLY_V2_PROFILE
+            and self._profile in contract.WORKSPACE_ONLY_V2_PROFILES
             and monotonic() < deadline
         )
         self._original, self._deadline = original, deadline

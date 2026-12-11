@@ -1235,10 +1235,10 @@ class XorgActorControl(NamedTuple):
     supervisor_pid: int
 
 
-def _check_xorg_actor_endpoints(endpoints):
+def _check_xorg_actor_endpoints(endpoints, *, browsers=_BROWSERS):
     if endpoints is None:
         return
-    require(type(endpoints) is dict and endpoints.keys() == set(_BROWSERS))
+    require(type(endpoints) is dict and endpoints.keys() == set(browsers))
     identities = set()
     for endpoint in endpoints.values():
         require(
@@ -1247,7 +1247,7 @@ def _check_xorg_actor_endpoints(endpoints):
         )
         info = os.fstat(endpoint.control.fileno())
         identities.add((info.st_dev, info.st_ino))
-    require(len(identities) == len(_BROWSERS))
+    require(len(identities) == len(browsers))
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -1942,7 +1942,13 @@ def _check_guest_case(
     )
     require(receipt.lstat().st_uid == case.uid)
     admission = contract.load_json(handoff)
-    profile = contract.WORKSPACE_ONLY_V2_PROFILE
+    profile = (
+        admission.get("profile", contract.WORKSPACE_ONLY_V2_PROFILE)
+        if type(admission) is dict
+        else None
+    )
+    require(profile in contract.WORKSPACE_ONLY_V2_PROFILES)
+    active_browsers = contract.profile_browsers(profile)
     contract.require_workspace_only_handoff(admission, profile=profile)
     require(
         admission["source"]["commit"] == args["--expect-commit"]
@@ -2012,7 +2018,7 @@ def _check_guest_case(
         _approval_remaining(deadline_ns)
         require(path.is_absolute() and path.resolve(strict=True) == path)
         read_pin(path, maximum=maximum, expected=admission[pin], **budget)
-    for name in _BROWSERS:
+    for name in active_browsers:
         pin = admission["browsers"][name]["executable_sha256"]
         require(pin == options[f"--expect-{name}-sha256"])
         system_elf(Path(args["--" + name]), pin, **budget)
@@ -2291,9 +2297,12 @@ def _run_workspace_only_v2_cases(
     )
     boot = invocation.boot
     coordination._require_current_boot(boot)
+    profile = admission.get("profile") if type(admission) is dict else None
+    require(profile in contract.WORKSPACE_ONLY_V2_PROFILES)
+    active_browsers = contract.profile_browsers(profile)
     require(
         type(capture_sessions) is dict
-        and capture_sessions.keys() == set(_BROWSERS)
+        and capture_sessions.keys() == set(active_browsers)
         and all(
             type(session) is str and re.fullmatch(r"[A-Za-z0-9]{1,32}", session)
             for session in capture_sessions.values()
@@ -2301,7 +2310,7 @@ def _run_workspace_only_v2_cases(
         and isinstance(capture_dir, Path)
     )
     _guest_root_path(capture_dir, directory=True)
-    _check_xorg_actor_endpoints(xorg_actor_endpoints)
+    _check_xorg_actor_endpoints(xorg_actor_endpoints, browsers=active_browsers)
     common = {
         key: value for key, value in admission.items() if key != "launcher_sha256"
     }
@@ -2328,7 +2337,7 @@ def _run_workspace_only_v2_cases(
                         Path(launch_options["--" + name]),
                         admission["browsers"][name]["executable_sha256"],
                     )
-                    for name in _BROWSERS
+                    for name in active_browsers
                 },
                 deadline=min(deadline, monotonic() + 20),
             )
@@ -3938,7 +3947,8 @@ def _main_batch(args, argv, *, preparation=None):
         identity = source_snapshot(history, source_git, source, args.expect_commit)
         phase = "tracked-acceptance-profile"
         profile = source_profile(source_git, contract)
-        workspace_v2 = profile == contract.WORKSPACE_ONLY_V2_PROFILE
+        workspace_v2 = profile in contract.WORKSPACE_ONLY_V2_PROFILES
+        active_browsers = contract.profile_browsers(profile)
         require(preparation is None or workspace_v2)
         require(not args.allow_operator_original_send or workspace_v2)
         image_pins = {"image_archive": args.expect_image_sha256}
@@ -4035,7 +4045,7 @@ def _main_batch(args, argv, *, preparation=None):
         podman_sha, _ = read_pin(podman, maximum=512 * _MIB)
         executable_shas = {
             name: system_elf(paths[name], getattr(args, "expect_" + name + "_sha256"))
-            for name in _BROWSERS
+            for name in active_browsers
         }
         phase = "native-input"
         native_sha = prerequisite._native_digest(paths["opencode_v2"])
@@ -4220,7 +4230,8 @@ def _main_batch(args, argv, *, preparation=None):
 
         phase = "browser-versions"
         versions = {
-            name: version_browser(paths[name], name, env, batch) for name in _BROWSERS
+            name: version_browser(paths[name], name, env, batch)
+            for name in active_browsers
         }
         phase = "final-input-recheck"
         for name, digest in executable_shas.items():
@@ -4265,13 +4276,13 @@ def _main_batch(args, argv, *, preparation=None):
             "podman_executable_sha256": podman_sha,
             "test_deps_sha256": args.expect_test_deps_sha256,
             "security_sha256": args.expect_security_sha256,
-            "browser_order": list(_BROWSERS),
+            "browser_order": list(active_browsers),
             "browsers": {
                 name: {
                     "version": versions[name],
                     "executable_sha256": executable_shas[name],
                 }
-                for name in _BROWSERS
+                for name in active_browsers
             },
         }
         if workspace_v2:

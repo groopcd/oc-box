@@ -1084,8 +1084,10 @@ def supervise(runner, argv, args, *, approval_review=None):
         helpers[name]
         for name in (runner._CONTRACT, runner._HISTORY, runner._PREREQUISITE)
     )
-    profile = contract.WORKSPACE_ONLY_V2_PROFILE
-    _require(runner.source_profile(source_git, contract) == profile)
+    profile = runner.source_profile(source_git, contract)
+    _require(profile in contract.WORKSPACE_ONLY_V2_PROFILES)
+    order = tuple(contract._CASES_BY_PROFILE[profile])
+    active_browsers = contract.profile_browsers(profile)
     _require(runner._SHA.fullmatch(args.expect_studio_browser_plan_sha256))
     _, plan_bytes = runner.read_pin(
         runner._guest_root_path(args.studio_browser_plan),
@@ -1189,7 +1191,7 @@ def supervise(runner, argv, args, *, approval_review=None):
         modules.stock_browser.verify_reviewed_inputs(
             {
                 name: (paths[name], getattr(args, f"expect_{name}_sha256"))
-                for name in _BROWSERS
+                for name in active_browsers
             },
             deadline=monotonic() + 20,
         )
@@ -1304,7 +1306,7 @@ def supervise(runner, argv, args, *, approval_review=None):
                 phase = "guest-conversion-controller-path"
                 _require_conversion_placement(run, accounts)
                 phase = "guest-private-preparations"
-                for index, name in enumerate(_ORDER):
+                for index, name in enumerate(order):
                     recheck()
                     account = accounts[_CASE_ACCOUNTS[name]][0]
                     batch = _new_case(run, name, account, mount)
@@ -1352,7 +1354,7 @@ def supervise(runner, argv, args, *, approval_review=None):
                         and admission.get(contract.OPERATOR_ORIGINAL_POLICY, False)
                         is args.allow_operator_original_send
                     )
-                    for browser in _BROWSERS:
+                    for browser in active_browsers:
                         _require(
                             admission["browsers"][browser]["executable_sha256"]
                             == getattr(args, "expect_" + browser + "_sha256")
@@ -1424,8 +1426,8 @@ def supervise(runner, argv, args, *, approval_review=None):
                         )
                     )
                     recheck(plans[-1])
-                _require(len({plan.launcher_sha256 for plan in plans}) == len(_ORDER))
-                _require(len({plan.admission_sha256 for plan in plans}) == len(_ORDER))
+                _require(len({plan.launcher_sha256 for plan in plans}) == len(order))
+                _require(len({plan.admission_sha256 for plan in plans}) == len(order))
                 phase = "live-ordered-case-workers"
                 if type(approval_review) is not runner.ConversionApprovalInput:
                     phase = "guest-conversion-approval-deployment"
@@ -1445,7 +1447,9 @@ def supervise(runner, argv, args, *, approval_review=None):
                     monotonic() + runner._RUN_SECONDS,
                     oracle=oracle,
                     capture_dir=run,
-                    capture_sessions={name: accounts[name][-1] for name in _BROWSERS},
+                    capture_sessions={
+                        name: accounts[name][-1] for name in active_browsers
+                    },
                     browser_review=browser_review,
                     approval_review=approval_review,
                 )

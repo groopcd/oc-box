@@ -443,7 +443,8 @@ def watch_synthetic_mirror(handoff, path, *, deadline):
             sys.meta_path == [loader]
             and loader.handoff is handoff
             and __name__ in loader.fixtures
-            and handoff.profile == "studio-workspace-only-v2"
+            and handoff.profile
+            in ("studio-workspace-only-v2", "studio-workspace-only-v2-brave")
             and os.getppid() == handoff.parent
             and path.parent.parent.parent
             == handoff.args.batch / "send-workspace/registry"
