@@ -4242,13 +4242,13 @@ def _run_host_archive(path, data, *arguments, **options):
     env = private_host_env(path, data)
     cwd = path.parent / "controller"
     if host is None:
+        run_options = {"timeout": 60, **options}
         return run(
             host_command(data, *arguments),
             env=env,
             cwd=cwd,
             capture=True,
-            timeout=60,
-            **options,
+            **run_options,
         )
 
     if __package__:
@@ -4271,6 +4271,8 @@ def _run_host_archive(path, data, *arguments, **options):
             timeout = deadline - time.monotonic()
             if timeout <= 0:
                 raise history_recovery.RecoveryError("deadline")
+            audited_options = dict(options)
+            audited_options.pop("timeout", None)
             result = run(
                 opencode_compat.command(
                     data["opencode_version"],
@@ -4284,7 +4286,7 @@ def _run_host_archive(path, data, *arguments, **options):
                 capture=True,
                 timeout=timeout,
                 action_deadline=deadline,
-                **{**options, "private": True},
+                **{**audited_options, "private": True},
             )
             if result.returncode != 0:
                 raise BoxError("The pinned native host history operation failed.")
@@ -4329,16 +4331,19 @@ def guard_host_archive_children(path, data, ident):
 _DEFAULT_GUARD_HOST_ARCHIVE_CHILDREN = guard_host_archive_children
 
 
-def verify_host_archive(path, data, archived):
+def verify_host_archive(path, data, archived, *, timeout=60):
     """A successful native CLI import may be a conflict/no-op, not an update."""
     ident = archived["info"]["id"]
+    run_options = {"private": True}
+    if timeout != 60:
+        run_options["timeout"] = timeout
     result = _run_host_archive(
         path,
         data,
         "--pure",
         "export",
         ident,
-        private=True,
+        **run_options,
     )
     if _GUARDED_PURGE_HISTORY.get() is None:
         _verify_host_projection(path, archived, json.loads(result.stdout))
@@ -4400,13 +4405,21 @@ def _acquired_host_archive_lock():
 
 
 def _archive_host_session_direct(
-    path, data, archived, *, replace, state=None, ident=None, report=None
+    path,
+    data,
+    archived,
+    *,
+    replace,
+    state=None,
+    ident=None,
+    report=None,
+    target=None,
 ):
     """Archive one V2 session via sequential S_write + fresh S_read stdio servers.
 
     Returns ``True`` when handled directly and verified by ``_verify_host_projection``,
-    or ``False`` only on pre-mutation capability ``unsupported`` so older native
-    releases fall back cleanly to the classic CLI path.
+    or ``False`` only on pre-mutation capability ``unsupported`` / ``oversize`` so
+    older native releases or large transcripts fall back cleanly to the CLI path.
     """
     if __package__:
         from . import host_archive_service
@@ -4417,12 +4430,23 @@ def _archive_host_session_direct(
     env = private_host_env(path, data)
     cwd = path.parent / "controller"
     archive_id = archived["info"]["id"]
+    direct_limit = host_archive_service.direct_archive_limit()
+    direct_cap = max(0, direct_limit - 8192)
+    if target is not None:
+        try:
+            if Path(target).stat().st_size > direct_cap:
+                return False
+        except OSError:
+            pass
     payload_bytes = json.dumps(archived, separators=(",", ":")).encode("utf-8")
-    if len(payload_bytes) > max(0, host_archive_service.MAX_ARCHIVE_BYTES - 8192):
+    payload_len = len(payload_bytes)
+    if payload_len > direct_cap:
+        del payload_bytes
         return False
     version = data.get("opencode_version")
     live_active = workspace_service.live_connection() is not None
     expected_version = version if live_active else None
+    write_timeout = host_archive_service.scaled_archive_timeout(payload_len)
     with _acquired_host_archive_lock():
         try:
             readback = host_archive_service.archive_session_direct(
@@ -4434,10 +4458,11 @@ def _archive_host_session_direct(
                 replace=replace,
                 expected_version=expected_version,
                 fence_version=version,
+                deadline=time.monotonic() + write_timeout,
             )
         except host_archive_service.DirectArchiveError as exc:
             if (
-                exc.category == "unsupported"
+                exc.category in ("unsupported", "oversize")
                 and not exc.mutated
                 and not exc.history_destination_cleanup_failed
             ):
@@ -4462,6 +4487,8 @@ def _archive_host_session_direct(
             if exc.history_destination_cleanup_failed:
                 error.history_destination_cleanup_failed = True
             raise error from None
+        finally:
+            del payload_bytes
     if report is not None:
         report.phase = "host archive verification"
     try:
@@ -4968,8 +4995,24 @@ def _sync_sessions(path, data, started, source_mode, counts):
                 state=state,
                 ident=ident,
                 report=report,
+                target=target,
             )
         if not direct_handled:
+            fallback_timeout = 60
+            if not audited and guarded_purge is None:
+                try:
+                    target_size = target.stat().st_size
+                except OSError:
+                    target_size = 0
+                if target_size > 16 * 1024 * 1024:
+                    if __package__:
+                        from . import host_archive_service
+                    else:
+                        import host_archive_service
+
+                    fallback_timeout = host_archive_service.scaled_archive_timeout(
+                        target_size
+                    )
             serialize_fallback = (
                 opencode_compat.native(archived)
                 and guarded_purge is None
@@ -5009,11 +5052,17 @@ def _sync_sessions(path, data, started, source_mode, counts):
                     "import",
                     str(target),
                     **({"private": True} if guarded_purge is not None else {}),
+                    **({"timeout": fallback_timeout} if fallback_timeout != 60 else {}),
                 )
                 if opencode_compat.native(archived):
                     if report is not None:
                         report.phase = "host archive verification"
-                    verify_host_archive(path, data, archived)
+                    if fallback_timeout != 60:
+                        verify_host_archive(
+                            path, data, archived, timeout=fallback_timeout
+                        )
+                    else:
+                        verify_host_archive(path, data, archived)
         if report is not None:
             report.phase = "verified checkpoint write"
         state["synced"][ident] = digest

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from oc_box import host_archive_service as has
 
@@ -783,6 +784,120 @@ class DirectArchiveServiceTests(unittest.TestCase):
                 json.dumps(bad_payload).encode("utf-8"),
             )
         self.assertEqual(ctx.exception.category, "binding")
+
+    def test_dynamic_archive_limit_and_oversize_category(self):
+        with patch.object(
+            has, "_host_mem_available_bytes", return_value=64 * 1024 * 1024
+        ):
+            self.assertEqual(has.direct_archive_limit(), has.MIN_DYNAMIC_ARCHIVE_BYTES)
+        with patch.object(
+            has, "_host_mem_available_bytes", return_value=1024 * 1024 * 1024
+        ):
+            self.assertEqual(has.direct_archive_limit(), 128 * 1024 * 1024)
+        with patch.object(
+            has, "_host_mem_available_bytes", return_value=16 * 1024 * 1024 * 1024
+        ):
+            self.assertEqual(has.direct_archive_limit(), has.MAX_DYNAMIC_ARCHIVE_BYTES)
+        with patch.object(has, "_host_mem_available_bytes", return_value=None):
+            self.assertEqual(has.direct_archive_limit(), has.MAX_ARCHIVE_BYTES)
+        with patch.object(has, "MAX_ARCHIVE_BYTES", 2048):
+            self.assertEqual(has.direct_archive_limit(), 2048)
+        self.assertEqual(has.direct_archive_limit(4096), 4096)
+        with self.assertRaises(has.DirectArchiveError) as ctx:
+            has.direct_archive_limit(0)
+        self.assertEqual(ctx.exception.category, "binding")
+
+        self.assertEqual(has.scaled_archive_timeout(0, base=12.0), 12.0)
+        self.assertEqual(has.scaled_archive_timeout(0, base=True), 60.0)
+        self.assertGreater(
+            has.scaled_archive_timeout(100 * 1024 * 1024, base=12.0), 60.0
+        )
+        self.assertEqual(has.scaled_archive_timeout(10**400, base=60.0), 300.0)
+        self.assertEqual(
+            has.scaled_archive_timeout(200 * 1024 * 1024, base=12.0, maximum=25.0),
+            25.0,
+        )
+
+        aid = "ses_archive_oversize"
+        payload = json.dumps(_sample_payload(aid, self.cwd)).encode("utf-8")
+        # Raw payload > limit (bytes & memoryview) -> pre-mutation oversize without spawning a server.
+        for candidate in (payload, memoryview(payload)):
+            with self.assertRaises(has.DirectArchiveError) as ctx:
+                has.archive_session_direct(
+                    self.server_bin,
+                    self.env,
+                    self.cwd,
+                    aid,
+                    candidate,
+                    max_bytes=max(1, len(payload) - 1),
+                )
+            self.assertEqual(ctx.exception.category, "oversize")
+            self.assertFalse(ctx.exception.mutated)
+        # Raw payload fits, but wrapped JSON with location exceeds limit -> oversize.
+        with self.assertRaises(has.DirectArchiveError) as ctx:
+            has.archive_session_direct(
+                self.server_bin,
+                self.env,
+                self.cwd,
+                aid,
+                payload,
+                max_bytes=len(payload),
+            )
+        self.assertEqual(ctx.exception.category, "oversize")
+        self.assertFalse(ctx.exception.mutated)
+
+        # Low-RAM dynamic limit (16..64 MiB) still grants proportional readback headroom.
+        seen_max_body = []
+
+        def capture_readback(*args, **kwargs):
+            seen_max_body.append(kwargs.get("max_body"))
+            return {"info": {"id": aid}, "messages": []}
+
+        with (
+            patch.object(
+                has, "_host_mem_available_bytes", return_value=256 * 1024 * 1024
+            ),
+            patch.object(has, "_run_write"),
+            patch.object(has, "_run_readback", side_effect=capture_readback),
+        ):
+            has.archive_session_direct(
+                self.server_bin, self.env, self.cwd, aid, payload
+            )
+        self.assertEqual(len(seen_max_body), 1)
+        self.assertGreater(seen_max_body[0], 32 * 1024 * 1024)
+
+        # 9-digit Content-Length header passes regex (proves _read enters body loop,
+        # unlike max_body < 100_000_000 which fails before calling _read for body bytes).
+        for cap, expect_body_read in ((99_999_999, False), (100_000_000, True)):
+            server, client = socket.socketpair()
+            try:
+                header = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 100000000\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                server.sendall(header)
+                server.shutdown(socket.SHUT_WR)
+                exchange = has._Exchange(
+                    client, 1, "pw", time.monotonic() + 5, operation="readback"
+                )
+                reads = []
+                orig_read = exchange._read
+
+                def track_read(size):
+                    reads.append(size)
+                    return orig_read(size)
+
+                exchange._read = track_read
+                with self.assertRaises(has.DirectArchiveError) as ctx:
+                    exchange.receive(close=True, max_body=cap)
+                self.assertEqual(ctx.exception.category, "request")
+                # Header read asks for _MAX_HEADER (8192); body loop asks for 65536.
+                self.assertEqual(65536 in reads, expect_body_read)
+            finally:
+                server.close()
+                client.close()
 
 
 if __name__ == "__main__":
