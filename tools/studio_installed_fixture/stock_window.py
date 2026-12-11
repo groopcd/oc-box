@@ -1008,7 +1008,10 @@ def _is_chromium_status_overlay(read, ref):
 
 def _app_frames(read, app, *, expected=1):
     frames = read.children(app)
-    if len(frames) > expected and read._document_url_attribute == "URI":
+    if (
+        len(frames) > expected
+        and getattr(read, "_document_url_attribute", None) == "URI"
+    ):
         frames = tuple(
             ref for ref in frames if not _is_chromium_status_overlay(read, ref)
         )

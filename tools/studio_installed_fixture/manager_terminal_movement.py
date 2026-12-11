@@ -299,7 +299,7 @@ def hit_popout(binding, target, deadline, *, original_url, enabled, previous=Non
             _require(read.bus_id() == anchors.bus_id)
             tree = ax._TurnTree(read, document)
             root = ax._studio_view_path(tree, document, original_url)
-            frames = read.children(anchors.app)
+            frames = ax._app_frames(read, anchors.app, expected=1)
             _require(anchors.frame in frames and len(frames) in (1, 2))
             if len(frames) == 2:
                 window._frames(read, anchors, binding._child.pid, binding._labels, 2)
@@ -339,7 +339,7 @@ def hit_redock(binding, target, deadline, *, original_url, enabled, previous=Non
     with binding._pinned_read(deadline=deadline) as read:
         tree = ax._TurnTree(read, anchors.document)
         root = ax._studio_view_path(tree, anchors.document, original_url)
-        frames = read.children(anchors.app)
+        frames = ax._app_frames(read, anchors.app, expected=1)
         if not enabled and len(frames) == 1:
             _require(previous is not None)
             window._frames(read, anchors, pid, binding._labels, 1)
@@ -614,8 +614,8 @@ def verify_dock_grip_resize(
                     "div", ax._STRUCTURE, ("class", "workspace-manager-terminal-dock")
                 ),
             )
-            _require(dock is not None and ax._shown(read, dock))
-            grip = tree.locate(dock, _GRIP)
+            _require(dock is None or ax._shown(read, dock))
+            grip = tree.locate(panel[-1] if dock is None else dock, _GRIP)
             _require(
                 grip is not None
                 and ax._shown(read, grip)
@@ -662,7 +662,7 @@ def _peek_popout_state(witness, deadline, *, allow_blocked):
     anchors = witness._anchors
     with witness._binding._pinned_read(deadline=deadline) as read:
         _require(read.bus_id() == anchors.bus_id)
-        frames = read.children(anchors.app)
+        frames = ax._app_frames(read, anchors.app, expected=1)
         _require(anchors.frame in frames and len(frames) in (1, 2))
         if len(frames) == 2:
             return "popup"
@@ -799,7 +799,7 @@ def redock_popup(popup_token, *, popup_xid=None, passive=False, route=None, dead
         while monotonic() < until:
             with witness._binding._pinned_read(deadline=until) as read:
                 _require(read.bus_id() == witness._anchors.bus_id)
-                frames = read.children(witness._anchors.app)
+                frames = ax._app_frames(read, witness._anchors.app, expected=1)
                 _require(witness._anchors.frame in frames and len(frames) in (1, 2))
                 if len(frames) == 1:
                     break

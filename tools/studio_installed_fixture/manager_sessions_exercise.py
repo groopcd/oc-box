@@ -294,9 +294,17 @@ def _find_archive_select(tree, section):
         markup = read.markup(node)
         if markup == {"tag": "select"} and read.name(node) == _ARCHIVE_SELECT_LABEL:
             matches.append(node)
-        elif markup == {"tag": "label"} and read.name(node) == _ARCHIVE_SELECT_LABEL:
+        elif markup == {"tag": "label"} and read.name(node) in (
+            "",
+            _ARCHIVE_SELECT_LABEL,
+        ):
+            label_named = read.name(node) == _ARCHIVE_SELECT_LABEL
             for child, _ in tree.children(node):
-                if ax._shown(read, child) and read.markup(child) == {"tag": "select"}:
+                if (
+                    ax._shown(read, child)
+                    and read.markup(child) == {"tag": "select"}
+                    and (label_named or read.name(child) == _ARCHIVE_SELECT_LABEL)
+                ):
                     matches.append(child)
     ui.require(len(matches) == 1)
     select = matches[0]
