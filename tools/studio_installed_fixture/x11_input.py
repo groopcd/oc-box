@@ -1190,7 +1190,11 @@ def _arm_button(
             def sample(bound, *, expected=None, enabled):
                 same_session(bound)
                 x11._authority_current(authority, bound)
-                if control is _ViewButton.TERMINAL_REDOCK and not enabled:
+                if (
+                    control
+                    in (_ViewButton.TERMINAL_REDOCK, _ViewButton.TERMINAL_POPOUT)
+                    and not enabled
+                ):
                     path = _PAIRED_PANEL_HITS[control](
                         binding,
                         target,
@@ -1199,7 +1203,10 @@ def _arm_button(
                         enabled=False,
                         previous=None if expected is None else expected[1],
                     )
-                    if expected is not None and _frame_count(binding, bound) == 1:
+                    transitioned = _frame_count(binding, bound) == (
+                        1 if control is _ViewButton.TERMINAL_REDOCK else 2
+                    )
+                    if expected is not None and transitioned:
                         delivery._require(
                             path == expected[1], "x11-xtest-target-changed"
                         )
