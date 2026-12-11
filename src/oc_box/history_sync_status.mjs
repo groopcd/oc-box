@@ -193,11 +193,23 @@ export function formatSidebarStatus(status, options = {}) {
         percent,
       }
     case "paused": {
+      const busy = validCount(status.busy) ? status.busy : 0
+      const pending = validCount(status.pending) ? status.pending : 0
+      const activeTag = busy > 0 ? `${busy} active` : "active"
+      if (pending > 0) {
+        return {
+          icon: "◐",
+          label: "Waiting",
+          detail: counts ? `${counts} (${activeTag})` : activeTag,
+          tone: "info",
+          percent: counts ? percent : null,
+        }
+      }
       return {
-        icon: "◌",
-        label: "Paused",
-        detail: counts ? `${counts} · active` : "active",
-        tone: "muted",
+        icon: "●",
+        label: "Synced",
+        detail: counts ? `${counts} (${activeTag})` : activeTag,
+        tone: "success",
         percent: counts ? percent : null,
       }
     }
