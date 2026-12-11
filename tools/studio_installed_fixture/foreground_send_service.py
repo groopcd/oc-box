@@ -251,8 +251,13 @@ class ForegroundSendService:
                 )
             if self._role == "primary":
                 self._stock = witness._stock_binding()
-                if getattr(run, "_settings", False) and self._stock is None:
-                    return False
+                if getattr(run, "_settings", False):
+                    with run.state._lock:
+                        stock_ready = (
+                            self._stock is not None and run.state._session_ready
+                        )
+                    if not stock_ready:
+                        return False
             return True
         # Do not refresh on the browser's behalf. Only Studio's verified
         # transcript read can clear the first Chat turn for the stock lane.
