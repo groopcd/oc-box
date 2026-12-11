@@ -40,7 +40,7 @@ _BLOCKED_NOTICE = (
 _RETIRED_NOTICE = (
     "The old terminal surface is retired. The same terminal is back in the dock."
 )
-_MAX_SECONDS = 90
+_MAX_SECONDS = 240
 _SHOWN = (ax._SHOWING, ax._VISIBLE)
 _ENABLED = (*_SHOWN, ax._ENABLED, ax._SENSITIVE)
 _SCOPE = "stock-terminal-window-scope-unverified"

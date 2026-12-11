@@ -31,7 +31,7 @@ _PANEL_ROLES = operator_coordination._MANAGER_NAVIGATION
 # Exact SHA-256 digests of the reviewed panel/storage/sessions/Xorg fixture donors.
 # The donor's closed role/point order is independently compared before dispatch.
 _PANEL_DONORS = {
-    "manager_panel_exercise.py": "0bc05a0e7a0c12f0b2c756c060d323ad8c6c07b4fe73dcc3c1323027cfaa382c",
+    "manager_panel_exercise.py": "0178ca3c0b83f364fa3962733a84f8b5b8b2d11558d83614eaae9f20bdacd3e8",
     "manager_storage_refresh.py": "4021d9a86ade1ac134d8dc1eb4d945d66568bd5f7900bcec0ddec9d40c2dbfa6",
     "manager_sessions_actions.py": "4254dfd6b0844c8d081705f5a9a4e057aaf9a01a4bdfb48843bf14dd0463e401",
     "manager_sessions_exercise.py": "464455c90be560e3f0957aa683eddf353a163f9dac15c5439a683fb24ca46aaa",
@@ -437,7 +437,16 @@ class PrimaryManager:
             and prepare.__self__.primary_plan is reviewed
         )
         with module.bind_manager_panels(
-            clicks, held, plan, window=window, deadline=deadline
+            clicks,
+            held,
+            plan,
+            window=window,
+            deadline=deadline,
+            **(
+                {"allow_settings_baseline": True}
+                if type(reviewed) is operator_coordination.ManagerPrimaryPlanV3
+                else {}
+            ),
         ) as visits:
             for role, _ in actions:
                 prepare(role, deadline=deadline)
@@ -598,6 +607,7 @@ class PrimaryManager:
                         and type(reviewed) is operator_coordination.ManagerPrimaryPlanV3
                     ):
                         self._verify_v3_logs(clicks, prepare=prepare, deadline=deadline)
+                        visits.observe_logs_paused(deadline=deadline)
 
     def _verify_v3_logs(self, clicks, *, prepare, deadline):
         """Observe Logs sources/filter and Follow/Pause transitions in live AX."""

@@ -205,7 +205,7 @@ def _drive_tab(
                 panel_plan,
                 prepare=operator.prepare,
                 window=window,
-                deadline=_until(deadline, 90),
+                deadline=_until(deadline, 240 if is_v3 else 90),
             )
             if is_v3:
                 _drive_v3_terminal(

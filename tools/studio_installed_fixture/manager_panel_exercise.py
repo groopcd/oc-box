@@ -25,7 +25,10 @@ _CATEGORY = "installed-stock-manager-panel-unverified"
 _PANEL_SETTLE_SECONDS = 8
 _ORDER = (Panel.SESSIONS, Panel.LOGS, Panel.STORAGE, Panel.TERMINALS)
 _READ_MOUNT = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-status"))
+_SETTINGS_MOUNT = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-settings"))
 _TERMINAL_MOUNT = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-terminal"))
+_SETTINGS_BASELINE = object()
+_LOGS_PAUSED = "Follow paused. No new snapshots will be requested."
 _STATUS = ("p", "status bar")
 _BUTTON = ("button", "push button")
 _READY = (ax._ENABLED, ax._SENSITIVE)
@@ -240,19 +243,71 @@ def bind_docked_resize(witness, *, native_origin, root, columns, rows):
         raise
 
 
-def _initial_panel(tree, main, allowed):
+def _paused_logs_panel(tree, main):
     read = tree.read
     mounts = (
         (tree.locate(main, _READ_MOUNT), False),
         (tree.locate(main, _TERMINAL_MOUNT), True),
     )
-    mount, is_terminal = _one(
+    shown = tuple(
+        (node, kind)
+        for node, kind in mounts
+        if node is not None and ax._shown(read, node)
+    )
+    if len(shown) != 1 or shown[0][1]:
+        return None
+    mount = shown[0][0]
+    root = tree.locate(mount, ax.MarkupStep("section", ax._STRUCTURE))
+    if root is None:
+        return None
+    cards = _nodes(tree, root, ("div", ax._STRUCTURE), "workspace-manager-card")
+    if len(cards) != 1:
+        return None
+    card = cards[0]
+    header = tree.locate(
+        root,
+        ax.MarkupStep(
+            "header", ax._STRUCTURE, ("class", "workspace-manager-view-head")
+        ),
+    )
+    if header is not None and not ax._shown(read, header):
+        return None
+    headings = _nodes(tree, root if header is None else header, ("h2", "heading"))
+    if len(headings) != 1 or read.name(headings[0]) != "Logs":
+        return None
+    heading = headings[0]
+    toolbar = _one(
+        _nodes(tree, card, ("div", ax._STRUCTURE), "workspace-manager-toolbar")
+    )
+    controls = tuple(
+        _button(tree, toolbar, label) for label in _READ_BUTTONS[Panel.LOGS]
+    )
+    notice = _notice(tree, card, _LOGS_PAUSED)
+    return Panel.LOGS, (mount, card, heading, controls, notice)
+
+
+def _initial_panel(tree, main, allowed, *, allow_settings=False):
+    read = tree.read
+    mounts = (
+        (tree.locate(main, _READ_MOUNT), "read"),
+        (tree.locate(main, _TERMINAL_MOUNT), "terminal"),
+    )
+    if allow_settings and _SETTINGS_BASELINE in allowed:
+        mounts += ((tree.locate(main, _SETTINGS_MOUNT), "settings"),)
+    mount, kind = _one(
         tuple(
-            (node, kind)
-            for node, kind in mounts
+            (node, slot)
+            for node, slot in mounts
             if node is not None and ax._shown(read, node)
         )
     )
+    if kind == "settings":
+        _require(_SETTINGS_BASELINE in allowed)
+        section = tree.path(mount, (ax.MarkupStep("section", ax._STRUCTURE),))[-1]
+        heading = _one(_nodes(tree, section, ("h2", "heading")))
+        _require(read.name(heading) == "Settings")
+        return _SETTINGS_BASELINE, (mount, section, heading, (), ())
+    is_terminal = kind == "terminal"
     if is_terminal:
         _require(Panel.TERMINALS in allowed)
         panel = Panel.TERMINALS
@@ -326,7 +381,17 @@ def _initial_panel(tree, main, allowed):
 
 
 class _PanelVisits:
-    def __init__(self, terminal_window, clicks, held, plan, window, original):
+    def __init__(
+        self,
+        terminal_window,
+        clicks,
+        held,
+        plan,
+        window,
+        original,
+        *,
+        allow_settings_baseline=False,
+    ):
         self._terminal = terminal_window
         self._clicks, self._held, self._window = clicks, held, window
         self._original = original
@@ -339,10 +404,21 @@ class _PanelVisits:
         self._sessions_tree_point = plan.sessions_tree_point
         self._sessions = None
         self._favorited = self._inspected = False
+        self._logs_paused = False
+        self._allow_settings_baseline = bool(allow_settings_baseline)
         self._step = 0
         self._spent = False
         self._panel = Panel.STATUS
-        self._baseline = self._settled(self._panel, terminal_window._deadline)
+        if self._allow_settings_baseline:
+            self._baseline = self._terminal._settled(
+                ("original",),
+                lambda: self._sample(
+                    (Panel.STATUS, _SETTINGS_BASELINE), terminal_window._deadline
+                ),
+            )
+            self._panel = self._baseline[0]
+        else:
+            self._baseline = self._settled(self._panel, terminal_window._deadline)
 
     def _live(self):
         self._held._live()
@@ -372,7 +448,18 @@ class _PanelVisits:
                     tree, document, self._original, self._baseline[2]
                 )
             if storage is None:
-                if (
+                paused_logs = (
+                    _paused_logs_panel(tree, root[1])
+                    if (
+                        self._panel is Panel.LOGS
+                        and self._logs_paused
+                        and Panel.LOGS in allowed
+                    )
+                    else None
+                )
+                if paused_logs is not None:
+                    panel, observed = paused_logs
+                elif (
                     self._panel is Panel.SESSIONS
                     and Panel.SESSIONS in allowed
                     and self._sessions is not None
@@ -380,7 +467,12 @@ class _PanelVisits:
                 ):
                     panel, _, observed = self._baseline
                 else:
-                    panel, observed = _initial_panel(tree, root[1], allowed)
+                    panel, observed = _initial_panel(
+                        tree,
+                        root[1],
+                        allowed,
+                        allow_settings=self._allow_settings_baseline,
+                    )
             else:
                 _require(storage == self._storage_result)
                 panel, _, observed = self._baseline
@@ -393,6 +485,24 @@ class _PanelVisits:
             ("original",), lambda: self._sample((panel,), deadline)
         )
 
+    def observe_logs_paused(self, *, deadline):
+        """Record the settled paused Logs panel before advancing to Storage."""
+        _require(
+            not self._spent
+            and self._panel is Panel.LOGS
+            and type(deadline) in (int, float)
+            and monotonic() < deadline <= self._terminal._deadline
+        )
+        until = min(deadline, monotonic() + _PANEL_SETTLE_SECONDS)
+        self._logs_paused = True
+        while monotonic() < until:
+            try:
+                self._baseline = self._settled(Panel.LOGS, until)
+                return
+            except ax.WindowUnverified:
+                sleep(min(0.05, max(0, until - monotonic())))
+        raise ax.WindowUnverified(_CATEGORY)
+
     def _finish_visit(self, panel, deadline):
         deadline = min(deadline, monotonic() + _PANEL_SETTLE_SECONDS)
         prior, root, previous = self._baseline
@@ -402,7 +512,10 @@ class _PanelVisits:
             if arrived is panel:
                 _require(
                     observed[1] != previous[1]
-                    and ((observed[0] != previous[0]) == (panel is Panel.TERMINALS))
+                    and (
+                        (observed[0] != previous[0])
+                        == (panel is Panel.TERMINALS or prior is _SETTINGS_BASELINE)
+                    )
                     and self._settled(panel, deadline) == (arrived, now_root, observed)
                 )
                 return arrived, now_root, observed
@@ -556,7 +669,9 @@ class _PanelVisits:
 
 
 @contextmanager
-def bind_manager_panels(clicks, held, plan, *, window, deadline):
+def bind_manager_panels(
+    clicks, held, plan, *, window, deadline, allow_settings_baseline=False
+):
     """Use the paired primary stock tab while the Original native root is visible.
 
     Supply the same `ForegroundClicks`, `HeldSendChild` and XID used for the
@@ -585,7 +700,15 @@ def bind_manager_panels(clicks, held, plan, *, window, deadline):
         original = ax._original_session_url(
             witness._binding._url, clicks._origin, clicks._root
         )
-        visits = _PanelVisits(witness, clicks, held, plan, window, original)
+        visits = _PanelVisits(
+            witness,
+            clicks,
+            held,
+            plan,
+            window,
+            original,
+            allow_settings_baseline=allow_settings_baseline,
+        )
         try:
             yield visits
             _require(visits._step == len(_ORDER))
