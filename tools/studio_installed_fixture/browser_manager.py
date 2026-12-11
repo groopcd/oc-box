@@ -32,16 +32,16 @@ _PANEL_ROLES = operator_coordination._MANAGER_NAVIGATION
 # The donor's closed role/point order is independently compared before dispatch.
 _PANEL_DONORS = {
     "manager_panel_exercise.py": "caa7a97c5cd94621b0407bb8dd802c98a11d51ce4dc8ed94501126dd11bad1c1",
-    "manager_storage_refresh.py": "f635cfd6676b03e4918d2af953f3c87a8ad521691e0769563dd56d4f86875810",
+    "manager_storage_refresh.py": "18e8d51f2f6e1a5ca5978766df106f6f0bd21758d01de11baab845d4ad56bf10",
     "manager_sessions_actions.py": "aab4fc4fa85b92d8ca5fbb209516b98ec69996ed305e1b224ec4b180e9e64e69",
-    "manager_sessions_exercise.py": "ec4383d48f867372713d086d05aa46e6d28287e8b0e9ff0ed0a9f0aaecf899d0",
+    "manager_sessions_exercise.py": "e75ece42ebfdbc9411903834929e9403af199a9e1367372a847f91b9bc5a9bec",
     "manager_session_metadata.py": "16faeb7f2c473fab99d49bb16397b069556bb7cb48b48da607c499ff2dae10aa",
     "manager_session_tree.py": "4b81e4aee7cb9f5c2b1614c999b7676534d47fcda24a83e9e58880db9328050a",
     "session_tree_target.py": "0754daa8bdf6a0d33267ff09fc55490ca107e60bbdf181d693a5562e9d14628e",
     "foreground_clicks.py": "24a5b8fcf5ec1ee991de6eb8d41123fcd0e280cd6448d9b584d3a0fe553230f8",
-    "xorg_click_scope.py": "1c12aef0389547b46bfbcc3ca92d088db9df369bc20ab85da84d9c2fde9ac47e",
+    "xorg_click_scope.py": "47a283f3f8d6fd37f201e882050f74ec920dde8da1f48fe269d82ca9a84cd038",
     "xorg_click_supervisor.py": "761d13372fdf02c44d979951d86e09b2a0f0ebaef09d6586268764801e3276cb",
-    "x11_input.py": "2c23bd934ffd385fc8c249bf3ba4a3756aac162f2aa6316961590b03c29da8ae",
+    "x11_input.py": "d138e12d2115d7c2e4b2ee5286688a4977376b72379bccf029ea3c67f7aadb27",
 }
 _DEFERRED_ROUTES = (
     "session-merge-route-not-offered",

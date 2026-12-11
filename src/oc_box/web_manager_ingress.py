@@ -1598,7 +1598,7 @@ def bind_ingress(
     observe_phase,
     manager,
     native,
-    capacity=32,
+    capacity=64,
     _pair_reply=False,
     _manager_reads=False,
     _manager_settings=False,

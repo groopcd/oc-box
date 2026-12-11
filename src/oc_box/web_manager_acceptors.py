@@ -78,7 +78,7 @@ class PairedAcceptors:
     exchange, never dispatch to the other role.
     """
 
-    def __init__(self, allocation, listening, *, observe, native, manager, capacity=32):
+    def __init__(self, allocation, listening, *, observe, native, manager, capacity=64):
         if (
             type(allocation) is not ports.DualReservations
             or type(listening) is not ports._ListeningPair

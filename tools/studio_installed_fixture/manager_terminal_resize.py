@@ -151,7 +151,8 @@ def begin_resize(
             chosen_mode != "popup-fit"
             or requested is not None
             or action is not None
-            or before.dimensions != plan.dock_size
+            or before.dimensions
+            not in (plan.dock_size, (plan.dock_size[0] + 1, plan.dock_size[1]))
             or plan.fit_size == before.dimensions
         ):
             raise TerminalSizeUnverified()

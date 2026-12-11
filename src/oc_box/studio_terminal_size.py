@@ -407,3 +407,168 @@ def observe_shell_size(owner, bound, *, deadline):
             yield observer
         finally:
             observer._live = False
+
+
+def _read_nspids(hpid):
+    try:
+        with open(f"/proc/{hpid}/status", "rb") as stream:
+            raw = stream.read(16384)
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        if line.startswith(b"NSpid:"):
+            parts = line.split()[1:]
+            if not parts or not all(part.isdigit() for part in parts):
+                return None
+            return tuple(int(part) for part in parts)
+    return None
+
+
+def _host_stdio_device(hpid):
+    stamps = []
+    for name in ("0", "1", "2"):
+        info = os.stat(f"/proc/{hpid}/fd/{name}")
+        stamps.append(_device(info))
+    _require(stamps[0] == stamps[1] == stamps[2])
+    return stamps[0]
+
+
+def _find_host_shell(shell_pid, native_pid):
+    euid = os.geteuid()
+    shells = []
+    natives_by_ns = set()
+    entries = []
+    with os.scandir("/proc") as scan:
+        for entry in scan:
+            if not entry.name.isdigit():
+                continue
+            try:
+                st = os.stat(entry.path)
+            except OSError:
+                continue
+            if st.st_uid != euid:
+                continue
+            hpid = int(entry.name)
+            nspids = _read_nspids(hpid)
+            if not nspids or len(nspids) < 2:
+                continue
+            entries.append((hpid, nspids[-1]))
+    for hpid, inner in entries:
+        if native_pid is not None and inner == native_pid:
+            try:
+                ns = os.stat(f"/proc/{hpid}/ns/pid")
+                natives_by_ns.add((ns.st_dev, ns.st_ino))
+            except OSError:
+                pass
+    for hpid, inner in entries:
+        if inner != shell_pid:
+            continue
+        try:
+            ns = os.stat(f"/proc/{hpid}/ns/pid")
+            ns_id = (ns.st_dev, ns.st_ino)
+            if native_pid is not None and ns_id not in natives_by_ns:
+                continue
+            with open(f"/proc/{hpid}/comm", "rb") as stream:
+                comm = stream.read(64)
+            if comm not in (b"bash\n", b"-bash\n"):
+                continue
+            dev = _host_stdio_device(hpid)
+            shells.append((hpid, ns_id, dev))
+        except (OSError, TerminalSizeUnverified):
+            continue
+    _require(len(shells) == 1)
+    return shells[0]
+
+
+class _HostShellSize:
+    def __init__(self, hpid, shell_pid, ns_id, device, fd, deadline):
+        self._hpid, self._shell_pid, self._ns_id = hpid, shell_pid, ns_id
+        self._device, self._fd, self._deadline = device, fd, deadline
+        self._thread, self._pid = current_thread(), os.getpid()
+        self._live = True
+        self._serial = 0
+
+    def _current(self):
+        _require(
+            self._live
+            and self._thread is current_thread()
+            and self._pid == os.getpid()
+            and monotonic() < self._deadline
+        )
+        ns = os.stat(f"/proc/{self._hpid}/ns/pid")
+        nspids = _read_nspids(self._hpid)
+        _require(
+            (ns.st_dev, ns.st_ino) == self._ns_id
+            and nspids is not None
+            and len(nspids) >= 2
+            and nspids[-1] == self._shell_pid
+            and _host_stdio_device(self._hpid) == self._device
+            and _device(os.fstat(self._fd)) == self._device
+        )
+        _fs(self._fd, _DEVPTS)
+        _require(monotonic() < self._deadline)
+
+    def _sample(self):
+        self._current()
+        first = _winsize(self._fd)
+        second = _winsize(self._fd)
+        self._current()
+        _require(first == second)
+        return first
+
+    def sample(self):
+        """Return stable kernel columns and rows of the pinned container shell."""
+        try:
+            started = monotonic_ns()
+            sample = ShellSize(self._sample())
+            self._serial += 1
+            _SAMPLES[sample] = _SampleOrigin(ref(self), self._serial, started)
+            return sample
+        except TerminalSizeUnverified:
+            self._live = False
+            raise
+        except (OSError, ValueError, OverflowError, termios.error):
+            self._live = False
+            raise TerminalSizeUnverified() from None
+
+
+@contextmanager
+def open_shell_size(shell_pid, *, native_pid=None, deadline):
+    """Host-side read-only kernel TIOCGWINSZ observer for the bound container shell."""
+    _require(
+        sys.platform == "linux"
+        and os.uname().machine == "x86_64"
+        and type(shell_pid) is int
+        and 1 < shell_pid < 2**31
+        and (
+            native_pid is None
+            or (
+                type(native_pid) is int
+                and 1 < native_pid < 2**31
+                and native_pid != shell_pid
+            )
+        )
+        and type(deadline) in (float, int)
+        and monotonic() < deadline < float("inf")
+    )
+    with ExitStack() as files:
+        try:
+            hpid, ns_id, device = _find_host_shell(shell_pid, native_pid)
+            fd = os.open(f"/proc/{hpid}/fd/0", _READ)
+            files.callback(os.close, fd)
+            _fs(fd, _DEVPTS)
+            _require(
+                _device(os.fstat(fd)) == device
+                and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+                and not os.get_inheritable(fd)
+            )
+            observer = _HostShellSize(hpid, shell_pid, ns_id, device, fd, deadline)
+            observer._current()
+        except TerminalSizeUnverified:
+            raise
+        except (AttributeError, OSError, ValueError, OverflowError):
+            raise TerminalSizeUnverified() from None
+        try:
+            yield observer
+        finally:
+            observer._live = False

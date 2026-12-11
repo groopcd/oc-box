@@ -3,10 +3,10 @@
 from dataclasses import dataclass
 import os
 import signal
-from time import monotonic
+from time import monotonic, sleep
 
 from . import browser_enrollment, foreground_clicks, foreground_invitation
-from . import operator_coordination, stock_browser, xorg_click_broker
+from . import operator_coordination, stock_browser, stock_window, xorg_click_broker
 
 
 class BrowserCaseRefused(ValueError):
@@ -206,6 +206,7 @@ def _drive_tab(
                 prepare=operator.prepare,
                 window=window,
                 deadline=_until(deadline, 240 if is_v3 else 90),
+                max_storage_drift=4 * 1024 * 1024 if is_v3 else 0,
             )
             if is_v3:
                 _drive_v3_terminal(
@@ -386,10 +387,20 @@ def _drive_v3_terminal(
             prepared=prepared,
             deadline=_until(deadline, 30),
         )
-        witness.observe_dock()
+        dock_until = _until(deadline, 8)
+        while True:
+            try:
+                witness.observe_dock()
+                break
+            except stock_window.WindowUnverified:
+                if monotonic() >= dock_until:
+                    raise
+                sleep(0.05)
         controller = movement.controller_identity(reviewed)
         with studio_terminal_size.open_shell_size(
-            controller.shell_pid, deadline=_until(deadline, 90)
+            controller.shell_pid,
+            native_pid=controller.native_pid,
+            deadline=_until(deadline, 90),
         ) as ksize:
             operator.prepare("terminal-dock-size-controls", deadline=_until(deadline))
             sizing = movement.open_dock_sizing(reviewed, deadline=_until(deadline, 20))
@@ -415,6 +426,7 @@ def _drive_v3_terminal(
                 ),
                 deadline=_until(deadline, 20),
             )
+            before_popout = ksize.sample()
             operator.prepare("terminal-popout", deadline=_until(deadline))
             popout = movement.open_popout(
                 resized, allow_blocked=False, deadline=_until(deadline, 20)
@@ -422,7 +434,7 @@ def _drive_v3_terminal(
             _require(popout.outcome == "popup" and popout.popup is not None)
             fitted, fit_obs = movement.verify_popup_fit(
                 popout.popup,
-                before=ksize.sample(),
+                before=before_popout,
                 sample_after=ksize.sample,
                 deadline=_until(deadline, 20),
             )

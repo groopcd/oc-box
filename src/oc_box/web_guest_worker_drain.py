@@ -118,7 +118,7 @@ class AcceptedWorkers:
     verified listener. This is not listener/owner or peer-origin proof.
     """
 
-    def __init__(self, *, capacity=32, activities_per_worker=8):
+    def __init__(self, *, capacity=64, activities_per_worker=8):
         if (
             type(capacity) is not int
             or not 1 <= capacity <= 128

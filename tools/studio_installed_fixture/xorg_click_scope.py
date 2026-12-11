@@ -289,6 +289,7 @@ def _measure(
                 popup_frame,
                 stock_window._BLANK_URL,
                 term_window._TITLE,
+                popup=True,
             )
             document = popup.document
     rectangle = (

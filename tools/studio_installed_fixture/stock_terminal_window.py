@@ -296,7 +296,10 @@ def _popup_controls(read, document):
         ax._require(len(tree.seen) <= 16, _POPUP)
         for node, role in branches:
             markup = read.markup(node)
-            if role in ax._STRUCTURE and markup in ({"tag": "div"}, {"tag": "body"}):
+            if role in ax._STRUCTURE | {"scroll pane"} and markup in (
+                {"tag": "div"},
+                {"tag": "body"},
+            ):
                 todo.append((node, depth + 1))
                 continue
             if markup == {"tag": "span"} and not _shown(read, node):
@@ -396,7 +399,15 @@ class _TerminalWindow:
                     )
                 )
                 and _selected_document(read, anchors, binding._url)
-                and (extra is None or _selected_document(read, extra[0], ax._BLANK_URL))
+                and (
+                    extra is None
+                    or (
+                        _shown(read, extra[0].document)
+                        and read.document_url(extra[0].document) == ax._BLANK_URL
+                        if extra[0].tab == extra[0].document
+                        else _selected_document(read, extra[0], ax._BLANK_URL)
+                    )
+                )
                 and _frames(read, anchors, pid, binding._labels, count) == frames,
                 _SCOPE,
             )

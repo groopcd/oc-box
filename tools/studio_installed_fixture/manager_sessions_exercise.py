@@ -294,11 +294,10 @@ def _find_archive_select(tree, section):
         markup = read.markup(node)
         if markup == {"tag": "select"} and read.name(node) == _ARCHIVE_SELECT_LABEL:
             matches.append(node)
-        elif markup == {"tag": "label"} and read.name(node) in (
-            "",
-            _ARCHIVE_SELECT_LABEL,
+        elif markup == {"tag": "label"} and (
+            read.name(node) == "" or read.name(node).startswith(_ARCHIVE_SELECT_LABEL)
         ):
-            label_named = read.name(node) == _ARCHIVE_SELECT_LABEL
+            label_named = read.name(node).startswith(_ARCHIVE_SELECT_LABEL)
             for child, _ in tree.children(node):
                 if (
                     ax._shown(read, child)
@@ -812,7 +811,11 @@ class SessionsSequence:
             trigger_recheck()
             until = min(deadline, monotonic() + _FAVORITE_SECONDS)
             while monotonic() < until:
-                now = self._read_filtered(until)
+                try:
+                    now = self._read_filtered(until)
+                except ax.WindowUnverified:
+                    sleep(min(0.05, max(0, until - monotonic())))
+                    continue
                 if (
                     now[2] == expected_all
                     and now[3] == expected_pressed
@@ -833,7 +836,11 @@ class SessionsSequence:
             trigger_reload()
             until = min(deadline, monotonic() + _FAVORITE_SECONDS)
             while monotonic() < until:
-                now = self._read_filtered(until, same_card=False)
+                try:
+                    now = self._read_filtered(until, same_card=False)
+                except ax.WindowUnverified:
+                    sleep(min(0.05, max(0, until - monotonic())))
+                    continue
                 if (
                     now[2] == expected_all
                     and now[3] == expected_cleared
@@ -918,7 +925,11 @@ class SessionsSequence:
                 expected_cells = tuple(row.cells() for row in snap.rows)
                 until = min(deadline, monotonic() + _FILTER_SECONDS)
                 while monotonic() < until:
-                    now = self._read_filtered(until)
+                    try:
+                        now = self._read_filtered(until)
+                    except ax.WindowUnverified:
+                        sleep(min(0.05, max(0, until - monotonic())))
+                        continue
                     if now[2] == expected_cells:
                         ui.require(self._read_filtered(until) == now)
                         return snap

@@ -121,14 +121,10 @@ class DraftContinuity:
     def _same_view_path(self, prior, current):
         if prior == current:
             return True
-        # Blink destroys and recreates AXObject IDs inside a hidden (display:none)
-        # subtree when switching views; keep exact outer (document, main) identity
-        # and structural path depth across hide/show transitions.
-        return (
-            self._binding._document_url_attribute == "URI"
-            and len(prior) == len(current)
-            and prior[:2] == current[:2]
-        )
+        # Both Blink and Gecko destroy/recreate AXObject IDs inside a hidden
+        # (display:none) subtree when switching views; keep exact outer
+        # (document, main) identity and structural path depth across transitions.
+        return len(prior) == len(current) and prior[:2] == current[:2]
 
     def observe(self, view, *, point=None):
         """Take one ordered sample pair on the current shown view."""

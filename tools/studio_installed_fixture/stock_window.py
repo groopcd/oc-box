@@ -97,7 +97,7 @@ _COMPOSER_DIVS = (
 )
 _MARKUP_KEYS = {b"tag", b"id", b"class"}
 _SEND_NODES = 64
-_TURN_NODES = 96
+_TURN_NODES = 384
 _TURN_ROWS = 16  # A small pre-seeded fixture, never a partial history scan.
 # Public AtspiStateType bit indices in Accessible.GetState's two uint32s.
 (

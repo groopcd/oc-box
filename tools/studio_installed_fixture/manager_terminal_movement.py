@@ -348,7 +348,9 @@ def hit_redock(binding, target, deadline, *, original_url, enabled, previous=Non
             return previous
         frame_set = window._frames(read, anchors, pid, binding._labels, 2)
         (popup_frame,) = frame_set - {anchors.frame}
-        popup = window._chrome(read, anchors, popup_frame, ax._BLANK_URL, window._TITLE)
+        popup = window._chrome(
+            read, anchors, popup_frame, ax._BLANK_URL, window._TITLE, popup=True
+        )
         panel, _ = window._manager_panel(read, anchors.document, phase="popup")
         return_button, _, _ = window._popup_controls(read, popup.document)
         _require(

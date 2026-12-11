@@ -35,7 +35,7 @@ _TTL = 30
 # The paired application needs time for an independent host review and use of
 # the resulting five-minute grant. This is an absolute cap, not a renewal.
 _PROVED_TTL = _TTL + document_reads._REVIEW_SECONDS + document_reads._GRANT_SECONDS
-_ASSET_PARALLEL = 24
+_ASSET_PARALLEL = 48
 _ASSET_USES = 4
 _DOCUMENT_SECONDS = 8
 _MOUNT_SECONDS = 8

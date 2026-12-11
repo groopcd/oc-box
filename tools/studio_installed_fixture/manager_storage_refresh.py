@@ -46,7 +46,10 @@ _TABLE = ax.MarkupStep(
     "table", frozenset({"table"}), ("class", "workspace-manager-table")
 )
 _SCROLL = ax.MarkupStep(
-    "div", ax._STRUCTURE, ("class", "workspace-manager-table-scroll"), True
+    "div",
+    ax._STRUCTURE | {"scroll pane"},
+    ("class", "workspace-manager-table-scroll"),
+    True,
 )
 _READINGS = (
     "Sampled (UTC)",
@@ -590,7 +593,9 @@ def _snapshot_values(tree, card, *, measured):
     for ref_node, role in tree.children(table):
         if role == "table row":
             rows.append(ref_node)
-        elif role in ax._STRUCTURE and read.markup(ref_node).get("tag") in (
+        elif role in ax._STRUCTURE | {"table row group"} and read.markup(ref_node).get(
+            "tag"
+        ) in (
             "thead",
             "tbody",
         ):
@@ -603,12 +608,13 @@ def _snapshot_values(tree, card, *, measured):
     values = []
     for index, row in enumerate(rows):
         cells = tree.children(row)
-        roles = (
-            ("column header", "column header")
-            if index == 0
-            else ("row header", "table cell")
-        )
-        _require(tuple(role for _, role in cells) == roles)
+        actual_roles = tuple(role for _, role in cells)
+        if index == 0:
+            _require(actual_roles == ("column header", "column header"))
+        else:
+            _require(
+                actual_roles in (("row header", "table cell"), ("row header", "cell"))
+            )
         heading, value = (_cell(tree, ref_node) for ref_node, _ in cells)
         if index == 0:
             _require((heading, value) == ("Reading", "Value"))

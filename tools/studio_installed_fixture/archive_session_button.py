@@ -37,10 +37,16 @@ def hit_select(binding, target, deadline, *, enabled, previous):
     document = binding._anchors.document
     with binding._observation(deadline=deadline) as read:
         tree = ax._TurnTree(read, document)
-        path = tree.path(
-            document,
-            (ax._MAIN, _PANEL, _SECTION, _CARD, _DIV, _SECTION, _SCROLL, _TABLE, _BODY),
-        )
+        card = tree.path(document, (ax._MAIN, _PANEL, _SECTION, _CARD))[-1]
+        wrappers = [
+            node
+            for node, role in tree.children(card)
+            if role in ax._STRUCTURE and read.markup(node) == {"tag": "div"}
+        ]
+        _require(len(wrappers) <= 1)
+        parent = wrappers[0] if wrappers else card
+        _require(ax._shown(read, parent))
+        path = tree.path(parent, (_SECTION, _SCROLL, _TABLE, _BODY))
         table = next(node for node in reversed(path) if read.role(node) == "table")
         _require(read.name(table) == "Workspace sessions")
         rows = []

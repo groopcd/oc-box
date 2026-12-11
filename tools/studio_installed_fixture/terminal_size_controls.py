@@ -9,7 +9,9 @@ _CATEGORY = "stock-terminal-size-controls-unverified"
 # Public AtspiStateType values, not HTML attributes or a widget value.
 _EXPANDABLE, _EXPANDED = 9, 10
 _DETAILS = ax.MarkupStep("details", ax._STRUCTURE)
-_SUMMARY = ax.MarkupStep("summary", frozenset({"push button", "toggle button"}))
+_SUMMARY = ax.MarkupStep(
+    "summary", frozenset({"push button", "toggle button", "summary"})
+)
 _TOOLBAR = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-toolbar"))
 _RESIZE = ax.MarkupStep(
     "button", frozenset({"push button"}), ("class", "workspace-action")

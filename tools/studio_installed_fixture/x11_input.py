@@ -78,7 +78,12 @@ def _popup_document(binding, deadline):
         )
         (popup_frame,) = frames - {anchors.frame}
         popup = term_window._chrome(
-            read, anchors, popup_frame, stock_window._BLANK_URL, term_window._TITLE
+            read,
+            anchors,
+            popup_frame,
+            stock_window._BLANK_URL,
+            term_window._TITLE,
+            popup=True,
         )
         return popup.document
 
@@ -89,7 +94,11 @@ def _frame_count(binding, deadline):
         delivery._require(
             read.bus_id() == anchors.bus_id, "x11-browser-document-unverified"
         )
-        return len(read.children(anchors.app))
+        return sum(
+            1
+            for node in read.children(anchors.app)
+            if not stock_window._is_chromium_status_overlay(read, node)
+        )
 
 
 _ACTIVE = WeakSet()
