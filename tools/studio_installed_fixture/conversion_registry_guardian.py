@@ -203,6 +203,7 @@ def _grant(control, parent, files, *, witnesses=False):
 
 def _hold(dns, control, parent, deadline, files, *, witnesses=False):
     pending = {}
+    seen = set()
     until = deadline
     while True:
         ready, _ = _readable([dns, control], [], until)
@@ -215,9 +216,15 @@ def _hold(dns, control, parent, deadline, files, *, witnesses=False):
         packet, peer = dns.recvfrom(513)
         _require(peer[0] == _LOCAL)
         _, kind = _query(packet)
-        _require(kind not in pending)
-        pending[kind] = (packet, peer)
-        if len(pending) == 1:
+        slot = (kind, peer)
+        # Stock npm (--maxsockets=4) can open concurrent RegistryProxy tunnels
+        # that query the fixed registry name from distinct ephemeral ports
+        # before the grant arrives; never allow repeated (kind, peer) slots or
+        # more than 8 total held packets.
+        _require(slot not in seen and len(seen) < 8)
+        seen.add(slot)
+        pending[kind if kind not in pending else slot] = (packet, peer)
+        if len(seen) == 1:
             until = min(deadline, monotonic_ns() + _HOLD_NS)
             held = _TIMED.pack(b"H", until)
             _require(control.send(held, socket.MSG_DONTWAIT) == len(held))
