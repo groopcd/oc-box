@@ -201,11 +201,28 @@ class _Trace:
 
     def first_pasta(self, *, attach_argv, podman_stamp, pasta_stamp):
         launch = worker = None
+        vfork_children = set()
+        probed_parents = set()
+        exited_probes = set()
         while True:
             tid, status = self._next(self.deadline)
             protocol.require(tid is not None)
             if not os.WIFSTOPPED(status):
-                protocol.require(tid not in self.pinned)
+                if tid in self.pinned:
+                    parent = self.births.get(tid)
+                    # Go 1.24's os.checkClonePidfd probes CLONE_VM|CLONE_VFORK|
+                    # CLONE_PIDFD once before spawning pasta; the child exits 0
+                    # without exec or further process births.
+                    protocol.require(
+                        os.WIFEXITED(status)
+                        and os.WEXITSTATUS(status) == 0
+                        and tid not in {self.owner.pid, launch, worker}
+                        and tid in vfork_children
+                        and parent in {launch, worker}
+                        and parent not in probed_parents
+                    )
+                    probed_parents.add(parent)
+                    exited_probes.add(tid)
                 continue
             group = self.tasks[tid]
             event = self._event(status)
@@ -215,6 +232,8 @@ class _Trace:
                     protocol.require(
                         self.births[child] in {self.owner.pid, launch, worker}
                     )
+                    if event == _VFORK:
+                        vfork_children.add(child)
                 self._resume(child, _CONT)
                 self._resume(tid, _CONT)
             elif event == _EXEC:
@@ -236,7 +255,7 @@ class _Trace:
                         stamp == pasta_stamp
                         and active is not None
                         and parent == active
-                        and set(self.births)
+                        and set(self.births) - exited_probes
                         == ({launch, tid} if worker is None else {launch, worker, tid})
                         and registry._stock_exec_stop(tid, status)
                     )
