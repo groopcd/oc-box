@@ -1227,6 +1227,45 @@ def exercise(binary, root, children=10, *, foreground=False, producer_close="gra
                         rows(host_db, "schedule") == scheduled,
                         "Destination guard changed completed automation history.",
                     )
+            created_drizzle = False
+            try:
+                with contextlib.closing(
+                    sqlite3.connect(host_db, timeout=1)
+                ) as drizzle_db:
+                    existing_tables = {
+                        row[0]
+                        for row in drizzle_db.execute(
+                            "SELECT name FROM main.sqlite_master WHERE type = 'table' "
+                            "AND name IN ('migration', '__drizzle_migrations')"
+                        ).fetchall()
+                    }
+                    if (
+                        "migration" in existing_tables
+                        and "__drizzle_migrations" not in existing_tables
+                        and drizzle_db.execute(
+                            "SELECT 1 FROM migration LIMIT 1"
+                        ).fetchone()
+                        is not None
+                    ):
+                        drizzle_db.execute(
+                            "CREATE TABLE __drizzle_migrations ("
+                            "id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric)"
+                        )
+                        drizzle_db.execute(
+                            "INSERT INTO __drizzle_migrations (hash, created_at) "
+                            "VALUES ('synthetic_legacy_drizzle', 1770000000000)"
+                        )
+                        drizzle_db.commit()
+                        created_drizzle = True
+                if created_drizzle:
+                    box.private_host_env(path, data)
+            finally:
+                if created_drizzle:
+                    with contextlib.closing(
+                        sqlite3.connect(host_db, timeout=1)
+                    ) as drizzle_db:
+                        drizzle_db.execute("DROP TABLE IF EXISTS __drizzle_migrations")
+                        drizzle_db.commit()
             no_execution()
         require(
             history_reader.current() is None
