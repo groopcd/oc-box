@@ -1139,6 +1139,189 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         self.assertEqual(metrics["synced_count"], 1)
         self.assertGreaterEqual(metrics["errors"], 1)
 
+    def test_oversize_session_falls_back_cleanly_to_pure_cli_import_and_replace(self):
+        self.srv.add_session("ses_big", title="Large session rev 1", updated=100)
+        cli_calls = []
+        stored = {}
+
+        def fake_run(
+            cmd,
+            *,
+            env=None,
+            cwd=None,
+            capture=False,
+            private=False,
+            check=True,
+            timeout=None,
+            stdin=None,
+            **kw,
+        ):
+            cli_calls.append(list(cmd))
+            # Verify fenced env (with -sqlite_fts stripped for writes) & silent execution.
+            self.assertTrue(capture)
+            self.assertTrue(private)
+            self.assertIn("OPENCODE_CONFIG_CONTENT", env)
+            self.assertNotIn("-sqlite_fts", env.get("OPENCODE_FLAGS", ""))
+            self.assertLessEqual(timeout, 25.0)
+            if "api" in cmd and "get" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"data": [], "cursor": {"next": None}}),
+                    stderr="",
+                )
+            if "delete" in cmd:
+                stored.pop(cmd[cmd.index("delete") + 1], None)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "import" in cmd:
+                archived = json.loads(
+                    Path(cmd[cmd.index("import") + 1]).read_text(encoding="utf-8")
+                )
+                archived["info"]["location"] = {"directory": str(cwd)}
+                stored[archived["info"]["id"]] = archived
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "export" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(stored[cmd[cmd.index("export") + 1]]),
+                    stderr="",
+                )
+            raise AssertionError(f"Unexpected CLI call: {cmd}")
+
+        with (
+            patch.object(host_archive_service, "MAX_ARCHIVE_BYTES", 10),
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=AssertionError(
+                    "Direct archive should not be called above cap"
+                ),
+            ),
+            patch.object(box, "run", side_effect=fake_run),
+        ):
+            sync = self._make_sync(cooldown_polls=1, poll_interval=0.03)
+            sync.start()
+            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 1))
+            self.assertEqual(sync.metrics()["cli_fallback_count"], 1)
+            self.assertEqual(sync.metrics()["errors"], 0)
+            self.assertTrue(any("import" in c for c in cli_calls))
+            self.assertTrue(any("export" in c for c in cli_calls))
+
+            # Update session -> fallback performs child-check + delete + import + export!
+            with self.srv.lock:
+                self.srv.sessions["ses_big"]["info"]["title"] = "Large session rev 2"
+                self.srv.sessions["ses_big"]["info"]["time"]["updated"] = 200
+            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 2))
+            metrics = sync.stop(timeout=5.0)
+
+        self.assertTrue(metrics["clean_stop"])
+        self.assertEqual(metrics["cli_fallback_count"], 2)
+        self.assertEqual(metrics["errors"], 0)
+        self.assertTrue(any("delete" in c for c in cli_calls))
+
+    def test_direct_oversize_error_falls_back_to_cli_import(self):
+        self.srv.add_session("ses_oversize_err", title="Edge oversize", updated=100)
+        stored = {}
+
+        def fake_run(cmd, *, cwd=None, **kw):
+            if "import" in cmd:
+                archived = json.loads(
+                    Path(cmd[cmd.index("import") + 1]).read_text(encoding="utf-8")
+                )
+                archived["info"]["location"] = {"directory": str(cwd)}
+                stored[archived["info"]["id"]] = archived
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "export" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(stored[cmd[cmd.index("export") + 1]]),
+                    stderr="",
+                )
+            raise AssertionError(f"Unexpected CLI call: {cmd}")
+
+        with (
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=host_archive_service.DirectArchiveError(
+                    "oversize", mutated=False
+                ),
+            ),
+            patch.object(box, "run", side_effect=fake_run),
+        ):
+            sync = self._make_sync(cooldown_polls=1, poll_interval=0.03)
+            sync.start()
+            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 1))
+            metrics = sync.stop(timeout=5.0)
+
+        self.assertTrue(metrics["clean_stop"])
+        self.assertEqual(metrics["cli_fallback_count"], 1)
+        self.assertEqual(metrics["errors"], 0)
+
+    def test_repeated_per_session_failure_backs_off_without_blocking_other_sessions(
+        self,
+    ):
+        self.srv.add_session("ses_bad", title="Always fails", updated=200)
+        self.srv.add_session("ses_good", title="Healthy session", updated=100)
+        bad_attempts = {"n": 0}
+
+        def selective_direct(exe, env, cwd, archive_id, payload_bytes, **kwargs):
+            archived = json.loads(payload_bytes.decode("utf-8"))
+            if "Always fails" in archived["info"].get("title", ""):
+                bad_attempts["n"] += 1
+                raise host_archive_service.DirectArchiveError("request")
+            return self._fake_archive_direct(
+                exe, env, cwd, archive_id, payload_bytes, **kwargs
+            )
+
+        with patch.object(
+            host_archive_service, "archive_session_direct", side_effect=selective_direct
+        ):
+            # poll_interval=0.05 -> 1st fail retries next cycle, 2nd fail backs off 0.1s, 3rd 0.2s, 4th 0.4s...
+            sync = self._make_sync(cooldown_polls=1, poll_interval=0.05)
+            sync.start()
+            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 1))
+            time.sleep(0.35)
+            metrics = sync.stop(timeout=5.0)
+
+        self.assertTrue(metrics["clean_stop"])
+        self.assertEqual(metrics["synced_count"], 1)
+        # Healthy session synced cleanly while failing session backed off instead of spinning every poll.
+        self.assertGreaterEqual(bad_attempts["n"], 2)
+        self.assertLessEqual(bad_attempts["n"], 5)
+
+    def test_previously_checkpointed_failing_session_stays_dirty_and_never_reports_synced(
+        self,
+    ):
+        self.srv.add_session("ses_old_fail", title="Stale checkpoint fail", updated=200)
+        box.atomic_json(
+            box.session_file(self.ws_path),
+            {
+                "sessions": ["ses_old_fail"],
+                "synced": {"ses_old_fail": "0" * 64},
+                "host_sessions": {"ses_old_fail": "ses_existing_archive"},
+            },
+        )
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=host_archive_service.DirectArchiveError("request"),
+        ):
+            sync = self._make_sync(cooldown_polls=1, poll_interval=0.04)
+            sync.start()
+            self.assertTrue(self._wait_for(lambda: sync.metrics()["errors"] >= 2))
+            time.sleep(0.12)
+            status = sync.last_status()
+            metrics = sync.stop(timeout=5.0)
+
+        self.assertTrue(metrics["clean_stop"])
+        self.assertEqual(metrics["synced_count"], 0)
+        self.assertIsNotNone(status)
+        self.assertNotEqual(status.get("state"), "synced")
+        self.assertEqual(status.get("pending"), 1)
+
     def test_cooldown_resets_on_update_replace_on_resync_and_quit_handoff(self):
         self.srv.add_session("ses_evolving", title="Rev 1", updated=100)
         # Keep mutating updated timestamp for first few polls so cooldown resets!
@@ -1890,6 +2073,29 @@ class LauncherWiringTests(unittest.TestCase):
         persisted = box.session_state(self.path)
         self.assertEqual(persisted["host_sessions"], {"ses_src": "ses_archive_one"})
         self.assertNotIn("ses_src", persisted["synced"])
+
+        oversize_state = {"sessions": ["ses_src"], "synced": {}, "host_sessions": {}}
+        with (
+            patch.object(box, "state_root", return_value=self.root),
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=host_archive_service.DirectArchiveError(
+                    "oversize", mutated=False
+                ),
+            ),
+        ):
+            self.assertFalse(
+                box._archive_host_session_direct(
+                    self.path,
+                    self.data,
+                    archived,
+                    replace=False,
+                    state=oversize_state,
+                    ident="ses_src",
+                )
+            )
+            self.assertEqual(oversize_state["host_sessions"], {})
 
         with (
             patch.object(box, "state_root", return_value=self.root),

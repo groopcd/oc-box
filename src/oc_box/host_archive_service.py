@@ -50,13 +50,19 @@ _EXPORT = "/api/experimental/session/{target}/export"
 _SESSION = "/api/session/{target}"
 _CHILDREN = "/api/session?parentID={target}&limit=1"
 
-MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+_DEFAULT_MIN_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_BYTES = _DEFAULT_MIN_ARCHIVE_BYTES
+MIN_DYNAMIC_ARCHIVE_BYTES = 16 * 1024 * 1024
+MAX_DYNAMIC_ARCHIVE_BYTES = 256 * 1024 * 1024
+_DYNAMIC_RAM_DIVISOR = 8
+_READBACK_HEADROOM_BYTES = 16 * 1024 * 1024
 _MAX_HEADER = 8192
 _MAX_REPLY = 65536
 _MAX_PROC_ROWS = 32768
 _EOF_GRACE = 5.0
 _KILL_GRACE = 2.0
 _DEFAULT_TIMEOUT = 60.0
+_MAX_ARCHIVE_TIMEOUT = 300.0
 _MIGRATION_POLL = 0.05
 
 _LOOPBACK_HEX = f"{int.from_bytes(socket.inet_aton('127.0.0.1'), sys.byteorder):08X}"
@@ -64,6 +70,7 @@ _LOOPBACK_HEX = f"{int.from_bytes(socket.inet_aton('127.0.0.1'), sys.byteorder):
 CATEGORIES = frozenset(
     (
         "unsupported",
+        "oversize",
         "binding",
         "admission",
         "startup",
@@ -75,6 +82,77 @@ CATEGORIES = frozenset(
         "deadline",
     )
 )
+
+
+def _host_mem_available_bytes():
+    """Read live Linux MemAvailable in bytes, or None when unavailable."""
+    try:
+        with open("/proc/meminfo", "rb") as stream:
+            for _ in range(128):
+                line = stream.readline(256)
+                if not line:
+                    break
+                if line.startswith(b"MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        value = int(parts[1])
+                        unit = parts[2].lower() if len(parts) >= 3 else b"kb"
+                        if unit == b"kb":
+                            return value * 1024
+                        if unit == b"b":
+                            return value
+                        if unit == b"mb":
+                            return value * 1024 * 1024
+                    return None
+    except OSError:
+        return None
+    return None
+
+
+def direct_archive_limit(max_bytes=None):
+    """Compute the direct-HTTP archive byte bound from live host free memory.
+
+    Uses 1/8 of live ``MemAvailable`` clamped to ``[16 MiB, 256 MiB]`` so low-RAM
+    hosts shrink the in-memory direct buffer and spill large transcripts to the
+    CLI path, while hosts with headroom keep large sessions on the fast direct
+    path. Falls back to ``MAX_ARCHIVE_BYTES`` (64 MiB) if ``/proc/meminfo`` is
+    unavailable, and honors any explicitly lowered ``MAX_ARCHIVE_BYTES``.
+    """
+    if max_bytes is not None:
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise DirectArchiveError("binding", operation="archive")
+        return min(max_bytes, MAX_DYNAMIC_ARCHIVE_BYTES)
+    configured = MAX_ARCHIVE_BYTES
+    if type(configured) is not int or configured < 1:
+        return _DEFAULT_MIN_ARCHIVE_BYTES
+    if configured < _DEFAULT_MIN_ARCHIVE_BYTES:
+        return configured
+    ceiling = MAX_DYNAMIC_ARCHIVE_BYTES
+    available = _host_mem_available_bytes()
+    if type(available) is not int or available <= 0:
+        return min(configured, ceiling)
+    dynamic = available // _DYNAMIC_RAM_DIVISOR
+    return max(MIN_DYNAMIC_ARCHIVE_BYTES, min(ceiling, dynamic))
+
+
+def scaled_archive_timeout(
+    size_bytes, base=_DEFAULT_TIMEOUT, *, maximum=_MAX_ARCHIVE_TIMEOUT
+):
+    """Return a bounded write/import timeout scaled gently with payload size."""
+    if type(maximum) not in (int, float) or not math.isfinite(maximum) or maximum <= 0:
+        maximum = _MAX_ARCHIVE_TIMEOUT
+    if type(base) not in (int, float) or not math.isfinite(base) or base <= 0:
+        base_f = _DEFAULT_TIMEOUT
+    else:
+        base_f = float(base)
+    cap = float(maximum)
+    if type(size_bytes) not in (int, float) or size_bytes <= 0:
+        return min(cap, base_f)
+    if isinstance(size_bytes, float) and not math.isfinite(size_bytes):
+        return min(cap, base_f)
+    if base_f >= cap or size_bytes >= (cap - base_f) * (2 * 1024 * 1024):
+        return cap
+    return min(cap, max(base_f, base_f + size_bytes / (2 * 1024 * 1024)))
 
 
 class DirectArchiveError(RuntimeError):
@@ -212,18 +290,31 @@ def _resolve_executable(executable, env, *, operation="archive"):
         raise DirectArchiveError("binding", operation=operation) from None
 
 
-def _prepare_import_body(archive_id, payload_bytes, cwd_str, *, operation="write"):
+def _prepare_import_body(
+    archive_id, payload_bytes, cwd_str, *, max_bytes=None, operation="write"
+):
     if not _valid_archive_id(archive_id):
         raise DirectArchiveError("binding", operation=operation)
     if not isinstance(payload_bytes, (bytes, bytearray, memoryview)):
         raise DirectArchiveError("binding", operation=operation)
-    raw = bytes(payload_bytes)
-    if not 1 <= len(raw) <= MAX_ARCHIVE_BYTES:
-        raise DirectArchiveError("binding", operation=operation)
+    limit = direct_archive_limit(max_bytes)
+    if isinstance(payload_bytes, memoryview):
+        if payload_bytes.nbytes < 1:
+            raise DirectArchiveError("binding", operation=operation)
+        if payload_bytes.nbytes > limit:
+            raise DirectArchiveError("oversize", mutated=False, operation=operation)
+        raw = payload_bytes.tobytes()
+    else:
+        raw = payload_bytes
+        if len(raw) < 1:
+            raise DirectArchiveError("binding", operation=operation)
+        if len(raw) > limit:
+            raise DirectArchiveError("oversize", mutated=False, operation=operation)
     try:
         archive = named_native_json(raw)
     except (ValueError, RecursionError):
         raise DirectArchiveError("binding", operation=operation) from None
+    del raw
     if (
         type(archive) is not dict
         or type(info := archive.get("info")) is not dict
@@ -234,11 +325,13 @@ def _prepare_import_body(archive_id, payload_bytes, cwd_str, *, operation="write
         or type(messages := archive.get("messages")) is not list
     ):
         raise DirectArchiveError("binding", operation=operation)
+    del archive
     payload = {
         "location": {"directory": cwd_str},
         "info": info,
         "messages": messages,
     }
+    del info, messages
     try:
         encoder = json.JSONEncoder(
             allow_nan=False, ensure_ascii=False, separators=(",", ":")
@@ -246,14 +339,16 @@ def _prepare_import_body(archive_id, payload_bytes, cwd_str, *, operation="write
         body = bytearray()
         for part in encoder.iterencode(payload):
             encoded = part.encode("utf-8")
-            if len(encoded) > MAX_ARCHIVE_BYTES - len(body):
-                raise DirectArchiveError("binding", operation=operation)
+            if len(encoded) > limit - len(body):
+                raise DirectArchiveError("oversize", mutated=False, operation=operation)
             body.extend(encoded)
     except DirectArchiveError:
         raise
     except (ValueError, TypeError, RecursionError):
         raise DirectArchiveError("binding", operation=operation) from None
-    return bytes(body)
+    finally:
+        del payload
+    return body
 
 
 def _readable(*fds, timeout=0):
@@ -585,7 +680,7 @@ class _Exchange:
                 content_type == b"application/json"
                 or content_type.startswith(b"application/json;")
             )
-            or re.fullmatch(rb"[1-9][0-9]{0,7}", length) is None
+            or re.fullmatch(rb"[1-9][0-9]{0,8}", length) is None
             or not len(body) <= int(length) <= max_body
         ):
             raise DirectArchiveError("request", operation=self.operation)
@@ -861,6 +956,7 @@ def _run_readback(
     expected_version,
     gate,
     deadline,
+    max_body=None,
 ):
     """Run an independent fresh S_read, positively retire it, and return native export."""
     operation = "readback"
@@ -909,8 +1005,11 @@ def _run_readback(
                     )
                     category = "request"
                     exchange.send(header)
+                readback_limit = (
+                    max_body if max_body is not None else direct_archive_limit()
+                )
                 code, _, envelope = exchange.receive(
-                    close=True, max_body=MAX_ARCHIVE_BYTES
+                    close=True, max_body=readback_limit
                 )
                 if (
                     code != 200
@@ -1016,6 +1115,7 @@ def archive_session_direct(
     fence_version=None,
     gate=contextlib.nullcontext,
     deadline=None,
+    max_bytes=None,
 ):
     """Archive one session via two sequential, positively retired stdio servers.
 
@@ -1039,21 +1139,38 @@ def archive_session_direct(
             operation="archive",
         )
     )
-    body = _prepare_import_body(archive_id, payload_bytes, cwd_str, operation="write")
-    _run_write(
-        exec_path,
-        exe_sig,
-        is_elf,
-        host_binary,
-        fenced,
-        cwd_str,
-        archive_id,
-        body,
-        replace=replace,
-        expected_version=expected_version,
-        gate=gate,
-        deadline=deadline,
+    limit = direct_archive_limit(max_bytes)
+    body = _prepare_import_body(
+        archive_id, payload_bytes, cwd_str, max_bytes=limit, operation="write"
     )
+    body_len = len(body)
+    try:
+        _run_write(
+            exec_path,
+            exe_sig,
+            is_elf,
+            host_binary,
+            fenced,
+            cwd_str,
+            archive_id,
+            body,
+            replace=replace,
+            expected_version=expected_version,
+            gate=gate,
+            deadline=deadline,
+        )
+    finally:
+        # Release the full encoded HTTP request body before launching S_read so
+        # write and readback buffers never overlap in host RAM.
+        del body
+    if limit < MIN_DYNAMIC_ARCHIVE_BYTES:
+        readback_limit = limit
+    else:
+        headroom = min(_READBACK_HEADROOM_BYTES, max(65536, body_len // 4))
+        readback_limit = min(
+            MAX_DYNAMIC_ARCHIVE_BYTES + _READBACK_HEADROOM_BYTES,
+            max(limit, body_len) + headroom,
+        )
     try:
         return _run_readback(
             exec_path,
@@ -1066,6 +1183,7 @@ def archive_session_direct(
             expected_version=expected_version,
             gate=gate,
             deadline=deadline,
+            max_body=readback_limit,
         )
     except DirectArchiveError as exc:
         exc.mutated = True
@@ -1082,6 +1200,7 @@ def readback_session_direct(
     fence_version=None,
     gate=contextlib.nullcontext,
     deadline=None,
+    max_bytes=None,
 ):
     """Perform standalone fresh readback via one positively retired stdio server."""
     exec_path, exe_sig, is_elf, host_binary, fenced, cwd_str, deadline = (
@@ -1097,6 +1216,15 @@ def readback_session_direct(
             operation="readback",
         )
     )
+    limit = direct_archive_limit(max_bytes)
+    if limit < MIN_DYNAMIC_ARCHIVE_BYTES:
+        readback_limit = limit
+    else:
+        headroom = min(_READBACK_HEADROOM_BYTES, max(65536, limit // 4))
+        readback_limit = min(
+            MAX_DYNAMIC_ARCHIVE_BYTES + _READBACK_HEADROOM_BYTES,
+            limit + headroom,
+        )
     return _run_readback(
         exec_path,
         exe_sig,
@@ -1108,4 +1236,5 @@ def readback_session_direct(
         expected_version=expected_version,
         gate=gate,
         deadline=deadline,
+        max_body=readback_limit,
     )

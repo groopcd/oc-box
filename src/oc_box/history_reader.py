@@ -320,6 +320,13 @@ _CODEMODE_REPL_TABLES = frozenset(
     ("codemode_repl_session", "codemode_repl_blob", "codemode_repl_blob_ref")
 )
 _LEGACY_TABLES = frozenset(("session", "message", "part", "session_share", "todo"))
+_LEGACY_DRIZZLE_TABLE = "__drizzle_migrations"
+_LEGACY_DRIZZLE_COLUMN_TYPES = {
+    "id": frozenset(("INTEGER", "SERIAL", "INT")),
+    "hash": frozenset(("TEXT",)),
+    "created_at": frozenset(("NUMERIC", "INTEGER", "INT")),
+    "name": frozenset(("TEXT",)),
+}
 _SQLITE_INTERNAL_TABLES = frozenset(
     (
         "sqlite_sequence",
@@ -360,7 +367,7 @@ def _check_2x_capability_tables(connection):
         ):
             raise Refusal("database-schema")
         names.add(name)
-    if not names <= (_AUDITED_2X_TABLES | _LEGACY_TABLES):
+    if not names <= (_AUDITED_2X_TABLES | _LEGACY_TABLES | {_LEGACY_DRIZZLE_TABLE}):
         raise Refusal("database-schema")
     if names & _LEGACY_TABLES:
         marker = connection.execute(
@@ -389,6 +396,53 @@ def _check_2x_capability_tables(connection):
         listed_names.add(row[1])
     if listed_names != names:
         raise Refusal("database-schema")
+    if _LEGACY_DRIZZLE_TABLE in names:
+        # OpenCode 2.x seeds `migration` from legacy Drizzle `__drizzle_migrations`
+        # only when `migration` is empty, and never drops `__drizzle_migrations`.
+        # Admit the inert leftover table only when its columns/types match Drizzle's
+        # migration journal and native `migration` already holds valid completed rows.
+        drizzle_cols = {
+            row[1]: row
+            for row in connection.execute(
+                "PRAGMA main.table_xinfo('__drizzle_migrations')"
+            )
+        }
+        col_names = set(drizzle_cols)
+        if (
+            not col_names
+            or not col_names <= set(_LEGACY_DRIZZLE_COLUMN_TYPES)
+            or ("name" not in col_names and col_names != {"id", "hash", "created_at"})
+            or (
+                "name" in col_names
+                and "created_at" not in col_names
+                and not {"id", "hash"} <= col_names
+            )
+            or any(
+                row[6] != 0
+                or not isinstance(row[2], str)
+                or row[2].upper() not in _LEGACY_DRIZZLE_COLUMN_TYPES[col_name]
+                for col_name, row in drizzle_cols.items()
+            )
+        ):
+            raise Refusal("database-schema")
+        _table_schema(
+            connection,
+            "migration",
+            {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
+            "migration-state",
+        )
+        migrations = connection.execute(
+            "SELECT CASE WHEN typeof(id)='text' AND typeof(time_completed)='integer' "
+            "AND time_completed > 0 THEN substr(CAST(id AS BLOB),1,81) END "
+            "FROM migration LIMIT ?",
+            (_MAX_MIGRATIONS + 1,),
+        ).fetchall()
+        if not 1 <= len(migrations) <= _MAX_MIGRATIONS or any(
+            type(ident) is not bytes
+            or re.fullmatch(rb"[0-9]{14}_[a-z0-9_-]{1,65}", ident) is None
+            for (ident,) in migrations
+        ):
+            raise Refusal("migration-state")
     # Native 2.x can start push watchers even for an unregistered stdio server.
     # Refuse persisted settings, devices, bells and sent records without
     # reading their values or opting out to standalone.

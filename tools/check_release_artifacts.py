@@ -492,6 +492,7 @@ def published_assets(release, names, *, require_pair=False):
 def check_published_assets(
     release, identity, digests, *, downloader=download_digest, require_pair=False
 ):
+    is_draft = release.get("draft") is True
     for name, (size, actual) in published_assets(
         release, digests.keys(), require_pair=require_pair
     ).items():
@@ -499,6 +500,8 @@ def check_published_assets(
         if size != expected_size:
             refuse("GitHub package asset size differs from the built archive")
         if actual is None:
+            if is_draft:
+                refuse("Draft GitHub package asset requires a sha256 digest")
             actual = downloader(identity["tag"], name, size)
         if actual != expected:
             refuse("GitHub package asset checksum differs from the built archive")
@@ -511,6 +514,7 @@ def check(
     *,
     release=None,
     downloader=download_digest,
+    allow_draft=False,
     studio_acceptance=None,
 ):
     if (
@@ -518,8 +522,10 @@ def check(
         or type(identity.get("publish_validated")) is not bool
     ):
         refuse("Invalid saved release identity")
+    if type(allow_draft) is not bool:
+        refuse("Invalid allow_draft option")
     publishing = identity["publish_validated"]
-    if not publishing and release is not None:
+    if not publishing and (release is not None or allow_draft):
         refuse("Build-only validation cannot consume a release inventory")
 
     def revalidate():
@@ -528,16 +534,20 @@ def check(
             publish=publishing,
             tag=identity.get("tag") if publishing else None,
             release=release,
+            allow_draft=allow_draft if publishing else False,
         )
         if current != identity:
             refuse("Source identity changed after initial validation")
 
     revalidate()
-    if (
-        publishing
-        and studio_acceptance is None
-        and check_release.studio_profile(root, commit=identity["commit"]) is not None
-    ):
+    marked_studio = (
+        check_release.studio_profile(root, commit=identity["commit"]) is not None
+    )
+    if publishing and allow_draft and (marked_studio or studio_acceptance is not None):
+        refuse(
+            "Marked Studio publication requires an already-published immutable release"
+        )
+    if publishing and studio_acceptance is None and marked_studio:
         refuse("Marked Studio publication requires reviewed acceptance")
     digests = check_archives(directory, identity)
     if studio_acceptance is not None:
@@ -590,12 +600,15 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--identity", type=Path, required=True)
     parser.add_argument("--release-json", type=Path)
+    parser.add_argument("--allow-draft", action="store_true")
     parser.add_argument(
         "--studio-result", type=Path, help="independently reviewed frozen Studio result"
     )
     parser.add_argument("--expect-studio-result-sha256")
     parser.add_argument("--expect-studio-runner-commit")
     args = parser.parse_args(argv)
+    if args.allow_draft and args.release_json is None:
+        parser.error("--allow-draft requires --release-json.")
     studio_inputs = (
         args.studio_result,
         args.expect_studio_result_sha256,
@@ -606,6 +619,8 @@ def main(argv=None):
         parser.error(
             "Provide the Studio result, expected SHA-256, and expected runner commit together."
         )
+    if args.allow_draft and studio_requested:
+        parser.error("--allow-draft cannot be combined with --studio-result.")
     try:
         studio_acceptance = (
             read_reviewed_studio_result(
@@ -625,6 +640,7 @@ def main(argv=None):
             args.distribution_dir,
             identity,
             release=release,
+            allow_draft=args.allow_draft,
             studio_acceptance=studio_acceptance,
         )
         write_bundle(args.distribution_dir, identity, digests)
