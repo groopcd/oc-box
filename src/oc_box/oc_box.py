@@ -3668,12 +3668,14 @@ def run_v2_history(data, action, **settings):
         else:
             import live_history_sync
         try:
-            result = worker.run(
-                action,
-                session=settings.get("session"),
-                wire=checked_wire or (quiet and action == "export"),
-                timeout=180,
-            )
+            run_kwargs = {
+                "session": settings.get("session"),
+                "wire": checked_wire or (quiet and action == "export"),
+                "timeout": 180,
+            }
+            if action == "export" and settings.get("if_not_match") is not None:
+                run_kwargs["if_not_match"] = settings["if_not_match"]
+            result = worker.run(action, **run_kwargs)
         except live_history_sync.LiveWorkerError as exc:
             text = (
                 opencode_v2_io.HISTORY_TRANSPORT
@@ -3828,6 +3830,12 @@ def refresh_sessions(path, data, *, inventory=None):
         state["sessions"] = list(
             dict.fromkeys([ident for ident in previous if ident in present] + current)
         )
+        if isinstance(state.get("export_digests"), dict):
+            state["export_digests"] = {
+                ident: entry
+                for ident, entry in state["export_digests"].items()
+                if ident in present
+            }
         state["last"] = roots[0]["id"] if roots else None
     else:
         state["sessions"] = list(
@@ -3968,9 +3976,101 @@ def validate_session_export(exported, ident):
             parts.add(pid)
 
 
-def export_container_session(data, ident):
+def _valid_sha256(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _export_digest_context(data, ident, host_id, checkpoint):
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "v": 1,
+                "workspace_id": data.get("id"),
+                "project": data.get("project"),
+                "container_project": container_project(data),
+                "session_id": ident,
+                "host_id": host_id,
+                "synced": checkpoint,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _export_digest_entry(data, ident, host_id, checkpoint, export_sha256, target):
+    if (
+        not valid_session_id(ident)
+        or not valid_session_id(host_id)
+        or not _valid_sha256(checkpoint)
+        or not _valid_sha256(export_sha256)
+    ):
+        return None
+    try:
+        info = Path(target).lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+        return None
+    return {
+        "sha256": export_sha256,
+        "ctx": _export_digest_context(data, ident, host_id, checkpoint),
+        "size": info.st_size,
+    }
+
+
+def _eligible_export_digest(data, state, ident, archives):
+    if (
+        history_reader.current() is not None
+        or _GUARDED_PURGE_HISTORY.get() is not None
+        or history_recovery.FENCE.get() is not None
+        or runtime_safeguard.current() is not None
+        or _LIVE_EXPORT_WORKER.get() is None
+        or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
+    ):
+        return None
+    checkpoint = state.get("synced", {}).get(ident)
+    host_id = state.get("host_sessions", {}).get(ident)
+    digests = state.get("export_digests")
+    entry = digests.get(ident) if isinstance(digests, dict) else None
+    if (
+        not _valid_sha256(checkpoint)
+        or not valid_session_id(host_id)
+        or not isinstance(entry, dict)
+        or not _valid_sha256(entry.get("sha256"))
+        or type(entry.get("size")) is not int
+        or entry["size"] <= 0
+        or entry.get("ctx") != _export_digest_context(data, ident, host_id, checkpoint)
+    ):
+        return None
+    target = archives / (host_id + ".json")
+    if not _archive_matches_checkpoint(target, checkpoint, entry["size"]):
+        return None
+    return entry["sha256"]
+
+
+def export_container_session(data, ident, *, if_not_match=None, digest_out=None):
     if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2:
-        result = run_v2_history(data, "export", session=ident)
+        kwargs = {"session": ident}
+        if if_not_match is not None:
+            kwargs["if_not_match"] = if_not_match
+        result = run_v2_history(data, "export", **kwargs)
+        if getattr(result, "export_unchanged", False) is True:
+            sha256 = getattr(result, "export_sha256", None)
+            if (
+                if_not_match is None
+                or sha256 != if_not_match
+                or not isinstance(digest_out, dict)
+            ):
+                raise BoxError(
+                    "Unexpected unchanged OpenCode 2.x session export reply."
+                )
+            digest_out["unchanged"] = True
+            digest_out["sha256"] = sha256
+            digest_out["interrupted"] = bool(
+                getattr(result, "export_interrupted", False)
+            )
+            return None
         exported = json.loads(result.stdout)
         if getattr(result, "quiet_export_envelope", False) is True:
             if not isinstance(exported, dict) or set(exported) != {"data"}:
@@ -3984,6 +4084,10 @@ def export_container_session(data, ident):
         guarded_purge = _GUARDED_PURGE_HISTORY.get()
         if guarded_purge is not None:
             guarded_purge.verify_source_projection(ident, exported)
+        if isinstance(digest_out, dict):
+            sha256 = getattr(result, "export_sha256", None)
+            if _valid_sha256(sha256):
+                digest_out["sha256"] = sha256
         return exported
     # Podman gives the child a pipe even when host output is a regular file.
     # Spool in-container too to avoid mainline's large-stdout truncation.
@@ -4011,6 +4115,9 @@ with tempfile.TemporaryFile() as output:
         timeout=60,
     )
     return json.loads(result.stdout)
+
+
+_DEFAULT_EXPORT_CONTAINER_SESSION = export_container_session
 
 
 def verify_session_import(data, exported, imported):
@@ -4892,14 +4999,36 @@ def _sync_sessions(path, data, started, source_mode, counts):
         and not report.recovery_attempted
         else None
     )
+    digests_seeded = False
+    use_digest_fastpath = (
+        opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
+        and _LIVE_EXPORT_WORKER.get() is not None
+        and export_container_session is _DEFAULT_EXPORT_CONTAINER_SESSION
+        and not audited
+        and history_reader.current() is None
+        and guarded_purge is None
+        and history_recovery.FENCE.get() is None
+        and runtime_safeguard.current() is None
+    )
     for ident in state.get("sessions", []):
         if not valid_session_id(ident):
             raise BoxError("Invalid stored session ID")
         phase = time.monotonic() if detailed else None
         if report is not None:
             report.phase = "source export"
+        digest_out = {} if use_digest_fastpath else None
+        if_not_match = (
+            _eligible_export_digest(data, state, ident, archives)
+            if use_digest_fastpath
+            else None
+        )
         try:
-            exported = export_container_session(data, ident)
+            if use_digest_fastpath:
+                exported = export_container_session(
+                    data, ident, if_not_match=if_not_match, digest_out=digest_out
+                )
+            else:
+                exported = export_container_session(data, ident)
         except HistoryPending as exc:
             # Keep this session's last good archives and continue with the rest.
             pending.append(str(exc))
@@ -4931,6 +5060,10 @@ def _sync_sessions(path, data, started, source_mode, counts):
             if detailed:
                 source_seconds += time.monotonic() - phase
         counts["exported"] += 1
+        if digest_out is not None and digest_out.get("unchanged") is True:
+            counts["interrupted"] += bool(digest_out.get("interrupted"))
+            counts["unchanged"] += 1
+            continue
         if guarded_purge is not None and opencode_v2_io.INTERRUPTED in exported:
             raise BoxError(
                 "Guarded purge cannot discard history omitted by native export."
@@ -4975,6 +5108,28 @@ def _sync_sessions(path, data, started, source_mode, counts):
                 verify_host_archive(path, data, archived)
             if guarded_purge is not None:
                 guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
+            if (
+                digest_out is not None
+                and _valid_sha256(digest_out.get("sha256"))
+                and state.get("host_sessions", {}).get(ident) == archived["info"]["id"]
+            ):
+                entry = _export_digest_entry(
+                    data,
+                    ident,
+                    archived["info"]["id"],
+                    digest,
+                    digest_out["sha256"],
+                    target,
+                )
+                existing_digests = state.get("export_digests")
+                if entry is not None and (
+                    not isinstance(existing_digests, dict)
+                    or existing_digests.get(ident) != entry
+                ):
+                    if not isinstance(existing_digests, dict):
+                        state["export_digests"] = {}
+                    state["export_digests"][ident] = entry
+                    digests_seeded = True
             counts["unchanged"] += 1
             continue
         if report is not None:
@@ -5067,13 +5222,37 @@ def _sync_sessions(path, data, started, source_mode, counts):
             report.phase = "verified checkpoint write"
         state["synced"][ident] = digest
         state.setdefault("host_sessions", {})[ident] = archived["info"]["id"]
+        entry = None
+        if (
+            digest_out is not None
+            and _valid_sha256(digest_out.get("sha256"))
+            and not audited
+            and guarded_purge is None
+        ):
+            entry = _export_digest_entry(
+                data,
+                ident,
+                archived["info"]["id"],
+                digest,
+                digest_out["sha256"],
+                target,
+            )
+        if entry is not None:
+            if not isinstance(state.get("export_digests"), dict):
+                state["export_digests"] = {}
+            state["export_digests"][ident] = entry
+        elif isinstance(state.get("export_digests"), dict):
+            state["export_digests"].pop(ident, None)
         with history_recovery.admit() if audited else contextlib.nullcontext():
             atomic_json(session_file(path), state)
+        digests_seeded = False
         if guarded_purge is not None:
             guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
         counts["updated"] += 1
         if detailed:
             destination_seconds += time.monotonic() - phase
+    if digests_seeded and not audited and guarded_purge is None:
+        atomic_json(session_file(path), state)
     if detailed:
         startup_output.line(
             f"oc-box: History sync summary: source={source_mode}, "

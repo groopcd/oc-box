@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,10 +21,12 @@ from urllib.parse import parse_qs, urlparse
 
 from oc_box import (
     history_reader,
+    history_recovery,
     host_archive_service,
     live_history_sync as lhs,
     oc_box as box,
     opencode_v2_io,
+    runtime_safeguard,
     workspace_control,
     workspace_preferences as preferences,
     workspace_service,
@@ -477,6 +480,166 @@ class LiveExportWorkerTests(unittest.TestCase):
                 raise RuntimeError("body-error")
         self.assertEqual(str(ctx.exception), "body-error")
         self.assertTrue(getattr(ctx.exception, "history_source_cleanup_failed", False))
+
+    def test_checked_export_if_not_match_short_circuits_and_detects_single_bit_change(
+        self,
+    ):
+        self.srv.add_session("ses_digest", title="Original title", updated=100)
+        with self._worker() as worker:
+            # First export returns full payload + 64-hex raw-export digest.
+            data, sha1, unchanged, interrupted = worker.export_checked("ses_digest")
+            self.assertFalse(unchanged)
+            self.assertFalse(interrupted)
+            self.assertEqual(data["info"]["title"], "Original title")
+            self.assertRegex(sha1, r"^[0-9a-f]{64}$")
+
+            # Matching if_not_match returns unchanged=True with no payload body.
+            data2, sha2, unchanged2, interrupted2 = worker.export_checked(
+                "ses_digest", if_not_match=sha1
+            )
+            self.assertIsNone(data2)
+            self.assertEqual(sha2, sha1)
+            self.assertTrue(unchanged2)
+            self.assertFalse(interrupted2)
+
+            # Even wire=True supports unchanged short-circuit cleanly.
+            wdata, wsha, wunchanged, _ = worker.export_checked(
+                "ses_digest", wire=True, if_not_match=sha1
+            )
+            self.assertIsNone(wdata)
+            self.assertEqual(wsha, sha1)
+            self.assertTrue(wunchanged)
+
+            # 1-bit change in session content (same updated timestamp!) invalidates
+            # digest and returns the full updated export immediately.
+            with self.srv.lock:
+                self.srv.sessions["ses_digest"]["info"]["title"] = "Original titlf"
+            data3, sha3, unchanged3, _ = worker.export_checked(
+                "ses_digest", if_not_match=sha1
+            )
+            self.assertFalse(unchanged3)
+            self.assertNotEqual(sha3, sha1)
+            self.assertEqual(data3["info"]["title"], "Original titlf")
+
+            # Trailing unfinished assistant still raises pending even with if_not_match.
+            with self.srv.lock:
+                self.srv.sessions["ses_digest"]["messages"].append(
+                    {
+                        "id": "msg_unfinished_tail",
+                        "type": "assistant",
+                        "time": {"created": 101},
+                        "content": [],
+                    }
+                )
+            with self.assertRaises(lhs.LiveWorkerError) as pending_ctx:
+                worker.export_checked("ses_digest", if_not_match=sha3)
+            self.assertEqual(pending_ctx.exception.category, "pending")
+            self.assertEqual(
+                pending_ctx.exception.history_pending_reason, "assistant-tail"
+            )
+
+            # Invalid if_not_match fails closed with binding error.
+            with self.assertRaises(lhs.LiveWorkerError) as bind_ctx:
+                worker.export_checked("ses_digest", if_not_match="not-a-sha256")
+            self.assertEqual(bind_ctx.exception.category, "binding")
+
+    def test_forged_unchanged_reply_without_matching_digest_fails_closed(self):
+        self.srv.add_session("ses_forged", title="Forged", updated=100)
+        for case, sent_if_not_match, reply_sha in (
+            ("mismatched-digest", "f" * 64, "0" * 64),
+            ("unsolicited-unchanged", None, "0" * 64),
+        ):
+            with self.subTest(case=case):
+                rogue = (
+                    "import json, sys\n"
+                    "sys.stdin.readline()\n"
+                    f"sys.stdout.write(json.dumps({{'protocol': {lhs.PROTOCOL!r}}}) + '\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "req = json.loads(sys.stdin.readline())\n"
+                    f"sys.stdout.write(json.dumps({{'id': req['id'], 'unchanged': True, 'export_sha256': {reply_sha!r}, 'interrupted': False}}) + '\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "sys.stdin.read()\n"
+                )
+                worker = lhs.LiveExportWorker(
+                    self.srv.endpoint,
+                    self.project_dir,
+                    command=[sys.executable, "-c", rogue],
+                )
+                worker.start()
+                try:
+                    with self.assertRaises(lhs.LiveWorkerError) as ctx:
+                        worker.export_checked(
+                            "ses_forged", if_not_match=sent_if_not_match
+                        )
+                    self.assertEqual(ctx.exception.category, "protocol")
+                finally:
+                    worker.close()
+
+    def test_checked_export_if_not_match_preserves_interrupted_and_active_refusal(self):
+        self.srv.add_session("ses_omit", title="Superseded", updated=100)
+        with self.srv.lock:
+            # One superseded incomplete assistant followed by a completed turn.
+            self.srv.sessions["ses_omit"]["messages"] = [
+                {
+                    "id": "msg_superseded_1",
+                    "type": "assistant",
+                    "time": {"created": 100},
+                    "content": [],
+                },
+                {
+                    "id": "msg_done_1",
+                    "type": "user",
+                    "time": {"created": 101},
+                    "content": [{"type": "text", "text": "continue"}],
+                },
+            ]
+            # Native export omits the unfinished superseded assistant.
+            self.srv.sessions["ses_omit"]["export_messages"] = [
+                self.srv.sessions["ses_omit"]["messages"][1]
+            ]
+        with self._worker() as worker:
+            # First miss reports interrupted=True (consistent with hit!).
+            data1, sha1, unchanged1, int1 = worker.export_checked("ses_omit")
+            self.assertFalse(unchanged1)
+            self.assertTrue(int1)
+            self.assertEqual(data1[opencode_v2_io.INTERRUPTED], {"assistant": 1})
+
+            # Fast-path hit also reports interrupted=True.
+            data2, sha2, unchanged2, int2 = worker.export_checked(
+                "ses_omit", if_not_match=sha1
+            )
+            self.assertIsNone(data2)
+            self.assertEqual(sha2, sha1)
+            self.assertTrue(unchanged2)
+            self.assertTrue(int2)
+
+            # Active session still refuses even when if_not_match matches!
+            with self.srv.lock:
+                self.srv.active = {"ses_omit": {"type": "running"}}
+            with self.assertRaises(lhs.LiveWorkerError) as ctx:
+                worker.export_checked("ses_omit", if_not_match=sha1)
+            self.assertEqual(ctx.exception.category, "pending")
+            self.assertEqual(ctx.exception.history_pending_reason, "active-session")
+
+            # Adding a second omitted assistant changes the digest even if export bytes match.
+            with self.srv.lock:
+                self.srv.active = {}
+                self.srv.sessions["ses_omit"]["messages"].insert(
+                    1,
+                    {
+                        "id": "msg_superseded_2",
+                        "type": "assistant",
+                        "time": {"created": 100},
+                        "content": [],
+                    },
+                )
+            data3, sha3, unchanged3, int3 = worker.export_checked(
+                "ses_omit", if_not_match=sha1
+            )
+            self.assertFalse(unchanged3)
+            self.assertNotEqual(sha3, sha1)
+            self.assertTrue(int3)
+            self.assertEqual(data3[opencode_v2_io.INTERRUPTED], {"assistant": 2})
 
 
 class BusyTreeTests(unittest.TestCase):
@@ -1321,6 +1484,188 @@ class LiveBackgroundSyncTests(unittest.TestCase):
         self.assertIsNotNone(status)
         self.assertNotEqual(status.get("state"), "synced")
         self.assertEqual(status.get("pending"), 1)
+
+    def test_quit_sync_uses_export_digest_fastpath_and_heals_bit_change_or_damaged_archive(
+        self,
+    ):
+        self.srv.add_session("ses_fast", title="Stable session", updated=100)
+        with patch.object(
+            host_archive_service,
+            "archive_session_direct",
+            side_effect=self._fake_archive_direct,
+        ):
+            sync = self._make_sync(cooldown_polls=1, poll_interval=0.03)
+            sync.start()
+            self.assertTrue(self._wait_for(lambda: sync.metrics()["synced_count"] == 1))
+            metrics = sync.stop(timeout=5.0)
+        self.assertTrue(metrics["clean_stop"])
+
+        state = box.session_state(self.ws_path)
+        self.assertIn("export_digests", state)
+        self.assertIn("ses_fast", state["export_digests"])
+        saved_entry = state["export_digests"]["ses_fast"]
+        host_id = state["host_sessions"]["ses_fast"]
+        archive_file = self.ws_path.parent / "history" / (host_id + ".json")
+        self.assertTrue(archive_file.is_file())
+
+        def run_quit_pass(archive_spy=None):
+            live_conn = {
+                "workspace": self.data["id"],
+                "url": self.srv.endpoint["url"],
+                "password": self.srv.endpoint["password"],
+            }
+            worker = lhs.LiveExportWorker(
+                self.srv.endpoint,
+                str(self.project_dir),
+                local=True,
+                worker_timeout=None,
+                version="2.5.0",
+            )
+            counts = dict.fromkeys(
+                (
+                    "sessions",
+                    "exported",
+                    "unchanged",
+                    "updated",
+                    "pending",
+                    "interrupted",
+                ),
+                0,
+            )
+            with worker:
+                t_live = workspace_service.CONNECTION.set(live_conn)
+                t_worker = box._LIVE_EXPORT_WORKER.set(worker)
+                t_quit = box._QUIT_EXPORT_CONNECTION.set(live_conn)
+                try:
+                    with (
+                        patch.object(
+                            host_archive_service,
+                            "archive_session_direct",
+                            side_effect=lambda *a, fence_version=None, **kw: (
+                                self._fake_archive_direct(*a, **kw)
+                            ),
+                        ),
+                        patch.object(
+                            box,
+                            "archive_session",
+                            side_effect=archive_spy or box.archive_session,
+                        ),
+                        patch.object(box, "state_root", return_value=self.state_root),
+                    ):
+                        box._sync_sessions(
+                            self.ws_path,
+                            self.data,
+                            time.monotonic(),
+                            "private-endpoint",
+                            counts,
+                        )
+                finally:
+                    box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                    box._LIVE_EXPORT_WORKER.reset(t_worker)
+                    workspace_service.CONNECTION.reset(t_live)
+            return counts
+
+        # 1. Unchanged session + intact host archive -> cryptographic fast path skips
+        #    host archive_session / json re-encoding / host DB import completely!
+        archive_calls = []
+        orig_archive = box.archive_session
+
+        def spy_archive(*args, **kwargs):
+            archive_calls.append(args[0]["info"]["id"])
+            return orig_archive(*args, **kwargs)
+
+        c1 = run_quit_pass(archive_spy=spy_archive)
+        self.assertEqual(c1["exported"], 1)
+        self.assertEqual(c1["unchanged"], 1)
+        self.assertEqual(c1["updated"], 0)
+        self.assertEqual(archive_calls, [])
+
+        # 2. Tamper/damage host archive file on disk -> fails _archive_matches_checkpoint
+        #    up front and heals via full export + archive path!
+        archive_file.write_text('{"corrupted": true}\n', encoding="utf-8")
+        c2 = run_quit_pass(archive_spy=spy_archive)
+        self.assertEqual(c2["exported"], 1)
+        self.assertEqual(c2["unchanged"], 1)
+        self.assertEqual(archive_calls, ["ses_fast"])
+        self.assertTrue(
+            box._archive_matches_checkpoint(
+                archive_file, state["synced"]["ses_fast"], saved_entry["size"]
+            )
+        )
+
+        # 3. 1-bit change in container session (even keeping updated=100!) -> falls
+        #    straight through full export -> archive -> import -> verify!
+        archive_calls.clear()
+        with self.srv.lock:
+            self.srv.sessions["ses_fast"]["info"]["title"] = "Stable sessioo"
+        c3 = run_quit_pass(archive_spy=spy_archive)
+        self.assertEqual(c3["exported"], 1)
+        self.assertEqual(c3["unchanged"], 0)
+        self.assertEqual(c3["updated"], 1)
+        self.assertEqual(archive_calls, ["ses_fast"])
+        new_state = box.session_state(self.ws_path)
+        self.assertNotEqual(
+            new_state["export_digests"]["ses_fast"]["sha256"], saved_entry["sha256"]
+        )
+
+        # 4. Next Quit immediately hits fast path again with the new digest!
+        archive_calls.clear()
+        c4 = run_quit_pass(archive_spy=spy_archive)
+        self.assertEqual(c4["unchanged"], 1)
+        self.assertEqual(c4["updated"], 0)
+        self.assertEqual(archive_calls, [])
+
+        # 5. Wrong archive permissions (0o644) invalidates fast path and re-archives to 0o600.
+        archive_file.chmod(0o644)
+        archive_calls.clear()
+        c5 = run_quit_pass(archive_spy=spy_archive)
+        self.assertEqual(c5["unchanged"], 1)
+        self.assertEqual(archive_calls, ["ses_fast"])
+        self.assertEqual(stat.S_IMODE(archive_file.lstat().st_mode), 0o600)
+
+        # 6. Non-dict export_digests self-heals on first-run seeding; missing sessions prune.
+        corrupted_state = box.session_state(self.ws_path)
+        corrupted_state["export_digests"] = ["not-a-dict"]
+        box.atomic_json(box.session_file(self.ws_path), corrupted_state)
+        archive_calls.clear()
+        c6 = run_quit_pass(archive_spy=spy_archive)
+        self.assertEqual(c6["unchanged"], 1)
+        self.assertEqual(archive_calls, ["ses_fast"])
+        healed = box.session_state(self.ws_path)
+        self.assertIsInstance(healed["export_digests"], dict)
+        self.assertIn("ses_fast", healed["export_digests"])
+
+        # 7. Exclusion contexts strictly disable _eligible_export_digest.
+        archives_dir = self.ws_path.parent / "history"
+        t_worker = box._LIVE_EXPORT_WORKER.set(object())
+        try:
+            self.assertIsNotNone(
+                box._eligible_export_digest(self.data, healed, "ses_fast", archives_dir)
+            )
+            for ctx_var in (
+                history_reader.CURRENT,
+                box._GUARDED_PURGE_HISTORY,
+                history_recovery.FENCE,
+                runtime_safeguard._ACTIVE,
+            ):
+                tok = ctx_var.set(object())
+                try:
+                    self.assertIsNone(
+                        box._eligible_export_digest(
+                            self.data, healed, "ses_fast", archives_dir
+                        )
+                    )
+                finally:
+                    ctx_var.reset(tok)
+        finally:
+            box._LIVE_EXPORT_WORKER.reset(t_worker)
+
+        # 8. refresh_sessions prunes deleted/missing sessions from export_digests.
+        with self.srv.lock:
+            self.srv.sessions.clear()
+        run_quit_pass(archive_spy=spy_archive)
+        pruned = box.session_state(self.ws_path)
+        self.assertEqual(pruned["export_digests"], {})
 
     def test_cooldown_resets_on_update_replace_on_resync_and_quit_handoff(self):
         self.srv.add_session("ses_evolving", title="Rev 1", updated=100)

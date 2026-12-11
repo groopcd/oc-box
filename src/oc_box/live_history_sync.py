@@ -68,6 +68,7 @@ _MAX_BG_WRITE_TIMEOUT = 25.0
 _LOCK_NAME = ".host-archive.lock"
 
 _SESSION_ID_RE = re.compile(r"ses[A-Za-z0-9_-]{1,253}")
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 
 STATUS_DEFAULT_DIR = "/dev/shm/oc-box-history-sync"
 STATUS_STATES = frozenset(
@@ -108,7 +109,7 @@ WORKER_CATEGORIES = frozenset(
 # Compact stdlib-only worker executed via ``python3 -I -S -B -c``.
 # Never receives provider secrets; only the ephemeral loopback endpoint travels
 # over the private stdin pipe, and os.environ is cleared immediately.
-WORKER_SCRIPT = r"""import base64, http.client, json, math, os, re, select, socket, stat, sys, time
+WORKER_SCRIPT = r"""import base64, hashlib, http.client, json, math, os, re, select, socket, stat, sys, time
 from urllib.parse import quote, urlparse
 
 os.environ.clear()
@@ -228,7 +229,7 @@ class _KeepAlive:
             except OSError:
                 pass
 
-    def get(self, path, deadline, *, raw=False, activity=False):
+    def get(self, path, deadline, *, raw=False, with_bytes=False, activity=False):
         headers = {
             "Authorization": self.auth,
             "Content-Type": "application/json",
@@ -276,7 +277,10 @@ class _KeepAlive:
                 raise ConnectionError("transport") from None
             raise FixedError(HISTORY_TRANSPORT) from None
         if raw:
-            return _read_quiet_wire(body)
+            parsed, wire = _read_quiet_wire(body)
+            return parsed, wire, body
+        if with_bytes:
+            return (json.loads(body) if body else None), body
         return json.loads(body) if body else None
 
 
@@ -309,7 +313,7 @@ def _session_inventory(client, directory, deadline):
         cursors.add(cursor)
 
 
-def _checked_export(client, ident, deadline, *, want_wire=False):
+def _checked_export(client, ident, deadline, *, want_wire=False, if_not_match=None):
     route = "/api/session/" + quote(ident, safe="") + "/message?limit=100"
     expected, ids, cursors = [], set(), set()
     omitted, trailing = 0, False
@@ -348,9 +352,9 @@ def _checked_export(client, ident, deadline, *, want_wire=False):
     exp_path = "/api/experimental/session/" + quote(ident, safe="") + "/export"
     wire = b""
     if want_wire:
-        resp, wire = client.get(exp_path, deadline, raw=True)
+        resp, wire, raw_bytes = client.get(exp_path, deadline, raw=True)
     else:
-        resp = client.get(exp_path, deadline)
+        resp, raw_bytes = client.get(exp_path, deadline, with_bytes=True)
     if not isinstance(resp, dict) or not isinstance(resp.get("data"), dict):
         raise FixedError(EXPORT)
     exported = resp["data"]
@@ -362,13 +366,20 @@ def _checked_export(client, ident, deadline, *, want_wire=False):
             raise FixedError(ACTIVITY)
         if ident in act["data"]:
             raise FixedError(UNSETTLED, "active-session")
+    hasher = hashlib.sha256(f"v1:{omitted}:".encode("ascii"))
+    hasher.update(raw_bytes)
+    export_sha256 = hasher.hexdigest()
+    del raw_bytes
+    if if_not_match is not None and export_sha256 == if_not_match:
+        return None, export_sha256, bool(omitted)
+    if omitted:
         exported = {**exported, INTERRUPTED: {"assistant": omitted}}
         wire = b""
     if want_wire:
         if wire:
-            return wire
-        return json.dumps({"data": exported}, separators=(",", ":")).encode("utf-8")
-    return json.dumps(exported, separators=(",", ":")).encode("utf-8")
+            return wire, export_sha256, bool(omitted)
+        return json.dumps({"data": exported}, separators=(",", ":")).encode("utf-8"), export_sha256, bool(omitted)
+    return json.dumps(exported, separators=(",", ":")).encode("utf-8"), export_sha256, bool(omitted)
 
 
 def _activity_probe(client, deadline):
@@ -747,6 +758,7 @@ def main():
                 allowed = {"id", "action", "timeout"}
                 if action in ("export", "export-wire"):
                     allowed.add("session")
+                    allowed.add("if_not_match")
                 if action == "export":
                     allowed.add("wire")
                 if action == "status":
@@ -789,8 +801,37 @@ def main():
                     want_wire = action == "export-wire" or msg.get("wire") is True
                     if "wire" in msg and type(msg["wire"]) is not bool:
                         raise FixedError(WORKER)
-                    body = _checked_export(client, sid, act_deadline, want_wire=want_wire)
-                    header = {"id": seq, "size": len(body)}
+                    if_not_match = msg.get("if_not_match")
+                    if if_not_match is not None and (
+                        not isinstance(if_not_match, str)
+                        or re.fullmatch(r"[0-9a-f]{64}", if_not_match) is None
+                    ):
+                        raise FixedError(WORKER)
+                    body, export_sha256, interrupted = _checked_export(
+                        client,
+                        sid,
+                        act_deadline,
+                        want_wire=want_wire,
+                        if_not_match=if_not_match,
+                    )
+                    if body is None:
+                        write_reply(
+                            {
+                                "id": seq,
+                                "unchanged": True,
+                                "export_sha256": export_sha256,
+                                "interrupted": interrupted,
+                            },
+                            end=reply_deadline(),
+                        )
+                        seq += 1
+                        continue
+                    header = {
+                        "id": seq,
+                        "size": len(body),
+                        "export_sha256": export_sha256,
+                        "interrupted": interrupted,
+                    }
                     if want_wire:
                         header["wire"] = True
                 else:
@@ -1122,6 +1163,7 @@ class LiveExportWorker:
         self._sequence = 0
         self._started = False
         self._closed = False
+        self.last_export_sha256 = None
         self._failed = False
         self._expected_fatal_exit = False
         self._aborted = False
@@ -1289,11 +1331,12 @@ class LiveExportWorker:
             self._failed = True
             raise LiveWorkerError("startup")
 
-    def run(self, action, *, session=None, wire=False, timeout=None):
+    def run(self, action, *, session=None, wire=False, if_not_match=None, timeout=None):
         """Send one framed action and return a ``CompletedProcess``-compatible result.
 
         Never restarts a failed/closed worker or replays a request.
         """
+        self.last_export_sha256 = None
         if self._closed or self._failed:
             raise LiveWorkerError("closed")
         if action not in ("sessions", "export", "export-wire", "activity"):
@@ -1304,7 +1347,12 @@ class LiveExportWorker:
                 or _SESSION_ID_RE.fullmatch(session) is None
             ):
                 raise LiveWorkerError("binding")
-        elif session is not None:
+            if if_not_match is not None and (
+                not isinstance(if_not_match, str)
+                or _SHA256_HEX_RE.fullmatch(if_not_match) is None
+            ):
+                raise LiveWorkerError("binding")
+        elif session is not None or if_not_match is not None:
             raise LiveWorkerError("binding")
         if type(wire) is not bool:
             raise LiveWorkerError("binding")
@@ -1332,6 +1380,8 @@ class LiveExportWorker:
             packet["session"] = session
         if action == "export" and wire:
             packet["wire"] = True
+        if if_not_match is not None:
+            packet["if_not_match"] = if_not_match
         payload = (json.dumps(packet, separators=(",", ":")) + "\n").encode("utf-8")
         if len(payload) > MAX_CONTROL:
             self._failed = True
@@ -1399,14 +1449,45 @@ class LiveExportWorker:
                 [], 0, json.dumps({"activity_error": header["activity_error"]}), ""
             )
 
-        size = header.get("size")
+        is_export = action in ("export", "export-wire")
         want_wire = action == "export-wire" or (action == "export" and wire)
+        if header.get("unchanged") is True:
+            if (
+                not is_export
+                or if_not_match is None
+                or set(header) != {"id", "unchanged", "export_sha256", "interrupted"}
+                or header.get("export_sha256") != if_not_match
+                or type(header.get("interrupted")) is not bool
+            ):
+                self._failed = True
+                raise LiveWorkerError("protocol")
+            result = subprocess.CompletedProcess([], 0, b"" if want_wire else "", "")
+            result.export_unchanged = True
+            result.export_sha256 = header["export_sha256"]
+            result.export_interrupted = header["interrupted"]
+            self.last_export_sha256 = header["export_sha256"]
+            return result
+
+        size = header.get("size")
+        allowed_keys = {"id", "size", "wire"} | (
+            {"export_sha256", "interrupted"} if is_export else set()
+        )
+        export_sha256 = header.get("export_sha256") if is_export else None
+        export_interrupted = header.get("interrupted") if is_export else None
         if (
-            not set(header) <= {"id", "size", "wire"}
+            not set(header) <= allowed_keys
             or type(size) is not int
             or not 0 < size <= MAX_PAYLOAD
             or (want_wire and header.get("wire") is not True)
             or (not want_wire and "wire" in header)
+            or (
+                is_export
+                and (
+                    not isinstance(export_sha256, str)
+                    or _SHA256_HEX_RE.fullmatch(export_sha256) is None
+                    or type(export_interrupted) is not bool
+                )
+            )
         ):
             self._failed = True
             raise LiveWorkerError("protocol")
@@ -1414,13 +1495,21 @@ class LiveExportWorker:
         if want_wire:
             result = subprocess.CompletedProcess([], 0, body, "")
             result.quiet_export_envelope = True
+            result.export_sha256 = export_sha256
+            result.export_interrupted = export_interrupted
+            self.last_export_sha256 = export_sha256
             return result
         try:
             text = body.decode("utf-8")
         except UnicodeError:
             self._failed = True
             raise LiveWorkerError("protocol") from None
-        return subprocess.CompletedProcess([], 0, text, "")
+        result = subprocess.CompletedProcess([], 0, text, "")
+        if is_export:
+            result.export_sha256 = export_sha256
+            result.export_interrupted = export_interrupted
+            self.last_export_sha256 = export_sha256
+        return result
 
     def _raise_for_completed(self, result):
         reason = opencode_v2_io.fixed_message(result.stderr)
@@ -1476,6 +1565,31 @@ class LiveExportWorker:
             self._failed = True
             raise LiveWorkerError("protocol")
         return data
+
+    def export_checked(
+        self, session_id, *, wire=False, if_not_match=None, timeout=None
+    ):
+        """Export a session with cryptographic raw-export SHA-256 unchanged support."""
+        result = self.run(
+            "export",
+            session=session_id,
+            wire=wire,
+            if_not_match=if_not_match,
+            timeout=timeout,
+        )
+        if result.returncode != 0:
+            self._raise_for_completed(result)
+        sha256 = getattr(result, "export_sha256", None)
+        interrupted = bool(getattr(result, "export_interrupted", False))
+        if getattr(result, "export_unchanged", False) is True:
+            return None, sha256, True, interrupted
+        if wire:
+            return result.stdout, sha256, False, interrupted
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+        return data, sha256, False, interrupted
 
     def activity(self, *, timeout=None):
         result = self.run("activity", timeout=timeout)
@@ -2342,6 +2456,7 @@ class LiveBackgroundSync:
                     needs_summary_publish = True
                     continue
                 raise
+            export_sha256 = getattr(worker, "last_export_sha256", None)
 
             self._box.validate_session_export(exported, sid)
             if opencode_compat.directory(exported) != self._box.container_project(
@@ -2571,6 +2686,27 @@ class LiveBackgroundSync:
                     latest_state["sessions"].append(sid)
                 latest_state.setdefault("synced", {})[sid] = written_digest
                 latest_state.setdefault("host_sessions", {})[sid] = archive_id
+                digest_builder = getattr(self._box, "_export_digest_entry", None)
+                entry = None
+                if (
+                    callable(digest_builder)
+                    and isinstance(export_sha256, str)
+                    and _SHA256_HEX_RE.fullmatch(export_sha256) is not None
+                ):
+                    entry = digest_builder(
+                        self._data,
+                        sid,
+                        archive_id,
+                        written_digest,
+                        export_sha256,
+                        target,
+                    )
+                if entry is not None:
+                    if not isinstance(latest_state.get("export_digests"), dict):
+                        latest_state["export_digests"] = {}
+                    latest_state["export_digests"][sid] = entry
+                elif isinstance(latest_state.get("export_digests"), dict):
+                    latest_state["export_digests"].pop(sid, None)
                 self._box.atomic_json(self._box.session_file(self._path), latest_state)
 
                 self._clean_watermarks[sid] = (updated, written_digest)
