@@ -554,7 +554,7 @@ export function createManagerTerminalPanel(mount, {
       "This requests control of the host-selected existing session terminal. Approve on the host. " +
       (singleLifetime ? "This workspace run permits one attachment, with no detach or reconnect. " : "") +
       "Do not enter passwords or other secrets here."), toolbar, status, actionStatus, windowNotice,
-    dock, hint, exact, inputSurface);
+    inputSurface, dock, hint, exact);
     return panel;
   }
 
