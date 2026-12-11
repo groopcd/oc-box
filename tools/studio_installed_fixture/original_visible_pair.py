@@ -220,33 +220,97 @@ def _seed_path(tree, document, point, timeline):
 def _row_part(tree, row, *, assistant):
     suffix = " pt-4" if assistant else ""
     _div(tree, row)
-    # Gecko exposes mC's empty unstyled inner <div>; Blink prunes that
-    # attribute-free wrapper from the AX tree.
     (child,) = _children(tree, row, 1)
-    if tree.read.markup(child).get("class", "") == "":
+    child_cls = tree.read.markup(child).get("class", "")
+    # Blink prunes attribute-free layout wrapper <div>s from the AX tree,
+    # including mC's empty inner <div> and (on assistant rows lacking an id)
+    # the outer _ROW box, exposing _TURN directly under row.
+    if assistant and child_cls == _TURN:
+        turn = _div(tree, child, _TURN)
+        (lane,) = _children(tree, turn, 1)
+        lane_cls = tree.read.markup(lane).get("class", "")
+        _require(lane_cls == "")
+        return True, (row, turn, _div(tree, lane))
+    if child_cls == "":
         wrapper = _div(tree, child)
         (row_node,) = _children(tree, wrapper, 1)
     else:
         wrapper = row
         row_node = child
     row_box = _div(tree, row_node, _ROW + suffix, _ROW + _CENTERED + suffix)
-    tail = _div_chain(tree, row_box, (_TURN,), (_BODY,), (), ())
-    return (row, wrapper, *tail)
+    (turn_node,) = _children(tree, row_box, 1)
+    turn = _div(tree, turn_node, _TURN)
+    (lane_node,) = _children(tree, turn, 1)
+    lane_cls = tree.read.markup(lane_node).get("class", "")
+    if lane_cls == "":
+        # Blink pruned _BODY and intermediate empty wrappers inside _TURN.
+        return True, (row, wrapper, row_box, turn, _div(tree, lane_node))
+    lane = _div(tree, lane_node, _BODY)
+    (_, branch, part) = _div_chain(tree, lane, (), ())
+    return False, (row, wrapper, row_box, turn, lane, branch, part)
 
 
 def _user(tree, row):
-    path = _row_part(tree, row, assistant=False)
+    pruned, path = _row_part(tree, row, assistant=False)
+    if pruned:
+        # Blink-pruned user row: lane holds [body_div, *hover_meta_leaves],
+        # body_div -> bubble_div -> [text_span (-> leaf) | leaf, optional hover button].
+        lane = path[-1]
+        turn = path[-2]
+        children = tree.children(lane)
+        _require(1 <= len(children) <= 4)
+        for node, _ in children[1:]:
+            _require(tree.read.role(node) in _STATIC and not tree.children(node))
+        body = _div(tree, children[0][0])
+        (_, bubble) = _div_chain(tree, body, ())
+        b_children = tree.children(bubble)
+        _require(1 <= len(b_children) <= 2)
+        if len(b_children) == 2:
+            opt = b_children[1][0]
+            opt_tag = tree.read.markup(opt).get("tag")
+            _require(
+                opt_tag == "span"
+                or (
+                    opt_tag == "button"
+                    and tree.read.role(opt) == "push button"
+                    and tree.read.name(opt) == "More actions"
+                )
+            )
+        first = b_children[0][0]
+        if tree.read.markup(first).get("tag") == "span":
+            leaf = _leaf(tree, first)
+            return turn, (*path, body, bubble, first, leaf), (bubble, first, leaf)
+        leaf = _leaf(tree, bubble, tail="span")
+        return turn, (*path, body, bubble, leaf), (bubble, leaf)
     # The last singleton is the user-message component. Its first branch
     # is the plain text bubble; an exposed second metadata branch must be
     # unshown. Attachments, /goal, folds and mixed leaves are unsupported.
     body = _div(tree, _one_with_unshown_tail(tree, path[-1], "div"))
     (_, bubble) = _div_chain(tree, body, ())
     # Wu may retain the unshown More actions span after the text.
-    return (*path, body, bubble, _leaf(tree, bubble, tail="span"))
+    leaf = _leaf(tree, bubble, tail="span")
+    return path[4], (*path, body, bubble, leaf), (bubble, leaf)
 
 
 def _assistant(tree, row, hit):
-    path = _row_part(tree, row, assistant=True)
+    pruned, path = _row_part(tree, row, assistant=True)
+    if pruned:
+        # Blink-pruned assistant row: lane holds [body_div, Copy response button,
+        # *hover_meta_leaves], where body_div -> <p> -> static leaf.
+        lane = path[-1]
+        turn = path[-2]
+        children = tree.children(lane)
+        _require(2 <= len(children) <= 7)
+        body = _div(tree, children[0][0])
+        button = children[1][0]
+        _markup(tree, button, "button", {"push button"})
+        _require(button == hit and tree.read.name(button) == "Copy response")
+        for node, _ in children[2:]:
+            _require(tree.read.role(node) in _STATIC and not tree.children(node))
+        (paragraph,) = _children(tree, body, 1)
+        _markup(tree, paragraph, "p", {"paragraph"})
+        leaf = _leaf(tree, paragraph)
+        return turn, (*path, body, paragraph, leaf), (button,), (body, paragraph, leaf)
     part = path[-1]
     # Tu in rd has two separate branches, in this order, only in the
     # no-sources plain-text case. Keep their common AX parent mandatory.
@@ -260,10 +324,12 @@ def _assistant(tree, row, hit):
     (button,) = _children(tree, tip, 1)
     _markup(tree, button, "button", {"push button"})
     _require(button == hit and tree.read.name(button) == "Copy response")
-    return (*path, body, markdown, paragraph, _leaf(tree, paragraph)), (
-        copy,
-        tip,
-        button,
+    leaf = _leaf(tree, paragraph)
+    return (
+        path[4],
+        (*path, body, markdown, paragraph, leaf),
+        (copy, tip, button),
+        (body, paragraph, leaf),
     )
 
 
@@ -296,9 +362,19 @@ def _shape(tree, view, seed_point, copy_point):
     index = rows.index(assistant_row)
     user_row = rows[index - 1]
     user = _user(tree, user_row)
-    assistant, copy = _assistant(tree, assistant_row, hit_path[-1])
+    assistant_lane, assistant_path, copy, assistant_parts = _assistant(
+        tree, assistant_row, hit_path[-1]
+    )
     seed = _seed_path(tree, document, seed_point, timeline)
-    return seed, viewport, rows, user, assistant, copy, index
+    return (
+        seed,
+        viewport,
+        rows,
+        user,
+        (assistant_lane, assistant_path, assistant_parts),
+        copy,
+        index,
+    )
 
 
 def _geometry(read, view, shape, seed_point, copy_point):
@@ -318,7 +394,7 @@ def _geometry(read, view, shape, seed_point, copy_point):
     row_rects = tuple(_rect(read, row) for row in rows)
     upper, lower = row_rects[index - 1 : index + 1]
     _require(
-        upper.bottom <= lower.y
+        upper.bottom <= lower.y + 1
         and header.bottom <= upper.y
         and visible.contains(upper, 1)
         and visible.contains(lower, 1)
@@ -326,14 +402,17 @@ def _geometry(read, view, shape, seed_point, copy_point):
         and all(row.bottom + 5 <= upper.y for row in row_rects[: index - 1])
         and all(lower.bottom + 5 <= row.y for row in row_rects[index + 1 :])
     )
-    bubble, user_text = (_rect(read, node) for node in user[-2:])
-    body, paragraph, assistant_text = (_rect(read, assistant[i]) for i in (-4, -2, -1))
+    upper_lane_node, _, user_targets = user
+    lower_lane_node, _, assistant_parts = assistant
+    bubble = _rect(read, user_targets[0])
+    user_text = _rect(read, user_targets[-1])
+    body, paragraph, assistant_text = (_rect(read, node) for node in assistant_parts)
     button = _rect(read, copy[-1])
-    # The source div at path[4] in both rows is the local padded lane.
-    upper_lane, lower_lane = _rect(read, user[4]), _rect(read, assistant[4])
+    upper_lane, lower_lane = _rect(read, upper_lane_node), _rect(read, lower_lane_node)
     _require(
         upper.contains(upper_lane)
-        and lower.contains(lower_lane)
+        and lower.x <= lower_lane.x < lower_lane.right <= lower.right
+        and lower.y <= lower_lane.y < lower_lane.bottom <= lower.bottom + 1
         and upper_lane.contains(bubble)
         and bubble.right == upper_lane.right - 24
         and bubble.x > upper_lane.x + upper_lane.width // 4
@@ -344,16 +423,19 @@ def _geometry(read, view, shape, seed_point, copy_point):
         and body.x == lower_lane.x + 24
         and body.contains(paragraph)
         and paragraph.contains(assistant_text)
-        and lower_lane.contains(button, 1)
+        and lower_lane.contains(button)
         and button.x == body.x - 2
-        and button.y == body.bottom + 8
+        and body.bottom + 7 <= button.y <= body.bottom + 8
         and 20 <= button.width <= 21
         and 20 <= button.height <= 21
         and button.contains_point(copy_point)
     )
     bubble_crop = _Rect(bubble.x - 1, bubble.y - 1, bubble.width + 2, bubble.height + 2)
     _require(visible.contains(bubble_crop, 1))
-    for text, nodes in ((user_text, user[-2:]), (assistant_text, assistant[-2:])):
+    for text, nodes in (
+        (user_text, user_targets),
+        (assistant_text, assistant_parts[-2:]),
+    ):
         # Demand the scoped body at both ends of a full text extent. An
         # overlay, another leaf, or fall-through onto a parent refuses.
         y = text.y + text.height // 2
@@ -411,20 +493,24 @@ def _stroke_distance(x, y, stroke):
     return dx * dx + dy * dy
 
 
-def _copy_glyph(pixels):
+def _copy_glyph(pixels, rect):
+    w, h = rect.width, rect.height
+    ox, oy = (w - 20) / 2, (h - 20) / 2
     ink = []
-    for i in range(20 * 20):
-        color = tuple(pixels[i * 3 : i * 3 + 3])
-        if color == _WHITE:
-            continue
-        _require(color[0] == color[1] == color[2])
-        distances = tuple(
-            _stroke_distance(i % 20 + 0.5, i // 20 + 0.5, stroke)
-            for stroke in _COPY_STROKES
-        )
-        _require(min(distances) <= 1.4**2)
-        if color[0] <= 230:
-            ink.append((i % 20 + 0.5, i // 20 + 0.5))
+    for y in range(h):
+        for x in range(w):
+            i = y * w + x
+            color = tuple(pixels[i * 3 : i * 3 + 3])
+            if color == _WHITE:
+                continue
+            _require(color[0] == color[1] == color[2])
+            px, py = x + 0.5 - ox, y + 0.5 - oy
+            distances = tuple(
+                _stroke_distance(px, py, stroke) for stroke in _COPY_STROKES
+            )
+            _require(min(distances) <= 1.4**2)
+            if color[0] <= 230:
+                ink.append((px, py))
     for stroke in _COPY_STROKES:
         x1, y1, x2, y2 = (3 + n * 7 / 8 for n in stroke)
         for amount in (0.25, 0.5, 0.75):
@@ -455,7 +541,7 @@ def _pixels(capture, rects, user_text, deadline):
     )
     bubble, text, button = data
     _sent_bubble(rects[0], user_text, bubble)
-    _copy_glyph(button)
+    _copy_glyph(button, rects[2])
     # Text equality comes only from the scoped AX leaves, after all roles
     # are established. The body crop must also contain positive painted ink.
     colors = set(zip(text[0::3], text[1::3], text[2::3]))
@@ -569,8 +655,8 @@ def observe_visible_pair(
             seed, _, _, user, assistant, _, _ = shape
             _require(
                 read.name(seed[-1]) == seed_title
-                and read.name(user[-1]) == prompt
-                and read.name(assistant[-1]) == reply
+                and read.name(user[1][-1]) == prompt
+                and read.name(assistant[1][-1]) == reply
             )
             _require(
                 ax._studio_view_path(ax._TurnTree(read, outer), outer, url) == view
