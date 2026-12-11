@@ -446,7 +446,12 @@ def _drive_v3_terminal(
                 deadline=term_deadline,
             )
             operator.prepare("terminal-redock", deadline=_until(term_deadline))
-            popup_xid = _popup_xid(browser, window, _until(term_deadline, 10))
+            popup_xid = _popup_xid(
+                browser,
+                window,
+                _until(term_deadline, 10),
+                point=plan.point("terminal-redock"),
+            )
             redocked = movement.redock_popup(
                 fitted, popup_xid=popup_xid, deadline=term_deadline
             )
@@ -503,8 +508,8 @@ def _drive_v3_terminal(
     )
 
 
-def _popup_xid(browser, main_xid, deadline):
-    """Find the single focused browser X11 window distinct from main_xid."""
+def _popup_xid(browser, main_xid, deadline, *, point=None):
+    """Find the single focused browser popup X11 window distinct from main_xid."""
     from . import x11_collect as collect
 
     env = stock_browser._environment(browser._home, browser._desktop)
@@ -521,11 +526,21 @@ def _popup_xid(browser, main_xid, deadline):
             files, Path(auth), display_num, deadline=deadline
         )
         wire = collect._Wire(raw, cookie, deadline)
-        focused = collect._focus_owner(wire, collect._focus(wire, deadline), deadline)
-        _require(
-            type(focused) is int and 3 < focused <= 0x1FFFFFFF and focused != main_xid
+        focused = collect._focus(wire, deadline)
+        candidate = (
+            collect._pointer_leaf(wire, wire.root, point, deadline)
+            if point is not None
+            else collect._client_toplevel(wire, focused, deadline)
         )
-        return focused
+        _require(
+            type(candidate) is int
+            and 3 < candidate <= 0x1FFFFFFF
+            and candidate != main_xid
+            and collect._focus_matches(wire, focused, candidate, deadline)
+            and collect._client_toplevel(wire, candidate, deadline)
+            != collect._client_toplevel(wire, main_xid, deadline)
+        )
+        return candidate
 
 
 def _reap_refused(case, owner, browser, deadline, *, role="primary"):

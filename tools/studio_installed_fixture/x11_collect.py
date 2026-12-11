@@ -547,27 +547,37 @@ def _focus(control, deadline):
     return unpack_from("<I", reply, 8)[0]
 
 
-def _focus_owner(control, focus, deadline):
-    """Return focus itself, or its parent if focus is an InputOnly GTK3 focus proxy."""
-    if focus <= 3 or focus == control.root:
-        return focus
+def _client_toplevel(control, window, deadline):
+    """Walk QueryTree upward while parent belongs to the same X11 client base."""
+    mask = getattr(control, "mask", None)
+    if type(mask) is not int or window <= 3 or window == control.root:
+        return window
+    client = window & ~mask
+    current = window
+    seen = {current}
     try:
-        attr = control.exchange(pack("<BBHI", 3, 0, 2, focus), deadline).reply
-        if len(attr) != 44 or unpack_from("<H", attr, 12)[0] != 2:
-            return focus
-        reply = control.exchange(pack("<BBHI", 15, 0, 2, focus), deadline).reply
-        if len(reply) < 32:
-            return focus
-        root, parent, _ = unpack_from("<IIH", reply, 8)
-        if root == control.root and parent > 3 and parent != control.root:
-            return parent
+        for _ in range(4):
+            reply = control.exchange(pack("<BBHI", 15, 0, 2, current), deadline).reply
+            if len(reply) < 32:
+                break
+            root, parent, _ = unpack_from("<IIH", reply, 8)
+            if (
+                root != control.root
+                or parent <= 3
+                or parent == control.root
+                or parent in seen
+                or (parent & ~mask) != client
+            ):
+                break
+            seen.add(parent)
+            current = parent
     except (delivery.DeliveryUnverified, OSError):
         pass
-    return focus
+    return current
 
 
 def _focus_matches(control, focus, window, deadline):
-    """True when X11 InputFocus is window itself or an InputOnly child of window."""
+    """True when X11 InputFocus is window or shares the same client top-level window."""
     if window == control.root or focus <= 3:
         return False
     if focus == window:
@@ -575,7 +585,9 @@ def _focus_matches(control, focus, window, deadline):
     mask = getattr(control, "mask", None)
     if type(mask) is not int or (focus & ~mask) != (window & ~mask):
         return False
-    return _focus_owner(control, focus, deadline) == window
+    return _client_toplevel(control, focus, deadline) == _client_toplevel(
+        control, window, deadline
+    )
 
 
 def _pointer_leaf(control, root, point, deadline):
