@@ -1287,7 +1287,12 @@ class StockReadApprovalGateTests(unittest.TestCase):
                             else 1 << stock_window._VISIBLE
                         )
                     self.assertFalse(self.observe(binding, stage))
-                    self.assertEqual(_text_queries(ax), [])
+                    if failure == "missing announcement":
+                        self.assertTrue(
+                            all(entry.args[1] == _LAUNCH for entry in _text_queries(ax))
+                        )
+                    else:
+                        self.assertEqual(_text_queries(ax), [])
 
     def test_missing_duplicate_reordered_or_disabled_controls_are_unavailable(self):
         browser, key, _, app, frame = _BROWSERS[0]

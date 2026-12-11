@@ -191,21 +191,33 @@ def _manager_panel(read, document, *, phase):
     notice = locate(
         panel, "p", {"status bar"}, "workspace-manager-terminal-window-status"
     )
-    line = tree.children(notice) if _shown(read, notice) else ()
+    notice_shown = _shown(read, notice)
+    line = tree.children(notice) if notice_shown else ()
+    gecko_notice = (
+        notice_shown
+        and not line
+        and getattr(read, "_document_url_attribute", None) == "DocURL"
+    )
     copy = {
         "popup": _WINDOW_NOTICE,
         "passive": _RETIRED_NOTICE,
         "blocked": _BLOCKED_NOTICE,
     }.get(phase)
     if copy is None:
-        ax._require(not line, _PANEL)
+        if gecko_notice:
+            ax._require(not tree.has_body(notice), _PANEL)
+        else:
+            ax._require(not line, _PANEL)
     else:
-        ax._require(
-            len(line) == 1
-            and line[0][1] in ("static", "text")
-            and _named(read, line[0][0], copy),
-            _PANEL,
-        )
+        if gecko_notice:
+            ax._require(tree.body((notice,), copy)[1] is not None, _PANEL)
+        else:
+            ax._require(
+                len(line) == 1
+                and line[0][1] in ("static", "text")
+                and _named(read, line[0][0], copy),
+                _PANEL,
+            )
     if phase == "popup":
         direct_input = locate(panel, "textarea", {"entry", "text"})
         direct_viewport = locate(
@@ -288,7 +300,7 @@ def _resize_status(read, document, card, size):
             and read.markup(node) == {"tag": "p"}
             and _shown(read, node)
         ):
-            if tree.children(node):
+            if tree.has_body(node):
                 path, digest = tree.body((node,), expected)
                 if digest is not None:
                     matches.append(path)

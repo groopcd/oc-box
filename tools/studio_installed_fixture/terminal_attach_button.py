@@ -42,7 +42,7 @@ def hit(binding, target, deadline, *, original_url, enabled, previous=None):
                 role == "status bar"
                 and read.markup(node) == {"tag": "p"}
                 and ax._shown(read, node)
-                and tree.children(node)
+                and tree.has_body(node)
                 and tree.body((node,), expected)[1] is not None
             ):
                 notices.append(node)

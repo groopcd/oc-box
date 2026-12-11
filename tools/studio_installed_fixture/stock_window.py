@@ -907,6 +907,35 @@ class _Read:
     def name(self, ref):
         return _text(self._query("get-property", ref, _AX, "Name", b"s"))
 
+    def text(self, ref):
+        try:
+            raw_count = self._query(
+                "get-property", ref, "org.a11y.atspi.Text", "CharacterCount", b"i"
+            )
+        except TypeError:
+            raise WindowUnverified("stock-accessibility-text-unverified") from None
+        _require(
+            type(raw_count) is bytes
+            and re.fullmatch(rb"[0-9]{1,4}", raw_count) is not None,
+            "stock-accessibility-text-unverified",
+        )
+        count = int(raw_count)
+        if count == 0:
+            return ""
+        _require(0 < count <= 512, "stock-accessibility-text-unverified")
+        return _text(
+            self._query(
+                "call",
+                ref,
+                "org.a11y.atspi.Text",
+                "GetText",
+                b"s",
+                "ii",
+                "0",
+                str(count),
+            )
+        )
+
     def role(self, ref):
         name = _text(self._query("call", ref, _AX, "GetRoleName", b"s"))
         return _ROLE_ALIASES.get(name, name)
@@ -1425,8 +1454,27 @@ class _TurnTree:
             path.append(node)
         return tuple(path)
 
+    def has_body(self, node):
+        if self.children(node):
+            return True
+        if getattr(self.read, "_document_url_attribute", None) == "DocURL":
+            try:
+                return bool(self.read.text(node))
+            except WindowUnverified:
+                return False
+        return False
+
     def body(self, path, expected):
         children = self.children(path[-1])
+        if (
+            not children
+            and getattr(self.read, "_document_url_attribute", None) == "DocURL"
+        ):
+            node = path[-1]
+            _require(_shown(self.read, node), "stock-transcript-body-unverified")
+            observed = self.read.text(node)
+            _require(bool(observed), "stock-transcript-body-unverified")
+            return path, _digest(observed) if observed == expected else None
         _require(len(children) == 1, "stock-transcript-body-unverified")
         leaf, role = children[0]
         _require(

@@ -364,7 +364,7 @@ def _read_visible_table(tree, section, table, *, total):
             role in ("paragraph", "status bar")
             and read.markup(node) == {"tag": "p"}
             and ui._visible_or_shown(read, node, allow_offscreen=True)
-            and tree.children(node)
+            and tree.has_body(node)
         ):
             text = ui.cell(tree, node, allow_offscreen=True)
             matched = _MATCHES.fullmatch(text)

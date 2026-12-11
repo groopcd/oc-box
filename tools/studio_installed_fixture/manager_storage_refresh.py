@@ -572,7 +572,10 @@ def _cell(tree, cell):
         leaf = children[0][0]
         _require(ax._shown(read, leaf) and not tree.children(leaf))
         return read.name(leaf)
-    return read.name(cell)
+    name = read.name(cell)
+    if not name and getattr(read, "_document_url_attribute", None) == "DocURL":
+        return read.text(cell)
+    return name
 
 
 def _snapshot_values(tree, card, *, measured):

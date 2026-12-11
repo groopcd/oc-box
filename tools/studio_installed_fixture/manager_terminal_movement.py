@@ -937,7 +937,7 @@ def observe_no_detach_control(witness, *, ctrl_bracket_refused=False, deadline):
                     if role == "status bar"
                     and read.markup(node) == {"tag": "p"}
                     and ax._shown(read, node)
-                    and tree.children(node)
+                    and tree.has_body(node)
                     and tree.body((node,), _CTRL_BRACKET_REFUSED)[1] is not None
                 ]
                 _require(len(matches) == 1)

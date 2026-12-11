@@ -183,8 +183,7 @@ def _notice(tree, card, expected, *, status=True):
     tag_role = _STATUS if status else ("p", "paragraph")
     paths = []
     for node in _nodes(tree, card, tag_role):
-        children = tree.children(node)
-        if not children:
+        if not tree.has_body(node):
             continue  # Empty status regions may or may not be exposed.
         path, digest = tree.body((node,), expected)
         if digest is not None:
@@ -221,7 +220,7 @@ def bind_docked_resize(witness, *, native_origin, root, columns, rows):
             )
             card = panel[-1]
             written = tuple(
-                node for node in _nodes(tree, card, _STATUS) if tree.children(node)
+                node for node in _nodes(tree, card, _STATUS) if tree.has_body(node)
             )
             client = _notice(tree, card, _LOCAL_CLIENT)
             if resized:

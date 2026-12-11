@@ -59,7 +59,10 @@ def cell(tree, ref, *, allow_offscreen=False):
     require(_visible_or_shown(read, ref, allow_offscreen=allow_offscreen))
     leaves = tree.children(ref)
     if not leaves:
-        return read.name(ref)
+        name = read.name(ref)
+        if not name and getattr(read, "_document_url_attribute", None) == "DocURL":
+            return read.text(ref)
+        return name
     require(len(leaves) == 1 and leaves[0][1] in ("static", "text"))
     ((leaf, _),) = leaves
     require(
@@ -224,7 +227,7 @@ def catalog(
             and read.markup(node) == {"tag": "p"}
             and _visible_or_shown(read, node, allow_offscreen=True)
         ):
-            if tree.children(node):
+            if tree.has_body(node):
                 summaries.append(cell(tree, node, allow_offscreen=True))
     extra = [text for text in summaries if text not in copies]
     require(sum(text in copies for text in summaries) == 3 and copies <= set(summaries))
