@@ -420,7 +420,7 @@ def _direct(
         for pid in _children(parent_pid):
             try:
                 command = _command(pid)
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue  # A transient, unrelated exact-parent helper exited.
             same = command[: len(prefix)] == prefix if tail else command == prefix
             if same:
