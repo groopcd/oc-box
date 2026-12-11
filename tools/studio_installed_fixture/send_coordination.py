@@ -34,7 +34,7 @@ _SIZE = len(_MAGIC) + 2
 _READY, _START, _ACK = b"R", b"S", b"A"
 _FINISH, _CANCEL, _RETIRED = b"F", b"C", b"X"
 _CRED = struct.Struct("=iII")
-_MAX_SECONDS = 180
+_MAX_SECONDS = 90
 _STEP = 0.01
 _EXIT = os.WEXITED | os.WNOHANG
 _BROKEN = select.POLLERR | select.POLLHUP | select.POLLNVAL
