@@ -203,8 +203,11 @@ static void core_error(void *data, uint32_t id, int seq, int res, const char *me
 {
     studio_pipewire_area *area = data;
     (void)seq;
-    (void)res;
     (void)message;
+    /* Destroying our link/stream right after Mutter stops its source node
+     * legitimately returns -ENOENT for the already-reaped server resource. */
+    if (area->retiring && id == PW_ID_CORE && res == -ENOENT)
+        return;
     area->invalid = true;
     if (id == PW_ID_CORE)
         area->graph_bad = true;
@@ -520,7 +523,8 @@ static void link_info(void *data, const struct pw_link_info *info)
         area->invalid = true;
         return;
     }
-    if (info->change_mask & PW_LINK_CHANGE_MASK_FORMAT) {
+    if ((info->change_mask & PW_LINK_CHANGE_MASK_FORMAT)
+        || (info->format && !area->link_formatted)) {
         if (info->format || area->link_formatted)
             area->invalid |= !exact_format(area, info->format)
                              || (area->loan && area->link_formatted);
