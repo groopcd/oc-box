@@ -438,8 +438,8 @@ def _geometry(read, view, shape, seed_point, copy_point):
         and visible.contains(upper, 1)
         and visible.contains(lower, 1)
         # MC permits a 5px overflow-clip margin on the mounted row wrapper.
-        and all(row.bottom + 5 <= upper.y for row in row_rects[: index - 1])
-        and all(lower.bottom + 5 <= row.y for row in row_rects[index + 1 :])
+        and all(row.bottom <= upper.y + 5 for row in row_rects[: index - 1])
+        and all(lower.bottom <= row.y + 5 for row in row_rects[index + 1 :])
     )
     upper_lane_node, _, user_targets = user
     lower_lane_node, _, assistant_parts = assistant

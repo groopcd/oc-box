@@ -66,6 +66,36 @@ def _same_task(left, right):
     )
 
 
+_CONMON = Path("/usr/bin/conmon")
+_CRUN = Path("/usr/bin/crun")
+
+
+def _root_binary_stamp(path):
+    try:
+        if path.resolve(strict=True) != path:
+            raise protocol.Unverified()
+        info = path.stat(follow_symlinks=False)
+    except OSError:
+        raise protocol.Unverified() from None
+    protocol.require(
+        info.st_uid == 0
+        and (info.st_mode & 0o170000) == 0o100000
+        and bool(info.st_mode & 0o111)
+        and not (info.st_mode & 0o7022)
+    )
+    return egress._executable_stamp(info)
+
+
+def _crun_create_matches(argv, container_id):
+    try:
+        bundle = argv[argv.index(b"--bundle") + 1]
+    except (ValueError, IndexError):
+        return False
+    return (
+        argv[:1] == (b"/usr/bin/crun",) and b"create" in argv and container_id in bundle
+    )
+
+
 class _Trace:
     def __init__(self, files, owner, approval, deadline):
         self.files, self.owner, self.approval, self.deadline = (
@@ -201,46 +231,69 @@ class _Trace:
 
     def first_pasta(self, *, attach_argv, podman_stamp, pasta_stamp):
         launch = worker = None
+        cid = attach_argv[-1]
         vfork_children = set()
         probed_parents = set()
-        exited_probes = set()
+        conmon_launch = conmon_daemon = crun_proc = crun_mid = crun_init = None
+        crun_argv = None
+        crun_reexeced = False
+        conmon_stamp = crun_stamp = None
         while True:
             tid, status = self._next(self.deadline)
             protocol.require(tid is not None)
             if not os.WIFSTOPPED(status):
                 if tid in self.pinned:
                     parent = self.births.get(tid)
-                    # Go 1.24's os.checkClonePidfd probes CLONE_VM|CLONE_VFORK|
-                    # CLONE_PIDFD once before spawning pasta; the child exits 0
-                    # without exec or further process births.
                     protocol.require(
                         os.WIFEXITED(status)
                         and os.WEXITSTATUS(status) == 0
                         and tid not in {self.owner.pid, launch, worker}
-                        and tid in vfork_children
+                    )
+                    if tid in {conmon_launch, crun_proc, crun_mid}:
+                        continue
+                    # Go 1.24's os.checkClonePidfd probes CLONE_VM|CLONE_VFORK|
+                    # CLONE_PIDFD once before spawning conmon/pasta; the child
+                    # exits 0 without exec or further process births.
+                    protocol.require(
+                        tid in vfork_children
                         and parent in {launch, worker}
                         and parent not in probed_parents
                     )
                     probed_parents.add(parent)
-                    exited_probes.add(tid)
                 continue
             group = self.tasks[tid]
             event = self._event(status)
             if event in (_FORK, _VFORK, _CLONE):
                 child, process = self._birth(tid)
                 if process:
-                    protocol.require(
-                        self.births[child] in {self.owner.pid, launch, worker}
-                    )
-                    if event == _VFORK:
-                        vfork_children.add(child)
+                    parent = self.births[child]
+                    if parent in {self.owner.pid, launch, worker}:
+                        if event == _VFORK:
+                            vfork_children.add(child)
+                    elif parent == conmon_launch and conmon_daemon is None:
+                        conmon_daemon = child
+                    elif parent == conmon_daemon and crun_proc is None:
+                        crun_proc = child
+                    elif parent == crun_proc and crun_mid is None:
+                        crun_mid = child
+                    elif parent == crun_mid and crun_init is None:
+                        crun_init = child
+                    else:
+                        raise protocol.Unverified()
                 self._resume(child, _CONT)
                 self._resume(tid, _CONT)
             elif event == _EXEC:
                 protocol.require(tid == group and _event_id(tid) == tid)
                 proc = self.pin(tid)._live()
-                stamp = egress._executable_stamp((proc / "exe").stat())
                 parent = self.births.get(tid)
+                if tid == crun_proc and crun_argv is not None and not crun_reexeced:
+                    # crun re-execs itself from an anonymous memfd (CVE-2019-5736)
+                    # with identical create argv for this exact container.
+                    protocol.require(egress._argv(proc) == crun_argv)
+                    crun_reexeced = True
+                    self._resume(tid, _CONT)
+                    continue
+                stamp = egress._executable_stamp((proc / "exe").stat())
                 if stamp == podman_stamp:
                     protocol.require(egress._argv(proc) == attach_argv)
                     if launch is None and parent == self.owner.pid:
@@ -249,14 +302,30 @@ class _Trace:
                         protocol.require(worker is None and parent == launch)
                         worker = tid
                     self._resume(tid, _CONT)
-                else:
+                elif stamp == pasta_stamp:
                     active = worker if worker is not None else launch
+                    expected = (
+                        {launch, tid} if worker is None else {launch, worker, tid}
+                    )
+                    for extra in (
+                        conmon_launch,
+                        conmon_daemon,
+                        crun_proc,
+                        crun_mid,
+                        crun_init,
+                    ):
+                        if extra is not None:
+                            expected.add(extra)
+                    for probe in vfork_children:
+                        if (
+                            probe not in expected
+                            and self.births.get(probe) in probed_parents
+                        ):
+                            expected.add(probe)
                     protocol.require(
-                        stamp == pasta_stamp
-                        and active is not None
+                        active is not None
                         and parent == active
-                        and set(self.births) - exited_probes
-                        == ({launch, tid} if worker is None else {launch, worker, tid})
+                        and set(self.births) == expected
                         and registry._stock_exec_stop(tid, status)
                     )
                     return (
@@ -265,6 +334,41 @@ class _Trace:
                         self.pin(tid),
                         status,
                     )
+                elif (
+                    conmon_launch is None
+                    and parent in {launch, worker}
+                    and parent is not None
+                    and stamp
+                    == (conmon_stamp := conmon_stamp or _root_binary_stamp(_CONMON))
+                ):
+                    argv = egress._argv(proc)
+                    protocol.require(
+                        argv[:9]
+                        == (
+                            b"/usr/bin/conmon",
+                            b"--api-version",
+                            b"1",
+                            b"-c",
+                            cid,
+                            b"-u",
+                            cid,
+                            b"-r",
+                            b"/usr/bin/crun",
+                        )
+                    )
+                    conmon_launch = tid
+                    self._resume(tid, _CONT)
+                elif (
+                    tid == crun_proc
+                    and crun_argv is None
+                    and stamp == (crun_stamp := crun_stamp or _root_binary_stamp(_CRUN))
+                ):
+                    argv = egress._argv(proc)
+                    protocol.require(_crun_create_matches(argv, cid))
+                    crun_argv = argv
+                    self._resume(tid, _CONT)
+                else:
+                    raise protocol.Unverified()
             else:
                 protocol.require(event == 0)
                 self._resume(tid, _CONT, self._ordinary_signal(status))
@@ -278,11 +382,25 @@ class _Trace:
     def daemon(self, fence, pasta):
         self._resume(pasta.pid, _CONT)
         avx2_switched = False
+        clones = set()
+        clone_count = 0
         while True:
             tid, status = self._next(self.deadline)
+            protocol.require(tid is not None)
+            if tid in clones:
+                if not os.WIFSTOPPED(status):
+                    protocol.require(
+                        os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+                    )
+                    clones.remove(tid)
+                    continue
+                protocol.require(self._event(status) == 0)
+                self._resume(tid, _CONT, self._ordinary_signal(status))
+                continue
             protocol.require(tid == pasta.pid and os.WIFSTOPPED(status))
             event = self._event(status)
             if event == _FORK:
+                protocol.require(not clones)
                 child, process = self._birth(tid)
                 protocol.require(process)
                 daemon = fence.record_daemon_fork(wait_status=status)
@@ -290,6 +408,16 @@ class _Trace:
                 self._resume(child, _DETACH)
                 self._resume(tid, _DETACH)
                 return daemon
+            if event == _CLONE and clone_count < 4:
+                # pasta's do_clone() runs short-lived non-exec'ing netns setup
+                # helpers (CLONE_FILES|SIGCHLD) that exit 0 before daemonizing.
+                child, process = self._birth(tid)
+                protocol.require(process)
+                clones.add(child)
+                clone_count += 1
+                self._resume(child, _CONT)
+                self._resume(tid, _CONT)
+                continue
             if event == _EXEC and not avx2_switched:
                 # Debian /usr/bin/pasta re-execs /usr/bin/pasta.avx2 on AVX2 CPUs
                 # before daemonizing; admit that single root-owned ELF transition.
