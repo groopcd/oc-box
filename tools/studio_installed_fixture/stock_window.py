@@ -1615,14 +1615,18 @@ def _original_send_path(read, outer, url, point):
         )
     else:
         # Blink prunes layout-only toolbar/actions wrapper <div>s inside the
-        # composer <form>, exposing Send directly under <form>.
-        _require(form_index + 1 == len(path) - 1, _ORIGINAL_SEND_UNVERIFIED)
-        form_children = tree.children(form)
+        # composer <form>, exposing Send (or its active unclassed tooltip
+        # wrapper <div>) directly under <form>.
         _require(
-            form_children and form_children[-1][0] == target,
+            len(path) in (form_index + 2, form_index + 3), _ORIGINAL_SEND_UNVERIFIED
+        )
+        form_children = tree.children(form)
+        slot_node = path[form_index + 1]
+        _require(
+            form_children and form_children[-1][0] == slot_node,
             _ORIGINAL_SEND_UNVERIFIED,
         )
-        send = _original_button(tree, target, read.role(target), _ORIGINAL_SEND)
+        send = _original_button(tree, slot_node, read.role(slot_node), _ORIGINAL_SEND)
         normal = None
         todo = [child for child, _ in form_children[:-1]]
         seen = set(todo)
@@ -1644,7 +1648,7 @@ def _original_send_path(read, outer, url, point):
                     todo.append(child)
         _require(normal is not None, "stock-original-send-normal-mode-unverified")
         _require(
-            send == (target,) and read.name(target) == "Send",
+            send == path[form_index + 1 :] and read.name(target) == "Send",
             _ORIGINAL_SEND_UNVERIFIED,
         )
     _require(
