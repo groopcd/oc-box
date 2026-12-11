@@ -500,8 +500,9 @@ class ProviderBootstrap:
         owner, identity = self._owner, self._identity
         producer = owner._producer
         _require(monotonic() < deadline and self._foreground_current(), _UNVERIFIED)
-        owner.run.check_live_borrow(identity, deadline=deadline)
-        _require(producer._active(deadline) is identity, _UNVERIFIED)
+        fence_until = min(deadline, monotonic() + 9)
+        owner.run.check_live_borrow(identity, deadline=fence_until)
+        _require(producer._active(fence_until) is identity, _UNVERIFIED)
         _require(producer._engine() == self._engine, _UNVERIFIED)
         info = web_named_protocol._inspect_one(
             producer._box,
@@ -546,7 +547,7 @@ class ProviderBootstrap:
             )
         _require(self._init._pid == pid, _UNVERIFIED)
         self._init.current()
-        owner.run.check_live_borrow(identity, deadline=deadline)
+        owner.run.check_live_borrow(identity, deadline=min(deadline, monotonic() + 9))
         _require(
             monotonic() < deadline
             and self._foreground_current()
@@ -919,11 +920,11 @@ class ProviderBootstrap:
                 and not slot._finishing,
                 _UNVERIFIED,
             )
-            self._check_profile(min(self._deadline, monotonic() + 10))
-            self._check_preserved(min(self._deadline, monotonic() + 10))
+            self._check_profile(min(self._deadline, monotonic() + 9))
+            self._check_preserved(min(self._deadline, monotonic() + 9))
             observed = driver.finish()
             _require(driver.cleanup_confirmed, _LOCAL_CLEANUP)
-            deadline = min(self._deadline, monotonic() + 10)
+            deadline = min(self._deadline, monotonic() + 9)
             if self._is_protected_sibling:
                 _require(self._transport.returncode == 0, _UNREAPED)
                 self._guest_reap = [self._transport.pid, self._transport.returncode]

@@ -464,8 +464,9 @@ class PreservedFDQualification:
             _REFUSED,
         )
         ident, producer = self.identity, self.producer
-        self.owner.run.check_live_borrow(ident, deadline=deadline)
-        require(producer._active(deadline) is ident, _REFUSED)
+        fence_until = min(deadline, monotonic() + 9)
+        self.owner.run.check_live_borrow(ident, deadline=fence_until)
+        require(producer._active(fence_until) is ident, _REFUSED)
         box = producer._box
         with box.captured_output(private=True) as output:
             result = box.run(
