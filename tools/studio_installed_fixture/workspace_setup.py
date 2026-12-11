@@ -645,6 +645,7 @@ def prepare_send_workspace(
                             receipt["browsers"][name]["executable_sha256"],
                         )
                         for name in ("brave", "firefox")
+                        if name in receipt["browsers"]
                     },
                     deadline=_until(deadline, 20),
                 )
