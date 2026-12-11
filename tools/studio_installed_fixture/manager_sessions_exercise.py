@@ -1004,7 +1004,10 @@ class SessionsSequence:
         if mount is None or not ax._shown(tree.read, mount):
             return False
         root = tree.locate(mount, ui._ROOTS[1])
-        if root is None or tree.locate(root, ui._CARD) != self._initial[1]:
+        if root is None:
+            return False
+        card = tree.locate(root, ui._CARD)
+        if (root if card is None else card) != self._initial[1]:
             return False
         path, state = ui.panel(tree, document, original)
         result = ui.catalog(

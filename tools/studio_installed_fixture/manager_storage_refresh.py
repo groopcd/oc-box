@@ -38,7 +38,7 @@ _ROOTS = (
     ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-status")),
     ax.MarkupStep("section", ax._STRUCTURE),
 )
-_CARD = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-card"))
+_CARD = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-card"), True)
 _HEAD = ax.MarkupStep("header", ax._STRUCTURE, ("class", "workspace-manager-view-head"))
 _BAR = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-toolbar"))
 _BUTTON = {"tag": "button", "class": "workspace-action"}
@@ -475,7 +475,12 @@ def _card(tree, document, original):
     _require(
         (header is None or ax._shown(read, header)) and read.name(heading) == "Storage"
     )
-    card, bar = tree.path(panel, (_CARD, _BAR))[1:]
+    card = tree.locate(panel, _CARD)
+    if card is None:
+        card = panel
+    else:
+        _require(ax._shown(read, card))
+    bar = tree.path(card, (_BAR,))[-1]
     choices = {}
     for node, role in tree.children(bar):
         if (
@@ -663,7 +668,10 @@ def rendered_storage(tree, document, original, initial):
     if mount is None or not ax._shown(tree.read, mount):
         return None
     panel = tree.locate(mount, _ROOTS[1])
-    if panel is None or tree.locate(panel, _CARD) != initial[1]:
+    if panel is None:
+        return None
+    card = tree.locate(panel, _CARD)
+    if (panel if card is None else card) != initial[1]:
         return None
     path, text, data = _state(tree, document, original, initial)
     _require(text in _RESULT_STATES)

@@ -6,7 +6,9 @@ from .archive_workspace_button import hit_session_backup as hit_request
 
 _PANEL = ax.MarkupStep("div", ax._STRUCTURE, ("id", "studio-status"))
 _SECTION = ax.MarkupStep("section", ax._STRUCTURE)
-_CARD = ax.MarkupStep("div", ax._STRUCTURE, ("class", "workspace-manager-card"))
+_CARD = ax.MarkupStep(
+    "div", ax._STRUCTURE, ("class", "workspace-manager-card"), may_flatten=True
+)
 _DIV = ax.MarkupStep("div", ax._STRUCTURE, may_flatten=True)
 _SCROLL = ax.MarkupStep(
     "div",

@@ -31,10 +31,10 @@ _PANEL_ROLES = operator_coordination._MANAGER_NAVIGATION
 # Exact SHA-256 digests of the reviewed panel/storage/sessions/Xorg fixture donors.
 # The donor's closed role/point order is independently compared before dispatch.
 _PANEL_DONORS = {
-    "manager_panel_exercise.py": "0178ca3c0b83f364fa3962733a84f8b5b8b2d11558d83614eaae9f20bdacd3e8",
-    "manager_storage_refresh.py": "4021d9a86ade1ac134d8dc1eb4d945d66568bd5f7900bcec0ddec9d40c2dbfa6",
-    "manager_sessions_actions.py": "4254dfd6b0844c8d081705f5a9a4e057aaf9a01a4bdfb48843bf14dd0463e401",
-    "manager_sessions_exercise.py": "464455c90be560e3f0957aa683eddf353a163f9dac15c5439a683fb24ca46aaa",
+    "manager_panel_exercise.py": "caa7a97c5cd94621b0407bb8dd802c98a11d51ce4dc8ed94501126dd11bad1c1",
+    "manager_storage_refresh.py": "f635cfd6676b03e4918d2af953f3c87a8ad521691e0769563dd56d4f86875810",
+    "manager_sessions_actions.py": "aab4fc4fa85b92d8ca5fbb209516b98ec69996ed305e1b224ec4b180e9e64e69",
+    "manager_sessions_exercise.py": "6aac320816e18a350ac5fb0e03c3fb5e2c1ca13fd16c6b6fc9c89c74e1de575d",
     "manager_session_metadata.py": "16faeb7f2c473fab99d49bb16397b069556bb7cb48b48da607c499ff2dae10aa",
     "manager_session_tree.py": "4b81e4aee7cb9f5c2b1614c999b7676534d47fcda24a83e9e58880db9328050a",
     "session_tree_target.py": "0754daa8bdf6a0d33267ff09fc55490ca107e60bbdf181d693a5562e9d14628e",

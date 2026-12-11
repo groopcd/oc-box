@@ -203,14 +203,27 @@ def _manager_panel(read, document, *, phase):
             _PANEL,
         )
     if phase == "popup":
+        direct_input = locate(panel, "textarea", {"entry", "text"})
+        direct_viewport = locate(
+            panel, "div", {"landmark", "region"}, "workspace-manager-terminal-viewport"
+        )
         ax._require(
-            not any(_shown(read, ref) for ref in (dock, input_slot, open_button)),
+            not any(
+                _shown(read, ref)
+                for ref in (
+                    dock,
+                    input_slot,
+                    open_button,
+                    direct_input,
+                    direct_viewport,
+                )
+            ),
             _PANEL,
         )
         return path, ()
     ax._require(
-        _shown(read, dock)
-        and _shown(read, input_slot)
+        (dock is None or _shown(read, dock))
+        and (input_slot is None or _shown(read, input_slot))
         and _named(read, open_button, _OPEN),
         _PANEL,
     )
@@ -222,16 +235,28 @@ def _manager_panel(read, document, *, phase):
         )
     else:
         ax._require(ax._has(open_state, ax._ENABLED, ax._SENSITIVE), _PANEL)
-    input_ = locate(input_slot, "textarea", {"entry", "text"})
-    # The anonymous screen slot and the adopted mount are direct DOM divs.
-    # Require the known chain; don't look through unrelated layout subtrees.
-    slot = locate(dock, "div", structure)
-    ax._require(_shown(read, slot), _PANEL)
-    surface = locate(slot, "div", structure)
-    ax._require(_shown(read, surface), _PANEL)
-    viewport = locate(
-        surface, "div", {"landmark", "region"}, "workspace-manager-terminal-viewport"
+    input_ = locate(
+        panel if input_slot is None else input_slot, "textarea", {"entry", "text"}
     )
+    # The anonymous screen slot and the adopted mount are direct DOM divs
+    # that Chromium may flatten. Require the known chain; don't look through
+    # unrelated layout subtrees.
+    dock_parent = panel if dock is None else dock
+    try:
+        viewport = tree.path(
+            dock_parent,
+            (
+                ax.MarkupStep("div", structure, may_flatten=True),
+                ax.MarkupStep("div", structure, may_flatten=True),
+                ax.MarkupStep(
+                    "div",
+                    {"landmark", "region"},
+                    ("class", "workspace-manager-terminal-viewport"),
+                ),
+            ),
+        )[-1]
+    except ax.WindowUnverified:
+        raise ax.WindowUnverified(_PANEL) from None
     ax._require(
         _named(read, input_, _INPUT, (*_ENABLED, ax._EDITABLE))
         and _named(read, viewport, _VIEWPORT),

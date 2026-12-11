@@ -23,7 +23,7 @@ _DIV = ax.MarkupStep("div", _STRUCT)
 _SECTION = ax.MarkupStep("section", _STRUCT)
 _ROOTS = (ax.MarkupStep("div", _STRUCT, ("id", "studio-status")), _SECTION)
 _HEADER = ax.MarkupStep("header", _STRUCT, ("class", "workspace-manager-view-head"))
-_CARD = ax.MarkupStep("div", _STRUCT, ("class", "workspace-manager-card"))
+_CARD = ax.MarkupStep("div", _STRUCT, ("class", "workspace-manager-card"), True)
 _BAR = ax.MarkupStep("div", _STRUCT, ("class", "workspace-manager-toolbar"))
 _NOTICE = ax.MarkupStep("p", frozenset({"status bar"}))
 _SCROLL = ax.MarkupStep(
@@ -71,7 +71,12 @@ def panel(tree, document, original):
     require(
         (header is None or ax._shown(read, header)) and read.name(heading) == "Sessions"
     )
-    card, bar = tree.path(root, (_CARD, _BAR))[1:]
+    card = tree.locate(root, _CARD)
+    if card is None:
+        card = root
+    else:
+        require(ax._shown(read, card))
+    bar = tree.path(card, (_BAR,))[-1]
     buttons = [
         node
         for node, role in tree.children(bar)

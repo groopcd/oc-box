@@ -261,9 +261,9 @@ def _paused_logs_panel(tree, main):
     if root is None:
         return None
     cards = _nodes(tree, root, ("div", ax._STRUCTURE), "workspace-manager-card")
-    if len(cards) != 1:
+    if len(cards) > 1:
         return None
-    card = cards[0]
+    card = cards[0] if cards else root
     header = tree.locate(
         root,
         ax.MarkupStep(
@@ -318,9 +318,8 @@ def _initial_panel(tree, main, allowed, *, allow_settings=False):
         _require(read.name(heading) == "Existing session terminal")
     else:
         root = tree.path(mount, (ax.MarkupStep("section", ax._STRUCTURE),))[-1]
-        card = _one(
-            _nodes(tree, root, ("div", ax._STRUCTURE), "workspace-manager-card")
-        )
+        cards = _nodes(tree, root, ("div", ax._STRUCTURE), "workspace-manager-card")
+        card = _one(cards) if cards else root
         # The unnamed header can be flattened by the stock AX exporter.
         header = tree.locate(
             root,
