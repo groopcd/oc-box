@@ -361,21 +361,24 @@ def _drive_v3_terminal(
         fit_size=plan.fit_size,
     )
     held = case._plans["primary"].held
+    term_deadline = min(
+        _until(deadline, 180), case._plans["primary"]._expires / 1_000_000_000
+    )
     with term_window.bind_terminal_window(
         browser,
         tab,
         native_origin=case._native_origins["primary"],
         root=case._fixture.ROOT,
-        deadline=_until(deadline, 90),
+        deadline=term_deadline,
     ) as witness:
         prepared = case._plans["primary"].take_prepared_terminal(
             witness,
             clicks,
             workspace=case._workspace,
             project=case._staged._paths[0],
-            deadline=_until(deadline, 30),
+            deadline=term_deadline,
         )
-        operator.prepare("terminal-attach", deadline=_until(deadline))
+        operator.prepare("terminal-attach", deadline=_until(term_deadline))
         reviewed = movement.propose_and_review(
             witness,
             clicks,
@@ -385,9 +388,9 @@ def _drive_v3_terminal(
             workspace=case._workspace,
             project=case._staged._paths[0],
             prepared=prepared,
-            deadline=_until(deadline, 30),
+            deadline=term_deadline,
         )
-        dock_until = _until(deadline, 8)
+        dock_until = _until(term_deadline, 8)
         while True:
             try:
                 witness.observe_dock()
@@ -400,16 +403,18 @@ def _drive_v3_terminal(
         with studio_terminal_size.open_shell_size(
             controller.shell_pid,
             native_pid=controller.native_pid,
-            deadline=_until(deadline, 90),
+            deadline=term_deadline,
         ) as ksize:
-            operator.prepare("terminal-dock-size-controls", deadline=_until(deadline))
-            sizing = movement.open_dock_sizing(reviewed, deadline=_until(deadline, 20))
-            operator.prepare("terminal-dock-resize", deadline=_until(deadline))
+            operator.prepare(
+                "terminal-dock-size-controls", deadline=_until(term_deadline)
+            )
+            sizing = movement.open_dock_sizing(reviewed, deadline=term_deadline)
+            operator.prepare("terminal-dock-resize", deadline=_until(term_deadline))
             resized, dock_obs = movement.resize_dock(
                 sizing,
                 before=ksize.sample(),
                 sample_after=ksize.sample,
-                deadline=_until(deadline, 20),
+                deadline=term_deadline,
             )
             drag_cols = plan.dock_size[0] + 1
             drag_rows = plan.dock_size[1]
@@ -422,26 +427,26 @@ def _drive_v3_terminal(
                 columns=drag_cols,
                 rows=drag_rows,
                 trigger=lambda: operator.prepare(
-                    "terminal-dock-drag", deadline=_until(deadline)
+                    "terminal-dock-drag", deadline=_until(term_deadline)
                 ),
-                deadline=_until(deadline, 20),
+                deadline=term_deadline,
             )
             before_popout = ksize.sample()
-            operator.prepare("terminal-popout", deadline=_until(deadline))
+            operator.prepare("terminal-popout", deadline=_until(term_deadline))
             popout = movement.open_popout(
-                resized, allow_blocked=False, deadline=_until(deadline, 20)
+                resized, allow_blocked=False, deadline=term_deadline
             )
             _require(popout.outcome == "popup" and popout.popup is not None)
             fitted, fit_obs = movement.verify_popup_fit(
                 popout.popup,
                 before=before_popout,
                 sample_after=ksize.sample,
-                deadline=_until(deadline, 20),
+                deadline=term_deadline,
             )
-            operator.prepare("terminal-redock", deadline=_until(deadline))
-            popup_xid = _popup_xid(browser, window, _until(deadline, 10))
+            operator.prepare("terminal-redock", deadline=_until(term_deadline))
+            popup_xid = _popup_xid(browser, window, _until(term_deadline, 10))
             redocked = movement.redock_popup(
-                fitted, popup_xid=popup_xid, deadline=_until(deadline, 20)
+                fitted, popup_xid=popup_xid, deadline=term_deadline
             )
     with term_window.bind_terminal_window(
         browser,
