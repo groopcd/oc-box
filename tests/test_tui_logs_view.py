@@ -22,6 +22,7 @@ if AVAILABLE:
         Select,
         Static,
         Switch,
+        TabbedContent,
     )
 
     from oc_box import activity_log, journal_output, log_config, tui_logs
@@ -432,13 +433,31 @@ class LogViewTests(unittest.IsolatedAsyncioTestCase):
             app.query_one("#log-level", Select).value = "info"
             await pilot.pause()
             self.assertEqual(self.messages(table), ["second [bold]"])
-            app.action_tab("status")
+            # Move focus out of the log pane before switching sections.
+            picker = app.query_one("#section-picker", Select)
+            picker.focus()
+            await pilot.pause()
+            picker.value = "status"
+            await pilot.pause()
+            tabs = app.query_one("#content", TabbedContent)
+            self.assertEqual(tabs.active, "status")
+            hits = app.query_one("#log-hits", Static)
+            self.assertEqual(str(hits.render()), "1 log entry")
             app.query_one("#log-search", Input).value = "[BOLD]"
-            await pilot.pause(0.2)
-            self.assertIn(
-                "1 log match", str(app.query_one("#log-hits", Static).render())
-            )
+
+            async def wait_for_search_count():
+                while str(hits.render()) != "1 log match":
+                    await pilot.pause(0.01)
+
+            try:
+                await asyncio.wait_for(wait_for_search_count(), timeout=3)
+            except asyncio.TimeoutError:
+                self.fail(
+                    f"Log count did not settle while Status was active: {hits.render()!s}"
+                )
+            self.assertEqual(tabs.active, "status")
             await pilot.press("5")
+            self.assertEqual(tabs.active, "logs")
             self.assertEqual(self.messages(table), ["second [bold]"])
             await pilot.click("#log-columns")
             await pilot.press("escape")

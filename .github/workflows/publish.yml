@@ -280,7 +280,7 @@ jobs:
             python tools/check_release.py > "$RUNNER_TEMP/oc-box-validated-identity.json"
           fi
       - name: Run source regression tests
-        run: '"$RUNNER_TEMP/oc-box-build/bin/python" -B -m unittest discover -s tests -v'
+        run: '"$RUNNER_TEMP/oc-box-build/bin/python" -B tools/run_tests.py -s tests --workers auto --github-annotations'
       - name: Build wheel and source distribution
         env:
           CANDIDATE: ${{ needs.candidate.outputs.commit }}

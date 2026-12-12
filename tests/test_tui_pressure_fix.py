@@ -88,8 +88,27 @@ class PressureFixTests(unittest.IsolatedAsyncioTestCase):
         button = app.query_one("#fix-pressure", Button)
         self.assertTrue(button.display)
         self.assertFalse(button.disabled)
-        button.scroll_visible(animate=False)
-        await pilot.pause()
+
+        # Expansion relayout and Collapsible's automatic scroll are deferred;
+        # wait for real compositor geometry inside the visible screen before
+        # clicking so pilot.click never races an animated scroll.
+        async def reveal_fix():
+            while True:
+                await pilot.pause(0.01)
+                if button.region:
+                    geometry = app.screen.find_widget(button)
+                    if (
+                        geometry.region.intersection(geometry.clip) == geometry.region
+                        and geometry.region.y >= 0
+                        and geometry.region.bottom <= app.screen.size.height
+                    ):
+                        return
+                    button.scroll_visible(animate=False)
+
+        try:
+            await asyncio.wait_for(reveal_fix(), timeout=3)
+        except asyncio.TimeoutError:
+            self.fail("The Fix action remained clipped or off-screen after expansion.")
         self.assertTrue(await pilot.click(button))
         await pilot.pause()
         self.assertIsInstance(app.screen, FixReviewDialog)
