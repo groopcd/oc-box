@@ -141,6 +141,8 @@ RUNTIME_FILES = (
     "resource_pressure_tui.js",
     "history_sync_tui.tsx",
     "history_sync_status.mjs",
+    "features_sidebar_tui.tsx",
+    "features_sidebar_state.mjs",
     "file_preview.py",
     "file_preview_io.py",
     "file_preview_tui.tsx",

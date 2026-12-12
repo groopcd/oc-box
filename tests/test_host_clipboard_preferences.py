@@ -361,11 +361,19 @@ class HostClipboardPreferenceTests(unittest.TestCase):
             host_clipboard_symlinks=False,
         )
         self.assertEqual(
-            client.call_args.kwargs,
+            {
+                k: v
+                for k, v in client.call_args.kwargs.items()
+                if k != "features_sidebar"
+            },
             # Saved clipboard consent never opts a source launch into opening
             # container files in host applications.
             {"interactive": True, "ui_owner": True, "file_preview": False},
         )
+        sidebar = client.call_args.kwargs["features_sidebar"]
+        self.assertEqual(sidebar["role"], "owner")
+        self.assertEqual(sidebar["features"]["host_clipboard"], "active_strict")
+        self.assertEqual(sidebar["features"]["host_file_open"], "off")
         owner.publish.assert_called_once_with("ses_existing")
         owner.wait_clients.assert_called_once_with()
         self.reader.read_selection.assert_not_called()

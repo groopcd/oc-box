@@ -879,7 +879,11 @@ class ReleaseArtifactTests(ReleaseArtifactFixture, unittest.TestCase):
             "\n  github_release:\n", 1
         )[0]
         gate = build_job.index("python tools/check_release_artifacts.py")
-        for step in ("unittest discover", 'python" -m build', "tools/check_package.py"):
+        for step in (
+            "tools/run_tests.py",
+            'python" -m build',
+            "tools/check_package.py",
+        ):
             self.assertLess(build_job.index(step), gate)
         self.assertLess(build_job.index("tools/audit_release_python.sh"), gate)
         for name in ("ci.yml", "distros.yml", "security-codeql.yml"):

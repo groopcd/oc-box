@@ -18,7 +18,7 @@ oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box list
 oc-box distros
@@ -554,6 +554,7 @@ oc-box preferences --project ~/devel/demo --host-file-open on
 oc-box preferences --project ~/devel/demo --image-preview on
 oc-box preferences --project ~/devel/demo --live-history-sync off
 oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
+oc-box preferences --project ~/devel/demo --features-sidebar off
 oc-box preferences --project ~/devel/demo --startup-logo graphics
 oc-box preferences --project ~/devel/demo --json
 oc-box preferences --project ~/devel/demo --table
@@ -571,6 +572,7 @@ is read-only. The independent settings accept `on`/`off` except `--startup-logo`
 | `--image-preview` | `off`: no launcher image-preview override; keep native settings |
 | `--live-history-sync` | `on`: run paced background history sync during owning V2 launches |
 | `--live-history-sync-sidebar` | `on`: show live history sync status in the right sidebar when live sync is enabled |
+| `--features-sidebar` | `on`: show active oc-box features in the right sidebar on native V2 TUI clients |
 | `--startup-logo ascii\|graphics` | `graphics`: cube PNG where supported; otherwise `[/]` |
 
 The symlink preference can be saved independently, even while clipboard
@@ -593,7 +595,8 @@ back on, and activates only when live history sync is enabled on an owning
 native V2 TUI launch.
 JSON output includes the effective `host_clipboard` and
 `host_clipboard_symlinks` booleans. It includes `host_file_open`,
-`image_preview`, `live_history_sync`, `live_history_sync_sidebar` and `startup_logo` only when explicitly saved; absence means use their default
+`image_preview`, `live_history_sync`, `live_history_sync_sidebar`,
+`features_sidebar` and `startup_logo` only when explicitly saved; absence means use their default
 rules. `source` still describes the preference file, not each field. Use
 `--table` to see the choices and which are saved, default, or inherited.
 These are requests for future clients, not a live availability check. The
@@ -4174,6 +4177,39 @@ off), use `oc-box preferences --live-history-sync-sidebar off`.
 oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
 oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
 oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
+```
+
+### --features-sidebar
+
+V2-only, for an **owning** `start` (the default command) or `reset` launch, or
+with `on|off` under `preferences`. Enables the right-sidebar `oc-box` features
+section on native V2 TUI clients (showing active, skipped, unavailable, and
+disabled host/TUI preferences using the MCP sidebar layout with off items at
+the end), and saves `features_sidebar: true` in host-only `ui-preferences.json`
+for future native V2 TUI clients. Enabled **by default**.
+
+Mutually exclusive with `--no-features-sidebar`. Attached TUI clients inherit
+the saved workspace preference and reject startup flags; V1 workspaces, `web`,
+and non-launch or informational commands reject both startup flags.
+
+```sh
+oc-box preferences --project ~/devel/demo --features-sidebar on
+oc-box start --project ~/devel/demo --features-sidebar
+```
+
+### --no-features-sidebar
+
+V2-only, for an **owning** `start` (the default command) or `reset` launch.
+Hides the right-sidebar `oc-box` features section on native V2 TUI clients and
+saves `features_sidebar: false` in host-only `ui-preferences.json` for future
+native V2 TUI clients. Mutually exclusive with `--features-sidebar`. To save
+the preference without launching a workspace, use
+`oc-box preferences --features-sidebar off`.
+
+```sh
+oc-box preferences --project ~/devel/demo --features-sidebar off
+oc-box start --project ~/devel/demo --no-features-sidebar
+oc-box reset --project ~/devel/demo --no-features-sidebar
 ```
 
 ### --env-secret NAME

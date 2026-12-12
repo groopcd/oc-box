@@ -438,6 +438,19 @@ fi
             self.complete("preferences", "--live-history-sync-sidebar", "off", "--j"),
             ["--json"],
         )
+        self.assertEqual(
+            self.complete("preferences", "--features-sidebar", ""),
+            ["on", "off"],
+        )
+        self.assertEqual(
+            self.complete("preferences", "--features-sidebar=of", breaks=" "),
+            ["--features-sidebar=off"],
+        )
+        self.assertEqual(
+            self.complete("preferences", "--features-sidebar", "off", "--j"),
+            ["--json"],
+        )
+        self.assertEqual(self.complete("preferences", "--no-features-s"), [])
         self.assertEqual(self.complete("preferences", "--no-live-h"), [])
 
     def test_live_history_sync_is_offered_only_for_owning_launches_and_preferences(
@@ -451,6 +464,20 @@ fi
             self.complete("--no-live-h"),
             ["--no-live-history-sync", "--no-live-history-sync-sidebar"],
         )
+        self.assertEqual(self.complete("--features-s"), ["--features-sidebar"])
+        self.assertEqual(self.complete("--no-features-s"), ["--no-features-sidebar"])
+        for command in ("start", "reset"):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    self.complete(command, "--features-s"),
+                    ["--features-sidebar"],
+                )
+                self.assertEqual(
+                    self.complete(command, "--no-features-s"),
+                    ["--no-features-sidebar"],
+                )
+        self.assertEqual(self.complete("web", "--features-s"), [])
+        self.assertEqual(self.complete("web", "--no-features-s"), [])
         for command in ("start", "reset", "web"):
             with self.subTest(command=command):
                 self.assertEqual(

@@ -607,6 +607,7 @@ def configure_host_drop(path, data, args, version, *, saved=None, persist=True):
             )
     except workspace_preferences.PreferenceError as error:
         raise BoxError(str(error)) from None
+    args._host_drop_wanted = wanted
     args._host_drop_enabled = enabled
     args._host_drop_resolved = True
 
@@ -767,6 +768,178 @@ def configure_live_history_sync(path, data, args, version, *, saved=None, persis
     args._live_history_sync_resolved = True
 
 
+def effective_features_sidebar(args, *, saved=None):
+    """Return whether a native V2 TUI client should show the oc-box features sidebar."""
+    resolved = getattr(args, "_features_sidebar_enabled", None)
+    if resolved is not None:
+        return resolved is True
+    requested = getattr(args, "features_sidebar", None)
+    if requested is not None:
+        return requested is True
+    if isinstance(saved, dict) and "features_sidebar" in saved:
+        return saved["features_sidebar"] is True
+    return True
+
+
+def _persist_features_sidebar(path, data, features_sidebar):
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    try:
+        workspace_preferences.set_preferences(
+            path,
+            data["id"],
+            features_sidebar=features_sidebar,
+        )
+    except workspace_preferences.PreferenceError as error:
+        raise BoxError(str(error)) from None
+    startup_output.line(
+        "oc-box: Saved workspace features sidebar: "
+        + ("enabled." if features_sidebar else "disabled."),
+        flush=True,
+    )
+
+
+def configure_features_sidebar(path, data, args, version, *, saved=None, persist=True):
+    """Resolve host-only features sidebar policy for a native V2 TUI launch."""
+    if getattr(args, "_features_sidebar_resolved", False):
+        return
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    requested = getattr(args, "features_sidebar", None)
+    if requested is not None and type(requested) is not bool:
+        raise BoxError("Invalid features sidebar preference.")
+    if requested is not None:
+        if version is None:
+            version = (
+                getattr(args, "_opencode_release", None) or detect_opencode_release()
+            )
+            args._opencode_release = version
+        if opencode_compat.major(version) != 2:
+            raise BoxError(
+                "--features-sidebar/--no-features-sidebar require native OpenCode 2.x."
+            )
+    elif version is not None and opencode_compat.major(version) != 2:
+        args._features_sidebar_enabled = False
+        args._features_sidebar_resolved = True
+        return
+    try:
+        if saved is None:
+            saved = workspace_ui_preferences(path, data)
+        wanted = (
+            saved.get(
+                "features_sidebar",
+                workspace_preferences.DEFAULT_FEATURES_SIDEBAR,
+            )
+            if requested is None
+            else requested
+        )
+        if persist and requested is not None:
+            _persist_features_sidebar(path, data, requested)
+    except workspace_preferences.PreferenceError as error:
+        raise BoxError(str(error)) from None
+    args._features_sidebar_enabled = wanted
+    args._features_sidebar_resolved = True
+
+
+def _client_features_sidebar_payload(
+    args,
+    data,
+    connection,
+    *,
+    saved=None,
+    ui_owner=False,
+    live_sync_active=None,
+):
+    """Build the closed nonsecret per-client features sidebar snapshot, or None if off."""
+    if not effective_features_sidebar(args, saved=saved):
+        return None
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    saved_map = saved if isinstance(saved, dict) else {}
+    if effective_host_drop(args):
+        drop_state = "active"
+    elif getattr(args, "_host_drop_wanted", False):
+        drop_state = "skipped"
+    else:
+        drop_state = "off"
+
+    if effective_host_clipboard(args):
+        clipboard_state = (
+            "active" if effective_host_clipboard_symlinks(args) else "active_strict"
+        )
+    elif getattr(args, "_host_clipboard_wanted", False):
+        clipboard_state = "skipped"
+    else:
+        clipboard_state = "off"
+
+    conn_image_preview = (
+        connection.get("image_preview", False)
+        if isinstance(connection, dict)
+        else False
+    )
+    if conn_image_preview is True:
+        image_preview_state = "active"
+    elif not ui_owner and saved_map.get("image_preview") is True:
+        image_preview_state = "next_owner"
+    else:
+        image_preview_state = "off"
+
+    if ui_owner:
+        if live_sync_active:
+            live_sync_state = "active"
+        elif effective_live_history_sync(args):
+            live_sync_state = "skipped"
+        else:
+            live_sync_state = "off"
+    elif isinstance(connection, dict) and "live_history_sync" in connection:
+        if connection["live_history_sync"] is True:
+            live_sync_state = "active"
+        elif saved_map.get(
+            "live_history_sync", workspace_preferences.DEFAULT_LIVE_HISTORY_SYNC
+        ):
+            live_sync_state = "skipped"
+        else:
+            live_sync_state = "off"
+    else:
+        live_sync_state = "off"
+
+    saved_addons = (
+        saved_map.get("addons") if isinstance(saved_map.get("addons"), dict) else {}
+    )
+    if ui_owner:
+        activity_state = (
+            "armed" if getattr(args, "_activity_timeline", False) else "off"
+        )
+        inline_state = "armed" if getattr(args, "_inline_timestamps", False) else "off"
+    else:
+        activity_state = (
+            "owner_only" if saved_addons.get("activity-timeline", False) else "off"
+        )
+        inline_state = (
+            "owner_only" if saved_addons.get("inline-timestamps", False) else "off"
+        )
+
+    return {
+        "v": 1,
+        "role": "owner" if ui_owner else "client",
+        "features": {
+            "host_drop": drop_state,
+            "host_clipboard": clipboard_state,
+            "host_file_open": "off",
+            "image_preview": image_preview_state,
+            "live_history_sync": live_sync_state,
+            "activity_timeline": activity_state,
+            "inline_timestamps": inline_state,
+        },
+    }
+
+
 def validate_host_file_open(args, version=None, data=None):
     if getattr(args, "host_file_open", None) is not True:
         return
@@ -858,6 +1031,7 @@ def configure_host_clipboard_preferences(path, data, args, version, *, persist=T
             if symlinks is None
             else symlinks
         )
+        args._host_clipboard_wanted = wanted
         args._host_clipboard_enabled = wanted
         try:
             if wanted and version is None:
@@ -912,6 +1086,7 @@ def run_native_tui(
         if required:
             raise
         report_host_import_refusal("Host file importing", error)
+        workspace_service.downgrade_features_sidebar_host_drop(command)
         return run_tui(command)
     if connection is None:
         raise BoxError("Host file drops require an existing private V2 connection.")
@@ -974,6 +1149,7 @@ def run_native_tui(
                 "The workspace preference is unchanged.",
                 flush=True,
             )
+            workspace_service.downgrade_features_sidebar_host_drop(command)
             return run_tui(command)
         if not client_started:
             raise BoxError(
@@ -3668,12 +3844,14 @@ def run_v2_history(data, action, **settings):
         else:
             import live_history_sync
         try:
-            result = worker.run(
-                action,
-                session=settings.get("session"),
-                wire=checked_wire or (quiet and action == "export"),
-                timeout=180,
-            )
+            run_kwargs = {
+                "session": settings.get("session"),
+                "wire": checked_wire or (quiet and action == "export"),
+                "timeout": 180,
+            }
+            if action == "export" and settings.get("if_not_match") is not None:
+                run_kwargs["if_not_match"] = settings["if_not_match"]
+            result = worker.run(action, **run_kwargs)
         except live_history_sync.LiveWorkerError as exc:
             text = (
                 opencode_v2_io.HISTORY_TRANSPORT
@@ -3828,6 +4006,12 @@ def refresh_sessions(path, data, *, inventory=None):
         state["sessions"] = list(
             dict.fromkeys([ident for ident in previous if ident in present] + current)
         )
+        if isinstance(state.get("export_digests"), dict):
+            state["export_digests"] = {
+                ident: entry
+                for ident, entry in state["export_digests"].items()
+                if ident in present
+            }
         state["last"] = roots[0]["id"] if roots else None
     else:
         state["sessions"] = list(
@@ -3968,9 +4152,101 @@ def validate_session_export(exported, ident):
             parts.add(pid)
 
 
-def export_container_session(data, ident):
+def _valid_sha256(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _export_digest_context(data, ident, host_id, checkpoint):
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "v": 1,
+                "workspace_id": data.get("id"),
+                "project": data.get("project"),
+                "container_project": container_project(data),
+                "session_id": ident,
+                "host_id": host_id,
+                "synced": checkpoint,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _export_digest_entry(data, ident, host_id, checkpoint, export_sha256, target):
+    if (
+        not valid_session_id(ident)
+        or not valid_session_id(host_id)
+        or not _valid_sha256(checkpoint)
+        or not _valid_sha256(export_sha256)
+    ):
+        return None
+    try:
+        info = Path(target).lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+        return None
+    return {
+        "sha256": export_sha256,
+        "ctx": _export_digest_context(data, ident, host_id, checkpoint),
+        "size": info.st_size,
+    }
+
+
+def _eligible_export_digest(data, state, ident, archives):
+    if (
+        history_reader.current() is not None
+        or _GUARDED_PURGE_HISTORY.get() is not None
+        or history_recovery.FENCE.get() is not None
+        or runtime_safeguard.current() is not None
+        or _LIVE_EXPORT_WORKER.get() is None
+        or opencode_compat.major(data.get("opencode_version", "1.0.0")) != 2
+    ):
+        return None
+    checkpoint = state.get("synced", {}).get(ident)
+    host_id = state.get("host_sessions", {}).get(ident)
+    digests = state.get("export_digests")
+    entry = digests.get(ident) if isinstance(digests, dict) else None
+    if (
+        not _valid_sha256(checkpoint)
+        or not valid_session_id(host_id)
+        or not isinstance(entry, dict)
+        or not _valid_sha256(entry.get("sha256"))
+        or type(entry.get("size")) is not int
+        or entry["size"] <= 0
+        or entry.get("ctx") != _export_digest_context(data, ident, host_id, checkpoint)
+    ):
+        return None
+    target = archives / (host_id + ".json")
+    if not _archive_matches_checkpoint(target, checkpoint, entry["size"]):
+        return None
+    return entry["sha256"]
+
+
+def export_container_session(data, ident, *, if_not_match=None, digest_out=None):
     if opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2:
-        result = run_v2_history(data, "export", session=ident)
+        kwargs = {"session": ident}
+        if if_not_match is not None:
+            kwargs["if_not_match"] = if_not_match
+        result = run_v2_history(data, "export", **kwargs)
+        if getattr(result, "export_unchanged", False) is True:
+            sha256 = getattr(result, "export_sha256", None)
+            if (
+                if_not_match is None
+                or sha256 != if_not_match
+                or not isinstance(digest_out, dict)
+            ):
+                raise BoxError(
+                    "Unexpected unchanged OpenCode 2.x session export reply."
+                )
+            digest_out["unchanged"] = True
+            digest_out["sha256"] = sha256
+            digest_out["interrupted"] = bool(
+                getattr(result, "export_interrupted", False)
+            )
+            return None
         exported = json.loads(result.stdout)
         if getattr(result, "quiet_export_envelope", False) is True:
             if not isinstance(exported, dict) or set(exported) != {"data"}:
@@ -3984,6 +4260,10 @@ def export_container_session(data, ident):
         guarded_purge = _GUARDED_PURGE_HISTORY.get()
         if guarded_purge is not None:
             guarded_purge.verify_source_projection(ident, exported)
+        if isinstance(digest_out, dict):
+            sha256 = getattr(result, "export_sha256", None)
+            if _valid_sha256(sha256):
+                digest_out["sha256"] = sha256
         return exported
     # Podman gives the child a pipe even when host output is a regular file.
     # Spool in-container too to avoid mainline's large-stdout truncation.
@@ -4011,6 +4291,9 @@ with tempfile.TemporaryFile() as output:
         timeout=60,
     )
     return json.loads(result.stdout)
+
+
+_DEFAULT_EXPORT_CONTAINER_SESSION = export_container_session
 
 
 def verify_session_import(data, exported, imported):
@@ -4892,14 +5175,36 @@ def _sync_sessions(path, data, started, source_mode, counts):
         and not report.recovery_attempted
         else None
     )
+    digests_seeded = False
+    use_digest_fastpath = (
+        opencode_compat.major(data.get("opencode_version", "1.0.0")) == 2
+        and _LIVE_EXPORT_WORKER.get() is not None
+        and export_container_session is _DEFAULT_EXPORT_CONTAINER_SESSION
+        and not audited
+        and history_reader.current() is None
+        and guarded_purge is None
+        and history_recovery.FENCE.get() is None
+        and runtime_safeguard.current() is None
+    )
     for ident in state.get("sessions", []):
         if not valid_session_id(ident):
             raise BoxError("Invalid stored session ID")
         phase = time.monotonic() if detailed else None
         if report is not None:
             report.phase = "source export"
+        digest_out = {} if use_digest_fastpath else None
+        if_not_match = (
+            _eligible_export_digest(data, state, ident, archives)
+            if use_digest_fastpath
+            else None
+        )
         try:
-            exported = export_container_session(data, ident)
+            if use_digest_fastpath:
+                exported = export_container_session(
+                    data, ident, if_not_match=if_not_match, digest_out=digest_out
+                )
+            else:
+                exported = export_container_session(data, ident)
         except HistoryPending as exc:
             # Keep this session's last good archives and continue with the rest.
             pending.append(str(exc))
@@ -4931,6 +5236,10 @@ def _sync_sessions(path, data, started, source_mode, counts):
             if detailed:
                 source_seconds += time.monotonic() - phase
         counts["exported"] += 1
+        if digest_out is not None and digest_out.get("unchanged") is True:
+            counts["interrupted"] += bool(digest_out.get("interrupted"))
+            counts["unchanged"] += 1
+            continue
         if guarded_purge is not None and opencode_v2_io.INTERRUPTED in exported:
             raise BoxError(
                 "Guarded purge cannot discard history omitted by native export."
@@ -4975,6 +5284,28 @@ def _sync_sessions(path, data, started, source_mode, counts):
                 verify_host_archive(path, data, archived)
             if guarded_purge is not None:
                 guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
+            if (
+                digest_out is not None
+                and _valid_sha256(digest_out.get("sha256"))
+                and state.get("host_sessions", {}).get(ident) == archived["info"]["id"]
+            ):
+                entry = _export_digest_entry(
+                    data,
+                    ident,
+                    archived["info"]["id"],
+                    digest,
+                    digest_out["sha256"],
+                    target,
+                )
+                existing_digests = state.get("export_digests")
+                if entry is not None and (
+                    not isinstance(existing_digests, dict)
+                    or existing_digests.get(ident) != entry
+                ):
+                    if not isinstance(existing_digests, dict):
+                        state["export_digests"] = {}
+                    state["export_digests"][ident] = entry
+                    digests_seeded = True
             counts["unchanged"] += 1
             continue
         if report is not None:
@@ -5067,13 +5398,37 @@ def _sync_sessions(path, data, started, source_mode, counts):
             report.phase = "verified checkpoint write"
         state["synced"][ident] = digest
         state.setdefault("host_sessions", {})[ident] = archived["info"]["id"]
+        entry = None
+        if (
+            digest_out is not None
+            and _valid_sha256(digest_out.get("sha256"))
+            and not audited
+            and guarded_purge is None
+        ):
+            entry = _export_digest_entry(
+                data,
+                ident,
+                archived["info"]["id"],
+                digest,
+                digest_out["sha256"],
+                target,
+            )
+        if entry is not None:
+            if not isinstance(state.get("export_digests"), dict):
+                state["export_digests"] = {}
+            state["export_digests"][ident] = entry
+        elif isinstance(state.get("export_digests"), dict):
+            state["export_digests"].pop(ident, None)
         with history_recovery.admit() if audited else contextlib.nullcontext():
             atomic_json(session_file(path), state)
+        digests_seeded = False
         if guarded_purge is not None:
             guarded_purge.verified_archive(ident, archived["info"]["id"], digest)
         counts["updated"] += 1
         if detailed:
             destination_seconds += time.monotonic() - phase
+    if digests_seeded and not audited and guarded_purge is None:
+        atomic_json(session_file(path), state)
     if detailed:
         startup_output.line(
             f"oc-box: History sync summary: source={source_mode}, "
@@ -6258,6 +6613,8 @@ def launch_client(path, data, args, version, exported, owner=None):
                 state_root=state_root(),
             )
             live_sync.start()
+    if owner is not None and callable(getattr(owner, "set_live_history_sync", None)):
+        owner.set_live_history_sync(live_sync is not None)
     live_sync_stop = None
     try:
         if args.command == "web":
@@ -6300,6 +6657,17 @@ def launch_client(path, data, args, version, exported, owner=None):
             live_history_sidebar = (
                 live_sync is not None and effective_live_history_sync_sidebar(args)
             )
+            features_sidebar_payload = (
+                _client_features_sidebar_payload(
+                    args,
+                    data,
+                    owner.connection,
+                    ui_owner=True,
+                    live_sync_active=live_sync is not None,
+                )
+                if owner is not None
+                else None
+            )
             code = run_native_tui(
                 data,
                 workspace_service.client_command(
@@ -6315,6 +6683,11 @@ def launch_client(path, data, args, version, exported, owner=None):
                     **(
                         {"live_history_sync_sidebar": True}
                         if live_history_sidebar
+                        else {}
+                    ),
+                    **(
+                        {"features_sidebar": features_sidebar_payload}
+                        if features_sidebar_payload is not None
                         else {}
                     ),
                 )
@@ -6973,6 +7346,22 @@ def parser():
         action="store_const",
         const=False,
         help="V2 owning start/reset/web only: save and hide live history sync status in the right sidebar (requires live history sync)",
+    )
+    features_sidebar_choice = result.add_mutually_exclusive_group()
+    features_sidebar_choice.add_argument(
+        "--features-sidebar",
+        dest="features_sidebar",
+        action="store_const",
+        const=True,
+        default=None,
+        help="V2 owning start/reset only: save and show active oc-box features in the right sidebar (default: on)",
+    )
+    features_sidebar_choice.add_argument(
+        "--no-features-sidebar",
+        dest="features_sidebar",
+        action="store_const",
+        const=False,
+        help="V2 owning start/reset only: save and hide active oc-box features in the right sidebar",
     )
     result.add_argument(
         "--runtime-guard",
@@ -7956,6 +8345,16 @@ def _main_command(args, argv):
         raise BoxError(
             "Live history sync sidebar options require --live-history-sync or a saved enabled preference."
         )
+    if getattr(args, "features_sidebar", None) is not None and (
+        args.command not in ("start", "reset")
+        or args.status
+        or args.about
+        or args.version
+        or args.json
+    ):
+        raise BoxError(
+            "--features-sidebar/--no-features-sidebar apply only to native OpenCode 2.x start/reset launches."
+        )
     if args.command == "completion":
         raise BoxError("Use 'oc-box completion bash' with no workspace options.")
     if args.command == "addon":
@@ -8409,6 +8808,13 @@ def _main_command(args, argv):
             raise BoxError(
                 "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
             )
+        if (
+            getattr(args, "features_sidebar", None) is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--features-sidebar/--no-features-sidebar require native OpenCode 2.x."
+            )
         if args.image_preview:
             image_preview_snapshot = validate_image_preview(version)
         validate_host_file_open(args, version)
@@ -8536,6 +8942,7 @@ def _main_command(args, argv):
                     args.image_preview is not None,
                     args.live_history_sync is not None,
                     args.live_history_sync_sidebar is not None,
+                    getattr(args, "features_sidebar", None) is not None,
                     getattr(args, "runtime_guard", False),
                     getattr(args, "runtime_slots", False),
                     getattr(args, "convert_legacy_container", False),
@@ -8581,6 +8988,13 @@ def _main_command(args, argv):
                         "The saved preference applies on the next owning launch.",
                         flush=True,
                     )
+                features_sidebar_payload = _client_features_sidebar_payload(
+                    args,
+                    data,
+                    connection,
+                    saved=saved,
+                    ui_owner=False,
+                )
                 command = workspace_service.client_command(
                     sys.modules[__name__],
                     data,
@@ -8598,6 +9012,11 @@ def _main_command(args, argv):
                     ],
                     interactive=True,
                     file_preview=effective_host_file_open(args, data),
+                    **(
+                        {"features_sidebar": features_sidebar_payload}
+                        if features_sidebar_payload is not None
+                        else {}
+                    ),
                 )
                 return run_native_tui(
                     data,
@@ -8843,6 +9262,7 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         or effective_host_clipboard(args)
         or getattr(args, "live_history_sync", None) is not None
         or getattr(args, "live_history_sync_sidebar", None) is not None
+        or getattr(args, "features_sidebar", None) is not None
     ):
         version = getattr(args, "_opencode_release", None) or detect_opencode_release()
         if args.image_preview and image_preview_snapshot is None:
@@ -8860,6 +9280,13 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         ):
             raise BoxError(
                 "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
+            )
+        if (
+            getattr(args, "features_sidebar", None) is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--features-sidebar/--no-features-sidebar require native OpenCode 2.x."
             )
         validate_host_file_open(args, version, data)
         args._opencode_release = version
@@ -8903,6 +9330,14 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             path, data, args, getattr(args, "_opencode_release", None), **defer
         )
         configure_live_history_sync(
+            path,
+            data,
+            args,
+            getattr(args, "_opencode_release", None),
+            saved=saved,
+            **defer,
+        )
+        configure_features_sidebar(
             path,
             data,
             args,
@@ -8996,6 +9431,8 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
                     live_history_sync=args.live_history_sync,
                     live_history_sync_sidebar=args.live_history_sync_sidebar,
                 )
+            if getattr(args, "features_sidebar", None) is not None:
+                _persist_features_sidebar(path, data, args.features_sidebar)
             remove_resources(data, keep_home=True)
             data = desired
             atomic_json(path, data)
@@ -9011,6 +9448,8 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
                     live_history_sync=args.live_history_sync,
                     live_history_sync_sidebar=args.live_history_sync_sidebar,
                 )
+            if getattr(args, "features_sidebar", None) is not None:
+                _persist_features_sidebar(path, data, args.features_sidebar)
         else:
             raise BoxError(
                 "Reset action changed before launch; retry 'oc-box reset --plan'."
