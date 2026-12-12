@@ -423,40 +423,58 @@ def _panels_hit(binding, target, deadline, *, enabled, previous):
         main, status = path[1:]
         gate = tree.locate(main, _PANELS_BUTTON)
         nav = tree.locate(main, manager_panel_navigation.NAV)
+
+        def settled():
+            now_gate = tree.locate(main, _PANELS_BUTTON)
+            now_nav = tree.locate(main, manager_panel_navigation.NAV)
+            return (
+                path == previous[:-1]
+                and (now_gate is None or not stock_window._shown(read, now_gate))
+                and now_nav is not None
+                and stock_window._shown(read, now_nav)
+                and read.name(now_nav) == "Approved workspace panels"
+                and tree.body((status,), _APPROVED_PANELS)[1] is not None
+            )
+
         if not enabled and (gate is None or not stock_window._shown(read, gate)):
             # The trusted gesture may immediately hide its own button. The
             # settled state must still be in the same original outer main.
-            delivery._require(
-                path == previous[:-1]
-                and nav is not None
-                and stock_window._shown(read, nav)
-                and read.name(nav) == "Approved workspace panels"
-                and tree.body((status,), _APPROVED_PANELS)[1] is not None,
-                category,
-            )
+            delivery._require(settled(), category)
             path = previous
         else:
-            delivery._require(
-                gate is not None
-                and (nav is None or not stock_window._shown(read, nav))
-                and stock_window._shown(read, gate)
-                and read.name(gate) == _ViewButton.PANELS.value[1]
-                and tree.body((status,), _REVIEWED_DOCUMENT)[1] is not None
-                and read.at_point(document, (target.root_x, target.root_y)) == gate,
-                category,
-            )
-            state = read.state(gate)
-            delivery._require(
-                not stock_window._has(state, stock_window._EDITABLE)
-                and (
-                    not enabled
-                    or stock_window._has(
-                        state, stock_window._ENABLED, stock_window._SENSITIVE
-                    )
-                ),
-                category,
-            )
-            path = (*path, gate)
+            still_before = False
+            try:
+                still_before = (
+                    gate is not None
+                    and (nav is None or not stock_window._shown(read, nav))
+                    and stock_window._shown(read, gate)
+                    and read.name(gate) == _ViewButton.PANELS.value[1]
+                    and tree.body((status,), _REVIEWED_DOCUMENT)[1] is not None
+                    and read.at_point(document, (target.root_x, target.root_y)) == gate
+                )
+            except stock_window.WindowUnverified:
+                if enabled:
+                    raise
+            if not still_before and not enabled:
+                # Chromium can hide Show approved panels mid-bracket between
+                # the initial shown read and GetAccessibleAtPoint; verify the
+                # settled post-click panel state in the same outer main.
+                delivery._require(settled(), category)
+                path = previous
+            else:
+                delivery._require(still_before, category)
+                state = read.state(gate)
+                delivery._require(
+                    not stock_window._has(state, stock_window._EDITABLE)
+                    and (
+                        not enabled
+                        or stock_window._has(
+                            state, stock_window._ENABLED, stock_window._SENSITIVE
+                        )
+                    ),
+                    category,
+                )
+                path = (*path, gate)
     binding.recheck(deadline=deadline)
     return path
 
