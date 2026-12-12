@@ -166,21 +166,15 @@ def _artifact(stack, review, deadline):
     return pin
 
 
-def _monitor_args(raw, container, runtime, runroot):
+def _monitor_args(raw, container, runtime, roots):
     """Check stock conmon exec identity without exposing its raw arguments."""
     require(raw.endswith(b"\0"), _REFUSED)
     args = raw[:-1].split(b"\0")
     require(len(args) >= 16, _REFUSED)
     session = args[6]
     require(re.fullmatch(rb"[a-f0-9]{64}", session), _REFUSED)
-    bundle = (
-        runroot
-        / "overlay-containers"
-        / container
-        / "userdata"
-        / session.decode("ascii")
-    )
-    require(
+    candidates = roots if isinstance(roots, tuple) else (roots,)
+    matched = any(
         args[1:13]
         == [
             b"--api-version",
@@ -192,10 +186,27 @@ def _monitor_args(raw, container, runtime, runroot):
             b"-r",
             os.fsencode(runtime),
             b"-b",
-            os.fsencode(bundle),
+            os.fsencode(
+                root
+                / "overlay-containers"
+                / container
+                / "userdata"
+                / session.decode("ascii")
+            ),
             b"-p",
-            os.fsencode(bundle / "exec_pid"),
+            os.fsencode(
+                root
+                / "overlay-containers"
+                / container
+                / "userdata"
+                / session.decode("ascii")
+                / "exec_pid"
+            ),
         ]
+        for root in candidates
+    )
+    require(
+        matched
         and all(args.count(flag) == 1 for flag in (b"-i", b"-e", b"--exec-attach"))
         and b"-t" not in args
         and b"--terminal" not in args,
@@ -238,7 +249,7 @@ def _monitor(guest, conmon, crun, generation, deadline, *, startup=False):
                 _read(directory, "cmdline", 16384),
                 generation.container_id,
                 crun.path,
-                generation.store[1][0],
+                (generation.store[0][0], generation.store[1][0]),
             )
             require(_parent(guest) == pid and not watch.poll(0), _REFUSED)
             guest.live()
