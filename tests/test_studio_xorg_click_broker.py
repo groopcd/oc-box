@@ -2,12 +2,13 @@
 
 from contextlib import contextmanager, ExitStack
 from dataclasses import replace
+import errno
 import os
 import socket
 from struct import pack
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import current_thread, Thread
+from threading import current_thread, Event, Thread
 from time import monotonic_ns
 from types import SimpleNamespace
 import unittest
@@ -343,6 +344,8 @@ class BrokerTests(unittest.TestCase):
             ):
                 claimed = _claimed(pid=seat.browser_pid, server=seat.xorg_pid)
 
+                duplicate_sent = Event()
+
                 def request():
                     challenge, _ = wire.expect(
                         actor._control,
@@ -389,16 +392,28 @@ class BrokerTests(unittest.TestCase):
                         wire.send(actor._control, frame, fds)
                     if refusal == "duplicate":
                         wire.send(actor._control, frame, fds)
+                        duplicate_sent.set()
                     try:
                         stopped = wire.expect(
                             actor._control, _PID_CRED, _deadline(), liveness=None
                         )
                     except ConnectionResetError:
                         return  # A retained surplus packet resets this endpoint on close.
+                    except DeliveryUnverified:
+                        if (
+                            actor._control.getsockopt(
+                                socket.SOL_SOCKET, socket.SO_ERROR
+                            )
+                            == errno.ECONNRESET
+                        ):
+                            return  # POLLERR reports the same ECONNRESET on peer close.
+                        raise
                     self.assertEqual(stopped, (b"", ()))
 
                 @contextmanager
                 def remeasure(*_):
+                    if refusal == "duplicate":
+                        self.assertTrue(duplicate_sent.wait(2))
                     yield claimed.scope
 
                 with (

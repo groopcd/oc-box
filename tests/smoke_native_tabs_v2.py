@@ -73,7 +73,8 @@ class Client:
         self.close_glyph = False
         self.tail = b""
         self.terminal_state = "text"
-        self.palette_label = None
+        self.palette_labels = ()
+        self.palette_max = 0
         self.palette_tail = b" "
         self.palette_match = False
 
@@ -110,12 +111,12 @@ class Client:
                 self.terminal_state = "escape"
                 continue
 
-            if self.palette_label is not None and not self.palette_match:
+            if self.palette_labels and not self.palette_match:
                 cell = bytes((value,)) if 0x20 <= value < 0x7F else b" "
-                self.palette_tail = (self.palette_tail + cell)[
-                    -len(self.palette_label) :
-                ]
-                self.palette_match = self.palette_tail == self.palette_label
+                self.palette_tail = (self.palette_tail + cell)[-self.palette_max :]
+                self.palette_match = any(
+                    self.palette_tail.endswith(label) for label in self.palette_labels
+                )
 
     def drain(self, duration):
         deadline = time.monotonic() + duration
@@ -164,22 +165,30 @@ class Client:
         self.send(title.encode(), 0.5)
         self.send(b"\r", 0.3)
 
-    def wait_for_palette_label(self, keys, label):
-        self.palette_label = b" " + label + b" "
+    def wait_for_palette_label(self, keys, *labels):
+        self.palette_labels = tuple(b" " + label + b" " for label in labels)
+        self.palette_max = max(len(item) for item in self.palette_labels)
         self.palette_match = False
         self.palette_tail = b" "
         try:
             self.send(keys)
-            self.wait(lambda: self.palette_match, label.decode("ascii"), timeout=8)
+            self.wait(
+                lambda: self.palette_match,
+                "/".join(label.decode("ascii") for label in labels),
+                timeout=8,
+            )
         finally:
-            self.palette_label = None
+            self.palette_labels = ()
+            self.palette_max = 0
             self.palette_tail = b" "
 
     def close(self):
         try:
             if self.process.poll() is None:
                 try:
-                    self.wait_for_palette_label(b"\x10", b"Commands")
+                    self.wait_for_palette_label(
+                        b"\x10", b"Search commands", b"Commands"
+                    )
                     # The search field must not itself echo the exact result label.
                     self.wait_for_palette_label(b"Exit the ap", b"Exit the app")
                     self.send(b"\r")
