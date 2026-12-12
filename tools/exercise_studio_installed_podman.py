@@ -2446,6 +2446,12 @@ class _InstalledArchiveSequence:
         if self._restore_source is not None:
             self._restore_source.close()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
     def _verify_history(self):
         seed = self._send._loader.load(_ARCHIVE_SESSION_SEED)
         require(seed.history(self._original, self._send._deadline) == self._history)
