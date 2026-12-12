@@ -29,6 +29,23 @@ class ContainedCutoffTests(TestCase):
             unshare, ip = shutil.which("unshare"), shutil.which("ip")
             if not unshare or not ip:
                 self.skipTest("isolated packet capture tools unavailable")
+            probe = subprocess.run(
+                [
+                    unshare,
+                    "--user",
+                    "--map-root-user",
+                    "--net",
+                    "/bin/sh",
+                    "-c",
+                    '"$1" link set lo up',
+                    "capture",
+                    ip,
+                ],
+                capture_output=True,
+                timeout=5,
+            )
+            if probe.returncode != 0:
+                self.skipTest("disposable network namespace unavailable")
             command[:0] = [
                 unshare,
                 "--user",

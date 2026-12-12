@@ -94,11 +94,14 @@ class TerminalSiblingTests(unittest.TestCase):
         original.pid = 2
         retirement._pid, retirement._code = original.pid, 0
         with (
-            subprocess.Popen(("/bin/true",)) as daemon,
+            subprocess.Popen(("/bin/sh",), stdin=subprocess.PIPE) as daemon,
             ExitStack() as resources,
         ):
-            pinned = module._Process(resources, daemon.pid)
-            pinned._stamp = (original.pid, *pinned._stamp[1:])
+            try:
+                pinned = module._Process(resources, daemon.pid)
+                pinned._stamp = (original.pid, *pinned._stamp[1:])
+            finally:
+                daemon.stdin.close()
             daemon.wait(timeout=5)
             retirement._input_closed = True
             with (

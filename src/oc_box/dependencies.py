@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -306,17 +307,34 @@ def probe(key):
         return False, "Command unavailable: " + key
     if key == "du":
         try:
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
             result = subprocess.run(
                 [found, "--version"],
                 capture_output=True,
                 timeout=5,
-                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"},
+                env=env,
             )
             if result.returncode or b"GNU coreutils" not in result.stdout:
-                return (
-                    False,
-                    "GNU du required; BusyBox du lacks the byte-counting options used here",
+                probe_res = subprocess.run(
+                    [
+                        found,
+                        "--summarize",
+                        "--one-file-system",
+                        "--block-size=1",
+                        "--",
+                        "/dev/null",
+                    ],
+                    capture_output=True,
+                    timeout=5,
+                    env=env,
                 )
+                if probe_res.returncode or not re.fullmatch(
+                    rb"[0-9]{1,16}\t/dev/null\n", probe_res.stdout
+                ):
+                    return (
+                        False,
+                        "GNU du required; BusyBox du lacks the byte-counting options used here",
+                    )
         except (OSError, subprocess.SubprocessError):
             return False, "Cannot verify GNU du"
     return True, "Command available: " + key

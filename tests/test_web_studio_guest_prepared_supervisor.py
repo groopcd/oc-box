@@ -500,7 +500,14 @@ class PreparedSupervisorIdentityTests(unittest.TestCase):
                 initial = observe(markers=True)
                 self.assertEqual(initial[0], canonical)
                 self.assertIsNotNone(initial[1])
-                self.assertEqual(observe(markers=True), initial)
+                host_ancestors = len(scratch.parents)
+                repeat = observe(markers=True)
+                self.assertEqual(repeat[0], canonical)
+                self.assertIsNotNone(repeat[1])
+                # Ignore unrelated parallel-worker mtime updates on shared /tmp ancestors.
+                self.assertEqual(
+                    repeat[1][host_ancestors:], initial[1][host_ancestors:]
+                )
                 for marker, create, remove in (
                     (project / ".git", Path.mkdir, Path.rmdir),
                     (

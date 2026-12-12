@@ -10,6 +10,7 @@ from pathlib import Path
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -233,15 +234,21 @@ def _kernel_fixture():
 
 class TerminalAuthorityTests(unittest.TestCase):
     def test_engine_uid_view_rechecks_same_host_pinned_init_bytes(self):
-        binary = Path("/bin/cat").resolve()
+        binary = Path("/bin/sh").resolve()
         info = binary.stat()
-        if info.st_uid != 0:
-            self.skipTest("requires a synthetic root-owned ELF")
+        if (
+            info.st_uid != 0
+            or not (4 <= info.st_size <= authority.passive._INIT_LIMIT)
+            or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
+        ):
+            self.skipTest("requires a synthetic small root-owned ELF")
         approved = authority.passive.CatatonitInit(
             authority.passive._init_stamp(info), sha256(binary.read_bytes()).hexdigest()
         )
         with (
-            subprocess.Popen((binary,), stdin=subprocess.PIPE) as process,
+            subprocess.Popen(
+                ("/bin/sh",), executable=binary, stdin=subprocess.PIPE
+            ) as process,
             ExitStack() as resources,
         ):
             pid = process.pid

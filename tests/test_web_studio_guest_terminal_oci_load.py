@@ -458,7 +458,12 @@ def _probe_filter(mode, flags):
             loader._establish_child_cut(task)
         program = _PROGRAM
         expected_count = baseline
-        speculation_before = loader.oci._self_speculation(libc, loader._status(task))
+        try:
+            speculation_before = loader.oci._self_speculation(
+                libc, loader._status(task)
+            )
+        except _ERROR:
+            return "unsupported-speculation"
         speculation_after = speculation_before
         if mode == "wrong-before":
             speculation_before = (speculation_before[0], -1)
@@ -576,11 +581,16 @@ def _probe_selection(mode):
         proc = _open_dir(files, "/proc")
         issuer = loader._self_task(files, proc)
         baseline = _current_filters(issuer)
-        speculation = loader.oci._status_speculation(loader._status(issuer))
         if mode not in ("stale", "revoked", "not-stopped"):
             caps = oci._status_fields(loader._status(issuer), oci._CAP_FIELDS)
             if int(caps[b"CapBnd"], 16) and not int(caps[b"CapEff"], 16) & (1 << 8):
                 return "unsupported"
+            try:
+                speculation = loader.oci._status_speculation(loader._status(issuer))
+            except _ERROR:
+                return "unsupported-speculation"
+        else:
+            speculation = None
         selection = loader._ParkedChildSelection(files, proc, issuer, os.getpid(), 1)
         scope = object.__new__(loader._OriginalRuntimeScope)
         scope._selection, scope._issuer = selection, issuer
@@ -864,6 +874,10 @@ class ContainedOCIProcessTests(unittest.TestCase):
         if result == "unsupported":
             self.skipTest(
                 "this test process cannot change its inherited capability state"
+            )
+        if result == "unsupported-speculation":
+            self.skipTest(
+                "this host kernel reports ambiguous or unsupported speculation status"
             )
         return result
 

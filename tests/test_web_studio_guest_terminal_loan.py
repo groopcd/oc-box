@@ -310,6 +310,8 @@ class TerminalLoanTests(unittest.TestCase):
                         with peer:
                             stream.sendall(b"X")
                             self.assertEqual(peer.recv(1), b"X")
+                self.assertTrue(select.select([child.stdout], [], [], 2)[0])
+                self.assertEqual(child.stdout.readline(), b"closed copies\n")
             finally:
                 client.close()
 

@@ -1323,14 +1323,18 @@ class PreparedProfileTests(unittest.TestCase):
                 ).encode("ascii")
                 + b"\n"
             )
-            # Use a harmless pinned ELF instead of locating or running Podman.
+            # Use a harmless private 0o700 ELF stub instead of locating or running Podman
+            # (sys.executable may live in a 0o775 hostedtoolcache directory on CI).
+            engine_stub = self.path.parent / "podman-fixture"
+            engine_stub.write_bytes(b"\x7fELF")
+            engine_stub.chmod(0o700)
             original_which = producer.shutil.which
             stack.enter_context(
                 patch.object(
                     producer.shutil,
                     "which",
                     side_effect=lambda command, **options: (
-                        sys.executable
+                        str(engine_stub)
                         if command == "podman"
                         else original_which(command, **options)
                     ),
