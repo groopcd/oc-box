@@ -1,0 +1,1929 @@
+"""Tests for Phase F.3 cryptographic DB-hash Quit sync pre-filter and fast-path optimizations."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import socketserver
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from oc_box import (
+    history_reader,
+    history_recovery,
+    host_archive_service,
+    live_history_sync as lhs,
+    oc_box as box,
+    opencode_v2_io,
+    runtime_safeguard,
+    workspace_control,
+    workspace_service,
+)
+
+
+_STOCK_OPENCODE = Path("/opt/oc-box/runtime/bin/opencode")
+
+
+def _create_v2_schema(
+    conn: sqlite3.Connection,
+    *,
+    include_optional: bool = True,
+    blob_v2_has_session_id: bool = True,
+    part_pk: bool = True,
+):
+    conn.execute(
+        """
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY,
+            directory TEXT NOT NULL,
+            title TEXT,
+            version TEXT NOT NULL,
+            metadata,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            time_archived INTEGER,
+            parent_id TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        )
+        """
+    )
+    pk_clause = ", PRIMARY KEY (message_id, ordinal)" if part_pk else ""
+    conn.execute(
+        f"""
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            data TEXT NOT NULL{pk_clause}
+        )
+        """
+    )
+    if include_optional:
+        if blob_v2_has_session_id:
+            conn.execute(
+                """
+                CREATE TABLE blob_v2 (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    hash TEXT NOT NULL
+                )
+                """
+            )
+        else:
+            conn.execute(
+                """
+                CREATE TABLE blob_v2 (
+                    id TEXT PRIMARY KEY,
+                    hash TEXT NOT NULL
+                )
+                """
+            )
+        conn.execute(
+            """
+            CREATE TABLE blob_ref (
+                session_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                seq INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE session_inbox (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                payload TEXT NOT NULL
+            )
+            """
+        )
+    conn.commit()
+
+
+def _insert_session(
+    conn: sqlite3.Connection,
+    sid: str,
+    directory: str,
+    *,
+    title: str = "Session",
+    updated: int = 1000,
+    messages: list[tuple[str, str, int, str]] | None = None,
+    parts: list[tuple[str, str, int, str, str]] | None = None,
+):
+    conn.execute(
+        "INSERT INTO session_v2 "
+        "(id, directory, title, version, metadata, time_created, time_updated, time_archived, parent_id) "
+        "VALUES (?, ?, ?, '2.5.1', NULL, 100, ?, NULL, NULL)",
+        (sid, directory, title, updated),
+    )
+    if messages is None:
+        messages = [(f"msg_{sid}_1", "user", 1, json.dumps({"text": f"hello {sid}"}))]
+    for mid, mtype, seq, data_json in messages:
+        conn.execute(
+            "INSERT INTO session_message "
+            "(id, session_id, type, seq, time_created, time_updated, data) "
+            "VALUES (?, ?, ?, ?, 100, ?, ?)",
+            (mid, sid, mtype, seq, updated, data_json),
+        )
+    if parts is None:
+        parts = [(messages[0][0], sid, 0, "text", json.dumps({"text": f"part {sid}"}))]
+    for pmid, psid, ordinal, ptype, pdata in parts:
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, data) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (pmid, psid, ordinal, ptype, pdata),
+        )
+    conn.commit()
+
+
+class _SqliteBackedServer:
+    """Loopback V2 HTTP server reading live sessions/messages/parts from a SQLite DB."""
+
+    def __init__(self, directory: str, db_path: Path):
+        self.directory = directory
+        self.db_path = Path(db_path)
+        self.password = "s" * 48
+        self.auth_header = "Basic " + base64.b64encode(
+            ("opencode:" + self.password).encode()
+        ).decode("ascii")
+        self.lock = threading.Lock()
+        self.requests: list[str] = []
+        self.active: dict = {}
+        self.jobs: list = []
+        self.extra_inventory_fields: dict[str, dict] = {}
+        self.interrupted_sids: set[str] = set()
+        self._server = self._build()
+        self.port = self._server.server_address[1]
+        self.endpoint = {
+            "url": f"http://127.0.0.1:{self.port}",
+            "password": self.password,
+        }
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _query_sessions(self):
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            rows = conn.execute(
+                "SELECT id, directory, title, time_created, time_updated, time_archived, parent_id "
+                "FROM session_v2 ORDER BY id ASC"
+            ).fetchall()
+            out = []
+            for sid, directory, title, created, updated, archived, parent_id in rows:
+                item = {
+                    "id": sid,
+                    "location": {"directory": directory},
+                    "title": title,
+                    "time": {
+                        "created": created,
+                        "updated": updated,
+                        "archived": archived,
+                        "idle": updated,
+                    },
+                }
+                if parent_id is not None:
+                    item["parentID"] = parent_id
+                extra = self.extra_inventory_fields.get(sid)
+                if extra:
+                    item.update(extra)
+                out.append(item)
+            return out
+        finally:
+            conn.close()
+
+    def _query_session_and_messages(self, sid: str):
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            row = conn.execute(
+                "SELECT id, directory, title, time_created, time_updated, time_archived, parent_id "
+                "FROM session_v2 WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            if row is None:
+                return None, None, None
+            sid, directory, title, created, updated, archived, parent_id = row
+            info = {
+                "id": sid,
+                "location": {"directory": directory},
+                "title": title,
+                "time": {
+                    "created": created,
+                    "updated": updated,
+                    "archived": archived,
+                    "idle": updated,
+                },
+            }
+            if parent_id is not None:
+                info["parentID"] = parent_id
+            mrows = conn.execute(
+                "SELECT id, type, seq, time_created, time_updated, data "
+                "FROM session_message WHERE session_id = ? ORDER BY seq ASC, id ASC",
+                (sid,),
+            ).fetchall()
+            prows = conn.execute(
+                "SELECT message_id, ordinal, type, data "
+                "FROM session_part WHERE session_id = ? ORDER BY message_id ASC, ordinal ASC",
+                (sid,),
+            ).fetchall()
+            parts_by_msg: dict[str, list[dict]] = {}
+            for pmid, ordinal, ptype, pdata in prows:
+                parts_by_msg.setdefault(pmid, []).append(
+                    {
+                        "id": f"prt_{pmid}_{ordinal}",
+                        "type": ptype,
+                        "ordinal": ordinal,
+                        "data": json.loads(pdata),
+                    }
+                )
+            api_messages = []
+            export_messages = []
+            for mid, mtype, seq, mcreated, mupdated, mdata in mrows:
+                parsed = json.loads(mdata)
+                msg_obj = {
+                    "id": mid,
+                    "type": mtype,
+                    "seq": seq,
+                    "time": {
+                        "created": mcreated,
+                        "updated": mupdated,
+                        "completed": mupdated,
+                    },
+                    "content": parsed,
+                    "parts": parts_by_msg.get(mid, []),
+                }
+                api_messages.append(msg_obj)
+                export_messages.append(msg_obj)
+            if sid in self.interrupted_sids:
+                # An interrupted unfinished assistant message BEFORE a completed message
+                # causes native export to omit it (omitted=1) while /message includes it.
+                unfinished = {
+                    "id": f"msg_{sid}_omitted",
+                    "type": "assistant",
+                    "seq": 0,
+                    "time": {"created": created, "updated": updated, "completed": None},
+                    "content": {"text": "interrupted"},
+                    "parts": [],
+                }
+                api_messages.insert(0, unfinished)
+            return info, api_messages, export_messages
+        finally:
+            conn.close()
+
+    def _build(self):
+        srv = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def _send(self, code: int, payload: dict):
+                body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != srv.auth_header:
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                with srv.lock:
+                    srv.requests.append(self.path)
+                if self.path.startswith("/api/session?"):
+                    items = srv._query_sessions()
+                    self._send(200, {"data": items, "cursor": {"next": None}})
+                    return
+                if self.path == "/api/session/active":
+                    with srv.lock:
+                        active = dict(srv.active)
+                    self._send(200, {"data": active})
+                    return
+                if self.path == "/api/experimental/job":
+                    with srv.lock:
+                        jobs = list(srv.jobs)
+                    self._send(200, {"data": jobs})
+                    return
+                if self.path.startswith("/api/session/") and "/message" in self.path:
+                    sid = self.path.split("/api/session/", 1)[1].split("/message", 1)[0]
+                    info, api_msgs, _ = srv._query_session_and_messages(sid)
+                    if info is None:
+                        self._send(404, {"error": "not-found"})
+                        return
+                    self._send(200, {"data": api_msgs, "cursor": {"next": None}})
+                    return
+                if self.path.startswith(
+                    "/api/experimental/session/"
+                ) and self.path.endswith("/export"):
+                    sid = self.path.split("/api/experimental/session/", 1)[1].rsplit(
+                        "/export", 1
+                    )[0]
+                    info, _, exp_msgs = srv._query_session_and_messages(sid)
+                    if info is None:
+                        self._send(404, {"error": "not-found"})
+                        return
+                    self._send(200, {"data": {"info": info, "messages": exp_msgs}})
+                    return
+                self._send(404, {"error": "unknown"})
+
+        class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        return Server(("127.0.0.1", 0), Handler)
+
+    def export_requests(self) -> list[str]:
+        with self.lock:
+            return [
+                p for p in self.requests if p.endswith("/export") or "/message" in p
+            ]
+
+    def clear_requests(self):
+        with self.lock:
+            self.requests.clear()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class DbSessionHashesWorkerTests(unittest.TestCase):
+    """Real SQLite + real LiveExportWorker tests for cryptographic db_session_hashes."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="oc-dbhash-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.project = self.root / "project"
+        self.project.mkdir(mode=0o700)
+        self.db_path = self.root / "oc-box-v2.db"
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.addCleanup(self.conn.close)
+        _create_v2_schema(self.conn)
+        self.srv = _SqliteBackedServer(str(self.project), self.db_path)
+        self.addCleanup(self.srv.close)
+
+    def _query_hashes(self, db_path=None):
+        with lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            version="2.5.1",
+            db_path=str(self.db_path if db_path is None else db_path),
+        ) as worker:
+            return worker.db_session_hashes()
+
+    def test_one_bit_mutations_in_all_three_tables_and_type_changes_invalidate_hash(
+        self,
+    ):
+        _insert_session(
+            self.conn, "ses_alpha", str(self.project), title="Alpha", updated=500
+        )
+        _insert_session(
+            self.conn, "ses_beta", str(self.project), title="Beta", updated=500
+        )
+
+        base = self._query_hashes()
+        self.assertTrue(base["ok"])
+        self.assertTrue(base["available"])
+        self.assertEqual(set(base["hashes"]), {"ses_alpha", "ses_beta"})
+        self.assertEqual(base["ineligible"], [])
+        h_alpha_0 = base["hashes"]["ses_alpha"]
+        h_beta_0 = base["hashes"]["ses_beta"]
+
+        # 1. 1-bit change in session_v2.title with UNCHANGED time_updated!
+        self.conn.execute(
+            "UPDATE session_v2 SET title = 'Alphb' WHERE id = 'ses_alpha'"
+        )
+        self.conn.commit()
+        r1 = self._query_hashes()
+        self.assertNotEqual(r1["hashes"]["ses_alpha"], h_alpha_0)
+        self.assertEqual(r1["hashes"]["ses_beta"], h_beta_0)
+        h_alpha_1 = r1["hashes"]["ses_alpha"]
+
+        # 2. 1-bit change in session_message.data with UNCHANGED time_updated!
+        self.conn.execute(
+            "UPDATE session_message SET data = ? WHERE session_id = 'ses_alpha'",
+            (json.dumps({"text": "hellp ses_alpha"}),),
+        )
+        self.conn.commit()
+        r2 = self._query_hashes()
+        self.assertNotEqual(r2["hashes"]["ses_alpha"], h_alpha_1)
+        self.assertEqual(r2["hashes"]["ses_beta"], h_beta_0)
+        h_alpha_2 = r2["hashes"]["ses_alpha"]
+
+        # 3. 1-bit change in session_part.data with UNCHANGED time_updated!
+        self.conn.execute(
+            "UPDATE session_part SET data = ? WHERE session_id = 'ses_alpha'",
+            (json.dumps({"text": "paru ses_alpha"}),),
+        )
+        self.conn.commit()
+        r3 = self._query_hashes()
+        self.assertNotEqual(r3["hashes"]["ses_alpha"], h_alpha_2)
+        self.assertEqual(r3["hashes"]["ses_beta"], h_beta_0)
+
+        # 4. SQLite storage class / type changes (NULL vs int 1 vs float 1.0 vs text '1' vs blob b'1')!
+        seen = set()
+        for val in (None, 1, 1.0, "1", b"1"):
+            self.conn.execute(
+                "UPDATE session_v2 SET metadata = ? WHERE id = 'ses_alpha'", (val,)
+            )
+            self.conn.commit()
+            seen.add(self._query_hashes()["hashes"]["ses_alpha"])
+        self.assertEqual(len(seen), 5)
+
+    def test_wal_mode_reads_uncheckpointed_writes_without_writing_db(self):
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        _insert_session(
+            self.conn, "ses_wal", str(self.project), title="Initial", updated=200
+        )
+        r1 = self._query_hashes()
+        self.assertTrue(r1["available"])
+        self.assertIn("ses_wal", r1["hashes"])
+
+        # Keep an active writer connection open so writes sit in -wal!
+        self.conn.execute("UPDATE session_v2 SET title = 'InWal' WHERE id = 'ses_wal'")
+        self.conn.commit()
+        r2 = self._query_hashes()
+        self.assertTrue(r2["available"])
+        self.assertNotEqual(r2["hashes"]["ses_wal"], r1["hashes"]["ses_wal"])
+
+    def test_blobs_inbox_orphans_cross_session_and_duplicate_parts_fail_closed(self):
+        _insert_session(self.conn, "ses_clean", str(self.project), title="Clean")
+        _insert_session(self.conn, "ses_blob", str(self.project), title="HasBlob")
+        _insert_session(self.conn, "ses_ref", str(self.project), title="HasRef")
+        _insert_session(self.conn, "ses_inbox", str(self.project), title="HasInbox")
+        _insert_session(self.conn, "ses_orphan", str(self.project), title="HasOrphan")
+        _insert_session(self.conn, "ses_cross_a", str(self.project), title="CrossA")
+        _insert_session(self.conn, "ses_cross_b", str(self.project), title="CrossB")
+
+        self.conn.execute(
+            "INSERT INTO blob_v2 (id, session_id, hash) VALUES ('b1', 'ses_blob', 'h1')"
+        )
+        self.conn.execute(
+            "INSERT INTO blob_ref (session_id, message_id, hash, seq) "
+            "VALUES ('ses_ref', 'msg_ses_ref_1', 'h2', 1)"
+        )
+        self.conn.execute(
+            "INSERT INTO session_inbox (id, session_id, payload) "
+            "VALUES ('in1', 'ses_inbox', '{}')"
+        )
+        # Orphan session_part referencing missing message_id
+        self.conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, data) "
+            "VALUES ('msg_missing', 'ses_orphan', 0, 'text', '{}')"
+        )
+        # Cross-session part: part.session_id = ses_cross_b but message belongs to ses_cross_a
+        self.conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, data) "
+            "VALUES ('msg_ses_cross_a_1', 'ses_cross_b', 99, 'text', '{}')"
+        )
+        self.conn.commit()
+
+        res = self._query_hashes()
+        self.assertTrue(res["available"])
+        self.assertEqual(set(res["hashes"]), {"ses_clean"})
+        self.assertEqual(
+            set(res["ineligible"]),
+            {
+                "ses_blob",
+                "ses_ref",
+                "ses_inbox",
+                "ses_orphan",
+                "ses_cross_a",
+                "ses_cross_b",
+            },
+        )
+
+        # Unmappable NULL session_id in blob_v2 fails closed GLOBALLY!
+        self.conn.execute(
+            "INSERT INTO blob_v2 (id, session_id, hash) VALUES ('b_null', NULL, 'h3')"
+        )
+        self.conn.commit()
+        res_global = self._query_hashes()
+        self.assertEqual(res_global, {"ok": True, "available": False})
+
+    def test_duplicate_part_ordinal_without_pk_marks_session_ineligible(self):
+        dup_db = self.root / "dup.db"
+        conn = sqlite3.connect(str(dup_db))
+        try:
+            _create_v2_schema(conn, part_pk=False)
+            _insert_session(conn, "ses_ok", str(self.project))
+            _insert_session(conn, "ses_dup", str(self.project))
+            conn.execute(
+                "INSERT INTO session_part (message_id, session_id, ordinal, type, data) "
+                "VALUES ('msg_ses_dup_1', 'ses_dup', 0, 'text', '{\"dup\":true}')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        res = self._query_hashes(dup_db)
+        self.assertTrue(res["available"])
+        self.assertEqual(set(res["hashes"]), {"ses_ok"})
+        self.assertIn("ses_dup", res["ineligible"])
+
+    def test_schema_ddl_change_missing_table_view_symlink_and_optional_no_sid(self):
+        _insert_session(self.conn, "ses_one", str(self.project))
+        r0 = self._query_hashes()
+        self.assertTrue(r0["available"])
+
+        # Schema DDL change alters schema_sha256!
+        self.conn.execute("ALTER TABLE session_v2 ADD COLUMN extra_col TEXT")
+        self.conn.commit()
+        r1 = self._query_hashes()
+        self.assertTrue(r1["available"])
+        self.assertNotEqual(r1["schema_sha256"], r0["schema_sha256"])
+
+        # Adding an unrelated table also alters schema_sha256!
+        self.conn.execute("CREATE TABLE future_v2_table (id TEXT PRIMARY KEY)")
+        self.conn.commit()
+        r2 = self._query_hashes()
+        self.assertTrue(r2["available"])
+        self.assertNotEqual(r2["schema_sha256"], r1["schema_sha256"])
+
+        # Symlink DB refuses!
+        sym = self.root / "sym.db"
+        sym.symlink_to(self.db_path)
+        self.assertEqual(self._query_hashes(sym), {"ok": True, "available": False})
+
+        # Missing DB refuses!
+        self.assertEqual(
+            self._query_hashes(self.root / "missing.db"),
+            {"ok": True, "available": False},
+        )
+
+        # Symlink -wal sidecar refuses!
+        wal_db = self.root / "wal_sym.db"
+        c_wal = sqlite3.connect(str(wal_db))
+        try:
+            _create_v2_schema(c_wal)
+            _insert_session(c_wal, "ses_w", str(self.project))
+        finally:
+            c_wal.close()
+        (self.root / "wal_sym.db-wal").symlink_to(self.db_path)
+        self.assertEqual(self._query_hashes(wal_db), {"ok": True, "available": False})
+
+        # Optional blob_v2 without session_id column: empty -> ok, non-empty -> unavailable!
+        nosid_db = self.root / "nosid.db"
+        c_no = sqlite3.connect(str(nosid_db))
+        try:
+            _create_v2_schema(c_no, blob_v2_has_session_id=False)
+            _insert_session(c_no, "ses_n", str(self.project))
+            self.assertTrue(self._query_hashes(nosid_db)["available"])
+            c_no.execute("INSERT INTO blob_v2 (id, hash) VALUES ('b1', 'h1')")
+            c_no.commit()
+            self.assertEqual(
+                self._query_hashes(nosid_db), {"ok": True, "available": False}
+            )
+        finally:
+            c_no.close()
+
+        # View replacing session_part fails closed!
+        view_db = self.root / "view.db"
+        c_v = sqlite3.connect(str(view_db))
+        try:
+            _create_v2_schema(c_v, include_optional=False)
+            c_v.execute("DROP TABLE session_part")
+            c_v.execute(
+                "CREATE VIEW session_part AS SELECT 'm' AS message_id, 'ses_x' AS session_id, 0 AS ordinal"
+            )
+            c_v.commit()
+            self.assertEqual(
+                self._query_hashes(view_db), {"ok": True, "available": False}
+            )
+        finally:
+            c_v.close()
+
+    def test_worker_db_path_auto_derivation_only_for_container_workers(self):
+        fake_data = {"home": "/home/containeruser"}
+        local_w = lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            data=fake_data,
+            local=True,
+            version="2.5.1",
+        )
+        self.assertIsNone(local_w._db_path)
+
+        explicit_w = lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            data=fake_data,
+            local=True,
+            version="2.5.1",
+            db_path=str(self.db_path),
+        )
+        self.assertEqual(explicit_w._db_path, str(self.db_path))
+
+        container_w = lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            box=box,
+            data=fake_data,
+            connection={"container": "c" * 64},
+            local=False,
+            version="2.5.1",
+        )
+        self.assertEqual(
+            container_w._db_path,
+            "/home/containeruser/.local/share/opencode/oc-box-v2.db",
+        )
+
+    def test_leading_double_slash_and_root_db_paths_refused_cleanly(self):
+        for bad in ("//localhost/foo.db", "//etc/passwd", "/"):
+            with self.assertRaises(lhs.LiveWorkerError) as raised:
+                lhs._validate_db_path(bad)
+            self.assertEqual(raised.exception.category, "binding")
+            with self.assertRaises(lhs.LiveWorkerError) as w_raised:
+                lhs.LiveExportWorker(
+                    self.srv.endpoint,
+                    str(self.project),
+                    local=True,
+                    version="2.5.1",
+                    db_path=bad,
+                )
+            self.assertEqual(w_raised.exception.category, "binding")
+
+        self.assertIsNone(lhs._default_db_path({"home": "//localhost/user"}))
+        self.assertIsNone(lhs._default_db_path({"home": "/"}))
+
+        src = lhs.WORKER_SCRIPT
+        body = src.split('if __name__ == "__main__":', 1)[0]
+        body = body.replace("os.environ.clear()\n", "").replace(
+            'os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})\n', ""
+        )
+        ns = {}
+        exec(compile(body, "<worker_script>", "exec"), ns)
+        self.assertEqual(
+            ns["_db_session_hashes"]("//localhost/foo.db", None),
+            {"ok": True, "available": False},
+        )
+
+    def test_concurrent_wal_write_journal_file_and_hardlink_fail_closed(self):
+        _insert_session(self.conn, "ses_live", str(self.project), title="Initial")
+
+        # 1. Presence of -journal refuses immediately!
+        jrn = Path(str(self.db_path) + "-journal")
+        jrn.write_bytes(b"")
+        self.assertEqual(self._query_hashes(), {"ok": True, "available": False})
+        jrn.unlink()
+        self.assertTrue(self._query_hashes()["available"])
+
+        # 2. Hardlinked DB (st_nlink != 1) refuses immediately!
+        hlink = self.root / "hardlink.db"
+        os.link(self.db_path, hlink)
+        try:
+            self.assertEqual(self._query_hashes(), {"ok": True, "available": False})
+        finally:
+            hlink.unlink()
+        self.assertTrue(self._query_hashes()["available"])
+
+        # 3. Concurrent WAL write mid-scan (between snapshot acquisition and final SELECT)
+        #    is caught by post_state != mid_state and returns available=False!
+        wal_db = self.root / "concurrent_wal.db"
+        wconn = sqlite3.connect(str(wal_db))
+        try:
+            wconn.execute("PRAGMA journal_mode=WAL")
+            _create_v2_schema(wconn)
+            _insert_session(wconn, "ses_cw", str(self.project), title="Before")
+
+            src = lhs.WORKER_SCRIPT
+            body = src.split('if __name__ == "__main__":', 1)[0]
+            body = body.replace("os.environ.clear()\n", "").replace(
+                'os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})\n', ""
+            )
+            ns = {}
+            exec(compile(body, "<worker_script>", "exec"), ns)
+
+            # Verify clean baseline succeeds on this WAL DB first.
+            clean = ns["_db_session_hashes"](str(wal_db), time.monotonic() + 10.0)
+            self.assertTrue(clean["available"])
+
+            real_connect = sqlite3.connect
+            fired = {"done": False}
+
+            class _MutatingProxy:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, sql, *a, **kw):
+                    res = self._inner.execute(sql, *a, **kw)
+                    if not fired["done"] and 'FROM main."session_v2"' in sql:
+                        fired["done"] = True
+                        wconn.execute(
+                            "UPDATE session_v2 SET title = 'MutatedMidScan' WHERE id = 'ses_cw'"
+                        )
+                        wconn.commit()
+                    return res
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            with patch.object(
+                sqlite3,
+                "connect",
+                side_effect=lambda *a, **kw: _MutatingProxy(real_connect(*a, **kw)),
+            ):
+                raced = ns["_db_session_hashes"](str(wal_db), time.monotonic() + 10.0)
+            self.assertTrue(fired["done"])
+            self.assertEqual(raced, {"ok": True, "available": False})
+        finally:
+            wconn.close()
+
+    def test_case_variant_blob_v2_view_ddl_and_duplicate_message_id_with_null_seq(self):
+        # 1. Case-variant BLOB_V2 with SESSION_ID marks matching session ineligible!
+        cv_db = self.root / "case_variant.db"
+        c = sqlite3.connect(str(cv_db))
+        try:
+            _create_v2_schema(c, include_optional=False)
+            c.execute(
+                "CREATE TABLE BLOB_V2 (id TEXT PRIMARY KEY, SESSION_ID TEXT, hash TEXT NOT NULL)"
+            )
+            _insert_session(c, "ses_clean", str(self.project), title="Clean")
+            _insert_session(
+                c, "ses_upper_blob", str(self.project), title="HasUpperBlob"
+            )
+            c.execute(
+                "INSERT INTO BLOB_V2 (id, SESSION_ID, hash) VALUES ('b1', 'ses_upper_blob', 'h1')"
+            )
+            c.commit()
+        finally:
+            c.close()
+
+        res = self._query_hashes(cv_db)
+        self.assertTrue(res["available"])
+        self.assertEqual(set(res["hashes"]), {"ses_clean"})
+        self.assertEqual(res["ineligible"], ["ses_upper_blob"])
+
+        # 2. Adding a non-tracked VIEW alters schema_sha256!
+        c2 = sqlite3.connect(str(cv_db))
+        try:
+            c2.execute("CREATE VIEW aux_summary_view AS SELECT id FROM session_v2")
+            c2.commit()
+        finally:
+            c2.close()
+        res_view = self._query_hashes(cv_db)
+        self.assertTrue(res_view["available"])
+        self.assertNotEqual(res_view["schema_sha256"], res["schema_sha256"])
+
+        # 3. Duplicate session_message.id when first row has non-int seq still fails closed globally!
+        dup_mid_db = self.root / "dup_mid.db"
+        c3 = sqlite3.connect(str(dup_mid_db))
+        try:
+            c3.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_updated INTEGER)"
+            )
+            c3.execute(
+                "CREATE TABLE session_message (id TEXT, session_id TEXT, seq, data TEXT)"
+            )
+            c3.execute(
+                "CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, data TEXT)"
+            )
+            c3.execute(
+                "INSERT INTO session_v2 VALUES ('ses_dup_mid', ?, 'T', 100)",
+                (str(self.project),),
+            )
+            c3.execute(
+                "INSERT INTO session_message VALUES ('msg_collide', 'ses_dup_mid', NULL, '{}')"
+            )
+            c3.execute(
+                "INSERT INTO session_message VALUES ('msg_collide', 'ses_dup_mid', 1, '{}')"
+            )
+            c3.commit()
+        finally:
+            c3.close()
+        self.assertEqual(
+            self._query_hashes(dup_mid_db), {"ok": True, "available": False}
+        )
+
+
+class WireIfNotMatchOptimizationTests(unittest.TestCase):
+    """Verify _checked_export skips _read_quiet_wire on unchanged if_not_match hits."""
+
+    def test_checked_export_skips_read_quiet_wire_on_unchanged_and_validates_on_changed(
+        self,
+    ):
+        # Compile WORKER_SCRIPT functions without executing main() by stripping the final guard.
+        src = lhs.WORKER_SCRIPT
+        marker = 'if __name__ == "__main__":'
+        self.assertIn(marker, src)
+        body = src.split(marker, 1)[0]
+        # Avoid clearing our own test process os.environ while exec'ing helpers.
+        body = body.replace("os.environ.clear()\n", "")
+        body = body.replace(
+            'os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})\n', ""
+        )
+        ns = {}
+        exec(compile(body, "<worker_script>", "exec"), ns)
+
+        export_payload = {
+            "data": {
+                "info": {"id": "ses_wire", "location": {"directory": "/proj"}},
+                "messages": [{"id": "msg_1", "type": "user", "time": {"completed": 1}}],
+            }
+        }
+        raw_bytes = json.dumps(export_payload, separators=(",", ":")).encode("utf-8")
+
+        class FakeClient:
+            def __init__(self):
+                self.raw_calls = 0
+                self.with_bytes_calls = 0
+
+            def get(
+                self, path, deadline, *, raw=False, with_bytes=False, activity=False
+            ):
+                if "/message" in path:
+                    return {
+                        "data": export_payload["data"]["messages"],
+                        "cursor": {"next": None},
+                    }
+                if raw:
+                    self.raw_calls += 1
+                    parsed, wire = ns["_read_quiet_wire"](raw_bytes)
+                    return parsed, wire, raw_bytes
+                if with_bytes:
+                    self.with_bytes_calls += 1
+                    return json.loads(raw_bytes), raw_bytes
+                raise AssertionError(f"unexpected call: {path}")
+
+        orig_rqw = ns["_read_quiet_wire"]
+        rqw_calls = []
+
+        def spy_rqw(data):
+            rqw_calls.append(len(data))
+            return orig_rqw(data)
+
+        ns["_read_quiet_wire"] = spy_rqw
+        client = FakeClient()
+
+        # 1. Cold want_wire=True without if_not_match -> 1 _read_quiet_wire call.
+        wire1, sha1, omitted1 = ns["_checked_export"](
+            client,
+            "ses_wire",
+            time.monotonic() + 10.0,
+            want_wire=True,
+            if_not_match=None,
+        )
+        self.assertEqual(wire1, raw_bytes)
+        self.assertFalse(omitted1)
+        self.assertEqual(len(rqw_calls), 1)
+        self.assertEqual(client.raw_calls, 1)
+
+        # 2. Warm want_wire=True WITH matching if_not_match -> ZERO _read_quiet_wire calls!
+        rqw_calls.clear()
+        wire2, sha2, omitted2 = ns["_checked_export"](
+            client,
+            "ses_wire",
+            time.monotonic() + 10.0,
+            want_wire=True,
+            if_not_match=sha1,
+        )
+        self.assertIsNone(wire2)
+        self.assertEqual(sha2, sha1)
+        self.assertFalse(omitted2)
+        self.assertEqual(rqw_calls, [])
+        self.assertEqual(client.with_bytes_calls, 1)
+
+        # 3. Changed want_wire=True WITH non-matching if_not_match -> validates via _read_quiet_wire!
+        rqw_calls.clear()
+        wire3, sha3, omitted3 = ns["_checked_export"](
+            client,
+            "ses_wire",
+            time.monotonic() + 10.0,
+            want_wire=True,
+            if_not_match="0" * 64,
+        )
+        self.assertEqual(wire3, raw_bytes)
+        self.assertEqual(sha3, sha1)
+        self.assertFalse(omitted3)
+        self.assertEqual(len(rqw_calls), 1)
+
+
+class QuitFastSyncEndToEndTests(unittest.TestCase):
+    """End-to-end Quit _sync_sessions tests with real SQLite DB + real LiveExportWorker."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="oc-quitfast-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.state_root = self.root / "state"
+        self.ws_id = "f" * 32
+        self.ws_dir = self.state_root / "workspaces" / self.ws_id
+        self.ws_dir.mkdir(parents=True, mode=0o700)
+        (self.ws_dir / "controller").mkdir(mode=0o700)
+        (self.ws_dir / "history").mkdir(mode=0o700)
+        self.project = self.root / "project"
+        self.project.mkdir(mode=0o700)
+        self.db_path = self.root / "oc-box-v2.db"
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.addCleanup(self.conn.close)
+        _create_v2_schema(self.conn)
+        self.srv = _SqliteBackedServer(str(self.project), self.db_path)
+        self.addCleanup(self.srv.close)
+
+        self.data = {
+            "id": self.ws_id,
+            "distro": "test",
+            "project": str(self.project),
+            "opencode_version": "2.5.1",
+            "container": "d" * 64,
+        }
+        self.ws_path = self.ws_dir / "workspace.json"
+        self.ws_path.write_text(json.dumps(self.data), encoding="utf-8")
+        self.host_db: dict[str, dict] = {}
+        self.direct_calls: list[str] = []
+
+    def _fake_direct(
+        self,
+        executable,
+        env,
+        cwd,
+        archive_id,
+        payload_bytes,
+        *,
+        replace=False,
+        expected_version=None,
+        gate=contextlib.nullcontext,
+        deadline=None,
+        **kwargs,
+    ):
+        with gate():
+            parsed = json.loads(payload_bytes.decode("utf-8"))
+            self.direct_calls.append(archive_id)
+            info = json.loads(json.dumps(parsed["info"]))
+            info["location"] = {"directory": str(cwd)}
+            stored = {"info": info, "messages": parsed["messages"]}
+            self.host_db[archive_id] = stored
+            return stored
+
+    def _run_quit_pass(
+        self,
+        *,
+        force_full=(),
+        set_quit_connection: bool = True,
+        archive_spy=None,
+        db_path=None,
+    ):
+        counts = dict.fromkeys(
+            ("sessions", "exported", "unchanged", "updated", "pending", "interrupted"),
+            0,
+        )
+        live = {**self.srv.endpoint, "workspace": self.data["id"]}
+        with lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            version=self.data["opencode_version"],
+            db_path=str(self.db_path if db_path is None else db_path),
+        ) as worker:
+            t_live = workspace_service.CONNECTION.set(live)
+            t_worker = box._LIVE_EXPORT_WORKER.set(worker)
+            t_quit = box._QUIT_EXPORT_CONNECTION.set(
+                live if set_quit_connection else None
+            )
+            t_force = box._QUIT_FORCE_FULL_SESSIONS.set(force_full)
+            try:
+                with (
+                    patch.object(
+                        box, "_direct_host_archive_eligible", return_value=True
+                    ),
+                    patch.object(
+                        box,
+                        "host_command",
+                        return_value=["/usr/bin/true", "--pure", "import"],
+                    ),
+                    patch.object(box, "private_host_env", return_value={}),
+                    patch.object(
+                        host_archive_service,
+                        "archive_session_direct",
+                        side_effect=self._fake_direct,
+                    ),
+                    patch.object(
+                        box,
+                        "archive_session",
+                        side_effect=archive_spy or box.archive_session,
+                    ),
+                    patch.object(box, "state_root", return_value=self.state_root),
+                ):
+                    box._sync_sessions(
+                        self.ws_path,
+                        self.data,
+                        time.monotonic(),
+                        "private-endpoint",
+                        counts,
+                    )
+            finally:
+                box._QUIT_FORCE_FULL_SESSIONS.reset(t_force)
+                box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                box._LIVE_EXPORT_WORKER.reset(t_worker)
+                workspace_service.CONNECTION.reset(t_live)
+        return counts
+
+    def test_warm_quit_skips_all_untouched_and_exports_only_mutated_or_forced_sessions(
+        self,
+    ):
+        for i in range(1, 6):
+            _insert_session(
+                self.conn,
+                f"ses_q_{i:03d}",
+                str(self.project),
+                title=f"Sess {i}",
+                updated=1000,
+            )
+
+        # 1. Cold Quit: exports & archives all 5, seeds export_digests AND db_hashes.
+        c1 = self._run_quit_pass()
+        self.assertEqual(c1["sessions"], 5)
+        self.assertEqual(c1["exported"], 5)
+        self.assertEqual(c1["updated"], 5)
+        self.assertEqual(c1["unchanged"], 0)
+        st1 = box.session_state(self.ws_path)
+        self.assertEqual(len(st1["db_hashes"]), 5)
+        self.assertEqual(len(st1["export_digests"]), 5)
+
+        # 2. Warm Quit with 0 changes -> ZERO HTTP exports, ZERO archive_session calls!
+        self.srv.clear_requests()
+        self.direct_calls.clear()
+        archive_calls = []
+        orig_archive = box.archive_session
+
+        def spy_archive(*a, **kw):
+            archive_calls.append(a[0]["info"]["id"])
+            return orig_archive(*a, **kw)
+
+        c2 = self._run_quit_pass(archive_spy=spy_archive)
+        self.assertEqual(c2["sessions"], 5)
+        self.assertEqual(c2["exported"], 0)
+        self.assertEqual(c2["unchanged"], 5)
+        self.assertEqual(c2["updated"], 0)
+        self.assertEqual(self.srv.export_requests(), [])
+        self.assertEqual(archive_calls, [])
+        self.assertEqual(self.direct_calls, [])
+
+        # 3. 1-bit change in session_part of ses_q_003 (time_updated UNCHANGED!)
+        #    -> ONLY ses_q_003 does HTTP export & host write; 4 untouched do 0 HTTP exports!
+        self.conn.execute(
+            "UPDATE session_part SET data = ? WHERE session_id = 'ses_q_003'",
+            (json.dumps({"text": "part ses_q_003!"}),),
+        )
+        self.conn.commit()
+        self.srv.clear_requests()
+        self.direct_calls.clear()
+        archive_calls.clear()
+        c3 = self._run_quit_pass(archive_spy=spy_archive)
+        self.assertEqual(c3["exported"], 1)
+        self.assertEqual(c3["unchanged"], 4)
+        self.assertEqual(c3["updated"], 1)
+        self.assertEqual(archive_calls, ["ses_q_003"])
+        self.assertEqual(len(self.direct_calls), 1)
+        self.assertTrue(all("ses_q_003" in p for p in self.srv.export_requests()))
+
+        # 4. Next Warm Quit is back to 0 HTTP exports!
+        self.srv.clear_requests()
+        c4 = self._run_quit_pass(archive_spy=spy_archive)
+        self.assertEqual(c4["exported"], 0)
+        self.assertEqual(c4["unchanged"], 5)
+        self.assertEqual(self.srv.export_requests(), [])
+
+        # 5. Selected/touched force_full session runs checked HTTP export; others still skip!
+        self.srv.clear_requests()
+        c5 = self._run_quit_pass(force_full=frozenset({"ses_q_002"}))
+        self.assertEqual(c5["exported"], 1)
+        self.assertEqual(c5["unchanged"], 5)
+        self.assertEqual(c5["updated"], 0)
+        self.assertTrue(all("ses_q_002" in p for p in self.srv.export_requests()))
+
+        # 6. _QUIT_FORCE_ALL forces ALL 5 sessions through checked HTTP export!
+        self.srv.clear_requests()
+        c6 = self._run_quit_pass(force_full=box._QUIT_FORCE_ALL)
+        self.assertEqual(c6["exported"], 5)
+        self.assertEqual(c6["unchanged"], 5)
+        self.assertEqual(c6["updated"], 0)
+
+    def test_tampered_host_archive_version_bump_inventory_drift_and_corrupt_state_fail_closed(
+        self,
+    ):
+        for i in range(1, 4):
+            _insert_session(
+                self.conn, f"ses_t_{i:03d}", str(self.project), title=f"T{i}"
+            )
+        self._run_quit_pass()
+        st = box.session_state(self.ws_path)
+        archives = self.ws_dir / "history"
+
+        # 1. Tamper 1 host archive file on disk -> ONLY that session fails parallel check & heals!
+        target_1 = archives / (st["host_sessions"]["ses_t_001"] + ".json")
+        target_1.write_text('{"tampered": true}\n', encoding="utf-8")
+        self.srv.clear_requests()
+        c1 = self._run_quit_pass()
+        self.assertEqual(c1["exported"], 1)
+        self.assertEqual(c1["unchanged"], 3)
+        self.assertTrue(all("ses_t_001" in p for p in self.srv.export_requests()))
+        # Healed archive matches checkpoint again!
+        self.assertTrue(
+            box._archive_matches_checkpoint(
+                target_1,
+                st["synced"]["ses_t_001"],
+                st["db_hashes"]["ses_t_001"]["size"],
+            )
+        )
+
+        # 2. Wrong permissions (0o644) on host archive -> fails check & heals back to 0o600!
+        target_2 = archives / (st["host_sessions"]["ses_t_002"] + ".json")
+        target_2.chmod(0o644)
+        self.srv.clear_requests()
+        c2 = self._run_quit_pass()
+        self.assertEqual(c2["exported"], 1)
+        self.assertTrue(all("ses_t_002" in p for p in self.srv.export_requests()))
+        self.assertEqual(stat.S_IMODE(target_2.lstat().st_mode), 0o600)
+
+        # 3. Live inventory JSON change (without touching SQLite!) invalidates inventory_sha256!
+        self.srv.extra_inventory_fields["ses_t_003"] = {"customBadge": "changed"}
+        self.srv.clear_requests()
+        c3 = self._run_quit_pass()
+        self.assertEqual(c3["exported"], 1)
+        self.assertTrue(all("ses_t_003" in p for p in self.srv.export_requests()))
+        self.srv.extra_inventory_fields.clear()
+
+        # 4. opencode_version bump invalidates ALL db_hashes ctx -> exports all 3 & re-seeds!
+        self.data["opencode_version"] = "2.5.2"
+        self.srv.clear_requests()
+        c4 = self._run_quit_pass()
+        self.assertEqual(c4["exported"], 3)
+        self.assertEqual(c4["unchanged"], 3)
+        # Immediately warm again under 2.5.2!
+        self.srv.clear_requests()
+        c5 = self._run_quit_pass()
+        self.assertEqual(c5["exported"], 0)
+        self.assertEqual(c5["unchanged"], 3)
+
+        # 5. Corrupt non-dict db_hashes fails closed and self-heals!
+        bad = box.session_state(self.ws_path)
+        bad["db_hashes"] = ["corrupted"]
+        box.atomic_json(box.session_file(self.ws_path), bad)
+        self.srv.clear_requests()
+        c6 = self._run_quit_pass()
+        self.assertEqual(c6["exported"], 3)
+        healed = box.session_state(self.ws_path)
+        self.assertIsInstance(healed["db_hashes"], dict)
+        self.assertEqual(
+            set(healed["db_hashes"]), {"ses_t_001", "ses_t_002", "ses_t_003"}
+        )
+
+        # 6. Symlinked host archive fails _archive_matches_checkpoint and heals cleanly!
+        sym_real = self.root / "real_copy.json"
+        sym_real.write_bytes(target_1.read_bytes())
+        os.chmod(sym_real, 0o600)
+        target_1.unlink()
+        target_1.symlink_to(sym_real)
+        self.srv.clear_requests()
+        c_sym = self._run_quit_pass()
+        self.assertEqual(c_sym["exported"], 1)
+        self.assertTrue(all("ses_t_001" in p for p in self.srv.export_requests()))
+        self.assertFalse(target_1.is_symlink())
+        self.assertEqual(stat.S_IMODE(target_1.lstat().st_mode), 0o600)
+
+        # 7. SQLite schema DDL change invalidates ALL db_hashes and re-seeds!
+        self.conn.execute("ALTER TABLE session_v2 ADD COLUMN schema_bump TEXT")
+        self.conn.commit()
+        self.srv.clear_requests()
+        c_ddl = self._run_quit_pass()
+        self.assertEqual(c_ddl["exported"], 3)
+        self.assertEqual(c_ddl["unchanged"], 3)
+        self.srv.clear_requests()
+        c_ddl_warm = self._run_quit_pass()
+        self.assertEqual(c_ddl_warm["exported"], 0)
+
+        # 8. 1-bit changes in session_v2 and session_message (time_updated UNCHANGED!)
+        self.conn.execute("UPDATE session_v2 SET title = 'T1!' WHERE id = 'ses_t_001'")
+        self.conn.execute(
+            "UPDATE session_message SET data = ? WHERE session_id = 'ses_t_002'",
+            (json.dumps({"text": "hellp ses_t_002"}),),
+        )
+        self.conn.commit()
+        self.srv.clear_requests()
+        c_mut = self._run_quit_pass()
+        self.assertEqual(c_mut["exported"], 2)
+        self.assertEqual(c_mut["updated"], 2)
+        self.assertEqual(c_mut["unchanged"], 1)
+        self.assertFalse(any("ses_t_003" in p for p in self.srv.export_requests()))
+
+        # 9. Deleting a session prunes it from db_hashes in refresh_sessions!
+        self.conn.execute("DELETE FROM session_v2 WHERE id = 'ses_t_003'")
+        self.conn.commit()
+        c7 = self._run_quit_pass()
+        self.assertEqual(c7["sessions"], 2)
+        self.assertEqual(c7["exported"], 0)
+        pruned = box.session_state(self.ws_path)
+        self.assertNotIn("ses_t_003", pruned["db_hashes"])
+        self.assertEqual(set(pruned["db_hashes"]), {"ses_t_001", "ses_t_002"})
+
+        # 10. An unchanged pass where DB snapshot is unavailable (e.g. non-Quit sync)
+        #     preserves valid db_hashes, whereas an update without DB snapshot pops them!
+        c_unavail_unchanged = self._run_quit_pass(db_path=self.root / "absent.db")
+        self.assertEqual(c_unavail_unchanged["exported"], 2)
+        self.assertEqual(c_unavail_unchanged["unchanged"], 2)
+        self.assertEqual(
+            set(box.session_state(self.ws_path)["db_hashes"]),
+            {"ses_t_001", "ses_t_002"},
+        )
+        self.conn.execute(
+            "UPDATE session_v2 SET title = 'T1-no-db' WHERE id = 'ses_t_001'"
+        )
+        self.conn.commit()
+        c_unavail_updated = self._run_quit_pass(db_path=self.root / "absent.db")
+        self.assertEqual(c_unavail_updated["updated"], 1)
+        st_after_unavail = box.session_state(self.ws_path)
+        self.assertNotIn("ses_t_001", st_after_unavail["db_hashes"])
+        self.assertIn("ses_t_002", st_after_unavail["db_hashes"])
+
+    def test_omitted_interrupted_session_never_seeded_into_db_hashes(self):
+        _insert_session(self.conn, "ses_clean", str(self.project), title="Clean")
+        _insert_session(self.conn, "ses_omit", str(self.project), title="Interrupted")
+        self.srv.interrupted_sids.add("ses_omit")
+
+        c1 = self._run_quit_pass()
+        self.assertEqual(c1["exported"], 2)
+        self.assertEqual(c1["interrupted"], 1)
+        st = box.session_state(self.ws_path)
+        self.assertIn("ses_clean", st["db_hashes"])
+        self.assertNotIn("ses_omit", st["db_hashes"])
+
+        # Warm Quit: ses_clean skips (0 HTTP), ses_omit ALWAYS runs checked HTTP export!
+        self.srv.clear_requests()
+        c2 = self._run_quit_pass()
+        self.assertEqual(c2["exported"], 1)
+        self.assertEqual(c2["unchanged"], 2)
+        self.assertEqual(c2["interrupted"], 1)
+        self.assertTrue(all("ses_omit" in p for p in self.srv.export_requests()))
+        self.assertNotIn("ses_omit", box.session_state(self.ws_path)["db_hashes"])
+
+    def test_exclusion_contexts_strictly_disable_db_hash_fastpath(self):
+        _insert_session(self.conn, "ses_guard", str(self.project))
+        self._run_quit_pass()
+        st = box.session_state(self.ws_path)
+        archives = self.ws_dir / "history"
+        with lhs.LiveExportWorker(
+            self.srv.endpoint,
+            str(self.project),
+            local=True,
+            version="2.5.1",
+            db_path=str(self.db_path),
+        ) as worker:
+            snap = worker.db_session_hashes()
+            inv = worker.sessions()
+        inv_map = {item["id"]: box._inventory_item_sha256(item) for item in inv}
+        live = {**self.srv.endpoint, "workspace": self.data["id"]}
+
+        # Without _QUIT_EXPORT_CONNECTION -> _sync_sessions MUST NOT skip HTTP export!
+        self.srv.clear_requests()
+        c_no_quit = self._run_quit_pass(set_quit_connection=False)
+        self.assertEqual(c_no_quit["exported"], 1)
+        self.assertTrue(self.srv.export_requests())
+
+        # Direct exclusion check across every safeguard ContextVar.
+        t_live = workspace_service.CONNECTION.set(live)
+        t_quit = box._QUIT_EXPORT_CONNECTION.set(live)
+        t_worker = box._LIVE_EXPORT_WORKER.set(object())
+        try:
+            self.assertTrue(
+                box._eligible_db_hash(
+                    self.data,
+                    st,
+                    "ses_guard",
+                    archives,
+                    db_snapshot=snap,
+                    inventory_by_sid=inv_map,
+                )
+            )
+            for ctx_var in (
+                history_reader.CURRENT,
+                box._GUARDED_PURGE_HISTORY,
+                history_recovery.FENCE,
+                runtime_safeguard._ACTIVE,
+                box._QUIET_SYNC_BINDING,
+                workspace_service._QUIET_HISTORY_SOURCE,
+            ):
+                tok = ctx_var.set(object())
+                try:
+                    self.assertFalse(
+                        box._eligible_db_hash(
+                            self.data,
+                            st,
+                            "ses_guard",
+                            archives,
+                            db_snapshot=snap,
+                            inventory_by_sid=inv_map,
+                        )
+                    )
+                finally:
+                    ctx_var.reset(tok)
+        finally:
+            box._LIVE_EXPORT_WORKER.reset(t_worker)
+            box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+            workspace_service.CONNECTION.reset(t_live)
+
+    def test_lone_utf16_surrogate_in_session_title_succeeds_cleanly(self):
+        surrogate_title = "title\ud83d"
+        digest = box._inventory_item_sha256(
+            {"id": "ses_surr", "title": surrogate_title}
+        )
+        self.assertTrue(box._valid_sha256(digest))
+
+        _insert_session(self.conn, "ses_surr", str(self.project), title="SafeBase")
+        self.srv.extra_inventory_fields["ses_surr"] = {"title": surrogate_title}
+        c1 = self._run_quit_pass()
+        self.assertEqual(c1["exported"], 1)
+        self.assertEqual(c1["updated"], 1)
+        self.assertIn("ses_surr", box.session_state(self.ws_path)["db_hashes"])
+
+        self.srv.clear_requests()
+        c2 = self._run_quit_pass()
+        self.assertEqual(c2["exported"], 0)
+        self.assertEqual(c2["unchanged"], 1)
+
+    def test_db_session_hashes_live_worker_timeout_preserves_read_failed_and_never_swallows(
+        self,
+    ):
+        _insert_session(self.conn, "ses_to", str(self.project), title="TimeoutCheck")
+        self._run_quit_pass()
+
+        for category, expected_msg in (
+            ("timeout", "OpenCode 2.x history worker timed out."),
+            ("transport", opencode_v2_io.HISTORY_TRANSPORT),
+        ):
+            live = {**self.srv.endpoint, "workspace": self.data["id"]}
+            counts = dict.fromkeys(
+                (
+                    "sessions",
+                    "exported",
+                    "unchanged",
+                    "updated",
+                    "pending",
+                    "interrupted",
+                ),
+                0,
+            )
+            with lhs.LiveExportWorker(
+                self.srv.endpoint,
+                str(self.project),
+                local=True,
+                version="2.5.1",
+                db_path=str(self.db_path),
+            ) as worker:
+                export_called = {"n": 0}
+                orig_run = worker.run
+
+                def spy_run(action, **kw):
+                    if action == "export":
+                        export_called["n"] += 1
+                    return orig_run(action, **kw)
+
+                def fail_db(timeout=60.0):
+                    worker._failed = True
+                    raise lhs.LiveWorkerError(
+                        category, history_source_cleanup_failed=True
+                    )
+
+                worker.run = spy_run
+                worker.db_session_hashes = fail_db
+
+                t_live = workspace_service.CONNECTION.set(live)
+                t_worker = box._LIVE_EXPORT_WORKER.set(worker)
+                t_quit = box._QUIT_EXPORT_CONNECTION.set(live)
+                try:
+                    with (
+                        patch.object(box, "state_root", return_value=self.state_root),
+                        self.assertRaises(box.BoxError) as raised,
+                    ):
+                        box._sync_sessions(
+                            self.ws_path,
+                            self.data,
+                            time.monotonic(),
+                            "private-endpoint",
+                            counts,
+                        )
+                finally:
+                    box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                    box._LIVE_EXPORT_WORKER.reset(t_worker)
+                    workspace_service.CONNECTION.reset(t_live)
+
+                self.assertEqual(str(raised.exception), expected_msg)
+                self.assertTrue(
+                    getattr(raised.exception, "history_source_read_failed", False)
+                )
+                self.assertTrue(
+                    getattr(raised.exception, "history_source_cleanup_failed", False)
+                )
+                self.assertEqual(export_called["n"], 0)
+
+    def test_launch_client_forwards_selected_and_touched_sessions_and_unclean_stop(
+        self,
+    ):
+        captured = []
+
+        def fake_sync_sessions(path, data, *, announce=True):
+            captured.append(
+                (
+                    box._QUIT_EXPORT_CONNECTION.get(),
+                    box._QUIT_FORCE_FULL_SESSIONS.get(),
+                )
+            )
+            return True
+
+        def run_launch(*, clean_stop: bool):
+            captured.clear()
+            owner = workspace_service.Owner.__new__(workspace_service.Owner)
+            owner.connection = {
+                "url": "http://127.0.0.1:42424",
+                "password": "p" * 48,
+                "workspace": self.data["id"],
+            }
+            owner.ready = True
+            owner.closing = True
+            owner.clients = 0
+            owner._named_stop_token = None
+            owner._guest_stop_token = None
+            owner._stop_token = None
+            owner.child = None
+            owner.publish = MagicMock()
+            owner.wait_clients = MagicMock()
+            owner.set_live_history_sync = MagicMock()
+
+            args = MagicMock()
+            args.command = "start"
+            args.new = False
+            args.model = None
+            args.resume = True
+            args.host_drop = None
+            args._activity_timeline = False
+            args._inline_timestamps = False
+
+            fake_live = MagicMock()
+            fake_live.is_alive.return_value = False
+            fake_live.stop.return_value = {
+                "clean_stop": clean_stop,
+                "touched_sessions": ["ses_bg_touched"],
+            }
+            fake_live.touched_sessions.return_value = frozenset({"ses_bg_touched"})
+
+            with (
+                patch.object(
+                    box, "refresh_sessions", return_value={"last": "ses_selected"}
+                ),
+                patch.object(box, "effective_live_history_sync", return_value=True),
+                patch.object(
+                    box, "effective_live_history_sync_sidebar", return_value=False
+                ),
+                patch.object(box, "effective_host_file_open", return_value=False),
+                patch.object(box, "effective_host_drop", return_value=False),
+                patch.object(box, "effective_host_clipboard", return_value=False),
+                patch.object(
+                    box, "_client_features_sidebar_payload", return_value=None
+                ),
+                patch.object(
+                    workspace_service, "live_worker_eligible", return_value=True
+                ),
+                patch.object(host_archive_service, "_can_pin_child", return_value=True),
+                patch.object(lhs, "LiveBackgroundSync", return_value=fake_live),
+                patch.object(
+                    workspace_service,
+                    "client_command",
+                    return_value=["/usr/bin/true"],
+                ),
+                patch.object(box, "run_native_tui", return_value=0),
+                patch.object(workspace_service, "cancel_background_jobs_on_exit"),
+                patch.object(workspace_service, "wait_history"),
+                patch.object(box, "sync_sessions", side_effect=fake_sync_sessions),
+            ):
+                box.launch_client(
+                    self.ws_path, self.data, args, "2.5.1", None, owner=owner
+                )
+            return captured[0]
+
+        quit_conn, forced = run_launch(clean_stop=True)
+        self.assertIsNotNone(quit_conn)
+        self.assertEqual(forced, frozenset({"ses_selected", "ses_bg_touched"}))
+
+        quit_conn2, forced2 = run_launch(clean_stop=False)
+        self.assertIsNotNone(quit_conn2)
+        self.assertIs(forced2, box._QUIT_FORCE_ALL)
+
+
+class LiveBackgroundSyncDigestAndTouchedTests(unittest.TestCase):
+    """Verify LiveBackgroundSync seeds export_digests, uses if_not_match, and tracks touched sessions."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="oc-bgfast-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.state_root = self.root / "state"
+        self.ws_id = "e" * 32
+        self.ws_dir = self.state_root / "workspaces" / self.ws_id
+        self.ws_dir.mkdir(parents=True, mode=0o700)
+        (self.ws_dir / "controller").mkdir(mode=0o700)
+        (self.ws_dir / "history").mkdir(mode=0o700)
+        self.project = self.root / "project"
+        self.project.mkdir(mode=0o700)
+        self.db_path = self.root / "oc-box-v2.db"
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.addCleanup(self.conn.close)
+        _create_v2_schema(self.conn)
+        self.srv = _SqliteBackedServer(str(self.project), self.db_path)
+        self.addCleanup(self.srv.close)
+
+        self.data = {
+            "id": self.ws_id,
+            "project": str(self.project),
+            "opencode_version": "2.5.1",
+            "container": "e" * 64,
+        }
+        self.ws_path = self.ws_dir / "workspace.json"
+        self.ws_path.write_text(json.dumps(self.data), encoding="utf-8")
+        self.stop_token = workspace_control.capture(self.ws_path)
+        self.host_env = {"XDG_STATE_HOME": str(self.root / "host-state")}
+        Path(self.host_env["XDG_STATE_HOME"]).mkdir(parents=True, mode=0o700)
+
+    def _fake_direct(
+        self,
+        executable,
+        env,
+        cwd,
+        archive_id,
+        payload_bytes,
+        *,
+        replace=False,
+        expected_version=None,
+        gate=contextlib.nullcontext,
+        deadline=None,
+        **kwargs,
+    ):
+        with gate():
+            parsed = json.loads(payload_bytes.decode("utf-8"))
+            info = json.loads(json.dumps(parsed["info"]))
+            info["location"] = {"directory": str(cwd)}
+            return {"info": info, "messages": parsed["messages"]}
+
+    def test_background_sync_seeds_export_digest_on_unchanged_uses_if_not_match_and_tracks_touched(
+        self,
+    ):
+        _insert_session(
+            self.conn,
+            "ses_untouched",
+            str(self.project),
+            title="Untouched",
+            updated=100,
+        )
+        _insert_session(
+            self.conn, "ses_mutated", str(self.project), title="Mutated", updated=100
+        )
+
+        # Pre-populate archives and checkpoints WITHOUT export_digests (legacy upgrade case)
+        # and with a dummy db_hashes entry on ses_mutated to verify invalidation on write!
+        archives = self.ws_dir / "history"
+        state = {
+            "sessions": ["ses_untouched", "ses_mutated"],
+            "synced": {},
+            "host_sessions": {},
+            "db_hashes": {},
+        }
+        with lhs.LiveExportWorker(
+            self.srv.endpoint, str(self.project), local=True, version="2.5.1"
+        ) as w:
+            for sid in ("ses_untouched", "ses_mutated"):
+                exp = w.export(sid)
+                archived = box.archive_session(exp, self.data, copy_payload=True)
+                aid = archived["info"]["id"]
+                digest = box.atomic_json(
+                    archives / f"{aid}.json", archived, checksum=True
+                )
+                state["synced"][sid] = digest
+                state["host_sessions"][sid] = aid
+        state["db_hashes"]["ses_mutated"] = {
+            "sha256": "a" * 64,
+            "ctx": "b" * 64,
+            "size": 10,
+        }
+        box.atomic_json(box.session_file(self.ws_path), state)
+
+        checked_calls = []
+
+        def factory(abort_event):
+            inner = lhs.LiveExportWorker(
+                self.srv.endpoint,
+                str(self.project),
+                local=True,
+                worker_timeout=None,
+                abort_event=abort_event,
+                version="2.5.1",
+            )
+            orig_checked = inner.export_checked
+
+            def spy_checked(sid, **kw):
+                res = orig_checked(sid, **kw)
+                checked_calls.append((sid, kw.get("if_not_match"), res[2]))
+                return res
+
+            inner.export_checked = spy_checked
+            return inner
+
+        with (
+            patch.object(
+                host_archive_service,
+                "archive_session_direct",
+                side_effect=self._fake_direct,
+            ),
+            patch.object(box, "state_root", return_value=self.state_root),
+        ):
+            # Phase 1: Cold sweep verifies ses_untouched matches checkpoint -> SEEDS export_digests!
+            sync1 = lhs.LiveBackgroundSync(
+                box,
+                self.ws_path,
+                self.data,
+                self.srv.endpoint,
+                stop_token=self.stop_token,
+                poll_interval=0.03,
+                cooldown_polls=2,
+                max_sessions_per_cycle=4,
+                executable="/usr/bin/true",
+                host_env=self.host_env,
+                state_root=self.state_root,
+                worker_factory=factory,
+                expected_version="2.5.1",
+            )
+            sync1.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    st = box.session_state(self.ws_path)
+                    if "ses_untouched" in st.get(
+                        "export_digests", {}
+                    ) and "ses_mutated" in st.get("export_digests", {}):
+                        break
+                    time.sleep(0.03)
+                st_seeded = box.session_state(self.ws_path)
+                self.assertIn("ses_untouched", st_seeded.get("export_digests", {}))
+                self.assertIn("ses_mutated", st_seeded.get("export_digests", {}))
+                # Neither session was busy/mutated yet -> touched_sessions is empty!
+                self.assertEqual(sync1.touched_sessions(), frozenset())
+
+                # Now mutate ses_mutated + bump updated -> LiveBackgroundSync syncs it,
+                # invalidates db_hashes["ses_mutated"], and records ses_mutated as touched!
+                self.conn.execute(
+                    "UPDATE session_v2 SET title = 'Mutated v2', time_updated = 200 "
+                    "WHERE id = 'ses_mutated'"
+                )
+                self.conn.commit()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if sync1.metrics()["synced_count"] >= 1:
+                        break
+                    time.sleep(0.03)
+                self.assertEqual(sync1.metrics()["synced_count"], 1)
+                self.assertNotIn(
+                    "ses_mutated", box.session_state(self.ws_path).get("db_hashes", {})
+                )
+            finally:
+                stop1 = sync1.stop(timeout=10.0)
+            self.assertTrue(stop1["clean_stop"])
+            self.assertEqual(stop1["touched_sessions"], ["ses_mutated"])
+            self.assertNotIn("ses_untouched", stop1["touched_sessions"])
+
+            # Phase 2: Fresh LiveBackgroundSync starts with export_digests ALREADY populated ->
+            # uses export_checked(if_not_match=...) and hits unchanged=True!
+            checked_calls.clear()
+            sync2 = lhs.LiveBackgroundSync(
+                box,
+                self.ws_path,
+                self.data,
+                self.srv.endpoint,
+                stop_token=self.stop_token,
+                poll_interval=0.03,
+                cooldown_polls=2,
+                max_sessions_per_cycle=4,
+                executable="/usr/bin/true",
+                host_env=self.host_env,
+                state_root=self.state_root,
+                worker_factory=factory,
+                expected_version="2.5.1",
+            )
+            sync2.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if len(checked_calls) >= 2:
+                        break
+                    time.sleep(0.03)
+            finally:
+                stop2 = sync2.stop(timeout=10.0)
+            self.assertTrue(stop2["clean_stop"])
+            self.assertEqual(stop2["synced_count"], 0)
+            self.assertGreaterEqual(len(checked_calls), 2)
+            for _sid, inm, unchanged in checked_calls:
+                self.assertIsNotNone(inm)
+                self.assertTrue(unchanged)
+
+
+@unittest.skipUnless(
+    _STOCK_OPENCODE.is_file() and os.access(_STOCK_OPENCODE, os.X_OK),
+    "stock OpenCode binary not installed at /opt/oc-box/runtime/bin/opencode",
+)
+class StockOpenCodeQuitFastSyncTests(unittest.TestCase):
+    """Real stock OpenCode v2.5.1 end-to-end verification of db_session_hashes Quit fast path."""
+
+    def test_stock_v2_cold_warm_and_single_modified_session_quit_sync(self):
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        import smoke_live_history_sync_v2 as sm
+
+        binary = str(_STOCK_OPENCODE)
+        ver_out = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        version = ver_out.stdout.strip().split()[-1].lstrip("v")
+
+        with tempfile.TemporaryDirectory(prefix="oc-stock-quitfast-") as tmp:
+            root = Path(tmp)
+            src_env = sm._isolated_env(root / "container")
+            src_env["OPENCODE_DB"] = "oc-box-v2.db"
+            host_env = sm._isolated_env(root / "host")
+            project = root / "project"
+            project.mkdir(mode=0o700)
+
+            state_root = root / "state-root"
+            ws_id = "9" * 32
+            ws_dir = state_root / "workspaces" / ws_id
+            ws_dir.mkdir(parents=True, mode=0o700)
+            (ws_dir / "controller").mkdir(mode=0o700)
+            (ws_dir / "history").mkdir(mode=0o700)
+            ws_path = ws_dir / "workspace.json"
+            data = {
+                "id": ws_id,
+                "project": str(project),
+                "opencode_version": version,
+                "container": "9" * 64,
+            }
+            ws_path.write_text(json.dumps(data), encoding="utf-8")
+            db_path = Path(src_env["XDG_DATA_HOME"]) / "opencode" / "oc-box-v2.db"
+
+            with (
+                patch.dict(os.environ, {"XDG_STATE_HOME": host_env["XDG_STATE_HOME"]}),
+                sm._stock_stdio_server(binary, src_env, project, version) as (
+                    endpoint,
+                    call,
+                ),
+            ):
+                sids = [
+                    sm._seed_session_with_messages(
+                        call,
+                        project,
+                        f"ses_stock_{i:03d}",
+                        f"Stock Session {i}",
+                        [f"prompt {i}.1", f"prompt {i}.2"],
+                    )
+                    for i in range(1, 7)
+                ]
+                self.assertTrue(db_path.is_file())
+
+                def run_stock_quit(force_full=()):
+                    counts = dict.fromkeys(
+                        (
+                            "sessions",
+                            "exported",
+                            "unchanged",
+                            "updated",
+                            "pending",
+                            "interrupted",
+                        ),
+                        0,
+                    )
+                    live = {**endpoint, "workspace": ws_id}
+                    with lhs.LiveExportWorker(
+                        endpoint,
+                        str(project),
+                        local=True,
+                        version=version,
+                        db_path=str(db_path),
+                    ) as worker:
+                        t_live = workspace_service.CONNECTION.set(live)
+                        t_worker = box._LIVE_EXPORT_WORKER.set(worker)
+                        t_quit = box._QUIT_EXPORT_CONNECTION.set(live)
+                        t_force = box._QUIT_FORCE_FULL_SESSIONS.set(force_full)
+                        try:
+                            with (
+                                patch.object(
+                                    box,
+                                    "host_command",
+                                    return_value=[binary, "--pure", "import"],
+                                ),
+                                patch.object(
+                                    box, "private_host_env", return_value=host_env
+                                ),
+                                patch.object(
+                                    box, "state_root", return_value=state_root
+                                ),
+                            ):
+                                box._sync_sessions(
+                                    ws_path,
+                                    data,
+                                    time.monotonic(),
+                                    "private-endpoint",
+                                    counts,
+                                )
+                        finally:
+                            box._QUIT_FORCE_FULL_SESSIONS.reset(t_force)
+                            box._QUIT_EXPORT_CONNECTION.reset(t_quit)
+                            box._LIVE_EXPORT_WORKER.reset(t_worker)
+                            workspace_service.CONNECTION.reset(t_live)
+                    return counts
+
+                # 1. Cold Quit syncs all 6 sessions to real stock host DB & seeds db_hashes!
+                c1 = run_stock_quit()
+                self.assertEqual(c1["sessions"], 6)
+                self.assertEqual(c1["exported"], 6)
+                self.assertEqual(c1["updated"], 6)
+                st1 = box.session_state(ws_path)
+                self.assertEqual(set(st1["db_hashes"]), set(sids))
+
+                # 2. Warm Quit with 0 changes -> 0 HTTP exports!
+                c2 = run_stock_quit()
+                self.assertEqual(c2["sessions"], 6)
+                self.assertEqual(c2["exported"], 0)
+                self.assertEqual(c2["unchanged"], 6)
+                self.assertEqual(c2["updated"], 0)
+
+                # 3. Modify 1 real session via stock OpenCode API -> ONLY 1 HTTP export & 1 update!
+                mod_sid = sids[2]
+                call(
+                    "PATCH",
+                    f"/api/session/{mod_sid}",
+                    {"title": "Stock Session 3 Updated"},
+                )
+                c3 = run_stock_quit()
+                self.assertEqual(c3["sessions"], 6)
+                self.assertEqual(c3["exported"], 1)
+                self.assertEqual(c3["unchanged"], 5)
+                self.assertEqual(c3["updated"], 1)
+
+                # Verify updated host copy in real stock host DB!
+                st3 = box.session_state(ws_path)
+                archive_id = st3["host_sessions"][mod_sid]
+                rb = host_archive_service.readback_session_direct(
+                    binary,
+                    host_env,
+                    ws_dir / "controller",
+                    archive_id,
+                    expected_version=version,
+                )
+                self.assertEqual(
+                    rb["info"]["title"], "[oc-box project] Stock Session 3 Updated"
+                )
+
+                # 4. Warm Quit again -> 0 HTTP exports!
+                c4 = run_stock_quit()
+                self.assertEqual(c4["exported"], 0)
+                self.assertEqual(c4["unchanged"], 6)
+                self.assertEqual(c4["updated"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
