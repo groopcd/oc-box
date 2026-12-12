@@ -179,6 +179,11 @@ class FeaturesSidebarPackagingAndPreferencesTests(unittest.TestCase):
         self.assertEqual(payload["features"]["live_history_sync"], "active")
         self.assertEqual(payload["features"]["activity_timeline"], "armed")
         self.assertEqual(payload["features"]["inline_timestamps"], "off")
+        self.assertRegex(
+            payload["version"], r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+        )
+        self.assertNotIn("dev", payload["version"])
+        self.assertNotIn("+", payload["version"])
 
         tui_argv = [
             box.CONTAINER_OPENCODE,
@@ -333,6 +338,10 @@ class FeaturesSidebarPackagingAndPreferencesTests(unittest.TestCase):
             {"v": 1, "role": "owner", "features": 123},
             {"role": "owner", "features": dict(valid["features"])},
             {**valid, "extra": True},
+            {**valid, "version": "1.9.839.dev0"},
+            {**valid, "version": "1.9.839+gabcdef0"},
+            {**valid, "version": "v1.9.839"},
+            {**valid, "version": 123},
         ):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(box.BoxError, "features sidebar"):

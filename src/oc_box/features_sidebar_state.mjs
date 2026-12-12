@@ -31,6 +31,7 @@ const ALLOWED_STATES = Object.freeze({
 })
 
 const ROLES = new Set(["owner", "client"])
+const SHORT_VERSION_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/
 const RUNTIME_HOOK_KEYS = new Set([
   "host_file_open",
   "activity_timeline",
@@ -112,8 +113,21 @@ export function parseFeaturesEnv(raw, envFlags = {}) {
   }
   if (!plainObject(parsed)) return null
   const topKeys = Object.keys(parsed)
-  if (topKeys.length !== 3 || parsed.v !== 1 || !ROLES.has(parsed.role)) {
+  const hasVersion = Object.prototype.hasOwnProperty.call(parsed, "version")
+  const expectedTopKeys = hasVersion ? 4 : 3
+  if (
+    topKeys.length !== expectedTopKeys ||
+    parsed.v !== 1 ||
+    !ROLES.has(parsed.role)
+  ) {
     return null
+  }
+  let version = null
+  if (hasVersion) {
+    if (typeof parsed.version !== "string" || !SHORT_VERSION_RE.test(parsed.version)) {
+      return null
+    }
+    version = parsed.version
   }
   if (!plainObject(parsed.features)) return null
   const featureKeys = Object.keys(parsed.features)
@@ -138,6 +152,7 @@ export function parseFeaturesEnv(raw, envFlags = {}) {
   return Object.freeze({
     v: 1,
     role: parsed.role,
+    ...(version ? { version } : {}),
     features: Object.freeze(features),
   })
 }

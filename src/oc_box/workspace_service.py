@@ -736,10 +736,17 @@ _FEATURES_SIDEBAR_ALLOWED = {
 }
 
 
+_FEATURES_SIDEBAR_VERSION_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$", re.ASCII
+)
+
+
 def _encode_features_sidebar(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid features sidebar payload.")
+    keys = set(payload)
     if (
-        not isinstance(payload, dict)
-        or set(payload) != {"v", "role", "features"}
+        keys not in ({"v", "role", "features"}, {"v", "role", "version", "features"})
         or type(payload["v"]) is not int
         or payload["v"] != 1
         or payload["role"] not in _FEATURES_SIDEBAR_ROLES
@@ -747,16 +754,25 @@ def _encode_features_sidebar(payload):
         or set(payload["features"]) != set(_FEATURES_SIDEBAR_ALLOWED)
     ):
         raise ValueError("Invalid features sidebar payload.")
+    version = None
+    if "version" in payload:
+        ver = payload["version"]
+        if (
+            not isinstance(ver, str)
+            or _FEATURES_SIDEBAR_VERSION_RE.fullmatch(ver) is None
+        ):
+            raise ValueError("Invalid features sidebar version.")
+        version = ver
     features = {}
     for key, allowed in _FEATURES_SIDEBAR_ALLOWED.items():
         val = payload["features"][key]
         if not isinstance(val, str) or val not in allowed:
             raise ValueError("Invalid features sidebar state.")
         features[key] = val
-    encoded = json.dumps(
-        {"v": 1, "role": payload["role"], "features": features},
-        separators=(",", ":"),
-    )
+    encoded_obj = {"v": 1, "role": payload["role"], "features": features}
+    if version is not None:
+        encoded_obj["version"] = version
+    encoded = json.dumps(encoded_obj, separators=(",", ":"))
     if len(encoded.encode("utf-8")) > _FEATURES_SIDEBAR_MAX_BYTES:
         raise ValueError("Features sidebar payload exceeds byte limit.")
     return encoded

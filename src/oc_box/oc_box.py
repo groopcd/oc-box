@@ -845,6 +845,26 @@ def configure_features_sidebar(path, data, args, version, *, saved=None, persist
     args._features_sidebar_resolved = True
 
 
+def _short_oc_box_version():
+    """Return numeric MAJOR.MINOR.PATCH for display (no .dev0 or +gHASH suffix)."""
+    if __package__:
+        from .version_info import get_version_info
+    else:
+        from version_info import get_version_info
+    try:
+        raw = get_version_info(APP).get("version")
+    except Exception:
+        return None
+    if not isinstance(raw, str):
+        return None
+    match = re.match(
+        r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:$|[.+])",
+        raw,
+        re.ASCII,
+    )
+    return ".".join(match.groups()) if match else None
+
+
 def _client_features_sidebar_payload(
     args,
     data,
@@ -925,7 +945,8 @@ def _client_features_sidebar_payload(
             "owner_only" if saved_addons.get("inline-timestamps", False) else "off"
         )
 
-    return {
+    short_version = _short_oc_box_version()
+    payload = {
         "v": 1,
         "role": "owner" if ui_owner else "client",
         "features": {
@@ -938,6 +959,9 @@ def _client_features_sidebar_payload(
             "inline_timestamps": inline_state,
         },
     }
+    if short_version is not None:
+        payload["version"] = short_version
+    return payload
 
 
 def validate_host_file_open(args, version=None, data=None):
