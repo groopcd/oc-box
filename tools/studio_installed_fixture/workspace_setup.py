@@ -227,7 +227,11 @@ class _CaseStore:
             and row["Architecture"] == "amd64"
             and row["Os"] == "linux"
         )
-        self._command(("tag", image, box.DISTROS["tumbleweed"][0]), deadline)
+        target_tag = box.DISTROS["tumbleweed"][0]
+        self._command(("tag", image, target_tag), deadline)
+        for existing in row.get("RepoTags") or ():
+            if existing != target_tag:
+                self._command(("untag", image, existing), deadline)
         self.inventory((None, None, image), deadline)
 
     def _inspect(self, data, container, deadline):
