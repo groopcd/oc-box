@@ -34,6 +34,13 @@ test("parseFeaturesEnv accepts valid closed snapshots and cross-checks armed hoo
   assert.equal(snap.features.host_file_open, "armed")
   assert.equal(snap.features.activity_timeline, "armed")
 
+  const withVer = parseFeaturesEnv(
+    JSON.stringify({ ...basePayload, version: "1.9.839" }),
+    { filePreviewRoots: true, activityTimeline: true },
+  )
+  assert.ok(withVer)
+  assert.equal(withVer.version, "1.9.839")
+
   // Armed hooks without matching launch env flags fail closed to unavailable.
   const allArmed = {
     ...basePayload,
@@ -61,6 +68,9 @@ test("parseFeaturesEnv rejects invalid schema, unknown keys, bad enums, and over
   assert.equal(parseFeaturesEnv(JSON.stringify({ ...basePayload, v: "1" })), null)
   assert.equal(parseFeaturesEnv(JSON.stringify({ ...basePayload, role: "admin" })), null)
   assert.equal(parseFeaturesEnv(JSON.stringify({ ...basePayload, extra: true })), null)
+  for (const badVer of ["1.9.839.dev0", "1.9.839+gabc", "v1.9.839", "01.9.8", "1.9", "", 123, null]) {
+    assert.equal(parseFeaturesEnv(JSON.stringify({ ...basePayload, version: badVer })), null)
+  }
 
   const missingKey = { ...basePayload, features: { ...basePayload.features } }
   delete missingKey.features.host_drop
