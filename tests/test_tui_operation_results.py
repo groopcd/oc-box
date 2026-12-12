@@ -93,16 +93,15 @@ class OperationResultTests(unittest.TestCase):
             child = root / "tui_operations.py"
             child.write_text("""import json,os,signal,sys,time
 result=int(sys.argv[sys.argv.index("--result-fd")+1])
-def cancelled(number,frame):
- time.sleep(0.65)
- notice={"title":"Synthetic cancellation","message":"Cleanup completed","severity":"information","timeout":8.0}
- os.write(result,json.dumps({"code":130,"notice":notice}).encode())
- print("CLEANUP_FINISHED",flush=True)
- raise SystemExit(130)
-signal.signal(signal.SIGINT,cancelled)
+signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT})
 signal.alarm(8)
-print("READY",flush=True)
-while True: signal.pause()
+os.write(1,b"READY\\n")
+signal.sigwait({signal.SIGINT})
+time.sleep(0.65)
+notice={"title":"Synthetic cancellation","message":"Cleanup completed","severity":"information","timeout":8.0}
+os.write(result,json.dumps({"code":130,"notice":notice}).encode())
+os.write(1,b"CLEANUP_FINISHED\\n")
+raise SystemExit(130)
 """)
             # CI imports from PYTHONPATH rather than an editable install. Give
             # this isolated test driver the exact subject package parent; the

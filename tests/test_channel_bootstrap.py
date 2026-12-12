@@ -223,8 +223,11 @@ class ChannelBootstrapTests(unittest.TestCase):
                                 return io.BytesIO(b"x" * (4 * 1024 * 1024 + 1))
                             if req.full_url == {RELEASES + "/latest"!r}:
                                 body = spec["latest"]
+                            elif req.full_url.startswith({RELEASES + "/tags/"!r}):
+                                tag = req.full_url.rsplit("/", 1)[1]
+                                body = spec.get("tags", {{}})[tag]
                             else:
-                                prefix = {RELEASES + "?per_page=100&page="!r}
+                                prefix = {RELEASES + "?per_page=30&page="!r}
                                 assert req.full_url.startswith(prefix), req.full_url
                                 page = int(req.full_url[len(prefix):])
                                 body = spec["pages"][page - 1]
@@ -390,11 +393,14 @@ class ChannelBootstrapTests(unittest.TestCase):
                 self.assertFalse(self.git_log.exists())
                 self.assertEqual(target.read_text(), content)
 
-    def test_devel_uses_numeric_maximum_across_complete_pages_and_supports_extras(self):
+    def test_devel_uses_numeric_maximum_across_pages_with_early_stop_and_supports_extras(
+        self,
+    ):
         ignored = release("v99.0.0.dev0", draft=True, prerelease=True)
         self.discovery["pages"] = [
-            [release("v1.7.9.dev0", prerelease=True)] + [ignored] * 99,
+            [ignored] * 30,
             [
+                release("v1.7.9.dev0", prerelease=True),
                 release("v1.7.10.dev0", prerelease=True),
                 release("v9.0.0.dev0"),  # Flag mismatch.
                 release("v9.0.0", prerelease=True),  # Final tag mismatch.
@@ -403,7 +409,10 @@ class ChannelBootstrapTests(unittest.TestCase):
                 release("v01.7.99.dev0", prerelease=True),
                 release("v99.0.0.dev0", draft=0, prerelease=True),
                 release("v99.0.0.dev0", prerelease=1),
+                *[ignored] * 21,
             ],
+            # Page 3 must never be fetched once page 2 yields a valid devel release.
+            [release("v1.7.1.dev0", prerelease=True)],
         ]
         result = self.run_bootstrap("--with-vault", "--devel", "--with-tui")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -433,7 +442,7 @@ class ChannelBootstrapTests(unittest.TestCase):
         self.assertEqual(clone[clone.index("--branch") + 1], "devel")
         self.assertEqual(
             [call["url"] for call in self.records(self.api_log)],
-            [RELEASES + f"?per_page=100&page={page}" for page in (1, 2)],
+            [RELEASES + f"?per_page=30&page={page}" for page in (1, 2)],
         )
 
     def test_invalid_and_contradictory_options_refuse_before_discovery(self):
@@ -602,24 +611,27 @@ class ChannelBootstrapTests(unittest.TestCase):
             [[release("v1.6.51")]],
             [{}],
             [[None]],
-            [[release("v1.7.52.dev0", prerelease=True)] * 101],
+            [[release("v1.7.52.dev0", prerelease=True)] * 31],
         ):
             with self.subTest(pages=pages):
                 self.discovery["pages"] = pages
                 self.assert_refused(self.run_bootstrap("--devel"))
                 self.assertFalse(self.git_log.exists())
 
-    def test_full_tenth_page_refuses_incomplete_inventory_even_with_candidate(self):
-        self.discovery["pages"] = [
-            [release("v1.7.52.dev0", prerelease=True)] * 100
-        ] * 10
-        self.assert_refused(self.run_bootstrap("--devel"), "pagination limit")
-        self.assertEqual(len(self.records(self.api_log)), 10)
-        self.assertFalse(self.git_log.exists())
+    def test_full_pages_with_devel_on_page_one_stops_in_one_request(self):
+        # Even when 10+ full pages exist behind page 1 (1,000+ releases), discovery
+        # stops immediately on page 1 instead of failing on a pagination limit.
+        self.discovery["pages"] = [[release("v1.7.52.dev0", prerelease=True)] * 30] * 12
+        result = self.run_bootstrap("--devel")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.records(self.api_log)), 1)
+        self.assertEqual(
+            json.loads(self.installed.read_text())["commit"], self.devel_commit
+        )
 
     def test_short_tenth_page_completes_inventory(self):
         self.discovery["pages"] = [
-            [release("v99.0.0.dev0", draft=True, prerelease=True)] * 100
+            [release("v99.0.0.dev0", draft=True, prerelease=True)] * 30
         ] * 9 + [[release("v1.7.52.dev0", prerelease=True)]]
         result = self.run_bootstrap("--devel")
         self.assertEqual(result.returncode, 0, result.stderr)

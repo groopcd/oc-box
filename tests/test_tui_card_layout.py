@@ -1,5 +1,6 @@
 """Synthetic layout and explicit-action contracts for the card dashboard."""
 
+import asyncio
 import copy
 from contextlib import ExitStack
 import importlib.util
@@ -180,10 +181,31 @@ class CardLayoutTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertTrue(inspector.collapsed)
                 self.assertEqual(inspector.region.x, table.region.x)
+                button = app.query_one("#scan-storage")
                 inspector.collapsed = False
-                app.query_one("#scan-storage").scroll_visible(animate=False)
-                await pilot.pause()
-                self.fully_visible(app, app.query_one("#scan-storage"))
+
+                # Expansion relayout and the title's automatic scroll are
+                # deferred; wait for real compositor geometry before testing
+                # whether the action can be brought fully into view.
+                async def reveal_scan():
+                    while True:
+                        await pilot.pause(0.01)
+                        if button.region:
+                            geometry = app.screen.find_widget(button)
+                            if (
+                                geometry.region.intersection(geometry.clip)
+                                == geometry.region
+                            ):
+                                return
+                            button.scroll_visible(animate=False)
+
+                try:
+                    await asyncio.wait_for(reveal_scan(), timeout=3)
+                except asyncio.TimeoutError:
+                    self.fail(
+                        "The storage scan action remained clipped after expansion."
+                    )
+                self.fully_visible(app, button)
                 self.assertTrue(app.read_only)
                 self.assertIsNone(app.catalog)
 

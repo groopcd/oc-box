@@ -15,13 +15,13 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # Keep time for the build and isolated installation checks after the full
-    # Python 3.10 regression suite on slower hosted runners.
-    timeout-minutes: 35
+    # Sharded and parallelized across runner vCPUs via tools/run_tests.py.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python: ['3.10', '3.13']
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -46,29 +46,20 @@ jobs:
             "$RUNNER_TEMP/tests/bin/python" -m pip install 'Pillow>=13,<14'
           fi
       - name: Run unit and documentation regressions
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          set -o pipefail
-          log="$RUNNER_TEMP/oc-box-unittest.log"
-          if ! "$RUNNER_TEMP/tests/bin/python" -B -m unittest discover -s tests -v 2>&1 | tee "$log"; then
-            # Report only unittest identifiers, never traceback/error bodies.
-            python -B - "$log" <<'PY'
-          import re, sys
-          with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
-              count = 0
-              for line in log:
-                  match = re.match(r"^(FAIL|ERROR): (test_[A-Za-z0-9_]+) \(([A-Za-z0-9_.]+)\)", line)
-                  if match and count < 20:
-                      kind, test, suite = match.groups()
-                      print(f"::error title=Python regression::{kind}: {suite}.{test}")
-                      count += 1
-          PY
-            exit 1
-          fi
+          "$RUNNER_TEMP/tests/bin/python" -B tools/run_tests.py -s tests \
+            --workers auto \
+            --shard "$SHARD/2" \
+            --github-annotations
       - name: Check committed manuals and source whitespace
+        if: matrix.shard == 1
         run: |
           python tools/build_docs.py --check
           git diff --check
       - name: Build Python distributions
+        if: matrix.shard == 1
         run: |
           python -m venv "$RUNNER_TEMP/build"
           "$RUNNER_TEMP/build/bin/python" -m pip install build twine
