@@ -486,7 +486,7 @@ class MirrorWatch:
 
 
 @contextmanager
-def watch_synthetic_mirror(handoff, path, *, deadline):
+def watch_synthetic_mirror(handoff, path, *, deadline, existing=False):
     """Enroll only the fresh stock case's marker files, before the owner starts."""
     try:
         loader = __spec__.loader
@@ -534,21 +534,35 @@ def watch_synthetic_mirror(handoff, path, *, deadline):
                 for name in (archive._CHECKPOINT, *archive._HISTORY_JOURNAL)
             )
             _require(not any(map(os.path.lexists, absent)))
-            store.mkdir(mode=0o700)
-            history.mkdir(mode=0o700)
             markers = (
                 store / "opencode.db",
                 store / "opencode.db-wal",
                 store / "opencode.db-shm",
                 history / "ses_studio_external_mirror.json",
             )
-            for marker in markers:
-                with marker.open("xb") as stream:
-                    stream.write(
+            if existing:
+                for marker in markers:
+                    expected = (
                         b"Synthetic external mirror sentinel: "
                         + marker.name.encode("ascii")
                         + b"\n"
                     )
+                    m_pin = pin(marker)
+                    fd = os.open(
+                        f"/proc/self/fd/{m_pin.fd}", prepared._READ | os.O_NOATIME
+                    )
+                    with os.fdopen(fd, "rb") as stream:
+                        _require(stream.read(len(expected) + 1) == expected)
+            else:
+                store.mkdir(mode=0o700)
+                history.mkdir(mode=0o700)
+                for marker in markers:
+                    with marker.open("xb") as stream:
+                        stream.write(
+                            b"Synthetic external mirror sentinel: "
+                            + marker.name.encode("ascii")
+                            + b"\n"
+                        )
             watch = MirrorWatch(
                 stack,
                 (

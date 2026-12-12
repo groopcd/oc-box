@@ -3742,7 +3742,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                         )
                         post_mirror = files.enter_context(
                             store_mod.watch_synthetic_mirror(
-                                handoff, reg_path, deadline=deadline
+                                handoff, reg_path, deadline=deadline, existing=True
                             )
                         )
                     if name == "brave":
