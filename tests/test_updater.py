@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from oc_box import installation, oc_box as box, updater
+from oc_box import install_ownership, installation, oc_box as box, updater
 from oc_box.version_info import VERSION_SERIES, get_version_info
 
 APP = Path(__file__).resolve().parents[1]
@@ -740,7 +740,7 @@ class UpdateTests(unittest.TestCase):
                 )
                 self.assertFalse((second / "vault-support.json").exists())
                 self.assertTrue(second.is_dir())
-                self.assertTrue(first.is_dir())
+                self.assertFalse(first.exists())
                 enabled_wrapper = (self.home / ".local/bin/oc-box").read_bytes()
                 self.assertIsNone(active.upgrade(APP, with_vault=True))
                 self.assertEqual(
@@ -769,10 +769,17 @@ class UpdateTests(unittest.TestCase):
                 "tag": "v1.7.2.dev0",
                 "channel": "devel",
             }
+            # Simulate a running launcher still holding a shared use lock on
+            # `second` while switching channels; `second` must be preserved
+            # even when older idle releases are pruned.
+            import fcntl
+
             with (
                 patch.object(active, "git", side_effect=transport),
                 contextlib.redirect_stdout(io.StringIO()),
+                (second / install_ownership.USE_LOCK).open("rb") as use_lock,
             ):
+                fcntl.flock(use_lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
                 development = active.upgrade(APP, channel="devel")
                 self.assertEqual(get_version_info(target)["commit"], development_commit)
                 self.assertTrue(
@@ -783,6 +790,7 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(get_version_info(target)["commit"], expected)
             self.assertTrue(development.is_dir())
             self.assertTrue(second.is_dir())
+            self.assertFalse(first.exists())
             self.assertNotEqual(second, stable)
             self.assertEqual(retained.read_text(), "unchanged private history")
             self.assertEqual(

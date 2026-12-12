@@ -71,6 +71,7 @@ oc-box logs --journald [--project PATH | --workspace ID] [--level LEVEL | --verb
 oc-box logs [--log-dir PATH] --path
 oc-box tui [--project PATH | --workspace ID] [--read-only] [--demo]
 oc-box upgrade [--check | --force] [--stable | --devel] [--vault] [--tui]
+oc-box upgrade --rollback [--check]
 oc-box upgrade --auto-update on|off
 oc-box --uninstall [--dry-run]
 oc-box --uninstall --full [--dry-run]  # reports incomplete cleanup
@@ -798,6 +799,8 @@ oc-box upgrade --devel --tui    # Add dashboard dependencies independently
 oc-box upgrade --devel --vault --tui
 oc-box upgrade                  # Follow the saved channel
 oc-box upgrade --force          # Reinstall from the owning channel
+oc-box upgrade --rollback --check
+oc-box upgrade --rollback       # Switch back to the retained previous local release (GitHub install)
 oc-box upgrade --stable
 oc-box upgrade --auto-update on
 oc-box upgrade --auto-update off
@@ -817,7 +820,7 @@ Normal updates do not silently downgrade. An explicit channel switch may select 
 
 Exact v1.6.60 needs one plain @code{oc-box upgrade} before channel-selection flags. Genuinely pre-channel 1.7 GitHub installations need the channel-aware bootstrap with an explicit channel; their old ahead-of-master check can retain the development build. Older package installations can first update with their owning manager. See [update channels](update-channels.md) for the bootstrap and package examples.
 
-The installer stages a complete release under @code{~/.local/share/oc-box/releases/}, including license and manuals, before switching the launcher. New processes use the new version; active launchers keep their original release path and lazy-load its original modules. Old release directories are retained and have no automatic garbage collection. @code{current} and compatible top-level installed paths point to the activated release. An older flat installation is migrated; its old manuals are preserved as @code{legacy-docs}. No workspaces or credentials are migrated/deleted.
+The installer stages a complete release under @code{~/.local/share/oc-box/releases/}, including license and manuals, before switching the launcher. New processes use the new version; active launchers keep their original release path and lazy-load its original modules. After activation, unused older release directories beyond the active release and the single most recent previous release are automatically pruned (any release still held open by a running launcher's @code{.install-use.lock} is preserved until a later upgrade after it exits). @code{oc-box upgrade --rollback} switches an active GitHub installation back to that retained previous local release offline (leaving the deactivated release as the new rollback target; workspace data is not rolled back). @code{current} and compatible top-level installed paths point to the activated release. An older flat installation is migrated; its old manuals are preserved as @code{legacy-docs}. No workspaces or credentials are migrated/deleted.
 
 GitHub automatic updates are off by default and follow the saved release channel. On supported filesystems, new installer receipts retain persistent filesystem identity so a device-number change alone does not interrupt verified handoff. An older receipt that already mismatches cannot prove that identity; use @code{oc-box upgrade --force} from the active GitHub launcher, or rerun the verified installer once. This does not change workspace registrations. @code{--auto-update on} saves @code{auto_update: true} in the existing host oc-box configuration, retaining settings such as @code{pass_env}. The verified active launcher checks before Podman/workspace setup. The installer rechecks the active source, and only a compatible, verified target continues with the same arguments, holding its use lock across the restart. Use explicit upgrade for a target without the automatic handoff protocol. A retained copy using this protocol does not update or recreate a missing installation. No background daemon, active-session update, or automatic check for list/status/terminal/reset/purge is introduced. Direct source-checkout launches skip automatic updates. A concurrent check does not block another normal launcher. Network/download failures are reported and the normal launch continues with the installed version; explicit upgrade failures return nonzero. Package automatic updates remain disabled: @code{--auto-update on} refuses package ownership, while @code{off} prints package-manager guidance without changing the GitHub installation's setting. Automatic-update settings cannot be combined with channel selectors, @code{--check}, @code{--vault} or @code{--tui}.
 
@@ -1206,6 +1209,10 @@ With @code{upgrade}, preview the saved or explicitly selected published channel 
 @section --force
 
 With @code{upgrade}, reinstall the selected published release even when already current. This uses the verified GitHub installation or the verified Python package manager and preserves supported extras. It does not permit an implicit downgrade or change workspace state. Cannot be combined with @code{--check} or @code{--auto-update}. Example: @code{oc-box upgrade --force}.
+
+@section --rollback
+
+With @code{upgrade} (active GitHub installations only), switch the launcher, manuals, and Bash completion back to the retained previous local release under @code{~/.local/share/oc-box/releases/} without contacting GitHub. With @code{--check}, preview the rollback target without modifying the installation. Leaves the just-deactivated release intact as the new rollback target so running @code{--rollback} again toggles back. Does not roll back workspace or session state. Because the retained release keeps its original install receipt, automatic updates and automated @code{--uninstall} pause until you run @code{oc-box upgrade} or @code{oc-box upgrade --force}. Mutually exclusive with @code{--force}, @code{--stable}, @code{--devel}, @code{--vault}, @code{--tui}, and @code{--auto-update}. Python-package installations should pin or reinstall an earlier version through @code{pipx}, @code{uv tool}, or @code{pip} instead. Example: @code{oc-box upgrade --rollback --check} or @code{oc-box upgrade --rollback}.
 
 @section --stable
 

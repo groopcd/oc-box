@@ -485,6 +485,592 @@ def _lock_file(path, flags):
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
 
 
+KEEP_PREVIOUS_RELEASES = 1
+_MAX_PRUNE_DEPTH = 64
+_MAX_BUILD_INFO_BYTES = 65536
+_MAX_ROLLBACK_ASSET_BYTES = 8 * 1024 * 1024
+_READ_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_OPEN_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _dir_entry_stat(parent_fd, name):
+    return os.lstat(name, dir_fd=parent_fd)
+
+
+def _read_verified_file(parent_fd, name, *, root_dev, uid, max_bytes, mode=None):
+    """Read bounded bytes from a regular owned file under parent_fd without following symlinks."""
+    fd = None
+    try:
+        fd = os.open(name, _READ_FILE_FLAGS, dir_fd=parent_fd)
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != uid
+            or info.st_dev != root_dev
+            or info.st_size > max_bytes
+            or (mode is not None and stat.S_IMODE(info.st_mode) != mode)
+        ):
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        return info, raw
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _inspect_release_dir(cand_fd, *, root_dev, uid, require_strict_modes=False):
+    """Return (mtime_ns, build_dict) if cand_fd is an owned oc-box release dir, else None."""
+    try:
+        dir_info = os.fstat(cand_fd)
+    except OSError:
+        return None
+    if (
+        not stat.S_ISDIR(dir_info.st_mode)
+        or dir_info.st_uid != uid
+        or dir_info.st_dev != root_dev
+        or (require_strict_modes and stat.S_IMODE(dir_info.st_mode) & 0o077 != 0)
+    ):
+        return None
+    py_fd = None
+    try:
+        py_fd = os.open("oc_box.py", _READ_FILE_FLAGS, dir_fd=cand_fd)
+        py_info = os.fstat(py_fd)
+        if (
+            not stat.S_ISREG(py_info.st_mode)
+            or py_info.st_uid != uid
+            or py_info.st_dev != root_dev
+            or (require_strict_modes and stat.S_IMODE(py_info.st_mode) != 0o644)
+        ):
+            return None
+    except OSError:
+        return None
+    finally:
+        if py_fd is not None:
+            os.close(py_fd)
+    meta = _read_verified_file(
+        cand_fd,
+        "build-info.json",
+        root_dev=root_dev,
+        uid=uid,
+        max_bytes=_MAX_BUILD_INFO_BYTES,
+        mode=0o644 if require_strict_modes else None,
+    )
+    if meta is None:
+        return None
+    meta_info, raw = meta
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if (
+        not isinstance(parsed, dict)
+        or not isinstance(parsed.get("version"), str)
+        or not parsed["version"]
+        or not isinstance(parsed.get("commit"), str)
+    ):
+        return None
+    return max(dir_info.st_mtime_ns, meta_info.st_mtime_ns), parsed
+
+
+def _is_verified_release_dir(cand_fd, *, root_dev, uid):
+    """Return mtime_ns if cand_fd is an owned oc-box release dir, else None."""
+    inspected = _inspect_release_dir(cand_fd, root_dev=root_dev, uid=uid)
+    return None if inspected is None else inspected[0]
+
+
+def _legacy_release_in_use(release_path, *, uid):
+    """Fail-safe /proc scan for pre-USE_LOCK legacy releases; True means keep."""
+    needle = os.fsencode(str(release_path))
+    needle_slash = needle + b"/"
+    needle_nul = needle + b"\x00"
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return True
+    my_pid = str(os.getpid())
+    if my_pid not in entries:
+        return True
+    for entry in entries:
+        if not entry.isdigit() or entry == my_pid:
+            continue
+        proc_dir = "/proc/" + entry
+        try:
+            proc_info = os.stat(proc_dir)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return True
+        if proc_info.st_uid != uid:
+            continue
+        try:
+            with open(proc_dir + "/cmdline", "rb") as stream:
+                cmdline = stream.read(65536)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return True
+        if (
+            needle_slash in cmdline
+            or needle_nul in cmdline
+            or cmdline.endswith(needle)
+        ):
+            return True
+    return False
+
+
+def _rmtree_dir_fd(dir_fd, *, root_dev, uid, skip=frozenset(), depth=0):
+    """Recursively clear dir_fd without following symlinks or crossing mounts."""
+    if depth > _MAX_PRUNE_DEPTH:
+        raise OSError("Release directory exceeded safe recursion depth.")
+    for name in os.listdir(dir_fd):
+        if name in skip:
+            continue
+        info = _dir_entry_stat(dir_fd, name)
+        if info.st_dev != root_dev:
+            raise OSError("Refusing to cross filesystem boundary during release prune.")
+        if info.st_uid != uid:
+            raise OSError("Refusing to remove foreign-owned entry.")
+        if stat.S_ISDIR(info.st_mode):
+            child_fd = os.open(name, _OPEN_DIR_FLAGS, dir_fd=dir_fd)
+            try:
+                child_info = os.fstat(child_fd)
+                if (
+                    not stat.S_ISDIR(child_info.st_mode)
+                    or child_info.st_dev != root_dev
+                    or child_info.st_uid != uid
+                ):
+                    raise OSError("Directory changed during release prune.")
+                _rmtree_dir_fd(
+                    child_fd, root_dev=root_dev, uid=uid, depth=depth + 1
+                )
+            finally:
+                os.close(child_fd)
+            os.rmdir(name, dir_fd=dir_fd)
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+
+
+def prune_old_releases(
+    releases_dir, *, active_release, keep_previous=KEEP_PREVIOUS_RELEASES
+):
+    """Remove unused old immutable releases safely without disturbing running ones."""
+    if __package__:
+        from . import install_ownership
+    else:
+        import install_ownership
+
+    if type(keep_previous) is not int or keep_previous < 0:
+        return 0
+    uid = os.geteuid()
+    active_name = Path(active_release).name
+    try:
+        releases_fd = os.open(releases_dir, _OPEN_DIR_FLAGS)
+    except OSError:
+        return 0
+    removed = 0
+    try:
+        try:
+            root_info = os.fstat(releases_fd)
+            if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != uid:
+                return 0
+            root_dev = root_info.st_dev
+            entries = os.listdir(releases_fd)
+        except OSError:
+            return 0
+        candidates = []
+        for name in entries:
+            if name == active_name or name.startswith("."):
+                continue
+            try:
+                cand_fd = os.open(name, _OPEN_DIR_FLAGS, dir_fd=releases_fd)
+            except OSError:
+                continue
+            try:
+                stamp = _is_verified_release_dir(
+                    cand_fd, root_dev=root_dev, uid=uid
+                )
+            finally:
+                os.close(cand_fd)
+            if stamp is not None:
+                candidates.append((stamp, name))
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _stamp, name in candidates[keep_previous:]:
+            cand_fd = None
+            lock_fd = None
+            try:
+                cand_fd = os.open(name, _OPEN_DIR_FLAGS, dir_fd=releases_fd)
+                if (
+                    _is_verified_release_dir(cand_fd, root_dev=root_dev, uid=uid)
+                    is None
+                ):
+                    continue
+                use_lock_name = install_ownership.USE_LOCK
+                has_use_lock = True
+                try:
+                    lock_fd = os.open(
+                        use_lock_name,
+                        os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                        dir_fd=cand_fd,
+                    )
+                except FileNotFoundError:
+                    has_use_lock = False
+                if has_use_lock:
+                    lock_info = os.fstat(lock_fd)
+                    if (
+                        not stat.S_ISREG(lock_info.st_mode)
+                        or lock_info.st_uid != uid
+                        or lock_info.st_dev != root_dev
+                        or lock_info.st_nlink != 1
+                    ):
+                        continue
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    cur_info = _dir_entry_stat(cand_fd, use_lock_name)
+                    if (cur_info.st_dev, cur_info.st_ino) != (
+                        lock_info.st_dev,
+                        lock_info.st_ino,
+                    ):
+                        continue
+                    _rmtree_dir_fd(
+                        cand_fd,
+                        root_dev=root_dev,
+                        uid=uid,
+                        skip=frozenset((use_lock_name,)),
+                    )
+                    os.unlink(use_lock_name, dir_fd=cand_fd)
+                    os.close(lock_fd)
+                    lock_fd = None
+                else:
+                    if _legacy_release_in_use(
+                        Path(releases_dir) / name, uid=uid
+                    ):
+                        continue
+                    _rmtree_dir_fd(cand_fd, root_dev=root_dev, uid=uid)
+                os.close(cand_fd)
+                cand_fd = None
+                os.rmdir(name, dir_fd=releases_fd)
+                removed += 1
+            except OSError:
+                continue
+            finally:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                if cand_fd is not None:
+                    try:
+                        os.close(cand_fd)
+                    except OSError:
+                        pass
+    finally:
+        os.close(releases_fd)
+    return removed
+
+
+def _inspect_rollback_candidate(
+    cand_fd, *, root_dev, uid, use_lock_name, read_assets=False
+):
+    """Verify cand_fd is a complete, owned oc-box release and optionally read assets pinned."""
+    inspected = _inspect_release_dir(
+        cand_fd, root_dev=root_dev, uid=uid, require_strict_modes=True
+    )
+    if inspected is None:
+        return None
+    stamp, build = inspected
+    use_fd = None
+    try:
+        use_fd = os.open(use_lock_name, _READ_FILE_FLAGS, dir_fd=cand_fd)
+        use_info = os.fstat(use_fd)
+        if (
+            not stat.S_ISREG(use_info.st_mode)
+            or use_info.st_uid != uid
+            or use_info.st_dev != root_dev
+            or use_info.st_nlink != 1
+            or use_info.st_size != 0
+            or stat.S_IMODE(use_info.st_mode) != 0o600
+        ):
+            return None
+    except OSError:
+        return None
+    finally:
+        if use_fd is not None:
+            os.close(use_fd)
+
+    present_links = set()
+    for name in (*PROGRAM_FILES, "build-info.json", "docs", "completions"):
+        try:
+            entry_info = os.lstat(name, dir_fd=cand_fd)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        if (
+            stat.S_ISLNK(entry_info.st_mode)
+            or entry_info.st_uid != uid
+            or entry_info.st_dev != root_dev
+        ):
+            return None
+        if name in ("docs", "completions"):
+            if not stat.S_ISDIR(entry_info.st_mode):
+                return None
+        elif not stat.S_ISREG(entry_info.st_mode):
+            return None
+        present_links.add(name)
+    if not {"oc_box.py", "build-info.json", "docs", "completions"} <= present_links:
+        return None
+
+    assets = {}
+    for folder, filename in (
+        ("docs", "oc-box.1"),
+        ("docs", "oc-box.info"),
+        ("completions", "oc-box"),
+    ):
+        sub_fd = None
+        try:
+            sub_fd = os.open(folder, _OPEN_DIR_FLAGS, dir_fd=cand_fd)
+            sub_info = os.fstat(sub_fd)
+            if (
+                not stat.S_ISDIR(sub_info.st_mode)
+                or sub_info.st_uid != uid
+                or sub_info.st_dev != root_dev
+            ):
+                return None
+            if read_assets:
+                loaded = _read_verified_file(
+                    sub_fd,
+                    filename,
+                    root_dev=root_dev,
+                    uid=uid,
+                    max_bytes=_MAX_ROLLBACK_ASSET_BYTES,
+                )
+                if loaded is None:
+                    return None
+                assets[f"{folder}/{filename}"] = loaded[1]
+            else:
+                file_fd = None
+                try:
+                    file_fd = os.open(filename, _READ_FILE_FLAGS, dir_fd=sub_fd)
+                    file_info = os.fstat(file_fd)
+                    if (
+                        not stat.S_ISREG(file_info.st_mode)
+                        or file_info.st_uid != uid
+                        or file_info.st_dev != root_dev
+                        or file_info.st_size > _MAX_ROLLBACK_ASSET_BYTES
+                    ):
+                        return None
+                finally:
+                    if file_fd is not None:
+                        os.close(file_fd)
+        except OSError:
+            return None
+        finally:
+            if sub_fd is not None:
+                os.close(sub_fd)
+    return stamp, build, present_links, assets
+
+
+def rollback_release(home, *, active_release, check=False):
+    """Switch the active GitHub launcher back to the most recent retained release."""
+    if __package__:
+        from . import host_file_open_policy, install_ownership
+    else:
+        import host_file_open_policy
+        import install_ownership
+
+    home = Path.home() if home is None else Path(home)
+    target = home / host_file_open_policy.INSTALL_PATH
+    releases = target / "releases"
+    active_path = Path(active_release)
+    active_name = active_path.name
+    uid = os.geteuid()
+
+    try:
+        target_fd = os.open(target, _OPEN_DIR_FLAGS)
+    except OSError as exc:
+        raise ValueError(
+            "The oc-box installation root is unavailable or unsafe."
+        ) from exc
+    try:
+        target_info = os.fstat(target_fd)
+        if not stat.S_ISDIR(target_info.st_mode) or target_info.st_uid != uid:
+            raise ValueError("The oc-box installation root is unavailable or unsafe.")
+        target_dev = target_info.st_dev
+        if active_path.parent != releases:
+            raise ValueError(
+                "The active release does not reside inside this installation's releases directory."
+            )
+
+        def _select_and_verify(*, read_assets):
+            try:
+                current_link = os.readlink("current", dir_fd=target_fd)
+            except OSError as exc:
+                raise ValueError(
+                    "The active oc-box release link could not be verified."
+                ) from exc
+            if current_link != f"releases/{active_name}":
+                raise ValueError(
+                    "The active installation changed; run 'oc-box upgrade --rollback' from the active launcher."
+                )
+            try:
+                releases_fd = os.open("releases", _OPEN_DIR_FLAGS, dir_fd=target_fd)
+            except OSError as exc:
+                raise ValueError(
+                    "No previous installed oc-box release is available for rollback."
+                ) from exc
+            try:
+                root_info = os.fstat(releases_fd)
+                if (
+                    not stat.S_ISDIR(root_info.st_mode)
+                    or root_info.st_uid != uid
+                    or root_info.st_dev != target_dev
+                ):
+                    raise ValueError(
+                        "The oc-box releases directory ownership is invalid."
+                    )
+                candidates = []
+                for name in os.listdir(releases_fd):
+                    if name == active_name or name.startswith("."):
+                        continue
+                    try:
+                        cand_fd = os.open(name, _OPEN_DIR_FLAGS, dir_fd=releases_fd)
+                    except OSError:
+                        continue
+                    try:
+                        inspected = _inspect_rollback_candidate(
+                            cand_fd,
+                            root_dev=target_dev,
+                            uid=uid,
+                            use_lock_name=install_ownership.USE_LOCK,
+                            read_assets=False,
+                        )
+                    finally:
+                        os.close(cand_fd)
+                    if inspected is not None:
+                        stamp, build, _links, _assets = inspected
+                        candidates.append((stamp, name, build))
+                if not candidates:
+                    raise ValueError(
+                        "No previous installed oc-box release is available for rollback."
+                    )
+                candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                _stamp, chosen_name, chosen_build = candidates[0]
+                chosen = releases / chosen_name
+                if not read_assets:
+                    return chosen, chosen_build, set(), {}
+                cand_fd = os.open(chosen_name, _OPEN_DIR_FLAGS, dir_fd=releases_fd)
+                try:
+                    verified = _inspect_rollback_candidate(
+                        cand_fd,
+                        root_dev=target_dev,
+                        uid=uid,
+                        use_lock_name=install_ownership.USE_LOCK,
+                        read_assets=True,
+                    )
+                    if verified is None:
+                        raise ValueError(
+                            "The previous oc-box release changed before rollback; nothing was changed."
+                        )
+                    _stamp2, verified_build, present_links, assets = verified
+                    return chosen, verified_build, present_links, assets
+                finally:
+                    os.close(cand_fd)
+            finally:
+                os.close(releases_fd)
+
+        if check:
+            chosen, chosen_build, _, _ = _select_and_verify(read_assets=False)
+            return chosen, chosen_build
+
+        for name in (*PROGRAM_FILES, "build-info.json", "current"):
+            destination = target / name
+            if destination.is_dir() and not destination.is_symlink():
+                raise ValueError(f"Unexpected directory in installation: {name}")
+        binary = home / host_file_open_policy.LAUNCHER
+        if binary.is_dir() and not binary.is_symlink():
+            raise ValueError("Unexpected directory at launcher path.")
+
+        with open(
+            target / host_file_open_policy.INSTALL_LOCK,
+            "a+",
+            opener=_lock_file,
+        ) as lock:
+            lock_info = os.fstat(lock.fileno())
+            if (
+                not stat.S_ISREG(lock_info.st_mode)
+                or lock_info.st_uid != uid
+                or lock_info.st_dev != target_dev
+            ):
+                raise ValueError("The oc-box installation lock is unsafe.")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            chosen, chosen_build, present_links, assets = _select_and_verify(
+                read_assets=True
+            )
+            man = home / ".local/share/man/man1/oc-box.1"
+            info = home / ".local/share/info/oc-box.info"
+            completion = home / ".local/share/bash-completion/completions/oc-box"
+            atomic_file(man, assets["docs/oc-box.1"])
+            atomic_file(info, assets["docs/oc-box.info"])
+            atomic_file(completion, assets["completions/oc-box"])
+            wrapper = host_file_open_policy.launcher_bytes(chosen)
+            current = target / "current"
+            _activate_link(
+                target / ".current-next",
+                current,
+                chosen.relative_to(target),
+                directory=True,
+            )
+            try:
+                atomic_file(binary, wrapper, 0o755)
+            except OSError:
+                try:
+                    _activate_link(
+                        target / ".current-next",
+                        current,
+                        active_path.relative_to(target),
+                        directory=True,
+                    )
+                except OSError:
+                    pass
+                raise
+            for name in (*PROGRAM_FILES, "build-info.json", "docs", "completions"):
+                destination = target / name
+                if name in present_links:
+                    if destination.is_dir() and not destination.is_symlink():
+                        continue
+                    _activate_link(
+                        target / (".next-" + name),
+                        destination,
+                        "current/" + name,
+                        directory=name in ("docs", "completions"),
+                    )
+                elif destination.is_symlink():
+                    destination.unlink()
+            utility = shutil.which("install-info") or shutil.which(
+                "install-info", path="/usr/sbin:/sbin"
+            )
+            if utility:
+                try:
+                    subprocess.run(
+                        [utility, "--info-dir=" + str(info.parent), str(info)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            return chosen, chosen_build
+    finally:
+        os.close(target_fd)
+
 def install(
     source,
     home=None,
@@ -718,7 +1304,10 @@ def install(
         install_ownership.record_inventory(
             home, release, outputs, lock_fd=lock_fd, staging=staging
         )
+        pruned = prune_old_releases(releases, active_release=release)
     print(f"Installed {binary} ({build['version']})")
+    if pruned:
+        print(f"Removed {pruned} unused old oc-box release(s).")
     if file_open_enabled:
         print(
             "Ctrl-click host file opening is on for supported native TUIs. "

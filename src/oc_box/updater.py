@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -162,6 +163,92 @@ def git(arguments, temporary, *, timeout=30):
 def current_install(root):
     target = Path.home() / ".local/share/oc-box"
     return get_version_info(target if (target / "build-info.json").is_file() else root)
+
+
+def rollback(root, *, check=False):
+    """Switch an active GitHub installation back to its most recent retained release."""
+    if __package__:
+        from . import installation
+    else:
+        import installation
+
+    if os.environ.get("OC_BOX_CONTAINER") == "1":
+        raise UpdateError(
+            "Run 'oc-box upgrade' on the host; the container cannot update its host launcher."
+        )
+    managed = package_managed(root)
+    if managed:
+        raise UpdateError(
+            package_upgrade_message(root)
+            + " Use your Python package manager to pin or reinstall an earlier version."
+        )
+    if not _regular_user():
+        raise UpdateError(
+            "Run oc-box upgrade on the host as your regular user, without sudo."
+        )
+    runtime = Path(root)
+    home = Path.home()
+    if install_ownership._runtime_home(runtime) != home:
+        raise UpdateError(
+            "Rollback applies only to an active GitHub installation, not a source checkout."
+        )
+    target = home / ".local/share/oc-box"
+    if target.is_symlink():
+        raise UpdateError("The oc-box installation root must not be a symlink.")
+
+    def require_active():
+        try:
+            install_ownership.verify_active_launcher(home, runtime)
+        except install_ownership.OwnershipError as exc:
+            raise UpdateError(str(exc)) from None
+
+    require_active()
+    current = current_install(root)
+    if check:
+        try:
+            _chosen, chosen_build = installation.rollback_release(
+                home, active_release=runtime, check=True
+            )
+        except (OSError, ValueError) as exc:
+            raise UpdateError(str(exc)) from exc
+        print("Installed oc-box: " + current["version"], flush=True)
+        print(
+            "Rollback target: " + chosen_build["version"] + " (check only).",
+            flush=True,
+        )
+        return None
+    try:
+        lock = open(target / install_ownership.UPGRADE_LOCK, "a+", opener=_lock_file)
+    except OSError as exc:
+        raise UpdateError("The oc-box upgrade lock is unavailable or unsafe.") from exc
+    with lock:
+        lock_info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.geteuid():
+            raise UpdateError("The oc-box upgrade lock is unsafe.")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise UpdateError(
+                "Another oc-box upgrade is in progress; retry later."
+            ) from exc
+        require_active()
+        try:
+            chosen, chosen_build = installation.rollback_release(
+                home, active_release=runtime, check=False
+            )
+        except (OSError, ValueError) as exc:
+            raise UpdateError(str(exc)) from exc
+    print("Installed oc-box: " + current["version"], flush=True)
+    print(
+        f"Rolled back oc-box to {chosen_build['version']}; workspace data is not rolled back.",
+        flush=True,
+    )
+    print(
+        "Note: rolled-back releases keep their original install receipt; automatic updates and "
+        "automated --uninstall pause until you run 'oc-box upgrade' or 'oc-box upgrade --force'.",
+        flush=True,
+    )
+    return chosen
 
 
 def upgrade(

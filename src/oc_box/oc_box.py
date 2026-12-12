@@ -7713,6 +7713,12 @@ def parser():
         action="store_true",
         help="with upgrade, reinstall the selected published release even when current",
     )
+    result.add_argument(
+        "--rollback",
+        dest="upgrade_rollback",
+        action="store_true",
+        help="with upgrade (GitHub installation only), switch back to the retained previous local release",
+    )
     channel = result.add_mutually_exclusive_group()
     channel.add_argument(
         "--stable",
@@ -9149,6 +9155,7 @@ def _main_command(args, argv):
                 args.version,
                 args.check,
                 args.upgrade_force,
+                args.upgrade_rollback,
                 args.auto_update is not None,
                 args.update_channel is not None,
                 args.distro,
@@ -9175,11 +9182,12 @@ def _main_command(args, argv):
     if (
         args.check
         or args.upgrade_force
+        or args.upgrade_rollback
         or args.auto_update is not None
         or args.update_channel is not None
     ) and args.command != "upgrade":
         raise BoxError(
-            "--check, --force, --auto-update, --stable and --devel apply only to upgrade."
+            "--check, --force, --rollback, --auto-update, --stable and --devel apply only to upgrade."
         )
     if args.command == "upgrade":
         if any(
@@ -9208,17 +9216,27 @@ def _main_command(args, argv):
             )
         ):
             raise BoxError(
-                "Upgrade accepts only --check, --force, --stable/--devel, --vault, --tui or --auto-update on/off."
+                "Upgrade accepts only --check, --force, --rollback, --stable/--devel, --vault, --tui or --auto-update on/off."
             )
         if args.auto_update is not None and (
             args.check
             or args.upgrade_force
+            or args.upgrade_rollback
             or args.update_channel is not None
             or args.upgrade_vault
             or args.upgrade_tui
         ):
             raise BoxError(
-                "--auto-update cannot be combined with --check, --force, --stable, --devel, --vault or --tui."
+                "--auto-update cannot be combined with --check, --force, --rollback, --stable, --devel, --vault or --tui."
+            )
+        if args.upgrade_rollback and (
+            args.upgrade_force
+            or args.update_channel is not None
+            or args.upgrade_vault
+            or args.upgrade_tui
+        ):
+            raise BoxError(
+                "--rollback cannot be combined with --force, --stable, --devel, --vault or --tui."
             )
         if args.check and args.upgrade_force:
             raise BoxError("--check and --force cannot be combined.")
@@ -9235,6 +9253,7 @@ def _main_command(args, argv):
                 UpdateError,
                 package_managed,
                 package_upgrade_message,
+                rollback,
                 update_settings,
                 upgrade,
             )
@@ -9243,6 +9262,7 @@ def _main_command(args, argv):
                 UpdateError,
                 package_managed,
                 package_upgrade_message,
+                rollback,
                 update_settings,
                 upgrade,
             )
@@ -9258,6 +9278,9 @@ def _main_command(args, argv):
         try:
             if args.auto_update is not None:
                 update_settings(args.auto_update == "on")
+                return 0
+            if args.upgrade_rollback:
+                rollback(APP, check=args.check)
                 return 0
             upgrade(
                 APP,
