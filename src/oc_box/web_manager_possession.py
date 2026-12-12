@@ -39,6 +39,7 @@ _ASSET_PARALLEL = 48
 _ASSET_USES = 4
 _DOCUMENT_SECONDS = 8
 _MOUNT_SECONDS = 8
+_STOCK_STARTUP_SECONDS = 60
 _MOUNT_DOMAIN = b"oc-box/studio-manager/before-mount/v1\0"
 _RESERVE_SECONDS = 20
 _SIZE = 32
@@ -1466,8 +1467,19 @@ class _Possession:
                             # Publish the stock entry and asset snapshot before
                             # writing the HTML bytes so the browser's immediate
                             # preload requests do not race stock_assets=False
-                            # during the post-write owner recheck.
-                            self._stock_entry = receipt
+                            # during the post-write owner recheck. Give the
+                            # multi-module stock startup reads their own bounded
+                            # window within self._expires instead of reusing the
+                            # single mount request's shorter exchange deadline.
+                            self._stock_entry = BeforeMountAssociation(
+                                attempt.response,
+                                attempt.pairing,
+                                attempt.exchange,
+                                min(
+                                    self._expires,
+                                    monotonic() + _STOCK_STARTUP_SECONDS,
+                                ),
+                            )
                             self._stock_assets = result.assets_linked is True
                             self._session_project = result.session_project
                             self._phase(

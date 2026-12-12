@@ -2548,6 +2548,13 @@ class PreparedProfileTests(unittest.TestCase):
                     headers=native_headers,
                 ),
             )
+            with state._lock:
+                self.assertIsNotNone(state._stock_entry)
+                self.assertGreater(
+                    state._stock_entry.expires_at,
+                    monotonic() + ingress._STOCK_REQUEST_SECONDS,
+                )
+                self.assertLessEqual(state._stock_entry.expires_at, state._expires)
             self.assertEqual(
                 request(
                     pair.native,
