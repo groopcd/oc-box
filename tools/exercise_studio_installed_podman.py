@@ -3767,7 +3767,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                                 original,
                                 case,
                                 result,
-                                owner_deadline(),
+                                deadline,
                                 cleanup_deadline,
                                 contract,
                             )
@@ -4027,7 +4027,7 @@ def _run_retained_repeat_v3(
             conmon_sha256=plan.conmon_sha256,
             crun_sha256=plan.crun_sha256,
             contract=contract,
-            deadline=deadline,
+            deadline=min(deadline, monotonic() + 590),
             cleanup_deadline=cleanup_deadline,
             bind_followup=True,
         )
