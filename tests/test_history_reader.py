@@ -3729,7 +3729,245 @@ class RemoteHelperTests(unittest.TestCase):
                 )
 
 
+_STOCK_FTS_VIRTUAL_TABLE_SQL = {
+    "compact": (
+        "CREATE VIRTUAL TABLE session_search USING fts5("
+        "title, summary, user_text, assistant_text, "
+        "content='', contentless_delete=1, "
+        "tokenize='porter unicode61 remove_diacritics 2')"
+    ),
+    "text": (
+        "CREATE VIRTUAL TABLE session_search USING fts5("
+        "title, summary, user_text, assistant_text, "
+        "content='session_search_document', content_rowid='id', "
+        "tokenize='porter unicode61 remove_diacritics 2')"
+    ),
+}
+_STOCK_FTS_DIACRITIC_PAIRS = (
+    ("\u0111", "d"),
+    ("\u0110", "D"),
+    ("\u00f0", "d"),
+    ("\u00d0", "D"),
+    ("\u0142", "l"),
+    ("\u0141", "L"),
+    ("\u00f8", "o"),
+    ("\u00d8", "O"),
+    ("\u0127", "h"),
+    ("\u0126", "H"),
+    ("\u0131", "i"),
+    ("\u014b", "n"),
+    ("\u014a", "N"),
+    ("\u00df", "ss"),
+    ("\u00e6", "ae"),
+    ("\u00c6", "AE"),
+    ("\u0153", "oe"),
+    ("\u0152", "OE"),
+    ("\u00fe", "th"),
+    ("\u00de", "TH"),
+)
+
+
+def _stock_fts_fold_column(column):
+    expr = column
+    for src, dst in _STOCK_FTS_DIACRITIC_PAIRS:
+        expr = f"replace({expr}, '{src}', '{dst}')"
+    return f"{expr} AS {column}"
+
+
+_STOCK_FTS_VIEW_SQL = reader._norm_sql(
+    "CREATE VIEW session_search_source AS SELECT source_id, session_id, "
+    + ", ".join(
+        _stock_fts_fold_column(col)
+        for col in ("title", "summary", "user_text", "assistant_text")
+    )
+    + " FROM ( SELECT id AS source_id, id AS session_id, "
+    "substr(title, 1, 65536) AS title, NULL AS summary, "
+    "NULL AS user_text, NULL AS assistant_text "
+    "FROM session_v2 WHERE trim(coalesce(title, '')) <> '' "
+    "UNION ALL SELECT m.id, m.session_id, NULL, "
+    "CASE WHEN m.type = 'compaction' AND json_extract(m.data, '$.status') = 'completed' "
+    "THEN nullif(substr(json_extract(m.data, '$.summary'), 1, 65536), '') END, "
+    "CASE WHEN m.type = 'user' THEN nullif(substr(json_extract(m.data, '$.text'), 1, 65536), '') END, "
+    "CASE WHEN m.type = 'assistant' AND json_extract(m.data, '$.time.completed') IS NOT NULL "
+    "THEN substr(( SELECT group_concat(t, char(10) || char(10)) FROM ( "
+    "SELECT 0 AS o, p.ordinal AS k, substr(json_extract(p.data, '$.text'), 1, 65536) AS t "
+    "FROM session_part AS p WHERE p.message_id = m.id AND p.type = 'text' AND json_valid(p.data) "
+    "UNION ALL SELECT 1, c.key, substr(json_extract(m.data, c.fullkey || '.text'), 1, 65536) "
+    "FROM json_each(m.data, '$.content') AS c "
+    "WHERE json_extract(m.data, c.fullkey || '.type') = 'text' "
+    "ORDER BY 1, 2 ) WHERE trim(t) <> '' ), 1, 65536) END "
+    "FROM session_message AS m "
+    "WHERE m.type IN ('user', 'assistant', 'compaction') "
+    "AND json_valid(m.data) AND json_type(m.data) = 'object' "
+    ") WHERE coalesce(title, summary, user_text, assistant_text) IS NOT NULL"
+)
+
+
+def _stock_fts_triggers(layout):
+    cols = "title, summary, user_text, assistant_text"
+    types = "'user', 'assistant', 'compaction'"
+
+    def msg_cond(row):
+        return (
+            f"({row}.type <> 'assistant' OR NOT json_valid({row}.data) "
+            f"OR json_extract({row}.data, '$.time.completed') IS NOT NULL)"
+        )
+
+    def part_cond(row):
+        return (
+            f"EXISTS (SELECT 1 FROM session_message AS m "
+            f"WHERE m.id = {row}.message_id AND m.type = 'assistant' "
+            f"AND json_valid(m.data) "
+            f"AND json_extract(m.data, '$.time.completed') IS NOT NULL)"
+        )
+
+    def delete_body(source_expr):
+        if layout == "compact":
+            return (
+                f"DELETE FROM session_search WHERE rowid = "
+                f"(SELECT id FROM session_search_document WHERE source_id = {source_expr}); "
+                f"DELETE FROM session_search_document WHERE source_id = {source_expr};"
+            )
+        return f"DELETE FROM session_search_document WHERE source_id = {source_expr};"
+
+    def upsert_body(source_expr, session_expr):
+        if layout == "compact":
+            return (
+                f"{delete_body(source_expr)} "
+                f"INSERT INTO session_search_document (source_id, session_id) "
+                f"VALUES ({source_expr}, {session_expr}); "
+                f"INSERT INTO session_search (rowid, {cols}) "
+                f"SELECT document.id, source.title, source.summary, "
+                f"source.user_text, source.assistant_text "
+                f"FROM session_search_source AS source, session_search_document AS document "
+                f"WHERE source.source_id = {source_expr} "
+                f"AND document.source_id = {source_expr};"
+            )
+        return (
+            f"DELETE FROM session_search_document WHERE source_id = {source_expr}; "
+            f"INSERT INTO session_search_document (source_id, session_id, {cols}) "
+            f"SELECT source_id, session_id, {cols} FROM session_search_source "
+            f"WHERE source_id = {source_expr};"
+        )
+
+    triggers = {
+        "session_search_message_insert": (
+            "session_message",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_message_insert AFTER INSERT ON session_message "
+                f"WHEN NEW.type IN ({types}) AND {msg_cond('NEW')} "
+                f"BEGIN {upsert_body('NEW.id', 'NEW.session_id')} END"
+            ),
+        ),
+        "session_search_message_update": (
+            "session_message",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_message_update AFTER UPDATE OF type, data ON session_message "
+                f"WHEN (NEW.type IN ({types}) AND {msg_cond('NEW')}) "
+                f"OR (OLD.type IN ({types}) AND NEW.type NOT IN ({types})) "
+                f"BEGIN {upsert_body('NEW.id', 'NEW.session_id')} END"
+            ),
+        ),
+        "session_search_message_delete": (
+            "session_message",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_message_delete AFTER DELETE ON session_message "
+                f"WHEN OLD.type IN ({types}) "
+                f"BEGIN {delete_body('OLD.id')} END"
+            ),
+        ),
+        "session_search_part_insert": (
+            "session_part",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_part_insert AFTER INSERT ON session_part "
+                f"WHEN NEW.type = 'text' AND {part_cond('NEW')} "
+                f"BEGIN {upsert_body('NEW.message_id', 'NEW.session_id')} END"
+            ),
+        ),
+        "session_search_part_update": (
+            "session_part",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_part_update AFTER UPDATE OF type, data, ordinal ON session_part "
+                f"WHEN (NEW.type = 'text' OR OLD.type = 'text') AND {part_cond('NEW')} "
+                f"BEGIN {upsert_body('NEW.message_id', 'NEW.session_id')} END"
+            ),
+        ),
+        "session_search_part_delete": (
+            "session_part",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_part_delete AFTER DELETE ON session_part "
+                f"WHEN OLD.type = 'text' "
+                f"AND EXISTS (SELECT 1 FROM session_v2 AS s WHERE s.id = OLD.session_id) "
+                f"AND {part_cond('OLD')} "
+                f"BEGIN {upsert_body('OLD.message_id', 'OLD.session_id')} END"
+            ),
+        ),
+        "session_search_session_insert": (
+            "session_v2",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_session_insert AFTER INSERT ON session_v2 "
+                f"WHEN trim(coalesce(NEW.title, '')) <> '' "
+                f"BEGIN {upsert_body('NEW.id', 'NEW.id')} END"
+            ),
+        ),
+        "session_search_session_update": (
+            "session_v2",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_session_update AFTER UPDATE OF title ON session_v2 "
+                f"WHEN NEW.title IS NOT OLD.title "
+                f"BEGIN {upsert_body('NEW.id', 'NEW.id')} END"
+            ),
+        ),
+        "session_search_session_delete": (
+            "session_v2",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_session_delete AFTER DELETE ON session_v2 "
+                f"BEGIN {delete_body('OLD.id')} END"
+            ),
+        ),
+    }
+    if layout == "text":
+        triggers["session_search_document_insert"] = (
+            "session_search_document",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_document_insert AFTER INSERT ON session_search_document "
+                f"BEGIN INSERT INTO session_search (rowid, {cols}) "
+                f"VALUES (NEW.id, NEW.title, NEW.summary, NEW.user_text, NEW.assistant_text); END"
+            ),
+        )
+        triggers["session_search_document_delete"] = (
+            "session_search_document",
+            reader._norm_sql(
+                f"CREATE TRIGGER session_search_document_delete AFTER DELETE ON session_search_document "
+                f"BEGIN INSERT INTO session_search (session_search, rowid, {cols}) "
+                f"VALUES ('delete', OLD.id, OLD.title, OLD.summary, OLD.user_text, OLD.assistant_text); END"
+            ),
+        )
+    return triggers
+
+
+_STOCK_FTS_TRIGGERS = {
+    "compact": _stock_fts_triggers("compact"),
+    "text": _stock_fts_triggers("text"),
+}
+
+
 class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
+    def test_python_c_inline_modules_stay_below_linux_max_arg_strlen(self):
+        # Linux MAX_ARG_STRLEN is 131,072 bytes (128 KiB) for a single argv string.
+        from oc_box import live_history_sync
+
+        pkg = Path(reader.__file__).resolve().parent
+        for name in ("history_reader.py", "opencode_v2_io.py"):
+            size = (pkg / name).stat().st_size
+            self.assertLess(
+                size,
+                126 * 1024,
+                f"{name} ({size} B) approaches Linux 128 KiB python -c MAX_ARG_STRLEN",
+            )
+        worker_size = len(live_history_sync.WORKER_SCRIPT.encode("utf-8"))
+        self.assertLess(worker_size, 126 * 1024)
+
     def setUp(self):
         system = patch.object(reader, "_check_system_config")
         system.start()
@@ -3852,9 +4090,9 @@ class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
                 "id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, "
                 "session_id TEXT NOT NULL, title, summary, user_text, assistant_text)"
             )
-        con.execute(reader._FTS_VIRTUAL_TABLE_SQL[layout])
-        con.execute(reader._FTS_VIEW_SQL)
-        for _tbl, trig_sql in reader._FTS_TRIGGERS[layout].values():
+        con.execute(_STOCK_FTS_VIRTUAL_TABLE_SQL[layout])
+        con.execute(_STOCK_FTS_VIEW_SQL)
+        for _tbl, trig_sql in _STOCK_FTS_TRIGGERS[layout].values():
             con.execute(trig_sql)
         if insert_kv:
             con.execute(
@@ -4068,11 +4306,11 @@ class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
             ),
             (
                 "only-view",
-                reader._FTS_VIEW_SQL,
+                _STOCK_FTS_VIEW_SQL,
             ),
             (
                 "only-trigger",
-                reader._FTS_TRIGGERS["compact"]["session_search_session_delete"][1],
+                _STOCK_FTS_TRIGGERS["compact"]["session_search_session_delete"][1],
             ),
             (
                 "arbitrary-view",
@@ -4143,7 +4381,7 @@ class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
                 "compact",
                 "tampered-view-ddl",
                 "DROP VIEW session_search_source; "
-                + reader._FTS_VIEW_SQL.replace("65536", "65535", 1),
+                + _STOCK_FTS_VIEW_SQL.replace("65536", "65535", 1),
             ),
             (
                 "compact",
@@ -4193,9 +4431,9 @@ class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
                 "id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, "
                 "session_id TEXT NOT NULL, title TEXT, summary TEXT, "
                 "user_text TEXT, assistant_text TEXT); "
-                + reader._FTS_TRIGGERS["text"]["session_search_document_insert"][1]
+                + _STOCK_FTS_TRIGGERS["text"]["session_search_document_insert"][1]
                 + "; "
-                + reader._FTS_TRIGGERS["text"]["session_search_document_delete"][1],
+                + _STOCK_FTS_TRIGGERS["text"]["session_search_document_delete"][1],
             ),
             (
                 "compact",

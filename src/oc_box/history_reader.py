@@ -395,42 +395,97 @@ _FTS_DOCUMENT_SCHEMAS = {
         "assistant_text": ("", False, False),
     },
 }
-_FTS_VIRTUAL_TABLE_SQL = {
-    "compact": (
-        "CREATE VIRTUAL TABLE session_search USING fts5("
-        "title, summary, user_text, assistant_text, "
-        "content='', contentless_delete=1, "
-        "tokenize='porter unicode61 remove_diacritics 2')"
-    ),
-    "text": (
-        "CREATE VIRTUAL TABLE session_search USING fts5("
-        "title, summary, user_text, assistant_text, "
-        "content='session_search_document', content_rowid='id', "
-        "tokenize='porter unicode61 remove_diacritics 2')"
-    ),
+_FTS_VIRTUAL_TABLE_SHA256 = {
+    "compact": "403ed50a1e74c9911c6923cc2e33009cb08dbeea2e13810d291cac2a8a4629ae",
+    "text": "d84fbb4e71a2f5f1d7b1bef7ba2ba74d392825019cee4817429772286cab4048",
 }
-_FTS_DIACRITIC_PAIRS = (
-    ("\u0111", "d"),
-    ("\u0110", "D"),
-    ("\u00f0", "d"),
-    ("\u00d0", "D"),
-    ("\u0142", "l"),
-    ("\u0141", "L"),
-    ("\u00f8", "o"),
-    ("\u00d8", "O"),
-    ("\u0127", "h"),
-    ("\u0126", "H"),
-    ("\u0131", "i"),
-    ("\u014b", "n"),
-    ("\u014a", "N"),
-    ("\u00df", "ss"),
-    ("\u00e6", "ae"),
-    ("\u00c6", "AE"),
-    ("\u0153", "oe"),
-    ("\u0152", "OE"),
-    ("\u00fe", "th"),
-    ("\u00de", "TH"),
-)
+_FTS_VIEW_SHA256 = "b3b3f87a26a1ef9251be423bc9245c172b94845ea38cf2ed735ec277de578499"
+_FTS_TRIGGER_SHA256 = {
+    "compact": {
+        "session_search_message_insert": (
+            "session_message",
+            "d4c85f91e8212b228ceb1e7b9506588778a544a25d22113d2b3b622b7536f2a1",
+        ),
+        "session_search_message_update": (
+            "session_message",
+            "b5ff1ea7bf60e7a0c501c1f200100b325caf76876ed5b65308e93da9e8ad109c",
+        ),
+        "session_search_message_delete": (
+            "session_message",
+            "888993cfdf60de00ff7d7c4b3bbf64ae297bed64a878d414db4bfa708f8fc50a",
+        ),
+        "session_search_part_insert": (
+            "session_part",
+            "89d3290085f6625bc4ef1ddfaeadfd6ecb84bbac8730c1087c3f9892dcaf2ce0",
+        ),
+        "session_search_part_update": (
+            "session_part",
+            "e2d944e7f6db2d679b0ac34419b98c0eda38f8be5843370bbd59a78ef17fa057",
+        ),
+        "session_search_part_delete": (
+            "session_part",
+            "e1837887641e77528da7707689e38cba4f8ed3d185ee4415e989138112e803e9",
+        ),
+        "session_search_session_insert": (
+            "session_v2",
+            "53e74ec7371d8988a88a2e009e2bddd68f4594b33f7b48aaaacf4d6b3ebe51ec",
+        ),
+        "session_search_session_update": (
+            "session_v2",
+            "b2b4dfe2a303e7224fe0979531e9a96baca63896fa433a449f2465e98679bdc5",
+        ),
+        "session_search_session_delete": (
+            "session_v2",
+            "f70bb35898f4358f058bca281ddfbecb9966b1d582ffa8b34971c87cea53580c",
+        ),
+    },
+    "text": {
+        "session_search_message_insert": (
+            "session_message",
+            "d06008838d19cd05e16afce4ffa5ab34d9c0bf6d0c1ce9cb82e90533f1a52d26",
+        ),
+        "session_search_message_update": (
+            "session_message",
+            "9b712555c7ddee571a4cd906bbb39c5ba6f69b084c968da9aa7a4cec862e3712",
+        ),
+        "session_search_message_delete": (
+            "session_message",
+            "304fdd38dbf66e8e3447b94e1deccd30c76dad603e841a6d4c0d126cd0158380",
+        ),
+        "session_search_part_insert": (
+            "session_part",
+            "8dc8dad9e801bc51f7e0efcf00ba63b34f5aafdc634b7fc51e94ad787f849c89",
+        ),
+        "session_search_part_update": (
+            "session_part",
+            "521ae79d8a5438630c03ef9e33cb6cbef07f1e44a800908acf17a89c7af1c5b3",
+        ),
+        "session_search_part_delete": (
+            "session_part",
+            "b068e07bd6b1242576950009aa9e635072e79161e121d25365b7b08a56e7a5cf",
+        ),
+        "session_search_session_insert": (
+            "session_v2",
+            "8236e038858ba6c38652132ae1cb552c95279ffe51050ce69edb68c242ed2cc4",
+        ),
+        "session_search_session_update": (
+            "session_v2",
+            "b5b5e99b7086a290d46f968d602b062e019e8bfeb60f5a10d543ae27df4e3558",
+        ),
+        "session_search_session_delete": (
+            "session_v2",
+            "17a26acb97b1e1e6dc2e123063d30ae1b34fb91699152c374c676124e3fdc198",
+        ),
+        "session_search_document_insert": (
+            "session_search_document",
+            "035cc5d9d90ef66a2b5bf3d6df080441b28b24bfe3d0f5dbf353fe84da8f349f",
+        ),
+        "session_search_document_delete": (
+            "session_search_document",
+            "c518c9c181649fb7a8ec4989284252c29a7a87919d3377dbaeb7e5683d0e81d2",
+        ),
+    },
+}
 
 
 def _norm_sql(sql):
@@ -439,189 +494,10 @@ def _norm_sql(sql):
     return re.sub(r"[ \t\n\r\f]+", " ", sql.strip(" \t\n\r\f"))
 
 
-def _fts_fold_column(column):
-    expr = column
-    for src, dst in _FTS_DIACRITIC_PAIRS:
-        expr = f"replace({expr}, '{src}', '{dst}')"
-    return f"{expr} AS {column}"
+def _sql_sha256(sql):
+    return hashlib.sha256(_norm_sql(sql).encode("utf-8")).hexdigest()
 
 
-_FTS_VIEW_SQL = _norm_sql(
-    "CREATE VIEW session_search_source AS SELECT source_id, session_id, "
-    + ", ".join(
-        _fts_fold_column(col)
-        for col in ("title", "summary", "user_text", "assistant_text")
-    )
-    + " FROM ( SELECT id AS source_id, id AS session_id, "
-    "substr(title, 1, 65536) AS title, NULL AS summary, "
-    "NULL AS user_text, NULL AS assistant_text "
-    "FROM session_v2 WHERE trim(coalesce(title, '')) <> '' "
-    "UNION ALL SELECT m.id, m.session_id, NULL, "
-    "CASE WHEN m.type = 'compaction' AND json_extract(m.data, '$.status') = 'completed' "
-    "THEN nullif(substr(json_extract(m.data, '$.summary'), 1, 65536), '') END, "
-    "CASE WHEN m.type = 'user' THEN nullif(substr(json_extract(m.data, '$.text'), 1, 65536), '') END, "
-    "CASE WHEN m.type = 'assistant' AND json_extract(m.data, '$.time.completed') IS NOT NULL "
-    "THEN substr(( SELECT group_concat(t, char(10) || char(10)) FROM ( "
-    "SELECT 0 AS o, p.ordinal AS k, substr(json_extract(p.data, '$.text'), 1, 65536) AS t "
-    "FROM session_part AS p WHERE p.message_id = m.id AND p.type = 'text' AND json_valid(p.data) "
-    "UNION ALL SELECT 1, c.key, substr(json_extract(m.data, c.fullkey || '.text'), 1, 65536) "
-    "FROM json_each(m.data, '$.content') AS c "
-    "WHERE json_extract(m.data, c.fullkey || '.type') = 'text' "
-    "ORDER BY 1, 2 ) WHERE trim(t) <> '' ), 1, 65536) END "
-    "FROM session_message AS m "
-    "WHERE m.type IN ('user', 'assistant', 'compaction') "
-    "AND json_valid(m.data) AND json_type(m.data) = 'object' "
-    ") WHERE coalesce(title, summary, user_text, assistant_text) IS NOT NULL"
-)
-
-
-def _build_fts_triggers(layout):
-    cols = "title, summary, user_text, assistant_text"
-    types = "'user', 'assistant', 'compaction'"
-
-    def msg_cond(row):
-        return (
-            f"({row}.type <> 'assistant' OR NOT json_valid({row}.data) "
-            f"OR json_extract({row}.data, '$.time.completed') IS NOT NULL)"
-        )
-
-    def part_cond(row):
-        return (
-            f"EXISTS (SELECT 1 FROM session_message AS m "
-            f"WHERE m.id = {row}.message_id AND m.type = 'assistant' "
-            f"AND json_valid(m.data) "
-            f"AND json_extract(m.data, '$.time.completed') IS NOT NULL)"
-        )
-
-    def delete_body(source_expr):
-        if layout == "compact":
-            return (
-                f"DELETE FROM session_search WHERE rowid = "
-                f"(SELECT id FROM session_search_document WHERE source_id = {source_expr}); "
-                f"DELETE FROM session_search_document WHERE source_id = {source_expr};"
-            )
-        return f"DELETE FROM session_search_document WHERE source_id = {source_expr};"
-
-    def upsert_body(source_expr, session_expr):
-        if layout == "compact":
-            return (
-                f"{delete_body(source_expr)} "
-                f"INSERT INTO session_search_document (source_id, session_id) "
-                f"VALUES ({source_expr}, {session_expr}); "
-                f"INSERT INTO session_search (rowid, {cols}) "
-                f"SELECT document.id, source.title, source.summary, "
-                f"source.user_text, source.assistant_text "
-                f"FROM session_search_source AS source, session_search_document AS document "
-                f"WHERE source.source_id = {source_expr} "
-                f"AND document.source_id = {source_expr};"
-            )
-        return (
-            f"DELETE FROM session_search_document WHERE source_id = {source_expr}; "
-            f"INSERT INTO session_search_document (source_id, session_id, {cols}) "
-            f"SELECT source_id, session_id, {cols} FROM session_search_source "
-            f"WHERE source_id = {source_expr};"
-        )
-
-    triggers = {
-        "session_search_message_insert": (
-            "session_message",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_message_insert AFTER INSERT ON session_message "
-                f"WHEN NEW.type IN ({types}) AND {msg_cond('NEW')} "
-                f"BEGIN {upsert_body('NEW.id', 'NEW.session_id')} END"
-            ),
-        ),
-        "session_search_message_update": (
-            "session_message",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_message_update AFTER UPDATE OF type, data ON session_message "
-                f"WHEN (NEW.type IN ({types}) AND {msg_cond('NEW')}) "
-                f"OR (OLD.type IN ({types}) AND NEW.type NOT IN ({types})) "
-                f"BEGIN {upsert_body('NEW.id', 'NEW.session_id')} END"
-            ),
-        ),
-        "session_search_message_delete": (
-            "session_message",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_message_delete AFTER DELETE ON session_message "
-                f"WHEN OLD.type IN ({types}) "
-                f"BEGIN {delete_body('OLD.id')} END"
-            ),
-        ),
-        "session_search_part_insert": (
-            "session_part",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_part_insert AFTER INSERT ON session_part "
-                f"WHEN NEW.type = 'text' AND {part_cond('NEW')} "
-                f"BEGIN {upsert_body('NEW.message_id', 'NEW.session_id')} END"
-            ),
-        ),
-        "session_search_part_update": (
-            "session_part",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_part_update AFTER UPDATE OF type, data, ordinal ON session_part "
-                f"WHEN (NEW.type = 'text' OR OLD.type = 'text') AND {part_cond('NEW')} "
-                f"BEGIN {upsert_body('NEW.message_id', 'NEW.session_id')} END"
-            ),
-        ),
-        "session_search_part_delete": (
-            "session_part",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_part_delete AFTER DELETE ON session_part "
-                f"WHEN OLD.type = 'text' "
-                f"AND EXISTS (SELECT 1 FROM session_v2 AS s WHERE s.id = OLD.session_id) "
-                f"AND {part_cond('OLD')} "
-                f"BEGIN {upsert_body('OLD.message_id', 'OLD.session_id')} END"
-            ),
-        ),
-        "session_search_session_insert": (
-            "session_v2",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_session_insert AFTER INSERT ON session_v2 "
-                f"WHEN trim(coalesce(NEW.title, '')) <> '' "
-                f"BEGIN {upsert_body('NEW.id', 'NEW.id')} END"
-            ),
-        ),
-        "session_search_session_update": (
-            "session_v2",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_session_update AFTER UPDATE OF title ON session_v2 "
-                f"WHEN NEW.title IS NOT OLD.title "
-                f"BEGIN {upsert_body('NEW.id', 'NEW.id')} END"
-            ),
-        ),
-        "session_search_session_delete": (
-            "session_v2",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_session_delete AFTER DELETE ON session_v2 "
-                f"BEGIN {delete_body('OLD.id')} END"
-            ),
-        ),
-    }
-    if layout == "text":
-        triggers["session_search_document_insert"] = (
-            "session_search_document",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_document_insert AFTER INSERT ON session_search_document "
-                f"BEGIN INSERT INTO session_search (rowid, {cols}) "
-                f"VALUES (NEW.id, NEW.title, NEW.summary, NEW.user_text, NEW.assistant_text); END"
-            ),
-        )
-        triggers["session_search_document_delete"] = (
-            "session_search_document",
-            _norm_sql(
-                f"CREATE TRIGGER session_search_document_delete AFTER DELETE ON session_search_document "
-                f"BEGIN INSERT INTO session_search (session_search, rowid, {cols}) "
-                f"VALUES ('delete', OLD.id, OLD.title, OLD.summary, OLD.user_text, OLD.assistant_text); END"
-            ),
-        )
-    return triggers
-
-
-_FTS_TRIGGERS = {
-    "compact": _build_fts_triggers("compact"),
-    "text": _build_fts_triggers("text"),
-}
 _FTS_KV_MAX_BYTES = 1024
 _BLOB_V2_MIGRATIONS = (
     "20261130201611_blob_catalog",
@@ -680,11 +556,11 @@ def _check_2x_capability_tables(connection):
         if name in names:
             raise Refusal("database-schema")
         if name == "session_search":
-            # Verify exact stock virtual-table DDL before any PRAGMA connects the vtab.
-            norm = _norm_sql(sql)
-            if norm == _FTS_VIRTUAL_TABLE_SQL["compact"]:
+            # Verify exact stock virtual-table DDL digest before any PRAGMA connects the vtab.
+            digest = _sql_sha256(sql)
+            if digest == _FTS_VIRTUAL_TABLE_SHA256["compact"]:
                 fts_layout = "compact"
-            elif norm == _FTS_VIRTUAL_TABLE_SQL["text"]:
+            elif digest == _FTS_VIRTUAL_TABLE_SHA256["text"]:
                 fts_layout = "text"
             else:
                 raise Refusal("database-schema")
@@ -778,7 +654,7 @@ def _check_2x_capability_tables(connection):
         if fts_objects:
             raise Refusal("database-schema")
     else:
-        expected_triggers = _FTS_TRIGGERS[fts_layout]
+        expected_triggers = _FTS_TRIGGER_SHA256[fts_layout]
         seen_fts_tables = set()
         seen_views = set()
         seen_triggers = set()
@@ -797,7 +673,7 @@ def _check_2x_capability_tables(connection):
                     obj_name != "session_search_source"
                     or obj_tbl != "session_search_source"
                     or obj_name in seen_views
-                    or _norm_sql(obj_sql) != _FTS_VIEW_SQL
+                    or _sql_sha256(obj_sql) != _FTS_VIEW_SHA256
                 ):
                     raise Refusal("database-schema")
                 seen_views.add(obj_name)
@@ -807,7 +683,7 @@ def _check_2x_capability_tables(connection):
                     expected is None
                     or obj_name in seen_triggers
                     or obj_tbl != expected[0]
-                    or _norm_sql(obj_sql) != expected[1]
+                    or _sql_sha256(obj_sql) != expected[1]
                 ):
                     raise Refusal("database-schema")
                 seen_triggers.add(obj_name)
