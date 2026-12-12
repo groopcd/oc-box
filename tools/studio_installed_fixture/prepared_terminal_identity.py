@@ -24,7 +24,7 @@ from . import (
 )
 from . import workspace_release_coordination as release, xorg_click_broker
 from .foreground_controls import _TERMINAL_CASE_PREFIX as CASE_PREFIX
-from .provider_bootstrap import _bound_terminal
+from .provider_bootstrap import DECLINED_TERMINAL, _bound_terminal
 from .send_coordination import HeldSendChild, _poll
 
 
@@ -130,6 +130,7 @@ def _sample(service, run, scope, deadline):
         and service._scope is scope
         and service._observation._launch is run
         and binding is not None
+        and binding is not DECLINED_TERMINAL
         and type(broker) is TerminalBroker
         and state._terminal_broker is broker
         and type(selection := broker._selection) is TerminalSelection

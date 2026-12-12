@@ -412,6 +412,9 @@ class CheckedFixtureProvider:
     credential_free: bool
 
 
+DECLINED_TERMINAL = object()
+
+
 def _bound_terminal(run, custody, identity, root):
     """Return original shared custody evidence, never adopt a native readback."""
     binding = run._terminal_binding
@@ -433,6 +436,14 @@ def _bound_terminal(run, custody, identity, root):
         and created.pty_pid != identity.native_pid
     ):
         return binding
+    if (
+        binding is None
+        and custody._first_terminal is None
+        and custody._terminal_uncertain is False
+        and run._identity is identity
+        and custody._first_terminal_decision(root) is False
+    ):
+        return DECLINED_TERMINAL
     return None
 
 

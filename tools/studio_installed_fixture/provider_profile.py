@@ -34,6 +34,7 @@ from oc_box.web_studio_guest_resident_producer import HeldResidentOwner
 from . import provider_role_wire as wire
 from .provider_bootstrap import (
     CheckedFixtureProvider,
+    DECLINED_TERMINAL,
     _ENDPOINT,
     _PROFILE,
     _bound_terminal,
@@ -322,7 +323,13 @@ def _native_config(read, scope, project, identity, selection):
 
 
 def _native_terminal(read, created):
-    """Check the selected root's running singleton against the original BIND."""
+    """Check the selected root's running singleton (or empty declined list) against BIND."""
+    if created is DECLINED_TERMINAL:
+        value = read(f"/api/experimental/session/{_ROOT}/terminal")
+        _require(
+            type(value) is dict and value.keys() == {"data"} and value["data"] == []
+        )
+        return
     value = read(f"/api/experimental/session/{created.session_id}/terminal")
     _require(
         type(value) is dict
@@ -914,7 +921,11 @@ class _StagedProfile:
     def observe_profile(self, run):
         """Bind one callback for ProviderBootstrap to the exact foreground."""
         _require(type(run) is _ForegroundLaunch and self._open)
-        terminal = run._terminal_binding
+        terminal = (
+            run._terminal_binding
+            if run._terminal_binding is not None
+            else DECLINED_TERMINAL
+        )
         refused = False
 
         def observe(identity, deadline):
@@ -1060,9 +1071,14 @@ class _StagedProfile:
                     def read(route):
                         return peer._get(route.encode("ascii"), 8192)
 
-                    _native_terminal(read, terminal.created)
+                    expected_terminal = (
+                        DECLINED_TERMINAL
+                        if terminal is DECLINED_TERMINAL
+                        else terminal.created
+                    )
+                    _native_terminal(read, expected_terminal)
                     _native_config(read, scope, project, identity, selection)
-                    _native_terminal(read, terminal.created)
+                    _native_terminal(read, expected_terminal)
                 store.check(deadline)
                 _require(inspect() == pid)
                 with ExitStack() as after:

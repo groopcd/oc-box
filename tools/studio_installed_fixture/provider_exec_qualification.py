@@ -420,7 +420,7 @@ class PreservedFDQualification:
         pins = (self.podman, self.conmon, self.crun)
         require(len({pin.stamp[:2] for pin in pins}) == len(pins), _REFUSED)
         self._current(deadline)
-        profile = self.observe_profile(self.identity, deadline)
+        profile = self.observe_profile(self.identity, min(deadline, monotonic() + 25))
         require(
             type(profile) is CheckedFixtureProvider
             and profile.owner is self.identity

@@ -471,6 +471,28 @@ class NativeReadback(unittest.TestCase):
             ):
                 sample(value)
 
+    def test_declined_terminal_requires_empty_native_terminal_list(self):
+        route = f"/api/experimental/session/{_ROOT}/terminal"
+
+        def sample(value):
+            profile._native_terminal(
+                {route: value}.__getitem__, profile.DECLINED_TERMINAL
+            )
+
+        sample({"data": []})
+        for label, value in (
+            ("non-empty", {"data": [{"id": "pty_unexpected"}]}),
+            ("unknown", {"data": None}),
+            ("not an envelope", []),
+        ):
+            with (
+                self.subTest(label=label),
+                self.assertRaisesRegex(
+                    profile.ProviderEvidenceRefused, "effective-profile-unverified"
+                ),
+            ):
+                sample(value)
+
     def test_exact_native_selectors_deny_ambient_inputs(self):
         password = "synthetic-service-only"
         expected = profile.supervisor._environment(self.scope, password)
