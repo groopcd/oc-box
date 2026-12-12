@@ -426,9 +426,13 @@ class _Binding:
         upstream = _net_identity(self.upstream)
         browser = _net_identity(self.browser)
         workload = _network(stage / "ns/net")
+        attach_net = _network(attach / "ns/net")
         _require(
             len({upstream, browser, workload}) == 3
-            and _network(attach / "ns/net") == upstream
+            and (
+                attach_net == upstream
+                or (launcher is not None and attach_net == workload)
+            )
             and _network(pasta / "ns/net") == upstream
             and (launcher is None or _network(launcher / "ns/net") == upstream)
             and _network(sandbox, nofollow=True) == workload

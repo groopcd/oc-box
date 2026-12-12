@@ -205,7 +205,12 @@ class _Trace:
                 try:
                     found, status = os.waitpid(tid, _WALL | os.WNOHANG)
                 except ChildProcessError:
-                    if not draining:
+                    group = self.tasks.get(tid)
+                    if not draining and (
+                        tid == self.owner.pid
+                        or group in (None, self.owner.pid, tid)
+                        or not self._confirm_exiting(tid)
+                    ):
                         raise protocol.Unverified() from None
                     self.tasks.pop(tid, None)
                     continue

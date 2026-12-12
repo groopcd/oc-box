@@ -265,3 +265,61 @@ class StageBindingTests(unittest.TestCase):
         )
         with self.assertRaises(egress.StageEgressUnverified):
             egress._network(current / "user")
+
+    def test_debian_reexec_attach_may_enter_workload_namespace_only_with_upstream_launcher(
+        self,
+    ):
+        with self.scenario() as (scope, peers, _, observed, topology):
+            attach = peers["attach"]
+            attach_ns = Path(f"/proc/{attach.pid}/ns/net")
+            workload = topology[Path(f"/proc/{peers['stage'].pid}/ns/net")]
+            upstream = topology[attach_ns]
+            browser = (upstream[0], -1)
+            # Without a separate launcher (non-reexec), attach must stay upstream.
+            topology[attach_ns] = workload
+            with self.assertRaises(egress.StageEgressUnverified):
+                with egress.bind_stage(scope, **peers):
+                    self.fail("admitted non-reexec attach in workload namespace")
+            # With the audited Debian launcher re-exec, launcher and pasta stay
+            # strictly upstream while attach's leader thread may be in workload.
+            profile = egress._DebianPastaProfile(
+                (
+                    egress._executable_stamp(os.fstat(peers["podman_elf"])),
+                    egress._executable_stamp(os.fstat(peers["pasta_elf"])),
+                )
+            )
+            reexec_scope = replace(scope, _debian_pasta=profile)
+            reexec_attach_argv, reexec_pasta_argv = reexec_scope._commands()
+            observed[peers["pasta"].pid] = reexec_pasta_argv
+            launcher_proc = subprocess.Popen(
+                ["/usr/bin/python3", "-I", "-c", _SCRIPT, "2.4.1"],
+                executable=sys.executable,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            launcher_fd = os.pidfd_open(launcher_proc.pid)
+            try:
+                launcher = egress.HeldProcess(launcher_proc.pid, launcher_fd)
+                observed[launcher.pid] = reexec_attach_argv
+                observed[attach.pid] = reexec_attach_argv
+                topology[Path(f"/proc/{launcher.pid}/ns/net")] = upstream
+                reexec_peers = {**peers, "launcher_attach": launcher}
+                with (
+                    patch.object(egress, "_field", return_value=None),
+                    egress.bind_stage(reexec_scope, **reexec_peers) as binding,
+                ):
+                    binding.recheck()
+                # Browser or unrelated namespaces are still strictly refused.
+                for bad in (browser, (-1, -1)):
+                    topology[attach_ns] = bad
+                    with (
+                        patch.object(egress, "_field", return_value=None),
+                        self.assertRaises(egress.StageEgressUnverified),
+                    ):
+                        with egress.bind_stage(reexec_scope, **reexec_peers):
+                            self.fail("admitted attach in non-upstream/non-workload ns")
+            finally:
+                os.close(launcher_fd)
+                launcher_proc.stdin.close()
+                launcher_proc.wait(timeout=3)
