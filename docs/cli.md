@@ -34,6 +34,7 @@ oc-box logs --journald [--project PATH | --workspace ID] [--level LEVEL | --verb
 oc-box logs [--log-dir PATH] --path
 oc-box tui [--project PATH | --workspace ID] [--read-only] [--demo]
 oc-box upgrade [--check | --force] [--stable | --devel] [--vault] [--tui]
+oc-box upgrade --rollback [--check]
 oc-box upgrade --auto-update on|off
 oc-box --uninstall [--dry-run]
 oc-box --uninstall --full [--dry-run]  # reports incomplete cleanup
@@ -2411,6 +2412,8 @@ oc-box upgrade --devel --tui    # Add dashboard dependencies independently
 oc-box upgrade --devel --vault --tui
 oc-box upgrade                  # Follow the saved channel
 oc-box upgrade --force          # Reinstall from the owning channel
+oc-box upgrade --rollback --check
+oc-box upgrade --rollback       # Switch back to the retained previous local release (GitHub install)
 oc-box upgrade --stable
 oc-box upgrade --auto-update on
 oc-box upgrade --auto-update off
@@ -2466,10 +2469,16 @@ Older package installations can first update with their owning manager. See
 The installer stages a complete release under `~/.local/share/oc-box/releases/`,
 including license and manuals, before switching the launcher. New processes use
 the new version; active launchers keep their original release path and lazy-load
-its original modules. Old release directories are retained and have no automatic
-garbage collection. `current` and compatible top-level installed paths point to
-the activated release. An older flat installation is migrated; its old manuals
-are preserved as `legacy-docs`. No workspaces or credentials are migrated/deleted.
+its original modules. After activation, unused older release directories beyond
+the active release and the single most recent previous release are automatically
+pruned (any release still held open by a running launcher's `.install-use.lock`
+is preserved until a later upgrade after it exits). `oc-box upgrade --rollback`
+switches an active GitHub installation back to that retained previous local
+release offline (leaving the deactivated release as the new rollback target;
+workspace data is not rolled back). `current` and compatible top-level installed
+paths point to the activated release. An older flat installation is migrated;
+its old manuals are preserved as `legacy-docs`. No workspaces or credentials are
+migrated/deleted.
 
 GitHub automatic updates are off by default and follow the saved release channel.
 On supported filesystems, new installer receipts retain persistent filesystem
@@ -3436,6 +3445,22 @@ current. This uses the verified GitHub installation or the verified Python
 package manager and preserves supported extras. It does not permit an implicit
 downgrade or change workspace state. Cannot be combined with `--check` or
 `--auto-update`. Example: `oc-box upgrade --force`.
+
+### --rollback
+
+With `upgrade` (active GitHub installations only), switch the launcher, manuals,
+and Bash completion back to the retained previous local release under
+`~/.local/share/oc-box/releases/` without contacting GitHub. With `--check`,
+preview the rollback target without modifying the installation. Leaves the
+just-deactivated release intact as the new rollback target so running
+`--rollback` again toggles back. Does not roll back workspace or session state.
+Because the retained release keeps its original install receipt, automatic
+updates and automated `--uninstall` pause until you run `oc-box upgrade` or
+`oc-box upgrade --force`. Mutually exclusive with `--force`, `--stable`,
+`--devel`, `--vault`, `--tui`, and `--auto-update`. Python-package installations
+should pin or reinstall an earlier version through `pipx`, `uv tool`, or `pip`
+instead. Example: `oc-box upgrade --rollback --check` or
+`oc-box upgrade --rollback`.
 
 ### --stable
 
