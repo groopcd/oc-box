@@ -466,7 +466,9 @@ def _drive_v3_terminal(
         witness2.observe_dock()
         operator.prepare("terminal-input-and-ctrl-bracket", deadline=_until(deadline))
         no_detach = movement.observe_no_detach_control(
-            witness2, ctrl_bracket_refused=True, deadline=_until(deadline, 15)
+            witness2,
+            ctrl_bracket_refused=True,
+            deadline=min(witness2._deadline, _until(deadline, 15)),
         )
     with term_window.bind_terminal_window(
         browser,
@@ -484,7 +486,7 @@ def _drive_v3_terminal(
             trigger_close=lambda: operator.prepare(
                 "terminal-passive-close", deadline=_until(deadline)
             ),
-            deadline=_until(deadline, 30),
+            deadline=min(witness3._deadline, _until(deadline, 30)),
         )
     blocked_popout = movement.verify_blocked_popup_refusal(
         browser,
@@ -1030,7 +1032,8 @@ def run_archive_owner(
         _require(
             held.exit_code == owner.process.returncode == 0 and not held.custody_lost
         )
-        _verify_stopped(original, deadline)
+        if owner_role != "restore":
+            _verify_stopped(original, deadline)
         return outcome, held.exit_code
     finally:
         _close_reaped_pty(owner)

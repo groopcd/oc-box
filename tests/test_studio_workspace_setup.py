@@ -128,6 +128,7 @@ class StockCommands(unittest.TestCase):
                     image,
                     b"",
                     b"",
+                    b"",
                     _IMAGE.encode() + b"\n",
                 )
             ]
@@ -141,6 +142,10 @@ class StockCommands(unittest.TestCase):
                     ("--remote=false", "load"),
                     self.engine.environment,
                 ),
+            )
+            self.assertEqual(
+                capture.call_args_list[5].args[1],
+                ("--remote=false", "tag", _IMAGE, setup.box.DISTROS["tumbleweed"][0]),
             )
             self.assertIs(load.kwargs["stdin"], payload)
             self.assertEqual(check_image.call_count, 2)

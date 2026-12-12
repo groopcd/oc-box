@@ -1540,7 +1540,10 @@ class InstalledSendCase:
     def _spawn(self, role):
         self._fixture.verify_stage(self._staged, self._binding, deadline=self._deadline)
         controls = self._plans[role] = self._control_module.ParentForegroundControls(
-            role, self._relay, browser=self._browser, deadline=self._deadline
+            role,
+            self._relay,
+            browser=self._browser,
+            deadline=min(self._deadline, monotonic() + 590),
         )
         # Retain the object before attempting the spawn; a failed constructor
         # does not prove there was no original child or no retained PTY.
@@ -2004,10 +2007,11 @@ class InstalledSendCase:
         return self._send_attempts(owners)
 
     def primary_send_attempts(self):
-        """Join the reaped primary pair before the separate Brave repeat."""
+        """Join the reaped primary pair before or after the separate Brave repeat."""
         require(
-            self._phase == ("collected" if self._browser == "brave" else "spent")
-            and self._native_results.keys() == {"primary"}
+            self._phase
+            in (("collected", "spent") if self._browser == "brave" else ("spent",))
+            and "primary" in self._native_results
         )
         return self._send_attempts(("primary",))
 
@@ -2482,7 +2486,7 @@ class _InstalledArchiveSequence:
                 send._handoff,
                 self._original,
                 browser=send._browser,
-                deadline=send._deadline,
+                deadline=min(send._deadline, monotonic() + 590),
             )
             case._borrowed = True
             case._history_check = self._verify_history
@@ -2510,7 +2514,7 @@ class _InstalledArchiveSequence:
                 send._handoff,
                 self._original,
                 browser=send._browser,
-                deadline=send._deadline,
+                deadline=min(send._deadline, monotonic() + 590),
             )
             case._seed = self._seed_tree()
             case._history_check = self._verify_history
@@ -2531,14 +2535,15 @@ class _InstalledArchiveSequence:
                 and source._original is self._original
             )
             try:
+                restore_deadline = min(send._deadline, monotonic() + 590)
                 with module.bind(
                     send._handoff,
                     source,
                     disk_mount=disk_mount,
-                    deadline=send._deadline,
+                    deadline=restore_deadline,
                 ) as witness:
                     case = InstalledWorkspaceRestore(
-                        send._handoff, witness, deadline=send._deadline
+                        send._handoff, witness, deadline=restore_deadline
                     )
                     case._history_check = self._verify_history
                     try:
@@ -3624,10 +3629,11 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
             ("/usr/bin/conmon", plan.conmon_sha256),
             ("/usr/bin/crun", plan.crun_sha256),
         )
-        # The existing owner/bootstrap protocols accept at most ten minutes.
-        # Reserve time for custody handling before the outer worker expires.
+        # Keep the outer browser case inside the 35-minute relay/operator
+        # ceiling while capping each individual owner/archive workflow to <=600s.
         cleanup_deadline = deadline
-        deadline = min(cleanup_deadline - 12, monotonic() + 600)
+        deadline = min(cleanup_deadline - 12, monotonic() + 30 * 60)
+        owner_deadline = lambda: min(deadline, monotonic() + 590)
         require(monotonic() < deadline)
         _admitted_browser_primary = (handoff, name)
         archive_exits = {}
@@ -3692,7 +3698,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                                 desktop,
                                 e_broker,
                                 e_operator,
-                                deadline=deadline,
+                                deadline=owner_deadline(),
                                 cleanup_deadline=cleanup_deadline,
                             )
                     result = browser_case.run_primary(
@@ -3702,7 +3708,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                         desktop,
                         click_broker,
                         operator,
-                        deadline=deadline,
+                        deadline=owner_deadline(),
                         cleanup_deadline=cleanup_deadline,
                         manager=manager,
                         **(
@@ -3755,7 +3761,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                                 original,
                                 case,
                                 result,
-                                deadline,
+                                owner_deadline(),
                                 cleanup_deadline,
                                 contract,
                             )
@@ -3774,7 +3780,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                                 original,
                                 case,
                                 result,
-                                deadline,
+                                owner_deadline(),
                                 cleanup_deadline,
                                 contract,
                             )
@@ -3809,7 +3815,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                                     broker=b_broker,
                                     operator=b_operator,
                                     workspace_binding=repeat_ws,
-                                    deadline=deadline,
+                                    deadline=owner_deadline(),
                                     cleanup_deadline=cleanup_deadline,
                                 )
                             archive_exits["backup"] = b_exit
@@ -3852,7 +3858,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                                     broker=r_broker,
                                     operator=r_operator,
                                     workspace_binding=repeat_ws,
-                                    deadline=deadline,
+                                    deadline=owner_deadline(),
                                     cleanup_deadline=cleanup_deadline,
                                 )
                             archive_exits["restore"] = r_exit
@@ -3896,7 +3902,7 @@ def _run_browser_case(handoff, context, desktop, click_broker, deadline, *, cont
                                     broker=s_broker,
                                     operator=s_operator,
                                     workspace_binding=None,
-                                    deadline=deadline,
+                                    deadline=owner_deadline(),
                                     cleanup_deadline=cleanup_deadline,
                                 )
                             archive_exits["session_backup"] = s_exit

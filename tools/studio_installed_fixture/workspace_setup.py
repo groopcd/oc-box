@@ -227,6 +227,7 @@ class _CaseStore:
             and row["Architecture"] == "amd64"
             and row["Os"] == "linux"
         )
+        self._command(("tag", image, box.DISTROS["tumbleweed"][0]), deadline)
         self.inventory((None, None, image), deadline)
 
     def _inspect(self, data, container, deadline):
