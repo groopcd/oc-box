@@ -42,6 +42,46 @@ class KernelTraceTests(TestCase):
                 ptrace.assert_called_once_with(trace._INTERRUPT, 12)
                 self.assertEqual(tracer.stopped, {11, 12})
 
+    def test_resume_esrch_allows_only_verified_exiting_non_owner_threads(self):
+        import errno
+
+        esrch = OSError(errno.ESRCH, "Studio trace operation failed")
+        with ExitStack() as files:
+            tracer = trace._Trace(files, Mock(pid=11), Mock(), 0)
+            tracer.tasks = {11: 11, 12: 11, 20: 20, 21: 20}
+            tracer.stopped = {11, 12, 20, 21}
+            tracer.stop_status = {tid: 0x177F for tid in tracer.stopped}
+            with (
+                patch.object(trace, "_ptrace", side_effect=esrch),
+                patch.object(tracer, "_confirm_exiting", return_value=True),
+            ):
+                # Owner process and owner threads never tolerate ESRCH.
+                with self.assertRaises(ProcessLookupError):
+                    tracer._resume(11, trace._CONT, 23)
+                with self.assertRaises(ProcessLookupError):
+                    tracer._resume(12, trace._CONT, 23)
+                # Non-owner sibling thread killed by exit_group leaves tasks for _next().
+                tracer._resume(21, trace._CONT, 23)
+                self.assertNotIn(21, tracer.stopped)
+                self.assertIn(21, tracer.tasks)
+                # Detaching an already-exited non-owner task reaps and drops it.
+                with patch.object(os, "waitpid", return_value=(20, 0)):
+                    tracer._resume(20, trace._DETACH, 0)
+                self.assertNotIn(20, tracer.stopped)
+                self.assertNotIn(20, tracer.tasks)
+        with ExitStack() as files:
+            tracer = trace._Trace(files, Mock(pid=11), Mock(), 0)
+            tracer.tasks = {11: 11, 21: 20}
+            tracer.stopped = {21}
+            tracer.stop_status = {21: 0x177F}
+            with (
+                patch.object(trace, "_ptrace", side_effect=esrch),
+                patch.object(tracer, "_confirm_exiting", return_value=False),
+                self.assertRaises(ProcessLookupError),
+            ):
+                tracer._resume(21, trace._CONT, 23)
+            self.assertIn(21, tracer.stopped)
+
     def test_held_exec_and_exact_daemon_fork_with_one_rootless_waiter(self):
         for variant in ("direct", "reexec", "wrong", "cancel"):
             with self.subTest(variant=variant), TemporaryDirectory() as directory:

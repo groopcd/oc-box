@@ -230,9 +230,57 @@ class _Trace:
             )
         return None, None
 
+    @staticmethod
+    def _confirm_exiting(tid):
+        """Confirm a non-owner tracee that returned ESRCH actually exited."""
+        status_path = Path(f"/proc/{tid}/status")
+        end = monotonic_ns() + 200_000_000
+        while True:
+            try:
+                status = egress._read(status_path, 16384)
+            except FileNotFoundError:
+                return True
+            except (OSError, ValueError):
+                return False
+            if (
+                b"\nState:\tZ " in status
+                or status.startswith(b"State:\tZ ")
+                or b"\nState:\tX " in status
+                or status.startswith(b"State:\tX ")
+            ):
+                return True
+            if monotonic_ns() >= end:
+                return False
+            select.select([], [], [], 0.002)
+
     def _resume(self, tid, operation, sig=0):
         protocol.require(tid in self.stopped)
-        _ptrace(operation, tid, sig)
+        try:
+            _ptrace(operation, tid, sig)
+        except OSError as error:
+            group = self.tasks.get(tid)
+            if (
+                error.errno != errno.ESRCH
+                or tid == self.owner.pid
+                or group in (None, self.owner.pid)
+                or not self._confirm_exiting(tid)
+            ):
+                raise
+            # A non-owner thread (e.g. a Go Podman worker thread stopped on
+            # SIGURG) can be woken from ptrace-stop and killed directly by its
+            # group's exit_group() between waitpid() and ptrace(). Remove it
+            # from stopped so _next() reaps its exact death status, or reap and
+            # drop it when detaching during drain.
+            self.stopped.remove(tid)
+            del self.stop_status[tid]
+            if operation == _DETACH:
+                try:
+                    found, status = os.waitpid(tid, _WALL | os.WNOHANG)
+                except ChildProcessError:
+                    found, status = 0, 0
+                protocol.require(not found or not os.WIFSTOPPED(status))
+                self.tasks.pop(tid, None)
+            return
         self.stopped.remove(tid)
         del self.stop_status[tid]
         if operation == _DETACH:
