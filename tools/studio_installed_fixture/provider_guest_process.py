@@ -1,6 +1,7 @@
 """Kernel custody of an independently identified guest exec, without signals."""
 
 import os
+import posixpath
 import re
 import select
 import stat
@@ -26,6 +27,32 @@ def _read(directory, name, maximum):
 
 def _stamp(info):
     return info.st_dev, info.st_ino
+
+
+def _stat_in_root(init_directory, path):
+    """Resolve symlinks strictly inside init's container root, never host /."""
+    _require(type(path) is str and path.startswith("/"), _UNBOUND)
+    root = os.open(
+        "root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=init_directory
+    )
+    try:
+        current = posixpath.normpath(path)
+        for _ in range(8):
+            _require(current.startswith("/") and current != "/", _UNBOUND)
+            rel = current.lstrip("/")
+            info = os.stat(rel, dir_fd=root, follow_symlinks=False)
+            if not stat.S_ISLNK(info.st_mode):
+                return info
+            target = os.readlink(rel, dir_fd=root)
+            if target.startswith("/"):
+                current = posixpath.normpath(target)
+            else:
+                current = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(current), target)
+                )
+        _require(False, _UNBOUND)
+    finally:
+        os.close(root)
 
 
 class GuestProcess:
@@ -95,9 +122,7 @@ class GuestProcess:
         _require(
             stat.S_ISREG(executable.st_mode)
             and not executable.st_mode & 0o022
-            and os.path.samestat(
-                executable, os.stat("root" + argv[0], dir_fd=init._directory)
-            )
+            and os.path.samestat(executable, _stat_in_root(init._directory, argv[0]))
             and _read(guest, "cmdline", len(args)) == args,
             _UNBOUND,
         )

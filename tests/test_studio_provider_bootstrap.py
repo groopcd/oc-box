@@ -629,6 +629,28 @@ class KernelReapCases(unittest.TestCase):
             self.assertEqual(child.wait(timeout=3), 0)
             self.assertEqual(hold.reaped(monotonic() + 1), (child.pid, hold._stamp))
 
+    def test_stat_in_root_resolves_absolute_and_relative_symlinks_inside_root(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_proc = Path(tmp)
+            root = fake_proc / "root"
+            (root / "usr/bin").mkdir(parents=True)
+            (root / "usr/local/bin").mkdir(parents=True)
+            real = root / "usr/local/bin/python3.13"
+            real.write_bytes(b"\x7fELF")
+            (root / "usr/local/bin/python3").symlink_to("python3.13")
+            (root / "usr/bin/python3").symlink_to("/usr/local/bin/python3")
+            (root / "usr/bin/loop").symlink_to("/usr/bin/loop")
+            fd = os.open(fake_proc, process._PROC_DIR)
+            try:
+                resolved = process._stat_in_root(fd, "/usr/bin/python3")
+                self.assertTrue(os.path.samestat(resolved, os.stat(real)))
+                with self.assertRaises(receipts.ProviderEvidenceRefused):
+                    process._stat_in_root(fd, "/usr/bin/loop")
+            finally:
+                os.close(fd)
+
 
 class SiblingProviderCases(unittest.TestCase):
     def test_sibling_command_compiles_for_all_roles_and_verifies_pins(self):
