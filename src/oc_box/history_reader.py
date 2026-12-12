@@ -340,14 +340,205 @@ _SQLITE_LISTED_INTERNALS = _SQLITE_INTERNAL_TABLES | frozenset(
     ("sqlite_schema", "sqlite_master")
 )
 _MAX_MIGRATIONS = 1024
+_FTS_SHADOW_TABLES = frozenset(
+    (
+        "session_search_config",
+        "session_search_data",
+        "session_search_docsize",
+        "session_search_idx",
+    )
+)
+_FTS_TABLE_NAMES = _FTS_SHADOW_TABLES | frozenset(
+    ("session_search", "session_search_document")
+)
+_FTS_SHADOW_META = {
+    "compact": {
+        "session_search_config": (2, 1),
+        "session_search_data": (2, 0),
+        "session_search_idx": (3, 1),
+        "session_search_docsize": (3, 0),
+    },
+    "text": {
+        "session_search_config": (2, 1),
+        "session_search_data": (2, 0),
+        "session_search_idx": (3, 1),
+        "session_search_docsize": (2, 0),
+    },
+}
+_FTS_SHADOW_COLUMNS = {
+    "compact": {
+        "session_search_config": ("k", "v"),
+        "session_search_data": ("id", "block"),
+        "session_search_docsize": ("id", "sz", "origin"),
+        "session_search_idx": ("segid", "term", "pgno"),
+    },
+    "text": {
+        "session_search_config": ("k", "v"),
+        "session_search_data": ("id", "block"),
+        "session_search_docsize": ("id", "sz"),
+        "session_search_idx": ("segid", "term", "pgno"),
+    },
+}
+_FTS_DOCUMENT_SCHEMAS = {
+    "compact": {
+        "id": ("INTEGER", None, True),
+        "source_id": ("TEXT", True, False),
+        "session_id": ("TEXT", True, False),
+    },
+    "text": {
+        "id": ("INTEGER", None, True),
+        "source_id": ("TEXT", True, False),
+        "session_id": ("TEXT", True, False),
+        "title": ("", False, False),
+        "summary": ("", False, False),
+        "user_text": ("", False, False),
+        "assistant_text": ("", False, False),
+    },
+}
+_FTS_VIRTUAL_TABLE_SHA256 = {
+    "compact": "403ed50a1e74c9911c6923cc2e33009cb08dbeea2e13810d291cac2a8a4629ae",
+    "text": "d84fbb4e71a2f5f1d7b1bef7ba2ba74d392825019cee4817429772286cab4048",
+}
+_FTS_VIEW_SHA256 = "b3b3f87a26a1ef9251be423bc9245c172b94845ea38cf2ed735ec277de578499"
+_FTS_TRIGGER_SHA256 = {
+    "compact": {
+        "session_search_message_insert": (
+            "session_message",
+            "d4c85f91e8212b228ceb1e7b9506588778a544a25d22113d2b3b622b7536f2a1",
+        ),
+        "session_search_message_update": (
+            "session_message",
+            "b5ff1ea7bf60e7a0c501c1f200100b325caf76876ed5b65308e93da9e8ad109c",
+        ),
+        "session_search_message_delete": (
+            "session_message",
+            "888993cfdf60de00ff7d7c4b3bbf64ae297bed64a878d414db4bfa708f8fc50a",
+        ),
+        "session_search_part_insert": (
+            "session_part",
+            "89d3290085f6625bc4ef1ddfaeadfd6ecb84bbac8730c1087c3f9892dcaf2ce0",
+        ),
+        "session_search_part_update": (
+            "session_part",
+            "e2d944e7f6db2d679b0ac34419b98c0eda38f8be5843370bbd59a78ef17fa057",
+        ),
+        "session_search_part_delete": (
+            "session_part",
+            "e1837887641e77528da7707689e38cba4f8ed3d185ee4415e989138112e803e9",
+        ),
+        "session_search_session_insert": (
+            "session_v2",
+            "53e74ec7371d8988a88a2e009e2bddd68f4594b33f7b48aaaacf4d6b3ebe51ec",
+        ),
+        "session_search_session_update": (
+            "session_v2",
+            "b2b4dfe2a303e7224fe0979531e9a96baca63896fa433a449f2465e98679bdc5",
+        ),
+        "session_search_session_delete": (
+            "session_v2",
+            "f70bb35898f4358f058bca281ddfbecb9966b1d582ffa8b34971c87cea53580c",
+        ),
+    },
+    "text": {
+        "session_search_message_insert": (
+            "session_message",
+            "d06008838d19cd05e16afce4ffa5ab34d9c0bf6d0c1ce9cb82e90533f1a52d26",
+        ),
+        "session_search_message_update": (
+            "session_message",
+            "9b712555c7ddee571a4cd906bbb39c5ba6f69b084c968da9aa7a4cec862e3712",
+        ),
+        "session_search_message_delete": (
+            "session_message",
+            "304fdd38dbf66e8e3447b94e1deccd30c76dad603e841a6d4c0d126cd0158380",
+        ),
+        "session_search_part_insert": (
+            "session_part",
+            "8dc8dad9e801bc51f7e0efcf00ba63b34f5aafdc634b7fc51e94ad787f849c89",
+        ),
+        "session_search_part_update": (
+            "session_part",
+            "521ae79d8a5438630c03ef9e33cb6cbef07f1e44a800908acf17a89c7af1c5b3",
+        ),
+        "session_search_part_delete": (
+            "session_part",
+            "b068e07bd6b1242576950009aa9e635072e79161e121d25365b7b08a56e7a5cf",
+        ),
+        "session_search_session_insert": (
+            "session_v2",
+            "8236e038858ba6c38652132ae1cb552c95279ffe51050ce69edb68c242ed2cc4",
+        ),
+        "session_search_session_update": (
+            "session_v2",
+            "b5b5e99b7086a290d46f968d602b062e019e8bfeb60f5a10d543ae27df4e3558",
+        ),
+        "session_search_session_delete": (
+            "session_v2",
+            "17a26acb97b1e1e6dc2e123063d30ae1b34fb91699152c374c676124e3fdc198",
+        ),
+        "session_search_document_insert": (
+            "session_search_document",
+            "035cc5d9d90ef66a2b5bf3d6df080441b28b24bfe3d0f5dbf353fe84da8f349f",
+        ),
+        "session_search_document_delete": (
+            "session_search_document",
+            "c518c9c181649fb7a8ec4989284252c29a7a87919d3377dbaeb7e5683d0e81d2",
+        ),
+    },
+}
+
+
+def _norm_sql(sql):
+    if type(sql) is not str or "\x00" in sql or "--" in sql or "/*" in sql:
+        raise Refusal("database-schema")
+    return re.sub(r"[ \t\n\r\f]+", " ", sql.strip(" \t\n\r\f"))
+
+
+def _sql_sha256(sql):
+    return hashlib.sha256(_norm_sql(sql).encode("utf-8")).hexdigest()
+
+
+_FTS_KV_MAX_BYTES = 1024
+_BLOB_V2_MIGRATIONS = (
+    "20261130201611_blob_catalog",
+    "20261202041631_blob_hash",
+    "20261202051500_blob_hash_cleanup",
+)
+_INBOX_WAKE_MIGRATION = "20261201211559_inbox_wake_on_restart"
+_PRE_25_INBOX_SCHEMA = {
+    "id": ("TEXT", None, True),
+    "session_id": ("TEXT", True, False),
+    "type": ("TEXT", True, False),
+    "payload": ("TEXT", True, False),
+    "delivery": ("TEXT", True, False),
+    "enqueued_seq": ("INTEGER", True, False),
+    "time_created": ("INTEGER", True, False),
+}
+_INBOX_25_SCHEMA = {
+    **_PRE_25_INBOX_SCHEMA,
+    "wake_on_restart": ("INTEGER", True, False),
+}
+
+
+def _json_object_no_dups(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value):
+    raise ValueError("non-finite json constant")
 
 
 def _check_2x_capability_tables(connection):
-    """Fail closed on unrecognized tables/objects, push state, space, or blob_v2 drift."""
+    """Fail closed on unrecognized tables/objects, push state, space, FTS, or blob_v2 drift."""
     if connection.execute(
         "SELECT 1 FROM main.sqlite_master WHERE "
-        "typeof(type) != 'text' OR type NOT IN ('table', 'index') "
-        "OR typeof(name) != 'text' LIMIT 1"
+        "typeof(type) != 'text' OR type NOT IN ('table', 'index', 'view', 'trigger') "
+        "OR typeof(name) != 'text' OR typeof(tbl_name) != 'text' LIMIT 1"
     ).fetchone():
         raise Refusal("database-schema")
     tables = connection.execute(
@@ -356,10 +547,24 @@ def _check_2x_capability_tables(connection):
     if len(tables) > 128:
         raise Refusal("database-schema")
     names = set()
+    fts_layout = None
     for name, sql in tables:
         if type(name) is not str:
             raise Refusal("database-schema")
         if name in _SQLITE_INTERNAL_TABLES:
+            continue
+        if name in names:
+            raise Refusal("database-schema")
+        if name == "session_search":
+            # Verify exact stock virtual-table DDL digest before any PRAGMA connects the vtab.
+            digest = _sql_sha256(sql)
+            if digest == _FTS_VIRTUAL_TABLE_SHA256["compact"]:
+                fts_layout = "compact"
+            elif digest == _FTS_VIRTUAL_TABLE_SHA256["text"]:
+                fts_layout = "text"
+            else:
+                raise Refusal("database-schema")
+            names.add(name)
             continue
         if (
             type(sql) is not str
@@ -367,8 +572,13 @@ def _check_2x_capability_tables(connection):
         ):
             raise Refusal("database-schema")
         names.add(name)
-    if not names <= (_AUDITED_2X_TABLES | _LEGACY_TABLES | {_LEGACY_DRIZZLE_TABLE}):
-        raise Refusal("database-schema")
+    base_tables = _AUDITED_2X_TABLES | _LEGACY_TABLES | {_LEGACY_DRIZZLE_TABLE}
+    if fts_layout is None:
+        if not names <= base_tables:
+            raise Refusal("database-schema")
+    else:
+        if not (_FTS_TABLE_NAMES <= names <= (base_tables | _FTS_TABLE_NAMES)):
+            raise Refusal("database-schema")
     if names & _LEGACY_TABLES:
         marker = connection.execute(
             "SELECT CASE WHEN typeof(kv.value)='text' "
@@ -382,20 +592,161 @@ def _check_2x_capability_tables(connection):
     listed = connection.execute("PRAGMA main.table_list").fetchall()
     if len(listed) > 128:
         raise Refusal("database-schema")
-    listed_names = set()
+    listed_tables = set()
+    listed_virtual = set()
+    listed_shadow = {}
+    listed_views = set()
     for row in listed:
         if (
-            len(row) < 3
+            len(row) < 5
             or row[0] != "main"
             or type(row[1]) is not str
-            or row[2] != "table"
+            or type(row[2]) is not str
         ):
             raise Refusal("database-schema")
-        if row[1] in _SQLITE_LISTED_INTERNALS:
-            continue
-        listed_names.add(row[1])
-    if listed_names != names:
+        entry_name = row[1]
+        entry_kind = row[2]
+        if entry_kind == "table":
+            if entry_name in _SQLITE_LISTED_INTERNALS:
+                continue
+            if entry_name in listed_tables:
+                raise Refusal("database-schema")
+            listed_tables.add(entry_name)
+        elif entry_kind == "virtual":
+            if entry_name in listed_virtual:
+                raise Refusal("database-schema")
+            listed_virtual.add(entry_name)
+        elif entry_kind == "shadow":
+            if (
+                entry_name in listed_shadow
+                or type(row[3]) is not int
+                or type(row[4]) is not int
+            ):
+                raise Refusal("database-schema")
+            listed_shadow[entry_name] = (row[3], row[4])
+        elif entry_kind == "view":
+            if entry_name in listed_views:
+                raise Refusal("database-schema")
+            listed_views.add(entry_name)
+        else:
+            raise Refusal("database-schema")
+    if fts_layout is None:
+        if listed_tables != names or listed_virtual or listed_shadow or listed_views:
+            raise Refusal("database-schema")
+    else:
+        expected_tables = names - {"session_search"} - _FTS_SHADOW_TABLES
+        if (
+            listed_tables != expected_tables
+            or listed_virtual != {"session_search"}
+            or listed_shadow != _FTS_SHADOW_META[fts_layout]
+            or listed_views != {"session_search_source"}
+        ):
+            raise Refusal("database-schema")
+    fts_objects = connection.execute(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_master "
+        "WHERE type IN ('view', 'trigger') "
+        "OR name GLOB 'session_search*' "
+        "OR tbl_name GLOB 'session_search*' LIMIT 129"
+    ).fetchall()
+    if len(fts_objects) > 128:
         raise Refusal("database-schema")
+    if fts_layout is None:
+        if fts_objects:
+            raise Refusal("database-schema")
+    else:
+        expected_triggers = _FTS_TRIGGER_SHA256[fts_layout]
+        seen_fts_tables = set()
+        seen_views = set()
+        seen_triggers = set()
+        seen_doc_autoindex = False
+        for obj_type, obj_name, obj_tbl, obj_sql in fts_objects:
+            if obj_type == "table":
+                if (
+                    obj_name not in _FTS_TABLE_NAMES
+                    or obj_tbl != obj_name
+                    or obj_name in seen_fts_tables
+                ):
+                    raise Refusal("database-schema")
+                seen_fts_tables.add(obj_name)
+            elif obj_type == "view":
+                if (
+                    obj_name != "session_search_source"
+                    or obj_tbl != "session_search_source"
+                    or obj_name in seen_views
+                    or _sql_sha256(obj_sql) != _FTS_VIEW_SHA256
+                ):
+                    raise Refusal("database-schema")
+                seen_views.add(obj_name)
+            elif obj_type == "trigger":
+                expected = expected_triggers.get(obj_name)
+                if (
+                    expected is None
+                    or obj_name in seen_triggers
+                    or obj_tbl != expected[0]
+                    or _sql_sha256(obj_sql) != expected[1]
+                ):
+                    raise Refusal("database-schema")
+                seen_triggers.add(obj_name)
+            elif obj_type == "index":
+                if (
+                    obj_name.startswith("session_search")
+                    or obj_tbl != "session_search_document"
+                    or obj_sql is not None
+                    or seen_doc_autoindex
+                ):
+                    raise Refusal("database-schema")
+                seen_doc_autoindex = True
+            else:
+                raise Refusal("database-schema")
+        if (
+            seen_fts_tables != _FTS_TABLE_NAMES
+            or seen_views != {"session_search_source"}
+            or seen_triggers != set(expected_triggers)
+            or not seen_doc_autoindex
+        ):
+            raise Refusal("database-schema")
+        vtab_cols = [
+            row[1]
+            for row in connection.execute("PRAGMA main.table_xinfo('session_search')")
+            if len(row) >= 7 and row[6] == 0
+        ]
+        if vtab_cols != ["title", "summary", "user_text", "assistant_text"]:
+            raise Refusal("database-schema")
+        _table_schema(
+            connection,
+            "session_search_document",
+            _FTS_DOCUMENT_SCHEMAS[fts_layout],
+            "database-schema",
+        )
+        doc_indexes = connection.execute(
+            "PRAGMA main.index_list('session_search_document')"
+        ).fetchall()
+        if len(doc_indexes) != 1:
+            raise Refusal("database-schema")
+        idx = doc_indexes[0]
+        if (
+            len(idx) < 5
+            or type(idx[1]) is not str
+            or re.fullmatch(r"sqlite_autoindex_session_search_document_[0-9]+", idx[1])
+            is None
+            or idx[2] != 1
+            or idx[3] != "u"
+            or idx[4] != 0
+        ):
+            raise Refusal("database-schema")
+        idx_info = connection.execute(f"PRAGMA main.index_info('{idx[1]}')").fetchall()
+        if len(idx_info) != 1 or len(idx_info[0]) < 3 or idx_info[0][2] != "source_id":
+            raise Refusal("database-schema")
+        for shadow_name, expected_cols in _FTS_SHADOW_COLUMNS[fts_layout].items():
+            xinfo = connection.execute(
+                f"PRAGMA main.table_xinfo('{shadow_name}')"
+            ).fetchall()
+            if (
+                len(xinfo) != len(expected_cols)
+                or tuple(row[1] for row in xinfo) != expected_cols
+                or any(len(row) < 7 or row[6] != 0 for row in xinfo)
+            ):
+                raise Refusal("database-schema")
     if _LEGACY_DRIZZLE_TABLE in names:
         # OpenCode 2.x seeds `migration` from legacy Drizzle `__drizzle_migrations`
         # only when `migration` is empty, and never drops `__drizzle_migrations`.
@@ -451,6 +802,46 @@ def _check_2x_capability_tables(connection):
         "AND key COLLATE BINARY < 'push;' LIMIT 1"
     ).fetchone():
         raise Refusal("push-state")
+    search_rows = connection.execute(
+        "SELECT typeof(value), length(CAST(value AS BLOB)), "
+        "CASE WHEN typeof(value) = 'text' AND length(CAST(value AS BLOB)) <= ? "
+        "THEN value END "
+        "FROM kv WHERE key COLLATE BINARY = 'session.search' LIMIT 2",
+        (_FTS_KV_MAX_BYTES,),
+    ).fetchall()
+    if len(search_rows) > 1:
+        raise Refusal("database-schema")
+    if fts_layout is not None and not search_rows:
+        raise Refusal("database-schema")
+    if search_rows:
+        kind, size, raw_value = search_rows[0]
+        if (
+            kind != "text"
+            or type(size) is not int
+            or not 1 <= size <= _FTS_KV_MAX_BYTES
+            or type(raw_value) is not str
+        ):
+            raise Refusal("database-schema")
+        try:
+            search_state = json.loads(
+                raw_value,
+                object_pairs_hook=_json_object_no_dups,
+                parse_constant=_reject_json_constant,
+            )
+        except (ValueError, RecursionError):
+            raise Refusal("database-schema") from None
+        if (
+            type(search_state) is not dict
+            or type(search_state.get("version")) is not int
+            or search_state["version"] != 1
+        ):
+            raise Refusal("database-schema")
+        if fts_layout is not None and (
+            search_state.get("layout") != fts_layout
+            or search_state.get("status") not in ("building", "done", "failed")
+            or search_state.get("phase") not in ("titles", "messages")
+        ):
+            raise Refusal("database-schema")
     if "space" in names:
         _table_schema(
             connection,
@@ -1213,20 +1604,52 @@ def _check_24_state(connection):
             raise Refusal("workspace-state")
 
 
-def _check_25_inbox(connection):
+def _check_25_inbox(connection, *, allow_pre_25=False):
+    if allow_pre_25:
+        has_migration_table = connection.execute(
+            "SELECT type FROM sqlite_master WHERE name = 'migration'"
+        ).fetchall() == [("table",)]
+        if has_migration_table:
+            try:
+                _table_schema(
+                    connection,
+                    "migration",
+                    {
+                        "id": ("TEXT", None, True),
+                        "time_completed": ("INTEGER", True, False),
+                    },
+                    "inbox-schema",
+                )
+            except Refusal:
+                has_wake_migration = True
+            else:
+                has_wake_migration = (
+                    connection.execute(
+                        "SELECT 1 FROM migration WHERE typeof(id) != 'text' "
+                        "OR id COLLATE BINARY = ? LIMIT 1",
+                        (_INBOX_WAKE_MIGRATION,),
+                    ).fetchone()
+                    is not None
+                )
+        else:
+            has_wake_migration = True
+        if not has_wake_migration:
+            cols = {
+                row[1]
+                for row in connection.execute("PRAGMA table_xinfo('session_inbox')")
+            }
+            if "wake_on_restart" not in cols:
+                _table_schema(
+                    connection,
+                    "session_inbox",
+                    _PRE_25_INBOX_SCHEMA,
+                    "inbox-schema",
+                )
+                return
     _table_schema(
         connection,
         "session_inbox",
-        {
-            "id": ("TEXT", None, True),
-            "session_id": ("TEXT", True, False),
-            "type": ("TEXT", True, False),
-            "payload": ("TEXT", True, False),
-            "delivery": ("TEXT", True, False),
-            "wake_on_restart": ("INTEGER", True, False),
-            "enqueued_seq": ("INTEGER", True, False),
-            "time_created": ("INTEGER", True, False),
-        },
+        _INBOX_25_SCHEMA,
         "inbox-schema",
     )
     if (
@@ -1237,6 +1660,30 @@ def _check_25_inbox(connection):
         is not None
     ):
         raise Refusal("inbox-schema")
+
+
+def _check_pre_25_blob_admission(connection, db_dir, deadline, *, blobs_root=None):
+    """Admit a pre-2.5 DB without blob_v2 only if no blob_v2 migration or legacy blob_* exists."""
+    _table_schema(
+        connection,
+        "migration",
+        {"id": ("TEXT", None, True), "time_completed": ("INTEGER", True, False)},
+        "blob-schema",
+    )
+    if (
+        connection.execute(
+            "SELECT 1 FROM migration WHERE typeof(id) != 'text' "
+            "OR id COLLATE BINARY IN (?, ?, ?) LIMIT 1",
+            _BLOB_V2_MIGRATIONS,
+        ).fetchone()
+        is not None
+    ):
+        raise Refusal("blob-schema")
+    _check_24_blobs(db_dir, deadline, allow_legacy=False)
+    if blobs_root is not None:
+        resolved_root = Path(blobs_root).absolute()
+        if resolved_root != db_dir:
+            _check_24_blobs(resolved_root, deadline, allow_legacy=False)
 
 
 @contextlib.contextmanager
@@ -1289,7 +1736,7 @@ def _native_directory_identity(info, category):
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _check_24_blobs(root, deadline):
+def _check_24_blobs(root, deadline, *, allow_legacy=True):
     """Do not let native's automatic retention sweep clean up live data."""
 
     def check(info):
@@ -1336,6 +1783,8 @@ def _check_24_blobs(root, deadline):
                     name = entry.name
                     legacy = re.fullmatch(r"blob_[A-Za-z0-9_-]+", name) is not None
                     if not legacy and re.fullmatch(r"[0-9a-f]{64}", name) is None:
+                        raise Refusal("blob-state")
+                    if legacy and not allow_legacy:
                         raise Refusal("blob-state")
                     info = entry.stat(follow_symlinks=False)
                     if (
@@ -1413,6 +1862,7 @@ def _check_database(
     startup_projects=None,
     startup_peer_controller=None,
     capability_2x=False,
+    blobs_root=None,
 ):
     """Inspect scheduler and explicitly selected job metadata without mutation.
 
@@ -1514,11 +1964,18 @@ def _check_database(
             if capability_2x or profile == SNAPSHOT_25:
                 names = _check_2x_capability_tables(connection)
                 if profile == SNAPSHOT_25 and "blob_v2" not in names:
-                    raise Refusal("blob-schema")
+                    if startup_projects is not None:
+                        raise Refusal("blob-schema")
+                    _check_pre_25_blob_admission(
+                        connection,
+                        path.absolute().parent,
+                        deadline,
+                        blobs_root=blobs_root,
+                    )
                 if profile == SNAPSHOT_25 and (
                     "session_inbox" in names or startup_projects is not None
                 ):
-                    _check_25_inbox(connection)
+                    _check_25_inbox(connection, allow_pre_25=startup_projects is None)
             if startup_projects is not None:
                 audited = audited_disconnect(version)
                 if audited is None:
@@ -1770,6 +2227,9 @@ def assert_host_safe(
             version=release,
             require_completed_legacy_auth=legacy_auth_input,
             capability_2x=capability_2x,
+            blobs_root=(
+                Path(data_home) / "opencode" if profile in SNAPSHOT_24_PLUS else None
+            ),
             **startup,
         )
         return result_env

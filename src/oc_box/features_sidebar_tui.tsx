@@ -49,7 +49,11 @@ function FeaturesSidebarSection(props: {
             {open() ? "▼" : "▶"}
           </text>
           <text fg={props.context.theme?.text?.base}>
-            <b>oc-box</b>
+            <b>
+              {props.snapshot.version
+                ? `oc-box ${props.snapshot.version}`
+                : "oc-box"}
+            </b>
             <Show when={!open() && summary()}>
               <span
                 style={{

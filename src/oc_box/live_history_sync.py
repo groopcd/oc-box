@@ -351,8 +351,10 @@ def _checked_export(client, ident, deadline, *, want_wire=False, if_not_match=No
         raise FixedError(UNSETTLED, "assistant-tail")
     exp_path = "/api/experimental/session/" + quote(ident, safe="") + "/export"
     wire = b""
-    if want_wire:
+    used_raw = False
+    if want_wire and if_not_match is None:
         resp, wire, raw_bytes = client.get(exp_path, deadline, raw=True)
+        used_raw = True
     else:
         resp, raw_bytes = client.get(exp_path, deadline, with_bytes=True)
     if not isinstance(resp, dict) or not isinstance(resp.get("data"), dict):
@@ -369,9 +371,13 @@ def _checked_export(client, ident, deadline, *, want_wire=False, if_not_match=No
     hasher = hashlib.sha256(f"v1:{omitted}:".encode("ascii"))
     hasher.update(raw_bytes)
     export_sha256 = hasher.hexdigest()
-    del raw_bytes
     if if_not_match is not None and export_sha256 == if_not_match:
+        del raw_bytes
         return None, export_sha256, bool(omitted)
+    if want_wire and not used_raw and not omitted:
+        if raw_bytes and len(raw_bytes) <= QUIET_WIRE_LIMIT and raw_bytes.startswith(b'{"data":'):
+            _, wire = _read_quiet_wire(raw_bytes)
+    del raw_bytes
     if omitted:
         exported = {**exported, INTERRUPTED: {"assistant": omitted}}
         wire = b""
@@ -380,6 +386,436 @@ def _checked_export(client, ident, deadline, *, want_wire=False, if_not_match=No
             return wire, export_sha256, bool(omitted)
         return json.dumps({"data": exported}, separators=(",", ":")).encode("utf-8"), export_sha256, bool(omitted)
     return json.dumps(exported, separators=(",", ":")).encode("utf-8"), export_sha256, bool(omitted)
+
+
+def _db_session_hashes(db_path, deadline):
+    unavail = {"ok": True, "available": False}
+    if (
+        not isinstance(db_path, str)
+        or not db_path.startswith("/")
+        or db_path.startswith("//")
+        or db_path == "/"
+        or len(db_path) > 4096
+        or any(ch in db_path for ch in "\0\r\n")
+        or os.path.normpath(db_path) != db_path
+    ):
+        return unavail
+    try:
+        import sqlite3
+        import struct
+    except Exception:
+        return unavail
+
+    uid = os.geteuid()
+    fd = None
+    conn = None
+    in_tx = False
+
+    def _stat_tuple(info):
+        return (
+            True,
+            info.st_dev,
+            info.st_ino,
+            info.st_uid,
+            info.st_mode,
+            info.st_nlink,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    def _stat_file(path, *, required=False, refuse_if_exists=False):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None if required else (False,)
+        if refuse_if_exists:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1:
+            return None
+        return _stat_tuple(info)
+
+    def _read_db_change_counter(pinned_fd, expected_db_stat):
+        if _stat_tuple(os.fstat(pinned_fd)) != expected_db_stat:
+            return None
+        if expected_db_stat[6] < 28:
+            return None
+        raw = os.pread(pinned_fd, 4, 24)
+        if len(raw) != 4:
+            return None
+        if _stat_tuple(os.fstat(pinned_fd)) != expected_db_stat:
+            return None
+        return raw
+
+    def _read_wal_header(wal_path, wal_stat):
+        if not wal_stat[0]:
+            return None
+        wal_size = wal_stat[6]
+        if wal_size == 0:
+            return b""
+        if wal_size < 32:
+            return None
+        wfd = None
+        try:
+            wfd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW)
+            if _stat_tuple(os.fstat(wfd)) != wal_stat:
+                return None
+            hdr = os.pread(wfd, 32, 0)
+            if len(hdr) != 32:
+                return None
+            if _stat_tuple(os.fstat(wfd)) != wal_stat:
+                return None
+            return hdr
+        finally:
+            if wfd is not None:
+                try:
+                    os.close(wfd)
+                except OSError:
+                    pass
+
+    def _capture_disk_state(pinned_fd):
+        db_st = _stat_file(db_path, required=True)
+        if db_st is None:
+            return None
+        jrn_st = _stat_file(db_path + "-journal", refuse_if_exists=True)
+        if jrn_st is None:
+            return None
+        wal_st = _stat_file(db_path + "-wal")
+        if wal_st is None:
+            return None
+        shm_st = _stat_file(db_path + "-shm")
+        if shm_st is None:
+            return None
+        chg = _read_db_change_counter(pinned_fd, db_st)
+        if chg is None:
+            return None
+        wal_hdr = _read_wal_header(db_path + "-wal", wal_st)
+        if wal_st[0] and wal_hdr is None:
+            return None
+        return (db_st, wal_st, shm_st, jrn_st, chg, wal_hdr)
+
+    def _pre_mid_compatible(pre_state, mid_state):
+        # Opening a WAL DB read-only in a separate process can bump st_ctime_ns on
+        # -wal and st_mtime_ns/st_ctime_ns on -shm when SQLite writes this reader's
+        # own read-mark slot during the first SELECT. Require exact equality on
+        # db_path (all 9 fields), change counter, WAL header, -journal absence,
+        # -wal[:8] (including size and mtime_ns), and -shm[:7] (identity/mode/size).
+        if (
+            pre_state[0] != mid_state[0]
+            or pre_state[3] != mid_state[3]
+            or pre_state[4] != mid_state[4]
+            or pre_state[5] != mid_state[5]
+        ):
+            return False
+        p_wal, m_wal = pre_state[1], mid_state[1]
+        if p_wal[0] != m_wal[0] or (p_wal[0] and p_wal[:8] != m_wal[:8]):
+            return False
+        p_shm, m_shm = pre_state[2], mid_state[2]
+        if p_shm[0] != m_shm[0] or (p_shm[0] and p_shm[:7] != m_shm[:7]):
+            return False
+        return True
+
+    try:
+        now = time.monotonic()
+        if deadline is not None:
+            left = deadline - now
+            if left <= 0.05:
+                return unavail
+            scan_deadline = now + (left - 1.0 if left > 1.5 else max(0.05, left * 0.5))
+        else:
+            scan_deadline = now + 60.0
+
+        pre_db = _stat_file(db_path, required=True)
+        if pre_db is None:
+            return unavail
+        fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW)
+        if _stat_tuple(os.fstat(fd)) != pre_db:
+            return unavail
+        pre_state = _capture_disk_state(fd)
+        if pre_state is None or pre_state[0] != pre_db:
+            return unavail
+
+        busy_ms = min(
+            5000, max(100, int(max(0.0, scan_deadline - time.monotonic()) * 1000))
+        )
+        uri = "file:" + quote(db_path, safe="/") + "?mode=ro"
+        conn = sqlite3.connect(
+            uri, uri=True, timeout=busy_ms / 1000.0, isolation_level=None
+        )
+        conn.set_progress_handler(
+            lambda: 1 if time.monotonic() > scan_deadline else 0, 10000
+        )
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+        conn.execute("BEGIN")
+        in_tx = True
+
+        tracked = frozenset(
+            ("session_v2", "session_message", "session_part", "blob_v2", "blob_ref", "session_inbox")
+        )
+        ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+        # First SELECT actually acquires SQLite's BEGIN DEFERRED read snapshot.
+        master_rows = conn.execute(
+            "SELECT name, type, sql FROM main.sqlite_master "
+            "WHERE type IN ('table', 'view') AND substr(name, 1, 7) != 'sqlite_' "
+            "ORDER BY name"
+        ).fetchall()
+
+        mid_state = _capture_disk_state(fd)
+        if mid_state is None or not _pre_mid_compatible(pre_state, mid_state):
+            return unavail
+
+        all_ddls = {}
+        ddls = {}
+        for name, kind, sql in master_rows:
+            if not isinstance(name, str) or not isinstance(sql, str):
+                return unavail
+            low = name.lower()
+            norm_sql = " ".join(sql.split())
+            if low in tracked:
+                if (
+                    kind != "table"
+                    or low in ddls
+                    or ident_re.fullmatch(name) is None
+                    or re.match(r"CREATE\s+TABLE\s+", sql, re.IGNORECASE) is None
+                ):
+                    return unavail
+                ddls[low] = (name, norm_sql)
+                all_ddls[(kind, name)] = norm_sql
+            elif kind in ("table", "view"):
+                all_ddls[(kind, name)] = norm_sql
+        if not {"session_v2", "session_message", "session_part"} <= set(ddls):
+            return unavail
+
+        table_cols = {}
+        for low in sorted(ddls):
+            actual_tbl = ddls[low][0]
+            xinfo = conn.execute(f"PRAGMA main.table_xinfo('{actual_tbl}')").fetchall()
+            if not xinfo:
+                return unavail
+            cols = []
+            for row in xinfo:
+                if len(row) < 7 or row[6] != 0 or not isinstance(row[1], str):
+                    return unavail
+                cols.append(row[1])
+            table_cols[low] = cols
+
+        if "id" not in table_cols["session_v2"]:
+            return unavail
+        if not {"id", "session_id", "seq"} <= set(table_cols["session_message"]):
+            return unavail
+        if not {"message_id", "session_id", "ordinal"} <= set(table_cols["session_part"]):
+            return unavail
+
+        schema_h = hashlib.sha256(b"oc-box-db-schema-v1\0")
+        for kind, tbl in sorted(all_ddls):
+            schema_h.update(kind.encode("utf-8"))
+            schema_h.update(b"\0")
+            schema_h.update(tbl.encode("utf-8"))
+            schema_h.update(b"\0")
+            schema_h.update(all_ddls[(kind, tbl)].encode("utf-8"))
+            schema_h.update(b"\0")
+        schema_sha256 = schema_h.hexdigest()
+
+        pack_I = struct.Struct("<I").pack
+        pack_q = struct.Struct("<q").pack
+        pack_d = struct.Struct("<d").pack
+        pack_Q = struct.Struct("<Q").pack
+        sid_re = re.compile(r"ses[A-Za-z0-9_-]{1,253}")
+
+        def _hash_row(row):
+            h = hashlib.sha256()
+            h.update(pack_I(len(row)))
+            for val in row:
+                t = type(val)
+                if val is None:
+                    h.update(b"N")
+                elif t is int:
+                    h.update(b"I")
+                    h.update(pack_q(val))
+                elif t is float:
+                    h.update(b"F")
+                    h.update(pack_d(val))
+                elif t is str:
+                    raw = val.encode("utf-8")
+                    h.update(b"T")
+                    h.update(pack_Q(len(raw)))
+                    h.update(raw)
+                elif t is bytes:
+                    h.update(b"B")
+                    h.update(pack_Q(len(val)))
+                    h.update(val)
+                else:
+                    raise ValueError("type")
+            return h.digest()
+
+        ineligible = set()
+
+        for opt_tbl in ("blob_v2", "blob_ref", "session_inbox"):
+            if opt_tbl not in ddls:
+                continue
+            actual_opt = ddls[opt_tbl][0]
+            sid_col = next(
+                (col for col in table_cols[opt_tbl] if col.lower() == "session_id"),
+                None,
+            )
+            if sid_col is not None and ident_re.fullmatch(sid_col) is not None:
+                for (bsid,) in conn.execute(
+                    f'SELECT "{sid_col}" FROM main."{actual_opt}"'
+                ):
+                    if isinstance(bsid, str) and sid_re.fullmatch(bsid) is not None:
+                        ineligible.add(bsid)
+                    else:
+                        return unavail
+            else:
+                if (
+                    conn.execute(
+                        f'SELECT 1 FROM main."{actual_opt}" LIMIT 1'
+                    ).fetchone()
+                    is not None
+                ):
+                    return unavail
+
+        # Sequential full-table scan 1: session_v2 (no ORDER BY).
+        cur = conn.execute(f'SELECT * FROM main."{ddls["session_v2"][0]}"')
+        s_cols = [d[0] for d in (cur.description or ())]
+        if s_cols != table_cols["session_v2"]:
+            return unavail
+        s_id_idx = s_cols.index("id")
+        session_rows = {}
+        for row in cur:
+            sid = row[s_id_idx]
+            if not isinstance(sid, str) or sid_re.fullmatch(sid) is None or sid in session_rows:
+                return unavail
+            session_rows[sid] = _hash_row(row)
+
+        if time.monotonic() > scan_deadline:
+            return unavail
+
+        # Sequential full-table scan 2: session_message (no ORDER BY).
+        cur = conn.execute(f'SELECT * FROM main."{ddls["session_message"][0]}"')
+        m_cols = [d[0] for d in (cur.description or ())]
+        if m_cols != table_cols["session_message"]:
+            return unavail
+        m_id_idx = m_cols.index("id")
+        m_sid_idx = m_cols.index("session_id")
+        m_seq_idx = m_cols.index("seq")
+        msg_to_sid = {}
+        msg_hashes = {}
+        for row in cur:
+            mid = row[m_id_idx]
+            msid = row[m_sid_idx]
+            mseq = row[m_seq_idx]
+            if not isinstance(msid, str) or sid_re.fullmatch(msid) is None:
+                return unavail
+            if not isinstance(mid, str) or not mid:
+                ineligible.add(msid)
+                continue
+            if mid in msg_to_sid:
+                return unavail
+            msg_to_sid[mid] = msid
+            if type(mseq) is not int:
+                ineligible.add(msid)
+                continue
+            if msid in session_rows and msid not in ineligible:
+                msg_hashes.setdefault(msid, []).append((mseq, mid, _hash_row(row)))
+
+        if time.monotonic() > scan_deadline:
+            return unavail
+
+        # Sequential full-table scan 3: session_part (no ORDER BY).
+        cur = conn.execute(f'SELECT * FROM main."{ddls["session_part"][0]}"')
+        p_cols = [d[0] for d in (cur.description or ())]
+        if p_cols != table_cols["session_part"]:
+            return unavail
+        p_mid_idx = p_cols.index("message_id")
+        p_sid_idx = p_cols.index("session_id")
+        p_ord_idx = p_cols.index("ordinal")
+        part_hashes = {}
+        for row in cur:
+            pmid = row[p_mid_idx]
+            psid = row[p_sid_idx]
+            pord = row[p_ord_idx]
+            if not isinstance(psid, str) or sid_re.fullmatch(psid) is None:
+                return unavail
+            expected_sid = msg_to_sid.get(pmid) if isinstance(pmid, str) else None
+            if (
+                not isinstance(pmid, str)
+                or not pmid
+                or type(pord) is not int
+                or expected_sid is None
+                or psid != expected_sid
+            ):
+                ineligible.add(psid)
+                if expected_sid is not None:
+                    ineligible.add(expected_sid)
+                continue
+            if psid in session_rows and psid not in ineligible:
+                part_hashes.setdefault(psid, []).append((pmid, pord, _hash_row(row)))
+
+        post_state = _capture_disk_state(fd)
+        if post_state is None or post_state != mid_state:
+            return unavail
+
+        hashes = {}
+        for sid, s_digest in session_rows.items():
+            if time.monotonic() > scan_deadline:
+                return unavail
+            if sid in ineligible:
+                continue
+            msgs = msg_hashes.get(sid)
+            if msgs:
+                msgs.sort(key=lambda item: (item[0], item[1]))
+            parts = part_hashes.get(sid)
+            if parts:
+                parts.sort(key=lambda item: (item[0], item[1]))
+                dup_part = False
+                for idx in range(1, len(parts)):
+                    if parts[idx][0] == parts[idx - 1][0] and parts[idx][1] == parts[idx - 1][1]:
+                        dup_part = True
+                        break
+                if dup_part:
+                    ineligible.add(sid)
+                    continue
+            final = hashlib.sha256()
+            final.update(f"v1:{schema_sha256}:{sid}:".encode("utf-8"))
+            final.update(s_digest)
+            final.update(pack_Q(len(msgs) if msgs else 0))
+            if msgs:
+                for _seq, _mid, digest in msgs:
+                    final.update(digest)
+            final.update(pack_Q(len(parts) if parts else 0))
+            if parts:
+                for _mid, _ord, digest in parts:
+                    final.update(digest)
+            hashes[sid] = final.hexdigest()
+
+        return {
+            "ok": True,
+            "available": True,
+            "schema_sha256": schema_sha256,
+            "hashes": hashes,
+            "ineligible": sorted(ineligible),
+        }
+    except Exception:
+        return unavail
+    finally:
+        if conn is not None:
+            if in_tx:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _activity_probe(client, deadline):
@@ -686,11 +1122,12 @@ def main():
             return
         if (
             not isinstance(init, dict)
-            or not {"endpoint", "directory", "timeout"} <= set(init) <= {"endpoint", "directory", "timeout", "status_dir"}
+            or not {"endpoint", "directory", "timeout"} <= set(init) <= {"endpoint", "directory", "timeout", "status_dir", "db_path"}
         ):
             raise FixedError(WORKER)
         directory, timeout = init["directory"], init["timeout"]
         status_dir = init.get("status_dir")
+        db_path = init.get("db_path")
         if (
             not isinstance(directory, str)
             or not directory.startswith("/")
@@ -703,6 +1140,18 @@ def main():
                     or not status_dir.startswith("/")
                     or len(status_dir) > 4096
                     or any(c in status_dir for c in "\0\r\n")
+                )
+            )
+            or (
+                db_path is not None
+                and (
+                    not isinstance(db_path, str)
+                    or not db_path.startswith("/")
+                    or db_path.startswith("//")
+                    or db_path == "/"
+                    or len(db_path) > 4096
+                    or any(c in db_path for c in "\0\r\n")
+                    or os.path.normpath(db_path) != db_path
                 )
             )
             or (
@@ -753,7 +1202,7 @@ def main():
                 if not isinstance(msg, dict) or type(msg.get("id")) is not int or msg["id"] != seq:
                     raise FixedError(WORKER)
                 action = msg.get("action")
-                if action not in ("sessions", "export", "export-wire", "activity", "status"):
+                if action not in ("sessions", "export", "export-wire", "activity", "status", "db_session_hashes"):
                     raise FixedError(WORKER)
                 allowed = {"id", "action", "timeout"}
                 if action in ("export", "export-wire"):
@@ -790,6 +1239,10 @@ def main():
                     write_reply({"id": seq, "status_ok": ok}, end=reply_deadline())
                     seq += 1
                     continue
+                elif action == "db_session_hashes":
+                    val = _db_session_hashes(db_path, act_deadline)
+                    body = json.dumps(val, separators=(",", ":")).encode("utf-8")
+                    header = {"id": seq, "size": len(body)}
                 elif action == "sessions":
                     val = _session_inventory(client, directory, act_deadline)
                     body = json.dumps(val, separators=(",", ":")).encode("utf-8")
@@ -993,6 +1446,40 @@ def _validate_status_dir(status_dir):
     return "/" + "/".join(parts)
 
 
+def _validate_db_path(db_path):
+    if (
+        not isinstance(db_path, str)
+        or not db_path.startswith("/")
+        or db_path.startswith("//")
+        or db_path == "/"
+        or len(db_path) > 4096
+        or any(ch in db_path for ch in "\0\r\n")
+        or os.path.normpath(db_path) != db_path
+    ):
+        raise LiveWorkerError("binding")
+    parts = [part for part in db_path.split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise LiveWorkerError("binding")
+    return db_path
+
+
+def _default_db_path(data):
+    if not isinstance(data, dict):
+        return None
+    home = data.get("home")
+    if (
+        not isinstance(home, str)
+        or not home.startswith("/")
+        or home.startswith("//")
+        or home == "/"
+        or len(home) > 4000
+        or any(ch in home for ch in "\0\r\n")
+        or os.path.normpath(home) != home
+    ):
+        return None
+    return home + "/.local/share/opencode/oc-box-v2.db"
+
+
 def _compute_percent(synced, total):
     if total <= 0 or synced >= total:
         return 100
@@ -1115,11 +1602,17 @@ class LiveExportWorker:
         abort_event=None,
         version=None,
         status_dir=None,
+        db_path=None,
     ):
         self._endpoint = _validate_endpoint(endpoint)
         self._directory = _validate_directory(directory)
         self._status_dir = (
             _validate_status_dir(status_dir) if status_dir is not None else None
+        )
+        self._db_path = (
+            _validate_db_path(db_path)
+            if db_path is not None
+            else (None if local else _default_db_path(data))
         )
         if worker_timeout is not None and (
             type(worker_timeout) not in (int, float)
@@ -1311,6 +1804,8 @@ class LiveExportWorker:
         }
         if self._status_dir is not None:
             init_msg["status_dir"] = self._status_dir
+        if self._db_path is not None:
+            init_msg["db_path"] = self._db_path
         init_payload = (json.dumps(init_msg, separators=(",", ":")) + "\n").encode(
             "utf-8"
         )
@@ -1339,7 +1834,13 @@ class LiveExportWorker:
         self.last_export_sha256 = None
         if self._closed or self._failed:
             raise LiveWorkerError("closed")
-        if action not in ("sessions", "export", "export-wire", "activity"):
+        if action not in (
+            "sessions",
+            "export",
+            "export-wire",
+            "activity",
+            "db_session_hashes",
+        ):
             raise LiveWorkerError("binding")
         if action in ("export", "export-wire"):
             if (
@@ -1599,6 +2100,52 @@ class LiveExportWorker:
         if not isinstance(data, dict):
             self._failed = True
             raise LiveWorkerError("protocol")
+        return data
+
+    def db_session_hashes(self, timeout=60.0):
+        """Compute read-only cryptographic per-session SQLite row hashes."""
+        result = self.run("db_session_hashes", timeout=timeout)
+        if result.returncode != 0:
+            self._raise_for_completed(result)
+        try:
+            data = json.loads(result.stdout)
+        except Exception:
+            self._failed = True
+            raise LiveWorkerError("protocol") from None
+        if (
+            not isinstance(data, dict)
+            or data.get("ok") is not True
+            or type(data.get("available")) is not bool
+        ):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+        if data["available"] is False:
+            if set(data) != {"ok", "available"}:
+                self._failed = True
+                raise LiveWorkerError("protocol")
+            return {"ok": True, "available": False}
+        if (
+            set(data) != {"ok", "available", "schema_sha256", "hashes", "ineligible"}
+            or not isinstance(data["schema_sha256"], str)
+            or _SHA256_HEX_RE.fullmatch(data["schema_sha256"]) is None
+            or not isinstance(data["hashes"], dict)
+            or not isinstance(data["ineligible"], list)
+        ):
+            self._failed = True
+            raise LiveWorkerError("protocol")
+        for sid, digest in data["hashes"].items():
+            if (
+                not isinstance(sid, str)
+                or _SESSION_ID_RE.fullmatch(sid) is None
+                or not isinstance(digest, str)
+                or _SHA256_HEX_RE.fullmatch(digest) is None
+            ):
+                self._failed = True
+                raise LiveWorkerError("protocol")
+        for sid in data["ineligible"]:
+            if not isinstance(sid, str) or _SESSION_ID_RE.fullmatch(sid) is None:
+                self._failed = True
+                raise LiveWorkerError("protocol")
         return data
 
     def publish_status(self, snapshot, *, timeout=2.0):
@@ -2008,6 +2555,8 @@ class LiveBackgroundSync:
         self._clean_watermarks = {}  # sid -> (updated_ts, digest)
         self._failed_watermarks = {}  # sid -> (updated_ts, fail_count, retry_after)
         self._dirty_sids = set()
+        self._touched_sids = set()
+        self._initial_present = None
         self._last_counts = (0, 0, 0, 0, 0)  # synced, total, pending, busy, percent
         self._last_status = None
         self._synced_count = 0
@@ -2016,6 +2565,78 @@ class LiveBackgroundSync:
         self._deferred_host_service = 0
         self._errors = 0
         self._worker_cleanup_clean = True
+
+    def _mark_touched(self, *sids):
+        valid = [sid for sid in sids if self._box.valid_session_id(sid)]
+        if not valid:
+            return
+        with self._lock:
+            self._touched_sids.update(valid)
+
+    def touched_sessions(self):
+        with self._lock:
+            return frozenset(self._touched_sids)
+
+    def _seed_export_digest_unchanged(
+        self,
+        sid,
+        archive_id,
+        digest,
+        size,
+        export_sha256,
+        target,
+        state_snapshot,
+        matcher,
+        *,
+        already_locked,
+    ):
+        digest_builder = getattr(self._box, "_export_digest_entry", None)
+        if (
+            not callable(digest_builder)
+            or not isinstance(export_sha256, str)
+            or _SHA256_HEX_RE.fullmatch(export_sha256) is None
+            or state_snapshot.get("host_sessions", {}).get(sid) != archive_id
+        ):
+            return
+        entry = digest_builder(
+            self._data, sid, archive_id, digest, export_sha256, target
+        )
+        if entry is None:
+            return
+        existing = state_snapshot.get("export_digests")
+        if isinstance(existing, dict) and existing.get(sid) == entry:
+            return
+
+        def persist(latest):
+            if (
+                latest.get("synced", {}).get(sid) != digest
+                or latest.get("host_sessions", {}).get(sid) != archive_id
+            ):
+                return
+            if callable(matcher) and not matcher(target, digest, size):
+                return
+            fresh = digest_builder(
+                self._data, sid, archive_id, digest, export_sha256, target
+            )
+            if fresh is None:
+                return
+            cur = latest.get("export_digests")
+            if isinstance(cur, dict) and cur.get(sid) == fresh:
+                return
+            if not isinstance(cur, dict):
+                latest["export_digests"] = {}
+            latest["export_digests"][sid] = fresh
+            self._box.atomic_json(self._box.session_file(self._path), latest)
+
+        if already_locked:
+            persist(state_snapshot)
+            return
+        if self._stop_event.is_set() or not self._stop_unchanged():
+            return
+        with try_host_archive_lock(self._state_root) as locked:
+            if not locked or self._stop_event.is_set() or not self._stop_unchanged():
+                return
+            persist(self._box.session_state(self._path))
 
     def _resolve_state_root(self, state_root):
         if state_root is not None:
@@ -2281,6 +2902,8 @@ class LiveBackgroundSync:
         active, jobs = self._poll_activity(worker)
         sessions = worker.sessions(timeout=15.0)
         excluded = busy_session_trees(sessions, active, jobs)
+        if excluded:
+            self._mark_touched(*excluded)
         present = set()
         busy_sids = set()
         synced_sids = set()
@@ -2307,6 +2930,7 @@ class LiveBackgroundSync:
                 self._clean_watermarks.pop(sid, None)
                 self._failed_watermarks.pop(sid, None)
                 self._dirty_sids.add(sid)
+                self._mark_touched(sid)
                 continue
             if type(updated) not in (int, float):
                 self._seen.pop(sid, None)
@@ -2321,6 +2945,7 @@ class LiveBackgroundSync:
             else:
                 if prev is not None:
                     self._dirty_sids.add(sid)
+                    self._mark_touched(sid)
                 self._failed_watermarks.pop(sid, None)
                 count = 1
             self._seen[sid] = (updated, count)
@@ -2371,6 +2996,14 @@ class LiveBackgroundSync:
         for stale in list(self._dirty_sids):
             if stale not in present:
                 self._dirty_sids.discard(stale)
+
+        if self._initial_present is None:
+            self._initial_present = set(present)
+        else:
+            new_sids = present - self._initial_present
+            if new_sids:
+                self._mark_touched(*new_sids)
+                self._initial_present.update(new_sids)
 
         total = len(present)
 
@@ -2424,13 +3057,17 @@ class LiveBackgroundSync:
             active_now, jobs_now = self._poll_activity(worker)
             if active_now:
                 write_budget = min(write_budget, 1)
-            if sid in busy_session_trees(sessions, active_now, jobs_now):
+            busy_now = busy_session_trees(sessions, active_now, jobs_now)
+            if busy_now:
+                self._mark_touched(*busy_now)
+            if sid in busy_now:
                 with self._lock:
                     self._skipped_busy += 1
                 self._seen.pop(sid, None)
                 self._clean_watermarks.pop(sid, None)
                 self._failed_watermarks.pop(sid, None)
                 self._dirty_sids.add(sid)
+                self._mark_touched(sid)
                 synced_sids.discard(sid)
                 pending_sids.discard(sid)
                 busy_sids.add(sid)
@@ -2445,10 +3082,36 @@ class LiveBackgroundSync:
                 publish_counts("syncing")
 
             exports_done += 1
+            state_pre = self._box.session_state(self._path)
+            eligible_fn = getattr(self._box, "_eligible_export_digest", None)
+            export_checked_fn = getattr(worker, "export_checked", None)
+            if_not_match = None
+            if callable(eligible_fn) and callable(export_checked_fn):
+                try:
+                    if_not_match = eligible_fn(
+                        self._data,
+                        state_pre,
+                        sid,
+                        archives,
+                        allow_background=True,
+                    )
+                except TypeError:
+                    if_not_match = None
             try:
-                exported = worker.export(sid, timeout=30.0)
+                if if_not_match is not None:
+                    (
+                        exported,
+                        export_sha256,
+                        unchanged,
+                        _interrupted,
+                    ) = export_checked_fn(sid, if_not_match=if_not_match, timeout=30.0)
+                else:
+                    exported = worker.export(sid, timeout=30.0)
+                    export_sha256 = getattr(worker, "last_export_sha256", None)
+                    unchanged = False
             except LiveWorkerError as exc:
                 if exc.category == "pending":
+                    self._mark_touched(sid)
                     self._seen.pop(sid, None)
                     if sid in synced_sids:
                         synced_sids.discard(sid)
@@ -2456,7 +3119,16 @@ class LiveBackgroundSync:
                     needs_summary_publish = True
                     continue
                 raise
-            export_sha256 = getattr(worker, "last_export_sha256", None)
+
+            if unchanged:
+                checkpoint = state_pre.get("synced", {}).get(sid)
+                self._clean_watermarks[sid] = (updated, checkpoint)
+                self._failed_watermarks.pop(sid, None)
+                self._dirty_sids.discard(sid)
+                pending_sids.discard(sid)
+                synced_sids.add(sid)
+                needs_summary_publish = True
+                continue
 
             self._box.validate_session_export(exported, sid)
             if opencode_compat.directory(exported) != self._box.container_project(
@@ -2482,6 +3154,17 @@ class LiveBackgroundSync:
                 else target.is_file()
             )
             if checkpoint == digest and file_matches:
+                self._seed_export_digest_unchanged(
+                    sid,
+                    archive_id,
+                    digest,
+                    size,
+                    export_sha256,
+                    target,
+                    state_now,
+                    matcher,
+                    already_locked=False,
+                )
                 self._clean_watermarks[sid] = (updated, digest)
                 self._failed_watermarks.pop(sid, None)
                 self._dirty_sids.discard(sid)
@@ -2534,6 +3217,17 @@ class LiveBackgroundSync:
                     else target.is_file()
                 )
                 if latest_checkpoint == digest and file_matches_now:
+                    self._seed_export_digest_unchanged(
+                        sid,
+                        archive_id,
+                        digest,
+                        size,
+                        export_sha256,
+                        target,
+                        latest_state,
+                        matcher,
+                        already_locked=True,
+                    )
                     self._clean_watermarks[sid] = (updated, digest)
                     self._failed_watermarks.pop(sid, None)
                     self._dirty_sids.discard(sid)
@@ -2542,6 +3236,7 @@ class LiveBackgroundSync:
                     needs_summary_publish = True
                     continue
                 replace = sid in latest_state.get("host_sessions", {})
+                self._mark_touched(sid)
 
                 written_digest = self._box._write_history_archive(
                     target, archived, latest_checkpoint
@@ -2672,6 +3367,7 @@ class LiveBackgroundSync:
                         time.monotonic() + delay,
                     )
                     self._dirty_sids.add(sid)
+                    self._mark_touched(sid)
                     synced_sids.discard(sid)
                     pending_sids.add(sid)
                     with self._lock:
@@ -2707,11 +3403,14 @@ class LiveBackgroundSync:
                     latest_state["export_digests"][sid] = entry
                 elif isinstance(latest_state.get("export_digests"), dict):
                     latest_state["export_digests"].pop(sid, None)
+                if isinstance(latest_state.get("db_hashes"), dict):
+                    latest_state["db_hashes"].pop(sid, None)
                 self._box.atomic_json(self._box.session_file(self._path), latest_state)
 
                 self._clean_watermarks[sid] = (updated, written_digest)
                 self._failed_watermarks.pop(sid, None)
                 self._dirty_sids.discard(sid)
+                self._mark_touched(sid)
                 pending_sids.discard(sid)
                 synced_sids.add(sid)
                 with self._lock:
@@ -2822,6 +3521,7 @@ class LiveBackgroundSync:
                 "deferred_host_service": self._deferred_host_service,
                 "errors": self._errors,
                 "clean_stop": clean_stop,
+                "touched_sessions": sorted(self._touched_sids),
             }
 
     def __enter__(self):
