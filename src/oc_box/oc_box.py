@@ -607,6 +607,7 @@ def configure_host_drop(path, data, args, version, *, saved=None, persist=True):
             )
     except workspace_preferences.PreferenceError as error:
         raise BoxError(str(error)) from None
+    args._host_drop_wanted = wanted
     args._host_drop_enabled = enabled
     args._host_drop_resolved = True
 
@@ -767,6 +768,178 @@ def configure_live_history_sync(path, data, args, version, *, saved=None, persis
     args._live_history_sync_resolved = True
 
 
+def effective_features_sidebar(args, *, saved=None):
+    """Return whether a native V2 TUI client should show the oc-box features sidebar."""
+    resolved = getattr(args, "_features_sidebar_enabled", None)
+    if resolved is not None:
+        return resolved is True
+    requested = getattr(args, "features_sidebar", None)
+    if requested is not None:
+        return requested is True
+    if isinstance(saved, dict) and "features_sidebar" in saved:
+        return saved["features_sidebar"] is True
+    return True
+
+
+def _persist_features_sidebar(path, data, features_sidebar):
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    try:
+        workspace_preferences.set_preferences(
+            path,
+            data["id"],
+            features_sidebar=features_sidebar,
+        )
+    except workspace_preferences.PreferenceError as error:
+        raise BoxError(str(error)) from None
+    startup_output.line(
+        "oc-box: Saved workspace features sidebar: "
+        + ("enabled." if features_sidebar else "disabled."),
+        flush=True,
+    )
+
+
+def configure_features_sidebar(path, data, args, version, *, saved=None, persist=True):
+    """Resolve host-only features sidebar policy for a native V2 TUI launch."""
+    if getattr(args, "_features_sidebar_resolved", False):
+        return
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    requested = getattr(args, "features_sidebar", None)
+    if requested is not None and type(requested) is not bool:
+        raise BoxError("Invalid features sidebar preference.")
+    if requested is not None:
+        if version is None:
+            version = (
+                getattr(args, "_opencode_release", None) or detect_opencode_release()
+            )
+            args._opencode_release = version
+        if opencode_compat.major(version) != 2:
+            raise BoxError(
+                "--features-sidebar/--no-features-sidebar require native OpenCode 2.x."
+            )
+    elif version is not None and opencode_compat.major(version) != 2:
+        args._features_sidebar_enabled = False
+        args._features_sidebar_resolved = True
+        return
+    try:
+        if saved is None:
+            saved = workspace_ui_preferences(path, data)
+        wanted = (
+            saved.get(
+                "features_sidebar",
+                workspace_preferences.DEFAULT_FEATURES_SIDEBAR,
+            )
+            if requested is None
+            else requested
+        )
+        if persist and requested is not None:
+            _persist_features_sidebar(path, data, requested)
+    except workspace_preferences.PreferenceError as error:
+        raise BoxError(str(error)) from None
+    args._features_sidebar_enabled = wanted
+    args._features_sidebar_resolved = True
+
+
+def _client_features_sidebar_payload(
+    args,
+    data,
+    connection,
+    *,
+    saved=None,
+    ui_owner=False,
+    live_sync_active=None,
+):
+    """Build the closed nonsecret per-client features sidebar snapshot, or None if off."""
+    if not effective_features_sidebar(args, saved=saved):
+        return None
+    if __package__:
+        from . import workspace_preferences
+    else:
+        import workspace_preferences
+    saved_map = saved if isinstance(saved, dict) else {}
+    if effective_host_drop(args):
+        drop_state = "active"
+    elif getattr(args, "_host_drop_wanted", False):
+        drop_state = "skipped"
+    else:
+        drop_state = "off"
+
+    if effective_host_clipboard(args):
+        clipboard_state = (
+            "active" if effective_host_clipboard_symlinks(args) else "active_strict"
+        )
+    elif getattr(args, "_host_clipboard_wanted", False):
+        clipboard_state = "skipped"
+    else:
+        clipboard_state = "off"
+
+    conn_image_preview = (
+        connection.get("image_preview", False)
+        if isinstance(connection, dict)
+        else False
+    )
+    if conn_image_preview is True:
+        image_preview_state = "active"
+    elif not ui_owner and saved_map.get("image_preview") is True:
+        image_preview_state = "next_owner"
+    else:
+        image_preview_state = "off"
+
+    if ui_owner:
+        if live_sync_active:
+            live_sync_state = "active"
+        elif effective_live_history_sync(args):
+            live_sync_state = "skipped"
+        else:
+            live_sync_state = "off"
+    elif isinstance(connection, dict) and "live_history_sync" in connection:
+        if connection["live_history_sync"] is True:
+            live_sync_state = "active"
+        elif saved_map.get(
+            "live_history_sync", workspace_preferences.DEFAULT_LIVE_HISTORY_SYNC
+        ):
+            live_sync_state = "skipped"
+        else:
+            live_sync_state = "off"
+    else:
+        live_sync_state = "off"
+
+    saved_addons = (
+        saved_map.get("addons") if isinstance(saved_map.get("addons"), dict) else {}
+    )
+    if ui_owner:
+        activity_state = (
+            "armed" if getattr(args, "_activity_timeline", False) else "off"
+        )
+        inline_state = "armed" if getattr(args, "_inline_timestamps", False) else "off"
+    else:
+        activity_state = (
+            "owner_only" if saved_addons.get("activity-timeline", False) else "off"
+        )
+        inline_state = (
+            "owner_only" if saved_addons.get("inline-timestamps", False) else "off"
+        )
+
+    return {
+        "v": 1,
+        "role": "owner" if ui_owner else "client",
+        "features": {
+            "host_drop": drop_state,
+            "host_clipboard": clipboard_state,
+            "host_file_open": "off",
+            "image_preview": image_preview_state,
+            "live_history_sync": live_sync_state,
+            "activity_timeline": activity_state,
+            "inline_timestamps": inline_state,
+        },
+    }
+
+
 def validate_host_file_open(args, version=None, data=None):
     if getattr(args, "host_file_open", None) is not True:
         return
@@ -858,6 +1031,7 @@ def configure_host_clipboard_preferences(path, data, args, version, *, persist=T
             if symlinks is None
             else symlinks
         )
+        args._host_clipboard_wanted = wanted
         args._host_clipboard_enabled = wanted
         try:
             if wanted and version is None:
@@ -912,6 +1086,7 @@ def run_native_tui(
         if required:
             raise
         report_host_import_refusal("Host file importing", error)
+        workspace_service.downgrade_features_sidebar_host_drop(command)
         return run_tui(command)
     if connection is None:
         raise BoxError("Host file drops require an existing private V2 connection.")
@@ -974,6 +1149,7 @@ def run_native_tui(
                 "The workspace preference is unchanged.",
                 flush=True,
             )
+            workspace_service.downgrade_features_sidebar_host_drop(command)
             return run_tui(command)
         if not client_started:
             raise BoxError(
@@ -6437,6 +6613,8 @@ def launch_client(path, data, args, version, exported, owner=None):
                 state_root=state_root(),
             )
             live_sync.start()
+    if owner is not None and callable(getattr(owner, "set_live_history_sync", None)):
+        owner.set_live_history_sync(live_sync is not None)
     live_sync_stop = None
     try:
         if args.command == "web":
@@ -6479,6 +6657,17 @@ def launch_client(path, data, args, version, exported, owner=None):
             live_history_sidebar = (
                 live_sync is not None and effective_live_history_sync_sidebar(args)
             )
+            features_sidebar_payload = (
+                _client_features_sidebar_payload(
+                    args,
+                    data,
+                    owner.connection,
+                    ui_owner=True,
+                    live_sync_active=live_sync is not None,
+                )
+                if owner is not None
+                else None
+            )
             code = run_native_tui(
                 data,
                 workspace_service.client_command(
@@ -6494,6 +6683,11 @@ def launch_client(path, data, args, version, exported, owner=None):
                     **(
                         {"live_history_sync_sidebar": True}
                         if live_history_sidebar
+                        else {}
+                    ),
+                    **(
+                        {"features_sidebar": features_sidebar_payload}
+                        if features_sidebar_payload is not None
                         else {}
                     ),
                 )
@@ -7152,6 +7346,22 @@ def parser():
         action="store_const",
         const=False,
         help="V2 owning start/reset/web only: save and hide live history sync status in the right sidebar (requires live history sync)",
+    )
+    features_sidebar_choice = result.add_mutually_exclusive_group()
+    features_sidebar_choice.add_argument(
+        "--features-sidebar",
+        dest="features_sidebar",
+        action="store_const",
+        const=True,
+        default=None,
+        help="V2 owning start/reset only: save and show active oc-box features in the right sidebar (default: on)",
+    )
+    features_sidebar_choice.add_argument(
+        "--no-features-sidebar",
+        dest="features_sidebar",
+        action="store_const",
+        const=False,
+        help="V2 owning start/reset only: save and hide active oc-box features in the right sidebar",
     )
     result.add_argument(
         "--runtime-guard",
@@ -8135,6 +8345,16 @@ def _main_command(args, argv):
         raise BoxError(
             "Live history sync sidebar options require --live-history-sync or a saved enabled preference."
         )
+    if getattr(args, "features_sidebar", None) is not None and (
+        args.command not in ("start", "reset")
+        or args.status
+        or args.about
+        or args.version
+        or args.json
+    ):
+        raise BoxError(
+            "--features-sidebar/--no-features-sidebar apply only to native OpenCode 2.x start/reset launches."
+        )
     if args.command == "completion":
         raise BoxError("Use 'oc-box completion bash' with no workspace options.")
     if args.command == "addon":
@@ -8588,6 +8808,13 @@ def _main_command(args, argv):
             raise BoxError(
                 "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
             )
+        if (
+            getattr(args, "features_sidebar", None) is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--features-sidebar/--no-features-sidebar require native OpenCode 2.x."
+            )
         if args.image_preview:
             image_preview_snapshot = validate_image_preview(version)
         validate_host_file_open(args, version)
@@ -8715,6 +8942,7 @@ def _main_command(args, argv):
                     args.image_preview is not None,
                     args.live_history_sync is not None,
                     args.live_history_sync_sidebar is not None,
+                    getattr(args, "features_sidebar", None) is not None,
                     getattr(args, "runtime_guard", False),
                     getattr(args, "runtime_slots", False),
                     getattr(args, "convert_legacy_container", False),
@@ -8760,6 +8988,13 @@ def _main_command(args, argv):
                         "The saved preference applies on the next owning launch.",
                         flush=True,
                     )
+                features_sidebar_payload = _client_features_sidebar_payload(
+                    args,
+                    data,
+                    connection,
+                    saved=saved,
+                    ui_owner=False,
+                )
                 command = workspace_service.client_command(
                     sys.modules[__name__],
                     data,
@@ -8777,6 +9012,11 @@ def _main_command(args, argv):
                     ],
                     interactive=True,
                     file_preview=effective_host_file_open(args, data),
+                    **(
+                        {"features_sidebar": features_sidebar_payload}
+                        if features_sidebar_payload is not None
+                        else {}
+                    ),
                 )
                 return run_native_tui(
                     data,
@@ -9022,6 +9262,7 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         or effective_host_clipboard(args)
         or getattr(args, "live_history_sync", None) is not None
         or getattr(args, "live_history_sync_sidebar", None) is not None
+        or getattr(args, "features_sidebar", None) is not None
     ):
         version = getattr(args, "_opencode_release", None) or detect_opencode_release()
         if args.image_preview and image_preview_snapshot is None:
@@ -9039,6 +9280,13 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
         ):
             raise BoxError(
                 "--live-history-sync-sidebar/--no-live-history-sync-sidebar require native OpenCode 2.x."
+            )
+        if (
+            getattr(args, "features_sidebar", None) is not None
+            and opencode_compat.major(version) != 2
+        ):
+            raise BoxError(
+                "--features-sidebar/--no-features-sidebar require native OpenCode 2.x."
             )
         validate_host_file_open(args, version, data)
         args._opencode_release = version
@@ -9082,6 +9330,14 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
             path, data, args, getattr(args, "_opencode_release", None), **defer
         )
         configure_live_history_sync(
+            path,
+            data,
+            args,
+            getattr(args, "_opencode_release", None),
+            saved=saved,
+            **defer,
+        )
+        configure_features_sidebar(
             path,
             data,
             args,
@@ -9175,6 +9431,8 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
                     live_history_sync=args.live_history_sync,
                     live_history_sync_sidebar=args.live_history_sync_sidebar,
                 )
+            if getattr(args, "features_sidebar", None) is not None:
+                _persist_features_sidebar(path, data, args.features_sidebar)
             remove_resources(data, keep_home=True)
             data = desired
             atomic_json(path, data)
@@ -9190,6 +9448,8 @@ def _locked_workspace_command(path, data, args, launch_context, image_preview_sn
                     live_history_sync=args.live_history_sync,
                     live_history_sync_sidebar=args.live_history_sync_sidebar,
                 )
+            if getattr(args, "features_sidebar", None) is not None:
+                _persist_features_sidebar(path, data, args.features_sidebar)
         else:
             raise BoxError(
                 "Reset action changed before launch; retry 'oc-box reset --plan'."

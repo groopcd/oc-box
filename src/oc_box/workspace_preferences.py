@@ -34,6 +34,7 @@ DEFAULT_HOST_CLIPBOARD = False
 DEFAULT_HOST_CLIPBOARD_SYMLINKS = True
 DEFAULT_LIVE_HISTORY_SYNC = True
 DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR = True
+DEFAULT_FEATURES_SIDEBAR = True
 DEFAULT_STARTUP_LOGO = "graphics"
 STARTUP_LOGOS = ("ascii", "graphics")
 ADDON_DEFAULTS = {"activity-timeline": False, "inline-timestamps": False}
@@ -61,6 +62,7 @@ INVALID_LIVE_HISTORY_SYNC = "Live history sync preference must be a boolean."
 INVALID_LIVE_HISTORY_SYNC_SIDEBAR = (
     "Live history sync sidebar preference must be a boolean."
 )
+INVALID_FEATURES_SIDEBAR = "Features sidebar preference must be a boolean."
 INVALID_ADDON = "A known add-on and a boolean setting are required."
 INVALID_STARTUP_LOGO = "Startup logo preference must be ascii or graphics."
 UNSAFE_STORAGE = "Workspace preference storage is unsafe or unavailable."
@@ -388,6 +390,7 @@ def _preferences(directory):
                 "image_preview",
                 "live_history_sync",
                 "live_history_sync_sidebar",
+                "features_sidebar",
             )
         )
     ):
@@ -652,6 +655,7 @@ def set_preferences(
     image_preview=None,
     live_history_sync=None,
     live_history_sync_sidebar=None,
+    features_sidebar=None,
     startup_logo=None,
     addon=None,
 ):
@@ -668,6 +672,11 @@ def set_preferences(
             "live_history_sync_sidebar",
             live_history_sync_sidebar,
             INVALID_LIVE_HISTORY_SYNC_SIDEBAR,
+        ),
+        (
+            "features_sidebar",
+            features_sidebar,
+            INVALID_FEATURES_SIDEBAR,
         ),
     ):
         if value is not None:
@@ -770,6 +779,12 @@ def parser():
         metavar="on|off",
         help="save whether future owning V2 TUI clients show live history sync status in the right sidebar when live sync is enabled (default: on)",
     )
+    result.add_argument(
+        "--features-sidebar",
+        choices=("on", "off"),
+        metavar="on|off",
+        help="save whether future native V2 TUI clients show active oc-box features in the right sidebar (default: on)",
+    )
     output = result.add_mutually_exclusive_group()
     output.add_argument(
         "--json", action="store_true", help="emit machine-readable preference status"
@@ -831,6 +846,13 @@ def _table(value, source, changed):
                 )
                 else "disabled",
                 "saved" if "live_history_sync_sidebar" in value else "default",
+            ),
+            (
+                "Features sidebar",
+                "enabled"
+                if value.get("features_sidebar", DEFAULT_FEATURES_SIDEBAR)
+                else "disabled",
+                "saved" if "features_sidebar" in value else "default",
             ),
             (
                 "Startup logo",
@@ -944,6 +966,7 @@ def cli(box, args):
                 "image_preview",
                 "live_history_sync",
                 "live_history_sync_sidebar",
+                "features_sidebar",
             )
             if getattr(args, name) is not None
         }
@@ -974,6 +997,7 @@ def cli(box, args):
                 "image_preview",
                 "live_history_sync",
                 "live_history_sync_sidebar",
+                "features_sidebar",
                 "startup_logo",
             )
             if name in value
@@ -994,6 +1018,7 @@ def cli(box, args):
             ("image_preview", "image preview override"),
             ("live_history_sync", "live history sync"),
             ("live_history_sync_sidebar", "live history sync sidebar"),
+            ("features_sidebar", "features sidebar"),
         ):
             if name in updates:
                 print(
@@ -1017,6 +1042,8 @@ def cli(box, args):
             print(
                 "The live history sync sidebar changes on the next owning native V2 TUI launch when live history sync is enabled."
             )
+        if "features_sidebar" in updates:
+            print("The features sidebar changes on the next native V2 TUI launch.")
     else:
         print(
             "Host drop preference: "
@@ -1038,6 +1065,11 @@ def cli(box, args):
                 "live_history_sync_sidebar",
                 "Live history sync sidebar",
                 DEFAULT_LIVE_HISTORY_SYNC_SIDEBAR,
+            ),
+            (
+                "features_sidebar",
+                "Features sidebar",
+                DEFAULT_FEATURES_SIDEBAR,
             ),
         ):
             print(

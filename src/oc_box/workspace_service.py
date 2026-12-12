@@ -718,11 +718,91 @@ def controller_running(box, data, *, create_runtime=True):
     return True
 
 
+_FEATURES_SIDEBAR_ENV = "OC_BOX_FEATURES_SIDEBAR"
+_FEATURES_SIDEBAR_MAX_BYTES = 1024
+_FEATURES_SIDEBAR_ROLES = frozenset(("owner", "client"))
+_FEATURES_SIDEBAR_ALLOWED = {
+    "host_drop": frozenset(("active", "skipped", "off")),
+    "host_clipboard": frozenset(("active", "active_strict", "skipped", "off")),
+    "host_file_open": frozenset(("armed", "active", "skipped", "unavailable", "off")),
+    "image_preview": frozenset(("active", "next_owner", "off")),
+    "live_history_sync": frozenset(("active", "skipped", "off")),
+    "activity_timeline": frozenset(
+        ("armed", "active", "unavailable", "owner_only", "off")
+    ),
+    "inline_timestamps": frozenset(
+        ("armed", "active", "unavailable", "owner_only", "off")
+    ),
+}
+
+
+def _encode_features_sidebar(payload):
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"v", "role", "features"}
+        or type(payload["v"]) is not int
+        or payload["v"] != 1
+        or payload["role"] not in _FEATURES_SIDEBAR_ROLES
+        or not isinstance(payload["features"], dict)
+        or set(payload["features"]) != set(_FEATURES_SIDEBAR_ALLOWED)
+    ):
+        raise ValueError("Invalid features sidebar payload.")
+    features = {}
+    for key, allowed in _FEATURES_SIDEBAR_ALLOWED.items():
+        val = payload["features"][key]
+        if not isinstance(val, str) or val not in allowed:
+            raise ValueError("Invalid features sidebar state.")
+        features[key] = val
+    encoded = json.dumps(
+        {"v": 1, "role": payload["role"], "features": features},
+        separators=(",", ":"),
+    )
+    if len(encoded.encode("utf-8")) > _FEATURES_SIDEBAR_MAX_BYTES:
+        raise ValueError("Features sidebar payload exceeds byte limit.")
+    return encoded
+
+
+def downgrade_features_sidebar_host_drop(command):
+    """Mark host_drop as skipped in a built TUI ContainerCommand on non-required Relay fallback."""
+    if not isinstance(command, list):
+        return
+    try:
+        idx = command.index("-c")
+    except ValueError:
+        return
+    env_idx = idx + 2
+    if env_idx >= len(command) or not isinstance(command[env_idx], str):
+        return
+    try:
+        names = json.loads(command[env_idx])
+    except ValueError:
+        return
+    if not isinstance(names, dict):
+        return
+    raw = names.get(_FEATURES_SIDEBAR_ENV)
+    if not isinstance(raw, str):
+        return
+    try:
+        payload = json.loads(raw)
+        if (
+            isinstance(payload, dict)
+            and isinstance(payload.get("features"), dict)
+            and payload["features"].get("host_drop") == "active"
+        ):
+            payload["features"]["host_drop"] = "skipped"
+            names[_FEATURES_SIDEBAR_ENV] = _encode_features_sidebar(payload)
+            command[env_idx] = json.dumps(names)
+    except ValueError:
+        return
+
+
 def validate_endpoint(value):
     if not isinstance(value, dict):
         raise ValueError("Invalid private workspace service response.")
     if type(value.get("image_preview", False)) is not bool:
         raise ValueError("Invalid private workspace image-preview setting.")
+    if "live_history_sync" in value and type(value["live_history_sync"]) is not bool:
+        raise ValueError("Invalid private workspace live-history-sync setting.")
     if "ui_state" in value:
         if __package__:
             from . import ui_state
@@ -840,6 +920,7 @@ def client_command(
     activity_timeline=False,
     inline_timestamps=False,
     live_history_sync_sidebar=False,
+    features_sidebar=None,
     engine_env=None,
 ):
     """No host pass_env, auth refresh, profiles, or vault unlock on attach.
@@ -1011,6 +1092,27 @@ def client_command(
 
                 if preview_host_open is None:
                     preview.report_unavailable(reason)
+        if features_sidebar is not None:
+            try:
+                if not isinstance(features_sidebar, dict) or not isinstance(
+                    features_sidebar.get("features"), dict
+                ):
+                    raise ValueError("Invalid features sidebar payload.")
+                resolved_features = dict(features_sidebar["features"])
+                resolved_features["host_file_open"] = (
+                    "armed"
+                    if preview_host_open is not None
+                    else "skipped"
+                    if file_preview
+                    else "off"
+                )
+                names[_FEATURES_SIDEBAR_ENV] = _encode_features_sidebar(
+                    {**features_sidebar, "features": resolved_features}
+                )
+            except ValueError:
+                raise box.BoxError(
+                    "Invalid private workspace features sidebar setting."
+                ) from None
 
     if (
         image_preview
@@ -2135,6 +2237,7 @@ class Owner:
                 )
             self.connection["workspace"] = self.data["id"]
             self.connection["image_preview"] = self.image_preview
+            self.connection["live_history_sync"] = False
             if guarded:
                 self.connection["_runtime_container"] = guarded.record.container
                 self.connection["_runtime_digest"] = guarded.record.digest
@@ -2175,6 +2278,16 @@ class Owner:
         except BaseException:
             self.shutdown()
             raise
+
+    def set_live_history_sync(self, enabled):
+        if type(enabled) is not bool:
+            raise self.box.BoxError(
+                "Invalid private workspace live-history-sync setting."
+            )
+        lock = getattr(self, "condition", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            if isinstance(getattr(self, "connection", None), dict):
+                self.connection["live_history_sync"] = enabled
 
     def publish(self, session):
         if session is not None and not self.box.valid_session_id(session):
@@ -2300,11 +2413,12 @@ class Owner:
                         )
                         return
                     self.session = selected
+                    connection = dict(self.connection)
                 stream.sendall(
                     (
                         json.dumps(
                             {
-                                **self.connection,
+                                **connection,
                                 "session": selected,
                                 "version": self.data["opencode_version"],
                             }

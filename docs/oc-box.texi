@@ -55,7 +55,7 @@ oc-box terminal [--project PATH | --workspace ID] [--maintenance] [LIFECYCLE-LOG
 oc-box share PATH [--project PATH | --workspace ID] [--acknowledge-risk]
 oc-box attach PATH --session ID [--project PATH | --workspace ID] [--text TEXT] [--send] [--acknowledge-risk]
 oc-box attach --broker --session ID [--project PATH | --workspace ID]
-oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--startup-logo ascii|graphics] [--json | --table]
+oc-box preferences [--project PATH | --workspace ID] [--host-drop on|off] [--host-clipboard on|off] [--host-clipboard-symlinks on|off] [--host-file-open on|off] [--image-preview on|off] [--live-history-sync on|off] [--live-history-sync-sidebar on|off] [--features-sidebar on|off] [--startup-logo ascii|graphics] [--json | --table]
 oc-box purge [--project PATH | --workspace ID] [--delete-sessions | --all] [-y]
 oc-box list
 oc-box distros
@@ -246,6 +246,7 @@ oc-box preferences --project ~/devel/demo --host-file-open on
 oc-box preferences --project ~/devel/demo --image-preview on
 oc-box preferences --project ~/devel/demo --live-history-sync off
 oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
+oc-box preferences --project ~/devel/demo --features-sidebar off
 oc-box preferences --project ~/devel/demo --startup-logo graphics
 oc-box preferences --project ~/devel/demo --json
 oc-box preferences --project ~/devel/demo --table
@@ -253,9 +254,9 @@ oc-box preferences --project ~/devel/demo --table
 
 @code{--project} and @code{--workspace} are mutually exclusive. With no change option this is read-only. The independent settings accept @code{on}/@code{off} except @code{--startup-logo}:
 
-| Setting | Default when no choice is saved | | --- | --- | | @code{--host-drop} | @code{on}: pathname/file-drop imports on supported clients | | @code{--host-clipboard} | @code{off}: no clipboard shortcut | | @code{--host-clipboard-symlinks} | @code{on}: follow ordinary links for clipboard file imports | | @code{--host-file-open} | Follow the verified installation policy for Ctrl-click host opening | | @code{--image-preview} | @code{off}: no launcher image-preview override; keep native settings | | @code{--live-history-sync} | @code{on}: run paced background history sync during owning V2 launches | | @code{--live-history-sync-sidebar} | @code{on}: show live history sync status in the right sidebar when live sync is enabled | | @code{--startup-logo ascii\|graphics} | @code{graphics}: cube PNG where supported; otherwise @code{[/]} |
+| Setting | Default when no choice is saved | | --- | --- | | @code{--host-drop} | @code{on}: pathname/file-drop imports on supported clients | | @code{--host-clipboard} | @code{off}: no clipboard shortcut | | @code{--host-clipboard-symlinks} | @code{on}: follow ordinary links for clipboard file imports | | @code{--host-file-open} | Follow the verified installation policy for Ctrl-click host opening | | @code{--image-preview} | @code{off}: no launcher image-preview override; keep native settings | | @code{--live-history-sync} | @code{on}: run paced background history sync during owning V2 launches | | @code{--live-history-sync-sidebar} | @code{on}: show live history sync status in the right sidebar when live sync is enabled | | @code{--features-sidebar} | @code{on}: show active oc-box features in the right sidebar on native V2 TUI clients | | @code{--startup-logo ascii\|graphics} | @code{graphics}: cube PNG where supported; otherwise @code{[/]} |
 
-The symlink preference can be saved independently, even while clipboard importing is off; it takes effect on a later enabled client. The strict symlink choice remains saved when clipboard importing is later disabled, so re-enabling does not silently restore link following. This command also works without a TTY. It does not discover desktop helpers or read the clipboard, even when saving an enable choice. Host opening resolves the current launch flag first, then the saved workspace choice, then the installation policy. The preference reports the requested policy, not whether the current TUI supports it. An image-preview preference applies only on the next owning native V2 start/reset; additional clients inherit their running owner's setting, not a preference changed after that owner started. A live history sync preference applies on the next owning native V2 @code{start}, @code{reset}, or @code{web} launch; setting it to @code{off} disables paced background syncing while the session is open, without disabling authoritative Quit history synchronization. The @code{--live-history-sync-sidebar} preference can be saved independently, even while live history sync is off; it stays saved if live history sync is toggled off and back on, and activates only when live history sync is enabled on an owning native V2 TUI launch. JSON output includes the effective @code{host_clipboard} and @code{host_clipboard_symlinks} booleans. It includes @code{host_file_open}, @code{image_preview}, @code{live_history_sync}, @code{live_history_sync_sidebar} and @code{startup_logo} only when explicitly saved; absence means use their default rules. @code{source} still describes the preference file, not each field. Use @code{--table} to see the choices and which are saved, default, or inherited. These are requests for future clients, not a live availability check. The presentation does not save a preference by itself.
+The symlink preference can be saved independently, even while clipboard importing is off; it takes effect on a later enabled client. The strict symlink choice remains saved when clipboard importing is later disabled, so re-enabling does not silently restore link following. This command also works without a TTY. It does not discover desktop helpers or read the clipboard, even when saving an enable choice. Host opening resolves the current launch flag first, then the saved workspace choice, then the installation policy. The preference reports the requested policy, not whether the current TUI supports it. An image-preview preference applies only on the next owning native V2 start/reset; additional clients inherit their running owner's setting, not a preference changed after that owner started. A live history sync preference applies on the next owning native V2 @code{start}, @code{reset}, or @code{web} launch; setting it to @code{off} disables paced background syncing while the session is open, without disabling authoritative Quit history synchronization. The @code{--live-history-sync-sidebar} preference can be saved independently, even while live history sync is off; it stays saved if live history sync is toggled off and back on, and activates only when live history sync is enabled on an owning native V2 TUI launch. JSON output includes the effective @code{host_clipboard} and @code{host_clipboard_symlinks} booleans. It includes @code{host_file_open}, @code{image_preview}, @code{live_history_sync}, @code{live_history_sync_sidebar}, @code{features_sidebar} and @code{startup_logo} only when explicitly saved; absence means use their default rules. @code{source} still describes the preference file, not each field. Use @code{--table} to see the choices and which are saved, default, or inherited. These are requests for future clients, not a live availability check. The presentation does not save a preference by itself.
 
 Corrupt, unsafe or mismatched preferences refuse rather than silently granting access. Changes apply to future clients only. Preferences survive ordinary stop/start and reset in a private host @code{ui-preferences.json} beside workspace metadata, with an independent lock so an active owning launcher need not exit. Only policy booleans and the startup logo choice are saved, never clipboard contents or a helper path. They are not native CLI settings, credential policy or archived authority: backup/restore into a fresh workspace does not reactivate these host preferences. The new workspace uses the defaults above until explicitly changed.
 
@@ -1501,6 +1502,27 @@ V2-only, for an **owning** @code{start} (the default command), @code{reset}, or 
 oc-box preferences --project ~/devel/demo --live-history-sync-sidebar off
 oc-box start --project ~/devel/demo --no-live-history-sync-sidebar
 oc-box reset --project ~/devel/demo --no-live-history-sync-sidebar
+@end example
+
+@section --features-sidebar
+
+V2-only, for an **owning** @code{start} (the default command) or @code{reset} launch, or with @code{on|off} under @code{preferences}. Enables the right-sidebar @code{oc-box} features section on native V2 TUI clients (showing active, skipped, unavailable, and disabled host/TUI preferences using the MCP sidebar layout with off items at the end), and saves @code{features_sidebar: true} in host-only @code{ui-preferences.json} for future native V2 TUI clients. Enabled **by default**.
+
+Mutually exclusive with @code{--no-features-sidebar}. Attached TUI clients inherit the saved workspace preference and reject startup flags; V1 workspaces, @code{web}, and non-launch or informational commands reject both startup flags.
+
+@example
+oc-box preferences --project ~/devel/demo --features-sidebar on
+oc-box start --project ~/devel/demo --features-sidebar
+@end example
+
+@section --no-features-sidebar
+
+V2-only, for an **owning** @code{start} (the default command) or @code{reset} launch. Hides the right-sidebar @code{oc-box} features section on native V2 TUI clients and saves @code{features_sidebar: false} in host-only @code{ui-preferences.json} for future native V2 TUI clients. Mutually exclusive with @code{--features-sidebar}. To save the preference without launching a workspace, use @code{oc-box preferences --features-sidebar off}.
+
+@example
+oc-box preferences --project ~/devel/demo --features-sidebar off
+oc-box start --project ~/devel/demo --no-features-sidebar
+oc-box reset --project ~/devel/demo --no-features-sidebar
 @end example
 
 @section --env-secret NAME

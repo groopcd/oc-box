@@ -36,6 +36,7 @@ _NATIVE_VALUES = (
     "image_preview",
     "live_history_sync",
     "live_history_sync_sidebar",
+    "features_sidebar",
 )
 _CREATION_OPTIONS = (
     "distro",
