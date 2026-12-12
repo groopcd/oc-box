@@ -1320,11 +1320,11 @@ class LiveBackgroundSyncTests(unittest.TestCase):
             **kw,
         ):
             cli_calls.append(list(cmd))
-            # Verify fenced env (with -sqlite_fts stripped for writes) & silent execution.
+            # Verify fenced env (preserving -sqlite_fts fence) & silent execution.
             self.assertTrue(capture)
             self.assertTrue(private)
             self.assertIn("OPENCODE_CONFIG_CONTENT", env)
-            self.assertNotIn("-sqlite_fts", env.get("OPENCODE_FLAGS", ""))
+            self.assertIn("-sqlite_fts", env.get("OPENCODE_FLAGS", "").split(","))
             self.assertLessEqual(timeout, 25.0)
             if "api" in cmd and "get" in cmd:
                 return subprocess.CompletedProcess(

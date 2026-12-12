@@ -239,13 +239,6 @@ def _fenced_env(env, expected_version, *, operation="archive"):
         ):
             raise DirectArchiveError("binding", operation=operation)
     fenced = history_reader.fence_environment(env, version=expected_version)
-    if "OPENCODE_FLAGS" in fenced:
-        flags = [
-            flag
-            for flag in fenced["OPENCODE_FLAGS"].split(",")
-            if flag and flag != "-sqlite_fts"
-        ]
-        fenced["OPENCODE_FLAGS"] = ",".join(flags) if flags else "-machines"
     fenced.setdefault("PATH", "/usr/bin:/bin")
     fenced.setdefault("LANG", "C.UTF-8")
     return fenced
