@@ -111,6 +111,7 @@ _OPTION_GROUPS = {
             "no_vault",
             "live_history_sync",
             "live_history_sync_sidebar",
+            "features_sidebar",
         ),
     ),
     "auto-limits": (
@@ -126,6 +127,7 @@ _OPTION_GROUPS = {
             "host_drop",
             "host_clipboard",
             "host_clipboard_symlinks",
+            "features_sidebar",
         ),
     ),
     "vault": ("Credential delivery", ("no_vault",)),

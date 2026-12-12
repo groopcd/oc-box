@@ -51,6 +51,10 @@ HISTORY_SYNC_RESOURCES = (
     "history_sync_tui.tsx",
     "history_sync_status.mjs",
 )
+FEATURES_SIDEBAR_RESOURCES = (
+    "features_sidebar_tui.tsx",
+    "features_sidebar_state.mjs",
+)
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,7 @@ def package_sources(package, *, include_addons=False, inline_timestamps=False):
         (inline_timestamps, INLINE_TIMESTAMP_RESOURCES),
         (True, RESOURCE_PRESSURE_RESOURCES),
         (True, HISTORY_SYNC_RESOURCES),
+        (True, FEATURES_SIDEBAR_RESOURCES),
     ):
         if not selected:
             continue

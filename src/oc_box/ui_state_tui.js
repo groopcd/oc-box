@@ -7,26 +7,65 @@ export default Plugin.define({
   id: "oc-box.ui-state.tui",
   setup(context) {
     const stopReporter = setupReporter(context)
+    const runtimeState = {}
+    const runtimeListeners = new Set()
+    const setRuntime = (key, value) => {
+      if (runtimeState[key] === value) return
+      runtimeState[key] = value
+      for (const listener of runtimeListeners) {
+        try {
+          listener({ ...runtimeState })
+        } catch {
+          // Sidebar listener errors must never disrupt add-on setup.
+        }
+      }
+    }
+    const getRuntime = () => ({ ...runtimeState })
+    const subscribeRuntime = (listener) => {
+      runtimeListeners.add(listener)
+      return () => { runtimeListeners.delete(listener) }
+    }
     const stopPressure = process.env.OC_BOX_CONTAINER === "1" && typeof context.ui?.toast?.show === "function"
       ? setupAddon(context, () => import("./resource_pressure_tui.js"))
       : undefined
-    const stopHistorySync = process.env.OC_BOX_CONTAINER === "1" &&
+    const wantHistorySync = process.env.OC_BOX_CONTAINER === "1" &&
       process.env.OC_BOX_LIVE_HISTORY_SYNC_SIDEBAR === "1" &&
       typeof context.ui?.slot === "function"
-      ? setupAddon(context, () => import("./history_sync_tui.tsx"))
-      : undefined
+    const wantFeaturesSidebar = process.env.OC_BOX_CONTAINER === "1" &&
+      typeof process.env.OC_BOX_FEATURES_SIDEBAR === "string" &&
+      process.env.OC_BOX_FEATURES_SIDEBAR.length > 0 &&
+      typeof context.ui?.slot === "function"
+    const { stopHistorySync, stopFeaturesSidebar } = (wantHistorySync || wantFeaturesSidebar)
+      ? setupSidebars(context, {
+        historySync: wantHistorySync,
+        featuresSidebar: wantFeaturesSidebar,
+        getRuntime,
+        subscribeRuntime,
+      })
+      : {}
     const stopActivity = process.env.OC_BOX_ACTIVITY_TIMELINE === "1"
-      ? setupAddon(context, () => import("./activity_timeline_tui.tsx"), "Activity timeline could not load; continuing without it.")
+      ? setupAddon(
+        context,
+        () => import("./activity_timeline_tui.tsx"),
+        "Activity timeline could not load; continuing without it.",
+        (status) => setRuntime("activity_timeline", status),
+      )
       : undefined
     const stopInline = process.env.OC_BOX_INLINE_TIMESTAMPS === "1"
-      ? setupAddon(context, () => import("./inline_timestamps_tui.mjs"), "Inline timestamps unavailable; continuing without them.")
+      ? setupAddon(
+        context,
+        () => import("./inline_timestamps_tui.mjs"),
+        "Inline timestamps unavailable; continuing without them.",
+        (status) => setRuntime("inline_timestamps", status),
+      )
       : undefined
     if (!process.env.OC_BOX_FILE_PREVIEW_ROOTS) {
-      return stopActivity || stopInline || stopPressure || stopHistorySync ? async () => {
+      return stopActivity || stopInline || stopPressure || stopHistorySync || stopFeaturesSidebar ? async () => {
         stopActivity?.()
         stopInline?.()
         stopPressure?.()
         stopHistorySync?.()
+        stopFeaturesSidebar?.()
         await stopReporter?.()
       } : stopReporter
     }
@@ -36,11 +75,13 @@ export default Plugin.define({
     void import("./file_preview_tui.tsx").then(({ install }) => {
       if (stopped) return
       stopPreview = install(context)
+      setRuntime("host_file_open", "active")
       report("ready")
     }).catch(() => {
       if (stopped) return
       stopPreview?.()
       stopPreview = undefined
+      setRuntime("host_file_open", "unavailable")
       try {
         context.ui.toast.show({
           message: "Host file opening is off: this client does not provide a compatible native TUI hook.",
@@ -58,16 +99,74 @@ export default Plugin.define({
       stopInline?.()
       stopPressure?.()
       stopHistorySync?.()
+      stopFeaturesSidebar?.()
       await stopReporter?.()
     }
   },
 })
 
-function setupAddon(context, load, warning) {
+function setupSidebars(context, options) {
+  let historyStopped = false
+  let featuresStopped = false
+  let disposeHistory
+  let disposeFeatures
+  const loaders = [
+    options.historySync ? import("./history_sync_tui.tsx") : Promise.resolve(null),
+    options.featuresSidebar ? import("./features_sidebar_tui.tsx") : Promise.resolve(null),
+  ]
+  void Promise.allSettled(loaders).then(([historyRes, featuresRes]) => {
+    // Register in deterministic order: History sync first, then oc-box features.
+    if (!historyStopped && historyRes.status === "fulfilled" && historyRes.value?.install) {
+      try {
+        disposeHistory = historyRes.value.install(context)
+      } catch {
+        // Optional sidebar failures must not prevent startup or other sections.
+      }
+    }
+    if (!featuresStopped && featuresRes.status === "fulfilled" && featuresRes.value?.install) {
+      try {
+        disposeFeatures = featuresRes.value.install(context, {
+          getRuntime: options.getRuntime,
+          subscribeRuntime: options.subscribeRuntime,
+        })
+      } catch {
+        // Optional sidebar failures must not prevent startup or other sections.
+      }
+    }
+  })
+  return {
+    stopHistorySync: options.historySync
+      ? () => {
+        historyStopped = true
+        try {
+          disposeHistory?.()
+        } catch {
+          // Optional sidebar teardown must not interrupt reporter/preview cleanup.
+        }
+      }
+      : undefined,
+    stopFeaturesSidebar: options.featuresSidebar
+      ? () => {
+        featuresStopped = true
+        try {
+          disposeFeatures?.()
+        } catch {
+          // Optional sidebar teardown must not interrupt reporter/preview cleanup.
+        }
+      }
+      : undefined,
+  }
+}
+
+function setupAddon(context, load, warning, onState) {
   let stopped = false
+  let failed = false
   let dispose
   const unavailable = () => {
-    if (stopped || !warning) return
+    if (stopped) return
+    failed = true
+    onState?.("unavailable")
+    if (!warning) return
     try {
       context.ui.toast.show({
         message: warning,
@@ -78,7 +177,9 @@ function setupAddon(context, load, warning) {
     }
   }
   void load().then(({ install }) => {
-    if (!stopped) dispose = warning ? install(context, unavailable) : install(context)
+    if (stopped) return
+    dispose = warning ? install(context, unavailable) : install(context)
+    if (!failed) onState?.("active")
   }).catch(unavailable)
   return () => {
     stopped = true
