@@ -992,7 +992,7 @@ def start_passive(
         target,
         started_at,
         mounts,
-        tuple(env.items()),
+        tuple(sorted(env.items())),
         prefix,
         stop_token,
         bound_store,
