@@ -124,6 +124,46 @@ class DetachedStoreTests(unittest.TestCase):
                 with self.assertRaises(store.prepared.PreparedProfileError):
                     store._tree(fd, deadline())
 
+    def test_home_snapshot_ignores_only_one_live_pty_runtime_dir_and_catches_stopped_leak(
+        self,
+    ):
+        with TemporaryDirectory() as root:
+            home = Path(root)
+            pty = home / ".local/state/opencode/pty"
+            run = pty / "32e477a8-998a-4bb8-b2d2-fc3a834922cf"
+            run.mkdir(parents=True, mode=0o700)
+            (run / "service.json").write_text("{}")
+            (run / "service.lock").write_text("")
+            (run / "service.json").chmod(0o600)
+            (run / "service.lock").chmod(0o600)
+            with ExitStack() as stack:
+                fd = store.prepared._absolute(stack, home, deadline())
+                live = store._tree(fd, deadline(), home=True, running=True)
+                # Leftover daemon dir on stopped readback must NOT match live.
+                self.assertNotEqual(
+                    store._tree(fd, deadline(), home=True, running=False), live
+                )
+                # Unexpected file inside the live daemon dir must fail closed.
+                extra = run / "unexpected.txt"
+                extra.write_text("bad")
+                extra.chmod(0o600)
+                with self.assertRaises(merge.DeferredMergeUnverified):
+                    store._tree(fd, deadline(), home=True, running=True)
+                extra.unlink()
+                # A second live daemon dir must fail closed.
+                second = pty / "42e477a8-998a-4bb8-b2d2-fc3a834922cf"
+                second.mkdir(mode=0o700)
+                with self.assertRaises(merge.DeferredMergeUnverified):
+                    store._tree(fd, deadline(), home=True, running=True)
+                second.rmdir()
+                # Clean daemon removal on stop matches the live digest exactly.
+                (run / "service.json").unlink()
+                (run / "service.lock").unlink()
+                run.rmdir()
+                self.assertEqual(
+                    store._tree(fd, deadline(), home=True, running=False), live
+                )
+
 
 class MirrorTests(unittest.TestCase):
     @contextmanager

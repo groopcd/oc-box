@@ -33,6 +33,11 @@ from . import stock_store
 
 _require = merge._require
 _DB_DIR = (".local", "share", "opencode")
+_PTY_DIR = (".local", "state", "opencode", "pty")
+_PTY_RUN = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
+_PTY_FILES = frozenset(("service.json", "service.lock"))
 _SQLITE = frozenset((*delta.live._FILES, prepared._DB + "-journal"))
 _ACCESS_OR_CHANGE = 0x00000FFF  # access, open, writes, closes, moves, create/delete
 _SELECTIVE_CHANGE = (
@@ -64,14 +69,15 @@ def _workspace_digest(kind, value):
     return _digest(b"oc-box/installed-studio/workspace-only/" + kind + b"/v1", value)
 
 
-def _tree(directory, deadline, *, home=False):
+def _tree(directory, deadline, *, home=False, running=False):
     """No-follow content inventory; no SQLite, logger, shell or native command."""
     mount = prepared._mount(directory)
     rows, excluded, remaining = [], [], _CAP
     count = 0
+    pty_run_seen = False
 
     def walk(fd, prefix):
-        nonlocal count, remaining
+        nonlocal count, remaining, pty_run_seen
         prepared._budget(deadline)
         _require(len(prefix) < 20)
         before = os.fstat(fd)
@@ -96,8 +102,50 @@ def _tree(directory, deadline, *, home=False):
                         os.path.samestat(info, os.fstat(nested))
                         and prepared._mount(nested) == mount
                     )
-                    rows.append((path, stamp, info.st_gid))
-                    walk(nested, path)
+                    if (
+                        home
+                        and running
+                        and prefix == _PTY_DIR
+                        and _PTY_RUN.fullmatch(name)
+                    ):
+                        # Native opencode-pty keeps one runtime dir alive until
+                        # serve --stdio EOF removes it during clean retirement.
+                        _require(not pty_run_seen)
+                        pty_run_seen = True
+                        run_before = os.fstat(nested)
+                        with os.scandir(nested) as run_scan:
+                            run_names = []
+                            for entry in run_scan:
+                                count += 1
+                                _require(count <= 512)
+                                run_names.append(entry.name)
+                        _require(set(run_names) <= _PTY_FILES)
+                        for run_name in sorted(run_names):
+                            prepared._budget(deadline)
+                            with ExitStack() as run_files:
+                                run_child = prepared._inside(
+                                    run_files, nested, run_name, prepared._PATH, mount
+                                )
+                                run_info = os.fstat(run_child)
+                                prepared._file_stamp(run_info)
+                                _require(
+                                    os.path.samestat(
+                                        run_info,
+                                        os.stat(
+                                            run_name,
+                                            dir_fd=nested,
+                                            follow_symlinks=False,
+                                        ),
+                                    )
+                                )
+                        run_after = os.fstat(nested)
+                        _require(
+                            (run_before.st_mtime_ns, run_before.st_ctime_ns)
+                            == (run_after.st_mtime_ns, run_after.st_ctime_ns)
+                        )
+                    else:
+                        rows.append((path, stamp, info.st_gid))
+                        walk(nested, path)
                 else:
                     stamp = prepared._file_stamp(info)
                     if home and prefix == _DB_DIR and name in _SQLITE:
@@ -296,11 +344,14 @@ class WorkspaceStore:
                 and pins.evidence.database[:3] == self._pins.evidence.database[:3]
             )
             project = _tree(pins.cwd, until)
-            home = _tree(pins.home, until, home=True)
+            home = _tree(pins.home, until, home=True, running=running)
             native = _sqlite(pins, until)
             _require(
                 (project, home)
-                == (_tree(pins.cwd, until), _tree(pins.home, until, home=True))
+                == (
+                    _tree(pins.cwd, until),
+                    _tree(pins.home, until, home=True, running=running),
+                )
             )
         self.check(deadline, running=running)
         return project, home, native
