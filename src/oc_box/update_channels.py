@@ -1,11 +1,13 @@
 """Bounded anonymous release discovery and private, installation-scoped choices."""
 
 import fcntl
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import re
-from urllib import error, request
+from urllib import request
+import zlib
 
 if __package__:
     from .installation import atomic_file
@@ -41,6 +43,63 @@ class _NoRedirect(request.HTTPRedirectHandler):
         raise ChannelError("Release discovery refused an unexpected redirect.")
 
 
+_RESPONSE_LIMIT = 4 * 1024 * 1024
+
+
+def _read_bounded_body(response, limit=_RESPONSE_LIMIT):
+    headers = getattr(response, "headers", None)
+    encoding = ""
+    if headers is not None:
+        if hasattr(headers, "get_all"):
+            values = headers.get_all("Content-Encoding") or []
+            if len(values) > 1:
+                raise ChannelError(
+                    "Public release discovery failed; installation retained."
+                )
+            encoding = (values[0] if values else "").strip().lower()
+        elif hasattr(headers, "get"):
+            encoding = (headers.get("Content-Encoding") or "").strip().lower()
+    if encoding in ("", "identity"):
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ChannelError("Release discovery exceeded its response limit.")
+        return data
+    if encoding != "gzip":
+        raise ChannelError("Public release discovery failed; installation retained.")
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunks = []
+    wire_bytes = 0
+    out_bytes = 0
+    while True:
+        chunk = response.read(65536)
+        if not chunk:
+            break
+        wire_bytes += len(chunk)
+        if wire_bytes > limit:
+            raise ChannelError("Release discovery exceeded its response limit.")
+        buf = chunk
+        while buf:
+            remaining = (limit + 1) - out_bytes
+            piece = decompressor.decompress(buf, remaining)
+            out_bytes += len(piece)
+            if out_bytes > limit:
+                raise ChannelError("Release discovery exceeded its response limit.")
+            if piece:
+                chunks.append(piece)
+            buf = decompressor.unconsumed_tail
+            if buf and out_bytes >= limit:
+                raise ChannelError("Release discovery exceeded its response limit.")
+    tail = decompressor.flush()
+    out_bytes += len(tail)
+    if out_bytes > limit:
+        raise ChannelError("Release discovery exceeded its response limit.")
+    if tail:
+        chunks.append(tail)
+    if not decompressor.eof or decompressor.unused_data:
+        raise ChannelError("Public release discovery failed; installation retained.")
+    return b"".join(chunks)
+
+
 def fetch_json(url):
     # No proxy discovery, netrc, ambient tokens, or arbitrary supplied URLs.
     if not (
@@ -57,15 +116,14 @@ def fetch_json(url):
             if "/simple/" in url
             else "application/json"
         ),
+        "Accept-Encoding": "gzip",
     }
     try:
         opener = request.build_opener(request.ProxyHandler({}), _NoRedirect())
         with opener.open(request.Request(url, headers=headers), timeout=15) as response:
-            data = response.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024:
-            raise ChannelError("Release discovery exceeded its response limit.")
+            data = _read_bounded_body(response)
         return json.loads(data)
-    except (OSError, ValueError, error.URLError) as exc:
+    except (OSError, ValueError, HTTPException, zlib.error) as exc:
         raise ChannelError(
             "Public release discovery failed; installation retained."
         ) from exc
