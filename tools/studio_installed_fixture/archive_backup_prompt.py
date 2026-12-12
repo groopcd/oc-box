@@ -4,6 +4,7 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import struct
 import termios
 from time import monotonic
 
@@ -43,9 +44,16 @@ def _tty_flags(master, child, deadline):
     fd = fcntl.ioctl(master, tty._TIOCGPTPEER, os.O_RDONLY | os.O_NOCTTY | os.O_CLOEXEC)
     try:
         flags = termios.tcgetattr(fd)[3]
+        cols = (
+            termios.tcgetwinsize(fd)[1]
+            if hasattr(termios, "tcgetwinsize")
+            else struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))[
+                1
+            ]
+        )
         _require(
             tty._identity(fd) == stamp
-            and termios.tcgetwinsize(fd)[1] == _COLUMNS
+            and cols == _COLUMNS
             and tty._binding(master, child) == stamp
             and monotonic() < deadline
         )

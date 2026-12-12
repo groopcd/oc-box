@@ -62,10 +62,7 @@ class Snapshot:
 def _rows(image, project, directory, chat, deadline):
     with closing(sqlite3.connect(":memory:", timeout=0)) as db:
         db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA temp_store=MEMORY")
-        db.deserialize(bytes(image))
+        preflight.work._deserialize_memory(db, image, pre_pragmas=True)
         _require(
             db.execute("PRAGMA query_only").fetchone() == (1,)
             and db.execute("PRAGMA trusted_schema").fetchone() == (0,)

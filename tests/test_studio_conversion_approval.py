@@ -40,7 +40,8 @@ class WireTests(TestCase):
             self.assertEqual(sender.receive(1, self.until), b"B")
 
     def setUp(self):
-        files = self.enterContext(ExitStack())
+        files = ExitStack()
+        self.addCleanup(files.close)
         self.left, self.right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         files.enter_context(self.left)
         files.enter_context(self.right)

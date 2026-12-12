@@ -45,7 +45,9 @@ _STATUS = (
 @unittest.skipUnless(os.uname().machine == "x86_64", "audited Linux amd64 reader")
 class OriginalOCIReadTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
         self.config = self.root / "config.json"
         self.program = self.root / "seccomp.bpf"
         self.document = {
@@ -264,7 +266,9 @@ class ParkedOCIReadbackTests(unittest.TestCase):
                 oci.verify_parked_status(status, inherited_filters=inherited)
 
     def test_placed_recheck_pins_child_status_and_label_inside_the_local_census(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
         local = object.__new__(oci._LocalSibling)
         label = b"unconfined\n"
         active_lsms = ("capability", "apparmor")
@@ -358,7 +362,9 @@ class ParkedOCIReadbackTests(unittest.TestCase):
                 check()
 
     def test_placed_recheck_retries_boundedly_only_on_transient_thread_churn(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
         local = object.__new__(oci._LocalSibling)
         label = b"unconfined\n"
         active_lsms = ("capability", "apparmor")

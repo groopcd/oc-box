@@ -429,6 +429,7 @@ class ConfigWitnessTests(unittest.TestCase):
         with patch.object(config, "_names", side_effect=mutate_after_scan):
             self.assert_refused()
 
+    @_TOML
     def test_effective_info_does_not_waive_unknown_routes_or_options(self):
         self.stock()
         for section, key, value in (

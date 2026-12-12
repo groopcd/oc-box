@@ -59,7 +59,9 @@ class MutterRecordAreaTests(unittest.TestCase):
         if flags.returncode:
             raise unittest.SkipTest("needs libsystemd development headers")
 
-        temp = cls.enterClassContext(TemporaryDirectory(prefix="studio-record-area-"))
+        temp_dir = TemporaryDirectory(prefix="studio-record-area-")
+        cls.addClassCleanup(temp_dir.cleanup)
+        temp = temp_dir.name
         cls.helper = str(Path(temp) / "peer")
         cls.snapshot_helper = Path(temp) / "snapshot"
         subprocess.run(

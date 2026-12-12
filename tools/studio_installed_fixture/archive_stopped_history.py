@@ -12,11 +12,8 @@ from oc_box import web_studio_guest_root_preflight as root_probe
 def observe(pins, deadline):
     image = root_probe._image(pins, deadline)
     with closing(sqlite3.connect(":memory:")) as db:
-        db.deserialize(bytes(image))
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA temp_store=MEMORY")
         db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        root_probe.work._deserialize_memory(db, image)
         digest = sha256()
         for table, fields, ordering in (
             (

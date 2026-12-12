@@ -109,7 +109,21 @@ def _database(*, overlay=None):
             f"INSERT INTO session_v2 ({fields}) VALUES ({bound})",
             tuple(row.get(key) for key in layout),
         )
-    image = db.serialize()
+    if hasattr(db, "serialize"):
+        image = db.serialize()
+    else:
+        import tempfile
+
+        db.commit()
+        with tempfile.TemporaryDirectory() as td:
+            p = f"{td}/db.sqlite"
+            dst = sqlite3.connect(p)
+            try:
+                db.backup(dst)
+            finally:
+                dst.close()
+            with open(p, "rb") as handle:
+                image = handle.read()
     db.close()
     return image
 

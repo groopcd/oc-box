@@ -66,9 +66,9 @@ class PipeWireAreaTests(unittest.TestCase):
         )
         if flags.returncode:
             raise unittest.SkipTest("needs PipeWire and SPA development headers")
-        root = Path(
-            cls.enterClassContext(TemporaryDirectory(prefix="studio-pipewire-"))
-        )
+        temp_dir = TemporaryDirectory(prefix="studio-pipewire-")
+        cls.addClassCleanup(temp_dir.cleanup)
+        root = Path(temp_dir.name)
         cls.helper = root / "peer"
         subprocess.run(
             [

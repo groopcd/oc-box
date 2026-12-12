@@ -91,7 +91,8 @@ class ManagerEvidenceTests(unittest.TestCase):
                 )
 
     def fixture(self):
-        files = self.enterContext(ExitStack())
+        files = ExitStack()
+        self.addCleanup(files.close)
         profile = contract.WORKSPACE_ONLY_V2_PROFILE
         handoff = SimpleNamespace(
             profile=profile,
@@ -120,7 +121,7 @@ class ManagerEvidenceTests(unittest.TestCase):
                 browser="brave", store_sha256="c" * 64, podman_version="5.4.2"
             ),
         )
-        self.enterContext(
+        files.enter_context(
             patch.object(
                 manager.workspace_podman,
                 "_pin",

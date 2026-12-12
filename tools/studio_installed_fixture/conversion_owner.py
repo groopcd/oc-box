@@ -935,7 +935,14 @@ class _OwnerPTY:
         try:
             self._slave = os.fstat(slave)
             os.set_blocking(master, False)
-            termios.tcsetwinsize(slave, (_ROWS, _COLUMNS))
+            if hasattr(termios, "tcsetwinsize"):
+                termios.tcsetwinsize(slave, (_ROWS, _COLUMNS))
+            else:
+                fcntl.ioctl(
+                    slave,
+                    termios.TIOCSWINSZ,
+                    struct.pack("HHHH", _ROWS, _COLUMNS, 0, 0),
+                )
             self._child = subprocess.Popen(
                 argv,
                 env=env,
@@ -1327,8 +1334,15 @@ class _OwnerPTY:
 
     def _quit_write(self, keys, deadline):
         self._raw_foreground()
+        winsize = (
+            termios.tcgetwinsize(self._master)
+            if hasattr(termios, "tcgetwinsize")
+            else struct.unpack(
+                "HHHH", fcntl.ioctl(self._master, termios.TIOCGWINSZ, b"\0" * 8)
+            )[:2]
+        )
         _require(
-            termios.tcgetwinsize(self._master) == (_ROWS, _COLUMNS)
+            winsize == (_ROWS, _COLUMNS)
             and not select.select([self._master], [], [], 0)[0],
             _PALETTE_REFUSED,
         )

@@ -46,11 +46,13 @@ class PlacedPreparedTerminalTests(unittest.TestCase):
         lane._requests = self.request
         self.pid = 22
         self.posts = 0
-        self.shell = self.enterContext(
+        self._stack = ExitStack()
+        self.addCleanup(self._stack.close)
+        self.shell = self._stack.enter_context(
             patch.object(placed.shell_view, "check_first_shell")
         )
-        self.enterContext(patch.object(placed.history, "_exact_native"))
-        self.enterContext(
+        self._stack.enter_context(patch.object(placed.history, "_exact_native"))
+        self._stack.enter_context(
             patch.object(placed.history, "observe_quiet", side_effect=self.quiet)
         )
 

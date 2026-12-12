@@ -1267,7 +1267,14 @@ class InstalledForeground:
                 self.master = master
                 try:
                     os.set_blocking(master, False)
-                    termios.tcsetwinsize(slave, (40, 120))
+                    if hasattr(termios, "tcsetwinsize"):
+                        termios.tcsetwinsize(slave, (40, 120))
+                    else:
+                        fcntl.ioctl(
+                            slave,
+                            termios.TIOCSWINSZ,
+                            struct.pack("HHHH", 40, 120, 0, 0),
+                        )
                     interrupted = False
 
                     def defer(*_):

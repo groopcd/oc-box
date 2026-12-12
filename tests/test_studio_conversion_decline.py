@@ -278,7 +278,9 @@ class OrderedStore(unittest.TestCase):
     boot = b"3ce26163-b13c-40e4-9926-f50567cf01b4\n"
 
     def setUp(self):
-        scratch = self.enterContext(TemporaryDirectory())
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        scratch = temp.name
         self.batch = Path(scratch).resolve(strict=True)
         self.store = self.batch / "conversion-store"
         for name in self.layout:

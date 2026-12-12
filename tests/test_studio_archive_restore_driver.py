@@ -121,7 +121,14 @@ class RestorePromptTests(unittest.TestCase):
         master, slave = pty.openpty()
         try:
             os.set_blocking(master, False)
-            termios.tcsetwinsize(slave, (40, 120))
+            if hasattr(termios, "tcsetwinsize"):
+                termios.tcsetwinsize(slave, (40, 120))
+            else:
+                import fcntl, struct
+
+                fcntl.ioctl(
+                    slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0)
+                )
             process = subprocess.Popen(
                 [sys.executable, "-B", "-c", _CONSOLE, mode, key_file],
                 stdin=slave,

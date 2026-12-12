@@ -24,7 +24,9 @@ _ARTIFACTS = case.send.ReviewedArtifacts(
 
 class ConsoleObservationTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
+        self._stack = ExitStack()
+        self.addCleanup(self._stack.close)
+        root = Path(self._stack.enter_context(TemporaryDirectory()))
         self.project, self.home = root / "project", root / "home"
         self.project.mkdir()
         (self.home / ".config/opencode").mkdir(parents=True)
@@ -45,13 +47,15 @@ class ConsoleObservationTests(unittest.TestCase):
         }
         self.sources = case.send.ProviderSources(b"legacy", b"wire", b"child")
         self.result = Mock()
-        self.enterContext(patch.object(case, "_sources", return_value=self.sources))
-        self.enterContext(
+        self._stack.enter_context(
+            patch.object(case, "_sources", return_value=self.sources)
+        )
+        self._stack.enter_context(
             patch.object(
                 case.box, "find_workspace", return_value=(self.path, self.data)
             )
         )
-        self.enterContext(
+        self._stack.enter_context(
             patch.object(case.box, "state_root", return_value=root / "state")
         )
 
@@ -71,7 +75,9 @@ class ConsoleObservationTests(unittest.TestCase):
             image_id=_IMAGE,
             deadline=self.controls.deadline,
         )
-        staged = self.enterContext(cm) if stack is None else stack.enter_context(cm)
+        staged = (
+            self._stack.enter_context(cm) if stack is None else stack.enter_context(cm)
+        )
         plan, binding = case.claim_stage(
             self.handoff,
             staged,

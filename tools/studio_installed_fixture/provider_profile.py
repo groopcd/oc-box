@@ -361,10 +361,8 @@ def _no_stored_overrides(pins, deadline):
     )
     image = work._committed(*inputs, deadline)
     with closing(sqlite3.connect(":memory:")) as db:
-        db.deserialize(bytes(image))
         db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
+        work._deserialize_memory(db, image)
         try:
             startup_inputs._no_stored_provider_overrides(db)
         except startup_inputs.StartupInputsRefusal:

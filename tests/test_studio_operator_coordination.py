@@ -405,8 +405,10 @@ class ClosedRecords(unittest.TestCase):
 )
 class KernelChannel(unittest.TestCase):
     def setUp(self):
+        self._stack = ExitStack()
+        self.addCleanup(self._stack.close)
         self.scratch = Path(
-            self.enterContext(
+            self._stack.enter_context(
                 TemporaryDirectory(dir="/tmp", prefix="studio-operator-test-")
             )
         )
@@ -420,11 +422,13 @@ class KernelChannel(unittest.TestCase):
         os.chown(self.exercise, _UID, _GID)
         self.scope = _scope(sha256(self.exercise.read_bytes()).hexdigest())
         self.process = None
-        self.enterContext(patch.object(operator, "_boot", return_value=_BOOT))
+        self._stack.enter_context(patch.object(operator, "_boot", return_value=_BOOT))
         # Rootless containers may lack CAP_SYS_PTRACE even in their isolated
         # user namespace. Keep kernel credentials, pidfd, status, argv, file
         # content, sessions and sockets real. Stub only inaccessible reads.
-        self.enterContext(patch.object(operator, "_domain", side_effect=self.domain))
+        self._stack.enter_context(
+            patch.object(operator, "_domain", side_effect=self.domain)
+        )
         original_stat = Path.stat
 
         def process_links(path, *args, **kwargs):
@@ -441,7 +445,7 @@ class KernelChannel(unittest.TestCase):
                     return os.stat("/dev/null")
                 raise
 
-        self.enterContext(patch.object(Path, "stat", process_links))
+        self._stack.enter_context(patch.object(Path, "stat", process_links))
         self.terminal = Mock()
         self.terminal.invitation.return_value = None
         self.terminal.crop.return_value = True
@@ -459,7 +463,7 @@ class KernelChannel(unittest.TestCase):
 
     def launch(self, mode, *, scope=None, seconds=3, uid=_UID):
         deadline = monotonic() + seconds
-        channel = self.enterContext(
+        channel = self._stack.enter_context(
             operator.OperatorCase(scope or self.scope, deadline=deadline)
         )
         with channel.loan() as fd:
