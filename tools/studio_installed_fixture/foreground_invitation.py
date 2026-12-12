@@ -495,6 +495,8 @@ def review_terminal_connection(
     _review_sequence(
         master, child, ((_CONNECT_REVIEW, prompt, b"CONNECT TERMINAL\n"),), deadline
     )
+    if select.select([master], [], [], 0)[0]:
+        _require(os.read(master, 64) == b"CONNECT TERMINAL\r\n")
 
 
 def disconnect_reviewed_owner(master, child, *, deadline):
