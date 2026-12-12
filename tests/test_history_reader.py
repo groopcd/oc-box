@@ -3573,6 +3573,7 @@ class RemoteHelperTests(unittest.TestCase):
                         id TEXT PRIMARY KEY,
                         time_completed INTEGER NOT NULL
                     );
+                    INSERT INTO migration VALUES ('20261201211559_inbox_wake_on_restart', 1);
                     INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 1);
                     CREATE TABLE blob_v2 (
                         id TEXT PRIMARY KEY,
@@ -3655,11 +3656,19 @@ class RemoteHelperTests(unittest.TestCase):
                     )"""
                 )
                 connection.commit()
-            # 7-column 2.4 layout refuses under 2.5 profile.
+            # 7-column 2.4 layout refuses under 2.5 profile once wake migration is recorded.
             with self.assertRaisesRegex(reader.Refusal, "inbox-schema"):
                 reader._check_database(database, version="2.5.0")
             # 2.4 still accepts it.
             reader._check_database(database, version="2.4.3")
+            # Removing the wake migration admits the exact 7-column pre-2.5 layout when
+            # startup_projects is None.
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    "DELETE FROM migration WHERE id = '20261201211559_inbox_wake_on_restart'"
+                )
+                connection.commit()
+            reader._check_database(database, version="2.5.0")
 
     def test_25_environment_and_audited_disconnect_contract(self):
         env_24 = reader.fence_environment({"HOME": "/synthetic"}, version="2.4.3")
@@ -3718,6 +3727,768 @@ class RemoteHelperTests(unittest.TestCase):
                     statement.module.split(".")[0],
                     __import__("sys").stdlib_module_names,
                 )
+
+
+class SqliteFtsAndPre25HostAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        system = patch.object(reader, "_check_system_config")
+        system.start()
+        self.addCleanup(system.stop)
+        state_tmp = tempfile.TemporaryDirectory(prefix="history-fts-state-")
+        self.addCleanup(state_tmp.cleanup)
+        state = patch.dict(os.environ, {"XDG_STATE_HOME": state_tmp.name})
+        state.start()
+        self.addCleanup(state.stop)
+        self.tmp = tempfile.TemporaryDirectory(prefix="history-fts-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _seed_25_base(self, con, *, include_blob_v2=True, include_wake=True):
+        con.executescript(
+            AUTOMATION_SCHEMA
+            + ";\n"
+            + JOB_SCHEMA
+            + ";\n"
+            + KV_SCHEMA
+            + ";\n"
+            + WORKSPACE_SCHEMA
+            + """;
+            CREATE TABLE machine (
+                id TEXT PRIMARY KEY,
+                time_created INTEGER NOT NULL,
+                key TEXT
+            );
+            CREATE TABLE migration (
+                id TEXT PRIMARY KEY,
+                time_completed INTEGER NOT NULL
+            );
+            INSERT INTO migration VALUES ('20260127222353_familiar_lady_ursula', 1);
+            CREATE TABLE project (
+                id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, name TEXT,
+                icon_url TEXT, icon_url_override TEXT, icon_color TEXT,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+                time_initialized INTEGER, time_active INTEGER NOT NULL,
+                time_archived INTEGER, sandboxes TEXT NOT NULL, commands TEXT
+            );
+            CREATE TABLE worktree (
+                project_id TEXT NOT NULL, directory TEXT NOT NULL, strategy TEXT,
+                time_created INTEGER NOT NULL, PRIMARY KEY (project_id, directory)
+            );
+            CREATE TABLE space (
+                space TEXT NOT NULL, key TEXT NOT NULL, value TEXT,
+                revision INTEGER NOT NULL, PRIMARY KEY (space, key)
+            );
+            INSERT INTO space VALUES ('', 'epoch', '00000000-0000-0000-0000-000000000000', 0);
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT);
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                type TEXT NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE session_part (
+                id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL, type TEXT NOT NULL,
+                data TEXT NOT NULL, ordinal INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+        if include_blob_v2:
+            con.executescript(
+                """
+                INSERT INTO migration VALUES ('20261130201611_blob_catalog', 2);
+                INSERT INTO migration VALUES ('20261202041631_blob_hash', 3);
+                INSERT INTO migration VALUES ('20261202051500_blob_hash_cleanup', 4);
+                CREATE TABLE blob_v2 (
+                    id TEXT PRIMARY KEY, session_id TEXT, hash TEXT NOT NULL,
+                    mime TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT,
+                    width INTEGER, height INTEGER, duration_ms INTEGER,
+                    metadata TEXT, time_created INTEGER NOT NULL,
+                    time_updated INTEGER NOT NULL
+                );
+                """
+            )
+        if include_wake:
+            con.executescript(
+                """
+                INSERT INTO migration VALUES ('20261201211559_inbox_wake_on_restart', 5);
+                CREATE TABLE session_inbox (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                    type TEXT NOT NULL, payload TEXT NOT NULL,
+                    delivery TEXT NOT NULL,
+                    wake_on_restart INTEGER NOT NULL DEFAULT 0,
+                    enqueued_seq INTEGER NOT NULL, time_created INTEGER NOT NULL
+                );
+                """
+            )
+        else:
+            con.executescript(
+                """
+                CREATE TABLE session_inbox (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                    type TEXT NOT NULL, payload TEXT NOT NULL,
+                    delivery TEXT NOT NULL,
+                    enqueued_seq INTEGER NOT NULL, time_created INTEGER NOT NULL
+                );
+                """
+            )
+
+    def _install_stock_fts(
+        self,
+        con,
+        layout="compact",
+        *,
+        status="done",
+        phase="messages",
+        insert_kv=True,
+    ):
+        if layout == "compact":
+            con.execute(
+                "CREATE TABLE session_search_document ("
+                "id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, "
+                "session_id TEXT NOT NULL)"
+            )
+        else:
+            con.execute(
+                "CREATE TABLE session_search_document ("
+                "id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, "
+                "session_id TEXT NOT NULL, title, summary, user_text, assistant_text)"
+            )
+        con.execute(reader._FTS_VIRTUAL_TABLE_SQL[layout])
+        con.execute(reader._FTS_VIEW_SQL)
+        for _tbl, trig_sql in reader._FTS_TRIGGERS[layout].values():
+            con.execute(trig_sql)
+        if insert_kv:
+            con.execute(
+                "INSERT OR REPLACE INTO kv (key, value, time_created, time_updated) "
+                "VALUES ('session.search', ?, 1, 1)",
+                (
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "layout": layout,
+                            "status": status,
+                            "phase": phase,
+                            "processed": 0,
+                            "total": 0,
+                            "skipped": 0,
+                        }
+                    ),
+                ),
+            )
+
+    def test_norm_sql_normalizes_whitespace_and_rejects_comments_nul_and_non_str(self):
+        self.assertEqual(
+            reader._norm_sql("  CREATE\n\tVIEW   foo\r\nAS SELECT  1  "),
+            "CREATE VIEW foo AS SELECT 1",
+        )
+        for bad in (
+            None,
+            123,
+            b"CREATE VIEW foo AS SELECT 1",
+            "CREATE VIEW foo AS SELECT 1 -- comment",
+            "CREATE VIEW foo /* comment */ AS SELECT 1",
+            "CREATE VIEW foo\x00 AS SELECT 1",
+        ):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(reader.Refusal, "database-schema"),
+            ):
+                reader._norm_sql(bad)
+
+    def test_stock_fts_compact_and_text_layouts_admitted_across_valid_kv_states(self):
+        project_dir = self.root / "project"
+        project_dir.mkdir(mode=0o700)
+        for layout, expected_master_count in (("compact", 17), ("text", 19)):
+            for status in ("building", "done", "failed"):
+                for phase in ("titles", "messages"):
+                    with self.subTest(layout=layout, status=status, phase=phase):
+                        db = self.root / f"{layout}-{status}-{phase}.db"
+                        with contextlib.closing(sqlite3.connect(db)) as con:
+                            self._seed_25_base(con)
+                            self._install_stock_fts(
+                                con, layout, status=status, phase=phase
+                            )
+                            con.commit()
+                            count = con.execute(
+                                "SELECT count(*) FROM main.sqlite_master "
+                                "WHERE name LIKE 'session_search%' "
+                                "OR tbl_name LIKE 'session_search%' "
+                                "OR type IN ('view', 'trigger')"
+                            ).fetchone()[0]
+                            self.assertEqual(count, expected_master_count)
+                            names = reader._check_2x_capability_tables(con)
+                            self.assertTrue(reader._FTS_TABLE_NAMES <= names)
+                            self.assertIsNone(
+                                reader._history_source_2x_refusal(con, str(project_dir))
+                            )
+                        db.chmod(0o600)
+                        reader._check_database(db, version="2.5.1")
+
+        # Strict fences remain active when valid FTS is present.
+        db_fenced = self.root / "fts-fenced.db"
+        with contextlib.closing(sqlite3.connect(db_fenced)) as con:
+            self._seed_25_base(con)
+            self._install_stock_fts(con, "compact")
+            con.execute("INSERT INTO kv VALUES ('push:dev1', '{}', 1, 1)")
+            con.commit()
+        db_fenced.chmod(0o600)
+        with self.assertRaisesRegex(reader.Refusal, "push-state"):
+            reader._check_database(db_fenced, version="2.5.1")
+
+    def test_fts_absent_allows_valid_kv_version_1_and_refuses_invalid_kv(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            self._seed_25_base(con)
+            # Absent kv['session.search'] passes.
+            reader._check_2x_capability_tables(con)
+            # Present kv['session.search'] with version == 1 passes without FTS objects.
+            for valid_val in (
+                '{"version":1}',
+                '{"version":1,"layout":"compact","status":"done","phase":"messages"}',
+            ):
+                with self.subTest(valid_val=valid_val):
+                    con.execute(
+                        "INSERT OR REPLACE INTO kv VALUES ('session.search', ?, 1, 1)",
+                        (valid_val,),
+                    )
+                    reader._check_2x_capability_tables(con)
+            # Corrupt, wrong-version, boolean-version, duplicate-key, NaN, BLOB, or >1024B refuse.
+            for bad_val in (
+                '{"version":2}',
+                '{"version":0}',
+                '{"version":true}',
+                '{"version":"1"}',
+                "{}",
+                "[]",
+                '"v1"',
+                "not-json",
+                '{"version":1,"version":1}',
+                '{"version":1,"extra":NaN}',
+                '{"version":1,"pad":"' + ("x" * 1020) + '"}',
+                b'{"version":1}',
+                1,
+            ):
+                with self.subTest(bad_val=bad_val):
+                    con.execute(
+                        "INSERT OR REPLACE INTO kv VALUES ('session.search', ?, 1, 1)",
+                        (bad_val,),
+                    )
+                    with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                        reader._check_2x_capability_tables(con)
+
+    def test_fts_kv_validation_refuses_missing_mismatch_and_invalid_fields(self):
+        for layout, other_layout in (("compact", "text"), ("text", "compact")):
+            with self.subTest(layout=layout, case="missing-kv"):
+                with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                    self._seed_25_base(con)
+                    self._install_stock_fts(con, layout, insert_kv=False)
+                    with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                        reader._check_2x_capability_tables(con)
+            for label, payload in (
+                (
+                    "layout-mismatch",
+                    {
+                        "version": 1,
+                        "layout": other_layout,
+                        "status": "done",
+                        "phase": "messages",
+                    },
+                ),
+                (
+                    "bad-version",
+                    {
+                        "version": 2,
+                        "layout": layout,
+                        "status": "done",
+                        "phase": "messages",
+                    },
+                ),
+                (
+                    "bool-version",
+                    {
+                        "version": True,
+                        "layout": layout,
+                        "status": "done",
+                        "phase": "messages",
+                    },
+                ),
+                (
+                    "bad-status",
+                    {
+                        "version": 1,
+                        "layout": layout,
+                        "status": "rebuilding",
+                        "phase": "messages",
+                    },
+                ),
+                (
+                    "bad-phase",
+                    {
+                        "version": 1,
+                        "layout": layout,
+                        "status": "done",
+                        "phase": "parts",
+                    },
+                ),
+                (
+                    "oversized",
+                    {
+                        "version": 1,
+                        "layout": layout,
+                        "status": "done",
+                        "phase": "messages",
+                        "error": "e" * 1025,
+                    },
+                ),
+            ):
+                with self.subTest(layout=layout, case=label):
+                    with contextlib.closing(sqlite3.connect(":memory:")) as con:
+                        self._seed_25_base(con)
+                        self._install_stock_fts(con, layout, insert_kv=False)
+                        con.execute(
+                            "INSERT INTO kv VALUES ('session.search', ?, 1, 1)",
+                            (json.dumps(payload),),
+                        )
+                        with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                            reader._check_2x_capability_tables(con)
+
+    def test_fts_rejects_partial_mixed_probe_and_arbitrary_views_or_triggers(self):
+        # Partial / leftover probe / rogue objects without complete FTS.
+        for label, sql in (
+            (
+                "only-doc-table",
+                "CREATE TABLE session_search_document ("
+                "id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL)",
+            ),
+            (
+                "only-probe-vtab",
+                "CREATE VIRTUAL TABLE session_search_probe USING fts5(title)",
+            ),
+            (
+                "only-probe-table",
+                "CREATE TABLE session_search_probe (id INTEGER PRIMARY KEY)",
+            ),
+            (
+                "only-view",
+                reader._FTS_VIEW_SQL,
+            ),
+            (
+                "only-trigger",
+                reader._FTS_TRIGGERS["compact"]["session_search_session_delete"][1],
+            ),
+            (
+                "arbitrary-view",
+                "CREATE VIEW benign_view AS SELECT 1",
+            ),
+            (
+                "arbitrary-trigger",
+                "CREATE TRIGGER benign_trig AFTER DELETE ON session_v2 BEGIN SELECT 1; END",
+            ),
+            (
+                "session-search-prefixed-index",
+                "CREATE INDEX session_search_extra ON session_v2(id)",
+            ),
+        ):
+            with (
+                self.subTest(partial=label),
+                contextlib.closing(sqlite3.connect(":memory:")) as con,
+            ):
+                self._seed_25_base(con)
+                con.execute(sql)
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+
+        # Tampering with an otherwise complete compact or text FTS schema refuses.
+        tamper_cases = (
+            ("compact", "missing-view", "DROP VIEW session_search_source"),
+            (
+                "compact",
+                "missing-trigger",
+                "DROP TRIGGER session_search_message_delete",
+            ),
+            (
+                "text",
+                "missing-doc-insert-trigger",
+                "DROP TRIGGER session_search_document_insert",
+            ),
+            (
+                "text",
+                "missing-doc-delete-trigger",
+                "DROP TRIGGER session_search_document_delete",
+            ),
+            (
+                "compact",
+                "extra-probe-table",
+                "CREATE TABLE session_search_probe (id INTEGER PRIMARY KEY)",
+            ),
+            (
+                "compact",
+                "extra-arbitrary-view",
+                "CREATE VIEW extra_view AS SELECT 1",
+            ),
+            (
+                "compact",
+                "extra-arbitrary-trigger",
+                "CREATE TRIGGER extra_trig AFTER DELETE ON session_v2 BEGIN SELECT 1; END",
+            ),
+            (
+                "compact",
+                "extra-doc-index",
+                "CREATE INDEX idx_extra_doc ON session_search_document(session_id)",
+            ),
+            (
+                "compact",
+                "extra-prefixed-index",
+                "CREATE INDEX session_search_extra_idx ON session_v2(id)",
+            ),
+            (
+                "compact",
+                "tampered-view-ddl",
+                "DROP VIEW session_search_source; "
+                + reader._FTS_VIEW_SQL.replace("65536", "65535", 1),
+            ),
+            (
+                "compact",
+                "tampered-trigger-ddl",
+                "DROP TRIGGER session_search_session_delete; "
+                "CREATE TRIGGER session_search_session_delete AFTER DELETE ON session_v2 "
+                "BEGIN DELETE FROM session_search_document WHERE source_id = OLD.id; END",
+            ),
+            (
+                "compact",
+                "trigger-wrong-tbl-name",
+                "DROP TRIGGER session_search_session_delete; "
+                "CREATE TRIGGER session_search_session_delete AFTER DELETE ON session_message "
+                "BEGIN DELETE FROM session_search WHERE rowid = "
+                "(SELECT id FROM session_search_document WHERE source_id = OLD.id); "
+                "DELETE FROM session_search_document WHERE source_id = OLD.id; END",
+            ),
+            (
+                "compact",
+                "doc-missing-unique",
+                "DROP TABLE session_search_document; "
+                "CREATE TABLE session_search_document ("
+                "id INTEGER PRIMARY KEY, source_id TEXT NOT NULL, session_id TEXT NOT NULL)",
+            ),
+            (
+                "compact",
+                "doc-unique-wrong-col",
+                "DROP TABLE session_search_document; "
+                "CREATE TABLE session_search_document ("
+                "id INTEGER PRIMARY KEY, source_id TEXT NOT NULL, session_id TEXT NOT NULL UNIQUE)",
+            ),
+            (
+                "compact",
+                "compact-vtab-with-text-doc",
+                "DROP TABLE session_search_document; "
+                "CREATE TABLE session_search_document ("
+                "id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, "
+                "session_id TEXT NOT NULL, title, summary, user_text, assistant_text)",
+            ),
+            (
+                "text",
+                "text-vtab-with-typed-doc-cols",
+                "DROP TRIGGER session_search_document_insert; "
+                "DROP TRIGGER session_search_document_delete; "
+                "DROP TABLE session_search_document; "
+                "CREATE TABLE session_search_document ("
+                "id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, "
+                "session_id TEXT NOT NULL, title TEXT, summary TEXT, "
+                "user_text TEXT, assistant_text TEXT); "
+                + reader._FTS_TRIGGERS["text"]["session_search_document_insert"][1]
+                + "; "
+                + reader._FTS_TRIGGERS["text"]["session_search_document_delete"][1],
+            ),
+            (
+                "compact",
+                "compact-vtab-with-extra-text-trigger",
+                "CREATE TRIGGER session_search_document_insert AFTER INSERT ON session_search_document "
+                "BEGIN SELECT 1; END",
+            ),
+        )
+        for layout, label, mutation in tamper_cases:
+            with (
+                self.subTest(layout=layout, tamper=label),
+                contextlib.closing(sqlite3.connect(":memory:")) as con,
+            ):
+                self._seed_25_base(con)
+                self._install_stock_fts(con, layout)
+                con.executescript(mutation)
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(con)
+
+    def test_rogue_session_search_vtab_rejected_before_any_pragma_connect(self):
+        # Spy wrapper verifies PRAGMA table_list and PRAGMA table_xinfo('session_search')
+        # are NEVER invoked when session_search DDL does not match exact stock FTS5 DDL.
+        class _SpyConn:
+            def __init__(self, inner):
+                self._inner = inner
+                self.pragmas = []
+
+            def execute(self, sql, params=()):
+                if sql.strip().upper().startswith("PRAGMA"):
+                    self.pragmas.append(sql)
+                return self._inner.execute(sql, params)
+
+        for label, bad_ddl in (
+            (
+                "fts5-wrong-tokenizer",
+                "CREATE VIRTUAL TABLE session_search USING fts5("
+                "title, summary, user_text, assistant_text, "
+                "content='', contentless_delete=1, tokenize='unicode61')",
+            ),
+            (
+                "fts5vocab-as-session-search",
+                "CREATE VIRTUAL TABLE session_search USING fts5vocab(nonexistent, instance)",
+            ),
+            (
+                "ordinary-table-as-session-search",
+                "CREATE TABLE session_search (id INTEGER PRIMARY KEY)",
+            ),
+        ):
+            with (
+                self.subTest(rogue=label),
+                contextlib.closing(sqlite3.connect(":memory:")) as con,
+            ):
+                self._seed_25_base(con)
+                con.execute(bad_ddl)
+                spy = _SpyConn(con)
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(spy)
+                self.assertEqual(spy.pragmas, [])
+
+        # SQL comment or NUL injected into session_search DDL via writable_schema refuses pre-PRAGMA.
+        for label, suffix in (
+            ("line-comment", " -- evil"),
+            ("block-comment", " /* evil */"),
+        ):
+            with (
+                self.subTest(injected=label),
+                contextlib.closing(sqlite3.connect(":memory:")) as con,
+            ):
+                self._seed_25_base(con)
+                self._install_stock_fts(con, "compact")
+                con.execute("PRAGMA writable_schema = ON")
+                con.execute(
+                    "UPDATE main.sqlite_master SET sql = sql || ? WHERE name = 'session_search'",
+                    (suffix,),
+                )
+                con.execute("PRAGMA writable_schema = OFF")
+                spy = _SpyConn(con)
+                with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                    reader._check_2x_capability_tables(spy)
+                self.assertEqual(spy.pragmas, [])
+
+    def test_fts_shadow_table_tamper_rejected(self):
+        # Shadow table metadata mismatch (e.g. docsize ncol/wr or shadow replaced by table).
+        class _FakeCursor:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):
+                return list(self._rows)
+
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            self._seed_25_base(con)
+            self._install_stock_fts(con, "compact")
+            real_table_list = con.execute("PRAGMA main.table_list").fetchall()
+
+            def _swap_row(target_name, replacement):
+                return [
+                    replacement if r[1] == target_name else r for r in real_table_list
+                ]
+
+            bad_lists = (
+                (
+                    "docsize-text-ncol-on-compact",
+                    _swap_row(
+                        "session_search_docsize",
+                        ("main", "session_search_docsize", "shadow", 2, 0, 0),
+                    ),
+                ),
+                (
+                    "config-wrong-wr",
+                    _swap_row(
+                        "session_search_config",
+                        ("main", "session_search_config", "shadow", 2, 0, 0),
+                    ),
+                ),
+                (
+                    "shadow-as-regular-table",
+                    _swap_row(
+                        "session_search_data",
+                        ("main", "session_search_data", "table", 2, 0, 0),
+                    ),
+                ),
+                (
+                    "non-main-schema",
+                    _swap_row(
+                        "session_search_data",
+                        ("temp", "session_search_data", "shadow", 2, 0, 0),
+                    ),
+                ),
+                (
+                    "unknown-table-list-kind",
+                    real_table_list + [("main", "weird", "other", 1, 0, 0)],
+                ),
+            )
+            for label, fake_list in bad_lists:
+                with self.subTest(shadow_case=label):
+
+                    class _ProxyConn:
+                        def execute(self, sql, params=()):
+                            if sql == "PRAGMA main.table_list":
+                                return _FakeCursor(fake_list)
+                            return con.execute(sql, params)
+
+                    with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                        reader._check_2x_capability_tables(_ProxyConn())
+
+            # Tampered shadow column name via PRAGMA main.table_xinfo refuses.
+            class _BadShadowXinfoConn:
+                def execute(self, sql, params=()):
+                    if sql == "PRAGMA main.table_xinfo('session_search_docsize')":
+                        return _FakeCursor(
+                            [
+                                (0, "id", "INTEGER", 0, None, 1, 0),
+                                (1, "sz", "BLOB", 0, None, 0, 0),
+                                (2, "tampered", "INTEGER", 0, None, 0, 0),
+                            ]
+                        )
+                    return con.execute(sql, params)
+
+            with self.assertRaisesRegex(reader.Refusal, "database-schema"):
+                reader._check_2x_capability_tables(_BadShadowXinfoConn())
+
+    def test_pre_25_host_db_admission_without_blob_v2_or_wake_on_restart(self):
+        data_root = self.root / "data"
+        opencode_dir = data_root / "opencode"
+        opencode_dir.mkdir(parents=True, mode=0o700)
+        db = opencode_dir / "opencode.db"
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            self._seed_25_base(con, include_blob_v2=False, include_wake=False)
+            con.execute(
+                "INSERT INTO session_inbox VALUES "
+                "('msg_one','ses_one','user','{\"text\":\"hi\"}','queue',1,10)"
+            )
+            con.commit()
+        db.chmod(0o600)
+
+        # Admitted on 2.5.x when startup_projects is None, no blob_v2 migrations, no legacy blobs.
+        reader._check_database(db, version="2.5.1")
+
+        # Empty blobs/ dir and 64-hex content-addressed files are admitted.
+        blobs = opencode_dir / "blobs"
+        blobs.mkdir(mode=0o700)
+        reader._check_database(db, version="2.5.1")
+        hashed = blobs / ("a" * 64)
+        hashed.write_bytes(b"hashed-payload")
+        hashed.chmod(0o600)
+        reader._check_database(db, version="2.5.1")
+
+        # Any legacy blob_* file in blobs/ refuses with blob-state (even fresh mtime!).
+        legacy_blob = blobs / "blob_fresh123"
+        legacy_blob.write_bytes(b"legacy-payload")
+        legacy_blob.chmod(0o600)
+        with self.assertRaisesRegex(reader.Refusal, "blob-state"):
+            reader._check_database(db, version="2.5.1")
+        legacy_blob.unlink()
+        reader._check_database(db, version="2.5.1")
+
+        # Audited startup (startup_projects is not None) ALWAYS refuses missing blob_v2.
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute("PRAGMA journal_mode=WAL")
+        with self.assertRaisesRegex(reader.Refusal, "blob-schema"):
+            reader._check_database(
+                db, version="2.5.0", startup_projects=(str(self.root),)
+            )
+
+        # Presence of ANY of the three 2.5 blob migrations without blob_v2 refuses blob-schema.
+        for mig in (
+            "20261130201611_blob_catalog",
+            "20261202041631_blob_hash",
+            "20261202051500_blob_hash_cleanup",
+        ):
+            for completed in (0, 1):
+                with self.subTest(migration=mig, completed=completed):
+                    with contextlib.closing(sqlite3.connect(db)) as con:
+                        con.execute(
+                            "INSERT INTO migration VALUES (?, ?)", (mig, completed)
+                        )
+                        con.commit()
+                    with self.assertRaisesRegex(reader.Refusal, "blob-schema"):
+                        reader._check_database(db, version="2.5.1")
+                    with contextlib.closing(sqlite3.connect(db)) as con:
+                        con.execute("DELETE FROM migration WHERE id = ?", (mig,))
+                        con.commit()
+
+        # Presence of inbox wake migration with 7-column session_inbox refuses inbox-schema.
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute(
+                "INSERT INTO migration VALUES ('20261201211559_inbox_wake_on_restart', 1)"
+            )
+            con.commit()
+        with self.assertRaisesRegex(reader.Refusal, "inbox-schema"):
+            reader._check_database(db, version="2.5.1")
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute(
+                "DELETE FROM migration WHERE id = '20261201211559_inbox_wake_on_restart'"
+            )
+            con.commit()
+        reader._check_database(db, version="2.5.1")
+
+        # Missing migration table when blob_v2 is absent refuses blob-schema.
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute("DROP TABLE migration")
+            con.commit()
+        with self.assertRaisesRegex(reader.Refusal, "blob-schema"):
+            reader._check_database(db, version="2.5.1")
+
+    def test_assert_host_safe_checks_xdg_blobs_root_for_pre_25_host_db(self):
+        data_home = self.root / "xdg-data"
+        opencode_dir = data_home / "opencode"
+        opencode_dir.mkdir(parents=True, mode=0o700)
+        custom_db_dir = self.root / "custom-db"
+        custom_db_dir.mkdir(mode=0o700)
+        db = custom_db_dir / "opencode.db"
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            self._seed_25_base(con, include_blob_v2=False, include_wake=False)
+            con.commit()
+        db.chmod(0o600)
+
+        box = fake_box()
+        box.run.side_effect = [
+            SimpleNamespace(stdout="opencode v2.5.1\n"),
+            SimpleNamespace(stdout=str(db) + "\n"),
+        ]
+        env = {"HOME": str(self.root), "XDG_DATA_HOME": str(data_home)}
+        reader.assert_host_safe(
+            box,
+            self.root / "workspace.json",
+            {**DATA, "opencode_version": "2.5.1"},
+            env,
+            lambda: 30,
+        )
+
+        # A legacy blob_* under XDG_DATA_HOME/opencode/blobs refuses even if DB is elsewhere.
+        blobs = opencode_dir / "blobs"
+        blobs.mkdir(mode=0o700)
+        legacy = blobs / "blob_legacy_other_dir"
+        legacy.write_bytes(b"legacy")
+        legacy.chmod(0o600)
+        box.run.side_effect = [
+            SimpleNamespace(stdout="opencode v2.5.1\n"),
+            SimpleNamespace(stdout=str(db) + "\n"),
+        ]
+        with self.assertRaisesRegex(BoxError, "blob-state"):
+            reader.assert_host_safe(
+                box,
+                self.root / "workspace.json",
+                {**DATA, "opencode_version": "2.5.1"},
+                env,
+                lambda: 30,
+            )
 
 
 if __name__ == "__main__":
