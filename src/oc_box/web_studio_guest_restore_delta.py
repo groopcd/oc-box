@@ -148,15 +148,22 @@ def _bounded(db, deadline):
             and db.execute("PRAGMA query_only").fetchone() == (1,)
             and db.execute("PRAGMA trusted_schema").fetchone() == (0,)
         )
-        limit = db.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+        has_limit = (
+            hasattr(db, "getlimit")
+            and hasattr(db, "setlimit")
+            and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH")
+        )
+        limit = db.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) if has_limit else None
         try:
-            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, min(limit, _ROW_BYTES))
+            if has_limit:
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, min(limit, _ROW_BYTES))
             db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
             yield
             _budget(deadline)
         finally:
             db.set_progress_handler(None, 0)
-            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
+            if has_limit:
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
     except (sqlite3.Error, AttributeError, UnicodeError, OverflowError):
         raise RestoreDeltaError() from None
 
@@ -219,6 +226,7 @@ def _digest(values, layout, key):
             )
     for value in values:
         tag, raw = _storage_value(value)
+        _require(len(raw) <= _ROW_BYTES)
         digest.update(tag)
         digest.update(struct.pack("!I", len(raw)))
         digest.update(raw)
@@ -226,9 +234,26 @@ def _digest(values, layout, key):
     return digest.digest(), size
 
 
+def _check_row_bytes(db, table, col_names):
+    """On Python 3.10 without sqlite3.setlimit, enforce _ROW_BYTES inside SQLite first."""
+    if hasattr(db, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+        return
+    if not col_names:
+        return
+    predicates = " OR ".join(f'length(CAST("{col}" AS BLOB)) > ?' for col in col_names)
+    _require(
+        db.execute(
+            f'SELECT 1 FROM main."{table}" NOT INDEXED WHERE {predicates} LIMIT 1',
+            (_ROW_BYTES,) * len(col_names),
+        ).fetchone()
+        is None
+    )
+
+
 def _rows(db, key, deadline):
     count = size = 0
     for table, layout in _LAYOUTS.items():
+        _check_row_bytes(db, table, tuple(col for col, *_ in layout))
         # Unary + avoids declared-type converters without changing the value.
         columns = ", ".join(f'+"{col}"' for col, *_ in layout)
         json_kind = (
@@ -274,6 +299,11 @@ def _other_tables(db, key, deadline):
         )
         layout = db.execute(f'PRAGMA main.table_xinfo("{name}")').fetchmany(columns + 1)
         _require(len(layout) == columns and all(row[6] == 0 for row in layout))
+        _check_row_bytes(
+            db,
+            name,
+            tuple(row[1] for row in layout if _matches(_SQL_NAME, str(row[1]))),
+        )
         hashes = Counter()
         snapshots[name] = hashes
         for values in db.execute(

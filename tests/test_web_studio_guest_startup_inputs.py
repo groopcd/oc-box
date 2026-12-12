@@ -229,9 +229,21 @@ class GuestStartupInputsTests(GuestStaticConfigFixture, unittest.TestCase):
                         self.fail("The inert observer accepted a staged Send profile.")
                 with self.pin(owner, env, staged_send=True) as observation:
                     observation.check_before_spawn(env=env, deadline=self.deadline)
-            self.assertEqual(
-                [call.args for call in connect.call_args_list], [(":memory:",)] * 2
-            )
+            calls = [call.args for call in connect.call_args_list]
+            if hasattr(sqlite3.Connection, "deserialize"):
+                self.assertEqual(calls, [(":memory:",)] * 2)
+            else:
+                self.assertEqual(len(calls), 4)
+                self.assertEqual(calls[0], (":memory:",))
+                self.assertTrue(
+                    calls[1][0].startswith("file:/dev/shm/ocb-sq-")
+                    and calls[1][0].endswith("/image.db?mode=ro&immutable=1&nofollow=1")
+                )
+                self.assertEqual(calls[2], (":memory:",))
+                self.assertTrue(
+                    calls[3][0].startswith("file:/dev/shm/ocb-sq-")
+                    and calls[3][0].endswith("/image.db?mode=ro&immutable=1&nofollow=1")
+                )
             after = [path.stat() for path in files]
             self.assertEqual(after, before)
             self.assertEqual(

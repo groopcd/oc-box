@@ -218,7 +218,12 @@ def _prepared_home(box, data, source, *, env, deadline, engine=None, stopped=Fal
     created = volume.get("CreatedAt")
     if not isinstance(created, str) or not 1 <= len(created) <= 64:
         raise OwnerLeaseError()
-    timestamp = datetime.fromisoformat(created)
+    normalized = re.sub(
+        r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), created, count=1
+    )
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    timestamp = datetime.fromisoformat(normalized)
     if timestamp.tzinfo is None or timestamp.year <= 1:
         raise OwnerLeaseError()
     return name, source, created

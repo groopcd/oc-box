@@ -175,7 +175,12 @@ class RestoreDeltaTests(unittest.TestCase):
         with _store() as (reader, writer):
             statements = []
             reader.set_trace_callback(statements.append)
-            original_limit = reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+            has_limit = hasattr(reader, "getlimit") and hasattr(
+                sqlite3, "SQLITE_LIMIT_LENGTH"
+            )
+            original_limit = (
+                reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) if has_limit else None
+            )
             witness = self.capture(reader)
             self.assertFalse(reader.in_transaction)
             self.assertNotIn("private", repr(witness._before))
@@ -185,9 +190,10 @@ class RestoreDeltaTests(unittest.TestCase):
             witness.verify(self.binding, _deadline())
             witness.check(self.binding, _deadline())
             self.assertFalse(reader.in_transaction)
-            self.assertEqual(
-                reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH), original_limit
-            )
+            if has_limit:
+                self.assertEqual(
+                    reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH), original_limit
+                )
             self.assertTrue(
                 all(
                     sql.split()[0] in {"PRAGMA", "SELECT", "BEGIN", "ROLLBACK"}
@@ -449,9 +455,15 @@ class RestoreDeltaTests(unittest.TestCase):
                 "UPDATE session_v2 SET title=? WHERE id='ses_old'", ("x" * 4096,)
             )
             writer.commit()
-            original = reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+            has_limit = hasattr(reader, "getlimit") and hasattr(
+                sqlite3, "SQLITE_LIMIT_LENGTH"
+            )
+            original = (
+                reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) if has_limit else None
+            )
             with patch.object(delta, "_ROW_BYTES", 2048):
                 with self.assertRaises(delta.RestoreDeltaError):
                     self.capture(reader)
             self.assertFalse(reader.in_transaction)
-            self.assertEqual(reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH), original)
+            if has_limit:
+                self.assertEqual(reader.getlimit(sqlite3.SQLITE_LIMIT_LENGTH), original)

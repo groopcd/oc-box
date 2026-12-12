@@ -125,10 +125,7 @@ def _root_status(image, directory, selected_root, deadline):
     ).hexdigest()
     with closing(sqlite3.connect(":memory:")) as db:
         db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA temp_store=MEMORY")
-        db.deserialize(bytes(image))
+        work._deserialize_memory(db, image, pre_pragmas=True)
         for pragma, wanted in (
             ("query_only", 1),
             ("trusted_schema", 0),

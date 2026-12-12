@@ -293,10 +293,7 @@ def _check_image(pins, source, approval, key, deadline, *, after=False):
     # includes committed WAL data or refuses; it cannot create sidecars.
     image = root._image(pins, deadline)
     with closing(sqlite3.connect(":memory:", timeout=0)) as db:
-        db.deserialize(bytes(image))
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA temp_store=MEMORY")
+        root.work._deserialize_memory(db, image)
         with delta._bounded(db, deadline):
             _require(db.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",))
             history._durable_quiet(db)

@@ -241,14 +241,11 @@ def _check_send_store(stack, startup, scope, deadline):
     del files
     prepared._budget(deadline)
     with closing(sqlite3.connect(":memory:")) as db:
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
         try:
-            db.deserialize(bytes(image))
+            work._deserialize_memory(db, image)
         except AttributeError:  # SQLite build without in-memory deserialization.
             raise StartupInputsRefusal() from None
-        db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA temp_store=MEMORY")
         _no_stored_provider_overrides(db)
         # Match the reviewed root and persisted model at its original
         # location. Stock fromRow treats both NULL and empty path as no

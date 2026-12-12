@@ -3,7 +3,10 @@
 from contextlib import closing
 import hashlib
 import os
+import re
+import secrets
 import sqlite3
+import stat
 import struct
 import sys
 from time import monotonic
@@ -178,6 +181,106 @@ def _committed(main, wal, shm, deadline):
     return main
 
 
+def _verified_shm():
+    """Return an open O_DIRECTORY fd for /dev/shm only when verified tmpfs."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/dev/shm", flags)
+    try:
+        info = os.fstat(fd)
+        if not (
+            stat.S_ISDIR(info.st_mode)
+            and info.st_uid == 0
+            and bool(info.st_mode & stat.S_ISVTX)
+        ):
+            raise AttributeError("verified tmpfs unavailable")
+        with open(f"/proc/self/fdinfo/{fd}", "rb") as handle:
+            matches = re.findall(rb"^mnt_id:\t([0-9]+)$", handle.read(4097), re.M)
+        with open("/proc/self/mountinfo", "rb") as handle:
+            raw = handle.read(256 * 1024 + 1)
+        if len(matches) != 1 or len(raw) > 256 * 1024:
+            raise AttributeError("verified tmpfs unavailable")
+        rows = [
+            line.split()
+            for line in raw.splitlines()
+            if line.startswith(matches[0] + b" ")
+        ]
+        if (
+            len(rows) != 1
+            or b"-" not in rows[0]
+            or rows[0][rows[0].index(b"-") + 1] != b"tmpfs"
+        ):
+            raise AttributeError("verified tmpfs unavailable")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _deserialize_memory(db, image, *, pre_pragmas=False):
+    """Load raw SQLite bytes into an in-memory connection (3.11+ native, 3.10 RAM-only tmpfs)."""
+    raw = bytes(image)
+    if hasattr(db, "deserialize"):
+        if pre_pragmas:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+        db.deserialize(raw)
+        if not pre_pragmas:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+        return
+    if len(raw) < 100 or not raw.startswith(b"SQLite format 3\x00"):
+        raise sqlite3.DatabaseError("file is not a database")
+    shm_fd = _verified_shm()
+    stage_dir = f"ocb-sq-{os.getpid()}-{secrets.token_hex(8)}"
+    stage_fd = None
+    created_file = False
+    try:
+        os.mkdir(stage_dir, 0o700, dir_fd=shm_fd)
+        stage_fd = os.open(
+            stage_dir,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=shm_fd,
+        )
+        file_fd = os.open(
+            "image.db",
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=stage_fd,
+        )
+        created_file = True
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(view):
+                step = os.write(file_fd, view[written:])
+                if step <= 0:
+                    raise OSError("short write")
+                written += step
+        finally:
+            os.close(file_fd)
+        uri = f"file:/dev/shm/{stage_dir}/image.db?mode=ro&immutable=1&nofollow=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as ro:
+            ro.backup(db)
+    finally:
+        if stage_fd is not None:
+            if created_file:
+                try:
+                    os.unlink("image.db", dir_fd=stage_fd)
+                except FileNotFoundError:
+                    pass
+            os.close(stage_fd)
+        try:
+            os.rmdir(stage_dir, dir_fd=shm_fd)
+        except OSError:
+            pass
+        os.close(shm_fd)
+    db.execute("PRAGMA query_only=ON")
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("PRAGMA temp_store=MEMORY")
+
+
 def prove(pins, deadline, *, capture=False):
     """Require the audited stock quiet state, not permission for other work."""
     try:
@@ -213,11 +316,8 @@ def prove(pins, deadline, *, capture=False):
         image = _committed(*files, deadline)
         del files  # The scratch audit needs only the committed main image.
         with closing(sqlite3.connect(":memory:")) as db:
-            db.deserialize(bytes(image))
             db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("PRAGMA temp_store=MEMORY")
+            _deserialize_memory(db, image)
             _require(db.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",))
             history._durable_quiet(db)
         pins.check(deadline)

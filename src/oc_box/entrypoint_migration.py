@@ -209,8 +209,11 @@ def _stopped(info, statuses):
 
 def _generation(value):
     _require(type(value) is str and _GENERATION.fullmatch(value) is not None)
+    normalized = re.sub(
+        r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value, count=1
+    )
     instant = datetime.fromisoformat(
-        value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else "")
+        normalized.removesuffix("Z") + ("+00:00" if normalized.endswith("Z") else "")
     )
     _require(instant.year > 1 and instant.tzinfo is not None)
     return instant

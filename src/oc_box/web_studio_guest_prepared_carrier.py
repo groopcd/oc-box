@@ -39,9 +39,9 @@ else:
     from web_guest_worker_drain import _PendingTerminal
 
 
-_PAYLOAD_SHA256 = "aa3ef0151f962245c9dcdc9f54e42eeabc84d3d3074f946fd37ebbea4acbb5d4"
+_PAYLOAD_SHA256 = "7c6edb3e4a93b2ca4c9314bd6a0e587cf6082d09fa4aedbf01b4da37e8927e9b"
 _FIXTURE_PAYLOAD_SHA256 = (
-    "c7b8790a06abe3174c37d1fe94f37e2c750b6e50515d82c10e877742c77a409b"
+    "ce4d41414c658778d15ce6650ce647ad3ba590982e60c42815b28231b1c98e67"
 )
 _PACKED_LOADER = """\
 def _prepared_code():
@@ -1785,13 +1785,21 @@ class Custody(host.ResidentExecCustody):
         state = info["State"]
         started, finished = state.get("StartedAt"), state.get("FinishedAt")
         mounts = info["Mounts"]
+
+        def _iso_key(raw):
+            m = re.search(r"\.(\d+)", raw)
+            nanos = int(m[1][:9].ljust(9, "0")) if m else 0
+            normalized = re.sub(r"\.\d+", "", raw, count=1)
+            if normalized.endswith("Z"):
+                normalized = normalized[:-1] + "+00:00"
+            return (datetime.fromisoformat(normalized), nanos)
+
         _require(
             info.get("Id") == plan.target.container_id
             and started == plan.target.started_at
             and runtime._match(runtime._STARTED, finished)
             and finished != started
-            and datetime.fromisoformat(finished.replace("Z", "+00:00"))
-            >= datetime.fromisoformat(started.replace("Z", "+00:00"))
+            and _iso_key(finished) >= _iso_key(started)
             and state.get("Status") in ("exited", "stopped")
             and state.get("Running") is False
             and state.get("Paused") is False

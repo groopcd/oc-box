@@ -182,7 +182,12 @@ class Original:
             started = info["State"]["StartedAt"]
             if type(started) is not str or _GENERATION.fullmatch(started) is None:
                 _fail()
-            datetime.fromisoformat(started.replace("Z", "+00:00"))
+            normalized = re.sub(
+                r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), started, count=1
+            )
+            datetime.fromisoformat(
+                normalized[:-1] + "+00:00" if normalized.endswith("Z") else normalized
+            )
             return started
         except (KeyError, TypeError, ValueError):
             _fail()

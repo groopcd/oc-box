@@ -59,10 +59,12 @@ _KERNEL_IMAGE_SHA256 = (
     "954e792b6f3772e3e73ce4b91dd1ef322cbbc0f330249c79c831ae0c8ce0a6b0"
 )
 _KERNEL_BUILD_ID = bytes.fromhex("b3997c9bf954efcafed82ed219434f03b715f8df")
+_F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+_F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 _SELECTION_SEALS = (
-    fcntl.F_SEAL_GROW
-    | fcntl.F_SEAL_SHRINK
-    | fcntl.F_SEAL_SEAL
+    getattr(fcntl, "F_SEAL_GROW", 0x0004)
+    | getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
+    | getattr(fcntl, "F_SEAL_SEAL", 0x0001)
     | _F_SEAL_FUTURE_WRITE
     | _F_SEAL_EXEC
 )
@@ -597,9 +599,9 @@ class _ParkedChildSelection:
             )
             == 0
         )
-        fcntl.fcntl(self._record, fcntl.F_ADD_SEALS, _SELECTION_SEALS)
+        fcntl.fcntl(self._record, _F_ADD_SEALS, _SELECTION_SEALS)
         _require(
-            fcntl.fcntl(self._record, fcntl.F_GET_SEALS) == _SELECTION_SEALS
+            fcntl.fcntl(self._record, _F_GET_SEALS) == _SELECTION_SEALS
             and not os.fstat(self._record).st_mode & 0o111
         )
         self._address = address

@@ -61,6 +61,8 @@ _PEEKDATA, _CONT, _SYSCALL, _DETACH = 2, 7, 24, 17
 _GETEVENTMSG, _SEIZE, _INTERRUPT, _LISTEN = 0x4201, 0x4206, 0x4207, 0x4208
 _GET_SYSCALL_INFO = 0x420E
 _FORK, _VFORK, _CLONE, _EXEC, _EXIT, _STOP = 1, 2, 3, 4, 6, 128
+_F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+_F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 _FORK_EVENTS = {_FORK: "fork", _VFORK: "vfork", _CLONE: "clone"}
 _OPTIONS = 1 | sum(1 << event for event in (*_FORK_EVENTS, _EXEC, _EXIT))
 _SYSCALL_STOP = signal.SIGTRAP | 0x80
@@ -799,7 +801,7 @@ class _Observer:
                 "crun_reexec_memfd_substituted",
             )
             _require(
-                fcntl.fcntl(state.pin, fcntl.F_GET_SEALS) == seals,
+                fcntl.fcntl(state.pin, _F_GET_SEALS) == seals,
                 "crun_reexec_seals_mismatch",
             )
         finally:
@@ -954,7 +956,7 @@ class _Observer:
         elif (
             number == _SYS_FCNTL
             and args[0] == state.tracee_fd
-            and args[1] == fcntl.F_ADD_SEALS
+            and args[1] == _F_ADD_SEALS
         ):
             _require(
                 not state.sealed and args[2] == _CRUN_SEALS,
@@ -1028,7 +1030,7 @@ class _Observer:
             self.reexec_pins.append(state.pin)
             _require(os.fstat(state.pin).st_size == 0, "crun_reexec_memfd_not_new")
             _require(
-                fcntl.fcntl(state.pin, fcntl.F_GET_SEALS) == 0,
+                fcntl.fcntl(state.pin, _F_GET_SEALS) == 0,
                 "crun_reexec_seals_mismatch",
             )
         elif call == "add_seals":
@@ -1066,7 +1068,7 @@ class _Observer:
                 self._check_bind_mount(state.pin, state, readonly=True)
             else:
                 _require(
-                    fcntl.fcntl(fd, fcntl.F_GET_SEALS) == _CRUN_SEALS,
+                    fcntl.fcntl(fd, _F_GET_SEALS) == _CRUN_SEALS,
                     "crun_reexec_executed_descriptor_mismatch",
                 )
             _sha256_fd(
