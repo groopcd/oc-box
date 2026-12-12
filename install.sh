@@ -40,17 +40,33 @@ main() {
     # anonymous, bounded and consistent with the installer's channel grammar.
     selection=$(env -i PATH="$PATH" HOME="$work" PYTHONNOUSERSITE=1 \
         python3 -I - "$channel" "${XDG_CONFIG_HOME-"$HOME/.config"}/oc-box/config.json" <<'PY'
+from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
+import time
 from urllib import error, request
+import zlib
 
 ENDPOINT = "https://api.github.com/repos/groopcd/oc-box/releases"
+UPSTREAM = "https://github.com/groopcd/oc-box.git"
 NUMBER = r"(0|[1-9][0-9]*)"
 FINAL = re.compile(r"v" + NUMBER + r"\." + NUMBER + r"\." + NUMBER)
 DEVEL = re.compile(FINAL.pattern + r"\.dev0")
 LIMIT = 4 * 1024 * 1024
+PAGE_SIZE = 30
+MAX_PAGES = 10
+TRANSIENT = (
+    IncompleteRead,
+    RemoteDisconnected,
+    TimeoutError,
+    ConnectionResetError,
+    BrokenPipeError,
+)
 
 
 class Refusal(Exception):
@@ -85,19 +101,162 @@ def selected_channel(requested, filename):
     return requested or saved
 
 
-def fetch(url):
-    opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
-    with opener.open(
-        request.Request(
-            url,
-            headers={"Accept": "application/json", "User-Agent": "oc-box-install"},
-        ),
-        timeout=15,
-    ) as response:
+def read_bounded_body(response):
+    headers = getattr(response, "headers", None)
+    encoding = ""
+    if headers is not None:
+        if hasattr(headers, "get_all"):
+            values = headers.get_all("Content-Encoding") or []
+            if len(values) > 1:
+                raise Refusal("Public release discovery failed; nothing was installed.")
+            encoding = (values[0] if values else "").strip().lower()
+        elif hasattr(headers, "get"):
+            encoding = (headers.get("Content-Encoding") or "").strip().lower()
+    if encoding in ("", "identity"):
         body = response.read(LIMIT + 1)
-    if len(body) > LIMIT:
+        if len(body) > LIMIT:
+            raise Refusal("Release discovery exceeded its response limit.")
+        return body
+    if encoding != "gzip":
+        raise Refusal("Public release discovery failed; nothing was installed.")
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunks = []
+    wire_bytes = 0
+    out_bytes = 0
+    while True:
+        chunk = response.read(65536)
+        if not chunk:
+            break
+        wire_bytes += len(chunk)
+        if wire_bytes > LIMIT:
+            raise Refusal("Release discovery exceeded its response limit.")
+        buf = chunk
+        while buf:
+            remaining = (LIMIT + 1) - out_bytes
+            piece = decompressor.decompress(buf, remaining)
+            out_bytes += len(piece)
+            if out_bytes > LIMIT:
+                raise Refusal("Release discovery exceeded its response limit.")
+            if piece:
+                chunks.append(piece)
+            buf = decompressor.unconsumed_tail
+            if buf and out_bytes >= LIMIT:
+                raise Refusal("Release discovery exceeded its response limit.")
+    tail = decompressor.flush()
+    out_bytes += len(tail)
+    if out_bytes > LIMIT:
         raise Refusal("Release discovery exceeded its response limit.")
-    return json.loads(body)
+    if tail:
+        chunks.append(tail)
+    if not decompressor.eof or decompressor.unused_data:
+        raise Refusal("Public release discovery failed; nothing was installed.")
+    return b"".join(chunks)
+
+
+def is_transient(exc):
+    if isinstance(exc, error.HTTPError):
+        return False
+    if isinstance(exc, TRANSIENT):
+        return True
+    if isinstance(exc, error.URLError) and isinstance(exc.reason, TRANSIENT):
+        return True
+    return False
+
+
+def fetch(url):
+    headers = {
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+        "User-Agent": "oc-box-install",
+    }
+    for attempt in range(2):
+        try:
+            opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+            with opener.open(
+                request.Request(url, headers=headers),
+                timeout=15,
+            ) as response:
+                body = read_bounded_body(response)
+            return json.loads(body)
+        except Refusal:
+            raise
+        except (OSError, ValueError, HTTPException, zlib.error) as exc:
+            if attempt == 0 and is_transient(exc):
+                time.sleep(0.3)
+                continue
+            raise
+
+
+def discover_devel_from_tags():
+    try:
+        with tempfile.TemporaryDirectory(prefix="oc-box-tags-") as isolated:
+            isolated_path = Path(isolated)
+            work = isolated_path / "work"
+            work.mkdir(mode=0o700)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(isolated_path),
+                "XDG_CONFIG_HOME": str(isolated_path / "config"),
+                "GIT_CEILING_DIRECTORIES": str(isolated_path),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_ASKPASS": "/bin/false",
+                "LANG": "C.UTF-8",
+            }
+            result = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "credential.helper=",
+                    "-c",
+                    "core.hooksPath=" + os.devnull,
+                    "-c",
+                    "http.followRedirects=false",
+                    "-c",
+                    "protocol.allow=never",
+                    "-c",
+                    "protocol.https.allow=always",
+                    "ls-remote",
+                    "--tags",
+                    "--refs",
+                    UPSTREAM,
+                ],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    candidates = []
+    prefix = "refs/tags/"
+    for line in result.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2 or not parts[1].startswith(prefix):
+            continue
+        tag = parts[1][len(prefix) :]
+        match = DEVEL.fullmatch(tag)
+        if match:
+            candidates.append((tuple(map(int, match.groups())), tag))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, tag in candidates[:5]:
+        try:
+            record = fetch(ENDPOINT + "/tags/" + tag)
+        except (Refusal, OSError, ValueError, HTTPException, zlib.error):
+            continue
+        if (
+            isinstance(record, dict)
+            and record.get("draft") is False
+            and record.get("prerelease") is True
+            and record.get("tag_name") == tag
+        ):
+            return tag[1:]
+    return None
 
 
 def discover(channel):
@@ -113,9 +272,10 @@ def discover(channel):
             raise Refusal("GitHub did not return a published stable oc-box release.")
         return record["tag_name"][1:]
     selected = None
-    for page in range(1, 11):
-        records = fetch(ENDPOINT + f"?per_page=100&page={page}")
-        if not isinstance(records, list) or len(records) > 100:
+    exhausted = False
+    for page in range(1, MAX_PAGES + 1):
+        records = fetch(ENDPOINT + f"?per_page={PAGE_SIZE}&page={page}")
+        if not isinstance(records, list) or len(records) > PAGE_SIZE:
             raise Refusal("Unexpected GitHub release response.")
         for record in records:
             if not isinstance(record, dict):
@@ -130,11 +290,16 @@ def discover(channel):
                 ordering = tuple(map(int, match.groups()))
                 if selected is None or ordering > selected[0]:
                     selected = (ordering, tag[1:])
-        if len(records) < 100:
-            if selected is None:
-                raise Refusal("No published development oc-box release was found.")
+        if selected is not None:
             return selected[1]
-    raise Refusal("GitHub release inventory exceeded its pagination limit.")
+        if len(records) < PAGE_SIZE:
+            exhausted = True
+            break
+    if not exhausted:
+        fallback = discover_devel_from_tags()
+        if fallback is not None:
+            return fallback
+    raise Refusal("No published development oc-box release was found.")
 
 
 try:
@@ -142,7 +307,7 @@ try:
     print(channel + " " + discover(channel))
 except Refusal as exc:
     sys.exit(str(exc))
-except (OSError, ValueError, error.URLError):
+except (OSError, ValueError, HTTPException, zlib.error):
     sys.exit("Public release discovery failed; nothing was installed.")
 PY
     )
