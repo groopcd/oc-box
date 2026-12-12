@@ -115,6 +115,7 @@ class ForegroundSendService:
         self._qualification = self._checked = self._bootstrap = None
         self._native = []
         self._failed = self._ready = self._finalized = self._closed = False
+        self._terminal_published = False
         self._release_deadline = self._control_deadline
         self._check_controls()
 
@@ -335,12 +336,25 @@ class ForegroundSendService:
     def service(self, run, *, deadline):
         """One phase per installed wait; False means a later wait is required."""
         self._owned()
-        _require(not (self._failed or self._ready or self._closed))
+        _require(
+            not (
+                self._failed
+                or (self._ready and not self._terminal_published)
+                or self._closed
+            )
+        )
         try:
             send._deadline(deadline)
             until = min(deadline, self._control_deadline)
             self._check_controls()
             self._live(run, until)
+            if self._terminal_published:
+                if run.state.coordinator._workers._pending_terminal is None:
+                    return False
+                self._terminal_published = False
+                _require(self.cleanup_confirmed and monotonic() < until)
+                self._observe_deferred(self._witness, run, deadline=until)
+                return True
             with run.state._lock:
                 if not run.state._chat_reads_current():
                     # The browser has not redeemed the approved-panels reply.
@@ -367,6 +381,9 @@ class ForegroundSendService:
                 prepared_terminal_identity.publish(
                     self._terminal_result, self, run, deadline=until
                 )
+                if self._observe_deferred is not None:
+                    self._terminal_published = True
+                    return False
             if self._observe_deferred is not None:
                 _require(self.cleanup_confirmed and monotonic() < until)
                 self._observe_deferred(self._witness, run, deadline=until)
