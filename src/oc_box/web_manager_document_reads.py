@@ -385,6 +385,34 @@ class _DocumentReads:
             )
             return self._workspace_proposals
 
+    def expect_attached_review(self):
+        """Hold approval until all live Studio brokers are armed."""
+        if (
+            not owners._is_attached(self._owner)
+            or not self._browser_page
+            or not owners._foreground(self._owner)
+        ):
+            return False
+        with self._lock:
+            if self._closed.is_set() or self._launch is not None:
+                return False
+            self._workspace_review_pending = True
+            return True
+
+    def finish_attached_review(self, grant):
+        """Release approval once all live Studio brokers are armed."""
+        if not owners._is_attached(self._owner) or not owners._foreground(self._owner):
+            return False
+        with self._lock:
+            if (
+                not self._workspace_review_pending
+                or not self._live()
+                or grant is not self._grant
+            ):
+                return False
+            self._workspace_review_pending = False
+            return True
+
     def arm_attached_workspace_actions(self, grant, reviewed):
         """Arm live attached/owned workspace actions (with honest stopped-only gates)."""
         if not owners._is_attached(self._owner) or not owners._foreground(self._owner):

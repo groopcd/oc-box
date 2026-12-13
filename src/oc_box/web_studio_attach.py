@@ -1216,6 +1216,8 @@ def run_live_studio(
                 grant_seconds=LIVE_GRANT_SECONDS,
             )
             coordinator = state.coordinator
+            if full_mode:
+                state._reads.expect_attached_review()
             if not coordinator.start():
                 raise AttachedStudioError("Could not start Studio loopback listeners.")
 
@@ -1331,6 +1333,7 @@ def run_live_studio(
                         )
                         state._terminal_broker = terminal_broker
                     settings_broker = _auto_arm_settings(state, grant)
+                    state._reads.finish_attached_review(grant)
 
                 _wait_interactive(
                     terminal,

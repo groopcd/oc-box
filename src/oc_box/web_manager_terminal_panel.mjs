@@ -608,10 +608,11 @@ function counterAt(view, offset) {
 }
 
 /** One browser-standard WebSocket on this manager origin. No native endpoint or cookie. */
-export function createManagerTerminalTransport(window, { sign, current } = {}) {
+export function createManagerTerminalTransport(window, { sign, current, singleLifetime = true } = {}) {
   const origin = window.location.origin;
   if (!/^http:\/\/manager\.[0-9a-f]{32}\.localhost:[1-9][0-9]{0,4}$/u.test(origin) ||
-      typeof sign !== "function" || typeof current !== "function") throw new TypeError();
+      typeof sign !== "function" || typeof current !== "function" ||
+      typeof singleLifetime !== "boolean") throw new TypeError();
   const challengeURL = origin + challengePath;
   const socketURL = "ws://" + origin.slice("http://".length) + socketPath;
   let spent = false;
@@ -641,8 +642,12 @@ export function createManagerTerminalTransport(window, { sign, current } = {}) {
   }
 
   async function requestAttach({ signal, viewportByteLimit: limit, reportStatus, reportViewport }) {
-    if (spent || !current() || signal.aborted || limit !== viewportByteLimit) throw new TypeError();
+    if ((singleLifetime && spent) || (stream !== null && !stream.closed) ||
+        !current() || signal.aborted || limit !== viewportByteLimit) throw new TypeError();
     spent = true;
+    serial = 0;
+    revision = 0;
+    sequence = 0;
     const abort = new AbortController();
     const attempt = stream = { signal, abort, socket: null, opened: false, local: false, closed: false };
     const result = new Promise((resolve, reject) => {
@@ -691,11 +696,17 @@ export function createManagerTerminalTransport(window, { sign, current } = {}) {
               view.getUint16(replyHeader + 18) !== command.rows)) throw new TypeError();
           revision = observed;
           settle(true, kind === 3 ? true : revision);
-        } else if (kind === 5 && payload > 9 && payload <= 73 && counterAt(view, replyHeader) === 0) {
+        } else if (kind === 5 && payload > 9 && payload <= 73) {
+          const cmdSerial = counterAt(view, replyHeader);
+          const detachReply = !singleLifetime && pending?.kind === 3 && cmdSerial === pending.serial;
+          if (cmdSerial !== 0 && !detachReply) throw new TypeError();
           const cleanup = view.getUint8(replyHeader + 8);
           const reason = decoder.decode(new Uint8Array(event.data, replyHeader + 9));
-          if (cleanup > 1 || reason === "detached" || !Object.hasOwn(reasons, reason)) throw new TypeError();
-          finish(attempt, { state: "retired", reason, local_cleanup_confirmed: cleanup === 1 }, true);
+          if (cleanup > 1 || (singleLifetime && reason === "detached") ||
+              !Object.hasOwn(reasons, reason)) throw new TypeError();
+          const status = { state: "retired", reason, local_cleanup_confirmed: cleanup === 1 };
+          if (detachReply) settle(true, status);
+          finish(attempt, status, true);
         } else {
           throw new TypeError();
         }
@@ -745,7 +756,7 @@ export function createManagerTerminalTransport(window, { sign, current } = {}) {
     header.setUint32(0, 0x4f4d5401);
     header.setUint8(4, kind);
     header.setBigUint64(5, BigInt(++serial));
-    header.setBigUint64(13, BigInt(revision));
+    header.setBigUint64(13, BigInt(kind === 3 ? 0 : revision));
     header.setUint32(21, body.length);
     record.set(body, requestHeader);
     return new Promise((resolve, reject) => {
@@ -757,11 +768,11 @@ export function createManagerTerminalTransport(window, { sign, current } = {}) {
     });
   }
 
-  return Object.freeze({
+  const transport = {
     requestAttach,
     send(bytes, { signal }) {
       if (!(bytes instanceof Uint8Array) || bytes.length === 0 || bytes.length > inputLimit ||
-          bytes.includes(0x1d)) return false;
+          (singleLifetime && bytes.includes(0x1d))) return false;
       return update(1, bytes, signal);
     },
     resize(columns, rows, { revision: previous, signal }) {
@@ -773,7 +784,18 @@ export function createManagerTerminalTransport(window, { sign, current } = {}) {
       view.setUint16(2, rows);
       return update(2, data, signal, columns, rows);
     },
-  });
+  };
+  if (!singleLifetime) {
+    transport.detach = ({ signal }) => {
+      if (!stream || stream.closed || !current() || signal.aborted) return null;
+      if (!stream.local) {
+        stream.cancel();
+        return null;
+      }
+      return update(3, new Uint8Array(0), signal);
+    };
+  }
+  return Object.freeze(transport);
 }
 
 const keys = new Map([
@@ -817,8 +839,10 @@ function mountTerminalInput(surface, { input, signal }) {
 export function mountApprovedManagerTerminal(mount, { sign, current }) {
   const document = mount.ownerDocument;
   const alive = () => mount.isConnected && document.getElementById("studio-terminal") === mount && current();
-  const transport = createManagerTerminalTransport(document.defaultView, { sign, current: alive });
   const singleLifetime = mount.dataset.reattach !== "true";
+  const transport = createManagerTerminalTransport(document.defaultView, {
+    sign, current: alive, singleLifetime,
+  });
   const panel = createManagerTerminalPanel(mount, {
     ...transport, singleLifetime, mountInput: mountTerminalInput,
   });

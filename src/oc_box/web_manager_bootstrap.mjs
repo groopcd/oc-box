@@ -58,7 +58,14 @@ function offerApprovedPanels(view, currentPage, settingsView, onApproved, autoAc
     if (approval.disabled || !currentPage()) return;
     approval.disabled = true;
     try {
-      const panels = await view.checkApproval();
+      let panels = await view.checkApproval();
+      if (autoActivate && !panels) {
+        for (let attempt = 0; attempt < 30 && !panels && currentPage(); attempt += 1) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          if (!currentPage()) return;
+          panels = await view.checkApproval();
+        }
+      }
       if (!currentPage()) return;
       if (!panels) {
         approval.hidden = false;

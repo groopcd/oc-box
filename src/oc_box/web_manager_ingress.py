@@ -845,7 +845,7 @@ def _head(
         ):
             raise IngressError()
         if operation is Operation.MANAGER_TERMINAL_ASSET and not (
-            workspace_only and terminal_enabled
+            (workspace_only or not reviewed_views) and terminal_enabled
         ):
             raise IngressError()
         cookie = fields.get(b"cookie")

@@ -152,6 +152,19 @@ class IngressTests(GuestOwnerFixture, unittest.TestCase):
             with self.subTest(path=path):
                 with self.assertRaises(ingress.IngressError):
                     frame(manager, b"GET", path, **send_only, terminal_enabled=True)
+                if operation is ingress.Operation.MANAGER_TERMINAL_ASSET:
+                    self.assertIs(
+                        frame(
+                            manager,
+                            b"GET",
+                            path,
+                            chat=True,
+                            manager_reads=True,
+                            manager_settings=True,
+                            terminal_enabled=True,
+                        )[0],
+                        operation,
+                    )
                 self.assertIs(
                     frame(
                         manager,

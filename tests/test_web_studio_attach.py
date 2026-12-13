@@ -266,6 +266,10 @@ class FakeState:
     def __init__(self):
         self.coordinator = FakeCoordinator()
         self._expires = monotonic() + 30
+        self._reads = SimpleNamespace(
+            expect_attached_review=lambda: True,
+            finish_attached_review=lambda _g: True,
+        )
     def take_invitation(self):
         return b"1234567890abcdef"
     def _review_ready(self):
